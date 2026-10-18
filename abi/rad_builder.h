@@ -10,6 +10,11 @@
 #include "rad_abi.h"
 
 #ifdef __cplusplus
+/* Backs the C++ form of the (array, count) macros below; see the note at RAD_PARAMS. */
+#include <initializer_list>
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -650,11 +655,26 @@ rad_op rad_decl_op_optional(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+/* The two (array, count) forms. In C these are compound literals, which decay to the pointer
+ * argument. In C++ a compound literal is only a GNU extension: a current g++ rejects the
+ * array-to-pointer decay of one whose elements are runtime values ("taking address of temporary
+ * array"), where clang accepts it. The C++ form keeps the same (pointer, count) pair, so every
+ * consumer -- rad_decl_op and the arch/common helpers that take the pair -- needs no second
+ * signature: the pointer is an initializer_list's, whose backing array is live until the end of
+ * the full-expression, exactly the call. The count's operand to sizeof is not evaluated, so an
+ * element's side effects still happen exactly once. */
+#ifdef __cplusplus
+#define RAD_PARAMS(...)   (std::initializer_list<RadParam>{ __VA_ARGS__ }).begin(), \
+                          (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
+#define RAD_WEIGHTS(...)  (std::initializer_list<rad_weight>{ __VA_ARGS__ }).begin(), \
+                          (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
-#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#endif
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...)     rad_decl_op((b), (op), __VA_ARGS__)
 #define RAD_OP_OPT(b, op, ...) rad_decl_op_optional((b), (op), __VA_ARGS__)
@@ -773,8 +793,13 @@ int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
+#ifdef __cplusplus
+#define RAD_BUFS(...)  (std::initializer_list<rad_buf>{ __VA_ARGS__ }).begin(), \
+                       (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#else
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#endif
 
 /* Did the last rad_decl_op resolve? A plugin asks for the fused op first and emits the unfused
  * sequence when it does not, which makes fusion a selection rather than a compiler pass
