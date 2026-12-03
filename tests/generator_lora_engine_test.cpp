@@ -268,6 +268,82 @@ TEST(superset_in_place_r_scale_update_and_unload_of_zeroed_adapter) {
     ticker.join();
 }
 
+/* --lora-merge auto: a combination the slots hold exactly (rank 1 here) takes a slot on the base
+ * weights and runs beside requests with no adapters; one past the slot rank (rank 3 over rank-2
+ * sites) is merged, so it waits (RAD_E_FULL) while anything holds the base. The host backend reads
+ * its weights from the container's mapping, which cannot be written: the merge is refused by name
+ * and the base keeps serving. (The merge itself is checked on a card, docs/LORA-MERGE.md.) */
+TEST(merge_auto_slots_what_fits_and_gates_what_merges) {
+    tiny::TempDir dir("generator-lora-merge");
+    REQUIRE(dir.ok());
+    const std::string pipeline = dir / "pipeline", library = dir / "loras";
+    REQUIRE_EQ(::mkdir(pipeline.c_str(), 0700), 0);
+    REQUIRE_EQ(::mkdir(library.c_str(), 0700), 0);
+    const std::string home = generator_test_home();
+    REQUIRE(!home.empty());
+    tiny::QwenImage shape;
+    shape.te_hidden = 128;
+    shape.te_head_dim = 32;
+    shape.te_ffn = 256;
+    REQUIRE(tiny::write_qwen_image(pipeline, shape));
+    const std::string model = dir / "tiny.rad";
+    std::string conversion_log;
+    const int conversion_status = tiny::run({RAD_E2E_CONVERT, pipeline, "-o", model, "--kernels", "libref"},
+        {std::string("RADIANCE_HOME=") + home, "ROCR_VISIBLE_DEVICES=99"},
+        &conversion_log, 60);
+    if (conversion_status != 0) std::fprintf(stderr, "conversion failed (%d):\n%s\n", conversion_status, conversion_log.c_str());
+    REQUIRE_EQ(conversion_status, 0);
+    auto write_adapter = [&](const std::string& name, int rank, uint64_t seed) {
+        tiny::Rng random(seed);
+        const std::string key = "transformer.transformer_blocks.0.attn.to_q";
+        return tiny::write_safetensors(library + "/" + name + ".safetensors", {
+            tiny::noise(key + ".lora_A.weight", {rank, 128}, random, 0, 1, "F32"),
+            tiny::noise(key + ".lora_B.weight", {128, rank}, random, 0, 1, "F32")});
+    };
+    REQUIRE(write_adapter("one", 1, 1));
+    REQUIRE(write_adapter("wide", 3, 2));
+    rad::Config config;
+    config.model = model;
+    config.radiance_home = home;
+    config.kernel_hierarchy = {"libref"};
+    config.accept_reference_kernels = true;
+    config.max_seqs = 2;
+    config.max_ctx = 2048;
+    config.image_gen_max_pixels = 64 * 64;
+    config.prefix_cache = false;
+    config.lora.dir = library;
+    config.lora.max_rank = 2;
+    config.lora.merge = rad::LoraConfig::kMergeAuto;
+    rad::Engine engine(std::move(config));
+    REQUIRE_EQ(engine.start(), RAD_OK);
+    std::string note, why;
+    auto acquire = [&](const std::vector<rad::Engine::LoraUse>& uses, std::shared_ptr<void>* hold) {
+        int32_t slot = 7;
+        const int s = engine.gen_lora_acquire(uses, &slot, hold, &note, &why);
+        if (s == RAD_OK) CHECK_EQ(slot, -1);
+        if (s < 0 && s != RAD_E_FULL) std::fprintf(stderr, "    acquire refused: %s\n", why.c_str());
+        return s;
+    };
+    auto acquire_slot = [&](const std::vector<rad::Engine::LoraUse>& uses, std::shared_ptr<void>* hold,
+                            int32_t* slot) {
+        return engine.gen_lora_acquire(uses, slot, hold, &note, &why);
+    };
+    std::shared_ptr<void> base, one, refused;
+    int32_t slot = -1;
+    REQUIRE_EQ(acquire({}, &base), RAD_OK);
+    REQUIRE_EQ(acquire_slot({{"one", 1.0}}, &one, &slot), RAD_OK);   /* exact in a slot: beside the base */
+    CHECK(slot >= 0);
+    CHECK_EQ(acquire({{"wide", 1.0}}, &refused), RAD_E_FULL);         /* merging waits for both */
+    base.reset();
+    CHECK_EQ(acquire({{"wide", 1.0}}, &refused), RAD_E_FULL);
+    one.reset();
+    CHECK_EQ(acquire({{"wide", 1.0}}, &refused), RAD_E_UNSUPPORTED);  /* mapped weights: refused */
+    CHECK(why.find("--lora-merge") != std::string::npos);
+    CHECK(!refused);
+    REQUIRE_EQ(acquire({}, &base), RAD_OK);                           /* the base still serves */
+    REQUIRE_EQ(acquire_slot({{"one", 1.0}}, &one, &slot), RAD_OK);
+}
+
 int main(int argc, char** argv) {
     ::setenv("ROCR_VISIBLE_DEVICES", "99", 1);
     ::setenv("RADIANCE_HOST_VRAM_MIB", "2048", 1);

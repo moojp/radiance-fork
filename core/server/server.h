@@ -289,6 +289,9 @@ struct ServerOptions {
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
     std::function<std::map<std::string, std::string>()> gen_loras;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
+    /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
+     * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
+    bool gen_lora_merge = false;
 
     std::string api_key;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an

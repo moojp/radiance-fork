@@ -961,6 +961,24 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) {
                     return c.lora.max_rank > 0 ? num_s(c.lora.max_rank) : std::string("auto (16 text, 64 generator)");
                 }),
+        opt_custom("--lora-merge", "MODE",
+                "image and video generators: off | on | auto. on adds each\n"
+                "                                    request's combination into the bf16 base weights before\n"
+                "                                    its passes (exact at any rank, no per-step cost; requests\n"
+                "                                    with another combination wait for the swap); auto merges\n"
+                "                                    only what the slots would truncate (default off)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    const std::string m = v;
+                    if (m == "off") c->lora.merge = LoraConfig::kMergeOff;
+                    else if (m == "on") c->lora.merge = LoraConfig::kMergeOn;
+                    else if (m == "auto") c->lora.merge = LoraConfig::kMergeAuto;
+                    else { RAD_ERR("--lora-merge wants off, on or auto, got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
+                                       c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off");
+                }),
         opt_custom("--lora-target-modules", "LIST",
                 "comma-separated HF module leaf names adapters may\n"
                 "                                    target (q_proj,k_proj,...). Default: what the --lora\n"

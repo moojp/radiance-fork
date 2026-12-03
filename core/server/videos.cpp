@@ -1005,9 +1005,13 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
 
     /* ---- admitted and queued: the job holds its place until its file is written */
-    if (!loras.empty()) {
+    if (!loras.empty() || opt_.gen_lora_merge) {
         std::string why, note;
-        const int s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why);
+        int s;
+        /* --lora-merge: the weights may hold another combination until its requests finish. */
+        while ((s = opt_.gen_lora_acquire(loras, &r->lora_slot, &r->lora_hold, &note, &why)) == RAD_E_FULL &&
+               opt_.gen_lora_merge && !req.peer_gone() && !stopping_.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (s < 0) {
             return error_response(err_lora_acquire(s, why), req.peer);
         }

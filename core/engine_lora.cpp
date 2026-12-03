@@ -654,9 +654,9 @@ int Engine::gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err
     return gen_lora_request(uses, &slot, &hold, nullptr, err, true);
 }
 
-int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
-                             std::shared_ptr<void>* hold, std::string* note, std::string* err,
-                             bool validate_only) {
+int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                          std::shared_ptr<void>* hold, std::string* note, std::string* err,
+                          bool validate_only) {
     *slot = -1;
     hold->reset();
     if (note) note->clear();

@@ -49,6 +49,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -547,6 +548,10 @@ private:
     int gen_lora_start();
     int gen_lora_request(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
                          std::string* note, std::string* err, bool validate_only);
+    /* The slot path of gen_lora_request; gen_lora_request itself first routes --lora-merge
+     * (engine_lora_merge.cpp). */
+    int gen_lora_slot(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
+                      std::string* note, std::string* err, bool validate_only);
     struct LoraReplacement {
         rad_buf buffer;
         std::vector<uint16_t> values;
@@ -589,6 +594,37 @@ private:
     std::set<std::string> unloaded_gen_adapters_;
     std::set<std::string> gen_bias_modules_; // Bias operands supported on every tensor-parallel rank.
     uint64_t next_adapter_version_ = 1;
+    /* --lora-merge (core/engine_lora_merge.cpp): the combination added into the base weights,
+     * the requests running on it, and per rank the pristine bytes of every weight a merge has
+     * touched (pinned host, taken before the first write) and which of them differ now. */
+    struct MergePlan;
+    struct MergeRank {
+        std::map<rad_weight, void*> backup;
+        std::set<rad_weight>        dirty;
+        void*   scratch = nullptr;          /* device: a^T, t, slot and scale of one launch */
+        int64_t scratch_bytes = 0;
+    };
+    struct MergeState {
+        std::mutex              mu;
+        std::string             key;        /* the combination the weights hold; "" = the base */
+        int                     holds = 0;  /* requests admitted on `key` and not yet done */
+        std::map<std::string, bool> heavy;  /* auto: combination key -> merged (true) or slot */
+        std::list<std::pair<std::string, std::shared_ptr<const MergePlan>>> cache;
+        std::vector<MergeRank>  ranks;
+    };
+    std::unique_ptr<MergeState> merge_;
+    /* A hold on the weights holding `key`: at once when they do, after `swap` when no request
+     * holds them, else RAD_E_FULL (the caller retries in its turn). */
+    int merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
+                   std::shared_ptr<void>* hold, std::string* err);
+    /* Put the pristine bytes back into every weight a merge changed. Under merge_->mu. */
+    int merge_restore(std::string* err);
+    /* Compose `ss` exactly and add it into the weights (restored first), from the plan cache
+     * when `key` was merged recently. Under merge_->mu. */
+    int merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, std::string* err);
+    int merge_apply(const std::string& key, const std::vector<lora::Strength>& ss,
+                    std::string* note, std::string* err);
+    void merge_release();
 private:
     std::atomic<uint64_t>      lora_epoch_{0};   /* step-loop iterations, for slot reuse */
     lora::SlotTable            lora_table_;      /* reads lora_epoch_, so declared after it */

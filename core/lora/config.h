@@ -28,6 +28,11 @@ struct LoraConfig {
      * default, kDefaultRank for a text model and kDefaultGenRank for a generator, whose adapter
      * files run to rank 32 and are stacked. */
     int max_rank = 0;
+    /* A generator's combination merged into the base weights instead of riding a slot
+     * (core/engine_lora_merge.cpp): kMergeOff, kMergeOn (every combination, and the base waits
+     * for the weights to hold none), kMergeAuto (only a combination the slot would truncate). */
+    static constexpr int kMergeOff = 0, kMergeOn = 1, kMergeAuto = 2;
+    int merge = kMergeOff;
     static constexpr int kDefaultRank = 16, kDefaultGenRank = 64;
     int rank(bool generator) const {
         return max_rank > 0 ? max_rank : generator ? kDefaultGenRank : kDefaultRank;

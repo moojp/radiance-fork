@@ -910,7 +910,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         std::unique_ptr<gen::Request>   g;
     };
     auto pending = std::make_shared<Pending>();
-    if (!loras.empty()) {
+    if (!loras.empty() || opt_.gen_lora_merge) {   /* --lora-merge: the weights may hold another combination */
         auto turn = std::make_unique<AdapterTurn>(this, r.priority);
         std::string why;
         int s;
