@@ -1079,6 +1079,74 @@ extern "C" int r3d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
 }
 
 /* ---- gqa 8: libhalo/halo_attn_paged_gqa8.hip geometry, launch and the i8 prefill pair ---- */
+/* ---- 4-token pages at gqa 6 and 4 (bs4): the QSA indexer's block size (docs/QSA.md). The gqa 6
+ * section above is welded to A_BLOCK_SIZE 16, so these spell out their own launch, as #870's
+ * gqa8 bs4 entries do at the foot of this file: gqa 6 is Qwen3.8-Flash-Next's TP4 leg (libhalo's
+ * halo_attn_paged_h256_gqa6_bs4.hip), gqa 4 is libr4d's r4d_attn_paged_h256_gqa4_bs4.hip geometry
+ * ported here and to libhalo. The prefill block width is 384 / gqa query positions: 64 at gqa 6,
+ * 96 at gqa 4. ---- */
+#ifndef A_GQA4
+#define A_GQA4 4
+#endif
+static int g6bs4_prefill_launch(const HaloArgs* a, hipStream_t s, int kvp) {
+    if (a->head_dim != A_HEAD_DIM || a->block_size != 4) return -1;
+    if (a->q_heads / a->kv_heads != A_GQA) return -2;
+    return kvp ? r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA, 4, 1, P_OPT>(a, s)
+               : r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA, 4, 0, P_OPT | O_KVI8>(a, s);
+}
+static int g4bs4_prefill_launch(const HaloArgs* a, hipStream_t s, int kvp) {
+    if (a->head_dim != A_HEAD_DIM || a->block_size != 4) return -1;
+    if (a->q_heads / a->kv_heads != A_GQA4) return -2;
+    return kvp ? r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4, 4, 1, P_OPT>(a, s)
+               : r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4, 4, 0, P_OPT | O_KVI8>(a, s);
+}
+
+/* The int8 cache at gqa 6, block 4: a token's row is 2 * 256 + 4 = 516 bytes, as at block 16. */
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa6_bs4_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(a, 516);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa6_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 256, 516);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>((a), &r);
+    return g6bs4_prefill_launch(&r, (hipStream_t)s, 0);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa6_bs4_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa6_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>((a), &r);
+    return g6bs4_prefill_launch(&r, (hipStream_t)s, 1);
+}
+
+/* The same at gqa 4 (libr4d's geometry ported here): the block width 96, the scratch at that
+ * ratio. */
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa4_bs4_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4>(a, 516);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa4_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 256, 516);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4>((a), &r);
+    return g4bs4_prefill_launch(&r, (hipStream_t)s, 0);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa4_bs4_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa4_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA4>((a), &r);
+    return g4bs4_prefill_launch(&r, (hipStream_t)s, 1);
+}
+
+/* ---- gqa 8: libhalo/halo_attn_paged_gqa8.hip geometry, launch and the i8 prefill pair ---- */
 #ifndef R3DH_ATTN_GQA
 #define R3DH_ATTN_GQA  8
 #define R3DH_ATTN_H128 1      /* this ratio also serves head_dim 128 -- MiniCPM5-2B is 16 over 2 */

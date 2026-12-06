@@ -402,9 +402,12 @@ extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDes
 extern "C" int r3d_shape_attn_paged_i8     (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_ghq_i8 (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_ghq_bf16(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_gate_quant(const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_tree   (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8_tree(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_sink (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_rel  (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_gemm_nt_q_gated (const RadParam*, int, int, RadOpdDesc*);
 /* r3d_gemm_nt_q_w2a8.hip: the w2a8 vocab projection's layout hook, one of the library's three
  * (with the fp8 weight's and the logits head's, below). It repacks nothing: it presents the
@@ -531,16 +534,110 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
 int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
-/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention, renamed. The two geometries Gemma
+ * 4's sliding layers asked for first (h256 gqa 2, h512 gqa 8), then the rest of libhalo's window
+ * lattice under attn_paged_qrow (the E4M3 leg dropped). */
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention, re-ported from its 2.6.0 body:
+ * the windowed rows, the sink and the anchor family at the geometries libr3d's rows ask. */
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa8_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa1_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa4_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa16_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa16_i8 (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa1_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa4_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa8_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa1_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa2_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa2_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa4_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa16_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa16_i8 (const RadArgs* a, RadStream s);
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
 int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa1_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa4_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h256_gqa8_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa1_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa2_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa2_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa4_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_tree_h512_gqa8_i8   (const RadArgs* a, RadStream s);
+/* The ahead form: the same kernel with FWD, a non-causal window over the keys behind only, read
+ * under attn_paged_ahead and attn_paged_qrow_ahead. */
+int     r3dh_rad_attn_window_ahead_h256_gqa1_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa1_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa2_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa2_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa4_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa4_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_ahead_h256_gqa8_i8  (const RadArgs* a, RadStream s);
+/* attn_paged_sink: the windowed kernels with a sink logit per query head (operand 7), LiLiCorr's
+ * drafter geometries. */
+int     r3dh_rad_attn_window_sink_h64_gqa8_bf16  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_sink_h64_gqa8_i8    (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_sink_h128_gqa8_bf16 (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_sink_h128_gqa8_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_sink_h128_gqa16_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_sink_h128_gqa16_i8  (const RadArgs* a, RadStream s);
+/* attn_paged_anchor_window: DSpark's shared-anchor mask, every query row anchored at the
+ * sequence's first query position. gqa 3 is Inkling 2's drafter (libr4d-only until this port). */
+int     r3dh_rad_attn_anchor_window_h128_gqa1_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h128_gqa1_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h128_gqa3_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h128_gqa3_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa1_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa1_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa2_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa2_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa4_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa4_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa8_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h256_gqa8_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa1_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa1_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa2_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa2_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa4_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa4_i8kv  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa8_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_anchor_window_h512_gqa8_i8kv  (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_window_h64_scratch    (const RadArgs* a);
+int64_t r3dh_rad_attn_window_h128_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
+/* attn_paged_qrow at head_dim 128, gqa 8 as two query groups of 4 (r3d_attn_decode_h256.hip). */
+int     r3d_rad_attn_qrow_h128_gqa8_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_qrow_h128_gqa8_scratch     (const RadArgs* a);
+int     r3d_rad_attn_qrow_h128_gqa8_i8          (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_qrow_h128_gqa8_i8_scratch  (const RadArgs* a);
+
+/* --- r3dh_attn_rel.hip: libhalo's relative-position attention (attn_paged_rel), ported verbatim:
+ * one entry per cache form serves every gqa at runtime (the fast path to 8, the generic kernel
+ * beyond). */
+int     r3dh_rad_attn_rel_h128_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_rel_h128_i8kv  (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_rel_scratch    (const RadArgs*);
 
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
@@ -565,6 +662,50 @@ int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8        (const RadArgs* a, RadSt
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+
+/* The 4-token-page lattice (bs4), the QSA indexer's block size: gqa 6 (Qwen3.8-Flash-Next's TP4
+ * leg) and gqa 4 (libr4d's geometry ported here and to libhalo), plain, ghq and gate_quant; the
+ * gate_quant companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair, whose plain and ghq
+ * rows those PRs carry; and the gate_quant companion of the block-16 gqa8 int8 pair. The gq rows
+ * take the plain row's scratch, except where the plain row's hook is a PR's: those forwards are
+ * sized as the plain decode's. */
+int     r3d_rad_attn_decode_h256_gqa6_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa6_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa6_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa6_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa6_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa6_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa6_bs4_i8   (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_decode_gq_h256_gqa6_bs4_bf16 (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_decode_h256_gqa4_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa4_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa4_bs4_i8   (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_decode_gq_h256_gqa4_bs4_bf16 (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_decode_gq_h256_gqa8_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_gq_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa8_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_gq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa12_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_gq_h256_gqa12_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa12_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_gq_h256_gqa12_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_gq_h256_gqa8_i8        (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_prefill_h256_gqa6_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa6_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_bs4_bf16_scratch(const RadArgs* a);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token
