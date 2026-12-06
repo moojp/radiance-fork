@@ -5,6 +5,7 @@
  * C compiler gives them, and rad_yarn.h's C definitions, are handed to abi_layout_test.cpp, which
  * compares them with its own. */
 #include "rad_abi.h"
+#include "rad_api.h"
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_encoding.h"

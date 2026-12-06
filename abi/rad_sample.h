@@ -39,8 +39,19 @@ enum {
     RAD_SP_MASK    = 1 << 2,   /* a grammar is constraining this sequence this step */
     RAD_SP_XTC     = 1 << 3,
     RAD_SP_DRY     = 1 << 4,
-    RAD_SP_LOGPROBS = 1 << 5   /* `sample_logprobs` summarises this row's raw logits */
+    RAD_SP_LOGPROBS = 1 << 5,  /* `sample_logprobs` summarises this row's raw logits */
+    /* `sample_masked_logprobs` reports this row's distribution as it stands after the sampler's
+     * in-place stages, which for a constrained greedy request is the grammar-masked row. The
+     * candidate flag asks for the caller's candidate ids as well; only the first sampled position
+     * of a scored request carries it. */
+    RAD_SP_SCORED      = 1 << 6,
+    RAD_SP_SCORED_CAND = 1 << 7
 };
+
+/* The widest candidate-id list a scored generate may ask about at its first sampled position.
+ * The scored readback row is 3 + this many f32; 65 keeps it at 68 floats (272 B), a whole number
+ * of 16-byte words, which the split-vocabulary all-gather requires. */
+#define RAD_MAX_SCORED_CANDIDATES 65
 
 /* One row per sampled position. Laid out so the 8-byte fields are aligned and the struct has no
  * padding anywhere, including at the tail.

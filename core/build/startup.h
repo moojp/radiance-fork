@@ -107,6 +107,11 @@ const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& plugins, const R
  * small to hold a field reads that field as null. */
 const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& plugins, const RadModelMeta& meta);
 
+/* The architecture plugin's HTTP mounts (rad_arch_api), or null and *n_mounts 0 when it declares
+ * none. The table is the plugin's static storage; the server copies what it uses at startup. */
+const RadApiMount* rad_tools_api_mounts(const LoadedPlugins& plugins, const RadModelMeta& meta,
+                                        int* n_mounts);
+
 /* A request's text rewritten by the architecture plugin for the audio generator's prompt
  * (rad_arch_text_prepare): RAD_OK with the result in `*out` (the text unchanged when the plugin
  * states no rewrite), or the plugin's negative status. */

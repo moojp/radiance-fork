@@ -381,6 +381,7 @@ public:
     }
     int32_t eos() const override { return vocab_->eos(); }
     int32_t bos() const override { return vocab_->bos(); }
+    int32_t token_id(std::string_view text) const override { return vocab_->find(text); }
 
     VocabInfo vocab_info() const override {
         VocabInfo i;

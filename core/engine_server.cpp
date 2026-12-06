@@ -426,6 +426,15 @@ int Engine::run_server() {
     }
 
     server::ServerOptions o{};
+    o.meta = &meta_;
+    o.plugin_slot = slot_base_;
+    /* A model-owned HTTP surface (rad_arch_api): mounts the selected plugin adds after the
+     * server's own. The plugin's tables are static; copy them before the server starts. */
+    {
+        int n_api = 0;
+        if (const RadApiMount* mounts = rad_tools_api_mounts(plugins_, meta_, &n_api))
+            o.api_mounts.assign(mounts, mounts + n_api);
+    }
     o.embedding_model = embedding_;
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;

@@ -767,6 +767,59 @@ AVX_KERNEL(sample_logprobs) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_masked_logprobs */
+/* The row after the in-place stages (the grammar mask for a constrained greedy request), summarised
+ * for the scored generate service. libref's contract (ref_sample.cpp). `stats` is [M, 3 + n_cand]:
+ * max, sum of exp(l - max), the chosen token's local logit, then each candidate's local logit. NaN
+ * marks a value this rank's shard does not hold; -inf is a real masked value. */
+AVX_KERNEL(sample_masked_logprobs) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *ids = &a->t[2], *tok = &a->t[3],
+                    *st = &a->t[4];
+    const int64_t nc = p_int(a, "n_cand", ids->rank >= 2 ? ids->shape[ids->rank - 1] : 0);
+    const int64_t voff = p_int(a, "vocab_off", 0);
+    if (nc <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
+    Rows R;
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
+    if (numel(ids) < M * nc || numel(tok) < M || numel(st) < M * (3 + nc)) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        const RadSampleParams& p = R.p[m];
+        if (!(p.flags & RAD_SP_SCORED)) continue;
+        float* buf = scratch_f32((size_t)n_vocab);
+        const float* v = in_row(lg, rowoff(lg, m, n_vocab), n_vocab, buf);
+
+        const float mx = row_max(v, n_vocab);
+        float sum = 0.0f;
+        if (mx > -INFINITY)
+            for (int64_t i = 0; i < n_vocab; ++i) sum += sc_exp(v[i] - mx);
+
+        const int64_t sb = rowoff(st, m, 3 + nc), ss = laststride(st);
+        stt(st, sb, mx);
+        stt(st, sb + ss, sum);
+
+        const int64_t chosen = ldi(tok, offlin(tok, m));
+        const int64_t ccol = chosen - voff;
+        stt(st, sb + 2 * ss,
+            chosen >= 0 && ccol >= 0 && ccol < n_vocab ? v[ccol] : (float)NAN);
+
+        const bool want_cand = (p.flags & RAD_SP_SCORED_CAND) != 0;
+        const int64_t ib = rowoff(ids, m, nc), is = laststride(ids);
+        for (int64_t j = 0; j < nc; ++j) {
+            float value = (float)NAN;
+            if (want_cand) {
+                const int64_t id = ldi(ids, ib + j * is);
+                const int64_t col = id - voff;
+                if (id >= 0 && col >= 0 && col < n_vocab) value = v[col];
+            }
+            stt(st, sb + (3 + j) * ss, value);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_merge_topk */
 /* Vocab-parallel merge. With lm_head vocab-sharded, each rank runs top-k over its own shard and the
  * candidate sets are all-gathered: k * world_size pairs (2 KiB at k=64, world_size=4) instead of

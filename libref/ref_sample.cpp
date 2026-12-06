@@ -720,6 +720,66 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_masked_logprobs */
+/* The distribution the sampler draws from, after its in-place stages. For a constrained greedy
+ * request that is the grammar-masked row, and the chosen token is its argmax, so the reported
+ * logprob is the reference's `log_softmax(grammar_masked_logits)` at the emitted token. The op also
+ * gathers caller-named candidate ids, which top-k would not carry when they are outside its set.
+ *
+ * `stats` is [M, 3 + n_cand] f32: max, sum of exp(l - max), the chosen token's local logit, and
+ * each candidate id's local logit. A value is NaN where the id is not in this rank's shard, so the
+ * host can merge ranks without a sentinel colliding with a grammar's real -infinity. */
+int ref_sample_masked_logprobs(const RadArgs* a, RadStream) {
+    if (a->n_t < 5 || !a->t[0].data || !a->t[2].data || !a->t[3].data || !a->t[4].data)
+        return RAD_E_INVAL;
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 0, false, false, &C));
+    const RadTensor *lg = C.lg, *ids = &a->t[2], *tok = &a->t[3], *st = &a->t[4];
+    const int64_t n_vocab = C.n_vocab, M = C.M, voff = C.voff;
+    const int64_t n_cand = p_int(a, "n_cand", ids->rank >= 2 ? ids->shape[ids->rank - 1] : 0);
+    if (n_cand <= 0 || numel(ids) < M * n_cand || numel(tok) < M ||
+        numel(st) < M * (3 + n_cand))
+        return RAD_E_SHAPE;
+    const RadSampleParams* rp = nullptr;
+    RAD_REF_TRY(param_rows(&a->t[1], M, &rp));
+
+    REF_PAR_FOR(M * n_vocab)
+    for (int64_t m = 0; m < M; ++m) {
+        const RadSampleParams& sp = rp[m];
+        if (!(sp.flags & RAD_SP_SCORED)) continue;
+        const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
+        const int64_t ib = rowoff(ids, m, n_cand), is = laststride(ids);
+        const int64_t sb = rowoff(st, m, 3 + n_cand), ss = laststride(st);
+
+        float mx = -INFINITY;
+        for (int64_t i = 0; i < n_vocab; ++i) mx = std::max(mx, ldt(lg, lb + i * ls));
+        double sum = 0.0;
+        if (mx > -INFINITY)
+            for (int64_t i = 0; i < n_vocab; ++i)
+                sum += std::exp((double)ldt(lg, lb + i * ls) - mx);
+
+        stt(st, sb, mx);
+        stt(st, sb + ss, (float)sum);
+
+        const int64_t chosen = ld_int(tok->dtype, tok->data, offlin(tok, m));
+        const int64_t ccol = chosen - voff;
+        stt(st, sb + 2 * ss,
+            chosen >= 0 && ccol >= 0 && ccol < n_vocab ? ldt(lg, lb + ccol * ls) : NAN);
+
+        const bool want_cand = (sp.flags & RAD_SP_SCORED_CAND) != 0;
+        for (int64_t j = 0; j < n_cand; ++j) {
+            float v = NAN;
+            if (want_cand) {
+                const int64_t id = ld_int(ids->dtype, ids->data, ib + j * is);
+                const int64_t col = id - voff;
+                if (id >= 0 && col >= 0 && col < n_vocab) v = ldt(lg, lb + col * ls);
+            }
+            stt(st, sb + (3 + j) * ss, v);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_merge_topk */
 /* The vocab-parallel merge. lm_head is vocab-sharded, so each rank runs top-k over its shard and
  * the candidate sets are all-gathered: k * world_size pairs, 2 KiB at k=64 and world_size=4, versus

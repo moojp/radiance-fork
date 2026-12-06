@@ -668,6 +668,9 @@ private:
         /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
          * empty on a step with none. */
         std::vector<TokenLogprobs> lp;
+        /* [n_rows] the drawn-from distribution's logprobs, for requests staged with
+         * SamplingParams::masked_logprobs; empty on a step with none. */
+        std::vector<TokenMaskedLogprobs> mlp;
         /* The ids' copy recorded tok_end_ ahead of the drafter's passes: collect_step waits for
          * it alone, and the step loop for step_end_ after the commit. */
         bool                  early = false;
@@ -889,6 +892,7 @@ private:
     /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
      * its parent node's row but files it as the entry's j-th emitted token. */
     int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1);
+    int  row_masked_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1);
     /* The step's end on the card: after its last draft pass and the host readbacks, before the
      * step issued ahead. The engine waits on this event, not the stream, so the card runs the
      * next step while the host commits this one. */

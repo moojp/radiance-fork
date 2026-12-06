@@ -3997,8 +3997,11 @@ int Scheduler::commit(StepResult& res) {
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i]] : nullptr;
-                if (lp && lp->token < 0) lp_failed = true;
-                else overflowed = !server::sink_push(r.sink, res.token[i], lp, pushed_ns);
+                const TokenMaskedLogprobs* mlp =
+                    res.mlp && res.first_row[i] >= 0 && r.sp.masked_logprobs
+                        ? &res.mlp[res.first_row[i]] : nullptr;
+                if ((lp && lp->token < 0) || (mlp && mlp->token < 0)) lp_failed = true;
+                else overflowed = !server::sink_push(r.sink, res.token[i], lp, mlp, pushed_ns);
                 /* The conv window absorbed this chunk; the cursor advances one committed
                  * position, as in decode. */
                 s.conv_cursor = (int32_t)((s.conv_cursor + 1) % (W ? W : 1));
@@ -4052,8 +4055,14 @@ int Scheduler::commit(StepResult& res) {
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
-                if (lp_failed || (lp && lp->token < 0)) { lp_failed = true; return; }
-                if (!server::sink_push(r.sink, t, lp, pushed_ns)) overflowed = true;
+                const TokenMaskedLogprobs* mlp =
+                    res.mlp && res.first_row[i] >= 0 && r.sp.masked_logprobs
+                        ? &res.mlp[res.first_row[i] + j] : nullptr;
+                if (lp_failed || (lp && lp->token < 0) || (mlp && mlp->token < 0)) {
+                    lp_failed = true;
+                    return;
+                }
+                if (!server::sink_push(r.sink, t, lp, mlp, pushed_ns)) overflowed = true;
             };
             /* On a tree step the accepted drafts are the path's nodes, in path order. */
             const int32_t* path = res.path ? res.path + (size_t)i * RAD_SCHED_MAX_SPEC : nullptr;

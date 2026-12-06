@@ -281,6 +281,9 @@ public:
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
+    /* The exact id whose spelling is `text`, including an added token the ordinary encoder may
+     * prefer to split; -1 when the vocabulary has no exact token. */
+    virtual int32_t              token_id(std::string_view /*text*/) const { return -1; }
 
     /* Vocabulary facts for /tokenize and /get_tokenizer_info; never called during generation.
      * One struct, so the fields describe one vocabulary consistently. The default is "unknown"

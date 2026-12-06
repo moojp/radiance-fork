@@ -5,12 +5,13 @@
  * routes every model server registers, reads which model a request names, and hands the request
  * to that model's router. The model servers never listen.
  *
- * A request picks its model by, in order: a `model` query parameter, a `model` form field, the
- * body's top-level `model` string. `base:adapter` names an adapter of the model `base`; the server
- * then sees the adapter's own name, as a one-model process would. A request naming no model goes
- * to the model named or aliased `default`, or to the only model when there is one. A request that
- * names a job by id (a video, a shape) and no model asks every loaded model, and the one that knows
- * the id answers.
+ * A plugin route picks its model from the path: /v1/plugins/<namespace>/<model>/<route> (and the
+ * /plugins alias). Other requests pick their model by, in order: a `model` query parameter, a
+ * `model` form field, the body's top-level `model` string. `base:adapter` names an adapter of the
+ * model `base`; the server then sees the adapter's own name, as a one-model process would. A
+ * request naming no model goes to the model named or aliased `default`, or to the only model when
+ * there is one. A request that names a job by id (a video, a shape) and no model asks every loaded
+ * model, and the one that knows the id answers.
  *
  * Every model the configuration names is known to the Front from the start, loaded or not (§8.1):
  *
@@ -230,7 +231,8 @@ public:
     /* Forward a per-model HTTP request through the same dispatch path as the listener. */
     HttpResponse forward(HttpRequest q);
 
-    /* The model a request names, as read before any parsing (see the file header), or "". */
+    /* The model a request names, as read before any parsing (see the file header), or "". Plugin
+     * routes return the model segment from their path; other requests use query/form/body. */
     static std::string requested_model(const HttpRequest& q);
     /* A read the dashboard polls. It reports on a model and is no reason to bring one back, so it
      * is refused while that model is not open, where a request for work would wait for it. */

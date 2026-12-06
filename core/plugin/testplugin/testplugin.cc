@@ -22,6 +22,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if defined(RADTEST_ARCH) || defined(RADTEST_ARCH2) || defined(RADTEST_ARCHQ)
 #define RADTEST_IS_ARCH 1
@@ -693,6 +694,44 @@ static const RadChatFormat kTestFormat = {
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta) {
     (void)meta;
     return &kTestFormat;
+}
+
+/* The optional HTTP route export: one public GET and one guarded POST, the shapes the server's
+ * plugin-route tests exercise. The handler writes JSON through the response writer. */
+static std::string quote(const char* s) {
+    std::string out = "\"";
+    for (const char* p = s ? s : ""; *p; ++p) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+        else if (c < 0x20) { out += '?'; }
+        else out += (char)c;
+    }
+    out += '"';
+    return out;
+}
+
+static int api_echo(const RadApiHost* host, const RadApiRequest* req, RadApiResponse* res) {
+    const std::string body = "{\"route\":\"radtest\",\"method\":" + quote(req->method) +
+                             ",\"path\":" + quote(req->path) + ",\"model\":" +
+                             quote(host->model_id) + "}";
+    res->status = 201;
+    res->set_content_type(res->meta_writer, "application/json");
+    return res->write(res->writer, body.data(), (int64_t)body.size()) < 0 ? RAD_E_STATE : RAD_OK;
+}
+
+static const RadApiRoute kTestRoutes[] = {
+    { sizeof(RadApiRoute), "GET",  "/echo", 0, 0, api_echo },
+    { sizeof(RadApiRoute), "POST", "/echo", RAD_API_ROUTE_GUARDED, 0, api_echo },
+};
+
+static const RadApiMount kTestMounts[] = {
+    { sizeof(RadApiMount), "radtest", kTestRoutes, NELEM(kTestRoutes) },
+};
+
+const RadApiMount* rad_arch_api(const RadModelMeta* meta, int* n) {
+    (void)meta;
+    if (n) *n = NELEM(kTestMounts);
+    return kTestMounts;
 }
 #endif
 #else

@@ -61,7 +61,8 @@ void Sink::enable_logprobs(int n) {
     alt_n_.assign(ring_.size(), 0);
 }
 
-bool Sink::push(int32_t token, const TokenLogprobs* lp, int64_t now) {
+bool Sink::push(int32_t token, const TokenLogprobs* lp, const TokenMaskedLogprobs* mlp,
+                int64_t now) {
     const uint64_t h = head_.load(std::memory_order_relaxed);
     const uint64_t t = tail_.load(std::memory_order_acquire);
     if (h - t > mask_) {
@@ -71,7 +72,15 @@ bool Sink::push(int32_t token, const TokenLogprobs* lp, int64_t now) {
         return false;
     }
     const size_t slot = (size_t)(h & mask_);
-    ring_[slot] = SinkToken{ token, lp ? lp->logprob : 0.0f, 0 };
+    ring_[slot] = SinkToken{ token, lp ? lp->logprob : 0.0f, 0,
+                             mlp ? mlp->logprob : 0.0f };
+    /* First-token candidate values are request-wide, not per token; the producer writes them
+     * before the head store publishes the first token. */
+    if (mlp && mlp->n_candidates > 0) {
+        const int n = std::min(mlp->n_candidates, (int)RAD_MAX_SCORED_CANDIDATES);
+        std::copy(mlp->candidate_lp, mlp->candidate_lp + n, masked_candidates_.begin());
+        masked_n_ = n;
+    }
     if (alt_w_ > 0) {
         const int n = lp ? std::min(lp->n_top, alt_w_) : 0;
         for (int j = 0; j < n; ++j)

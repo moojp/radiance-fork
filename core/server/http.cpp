@@ -776,7 +776,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * anthropic-version and anthropic-beta headers of Anthropic's clients, which nothing reads. */
     static const char* const kCorsHeaders =
         "Content-Type, Authorization, X-Api-Key, anthropic-version, anthropic-beta";
-    static const char* const kCorsMethods = "GET, POST, DELETE, OPTIONS";
+    static const char* const kCorsMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 
     /* Whether a request carries the API key: `Authorization: Bearer` (OpenAI; the scheme is
      * case-insensitive, RFC 9110) or `X-Api-Key` (Anthropic, also accepted by llama-server). */
@@ -1099,10 +1099,16 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     for (const auto& sig : router.routes()) {
         const size_t sp = sig.find(' ');
         const std::string method = sig.substr(0, sp), path = sig.substr(sp + 1);
-        if (method == "POST") svr.Post(path, read_and_bridge);
-        else if (method == "PUT") svr.Put(path, read_and_bridge);
-        else if (method == "PATCH") svr.Patch(path, read_and_bridge);
-        else if (method == "DELETE") svr.Delete(path, read_and_bridge);
+        /* The router's `*rest` suffix is its own spelling; httplib's matcher treats a bare `*`
+         * as a regex quantifier and never reaches the router. Spell the rest capture as `.*` for
+         * the body-reading methods the transport leaves to httplib. */
+        std::string pattern = path;
+        if (const size_t star = pattern.find("/*rest"); star != std::string::npos)
+            pattern = "^" + pattern.substr(0, star) + "/.*$";
+        if (method == "POST") svr.Post(pattern, read_and_bridge);
+        else if (method == "PUT") svr.Put(pattern, read_and_bridge);
+        else if (method == "PATCH") svr.Patch(pattern, read_and_bridge);
+        else if (method == "DELETE") svr.Delete(pattern, read_and_bridge);
     }
 
     /* What httplib answers itself (a malformed request, a body over the limit, a body sent to a

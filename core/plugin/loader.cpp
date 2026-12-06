@@ -341,6 +341,9 @@ int Registry::commit_(Staged& s, int order) {
         /* Optional: absent means the model serves no speech route. */
         p.arch_audio_format = dl_fn<const RadAudioFormat* (*)(const RadModelMeta*)>(
             s.handle, "rad_arch_audio_format");
+        /* Optional: absent means the model adds no HTTP mounts. */
+        p.arch_api = dl_fn<const RadApiMount* (*)(const RadModelMeta*, int*)>(
+            s.handle, "rad_arch_api");
         /* Optional: absent means an audio generator's prompt takes a request's texts as given. */
         p.arch_text_prepare = dl_fn<int64_t (*)(int, const char*, char*, int64_t)>(
             s.handle, "rad_arch_text_prepare");

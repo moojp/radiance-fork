@@ -305,6 +305,38 @@ TEST(an_architecture_plugin_may_declare_its_reply_format) {
     CHECK_EQ(m.calls[0].arguments, std::string("{\"n\":3,\"s\":\"x<y\"}"));
 }
 
+/* HTTP routes are another optional architecture export. Absent, the slot stays null; present,
+ * its static table is what the server copies at startup. */
+TEST(an_architecture_plugin_may_declare_http_routes) {
+    Registry r;
+    (void)r.load_dir(arch_dir(), {});
+    const Plugin* a = r.plugin("radtest_arch");
+    REQUIRE(a != nullptr);
+    REQUIRE(a->arch_api != nullptr);
+
+    /* The second plugin in the same directory is the duplicate claim refused by the loader; load
+     * it alone to check that an architecture plugin without the export stays null. */
+    Registry r2;
+    CHECK_OK(r2.load_plugin(arch_dir() + "/radtest_arch2.so", 0));
+    const Plugin* b = r2.plugin("radtest_arch2");
+    REQUIRE(b != nullptr);
+    CHECK(b->arch_api == nullptr);
+    int n = 0;
+    const RadApiMount* mounts = a->arch_api(nullptr, &n);
+    REQUIRE(mounts != nullptr);
+    CHECK_EQ(n, 1);
+    CHECK_EQ(std::string(mounts[0].ns), std::string("radtest"));
+    REQUIRE_EQ(mounts[0].n_routes, 2);
+    const RadApiRoute* routes = mounts[0].routes;
+    REQUIRE(routes != nullptr);
+    CHECK_EQ(std::string(routes[0].method), std::string("GET"));
+    CHECK_EQ(std::string(routes[0].path), std::string("/echo"));
+    CHECK_EQ(routes[0].flags, 0u);
+    CHECK(routes[0].handle != nullptr);
+    CHECK_EQ(std::string(routes[1].method), std::string("POST"));
+    CHECK_EQ(routes[1].flags, (uint32_t)RAD_API_ROUTE_GUARDED);
+}
+
 TEST(every_row_s_op_has_a_schema) {
     Registry r;
     CHECK_OK(load(r));

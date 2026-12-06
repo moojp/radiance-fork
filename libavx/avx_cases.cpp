@@ -945,6 +945,12 @@ std::vector<Case> build_cases() {
     for (int64_t k : { 7, 20 })
         add("sample_logprobs", { HI("M", 5), HI("n_vocab", 517), HI("k", k), HI("vocab_off", 0) });
     add("sample_logprobs", { HI("M", 3), HI("n_vocab", 517), HI("k", 5), HI("vocab_off", 1000) });
+    /* The scored summary over a shard: the chosen token and candidate ids are drawn in the shard,
+     * so both the local-logit path and the merge's NaN split are exercised. */
+    add("sample_masked_logprobs", { HI("M", 5), HI("n_vocab", 517), HI("n_cand", 7),
+                                     HI("vocab_off", 0) });
+    add("sample_masked_logprobs", { HI("M", 3), HI("n_vocab", 517), HI("n_cand", 5),
+                                     HI("vocab_off", 1000) });
     /* sample_merge_topk has no table case: libref cannot describe its packed (id, logit) words
      * (ref_shapes.cpp), so avx_check_hand.cpp builds them. */
     for (const char* op : { "sample_topp", "sample_minp", "sample_typical", "sample_xtc",

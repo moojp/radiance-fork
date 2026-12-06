@@ -45,8 +45,11 @@ const char* finish_reason_oai(Finish f);
 
 struct SinkToken {
     int32_t token = 0;
-    float   logprob = 0.0f;   /* the token's logprob; 0 unless the request asked for logprobs */
+    float   logprob = 0.0f;   /* the token's raw logprob; 0 unless the request asked for it */
     int32_t n_alt = 0;        /* how many alternatives read() wrote for this token */
+    /* The token's logprob under the distribution the sampler drew from (grammar-masked for a
+     * scored generate). 0 unless the request asked for it. */
+    float   masked_logprob = 0.0f;
 };
 
 /* One of a token's most likely alternatives, with its logprob. */
@@ -77,7 +80,8 @@ public:
      * sink_now_ns() reading, is the token's time; negative reads the clock. A step's tokens share
      * one reading: where the clocksource is HPET (the TSC marked unstable) a read is a system call
      * of about a microsecond, a token's whole cost here. */
-    bool push(int32_t token, const TokenLogprobs* lp = nullptr, int64_t now = -1);
+    bool push(int32_t token, const TokenLogprobs* lp = nullptr,
+              const TokenMaskedLogprobs* mlp = nullptr, int64_t now = -1);
 
     /* Terminal and idempotent: the first call wins, so a cancel racing a natural stop does not
      * produce two finish reasons. */
@@ -159,6 +163,12 @@ public:
     void enable_logprobs(int n);
     int  alt_width() const { return alt_w_; }
 
+    /* The scored request's first-token candidate logprobs, in the order the caller named them.
+     * The producer writes them with the first token and the consumer reads them after observing
+     * it; `push` publishes the values through the head store. Only the first token carries any. */
+    const float* masked_candidates() const { return masked_candidates_.data(); }
+    int masked_candidates_n() const { return masked_n_; }
+
     /* The engine's request id, so a dropped connection can reach IScheduler::cancel. */
     uint64_t id = 0;
 
@@ -202,6 +212,10 @@ private:
     std::vector<SinkAlt>  alts_;                 /* [capacity * alt_w_], parallel to ring_ */
     std::vector<int32_t>  alt_n_;                /* [capacity] */
     int                   alt_w_ = 0;
+    /* Pre-sized so the scheduler's push never allocates. */
+    std::vector<float>    masked_candidates_ =
+        std::vector<float>(RAD_MAX_SCORED_CANDIDATES, 0.0f);
+    int                   masked_n_ = 0;
     std::vector<float>    embd_;
 
     std::mutex              m_;
@@ -211,8 +225,9 @@ private:
 
 /* The scheduler's call sites, so core/sched needs no casts. A null sink means nobody is
  * listening (an offline or benchmark request). */
-inline bool sink_push(void* s, int32_t token, const TokenLogprobs* lp = nullptr, int64_t now = -1) {
-    return s ? static_cast<Sink*>(s)->push(token, lp, now) : true;
+inline bool sink_push(void* s, int32_t token, const TokenLogprobs* lp = nullptr,
+                      const TokenMaskedLogprobs* mlp = nullptr, int64_t now = -1) {
+    return s ? static_cast<Sink*>(s)->push(token, lp, mlp, now) : true;
 }
 /* The clock a sink's times are on, for push's `now`. */
 int64_t sink_now_ns();

@@ -8,6 +8,7 @@
 #define RAD_BUILDER_H
 
 #include "rad_abi.h"
+#include "rad_api.h"
 
 #ifdef __cplusplus
 extern "C" {

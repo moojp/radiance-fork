@@ -2243,6 +2243,10 @@ int Engine::step_loop() {
             res.lp        = so.lp.data();
             res.first_row = so.first_row.data();
         }
+        if (!so.mlp.empty()) {
+            res.mlp       = so.mlp.data();
+            res.first_row = so.first_row.data();
+        }
         res.path = so.path.empty() ? nullptr : so.path.data();
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
@@ -3070,6 +3074,18 @@ int Engine::row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at) {
     return s;
 }
 
+/* One sampled row's masked logprobs, filed like row_logprobs. A non-finite row is left at token
+ * -1, and the scheduler fails only that request. */
+int Engine::row_masked_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at) {
+    if (so.mlp.empty()) so.mlp.resize((size_t)so.n_rows);
+    if (at < 0) at = row;
+    if (row < 0 || row >= so.n_rows || at >= so.n_rows) return RAD_E_STATE;
+    TokenMaskedLogprobs& mlp = so.mlp[(size_t)at];
+    const int s = ranks_[0]->sampler.masked_logprobs_for(row, token, &mlp);
+    if (s == RAD_E_INVAL) { mlp = TokenMaskedLogprobs{}; return RAD_OK; }
+    return s;
+}
+
 /* Wait for the sampled ids and build the scheduler's per-sequence arrays. The step path's only
  * host synchronisation: the host needs the tokens to commit and stream them (spec §5.4). */
 int Engine::collect_step(const RadBatch* b, StepOut& so) {
@@ -3078,6 +3094,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.accepted.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 0);
     so.lp.clear();
+    so.mlp.clear();
     so.path.clear();
     if (so.n_rows <= 0) return RAD_OK;
 
@@ -3162,6 +3179,13 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                     RAD_TRY(row_logprobs(so, so.first_row[i] + from, out[j],
                                          so.first_row[i] + j));
                 }
+            /* The scored distribution is read from the same rows, in the same order. */
+            if (e.req && e.req->sp.masked_logprobs)
+                for (int32_t j = 0; j <= acc; ++j) {
+                    const int32_t from = tree && j > 0 ? path[j - 1] : j;
+                    RAD_TRY(row_masked_logprobs(so, so.first_row[i] + from, out[j],
+                                                so.first_row[i] + j));
+                }
             /* Advance the grammar over every emitted token, accepted drafts included, up to the
              * truncated `acc`, so it sees exactly what the client sees. */
             if (e.req)
@@ -3188,6 +3212,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
         so.eos[i]   = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
         if (e.req && e.req->sp.n_probs >= 0)
             RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
+        if (e.req && e.req->sp.masked_logprobs)
+            RAD_TRY(row_masked_logprobs(so, so.first_row[i], so.token[i]));
         /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from
          * its own automaton. */
         if (e.req)

@@ -59,7 +59,9 @@ Server::Server(const Deps& d, const ServerOptions& o)
     odeps_.grammar = deps_.grammar;
     odeps_.mm = deps_.mm;
     odeps_.embed = deps_.embed;
-    if (opt_.docs.enabled) {
+    if (deps_.docs) {
+        odeps_.docs = deps_.docs;
+    } else if (opt_.docs.enabled) {
         docs_ = std::make_unique<DocReader>(opt_.docs);
         odeps_.docs = docs_.get();
         if (docs_->available())
@@ -276,6 +278,98 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_session_release(q); }, true);
     router_.add ("DELETE", "/sessions",
                  [this](const HttpRequest& q) { return handle_session_release(q); }, true);
+
+    /* Plugin-owned routes last: the built-in table above is the server's contract, and a plugin
+     * that names one of its paths does not replace it. */
+    register_plugin_routes();
+}
+
+namespace {
+
+bool valid_plugin_namespace(const char* ns) {
+    if (!ns || !ns[0] || std::string(ns) == "guarded") return false;
+    for (const char* p = ns; *p; ++p)
+        if (*p == '/' || *p == ':' || *p == '*' || *p == '?' || *p == '#' || *p <= ' ')
+            return false;
+    return true;
+}
+
+bool valid_plugin_route_path(const char* path) {
+    if (!path || path[0] != '/') return false;
+    const std::string p(path);
+    if (p.find('?') != std::string::npos || p.find('#') != std::string::npos) return false;
+    size_t i = 0;
+    while (i < p.size()) {
+        while (i < p.size() && p[i] == '/') ++i;
+        size_t j = i;
+        while (j < p.size() && p[j] != '/') ++j;
+        if (j > i) {
+            const std::string seg = p.substr(i, j - i);
+            if (seg == "." || seg == "..") return false;
+        }
+        i = j;
+    }
+    return true;
+}
+
+}  // namespace
+
+void Server::register_plugin_routes() {
+    static const char* const kPrefixes[] = { "/v1/plugins/", "/plugins/" };
+    const std::string model = opt_.model_id.empty() ? "radiance" : opt_.model_id;
+    for (size_t m = 0; m < opt_.api_mounts.size(); ++m) {
+        const RadApiMount& mount = opt_.api_mounts[m];
+        const size_t min_mount = offsetof(RadApiMount, n_routes) + sizeof(mount.n_routes);
+        if (mount.struct_size < min_mount || !valid_plugin_namespace(mount.ns) ||
+            mount.n_routes < 0 || (mount.n_routes > 0 && !mount.routes)) {
+            RAD_WARN("plugin mount #%zu has no valid namespace, routes, or too small a "
+                     "struct_size; not registered", m);
+            continue;
+        }
+        for (int64_t i = 0; i < mount.n_routes; ++i) {
+            const RadApiRoute& route = mount.routes[i];
+            const size_t min_route = offsetof(RadApiRoute, handle) + sizeof(route.handle);
+            if (route.struct_size < min_route || !route.method || !route.method[0] ||
+                !valid_plugin_route_path(route.path) || !route.handle) {
+                RAD_WARN("plugin mount '%s' route #%lld has no method, relative path, handler, or "
+                         "too small a struct_size; not registered", mount.ns, (long long)i);
+                continue;
+            }
+            std::string method(route.method);
+            for (char& c : method)
+                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            if (method != "GET" && method != "POST" && method != "PUT" &&
+                method != "DELETE" && method != "PATCH" && method != "HEAD" &&
+                method != "OPTIONS") {
+                RAD_WARN("plugin route '%s /%s%s' names HTTP method '%s', which this server does "
+                         "not route; not registered", route.method, mount.ns, route.path,
+                         route.method);
+                continue;
+            }
+            const std::string tail = std::string(mount.ns) + "/" + model + route.path;
+            const bool guarded = (route.flags & RAD_API_ROUTE_GUARDED) != 0;
+            const auto add_prefix = [&](const char* prefix) {
+                const std::string path = std::string(prefix) + tail;
+                if (router_.allows(method, path)) {
+                    RAD_WARN("plugin route '%s %s' is already served by this server; not "
+                             "registered", method.c_str(), path.c_str());
+                    return;
+                }
+                router_.add(method, path,
+                            [this, route](const HttpRequest& q) {
+                                return handle_plugin_api(q, route);
+                            },
+                            guarded);
+            };
+            for (const char* prefix : kPrefixes) add_prefix(prefix);
+            if (guarded) {
+                /* Also mount under .../guarded/ so requests forwarded through a fleet front's
+                 * wake-guarded prefix reach the same handler. */
+                add_prefix("/v1/plugins/guarded/");
+                add_prefix("/plugins/guarded/");
+            }
+        }
+    }
 }
 
 /* Workers beyond the admission ceiling. A generation holds its connection's worker for its whole
@@ -2319,7 +2413,13 @@ std::optional<HttpResponse> Server::run_scoring_requests(
     const HttpRequest& req, std::vector<Request>& rqs, const std::vector<std::string>& names,
     bool two_stage, const std::function<void(const std::vector<Generation>&)>& extract) {
     const int n = (int)rqs.size();
-    std::vector<Generation> gens((size_t)n);
+    std::vector<Generation> gens;
+    try {
+        gens.resize((size_t)n);
+    } catch (...) {
+        release(n);
+        throw;
+    }
     for (int i = 0; i < n; ++i) {
         gens[(size_t)i].index = i;
         gens[(size_t)i].prompt_index = i;
@@ -2391,7 +2491,15 @@ std::optional<HttpResponse> Server::run_scoring_requests(
     } else {
         if (auto no = run_range(0, n)) return no;
     }
-    if (extract) extract(gens);
+    try {
+        if (extract) extract(gens);
+    } catch (...) {
+        /* The requests are complete; retire and release them before the caller's unwind so a
+         * failed extract cannot leak admission slots or scheduler-run sinks. */
+        retire(gens);
+        release(n);
+        throw;
+    }
     retire(gens);
     release(n);
     return std::nullopt;
@@ -2409,12 +2517,9 @@ std::optional<HttpResponse> Server::score_prompts(
     const HttpRequest& req, const char* label, const std::vector<std::vector<int32_t>>& prompts,
     const std::vector<std::vector<int32_t>>& candidates, const std::vector<std::string>& names,
     int32_t trunk, const std::shared_ptr<mm::PromptMedia>& media, int64_t input_tokens,
-    std::vector<std::vector<float>>* logits) {
+    std::vector<std::vector<float>>* logits,
+    const std::vector<std::vector<int32_t>>* words) {
     const int n = (int)prompts.size();
-    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone%s admitted%s questions=%d prompt=%lld tok", label, from_peer(req.peer).c_str(),
-             n, (long long)input_tokens);
-
     std::vector<Request> rqs;
     std::vector<std::shared_ptr<TokenScores>> scores;
     rqs.reserve((size_t)n);
@@ -2426,10 +2531,14 @@ std::optional<HttpResponse> Server::score_prompts(
         rq.prompt = prompts[(size_t)i];
         rq.media = media;
         rq.token_scores = ts;
+        if (words && i < (int)words->size()) rq.plugin_words = (*words)[(size_t)i];
         if (i == 0 && n > 1) rq.checkpoint_at = trunk;
         rqs.push_back(std::move(rq));
         scores.push_back(std::move(ts));
     }
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone%s admitted%s questions=%d prompt=%lld tok", label, from_peer(req.peer).c_str(),
+             n, (long long)input_tokens);
     if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/true)) return no;
     logits->clear();
     for (const auto& ts : scores) logits->push_back(ts->logits);

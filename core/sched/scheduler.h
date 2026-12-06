@@ -212,6 +212,10 @@ public:
         /* Logprobs, null on a step where no request asked: entry i's j-th emitted token (its
          * accepted drafts first, then the sampled token) is lp[first_row[i] + j]. */
         const TokenLogprobs* lp = nullptr;
+        /* The drawn-from distribution's logprobs, for requests staged with
+         * SamplingParams::masked_logprobs; entry i's j-th emitted token is
+         * mlp[first_row[i] + j]. Null on a step with none. */
+        const TokenMaskedLogprobs* mlp = nullptr;
         const int32_t*       first_row = nullptr;  /* [n_seq] */
         /* A tree step's accepted nodes, [n_seq][RAD_SCHED_MAX_SPEC]: entry i's t-th accepted
          * draft is draft[path[i][t] - 1]. Null on a chain step, where it is draft[t]. */

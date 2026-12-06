@@ -374,6 +374,7 @@ int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadB
 void        rad_arch_step(struct RadCtx* c, const struct RadBatch* batch);
 int         rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);          /* optional */
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);             /* optional */
+const RadApiMount* rad_arch_api(const RadModelMeta* meta, int* n_mounts);        /* optional */
 ```
 
 `rad_plugin_info` reports `RAD_PLUGIN_ARCH`. The engine picks the plugin whose
@@ -458,6 +459,71 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
   of additions alone is not bound to the container it was written from, so it can serve every
   container of the model with the same architecture id; one that also replaces entries is bound.
+
+### Plugin-owned HTTP routes
+
+The optional `rad_arch_api` returns a static table of `RadApiMount` entries (`abi/rad_api.h`). Each
+mount names a public namespace (one path segment; `guarded` is reserved) and holds `RadApiRoute`
+entries with relative paths (`:name` and `*rest` router captures; leading `/`, no `..`). The server
+copies the tables at startup and mounts each route at:
+
+```text
+/v1/plugins/<namespace>/<model>/<route>
+/plugins/<namespace>/<model>/<route>
+```
+
+`<model>` is the served model name, so plugin requests select their engine in the URL rather than
+in the body. Built-in routes are registered first and always win on collision. A route marked
+`RAD_API_ROUTE_GUARDED` requires an API key or a loopback client naming this host, and is also
+mounted under `/v1/plugins/guarded/...` and `/plugins/guarded/...` so a fleet front can enforce the
+guard before waking a parked model.
+
+Handlers run on the HTTP thread, receive `RadApiRequest` (method, path, body, headers, query,
+captures, `authenticated`, `peer` and socket `raw_peer`), and write the response through
+`RadApiResponse`. Returning a negative `RAD_E_*` turns `last_error` into the standard JSON error
+envelope; to emit a custom error body, set `res->status` and return `RAD_OK`.
+
+`RadApiHost` exposes model metadata, `slot` (`rad_build_slot`, or `-1`), `eos`/`bos`, and
+synchronous host services:
+
+- `tokenize` / `tokenize_media` / `detokenize` / `token_id`: container tokenizer and media marker
+  expansion (two-call length convention);
+- `score`: one or more prompts with candidate token ids and an optional shared `trunk` prefix,
+  delivering raw candidate logits in order;
+- `embed`: pooled embeddings for one or more prompts;
+- `generate`: token sampling (`temperature`, `top_p`, `top_k`, `seed`, `stop`, optional GBNF
+  `grammar`); a negative callback return cancels generation;
+- `generate_scored`: greedy generation under an optional GBNF grammar, reporting each token's
+  grammar-masked logprob and first-token masked logprobs for caller-named candidate ids;
+- `grammar_from_schema`: compile JSON Schema to GBNF (two-call length convention);
+- `read_pdf`: read a PDF through the server's sandboxed `rad-pdf` reader (`documents: true`),
+  delivering PNG bytes and extracted text per page up to `page_pixels` and `max_pages`;
+- `peer_gone` / `last_error`: client-disconnect check and last service failure message.
+
+Prompts carry either `text` (with one `RAD_MEDIA_MARKER` per `RadApiMedia` `data:` URL) or
+pre-tokenized `tokens` (with `media_offsets` when media is attached). Media is supported on one
+prompt per `score`/`embed` call. In a fleet, the front extracts `<model>` from the plugin path,
+rewrites aliases/pools to the canonical model segment, and refuses plugin paths without a model
+segment.
+
+```c
+static int answer(const RadApiHost* host, const RadApiRequest* req, RadApiResponse* res) {
+    const char* body = "{\"answers\":{}}";
+    res->status = 200;
+    return res->write(res->writer, body, strlen(body)) < 0 ? RAD_E_STATE : RAD_OK;
+}
+static const RadApiRoute routes[] = {
+    { sizeof(RadApiRoute), "POST", "/answer", 0, 0, answer },
+};
+static const RadApiMount mounts[] = {
+    { sizeof(RadApiMount), "myfamily", routes, (int64_t)(sizeof routes / sizeof routes[0]) },
+};
+const RadApiMount* rad_arch_api(const RadModelMeta* meta, int* n) {
+    (void)meta;
+    *n = (int)(sizeof mounts / sizeof mounts[0]);
+    return mounts;
+}
+```
 
 ---
 

@@ -401,6 +401,7 @@ REF_OP_DECL(ref_sample_mask);
 REF_OP_DECL(ref_sample_pick);
 REF_OP_DECL(ref_sample_argmax);
 REF_OP_DECL(ref_sample_logprobs);
+REF_OP_DECL(ref_sample_masked_logprobs);
 
 /* ============================== Operand description ==============================
  *

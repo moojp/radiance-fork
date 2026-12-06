@@ -144,7 +144,55 @@ bool json_top_value(const std::string& s, const char* key, size_t* begin, size_t
     return json_top(s, key, false, begin, end);
 }
 
+/* The shape of a plugin route: /v1/plugins/<namespace>/<model>/... (or /plugins/...), with an
+ * optional "guarded" segment after plugins. The returned spans point into the path. */
+struct PluginPath {
+    bool   plugin = false;
+    bool   guarded = false;
+    size_t ns_begin = 0, ns_end = 0;
+    size_t model_begin = 0, model_end = 0;
+};
+
+bool plugin_path_parts(const std::string& p, PluginPath* out) {
+    struct Span { size_t begin, end; };
+    std::vector<Span> segs;
+    for (size_t i = 0; i < p.size();) {
+        while (i < p.size() && p[i] == '/') ++i;
+        const size_t begin = i;
+        while (i < p.size() && p[i] != '/') ++i;
+        if (i > begin) segs.push_back({ begin, i });
+    }
+    auto text = [&](size_t i) { return p.substr(segs[i].begin, segs[i].end - segs[i].begin); };
+    size_t at = 0;
+    if (segs.size() >= 2 && text(0) == "v1" && text(1) == "plugins") at = 2;
+    else if (!segs.empty() && text(0) == "plugins") at = 1;
+    else return false;
+    out->plugin = true;
+    if (at < segs.size() && text(at) == "guarded") { out->guarded = true; ++at; }
+    if (at < segs.size()) {
+        out->ns_begin = segs[at].begin;
+        out->ns_end = segs[at].end;
+        ++at;
+    }
+    if (at < segs.size()) {
+        out->model_begin = segs[at].begin;
+        out->model_end = segs[at].end;
+    }
+    return true;
+}
+
+bool plugin_path(const std::string& p) {
+    PluginPath parts;
+    return plugin_path_parts(p, &parts);
+}
+
 std::string Front::requested_model(const HttpRequest& q) {
+    PluginPath parts;
+    if (plugin_path_parts(q.path, &parts)) {
+        if (parts.model_end > parts.model_begin)
+            return q.path.substr(parts.model_begin, parts.model_end - parts.model_begin);
+        return std::string();
+    }
     auto it = q.query.find("model");
     if (it != q.query.end()) return it->second;
     if (const FormPart* p = q.part("model")) return p->data;
@@ -249,6 +297,27 @@ void Front::install_routes(const Router& model_router) {
          * the engine's registration set, through the same matcher. */
         router_.add(method, path, [this](const HttpRequest& q) { return forward(q); },
                     model_router.guarded(method, path));
+    }
+    /* Model-owned routes under the plugin namespace. A front cannot copy a concrete plugin route
+     * when a model later attaches -- the transport has already registered its table -- so it
+     * reserves the namespace and forwards the path to the model named in it. The shape is
+     * /v1/plugins/<namespace>/<model>/<route> (and /plugins/...); the model's own router holds
+     * the concrete route and its handler. */
+    for (const char* method : { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" }) {
+        /* A guarded plugin route lives under .../guarded/ so the front can refuse a stranger's
+         * wake before the model loads; the concrete model router still sees the full path. */
+        router_.add(method, "/v1/plugins/guarded/*rest",
+                    [this](const HttpRequest& q) { return forward(q); }, true);
+        router_.add(method, "/plugins/guarded/*rest",
+                    [this](const HttpRequest& q) { return forward(q); }, true);
+        router_.add(method, "/v1/plugins/guarded",
+                    [this](const HttpRequest& q) { return forward(q); }, true);
+        router_.add(method, "/plugins/guarded",
+                    [this](const HttpRequest& q) { return forward(q); }, true);
+        router_.add(method, "/v1/plugins/*rest", [this](const HttpRequest& q) { return forward(q); });
+        router_.add(method, "/plugins/*rest", [this](const HttpRequest& q) { return forward(q); });
+        router_.add(method, "/v1/plugins", [this](const HttpRequest& q) { return forward(q); });
+        router_.add(method, "/plugins", [this](const HttpRequest& q) { return forward(q); });
     }
     for (const auto& [p, fn] : own)
         router_.get(p, [this, fn = fn](const HttpRequest& q) { return (this->*fn)(q); });
@@ -775,6 +844,12 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
  * this reads no entry, so a reload that flips the name afterward cannot redecide the request. */
 void Front::serve_as(HttpRequest* q, const std::string& model, const std::string& target,
                      bool via_virtual) const {
+    /* A plugin path names the engine, not an adapter. Rewrite an alias or virtual member to the
+     * canonical model segment the engine mounted its routes under. */
+    PluginPath parts;
+    if (plugin_path_parts(q->path, &parts) && parts.model_end > parts.model_begin &&
+        q->path.compare(parts.model_begin, parts.model_end - parts.model_begin, model) == 0)
+        q->path.replace(parts.model_begin, parts.model_end - parts.model_begin, target);
     const size_t colon = model.find(':');
     const std::string tail = colon == std::string::npos ? std::string() : model.substr(colon + 1);
     if (!via_virtual && colon == std::string::npos) return;
@@ -805,6 +880,9 @@ static bool wants_stream(const HttpRequest& q) {
     return !q.body.empty() && json_top_value(q.body, "stream", &b, &e) &&
            q.body.compare(b, e - b, "true") == 0;
 }
+
+/* The front forwards plugin routes without knowing whether one streams; a top-level `stream`
+ * field in its body is its own protocol, not the SSE shape the built-in paths use. */
 
 std::vector<std::pair<Front::Entry*, std::shared_ptr<void>>> Front::hold_open(bool include_draining_jobs) {
     std::vector<std::pair<Entry*, std::shared_ptr<void>>> held;
@@ -1010,6 +1088,10 @@ HttpResponse Front::forward(HttpRequest q) {
             return refuse(q.path, 400, "invalid_request_error", "query and body name different models");
     } else {
         model = requested_model(q);
+        if (plugin_path(q.path) && model.empty())
+            return refuse(q.path, 400, "invalid_request_error",
+                          "plugin routes name their model in the path: "
+                          "/v1/plugins/<namespace>/<model>/<route>");
     }
     if (model.empty() && names_job) {
         /* The default model is irrelevant to a job id. Polling must never start a cold model. */
@@ -1119,7 +1201,8 @@ HttpResponse Front::forward(HttpRequest q) {
         if (!precheck_route(q, cvec_names, &err)) return HttpResponse::json_body(err.status, err.dump());
     }
     /* A streaming request for a model that is not open gets its event stream at once. */
-    if (keepalive_ms_ > 0 && wants_stream(q) && !open) return forward_waiting(std::move(q), model);
+    if (keepalive_ms_ > 0 && wants_stream(q) && !open && !plugin_path(q.path))
+        return forward_waiting(std::move(q), model);
     bool via_virtual = false;
     const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
                         &via_virtual, q.closed);

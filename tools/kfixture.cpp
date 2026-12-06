@@ -476,6 +476,11 @@ void draw_sample_params(const KfOperand& d, uint64_t seed, int64_t rows, uint8_t
 
         if (greedy) p.flags |= RAD_SP_GREEDY;
         if (top1 || (!greedy && on())) p.flags |= RAD_SP_LOGPROBS;
+        /* Scored generation asks for both the chosen value and the named candidate values; the
+         * sampler ops that predate them ignore the bits. Only the first sampled position carries
+         * the candidate slots; the later rows exercise the SCORED path with NaN candidates. */
+        p.flags |= RAD_SP_SCORED;
+        if (r == 0) p.flags |= RAD_SP_SCORED_CAND;
         std::memcpy(out + (size_t)r * sizeof p, &p, sizeof p);
     }
 }

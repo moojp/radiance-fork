@@ -111,6 +111,8 @@ struct Plugin {
     const RadChatFormat* (*arch_chat_format)(const RadModelMeta*) = nullptr;
     /* Optional (rad_builder.h); null means the model serves no speech route. */
     const RadAudioFormat* (*arch_audio_format)(const RadModelMeta*) = nullptr;
+    /* Optional (rad_api.h); null means the model adds no HTTP mounts. */
+    const RadApiMount* (*arch_api)(const RadModelMeta*, int*) = nullptr;
     /* Optional (rad_builder.h); null means a request's texts go into the audio generator's
      * prompt as given. */
     int64_t (*arch_text_prepare)(int, const char*, char*, int64_t) = nullptr;

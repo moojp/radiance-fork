@@ -18,6 +18,9 @@ static constexpr int GEN_PRIO_ONLY = 100;
 static const RadConstraint cSampleVoc[]      = { C_GE("n_vocab", 1) };
 static const RadConstraint cSampleCand[]     = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
+static const RadConstraint cSampleScored[] = {
+    C_GE("n_vocab", 1), C_GE("n_cand", 1), C_LE("n_cand", RAD_MAX_SCORED_CANDIDATES),
+};
 static const RadConstraint cEncoderNorm[]    = { C_IN("dtype", "f32"), C_GE("n", 1), C_LE("n", 4096) };
 static const RadConstraint cEncoderAttn[]    = {
     C_IN("dtype", "f32"), C_EQ("head_dim", 64), C_EQ("gqa", 1), C_EQ("causal", 1),
@@ -496,6 +499,12 @@ ROW_DEV_NOTUNE("sample_logprobs_f32", "sample_logprobs", "sample",
     "any M and vocabulary, k in [1, 64]",
     "f32 logits, RadSampleParams, f32 out [M, 2 + 2*k]",
     GEN_PRIO_ONLY, cSampleLogprobs, gen_rad_sample_logprobs, nullptr, nullptr, nullptr, gen_shape_sample_logprobs, nullptr),
+
+ROW_DEV_NOTUNE("sample_masked_logprobs_f32", "sample_masked_logprobs", "sample",
+    "the drawn-from row's max, logsumexp, chosen logit and named candidate logits",
+    "any M and vocabulary, n_cand in [1, 64]",
+    "f32 logits, RadSampleParams, i32 candidate ids, i32 token, f32 out [M, 3 + n_cand]",
+    GEN_PRIO_ONLY, cSampleScored, gen_rad_sample_masked_logprobs, nullptr, nullptr, nullptr, gen_shape_sample_masked_logprobs, nullptr),
 
 ROW_DEV_NOTUNE("sample_topp_f32", "sample_topp", "sample",
     "nucleus (top-p) narrowing over a sorted candidate set, in place",

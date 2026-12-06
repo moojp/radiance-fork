@@ -2518,7 +2518,7 @@ TEST(op_vocabulary) {
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
-        "sample_argmax", "sample_merge_topk", "sample_logprobs",
+        "sample_argmax", "sample_merge_topk", "sample_logprobs", "sample_masked_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
@@ -14046,6 +14046,7 @@ std::vector<Geo> geometries() {
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_logprobs", "M", 2, a.i("M", R).i("n_vocab", 64).i("k", 4)),
+        G("sample_masked_logprobs", "M", 2, a.i("M", R).i("n_vocab", 64).i("n_cand", 4)),
         G("ln_mod", "M", 4, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "bf16")),
         G("gate_add", "M", 4, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("timestep_embed", "M", 3, a.i("M", R).i("n", 8).d("scale", 1000.0)

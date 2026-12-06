@@ -1507,7 +1507,7 @@ TEST(sampler_rows_are_drawn_as_requests_every_stage_can_act_on) {
     for (int64_t r = 0; r < R; ++r) {
         const RadSampleParams& p = rows[(size_t)r];
         const int f = p.flags;
-        CHECK_EQ(f & ~0x3F, 0);
+        CHECK_EQ(f & ~0xFF, 0);
         /* A greedy row runs the argmax at temperature 0; a greedy request asking for logprobs is
          * staged at top_k 1 without the flag instead. */
         const bool g = (f & RAD_SP_GREEDY) != 0;
@@ -1578,7 +1578,8 @@ TEST(sampler_rows_are_drawn_as_requests_every_stage_can_act_on) {
 
     /* Row 0 switches every stage on, so a one-row case does work in each. */
     const RadSampleParams& z = rows[0];
-    CHECK_EQ(z.flags, RAD_SP_PENALTY | RAD_SP_MASK | RAD_SP_XTC | RAD_SP_DRY | RAD_SP_LOGPROBS);
+    CHECK_EQ(z.flags, RAD_SP_PENALTY | RAD_SP_MASK | RAD_SP_XTC | RAD_SP_DRY | RAD_SP_LOGPROBS |
+                          RAD_SP_SCORED | RAD_SP_SCORED_CAND);
     CHECK(z.temp > 0.0f && z.temp != 1.0f);
     CHECK(z.top_k >= 20 && z.top_p < 1.0f && z.min_p > 0.0f && z.typical_p < 1.0f);
     CHECK(z.xtc_probability == 1.0f && z.xtc_threshold < 1e-3f);

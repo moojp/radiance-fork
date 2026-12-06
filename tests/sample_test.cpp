@@ -1825,6 +1825,49 @@ std::vector<int32_t> outside_prompt(std::vector<int32_t> head, const std::vector
 
 }  /* namespace */
 
+/* Scored generation reads the distribution the sampler draws from, not the raw one: the grammar
+ * mask removes token 3, so the chosen token 2's logprob and the candidate values are against the
+ * masked row. Candidate 3 is absent from any top-k of the masked row (it is -infinity), which is
+ * why the scored path gathers named ids instead of reusing the raw top-k summary. */
+TEST(masked_logprobs_are_the_grammar_masked_distribution) {
+    SimpleVocab v({ "a", "b", "c", "x", "z" });
+    HostChain ch(5, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= [a-c]+";
+    sp.masked_logprobs = true;
+    sp.masked_candidates = { 3, 1 };
+    Request a = make_req(1, { 4 }, sp);
+    const std::vector<float> lg = { 1.0f, 2.0f, 3.0f, 100.0f, 0.0f };
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 2);
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, 1);
+    CHECK((p[0].flags & RAD_SP_SCORED) != 0);
+    CHECK((p[0].flags & RAD_SP_SCORED_CAND) != 0);
+
+    const double lz = std::log(std::exp(1.0) + std::exp(2.0) + std::exp(3.0));
+    TokenMaskedLogprobs mlp;
+    CHECK_OK(ch.s.masked_logprobs_for(0, t, &mlp));
+    CHECK_EQ(mlp.token, t);
+    CHECK_NEAR(mlp.logprob, 3.0 - lz, 1e-5);
+    REQUIRE_EQ(mlp.n_candidates, 2);
+    CHECK(std::isinf(mlp.candidate_lp[0]) && mlp.candidate_lp[0] < 0.0f);
+    CHECK_NEAR(mlp.candidate_lp[1], 2.0 - lz, 1e-5);
+
+    /* The next emitted position needs only its chosen logprob; the candidate list belongs to the
+     * first step. */
+    CHECK_OK(ch.s.accept_token(1, t));
+    a.output.push_back(t);
+    const int32_t t2 = ch.step1(a, lg);
+    CHECK_EQ(t2, 2);
+    CHECK_OK(ch.s.masked_logprobs_for(0, t2, &mlp));
+    CHECK_EQ(mlp.n_candidates, 0);
+    CHECK_NEAR(mlp.logprob, 3.0 - lz, 1e-5);
+}
+
 /* A token outside the raw summary is recovered from the value it was drawn at. Tokens 0..21 tie at
  * 5, so the summary holds 0..20; the penalties push those to 5/1.25 - 2 = 2 and token 21 to
  * 5/1.25 - 1 = 3, which is chosen, and its raw logit is the candidate value with temperature,

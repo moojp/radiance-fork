@@ -26,6 +26,7 @@
 #include "metrics.h"
 #include "oai.h"
 #include "documents.h"
+#include "rad_api.h"
 #include "sink.h"
 
 #include <atomic>
@@ -59,6 +60,7 @@ struct Deps {
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
+    DocReader*        docs    = nullptr;   /* optional test override; else built from opt_.docs */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
      * function since the server holds no device handle. The same function feeds the live view
@@ -139,6 +141,15 @@ struct Deps {
 
 struct ServerOptions {
     std::string model_id = "radiance";
+    /* The container's metadata, for a plugin's RadApiHost. Owned by the engine, which outlives
+     * the server. Null for tests and tools with no model. */
+    const RadModelMeta* meta = nullptr;
+    /* The architecture plugin's instance slot (rad_build_slot), for a RadApiHost; -1 when there
+     * is none, as in tests. */
+    int32_t plugin_slot = -1;
+    /* Mounts the selected architecture plugin adds (rad_arch_api). They are registered after the
+     * server's own routes, under /v1/plugins/<namespace>/<model>/ (and the /plugins alias). */
+    std::vector<RadApiMount> api_mounts;
     /* An embedding model (rad_declare_pooled) generates nothing: /v1/chat/completions and
      * /v1/completions answer 501 naming /v1/embeddings. */
     bool        embedding_model = false;
@@ -372,6 +383,7 @@ public:
     void note_ready(uint64_t begin_ns);
 
 private:
+    friend struct PluginApiCtx;
     std::string template_default_effort_;
     struct Generation;
     struct TranscriptionJob;   /* speech.cpp */
@@ -386,6 +398,9 @@ private:
     static TimingsOut timings_of(const std::vector<Generation>& gens, int64_t received_ns);
 
     void register_routes();
+    /* Adds the selected architecture plugin's rad_arch_api mounts after the built-ins. */
+    void register_plugin_routes();
+    HttpResponse handle_plugin_api(const HttpRequest& req, const RadApiRoute& route);
 
     /* ------------------------------------------------------------------ server.cpp */
     HttpResponse handle_chat(const HttpRequest& req);
@@ -412,7 +427,19 @@ private:
         const HttpRequest& req, const char* label, const std::vector<std::vector<int32_t>>& prompts,
         const std::vector<std::vector<int32_t>>& candidates, const std::vector<std::string>& names,
         int32_t trunk, const std::shared_ptr<mm::PromptMedia>& media, int64_t input_tokens,
-        std::vector<std::vector<float>>* logits);
+        std::vector<std::vector<float>>* logits,
+        const std::vector<std::vector<int32_t>>* words = nullptr);
+    /* The plugin API's blocking services (rad_api.h): tokenize is in api.cpp, and these three run
+     * the engine on a request's prompts. `err` names the refusal on a negative return. */
+    int plugin_score(const HttpRequest& req, const RadApiScore& run, RadApiScoreFn on, void* user,
+                     std::string* err, int* http_status);
+    int plugin_embed(const HttpRequest& req, const RadApiEmbed& run, RadApiEmbedFn on, void* user,
+                     std::string* err, int* http_status);
+    int plugin_generate(const HttpRequest& req, const RadApiGenerate& run, RadApiTokenFn on,
+                        void* user, std::string* err, int* http_status);
+    int plugin_generate_scored(const HttpRequest& req, const RadApiGenerateScored& run,
+                               RadApiTokenScoreFn on, void* user, std::string* err,
+                               int* http_status);
     HttpResponse handle_apply_template(const HttpRequest& req);
     using ToChat = int (*)(const std::string& body, const OaiLimits& lim, std::string* chat,
                            std::string* extra, ApiError* err);

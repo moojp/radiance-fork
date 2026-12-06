@@ -2718,6 +2718,15 @@ SHAPE_FN(sample_logprobs) {
     return o.f32({ M, 2 + 2 * k }).finish("sample_logprobs", operand, out);
 }
 
+SHAPE_FN(sample_masked_logprobs) {
+    int64_t M = 0, nv = 0;
+    const int64_t nc = G("n_cand");
+    Opd o;
+    if (nc <= 0 || sample_vocab_opd(p, n_p, 0, 0, &M, &nv, o) < 0) return RAD_E_UNSUPPORTED;
+    return o.idx({ M, nc }, nv).idx({ M }, nv).f32({ M, 3 + nc })
+        .finish("sample_masked_logprobs", operand, out);
+}
+
 SHAPE_FN(sample_topk) {
     int64_t M = 0, nv = 0;
     Opd o;

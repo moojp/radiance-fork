@@ -7,6 +7,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
 ## Architecture
 
 - **One front, one engine per resident model:** The HTTP front accepts requests, routes them by `model` (or its `aliases`, or a pool's virtual id), and hands them to the model's `Engine`.
+- **Plugin routes carry the model in the path:** A plugin route is mounted at `/v1/plugins/<namespace>/<model>/<route>` (and `/plugins/...`). The front reads `<model>` from the path, rewrites an alias to the model's canonical segment, and forwards the request; plugin routes do not name the model in the body.
 - **Card ledger (fixed vs. flex memory):**
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.

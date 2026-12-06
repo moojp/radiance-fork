@@ -246,11 +246,19 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     if (vocab_parallel())
         buf_lp_g_ = decl("sampler.logprobs_gathered", RAD_F32, rows,
                          lp_width() * cfg_.world_size, RAD_BUF_PERSIST);
+    /* The masked summary carries the chosen token's local logit and the caller's candidate ids'
+     * local logits beside the normaliser, so it is read back the same way. */
+    buf_score_ids_ = decl("sampler.score_ids", RAD_I32, rows, RAD_MAX_SCORED_CANDIDATES,
+                          RAD_BUF_PERSIST);
+    buf_score_ = decl("sampler.scored", RAD_F32, rows, score_width(), RAD_BUF_PERSIST);
+    if (vocab_parallel())
+        buf_score_g_ = decl("sampler.scored_gathered", RAD_F32, rows,
+                            score_width() * cfg_.world_size, RAD_BUF_PERSIST);
 
     if (!buf_params_ || !buf_params_late_ || !buf_hist_ || !buf_brk_ || !buf_ngram_ ||
         !buf_ngram_wl_ || !buf_mask_ ||
-        !buf_cand_i_ || !buf_cand_v_ || !buf_lp_ ||
-        (vocab_parallel() && (!buf_pairs_ || !buf_gather_ || !buf_lp_g_))) {
+        !buf_cand_i_ || !buf_cand_v_ || !buf_lp_ || !buf_score_ids_ || !buf_score_ ||
+        (vocab_parallel() && (!buf_pairs_ || !buf_gather_ || !buf_lp_g_ || !buf_score_g_))) {
         RAD_ERR("sampler: a staging buffer failed to declare");
         return RAD_E_NOMEM;
     }
@@ -367,6 +375,29 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
         if (!op_lp_gather_) op_logprobs_ = RAD_NULL_HANDLE;
     }
 
+    /* The distribution the sampler draws from, summarised after its in-place stages. It carries a
+     * caller-supplied candidate id list, so its geometry has the list's width as well. */
+    {
+        RadParam p[4] = {
+            RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)nv, 0, nullptr },
+            RadParam{ "n_cand", RAD_P_INT, (long long)RAD_MAX_SCORED_CANDIDATES, 0, nullptr },
+            RadParam{ "vocab_off", RAD_P_INT, (long long)cfg_.vocab_off, 0, nullptr },
+        };
+        op_masked_logprobs_ = rad_decl_op(b, "sample_masked_logprobs", p,
+                                          vocab_parallel() ? 4 : 3, nullptr, 0);
+    }
+    if (vocab_parallel() && op_masked_logprobs_) {
+        RadParam ag[4] = {
+            RadParam{ "world_size", RAD_P_INT, (long long)cfg_.world_size, 0, nullptr },
+            RadParam{ "numel", RAD_P_INT, (long long)(rows * score_width()), 0, nullptr },
+            RadParam{ "dtype", RAD_P_STR, 0, 0, "f32" },
+            RadParam{ "row", RAD_P_INT, (long long)score_width(), 0, nullptr },
+        };
+        op_score_gather_ = rad_decl_op(b, "all_gather", ag, 4, nullptr, 0);
+        if (!op_score_gather_) op_masked_logprobs_ = RAD_NULL_HANDLE;
+    }
+
     RAD_TRY(stage_alloc());
     declared_ = true;
 
@@ -410,20 +441,27 @@ int Sampler::stage_alloc() {
         lp_host_    = (float*)rad_dev_alloc(rows * w * 4, RAD_MEM_HOST_PINNED);
         lp_ci_host_ = (int32_t*)rad_dev_alloc(rows * cfg_.max_candidates * 4, RAD_MEM_HOST_PINNED);
         lp_cv_host_ = (float*)rad_dev_alloc(rows * cfg_.max_candidates * 4, RAD_MEM_HOST_PINNED);
-        if (!lp_host_ || !lp_ci_host_ || !lp_cv_host_) {
+        const int64_t sw = score_width() * (vocab_parallel() ? cfg_.world_size : 1);
+        score_host_ = (float*)rad_dev_alloc(rows * sw * 4, RAD_MEM_HOST_PINNED);
+        if (!lp_host_ || !lp_ci_host_ || !lp_cv_host_ || !score_host_) {
             RAD_ERR("sampler: could not pin %s for the logprobs readback",
-                    humanb(rows * (w + 2 * cfg_.max_candidates) * 4).c_str());
+                    humanb(rows * (w + 2 * cfg_.max_candidates + sw) * 4).c_str());
             stage_free();
             return RAD_E_NOMEM;
         }
     }
+    /* Scored rows upload their candidate ids every scored step; a pageable source would stage a
+     * bounce. */
+    score_id_stage_ = (int32_t*)rad_dev_alloc(
+        rows * (int64_t)RAD_MAX_SCORED_CANDIDATES * 4, RAD_MEM_HOST_PINNED);
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
-        (trav_ && !trav_stage_)) {
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || !score_id_stage_ ||
+        (couple_ && !couple_stage_) || (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
-                               mask_words_ * 8 + 8)).c_str());
+                               mask_words_ * 8 + 8 +
+                               RAD_MAX_SCORED_CANDIDATES * 4)).c_str());
         stage_free();
         return RAD_E_NOMEM;
     }
@@ -446,9 +484,13 @@ void Sampler::stage_free() {
     if (lp_host_)      rad_dev_free(lp_host_,      RAD_MEM_HOST_PINNED);
     if (lp_ci_host_)   rad_dev_free(lp_ci_host_,   RAD_MEM_HOST_PINNED);
     if (lp_cv_host_)   rad_dev_free(lp_cv_host_,   RAD_MEM_HOST_PINNED);
+    if (score_host_)   rad_dev_free(score_host_,   RAD_MEM_HOST_PINNED);
+    if (score_id_stage_) rad_dev_free(score_id_stage_, RAD_MEM_HOST_PINNED);
     lp_host_      = nullptr;
     lp_ci_host_   = nullptr;
     lp_cv_host_   = nullptr;
+    score_host_   = nullptr;
+    score_id_stage_ = nullptr;
     params_stage_ = nullptr;
     greedy_stage_ = nullptr;
     late_stage_   = nullptr;
@@ -544,6 +586,18 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                         " logprobs alternatives may be asked for";
         return RAD_E_INVAL;
     }
+    /* The scored service is greedy by construction: the chosen token has to be the masked row's
+     * argmax for its masked logprob to be the distribution's value at that token. */
+    if (sp.masked_logprobs && !sp.greedy())
+        return refuse("masked logprobs need greedy decoding", RAD_E_INVAL);
+    if ((int64_t)sp.masked_candidates.size() > RAD_MAX_SCORED_CANDIDATES) {
+        if (why) *why = "at most " + std::to_string(RAD_MAX_SCORED_CANDIDATES) +
+                        " masked-logprob candidates may be asked for";
+        return RAD_E_INVAL;
+    }
+    for (int32_t id : sp.masked_candidates)
+        if (id < 0 || (cfg_.n_vocab > 0 && id >= cfg_.n_vocab))
+            return refuse("a masked-logprob candidate is outside the vocabulary", RAD_E_INVAL);
     /* Each breaker is a full-vocabulary scan on the scheduler thread (see kDryMaxBreakers).
      * Refused rather than truncated, which would silently change the output. */
     if (dry_on(sp) && sp.dry_seq_breakers.size() > kDryMaxBreakers) {
@@ -565,6 +619,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
+    if (!missing) missing = need(sp.masked_logprobs, op_masked_logprobs_,
+                                 "sample_masked_logprobs");
     if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
     if (!missing) missing = need(!sp.greedy() || greedy_chain, op_temp_, "sample_temp");
     if (!missing) missing = need(!sp.greedy() || greedy_chain, op_pick_, "sample_pick");
@@ -724,6 +780,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_couple_ = false;
     cur_stage_ = params_stage_;
     lp_rows_.clear();
+    score_rows_.clear();
     /* The evidence snapshot this build owns; build_greedy never touches it. */
     couple_build_.step = step;
     couple_build_.rows = 0;
@@ -970,6 +1027,21 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 else                             p.flags |= RAD_SP_GREEDY;
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
+            /* Scored generation: every emitted position reports its masked logprob, and the
+             * request's first sampled position also gathers the caller's candidate ids. Those are
+             * ids, not columns, so each row carries them for this rank's kernel to select from. */
+            if (sp.masked_logprobs) {
+                int32_t* sid = score_id_stage_ + row * (int64_t)RAD_MAX_SCORED_CANDIDATES;
+                std::fill(sid, sid + RAD_MAX_SCORED_CANDIDATES, -1);
+                p.flags |= RAD_SP_SCORED;
+                const bool first = r->output.empty() && k == 0;
+                if (first && !sp.masked_candidates.empty()) {
+                    std::copy(sp.masked_candidates.begin(), sp.masked_candidates.end(), sid);
+                    p.flags |= RAD_SP_SCORED_CAND;
+                }
+                score_rows_.push_back(ScoreRow{ row, first ? sp.masked_candidates
+                                                           : std::vector<int32_t>{} });
+            }
             if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
@@ -1212,12 +1284,13 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
 
     const RadStream s = rad_stream(c);
 
-    bool any_mask = false, any_greedy = false, any_chain = false;
+    bool any_mask = false, any_greedy = false, any_chain = false, any_scored = false;
     bool any_penalty = false, any_dry = false, any_xtc = false;
     bool any_topp = false, any_minp = false, any_typ = false, any_temp = false;
     for (int64_t i = 0; i < n_seq_; ++i) {
         const DeviceSampleParams& p = cur_stage_[i];
         any_mask    |= (p.flags & RAD_SP_MASK)    != 0;
+        any_scored  |= (p.flags & RAD_SP_SCORED)  != 0;
         any_penalty |= (p.flags & RAD_SP_PENALTY) != 0;
         any_dry     |= (p.flags & RAD_SP_DRY)     != 0;
         if (p.flags & RAD_SP_GREEDY) any_greedy = true;
@@ -1285,6 +1358,9 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (any_mask)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_mask_), mask_stage_,
                                  n_seq_ * mask_words_ * 4, s));
+    if (any_scored)
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_score_ids_), score_id_stage_,
+                                 n_seq_ * (int64_t)RAD_MAX_SCORED_CANDIDATES * 4, s));
     if (any_couple_)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_couple_), couple_stage_,
                                  n_seq_ * (int64_t)sizeof(RadMtpCoupleState), s));
@@ -1302,6 +1378,8 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     const RadOperand o_ci = opd_rows(buf_cand_i_, n_seq_);
     const RadOperand o_cv = opd_rows(buf_cand_v_, n_seq_);
     const RadOperand o_tok = opd_rows(out_tokens, n_seq_);
+    const RadOperand o_score_ids = opd_rows(buf_score_ids_, n_seq_);
+    const RadOperand o_score = opd_rows(buf_score_, n_seq_);
 
     auto issue = [&](rad_op op, std::initializer_list<RadOperand> ops) -> int {
         /* On the stack, not in a vector: this runs for every sampler stage of every step and a
@@ -1312,6 +1390,27 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RadOperand v[16];
         std::memcpy(v, ops.begin(), ops.size() * sizeof(RadOperand));
         return rad_issue(c, op, v, (int)ops.size(), n_seq_);
+    };
+
+    /* The masked summary reads the row after every in-place stage, and the chosen token from the
+     * token plane the argmax or the pick just wrote. A draft pass must not overwrite the rows rank
+     * 0 is about to copy back, so it is gated the same way the raw summary is. */
+    const bool scored = any_scored && cur_stage_ == params_stage_ && op_masked_logprobs_;
+    const auto issue_scored = [&]() -> int {
+        if (!scored) return RAD_OK;
+        RAD_TRY(issue(op_masked_logprobs_, { o_logits, o_params, o_score_ids, o_tok, o_score }));
+        if (vocab_parallel())
+            RAD_TRY(issue(op_score_gather_, { o_score, opd_rows(buf_score_g_, n_seq_) }));
+        return RAD_OK;
+    };
+    const auto read_scored = [&]() -> int {
+        if (!scored || cfg_.rank != 0) return RAD_OK;
+        score_lo_ = 0;
+        score_hi_ = n_seq_;
+        const int64_t w = score_width() * (vocab_parallel() ? cfg_.world_size : 1);
+        const char* src = (const char*)rad_buf_ptr(c, vocab_parallel() ? buf_score_g_ : buf_score_);
+        if (!src || !score_host_) return RAD_E_STATE;
+        return rad_memcpy_async(score_host_, src, n_seq_ * w * 4, s);
     };
 
     /* The logprobs summary reads the raw logits, before any stage writes them in place. Only for
@@ -1350,6 +1449,12 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (any_greedy) {
         if (any_mask) RAD_TRY(issue(op_mask_, { o_logits, o_params, o_mask }));
         RAD_TRY(issue(op_argmax_, { o_logits, o_params, o_tok }));
+        /* The greedy chain ends here: report the masked row the argmax just drew from. */
+        if (!any_chain) {
+            RAD_TRY(issue_scored());
+            RAD_TRY(read_scored());
+            return RAD_OK;
+        }
     }
 
     if (!any_chain) return RAD_OK;
@@ -1413,6 +1518,10 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(rad_memcpy_async(lp_ci_host_ + lp_lo_ * nc, ci + lp_lo_ * nc * 4, n * nc * 4, s));
         RAD_TRY(rad_memcpy_async(lp_cv_host_ + lp_lo_ * nc, cv + lp_lo_ * nc * 4, n * nc * 4, s));
     }
+    /* The scored summary follows the pick (and a coupled verify's replacement token), so the
+     * chosen token's logit is read from the row that produced the token actually emitted. */
+    RAD_TRY(issue_scored());
+    RAD_TRY(read_scored());
     return RAD_OK;
 }
 
@@ -1495,6 +1604,74 @@ int merge_logprob_rows(const float* st, int W, int k, double* log_z, int32_t* id
         vals[j] = top[j].v;
     }
     return n;
+}
+
+int Sampler::masked_logprobs_for(int64_t row, int32_t token,
+                                 TokenMaskedLogprobs* out) const {
+    if (!out || !score_host_ || row < score_lo_ || row >= score_hi_) return RAD_E_STATE;
+    const ScoreRow* sr = nullptr;
+    for (const ScoreRow& x : score_rows_)
+        if (x.row == row) { sr = &x; break; }
+    if (!sr) return RAD_E_STATE;
+
+    const int W = vocab_parallel() ? cfg_.world_size : 1;
+    const int64_t w = score_width();
+    const float* base = score_host_ + row * W * w;
+
+    /* Merge every rank's shard: the global maximum, then each shard's local sum rescaled to it.
+     * A shard with no finite logit contributes nothing (its max is -infinity and its sum 0). */
+    double gmax = -INFINITY;
+    for (int r = 0; r < W; ++r) {
+        const float m = base[r * w];
+        if (std::isfinite(m)) gmax = std::max(gmax, (double)m);
+    }
+    if (!std::isfinite(gmax)) {
+        RAD_WARN("sampler: row %lld has no finite masked logit; its logprobs cannot be computed",
+                 (long long)row);
+        out->token = -1;
+        return RAD_E_INVAL;
+    }
+    double sum = 0.0;
+    for (int r = 0; r < W; ++r) {
+        const double m = (double)base[r * w], z = (double)base[r * w + 1];
+        if (std::isfinite(m) && std::isfinite(z) && z > 0.0)
+            sum += z * std::exp(m - gmax);
+    }
+    if (!(sum > 0.0)) {
+        out->token = -1;
+        return RAD_E_INVAL;
+    }
+    const double log_z = gmax + std::log(sum);
+
+    /* The chosen token's local logit lives on the rank that owns its column; every other rank
+     * wrote NaN. */
+    double chosen = NAN;
+    for (int r = 0; r < W && std::isnan(chosen); ++r) {
+        const float v = base[r * w + 2];
+        if (!std::isnan(v)) chosen = (double)v;
+    }
+    if (!std::isfinite(chosen)) {
+        RAD_WARN("sampler: row %lld sampled token %d, which has no finite masked logit; its "
+                 "logprobs cannot be computed", (long long)row, token);
+        out->token = -1;
+        return RAD_E_INVAL;
+    }
+
+    out->token = token;
+    out->logprob = (float)(chosen - log_z);
+    const int64_t n = (int64_t)sr->ids.size();
+    out->n_candidates = (int32_t)n;
+    for (int64_t j = 0; j < n; ++j) {
+        double v = NAN;
+        for (int r = 0; r < W && std::isnan(v); ++r) {
+            const float x = base[r * w + 3 + j];
+            if (!std::isnan(x)) v = (double)x;
+        }
+        /* -infinity is the grammar's answer for a candidate it forbids, not a missing one: the
+         * owning rank wrote that value. */
+        out->candidate_lp[j] = std::isnan(v) ? -INFINITY : (float)(v - log_z);
+    }
+    return RAD_OK;
 }
 
 int Sampler::logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const {

@@ -865,8 +865,11 @@ struct FakeScheduler : IScheduler {
         uint64_t id = next_id.fetch_add(1);
         void* sink = r.sink;
         const bool embed = r.embed;
+        auto scores = r.token_scores;
         int32_t cap = r.max_tokens;
         const int np = r.sp.n_probs;
+        const bool masked = r.sp.masked_logprobs;
+        const std::vector<int32_t> masked_ids = r.sp.masked_candidates;
         /* Under the lock: over a real socket, submits arrive from several HTTP workers at once. */
         std::lock_guard<std::mutex> lk(mu);
         submitted.push_back(id);
@@ -885,7 +888,8 @@ struct FakeScheduler : IScheduler {
         const int32_t nd = drafts;
         std::vector<float> vec = embedding;
         if (embed_mark_length && !vec.empty()) vec[0] = (float)r.prompt.size();
-        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec] {
+        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec, scores, masked,
+                              masked_ids] {
             sink_admitted(sink);
             sink_prompt_stats(sink, 8, 4);
             if (embed) {
@@ -910,7 +914,19 @@ struct FakeScheduler : IScheduler {
                     lp.top_id[j] = 'x' + j;
                     lp.top_lp[j] = -1.0f - (float)j;
                 }
-                if (!sink_push(sink, (int32_t)(unsigned char)c, np >= 0 ? &lp : nullptr)) return;
+                TokenMaskedLogprobs mlp;
+                if (masked) {
+                    mlp.token = (int32_t)(unsigned char)c;
+                    mlp.logprob = -0.5f * (float)(n + 1);
+                    if (n == 0) {
+                        mlp.n_candidates = (int32_t)masked_ids.size();
+                        for (size_t j = 0; j < masked_ids.size(); ++j)
+                            mlp.candidate_lp[j] = -0.125f * (float)(j + 1);
+                    }
+                }
+                if (!sink_push(sink, (int32_t)(unsigned char)c, np >= 0 ? &lp : nullptr,
+                               masked ? &mlp : nullptr))
+                    return;
                 ++n;
                 if (h && n >= 3) break;
             }
@@ -921,6 +937,11 @@ struct FakeScheduler : IScheduler {
                 }
                 sink_finish(sink, Finish::Length);
                 return;
+            }
+            if (scores) {
+                scores->logits.resize(scores->tokens.size());
+                for (size_t k = 0; k < scores->tokens.size(); ++k)
+                    scores->logits[k] = (float)(scores->tokens[k] % 17) + 0.5f;
             }
             if (fst) { sink_fail(sink, fst, fwhy); return; }
             sink_finish(sink, n >= cap ? Finish::Length : Finish::Stop);

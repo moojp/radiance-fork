@@ -11,6 +11,7 @@
 #define RAD_ABI_LAYOUT_H
 
 #include "rad_abi.h"
+#include "rad_api.h"
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_encoding.h"

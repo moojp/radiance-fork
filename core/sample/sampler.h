@@ -63,6 +63,9 @@
  *   sample_pick        M(range) n_cand    cand_idx, cand_val, params      -> token
  *   sample_merge_topk  M(range) n_cand    gathered, params                -> cand_idx, cand_val
  *   sample_logprobs    M(range) n_vocab k vocab_off?   logits, params     -> stats
+ *   sample_masked_logprobs
+ *                      M(range) n_vocab n_cand vocab_off?
+ *                      logits, params, candidate ids, token -> stats
  *
  * `M` counts sampled positions, not tokens: one per sequence at decode, n_spec+1 per sequence at
  * a verify. `params` is [M] DeviceSampleParams rows. `history` is [M, max_hist] int32 global
@@ -216,8 +219,17 @@ public:
      * logprobs; RAD_E_INVAL with `out->token` = -1 when the numbers are not finite (no finite
      * logit in the row, or none for the token). */
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
+    /* The emitted token's logprob under the distribution the sampler drew from (the grammar-masked
+     * row for a constrained greedy request), and at the first sampled row the masked logprobs of
+     * the request's candidate ids, in SamplingParams::masked_candidates order. That row must have
+     * been staged with SamplingParams::masked_logprobs and `token` is what was sampled there.
+     * Rank 0 only, since it holds the copy. RAD_E_STATE for a row not staged for this; RAD_E_INVAL
+     * with `out->token` = -1 when the row has no finite distribution. */
+    int masked_logprobs_for(int64_t row, int32_t token, TokenMaskedLogprobs* out) const;
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
+    /* Whether `sample_masked_logprobs` resolved; what the scored generate service requires. */
+    bool has_masked_logprobs() const { return op_masked_logprobs_ != RAD_NULL_HANDLE; }
     const SamplerConfig& config() const { return cfg_; }
 
     /* The rows the last build_step or build_greedy staged, as `run` uploads them; lets the
@@ -316,6 +328,8 @@ private:
     bool    trav_        = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
+    rad_op op_masked_logprobs_ = RAD_NULL_HANDLE;   /* the drawn-from distribution's summary */
+    rad_op op_score_gather_    = RAD_NULL_HANDLE;   /* every rank's score row, split vocabulary */
 
     /* Device-side buffers, from the ordinary buffer plan. */
     rad_buf buf_params_  = RAD_NULL_HANDLE;
@@ -333,6 +347,12 @@ private:
     rad_buf buf_pairs_   = RAD_NULL_HANDLE;   /* this rank's candidates as (global id, logit) */
     rad_buf buf_lp_      = RAD_NULL_HANDLE;   /* sample_logprobs' stats, [rows, lp_width()] */
     rad_buf buf_lp_g_    = RAD_NULL_HANDLE;   /* and every rank's side by side */
+    /* Scored generation: the caller's candidate ids and the masked distribution's summary. A score
+     * row is {max, sum(exp(l-max)), chosen token's local logit, candidate local logits}, with NaN
+     * where an id is not in this rank's shard. */
+    rad_buf buf_score_ids_ = RAD_NULL_HANDLE;   /* [rows, RAD_MAX_SCORED_CANDIDATES] i32 */
+    rad_buf buf_score_     = RAD_NULL_HANDLE;   /* [rows, 3 + RAD_MAX_SCORED_CANDIDATES] f32 */
+    rad_buf buf_score_g_   = RAD_NULL_HANDLE;   /* every rank's side by side, split vocabulary */
     rad_buf buf_couple_  = RAD_NULL_HANDLE;   /* [rows, RAD_MTP_COUPLE_STATE_WORDS], flag only */
     RadMtpCoupleState* couple_stage_ = nullptr;   /* pinned, one row per sampled position */
     bool    couple_      = false;   /* --draft-coupling */
@@ -411,12 +431,26 @@ private:
         const DryBreakers* dry = nullptr;        /* lives in seqs_ for the request's lifetime */
     };
     std::vector<LpRow> lp_rows_;
+    /* What one scored row staged: its candidate ids at the first sampled position, empty later.
+     * Copied because the next build reuses the staging plane. */
+    struct ScoreRow {
+        int64_t              row = -1;
+        std::vector<int32_t> ids;
+    };
+    std::vector<ScoreRow> score_rows_;
+
     /* Rank 0's copies, written behind the pick: the summaries ([rows, W * lp_width()], W ranks
      * side by side) and the candidate planes the pick drew from. */
     float*   lp_host_    = nullptr;
     int32_t* lp_ci_host_ = nullptr;
     float*   lp_cv_host_ = nullptr;
     int64_t  lp_lo_ = 0, lp_hi_ = 0;             /* the rows copied, [lo, hi) */
+    /* The scored path's readback, [rows, W * score_width()], W ranks side by side, and the pinned
+     * candidate ids the rows were staged with. */
+    static int64_t score_width() { return 3 + (int64_t)RAD_MAX_SCORED_CANDIDATES; }
+    float*   score_host_ = nullptr;
+    int32_t* score_id_stage_ = nullptr;
+    int64_t  score_lo_ = 0, score_hi_ = 0;       /* the rows copied, [lo, hi) */
     /* A token's raw logit from the value the pick drew it at: temperature, DRY and the penalties
      * undone in reverse order. */
     float raw_logit(const LpRow& L, int32_t token, float v) const;

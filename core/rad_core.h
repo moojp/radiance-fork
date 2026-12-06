@@ -6,6 +6,7 @@
  */
 #pragma once
 #include "rad_internal.h"
+#include "rad_sample.h"
 #include "lora/config.h"
 #include "plugin/options.h"
 
@@ -718,6 +719,19 @@ struct TokenLogprobs {
     float   top_lp[RAD_MAX_LOGPROBS] = {};
 };
 
+/* One emitted token's log-probability under the distribution the sampler actually drew from,
+ * after the in-place stages (penalties, DRY, the n-gram ban, the grammar mask) and before any cut
+ * or temperature. `n_candidates` is nonzero only at the request's first sampled position, where
+ * candidate_lp holds the same distribution's logprob at each of SamplingParams::masked_candidates,
+ * in that order. `token` -1 means the numbers could not be computed; the scheduler fails the
+ * request. */
+struct TokenMaskedLogprobs {
+    int32_t token = -1;
+    float   logprob = 0.0f;
+    int32_t n_candidates = 0;
+    float   candidate_lp[RAD_MAX_SCORED_CANDIDATES] = {};
+};
+
 struct SamplingParams {
     float  temp = 1.0f;
     int    top_k = 0;                /* 0 = the 1024-candidate width */
@@ -742,6 +756,12 @@ struct SamplingParams {
      * many alternatives. Works under speculation: each verified position is its own row, and an
      * accepted draft is the token the target drew there. */
     int    n_probs = -1;
+    /* Report the distribution the sampler drew from, after the in-place stages and before top-k or
+     * temperature, instead of the raw one. The scored generate service asks for this on a greedy
+     * request; `masked_candidates` are extra ids whose masked logprobs are reported at the first
+     * sampled position. Ordinary logprobs leave this false and keep the raw path. */
+    bool   masked_logprobs = false;
+    std::vector<int32_t> masked_candidates;
     uint64_t seed = 0;
     bool   greedy() const { return top_k == 1 || temp <= 0.0f; }
     std::string grammar;             /* GBNF, or "" */

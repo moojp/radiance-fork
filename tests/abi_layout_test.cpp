@@ -8,7 +8,7 @@
  *
  * Checked: a C translation unit (abi_c_test.c, strict C11) lays every struct out as C++ does; every
  * struct's listed fields account for its size, so the list in rad_abi_layout_rows.h is complete; and
- * the layout agrees with the table below, taken at RAD_ABI_VERSION 38 and RAD_FORMAT_VER 2. Under
+ * the layout agrees with the table below, taken at RAD_ABI_VERSION 50 and RAD_FORMAT_VER 2. Under
  * those versions a listed field may not move or change size, an ABI struct may only grow by fields
  * past its old end, and an on-disk struct may not change at all. The table is a snapshot of the
  * headers: nothing else states the layout. When it disagrees the test prints the live table.
@@ -16,6 +16,7 @@
 #include "rad_test.h"
 
 #include "rad_abi.h"
+#include "rad_api.h"
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_encoding.h"
@@ -58,8 +59,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 49 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 49, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 50 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 50, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };

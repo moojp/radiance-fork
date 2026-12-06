@@ -442,6 +442,23 @@ const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& lp, const RadM
     return &copy;
 }
 
+const RadApiMount* rad_tools_api_mounts(const LoadedPlugins& lp, const RadModelMeta& meta,
+                                        int* n_mounts) {
+    if (n_mounts) *n_mounts = 0;
+    const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
+    if (!ap || !ap->arch_api) return nullptr;
+    int n = 0;
+    const RadApiMount* mounts = ap->arch_api(&meta, &n);
+    if (!mounts || n <= 0) return nullptr;
+    if (n > 64) {
+        RAD_ERR("architecture plugin '%s' declares %d HTTP mounts; at most 64 are read",
+                lp.arch_plugin.c_str(), n);
+        return nullptr;
+    }
+    if (n_mounts) *n_mounts = n;
+    return mounts;
+}
+
 WeightSourceFn rad_container_sources(const RadFile& f) {
     return [&f](const std::string& name, const Program&, WeightSource* out) {
         const RadFileEntry* e = f.find(name);

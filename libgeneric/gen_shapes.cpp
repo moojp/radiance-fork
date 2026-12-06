@@ -521,6 +521,14 @@ extern "C" int gen_shape_sample_logprobs(const RadParam* p, int n_p, int operand
     GEN_RET(opd(kF32, M, nv), opd_sample_params(M), opd(kF32, M, 2 + 2 * k));
 }
 
+extern "C" int gen_shape_sample_masked_logprobs(const RadParam* p, int n_p, int operand,
+                                                RadOpdDesc* out) {
+    const int64_t M = PI("M"), nv = PI("n_vocab"), nc = PI("n_cand");
+    if (nc <= 0 || nc > RAD_MAX_SCORED_CANDIDATES) return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(kF32, M, nv), opd_sample_params(M), opd(kI32, M, nc), opd(kI32, M),
+            opd(kF32, M, 3 + nc));
+}
+
 extern "C" int gen_shape_sample_narrow(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), nc = PI("n_cand");
     GEN_RET(opd_idx(M, nc, nc), opd(kF32, M, nc), opd_sample_params(M));

@@ -2175,6 +2175,14 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
         return NS::audio_format(m);                                                            \
     }
 
+/* Optional HTTP mounts: NS::api returns the plugin's static RadApiMount table (rad_api.h), or
+ * null and 0 for a model that adds none. The server copies the table at startup and mounts each
+ * route under /v1/plugins/<namespace>/<model>/. */
+#define RAD_ARCH_API(NS)                                                                       \
+    extern "C" const RadApiMount* rad_arch_api(const RadModelMeta* m, int* n) {                \
+        return NS::api(m, n);                                                                  \
+    }
+
 /* Optional: RAD_ARCH_SERVES_IMPORTS(0) keeps a family's second quantised plugin out of the pick for
  * an imported checkpoint (rad_builder.h, rad_arch_serves_imports). */
 #define RAD_ARCH_SERVES_IMPORTS(V)                                                             \

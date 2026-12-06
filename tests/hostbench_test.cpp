@@ -475,7 +475,7 @@ TEST(perf_sink_push_cost_per_token) {
         const int64_t now = server::sink_now_ns();
         for (int i = 0; i < rounds; ++i) {
             /* Keep the ring near-empty, as a live consumer leaves it: push one, read one. */
-            if (!s2.push(i, nullptr, now)) break;
+            if (!s2.push(i, nullptr, nullptr, now)) break;
             server::SinkToken out[1];
             (void)s2.read(out, 1);
             g_sink += out[0].token;

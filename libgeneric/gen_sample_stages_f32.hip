@@ -36,6 +36,7 @@
 #include "gen_chain.h"
 
 #include <cfloat>
+#include <cmath>
 
 // The params row is the engine's struct, included rather than redeclared: two declarations of one
 // wire format drift silently (a sampler reading `top_p` out of `min_p` still produces text).
@@ -100,7 +101,9 @@ enum {
     SP_MASK    = 1 << 2,
     SP_XTC     = 1 << 3,
     SP_DRY     = 1 << 4,
-    SP_LOGPROBS = 1 << 5
+    SP_LOGPROBS = 1 << 5,
+    SP_SCORED  = 1 << 6,
+    SP_SCORED_CAND = 1 << 7
 };
 
 __device__ __forceinline__ uint64_t splitmix64(uint64_t z) {
@@ -133,6 +136,18 @@ __device__ __forceinline__ unsigned long long wave_max_u64(unsigned long long b)
     o = gen_xor_lane_u64<2>(b);  if (o > b) b = o;
     o = gen_xor_lane_u64<1>(b);  if (o > b) b = o;
     return b;
+}
+
+__device__ __forceinline__ float block_sum(float v, float* lds) {
+    v = gen_wave_sum32(v);
+    __syncthreads();
+    if ((threadIdx.x & (kWave - 1)) == 0) lds[threadIdx.x / kWave] = v;
+    __syncthreads();
+    float s = 0.0f;
+#pragma unroll
+    for (uint32_t w = 0; w < kWaves; ++w) s += lds[w];
+    __syncthreads();
+    return s;
 }
 
 __device__ __forceinline__ float block_max(float v, float* lds) {
@@ -677,6 +692,51 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------- sample_masked_logprobs
+// ref_sample_masked_logprobs: the row after the in-place stages, with the chosen token's local
+// logit and the caller's candidate ids' local logits. `stats` is [M, 3 + n_cand] f32: max, sum of
+// exp(l - max), chosen logit, candidates. NaN marks a value outside this rank's shard; -inf is a
+// real masked value.
+__global__ __launch_bounds__(kThreads) void masked_logprobs_kernel(
+    const float* __restrict__ lg, const SP* __restrict__ sp, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ tok, float* __restrict__ st, uint32_t n_vocab, uint32_t n_cand,
+    uint32_t lg_ld, uint32_t st_ld, int32_t vocab_off) {
+    __shared__ float red[kWaves];
+    const uint32_t m = blockIdx.x;
+    if (sp && !(sp[m].flags & SP_SCORED)) return;
+    const float* __restrict__ row = lg + (size_t)m * lg_ld;
+    float* __restrict__ out = st + (size_t)m * st_ld;
+    const bool want_cand = sp && (sp[m].flags & SP_SCORED_CAND);
+
+    float mx = -INFINITY;
+    for (uint32_t i = threadIdx.x; i < n_vocab; i += kThreads)
+        mx = fmaxf(mx, row[i]);
+    mx = block_max(mx, red);
+
+    float s = 0.0f;
+    if (mx > -INFINITY)
+        for (uint32_t i = threadIdx.x; i < n_vocab; i += kThreads) s += expf(row[i] - mx);
+    s = block_sum(s, red);
+
+    if (threadIdx.x == 0) {
+        out[0] = mx;
+        out[1] = s;
+        const int32_t t = tok[m];
+        const int64_t col = (int64_t)t - vocab_off;
+        out[2] = (t >= 0 && col >= 0 && col < (int64_t)n_vocab) ? row[col] : NAN;
+    }
+
+    for (uint32_t j = threadIdx.x; j < n_cand; j += kThreads) {
+        float v = NAN;
+        if (want_cand) {
+            const int32_t id = ids[(size_t)m * n_cand + j];
+            const int64_t col = (int64_t)id - vocab_off;
+            if (id >= 0 && col >= 0 && col < (int64_t)n_vocab) v = row[col];
+        }
+        out[3 + j] = v;
+    }
+}
+
 // ---------------------------------------------------------------------------- the narrowing stages
 //
 // All four read a fixed-width candidate set in place: index -1 and value -infinity mark a hole, and
@@ -1198,6 +1258,22 @@ static int gen_sample_logprobs_f32(long lg, long params, long stats, int M, int 
                              (uint32_t)st_ld, (int32_t)vocab_off));
 }
 
+static int gen_sample_masked_logprobs_f32(long lg, long params, long ids, long tok, long stats,
+                                          int M, int n_vocab, int n_cand, int lg_ld, int st_ld,
+                                          int vocab_off, long stream) {
+    if (!lg || !stats || !ids || !tok) return GEN_NO(RAD_E_INVAL);
+    if (M <= 0 || n_vocab <= 0 || n_cand <= 0 ||
+        (uint32_t)n_cand > (uint32_t)RAD_MAX_SCORED_CANDIDATES)
+        return GEN_NO(RAD_E_SHAPE);
+    if (!lg_ld) lg_ld = n_vocab;
+    if (!st_ld) st_ld = 3 + n_cand;
+    return stage_rc(gen_emit((RadStream)(uintptr_t)stream, masked_logprobs_kernel,
+                             dim3((uint32_t)M), dim3(kThreads), 0, (const float*)lg,
+                             (const SP*)params, (const int32_t*)ids, (const int32_t*)tok,
+                             (float*)stats, (uint32_t)n_vocab, (uint32_t)n_cand,
+                             (uint32_t)lg_ld, (uint32_t)st_ld, (int32_t)vocab_off));
+}
+
 static int gen_sample_topk_f32(long lg, long params, long cand_idx, long cand_val, long pairs,
                                int M, int n_vocab, int n_cand, int lg_ld, int ci_ld, int cv_ld,
                                int pr_ld, int vocab_off, long stream, bool chain = false) {
@@ -1430,6 +1506,33 @@ extern "C" int gen_rad_sample_logprobs(const RadArgs* a, RadStream s) {
     return gen_sample_logprobs_f32(gen_addr(lg), gen_addr(pr), gen_addr(st), (int)M, (int)nv,
                                    (int)k, (int)ld, (int)st_ld, (int)voff,
                                    (long)(uintptr_t)s);
+}
+
+/* stats [M, 3 + n_cand] f32: max, sum of exp(l - max), chosen token's local logit, candidates. */
+extern "C" int gen_rad_sample_masked_logprobs(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* pr  = gen_opt(a, 1);
+    const RadTensor* ids = gen_opt(a, 2);
+    const RadTensor* tok = gen_opt(a, 3);
+    const RadTensor* st  = gen_opt(a, 4);
+    if (!pr || !ids || !tok || !st) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(params_ok(pr, M));
+    GEN_NEED(dt_i32(ids));
+    GEN_NEED(dt_i32(tok));
+    GEN_NEED(dt_f32(st));
+    const long long nc = gen_geti_or(a, "n_cand", ids->rank >= 2 ? ids->shape[ids->rank - 1] : 0);
+    if (nc <= 0 || nc > (long long)RAD_MAX_SCORED_CANDIDATES) return GEN_NO(RAD_E_SHAPE);
+    long long Mi = 0, Ms = 0;
+    const long long ids_ld = gen_rows_pitch(ids, nc, &Mi);
+    const long long st_ld  = gen_rows_pitch(st, 3 + nc, &Ms);
+    if (ids_ld < 0 || st_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (Mi < M || Ms < M || gen_numel(tok) < M) return GEN_NO(RAD_E_SHAPE);
+    const long long voff = gen_geti_or(a, "vocab_off", 0);
+    return gen_sample_masked_logprobs_f32(gen_addr(lg), gen_addr(pr), gen_addr(ids), gen_addr(tok),
+                                          gen_addr(st), (int)M, (int)nv, (int)nc, (int)ld,
+                                          (int)st_ld, (int)voff, (long)(uintptr_t)s);
 }
 
 /* ------------------------------------------------------------------ top-k */

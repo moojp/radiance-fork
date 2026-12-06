@@ -560,8 +560,10 @@ static inline void h_sampler_rows(Prepared& pr, const Case& c) {
             v[2 * r + 1] = 12 + 8 * (int32_t)(r % 4);
         }
         sp.flags = RAD_SP_PENALTY | RAD_SP_XTC | RAD_SP_DRY | RAD_SP_LOGPROBS |
+                   RAD_SP_SCORED | RAD_SP_SCORED_CAND |
                    (sp.mask_row >= 0 ? RAD_SP_MASK : 0);
-        if (r == M - 1 && M > 1) sp.flags = RAD_SP_GREEDY;
+        if (r == M - 1 && M > 1)
+            sp.flags = RAD_SP_GREEDY | RAD_SP_SCORED | RAD_SP_SCORED_CAND;
         std::memcpy(params->master.data() + (size_t)r * sizeof sp, &sp, sizeof sp);
     }
     if (hist)
