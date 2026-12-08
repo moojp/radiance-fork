@@ -31,11 +31,12 @@ template <uint32_t NTHR>
 __global__ __launch_bounds__(NTHR) void scale_rows_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ sc,
     const uint16_t* __restrict__ ad, uint16_t* __restrict__ y,
-    uint32_t M, uint32_t n, uint32_t x_ld, uint32_t s_ld, uint32_t a_ld, uint32_t y_ld, int sig) {
+    uint32_t M, uint32_t n, uint32_t x_ld, uint32_t s_ld, uint32_t a_ld, uint32_t y_ld, int act) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const float v0 = bf16_to_f32(sc[(size_t)m * s_ld]);
-    const float v  = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+    const float v  = act == 1 ? (1.0f / (1.0f + __expf(-v0)))
+                    : act == 2 ? (v0 > 20.0f ? v0 : log1pf(__expf(v0))) : v0;
     for (uint32_t i = threadIdx.x; i < n; i += NTHR) {
         const uint16_t p = f32_to_bf16(bf16_to_f32(x[(size_t)m * x_ld + i]) * v);
         y[(size_t)m * y_ld + i] =
@@ -61,8 +62,10 @@ extern "C" int halo_rad_scale_rows(const RadArgs* a, RadStream s) {
     /* Read as a name, not via halo_act_code (whose vocabulary is silu/sigmoid, not sigmoid/none), so
      * "none" is distinguishable from a typo. An unknown name is refused. */
     const char* act = halo_gets(a, "act");
-    const int sig = (act && !std::strcmp(act, "sigmoid")) ? 1 : 0;
-    if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return HALO_NO(RAD_E_INVAL);
+    const int ac = (act && !std::strcmp(act, "sigmoid"))   ? 1
+                   : (act && !std::strcmp(act, "softplus")) ? 2 : 0;
+    if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "softplus") &&
+        std::strcmp(act, "none")) return HALO_NO(RAD_E_INVAL);
 
     long long M = 0;
     const long long y_ld = halo_rows_pitch(y, n, &M);
@@ -84,7 +87,7 @@ extern "C" int halo_rad_scale_rows(const RadArgs* a, RadStream s) {
                        (const uint16_t*)x->data, (const uint16_t*)sc->data,
                        ad ? (const uint16_t*)ad->data : nullptr, (uint16_t*)y->data,
                        (uint32_t)M, (uint32_t)n, (uint32_t)x_ld, (uint32_t)(s_ld ? s_ld : 1),
-                       (uint32_t)a_ld, (uint32_t)y_ld, sig);
+                       (uint32_t)a_ld, (uint32_t)y_ld, ac);
     HALO_SR_CHK();
     return RAD_OK;
 }

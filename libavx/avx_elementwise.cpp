@@ -743,15 +743,17 @@ AVX_KERNEL(scale_rows) {
     if (ad && numel(ad) < rows * n) return RAD_E_SHAPE;
     const char* act = p_str(a, "act", "none");
     const bool sig = act && !std::strcmp(act, "sigmoid");
-    if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
+    const bool soft = act && !std::strcmp(act, "softplus");
+    if (act && !sig && !soft && std::strcmp(act, "none")) return RAD_E_INVAL;
 
     const int64_t ss = laststride(sc);
     const size_t tmpb = (size_t)n * sizeof(float) + 64;
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         const float v0 = ldt(sc, r * ss);
-        /* One value per row, so use libm's expf as the oracle does, not the vector polynomial. */
-        const float v = sig ? 1.0f / (1.0f + sc_exp(-v0)) : v0;
+        /* One value per row, so use libm as the oracle does, not the vector polynomial. */
+        const float v = sig ? 1.0f / (1.0f + sc_exp(-v0))
+                      : soft ? (v0 > 20.0f ? v0 : std::log1p(std::exp(v0))) : v0;
         float* sx = scratch_f32((size_t)n);
         float* sy = scratch_f32_b((size_t)n);
         const float* xr = in_row(x, rowoff(x, r, n), n, sx);

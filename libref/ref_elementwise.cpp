@@ -581,13 +581,14 @@ int ref_scale_rows(const RadArgs* a, RadStream) {
     if (ad && numel(ad) < rows * n) return RAD_E_SHAPE;
     const char* act = p_str(a, "act", "none");
     const bool sig = act && !std::strcmp(act, "sigmoid");
-    if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
+    const bool soft = act && !std::strcmp(act, "softplus");
+    if (act && !sig && !soft && std::strcmp(act, "none")) return RAD_E_INVAL;
 
     const int64_t ss = laststride(sc);
     REF_PAR_FOR(rows * n)
     for (int64_t r = 0; r < rows; ++r) {
         const float v0 = ldt(sc, r * ss);
-        const float v  = sig ? act_sigmoid(v0) : v0;
+        const float v  = sig ? act_sigmoid(v0) : soft ? act_softplus(v0, 20.0f) : v0;
         const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
         const int64_t xs = laststride(x), ys = laststride(y);
         const int64_t ab = ad ? rowoff(ad, r, n) : 0;
