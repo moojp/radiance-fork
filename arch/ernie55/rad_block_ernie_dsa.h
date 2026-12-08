@@ -13,6 +13,7 @@
 #ifndef RAD_BLOCK_ERNIE_DSA_H
 #define RAD_BLOCK_ERNIE_DSA_H
 
+#include <vector>
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 
@@ -55,6 +56,7 @@ struct ErnieDsa {
         rad_buf idx_q_raw = 0, idx_qq = 0, idx_qs = 0;
         rad_buf idx_k_raw = 0, idx_k = 0, idx_kq = 0, idx_ks = 0;
         rad_buf idx_gate = 0, scores = 0, slots = 0, length = 0;
+        rad_buf cu_part = 0;   /* a run's sequence bounds, rebased to its first row */
         rad_buf lat_out = 0, v_out = 0, o_mix = 0, part = 0, gate = 0;
         rad_buf q_b_1 = 0, q_abs_1 = 0;
         rad_buf lat_out_1 = 0, v_out_1 = 0, o_mix_1 = 0;
@@ -111,18 +113,40 @@ struct ErnieDsa {
     rad_op op_idx_q_rope = 0, op_idx_qq = 0;
     rad_op op_idx_knorm = 0, op_idx_k_rope = 0, op_idx_kq = 0, op_idx_store = 0;
     rad_op op_idx_gate = 0, op_score = 0, op_select = 0;
+    /* A multi-sequence step longer than the score plane is scored in runs of score_rows rows:
+     * run p is dsa_token_score with row_part p, which also writes the run's rebased bounds
+     * (cu_part) for dsa_token_select. One op a run, as row_part is a declared parameter. */
+    std::vector<rad_op> op_score_runs;
+    rad_op op_select_run = 0;
     rad_op op_absorb = 0, op_attn = 0, op_expand = 0, op_vha = 0, op_act_mul = 0, op_gate_hq = 0;
     rad_op op_vha_partial = 0, op_vha_finish = 0, op_part_ar = 0, op_fill = 0;
     rad_op op_q_rope_1 = 0;
     rad_op op_absorb_1 = 0, op_attn_1 = 0, op_expand_1 = 0, op_act_mul_1 = 0, op_gate_hq_1 = 0;
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
 
-    static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
+    /* The score plane's row cap at this context. It does not follow max_tok. */
+    static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
-        const int64_t per_row = c * (int64_t)sizeof(float);
-        const int64_t max_r = std::max<int64_t>(1, kScoreMaxBytes / std::max<int64_t>(1, per_row));
-        *cols = c;
-        *rows = std::min<int64_t>(g.max_tok, max_r);
+        return std::max<int64_t>(1, kScoreMaxBytes / std::max<int64_t>(1, c * (int64_t)sizeof(float)));
+    }
+    /* The runs a multi-sequence step is scored in, each score_rows rows, for steps up to the real
+     * step bound real_tok; 0 when every step fits the plane. A sizing declare (a smaller max_tok)
+     * passes the real declare's max_tok, so it declares the same run ops with the same row_part. */
+    static int64_t score_runs(const Geom& g, int64_t real_tok) {
+        const int64_t R = std::min<int64_t>(real_tok, plane_rows(g));
+        return g.max_seqs > 1 && real_tok > R ? (real_tok + R - 1) / R : 0;
+    }
+    /* The rows the query operands span at this declare's max_tok: whole runs, so that the last
+     * run's view (rows [p R, p R + R)) stays inside them. */
+    static int64_t score_pad_rows(const Geom& g, int64_t real_tok) {
+        if (!score_runs(g, real_tok)) return g.max_tok;
+        const int64_t R = std::min<int64_t>(real_tok, plane_rows(g));
+        return (g.max_tok + R - 1) / R * R;
+    }
+
+    static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
+        *cols = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
+        *rows = std::min<int64_t>(g.max_tok, plane_rows(g));
     }
 
     static rad_op decl_plain_rope(RadBuilder* b, int64_t max_tok, int64_t head_dim,
@@ -138,7 +162,7 @@ struct ErnieDsa {
         return rad_decl_op(b, "rope", ps, rotary_offset ? 9 : 8, RAD_NOWEIGHTS);
     }
 
-    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
+    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w, int64_t real_tok = 0) {
         if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
@@ -165,13 +189,15 @@ struct ErnieDsa {
         w->kv_mqa = decl_b(b, nm.f("dsa.kv_mqa"), RAD_BF16, { T, kLatent + kRope });
 
         w->idx_q_raw = decl_b(b, nm.f("dsa.idx_q_raw"), RAD_BF16, { T, kHeads * kIdxDim });
-        w->idx_qq = decl_b(b, nm.f("dsa.idx_qq"), RAD_F8E4M3, { T * kHeads, kIdxDim });
-        w->idx_qs = decl_b(b, nm.f("dsa.idx_qs"), RAD_F32, { T * kHeads, 1 });
+        const int64_t TP = score_pad_rows(g, real_tok > 0 ? real_tok : g.max_tok);
+        w->idx_qq = decl_b(b, nm.f("dsa.idx_qq"), RAD_F8E4M3, { TP * kHeads, kIdxDim });
+        w->idx_qs = decl_b(b, nm.f("dsa.idx_qs"), RAD_F32, { TP * kHeads, 1 });
         w->idx_k_raw = decl_b(b, nm.f("dsa.idx_k_raw"), RAD_BF16, { T, kIdxDim });
         w->idx_k = decl_b(b, nm.f("dsa.idx_k"), RAD_BF16, { T, kIdxDim });
         w->idx_kq = decl_b(b, nm.f("dsa.idx_kq"), RAD_F8E4M3, { T, kIdxDim });
         w->idx_ks = decl_b(b, nm.f("dsa.idx_ks"), RAD_F32, { T, 1 });
-        w->idx_gate = decl_b(b, nm.f("dsa.idx_gate"), RAD_F32, { T, kHeads });
+        w->idx_gate = decl_b(b, nm.f("dsa.idx_gate"), RAD_F32, { TP, kHeads });
+        w->cu_part = decl_b(b, nm.f("dsa.cu_part"), RAD_I32, { g.max_seqs + 1 });
         w->scores = decl_b(b, nm.f("dsa.scores"), RAD_F32, { sc_rows, sc_cols });
         w->slots = decl_b(b, nm.f("dsa.slots"), RAD_I32, { T, kMaxSel });
         w->length = decl_b(b, nm.f("dsa.length"), RAD_I32, { T });
@@ -211,7 +237,8 @@ struct ErnieDsa {
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                const char* ckpt_attn, Caches* out_caches, bool calib_gated_out = false) {
+                const char* ckpt_attn, Caches* out_caches, bool calib_gated_out = false,
+                int64_t real_tok = 0) {
         g = geom;
         w = wire;
         layer = l;
@@ -296,7 +323,8 @@ struct ErnieDsa {
         if (!w.in.x || !w.out || !w.q_a_raw || !w.c_q.x || !w.q_b || !w.q_abs ||
             !w.kv_lat_raw || !w.kv_mqa || !w.idx_q_raw ||
             !w.idx_qq || !w.idx_qs || !w.idx_k_raw || !w.idx_k || !w.idx_kq ||
-            !w.idx_ks || !w.idx_gate || !w.scores || !w.slots || !w.length || !w.lat_out ||
+            !w.idx_ks || !w.idx_gate || !w.scores || !w.slots || !w.length || !w.cu_part ||
+            !w.lat_out ||
             !w.v_out || !w.o_mix || !w.gate || !w.gated.x || w.v_out == w.o_mix ||
             ((head_sharded || head_alias) && !w.part) ||
             (head_alias && (!w.q_b_1 || !w.q_abs_1 || !w.lat_out_1 || !w.v_out_1 || !w.o_mix_1)))
@@ -484,6 +512,31 @@ struct ErnieDsa {
         if (!op_idx_q_rope || !op_idx_qq || !op_idx_knorm || !op_idx_k_rope ||
             !op_idx_kq || !op_idx_gate || !op_score || !op_select)
             return RAD_E_INVAL;
+        op_score_runs.clear();
+        op_select_run = 0;
+        if (const int64_t runs = score_runs(g, real_tok > 0 ? real_tok : g.max_tok); runs > 0) {
+            for (int64_t p = 0; p < runs; ++p) {
+                const rad_op h = rw(b,
+                    RAD_OP(b, "dsa_token_score",
+                           RAD_PARAMS(RAD_RANGE("M", 1, score_rows), RAD_INT("n", kIdxDim),
+                                      RAD_INT("heads", kHeads), RAD_INT("window", kWin),
+                                      RAD_INT("block_size", kKvBlock),
+                                      RAD_INT("seqs", g.max_seqs), RAD_STR("dtype", "fp8_e4m3"),
+                                      RAD_INT("row_part", p)),
+                           RAD_NOWEIGHTS),
+                    { w.idx_qq, w.idx_qs, w.idx_gate }, { w.scores, w.cu_part });
+                if (!h) return RAD_E_INVAL;
+                op_score_runs.push_back(h);
+            }
+            op_select_run = rw(b,
+                RAD_OP(b, "dsa_token_select",
+                       RAD_PARAMS(RAD_RANGE("M", 1, score_rows), RAD_INT("topk", kTopk),
+                                  RAD_INT("window", kWin), RAD_INT("block_size", kKvBlock),
+                                  RAD_INT("seqs", g.max_seqs)),
+                       RAD_NOWEIGHTS),
+                { w.scores, w.cu_part }, { w.slots, w.length });
+            if (!op_select_run) return RAD_E_INVAL;
+        }
 
         /* 4. Absorbed MLA + mla_attn_sparse (bf16 softmax_offset sink) + expand + vha_postmix. */
         const char* kvb_nm = nm.f("blk.%d.attn_kv_b.weight", l);
@@ -744,7 +797,8 @@ struct ErnieDsa {
             rad_step_fail(ctx, "ernie_dsa: missing latent/index KV batch or sequence bounds");
             return;
         }
-        if (T > score_rows && S != 1) {
+        if (T > score_rows && S != 1 &&
+            (!op_select_run || (T + score_rows - 1) / score_rows > (int64_t)op_score_runs.size())) {
             rad_step_fail(ctx, "ernie_dsa: multi-sequence step exceeds score plane rows");
             return;
         }
@@ -817,6 +871,31 @@ struct ErnieDsa {
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         brows(w.slots, T),
                         brows(w.length, T));
+        } else if (S != 1) {
+            /* Runs of score_rows rows over the whole step: run p scores step rows [p R, p R + R)
+             * (rows past the step score -inf) into the plane and rebases the sequence bounds to
+             * its first row, so the selection maps each of its rows to its own sequence. */
+            const int64_t R = score_rows, n = (T + R - 1) / R, TP = n * R;
+            for (int64_t p = 0; p < n; ++p) {
+                const int64_t r0 = p * R, rn = std::min(R, T - r0);
+                RAD_ISSUE_N(ctx, op_score_runs[(size_t)p], R,
+                            brows(w.idx_qq, TP * kHeads),
+                            brows(w.idx_qs, TP * kHeads),
+                            brows(w.idx_gate, TP),
+                            kv_cache(caches.index, layer),
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
+                            praw(batch->positions, RAD_I32, TP),
+                            praw(batch->cu_seqlens, RAD_I32, S + 1),
+                            bcol_at(w.scores, 0, score_cols, 0, live_cols, R),
+                            brows(w.cu_part, S + 1));
+                RAD_ISSUE_N(ctx, op_select_run, rn,
+                            bcol_at(w.scores, 0, score_cols, 0, live_cols, rn),
+                            praw2(lb->block_table, RAD_I32, S, lb->block_table_pitch),
+                            praw(batch->positions + r0, RAD_I32, rn),
+                            brows(w.cu_part, S + 1),
+                            brow_slice(w.slots, r0, rn, kMaxSel),
+                            brow_slice(w.length, r0, rn, 1));
+            }
         } else {
             for (int64_t r0 = 0; r0 < T; r0 += score_rows) {
                 const int64_t rn = std::min(score_rows, T - r0);

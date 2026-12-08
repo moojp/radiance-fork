@@ -68,6 +68,9 @@ struct Layer {
 struct Model {
     Names nm{};
     Geom g{};
+    /* The real declare's max_tok, also in a sizing declare: DSA's multi-sequence score runs
+     * follow it, so every sizing declare declares the same graph. */
+    int64_t score_tok = 0;
     std::vector<Layer> layers;
     /* The streams and the step's stream-wide buffers. */
     rad_buf h0 = 0, h1 = 0, x = 0, y = 0, post = 0, comb = 0, final_hidden = 0, logit_input = 0,
@@ -175,7 +178,7 @@ static int block_wires(RadBuilder* b, Model& m) {
     m.fw.in = m.act;
     m.fw.out = m.y;
     RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
-    RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw));
+    RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw, m.score_tok));
     if (!g.attn_zero) {
         RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw));
     }
@@ -343,7 +346,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     }
     const char* ap = nm.ckpt("%s.self_attn", pre);
     if (lay.dsa)
-        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches, m.calib.records(l)));
+        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches, m.calib.records(l), m.score_tok));
     else {
         ErnieHca::Config hcfg = m.hca_cfg;
         hcfg.calib_gated = m.calib.records(l);
@@ -760,6 +763,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.draft_calib = draft_calib_on;
     for (int t = 0; t < ErnieDspark::kTaps; ++t) m.tap_at[t] = tap_at[t];
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
+    {
+        const auto& real = models[rad_build_slot(ctx)];
+        m.score_tok = ctx->shape_probe && real ? real->g.max_tok : g.max_tok;
+    }
     /* A shape probe may pass rank >= world; it then declares rank 0's window. */
     const int ep_rank = g.rank < g.world ? g.rank : 0;
     RAD_ARCH_TRY(ep_split(ep_rank, world, ctx->expert_split, &m.moe_cfg.expert_base,
