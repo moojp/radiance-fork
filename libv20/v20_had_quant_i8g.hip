@@ -1,4 +1,4 @@
-/* v20_had_quant_i8g.hip -- FWHT-128 + per-(row, 128) symmetric int8 activation quantisers
+/* v20_had_quant_i8g.hip -- FWHT-128 + per-(row, 128/256) symmetric int8 activation quantisers
  * (standalone and fused with RMSNorm / gated MLP / gated attention) for Vega 20 (MI60, gfx906).
  *
  * Exported entry points (extern "C"):
@@ -121,6 +121,23 @@ __device__ __forceinline__ void had_quant_group_wave64(
     store_i8x2(qr + grp * kGroup + lane * 2u, pk, q_align2);
 }
 
+/* Rotate 256 elements held across a full wave64 as two independent 128-wide FWHT half-waves
+ * sharing one per-256 scale (IQ8R group=256): half 0 holds cols [0..127], half 1 holds [128..255]. */
+__device__ __forceinline__ void had_quant_group256_wave64(
+    float v[4], uint8_t* __restrict__ qr, float* __restrict__ sr,
+    uint32_t grp256, uint32_t lane, bool q_align4) {
+    const uint32_t half  = (lane >> 5) & 1u;
+    const uint32_t hlane = lane & 31u;
+    v20_fwht128_half32(v, (int)hlane);
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = wave_max(m);
+    const float sc = (m > 0.0f) ? m * (1.0f / kTopI8) : 1.0f;
+    if (lane == 0u) sr[grp256] = sc;
+    const float inv = 1.0f / sc;
+    const uint32_t pk = pack_i8x4_sym(v[0], v[1], v[2], v[3], inv);
+    store_i8x4(qr + grp256 * (2u * kGroup) + half * kGroup + hlane * 4u, pk, q_align4);
+}
+
 /* ================================================================== 1. had_quant_act_i8g */
 
 /* K == 128 (ngrp == 1): 4 wave64s per block, 1 row per wave64. */
@@ -141,13 +158,16 @@ __global__ __launch_bounds__(kThr256) void had_quant_act_i8g_g1_kernel(
     had_quant_group_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
 }
 
-/* K == 256 (ngrp == 2): 4 wave64s per block, 1 row per wave64 (2 half-waves = 2 groups). */
+/* K == 256 (nkb128 == 2): 4 wave64s per block, 1 row per wave64 (2 half-waves). */
+template <uint32_t GROUP>
 __global__ __launch_bounds__(kThr256) void had_quant_act_i8g_g2_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t M, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld, int x_align8, int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t wave  = threadIdx.x / kWave;
-    const uint32_t half  = (threadIdx.x >> 5) & 1u;
-    const uint32_t hlane = threadIdx.x & 31u;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
+    const uint32_t half  = (lane >> 5) & 1u;
+    const uint32_t hlane = lane & 31u;
     const uint32_t row   = blockIdx.x * (kThr256 / kWave) + wave;
     if (row >= M) return;
 
@@ -157,15 +177,20 @@ __global__ __launch_bounds__(kThr256) void had_quant_act_i8g_g2_kernel(
 
     float v[4];
     load_bf16x4(xr + half * kGroup + hlane * 4u, v, x_align8 != 0);
-    had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
+    if constexpr (GROUP == 256u)
+        had_quant_group256_wave64(v, qr, sr, 0u, lane, q_align4 != 0);
+    else
+        had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
 }
 
-/* K >= 384 (ngrp >= 3): 1 block per row, 2 groups per wave64 via half32. */
-template <uint32_t THR>
+/* K >= 384 (nkb128 >= 3, even when GROUP == 256): 1 block per row, 2 half-waves per wave64. */
+template <uint32_t THR, uint32_t GROUP>
 __global__ __launch_bounds__(THR) void had_quant_act_i8g_wide_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t ngrp, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld, int x_align8, int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t row   = blockIdx.x;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
     const uint32_t hwave = threadIdx.x >> 5;
     const uint32_t hlane = threadIdx.x & 31u;
     constexpr uint32_t kHalves = THR >> 5;
@@ -177,7 +202,10 @@ __global__ __launch_bounds__(THR) void had_quant_act_i8g_wide_kernel(
     for (uint32_t g = hwave; g < ngrp; g += kHalves) {
         float v[4];
         load_bf16x4(xr + g * kGroup + hlane * 4u, v, x_align8 != 0);
-        had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
+        if constexpr (GROUP == 256u)
+            had_quant_group256_wave64(v, qr, sr, g >> 1, lane, q_align4 != 0);
+        else
+            had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
     }
 }
 
@@ -185,7 +213,7 @@ __global__ __launch_bounds__(THR) void had_quant_act_i8g_wide_kernel(
 
 /* Note: x, res, and y intentionally omit __restrict__ so aliasing (out_bf16 == x or
  * out_bf16 == res) is strictly well-defined across the pass-1/pass-2 barrier. */
-template <bool WF32, bool RES, uint32_t THR>
+template <bool WF32, bool RES, uint32_t THR, uint32_t GROUP>
 __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
     const uint16_t* x, uint16_t* res, const void* __restrict__ w,
     uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
@@ -279,7 +307,10 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
                     yr[c0 + 2u] = o2; yr[c0 + 3u] = o3;
                 }
                 float v[4] = { bf16_to_f32(o0), bf16_to_f32(o1), bf16_to_f32(o2), bf16_to_f32(o3) };
-                had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
+                if constexpr (GROUP == 256u)
+                    had_quant_group256_wave64(v, qr, sr, g >> 1, tid & (kWave - 1u), q_align4 != 0);
+                else
+                    had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
             }
         }
         return;
@@ -301,24 +332,26 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
 
     const float rs = rsqrtf(block_sum<THR>(ss, lds) / (float)n + eps);
 
-    if (ngrp == 1u) {
-        if ((tid >> 6) == 0u) {
-            const uint32_t lane = tid & (kWave - 1u);
-            const uint32_t c0   = lane * 2u;
-            float v[2];
+    if constexpr (GROUP == 128u) {
+        if (ngrp == 1u) {
+            if ((tid >> 6) == 0u) {
+                const uint32_t lane = tid & (kWave - 1u);
+                const uint32_t c0   = lane * 2u;
+                float v[2];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const uint32_t c  = c0 + (uint32_t)j;
-                const float    gv = WF32 ? ldg_f32((const float*)w + c)
-                                         : bf16_to_f32((uint16_t)ldg_u16((const uint16_t*)w + c));
-                const float    xv = bf16_to_f32(nr[c]);
-                const uint16_t h  = f32_to_bf16(xv * rs * (gv + wadd));
-                if (yr) yr[c] = h;
-                v[j] = bf16_to_f32(h);
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t c  = c0 + (uint32_t)j;
+                    const float    gv = WF32 ? ldg_f32((const float*)w + c)
+                                             : bf16_to_f32((uint16_t)ldg_u16((const uint16_t*)w + c));
+                    const float    xv = bf16_to_f32(nr[c]);
+                    const uint16_t h  = f32_to_bf16(xv * rs * (gv + wadd));
+                    if (yr) yr[c] = h;
+                    v[j] = bf16_to_f32(h);
+                }
+                had_quant_group_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
             }
-            had_quant_group_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
+            return;
         }
-        return;
     }
 
     for (uint32_t g = hwave; g < ngrp; g += kHalves) {
@@ -334,7 +367,10 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
             if (yr) yr[c] = h;
             v[j] = bf16_to_f32(h);
         }
-        had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
+        if constexpr (GROUP == 256u)
+            had_quant_group256_wave64(v, qr, sr, g >> 1, tid & (kWave - 1u), q_align4 != 0);
+        else
+            had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
     }
 }
 
@@ -377,15 +413,17 @@ __global__ __launch_bounds__(kThr256) void gated_had_quant_i8g_g1_kernel(
     had_quant_group_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
 }
 
-template <int ACT>
+template <int ACT, uint32_t GROUP>
 __global__ __launch_bounds__(kThr256) void gated_had_quant_i8g_g2_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
     uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t M, uint32_t n, uint32_t gu_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t wave  = threadIdx.x / kWave;
-    const uint32_t half  = (threadIdx.x >> 5) & 1u;
-    const uint32_t hlane = threadIdx.x & 31u;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
+    const uint32_t half  = (lane >> 5) & 1u;
+    const uint32_t hlane = lane & 31u;
     const uint32_t row   = blockIdx.x * (kThr256 / kWave) + wave;
     if (row >= M) return;
 
@@ -404,16 +442,21 @@ __global__ __launch_bounds__(kThr256) void gated_had_quant_i8g_g2_kernel(
         if (yr) yr[c] = h;
         v[j] = bf16_to_f32(h);
     }
-    had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
+    if constexpr (GROUP == 256u)
+        had_quant_group256_wave64(v, qr, sr, 0u, lane, q_align4 != 0);
+    else
+        had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
 }
 
-template <int ACT, uint32_t THR>
+template <int ACT, uint32_t THR, uint32_t GROUP>
 __global__ __launch_bounds__(THR) void gated_had_quant_i8g_wide_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
     uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t n, uint32_t ngrp, uint32_t gu_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t row   = blockIdx.x;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
     const uint32_t hwave = threadIdx.x >> 5;
     const uint32_t hlane = threadIdx.x & 31u;
     constexpr uint32_t kHalves = THR >> 5;
@@ -434,7 +477,10 @@ __global__ __launch_bounds__(THR) void gated_had_quant_i8g_wide_kernel(
             if (yr) yr[c] = h;
             v[j] = bf16_to_f32(h);
         }
-        had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
+        if constexpr (GROUP == 256u)
+            had_quant_group256_wave64(v, qr, sr, g >> 1, lane, q_align4 != 0);
+        else
+            had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
     }
 }
 
@@ -487,15 +533,17 @@ __global__ __launch_bounds__(kThr256) void gate_had_quant_i8g_g1_kernel(
     had_quant_group_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
 }
 
-template <int ACT>
+template <int ACT, uint32_t GROUP>
 __global__ __launch_bounds__(kThr256) void gate_had_quant_i8g_g2_kernel(
     const uint16_t* __restrict__ g, const uint16_t* x, uint16_t* y,
     uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t M, uint32_t g_ld, uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t wave  = threadIdx.x / kWave;
-    const uint32_t half  = (threadIdx.x >> 5) & 1u;
-    const uint32_t hlane = threadIdx.x & 31u;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
+    const uint32_t half  = (lane >> 5) & 1u;
+    const uint32_t hlane = lane & 31u;
     const uint32_t row   = blockIdx.x * (kThr256 / kWave) + wave;
     if (row >= M) return;
 
@@ -516,16 +564,21 @@ __global__ __launch_bounds__(kThr256) void gate_had_quant_i8g_g2_kernel(
         if (yr) yr[c] = h;
         v[j] = bf16_to_f32(h);
     }
-    had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
+    if constexpr (GROUP == 256u)
+        had_quant_group256_wave64(v, qr, sr, 0u, lane, q_align4 != 0);
+    else
+        had_quant_group_half32(v, qr, sr, half, hlane, q_align4 != 0);
 }
 
-template <int ACT, uint32_t THR>
+template <int ACT, uint32_t THR, uint32_t GROUP>
 __global__ __launch_bounds__(THR) void gate_had_quant_i8g_wide_kernel(
     const uint16_t* __restrict__ g, const uint16_t* x, uint16_t* y,
     uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t ngrp, uint32_t g_ld, uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int q_align4) {
+    static_assert(GROUP == 128u || GROUP == 256u, "GROUP must be 128 or 256");
     const uint32_t row   = blockIdx.x;
+    const uint32_t lane  = threadIdx.x & (kWave - 1u);
     const uint32_t hwave = threadIdx.x >> 5;
     const uint32_t hlane = threadIdx.x & 31u;
     constexpr uint32_t kHalves = THR >> 5;
@@ -548,7 +601,10 @@ __global__ __launch_bounds__(THR) void gate_had_quant_i8g_wide_kernel(
             if (yr) yr[c] = h;
             v[j] = bf16_to_f32(h);
         }
-        had_quant_group_half32(v, qr, sr, grp, hlane, q_align4 != 0);
+        if constexpr (GROUP == 256u)
+            had_quant_group256_wave64(v, qr, sr, grp >> 1, lane, q_align4 != 0);
+        else
+            had_quant_group_half32(v, qr, sr, grp, hlane, q_align4 != 0);
     }
 }
 
@@ -604,11 +660,13 @@ extern "C" int v20_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
     if (K <= 0 || K > 0x7fffffffLL) return V20_NO(RAD_E_SHAPE);
 
     const long long grp = v20_geti_or(a, "group", V20_ACT_GROUP);
-    if (grp != V20_ACT_GROUP || (K % V20_ACT_GROUP) != 0) return V20_NO(RAD_E_SHAPE);
+    if ((grp != V20_ACT_GROUP && grp != 2 * V20_ACT_GROUP) || (K % grp) != 0)
+        return V20_NO(RAD_E_SHAPE);
     const long long nkb = K / V20_ACT_GROUP;
+    const long long nsc = K / grp;
 
     if (q->shape[0] != M || q->shape[1] != K) return V20_NO(RAD_E_SHAPE);
-    if (sc->shape[0] != M || sc->shape[1] != nkb) return V20_NO(RAD_E_SHAPE);
+    if (sc->shape[0] != M || sc->shape[1] != nsc) return V20_NO(RAD_E_SHAPE);
 
     const long long xp = v20_row_pitch(x);
     const long long qp = v20_row_pitch(q);
@@ -621,29 +679,39 @@ extern "C" int v20_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream) {
     const int q_align2 = (v20_aligned(q->data, 2) && ((qp & 1) == 0)) ? 1 : 0;
     hipStream_t st = reinterpret_cast<hipStream_t>(stream);
 
+#define V20_HQ_ACT_LAUNCH(G)                                                                     \
+    do {                                                                                         \
+        if (nkb == 2) {                                                                          \
+            const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);      \
+            hipLaunchKernelGGL((had_quant_act_i8g_g2_kernel<G>), dim3(nb), dim3(kThr256), 0, st, \
+                               (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,    \
+                               (uint32_t)M, (uint32_t)xp, (uint32_t)qp, (uint32_t)sp,            \
+                               x_align8, q_align4);                                              \
+        } else if (nkb < 16) {                                                                   \
+            hipLaunchKernelGGL((had_quant_act_i8g_wide_kernel<kThr256, G>), dim3((uint32_t)M),   \
+                               dim3(kThr256), 0, st, (const uint16_t*)x->data, (uint8_t*)q->data,\
+                               (float*)sc->data, (uint32_t)nkb, (uint32_t)xp, (uint32_t)qp,      \
+                               (uint32_t)sp, x_align8, q_align4);                                \
+        } else {                                                                                 \
+            hipLaunchKernelGGL((had_quant_act_i8g_wide_kernel<kThr512, G>), dim3((uint32_t)M),   \
+                               dim3(kThr512), 0, st, (const uint16_t*)x->data, (uint8_t*)q->data,\
+                               (float*)sc->data, (uint32_t)nkb, (uint32_t)xp, (uint32_t)qp,      \
+                               (uint32_t)sp, x_align8, q_align4);                                \
+        }                                                                                        \
+    } while (0)
+
     if (nkb == 1) {
         const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);
         hipLaunchKernelGGL(had_quant_act_i8g_g1_kernel, dim3(nb), dim3(kThr256), 0, st,
                            (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
                            (uint32_t)M, (uint32_t)xp, (uint32_t)qp, (uint32_t)sp,
                            x_align4, q_align2);
-    } else if (nkb == 2) {
-        const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);
-        hipLaunchKernelGGL(had_quant_act_i8g_g2_kernel, dim3(nb), dim3(kThr256), 0, st,
-                           (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
-                           (uint32_t)M, (uint32_t)xp, (uint32_t)qp, (uint32_t)sp,
-                           x_align8, q_align4);
-    } else if (nkb < 16) {
-        hipLaunchKernelGGL(had_quant_act_i8g_wide_kernel<kThr256>, dim3((uint32_t)M),
-                           dim3(kThr256), 0, st, (const uint16_t*)x->data, (uint8_t*)q->data,
-                           (float*)sc->data, (uint32_t)nkb, (uint32_t)xp, (uint32_t)qp,
-                           (uint32_t)sp, x_align8, q_align4);
+    } else if (grp == 256) {
+        V20_HQ_ACT_LAUNCH(256u);
     } else {
-        hipLaunchKernelGGL(had_quant_act_i8g_wide_kernel<kThr512>, dim3((uint32_t)M),
-                           dim3(kThr512), 0, st, (const uint16_t*)x->data, (uint8_t*)q->data,
-                           (float*)sc->data, (uint32_t)nkb, (uint32_t)xp, (uint32_t)qp,
-                           (uint32_t)sp, x_align8, q_align4);
+        V20_HQ_ACT_LAUNCH(128u);
     }
+#undef V20_HQ_ACT_LAUNCH
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
 
@@ -676,12 +744,14 @@ extern "C" int v20_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
     if (M <= 0 || M > 0x7fffffffLL || n <= 0 || n > 0x7fffffffLL) return V20_NO(RAD_E_SHAPE);
 
     const long long grp = v20_geti_or(a, "group", V20_ACT_GROUP);
-    if (grp != V20_ACT_GROUP || (n % V20_ACT_GROUP) != 0) return V20_NO(RAD_E_SHAPE);
+    if ((grp != V20_ACT_GROUP && grp != 2 * V20_ACT_GROUP) || (n % grp) != 0)
+        return V20_NO(RAD_E_SHAPE);
     const long long nkb = n / V20_ACT_GROUP;
+    const long long nsc = n / grp;
 
     if (v20_numel(w) != n) return V20_NO(RAD_E_SHAPE);
     if (q->shape[0] != M || q->shape[1] != n) return V20_NO(RAD_E_SHAPE);
-    if (sc->shape[0] != M || sc->shape[1] != nkb) return V20_NO(RAD_E_SHAPE);
+    if (sc->shape[0] != M || sc->shape[1] != nsc) return V20_NO(RAD_E_SHAPE);
     if (rs && (rs->shape[0] != M || rs->shape[1] != n)) return V20_NO(RAD_E_SHAPE);
     if (y && (y->shape[0] != M || y->shape[1] != n)) return V20_NO(RAD_E_SHAPE);
 
@@ -701,17 +771,22 @@ extern "C" int v20_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
     const bool  wide = nkb >= 16;
     hipStream_t st = reinterpret_cast<hipStream_t>(stream);
 
-#define V20_RMS_HQ_LAUNCH(WF, RS, T)                                                             \
-    hipLaunchKernelGGL((rmsnorm_had_quant_i8g_kernel<WF, RS, T>), dim3((uint32_t)M), dim3(T), 0, \
-                       st, (const uint16_t*)x->data, rs ? (uint16_t*)rs->data : nullptr,         \
+#define V20_RMS_HQ_LAUNCH(WF, RS, T, G)                                                          \
+    hipLaunchKernelGGL((rmsnorm_had_quant_i8g_kernel<WF, RS, T, G>), dim3((uint32_t)M), dim3(T), \
+                       0, st, (const uint16_t*)x->data, rs ? (uint16_t*)rs->data : nullptr,      \
                        w->data, y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,             \
                        (float*)sc->data, (uint32_t)n, (uint32_t)nkb, eps, wadd,                  \
                        (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,     \
                        q_align4, q_align2)
+#define V20_RMS_HQ_TG(WF, RS, G)                                                                 \
+    do {                                                                                         \
+        if (wide) V20_RMS_HQ_LAUNCH(WF, RS, kThr512, G);                                         \
+        else      V20_RMS_HQ_LAUNCH(WF, RS, kThr256, G);                                         \
+    } while (0)
 #define V20_RMS_HQ_T(WF, RS)                                                                     \
     do {                                                                                         \
-        if (wide) V20_RMS_HQ_LAUNCH(WF, RS, kThr512);                                            \
-        else      V20_RMS_HQ_LAUNCH(WF, RS, kThr256);                                            \
+        if (grp == 256) V20_RMS_HQ_TG(WF, RS, 256u);                                             \
+        else            V20_RMS_HQ_TG(WF, RS, 128u);                                             \
     } while (0)
     if (wf32) {
         if (hasr) V20_RMS_HQ_T(true, true);
@@ -721,6 +796,7 @@ extern "C" int v20_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
         else      V20_RMS_HQ_T(false, false);
     }
 #undef V20_RMS_HQ_T
+#undef V20_RMS_HQ_TG
 #undef V20_RMS_HQ_LAUNCH
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
@@ -747,11 +823,13 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     if (M <= 0 || M > 0x7fffffffLL || n <= 0 || n > 0x7fffffffLL) return V20_NO(RAD_E_SHAPE);
 
     const long long grp = v20_geti_or(a, "group", V20_ACT_GROUP);
-    if (grp != V20_ACT_GROUP || (n % V20_ACT_GROUP) != 0) return V20_NO(RAD_E_SHAPE);
+    if ((grp != V20_ACT_GROUP && grp != 2 * V20_ACT_GROUP) || (n % grp) != 0)
+        return V20_NO(RAD_E_SHAPE);
     const long long nkb = n / V20_ACT_GROUP;
+    const long long nsc = n / grp;
 
     if (gu->shape[1] != 2 * n || q->shape[0] != M) return V20_NO(RAD_E_SHAPE);
-    if (sc->shape[0] != M || sc->shape[1] != nkb) return V20_NO(RAD_E_SHAPE);
+    if (sc->shape[0] != M || sc->shape[1] != nsc) return V20_NO(RAD_E_SHAPE);
     if (y && (y->shape[0] != M || y->shape[1] != n)) return V20_NO(RAD_E_SHAPE);
 
     const long long gp = v20_row_pitch(gu);
@@ -767,6 +845,31 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const int q_align2 = (v20_aligned(q->data, 2) && ((qp & 1) == 0)) ? 1 : 0;
     hipStream_t st = reinterpret_cast<hipStream_t>(stream);
 
+#define V20_GATED_LAUNCH_G(ACT, G)                                                               \
+    do {                                                                                         \
+        if (nkb == 2) {                                                                          \
+            const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);      \
+            hipLaunchKernelGGL((gated_had_quant_i8g_g2_kernel<ACT, G>), dim3(nb), dim3(kThr256), \
+                               0, st, (const uint16_t*)gu->data,                                 \
+                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
+                               (float*)sc->data, (uint32_t)M, (uint32_t)n, (uint32_t)gp,         \
+                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+        } else if (nkb < 16) {                                                                   \
+            hipLaunchKernelGGL((gated_had_quant_i8g_wide_kernel<ACT, kThr256, G>),               \
+                               dim3((uint32_t)M), dim3(kThr256), 0, st,                          \
+                               (const uint16_t*)gu->data, y ? (uint16_t*)y->data : nullptr,      \
+                               (uint8_t*)q->data, (float*)sc->data, (uint32_t)n, (uint32_t)nkb,  \
+                               (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,           \
+                               q_align4);                                                        \
+        } else {                                                                                 \
+            hipLaunchKernelGGL((gated_had_quant_i8g_wide_kernel<ACT, kThr512, G>),               \
+                               dim3((uint32_t)M), dim3(kThr512), 0, st,                          \
+                               (const uint16_t*)gu->data, y ? (uint16_t*)y->data : nullptr,      \
+                               (uint8_t*)q->data, (float*)sc->data, (uint32_t)n, (uint32_t)nkb,  \
+                               (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,           \
+                               q_align4);                                                        \
+        }                                                                                        \
+    } while (0)
 #define V20_GATED_LAUNCH(ACT)                                                                    \
     do {                                                                                         \
         if (nkb == 1) {                                                                          \
@@ -776,32 +879,16 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
                                y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
                                (float*)sc->data, (uint32_t)M, (uint32_t)n, (uint32_t)gp,         \
                                (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align2);              \
-        } else if (nkb == 2) {                                                                   \
-            const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);      \
-            hipLaunchKernelGGL(gated_had_quant_i8g_g2_kernel<ACT>, dim3(nb), dim3(kThr256), 0,   \
-                               st, (const uint16_t*)gu->data,                                    \
-                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
-                               (float*)sc->data, (uint32_t)M, (uint32_t)n, (uint32_t)gp,         \
-                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
-        } else if (nkb < 16) {                                                                   \
-            hipLaunchKernelGGL((gated_had_quant_i8g_wide_kernel<ACT, kThr256>),                  \
-                               dim3((uint32_t)M), dim3(kThr256), 0, st,                          \
-                               (const uint16_t*)gu->data, y ? (uint16_t*)y->data : nullptr,      \
-                               (uint8_t*)q->data, (float*)sc->data, (uint32_t)n, (uint32_t)nkb,  \
-                               (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,           \
-                               q_align4);                                                        \
+        } else if (grp == 256) {                                                                 \
+            V20_GATED_LAUNCH_G(ACT, 256u);                                                       \
         } else {                                                                                 \
-            hipLaunchKernelGGL((gated_had_quant_i8g_wide_kernel<ACT, kThr512>),                  \
-                               dim3((uint32_t)M), dim3(kThr512), 0, st,                          \
-                               (const uint16_t*)gu->data, y ? (uint16_t*)y->data : nullptr,      \
-                               (uint8_t*)q->data, (float*)sc->data, (uint32_t)n, (uint32_t)nkb,  \
-                               (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,           \
-                               q_align4);                                                        \
+            V20_GATED_LAUNCH_G(ACT, 128u);                                                       \
         }                                                                                        \
     } while (0)
     if (mode == 0) V20_GATED_LAUNCH(0);
     else           V20_GATED_LAUNCH(1);
 #undef V20_GATED_LAUNCH
+#undef V20_GATED_LAUNCH_G
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
 
@@ -822,8 +909,8 @@ extern "C" int v20_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
 
     const long long K = v20_geti_or(a, "n", x->rank >= 1 ? x->shape[x->rank - 1] : 0);
     const long long grp = v20_geti_or(a, "group", V20_ACT_GROUP);
-    if (grp != V20_ACT_GROUP) return V20_NO(RAD_E_SHAPE);
-    if (K <= 0 || K > 0x7fffffffLL || (K % V20_ACT_GROUP) != 0) return V20_NO(RAD_E_SHAPE);
+    if (grp != V20_ACT_GROUP && grp != 2 * V20_ACT_GROUP) return V20_NO(RAD_E_SHAPE);
+    if (K <= 0 || K > 0x7fffffffLL || (K % grp) != 0) return V20_NO(RAD_E_SHAPE);
 
     const long long xnel = v20_numel(x);
     if (xnel <= 0 || (xnel % K) != 0) return V20_NO(RAD_E_SHAPE);
@@ -831,14 +918,15 @@ extern "C" int v20_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     if (M <= 0 || M > 0x7fffffffLL) return V20_NO(RAD_E_SHAPE);
 
     const long long nkb = K / V20_ACT_GROUP;
-    if (v20_numel(g) < M * K || v20_numel(q) < M * K || v20_numel(sc) < M * nkb)
+    const long long nsc = K / grp;
+    if (v20_numel(g) < M * K || v20_numel(q) < M * K || v20_numel(sc) < M * nsc)
         return V20_NO(RAD_E_SHAPE);
     if (y && v20_numel(y) < M * K) return V20_NO(RAD_E_SHAPE);
 
     const long long gp = tq_pitch(g, K);
     const long long xp = tq_pitch(x, K);
     const long long qp = tq_pitch(q, K);
-    const long long sp = tq_pitch(sc, nkb);
+    const long long sp = tq_pitch(sc, nsc);
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return V20_NO(RAD_E_STRIDE);
 
@@ -849,6 +937,31 @@ extern "C" int v20_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const int q_align2 = (v20_aligned(q->data, 2) && ((qp & 1) == 0)) ? 1 : 0;
     hipStream_t st = reinterpret_cast<hipStream_t>(stream);
 
+#define V20_GATE_LAUNCH_G(ACT, G)                                                                \
+    do {                                                                                         \
+        if (nkb == 2) {                                                                          \
+            const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);      \
+            hipLaunchKernelGGL((gate_had_quant_i8g_g2_kernel<ACT, G>), dim3(nb), dim3(kThr256),  \
+                               0, st, (const uint16_t*)g->data, (const uint16_t*)x->data,        \
+                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
+                               (float*)sc->data, (uint32_t)M, (uint32_t)gp, (uint32_t)xp,        \
+                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+        } else if (nkb < 16) {                                                                   \
+            hipLaunchKernelGGL((gate_had_quant_i8g_wide_kernel<ACT, kThr256, G>),                \
+                               dim3((uint32_t)M), dim3(kThr256), 0, st,                          \
+                               (const uint16_t*)g->data, (const uint16_t*)x->data,               \
+                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
+                               (float*)sc->data, (uint32_t)nkb, (uint32_t)gp, (uint32_t)xp,      \
+                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+        } else {                                                                                 \
+            hipLaunchKernelGGL((gate_had_quant_i8g_wide_kernel<ACT, kThr512, G>),                \
+                               dim3((uint32_t)M), dim3(kThr512), 0, st,                          \
+                               (const uint16_t*)g->data, (const uint16_t*)x->data,               \
+                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
+                               (float*)sc->data, (uint32_t)nkb, (uint32_t)gp, (uint32_t)xp,      \
+                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+        }                                                                                        \
+    } while (0)
 #define V20_GATE_LAUNCH(ACT)                                                                     \
     do {                                                                                         \
         if (nkb == 1) {                                                                          \
@@ -858,32 +971,16 @@ extern "C" int v20_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
                                y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
                                (float*)sc->data, (uint32_t)M, (uint32_t)gp, (uint32_t)xp,        \
                                (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align2);              \
-        } else if (nkb == 2) {                                                                   \
-            const uint32_t nb = ((uint32_t)M + (kThr256 / kWave) - 1u) / (kThr256 / kWave);      \
-            hipLaunchKernelGGL(gate_had_quant_i8g_g2_kernel<ACT>, dim3(nb), dim3(kThr256), 0,    \
-                               st, (const uint16_t*)g->data, (const uint16_t*)x->data,           \
-                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
-                               (float*)sc->data, (uint32_t)M, (uint32_t)gp, (uint32_t)xp,        \
-                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
-        } else if (nkb < 16) {                                                                   \
-            hipLaunchKernelGGL((gate_had_quant_i8g_wide_kernel<ACT, kThr256>),                   \
-                               dim3((uint32_t)M), dim3(kThr256), 0, st,                          \
-                               (const uint16_t*)g->data, (const uint16_t*)x->data,               \
-                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
-                               (float*)sc->data, (uint32_t)nkb, (uint32_t)gp, (uint32_t)xp,      \
-                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+        } else if (grp == 256) {                                                                 \
+            V20_GATE_LAUNCH_G(ACT, 256u);                                                        \
         } else {                                                                                 \
-            hipLaunchKernelGGL((gate_had_quant_i8g_wide_kernel<ACT, kThr512>),                   \
-                               dim3((uint32_t)M), dim3(kThr512), 0, st,                          \
-                               (const uint16_t*)g->data, (const uint16_t*)x->data,               \
-                               y ? (uint16_t*)y->data : nullptr, (uint8_t*)q->data,              \
-                               (float*)sc->data, (uint32_t)nkb, (uint32_t)gp, (uint32_t)xp,      \
-                               (uint32_t)yp, (uint32_t)qp, (uint32_t)sp, q_align4);              \
+            V20_GATE_LAUNCH_G(ACT, 128u);                                                        \
         }                                                                                        \
     } while (0)
     if (mode == 0)      V20_GATE_LAUNCH(0);
     else if (mode == 1) V20_GATE_LAUNCH(1);
     else                V20_GATE_LAUNCH(2);
 #undef V20_GATE_LAUNCH
+#undef V20_GATE_LAUNCH_G
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }

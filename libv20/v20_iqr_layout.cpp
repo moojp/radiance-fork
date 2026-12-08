@@ -10,6 +10,7 @@
  */
 
 #include "v20_iqr.h"
+#include "rad_planes.h"
 #include "v20_args.h"
 
 #include <algorithm>
@@ -1137,28 +1138,129 @@ extern "C" int v20_rad_unrelayout_iqr_vocab(const RadParam* p, int n_p, int oper
     return v20_rad_unrelayout_iqr(q, 4, il, enc, sel, src, src_bytes, pl, n);
 }
 
-/* ================================================================== plain i8 guard */
+/* ================================================================== plain i8 & IQ8R layout */
+
+static bool i8_float_scale_dt(uint32_t dt) {
+    return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
+}
 
 extern "C" int v20_rad_layout_i8_rowmajor(const RadParam* p, int n_p, int operand,
                                           const RadEncoding* enc, const int* sel,
                                           const RadTensor* pl, int n, RadLayout* out) {
-    (void)out;
-    if (!pl) return RAD_E_INVAL;
-    const long long N = v20_pgeti_or(p, n_p, "N", 0);
-    const long long K = v20_pgeti_or(p, n_p, "K", 0);
-    if (N <= 0 || K <= 0) return RAD_E_SHAPE;
-    if (v20_pgeti_or(p, n_p, "group", 128) != 128) return RAD_E_SHAPE;
-    const long long sk = (K + 127) / 128;
+    if (!enc || !sel || !pl || n <= 0) return RAD_E_INVAL;
+    const long long N   = v20_pgeti_or(p, n_p, "N", 0);
+    const long long K   = v20_pgeti_or(p, n_p, "K", 0);
+    const long long grp = v20_pgeti_or(p, n_p, "group", 128);
+    if (N <= 0 || K <= 0 || (grp != 128 && grp != 256) || (K % grp) != 0)
+        return RAD_E_SHAPE;
+    const long long sk = K / grp;
     if (operand != IL_B && operand != IL_BSCALE) return RAD_E_UNSUPPORTED;
+
     const char* dt = v20_pgets(p, n_p, "dtype");
     const bool rot = dt && std::strcmp(dt, "i8a8h") == 0;
-    if (!enc_affine(enc, RAD_I8, RAD_BF16, 1, 128, RAD_DT_INVALID, rot ? "fwht128" : ""))
+    const char* want_tr = rot ? "fwht128" : "";
+    if (!rad_enc_is(enc, "affine") || std::strncmp(enc->transform, want_tr, RAD_ENC_STR) != 0)
         return RAD_E_DTYPE;
-    if (operand == IL_BSCALE
-            ? !enc_selects(enc, sel, n, "scale") || !enc_dims(pl[0], N, sk)
-            : !enc_selects(enc, sel, n, "codes") || !enc_dims(pl[0], N, K))
-        return RAD_E_SHAPE;
-    return RAD_E_UNSUPPORTED; /* keep container bytes row-major */
+
+    const RadEncPlane* cp = rad_enc_plane(enc, "codes");
+    if (!cp || cp->kind != RAD_PLANE_TILED || cp->dtype != RAD_I8 ||
+        cp->block[0] != 1 || cp->block[1] != 1)
+        return RAD_E_DTYPE;
+
+    if (enc->n_planes == 2) {
+        const RadEncPlane* sp = rad_enc_plane(enc, "scale");
+        if (!sp || sp->kind != RAD_PLANE_TILED || !i8_float_scale_dt(sp->dtype) ||
+            sp->block[0] != 1 || sp->block[1] != grp)
+            return RAD_E_DTYPE;
+        if (operand == IL_B) {
+            if (!enc_selects(enc, sel, n, "codes") || !enc_dims(pl[0], N, K) ||
+                pl[0].dtype != RAD_I8)
+                return RAD_E_SHAPE;
+            return RAD_E_UNSUPPORTED; /* keep row-major i8 [N, K] */
+        }
+        if (!enc_selects(enc, sel, n, "scale") || !enc_dims(pl[0], N, sk) ||
+            pl[0].dtype != sp->dtype)
+            return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED; /* keep row-major single-level scale [N, K/grp] */
+    }
+
+    if (enc->n_planes == 3) {
+        const RadEncPlane* s1 = rad_enc_plane(enc, "scale");
+        const RadEncPlane* s2 = rad_enc_plane(enc, "scale.1");
+        if (!s1 || !s2 ||
+            s1->kind != RAD_PLANE_TILED || s1->dtype != RAD_U8 ||
+            s1->block[0] != 1 || s1->block[1] != grp ||
+            s2->kind != RAD_PLANE_TILED || !i8_float_scale_dt(s2->dtype) ||
+            s2->block[0] != 1 || s2->block[1] != 0)
+            return RAD_E_DTYPE;
+        if (operand == IL_B) {
+            if (!enc_selects(enc, sel, n, "codes") || !enc_dims(pl[0], N, K) ||
+                pl[0].dtype != RAD_I8)
+                return RAD_E_SHAPE;
+            return RAD_E_UNSUPPORTED; /* keep row-major i8 [N, K] */
+        }
+        if (n != 2) return RAD_E_SHAPE;
+        int i_s1 = -1, i_s2 = -1;
+        for (int i = 0; i < 2; ++i) {
+            if (sel[i] < 0 || sel[i] >= enc->n_planes) return RAD_E_INVAL;
+            const char* role = enc->plane[sel[i]].role;
+            if (std::strncmp(role, "scale", RAD_ENC_STR) == 0)        i_s1 = i;
+            else if (std::strncmp(role, "scale.1", RAD_ENC_STR) == 0) i_s2 = i;
+            else return RAD_E_DTYPE;
+        }
+        if (i_s1 < 0 || i_s2 < 0) return RAD_E_DTYPE;
+        if (pl[i_s1].dtype != RAD_U8 || !enc_dims(pl[i_s1], N, sk)) return RAD_E_SHAPE;
+        if (pl[i_s2].dtype != s2->dtype || !enc_dims(pl[i_s2], N, 1)) return RAD_E_SHAPE;
+        if (!out) return RAD_E_INVAL;
+        /* Canonicalize to {scale, scale.1} so lay.dtype is always RAD_U8 regardless of caller order. */
+        const int csel[2] = { sel[i_s1], sel[i_s2] };
+        const RadTensor cpl[2] = { pl[i_s1], pl[i_s2] };
+        return rad_planes_layout(enc, csel, cpl, 2, out);
+    }
+
+    return RAD_E_DTYPE;
+}
+
+static bool i8_iq8r_canon_order(const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                int n, int csel[2], RadTensor cpl[2]) {
+    if (!enc || !sel || !pl || n != 2) return false;
+    int i_s1 = -1, i_s2 = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (sel[i] < 0 || sel[i] >= enc->n_planes) return false;
+        const char* role = enc->plane[sel[i]].role;
+        if (std::strncmp(role, "scale", RAD_ENC_STR) == 0)        i_s1 = i;
+        else if (std::strncmp(role, "scale.1", RAD_ENC_STR) == 0) i_s2 = i;
+    }
+    if (i_s1 < 0 || i_s2 < 0) return false;
+    csel[0] = sel[i_s1]; csel[1] = sel[i_s2];
+    cpl[0]  = pl[i_s1];  cpl[1]  = pl[i_s2];
+    return true;
+}
+
+extern "C" int v20_rad_relayout_i8_rowmajor(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const RadTensor* pl, int n,
+                                            void* dst, int64_t dst_bytes) {
+    RadLayout lay{};
+    const int rc = v20_rad_layout_i8_rowmajor(p, n_p, operand, enc, sel, pl, n, &lay);
+    if (rc != RAD_OK) return rc;
+    int csel[2];
+    RadTensor cpl[2];
+    if (!i8_iq8r_canon_order(enc, sel, pl, n, csel, cpl)) return RAD_E_INVAL;
+    return rad_planes_relayout(enc, csel, cpl, 2, dst, dst_bytes);
+}
+
+extern "C" int v20_rad_unrelayout_i8_rowmajor(const RadParam* p, int n_p, int operand,
+                                              const RadEncoding* enc, const int* sel,
+                                              const void* src, int64_t src_bytes,
+                                              const RadTensor* pl, int n) {
+    RadLayout lay{};
+    const int rc = v20_rad_layout_i8_rowmajor(p, n_p, operand, enc, sel, pl, n, &lay);
+    if (rc != RAD_OK) return rc;
+    int csel[2];
+    RadTensor cpl[2];
+    if (!i8_iq8r_canon_order(enc, sel, pl, n, csel, cpl)) return RAD_E_INVAL;
+    return rad_planes_unrelayout(enc, csel, src, src_bytes, cpl, 2);
 }
 
 /* ================================================================== exported w2a8 hooks */

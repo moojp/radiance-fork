@@ -40,6 +40,8 @@ int v20_rad_layout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, cons
 int v20_rad_relayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 int v20_rad_unrelayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int v20_rad_layout_i8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int v20_rad_relayout_i8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int v20_rad_unrelayout_i8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int v20_rad_layout_w8a8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int v20_rad_layout_logits_i8(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int v20_rad_relayout_logits_i8(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);

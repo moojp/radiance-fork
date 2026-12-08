@@ -94,12 +94,23 @@ static const RadConstraint cAgHost[] = {
 static const RadConstraint cHadQuantI8g[] = {
     C_DIV("n", 128), C_GE("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"), C_GE("M", 1),
 };
+static const RadConstraint cHadQuantI8g256[] = {
+    C_DIV("n", 256), C_GE("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"), C_GE("M", 1),
+};
 static const RadConstraint cArHadQuantI8gP2p[] = {
     C_DIV("n", 128), C_GE("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_P2P, C_GE("M", 1),
 };
 static const RadConstraint cArHadQuantI8gHost[] = {
     C_DIV("n", 128), C_GE("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2), C_GE("M", 1),
+};
+static const RadConstraint cArHadQuantI8g256P2p[] = {
+    C_DIV("n", 256), C_GE("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2), C_P2P, C_GE("M", 1),
+};
+static const RadConstraint cArHadQuantI8g256Host[] = {
+    C_DIV("n", 256), C_GE("n", 256), C_EQ("group", 256), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_GE("M", 1),
 };
 static const RadConstraint cArRmsNormQuantI8P2p[] = {
@@ -121,6 +132,10 @@ static const RadConstraint cArRmsNormHost[] = {
 static const RadConstraint cGemmIqr[] = {
     C_IN("dtype", "i8a8h i8a8"), C_EQ("group", 128), C_DIV("K", 128), C_DIV("N", 16),
     C_GE("M", 1), C_GE("N", 16), C_GE("K", 128),
+};
+static const RadConstraint cGemmI8a8G256[] = {
+    C_IN("dtype", "i8a8h i8a8"), C_EQ("group", 256), C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256),
 };
 static const RadConstraint cGemmIqrGated[] = {
     C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", 128),
@@ -244,12 +259,22 @@ static const RadKernelInfo kKernels[] = {
       v20_rad_layout_iqr, v20_rad_relayout_iqr, nullptr, v20_rad_unrelayout_iqr },
 
     { "v20_gemm_i8a8", "gemm_nt_q", "gemm",
-      "gfx906 wave64 plain row-major i8 GEMM (MTP rotated blk.64 layers)",
+      "gfx906 wave64 plain row-major i8 GEMM (group=128, single-level or two-level IQ8R scales)",
       "dtype=i8a8h/i8a8, group=128, K%128==0, N%16==0",
-      "i8 row-major a, f32 a_scale, plain i8 b, bf16 b_scale -> bf16 y",
+      "i8 row-major a, f32 a_scale, plain i8 b, single-level or joined rad.planes b_scale -> bf16 y",
       RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cGemmIqr), NOTUNE,
       nullptr, nullptr, v20_rad_gemm_i8a8, nullptr,
-      v20_rad_layout_i8_rowmajor, nullptr, nullptr, nullptr },
+      v20_rad_layout_i8_rowmajor, v20_rad_relayout_i8_rowmajor, nullptr,
+      v20_rad_unrelayout_i8_rowmajor },
+
+    { "v20_gemm_i8a8_g256", "gemm_nt_q", "gemm",
+      "gfx906 wave64 plain row-major i8 & IQ8R GEMM (group=256, single-level or two-level u8+float scales)",
+      "dtype=i8a8h/i8a8, group=256, K%256==0, N>=1",
+      "i8 row-major a, f32 a_scale, plain i8 b, single-level or joined rad.planes b_scale -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cGemmI8a8G256), NOTUNE,
+      nullptr, nullptr, v20_rad_gemm_i8a8, nullptr,
+      v20_rad_layout_i8_rowmajor, v20_rad_relayout_i8_rowmajor, nullptr,
+      v20_rad_unrelayout_i8_rowmajor },
 
     { "v20_gemm_w2a8", "gemm_nt_q", "gemm",
       "gfx906 wave64 asymmetric u2 w2a8 GEMM (MTP U2 draft head)",
@@ -302,10 +327,22 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g), NOTUNE,
       nullptr, nullptr, v20_rad_had_quant_act_i8g, nullptr, nullptr, nullptr, nullptr },
 
+    { "v20_had_quant_act_i8g_g256", "had_quant_act_i8g", "quant",
+      "wave64 FWHT-128 rotated per-256-group symmetric i8 quantiser (IQ8R)",
+      "bf16, group=256, n%256==0", "bf16 x -> i8 row-major q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g256), NOTUNE,
+      nullptr, nullptr, v20_rad_had_quant_act_i8g, nullptr, nullptr, nullptr, nullptr },
+
     { "v20_rmsnorm_had_quant_i8g", "rmsnorm_had_quant_i8g", "quant",
       "wave64 fused [residual add +] RMSNorm + FWHT-128 per-group i8 quant",
       "bf16, group=128, n%128==0", "bf16 in -> i8 row-major q + f32 scale + opt out_bf16",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g), NOTUNE,
+      nullptr, nullptr, v20_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_rmsnorm_had_quant_i8g_g256", "rmsnorm_had_quant_i8g", "quant",
+      "wave64 fused [residual add +] RMSNorm + FWHT-128 per-256-group i8 quant (IQ8R)",
+      "bf16, group=256, n%256==0", "bf16 in -> i8 row-major q + f32 scale + opt out_bf16",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g256), NOTUNE,
       nullptr, nullptr, v20_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
 
     { "v20_gated_had_quant_i8g", "gated_had_quant_i8g", "quant",
@@ -314,10 +351,22 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g), NOTUNE,
       nullptr, nullptr, v20_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
 
+    { "v20_gated_had_quant_i8g_g256", "gated_had_quant_i8g", "quant",
+      "wave64 fused silu/sigmoid gate*up + FWHT-128 per-256-group i8 quant (IQ8R)",
+      "bf16, group=256, n%256==0", "bf16 gate_up -> i8 row-major q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g256), NOTUNE,
+      nullptr, nullptr, v20_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+
     { "v20_gate_had_quant_i8g", "gate_had_quant_i8g", "quant",
       "wave64 fused act(gate)*x + FWHT-128 per-group i8 quant (in-place safe)",
       "bf16, group=128, n%128==0", "bf16 gate, x -> i8 row-major q + f32 scale",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g), NOTUNE,
+      nullptr, nullptr, v20_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_gate_had_quant_i8g_g256", "gate_had_quant_i8g", "quant",
+      "wave64 fused act(gate)*x + FWHT-128 per-256-group i8 quant (IQ8R, in-place safe)",
+      "bf16, group=256, n%256==0", "bf16 gate, x -> i8 row-major q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cHadQuantI8g256), NOTUNE,
       nullptr, nullptr, v20_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
 
     /* --- Gated DeltaNet (GDN) --- */
@@ -411,6 +460,20 @@ static const RadKernelInfo kKernels[] = {
       "TP2 exact host-mailbox all-reduce + [residual add +] RMSNorm + FWHT-128 i8g quant",
       "world_size=2, group=128, n%128==0", "bf16 x inout -> i8 q + f32 scale",
       RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cArHadQuantI8gHost), NOTUNE,
+      v20_ar_ln_host_init, v20_ar_fini, v20_rad_ar_rmsnorm_had_quant_i8g,
+      nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_ar_rmsnorm_had_quant_i8g_g256", "ar_rmsnorm_had_quant_i8g", "ar",
+      "TP2 exact P2P all-reduce + [residual add +] RMSNorm + FWHT-128 per-256-group i8g quant (IQ8R)",
+      "world_size=2, device.p2p=1, group=256, n%256==0", "bf16 x inout -> i8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cArHadQuantI8g256P2p), NOTUNE,
+      v20_ar_ln_init, v20_ar_fini, v20_rad_ar_rmsnorm_had_quant_i8g,
+      nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_ar_rmsnorm_had_quant_i8g_g256_host", "ar_rmsnorm_had_quant_i8g", "ar",
+      "TP2 exact host-mailbox all-reduce + [residual add +] RMSNorm + FWHT-128 per-256-group i8g quant (IQ8R)",
+      "world_size=2, group=256, n%256==0", "bf16 x inout -> i8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cArHadQuantI8g256Host), NOTUNE,
       v20_ar_ln_host_init, v20_ar_fini, v20_rad_ar_rmsnorm_had_quant_i8g,
       nullptr, nullptr, nullptr, nullptr },
 

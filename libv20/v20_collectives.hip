@@ -527,6 +527,32 @@ __device__ __forceinline__ void v20_ar_had_quant_wave64(
     }
 }
 
+__device__ __forceinline__ void v20_ar_had_quant_g256_wave64(
+    float v[4], uint8_t* __restrict__ qr, float* __restrict__ sr,
+    uint32_t grp256, uint32_t lane, bool q_align4) {
+    const uint32_t half  = (lane >> 5) & 1u;
+    const uint32_t hlane = lane & 31u;
+    v20_fwht128_half32(v, (int)hlane);
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = wave_max(m);
+    const float sc = (m > 0.0f) ? m * (1.0f / kArNormTopI8) : 1.0f;
+    if (lane == 0u) sr[grp256] = sc;
+    const float inv = 1.0f / sc;
+    const uint32_t pk = (uint32_t)(uint8_t)f32_to_i8_sym_rtne(v[0] * inv)
+                      | ((uint32_t)(uint8_t)f32_to_i8_sym_rtne(v[1] * inv) << 8)
+                      | ((uint32_t)(uint8_t)f32_to_i8_sym_rtne(v[2] * inv) << 16)
+                      | ((uint32_t)(uint8_t)f32_to_i8_sym_rtne(v[3] * inv) << 24);
+    uint8_t* const dst = qr + grp256 * (2u * kArNormGroup) + half * kArNormGroup + hlane * 4u;
+    if (q_align4) {
+        *(uint32_t*)dst = pk;
+    } else {
+        dst[0] = (uint8_t)(pk & 0xffu);
+        dst[1] = (uint8_t)((pk >> 8) & 0xffu);
+        dst[2] = (uint8_t)((pk >> 16) & 0xffu);
+        dst[3] = (uint8_t)((pk >> 24) & 0xffu);
+    }
+}
+
 /* ================================================================== Wave64 WHT-64 6-bit + Diff4Diff (arXiv:2611.36272)
  *
  * 2.56x PCIe P2P compression for TP=2 all-reduce and fused ar_rmsnorm_had_quant_i8g (wire=6):
@@ -768,7 +794,7 @@ __global__ __launch_bounds__(256) void v20_ar_oneshot_2rank_bf16_wht6_kernel(
 /* Fused TP2 WHT-64 6-bit + Diff4Diff (arXiv:2611.36272) all-reduce + optional residual + RMSNorm + FWHT-128 i8g.
  * Uses wave-private LDS staging so EVERY PCIe BAR transfer (both 768B payload AND 32B scales!) is a
  * contiguous 128-bit uint4 burst, and stores local copy in L2-cached VRAM (my_local). */
-template <bool WF32, bool RES, uint32_t THR, int WBITS = 6>
+template <bool WF32, bool RES, uint32_t THR, int WBITS = 6, uint32_t GROUP = 128u>
 __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_wht6_kernel(
     uint16_t* x, uint16_t* res, const void* __restrict__ w,
     uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
@@ -1046,7 +1072,10 @@ __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_wht6_kernel(
                     yr[c0 + 2u] = hs[2]; yr[c0 + 3u] = hs[3];
                 }
             }
-            v20_ar_had_quant_half32(v, qr, sr, g, hlane, q_align4 != 0);
+            if constexpr (GROUP == 256u)
+                v20_ar_had_quant_g256_wave64(v, qr, sr, g >> 1, lane, q_align4 != 0);
+            else
+                v20_ar_had_quant_half32(v, qr, sr, g, hlane, q_align4 != 0);
         }
     };
 
@@ -1156,7 +1185,7 @@ __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_wht6_kernel(
  * Partitioned by WHOLE ROWS [r0, r1) per block so each block has one peer flag and owns every
  * row it reduces and normalises. Supports both P2P uncached VRAM and host-mailbox VRAM staging.
  * Note: x, res, and y omit __restrict__ so aliasing (out_bf16 == x or out_bf16 == res) is safe. */
-template <bool WF32, bool RES, uint32_t THR>
+template <bool WF32, bool RES, uint32_t THR, uint32_t GROUP = 128u>
 __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_kernel(
     uint16_t* x, uint16_t* res, const void* __restrict__ w,
     uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
@@ -1293,24 +1322,29 @@ __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_kernel(
         const float rs = rsqrtf(block_sum<THR>(ss, lds) / (float)n + eps);
 
         /* Pass 2: RMSNorm (bf16 rounded) -> optional unrotated out_bf16 -> FWHT-128 -> i8g. */
-        if (nkb == 1u) {
-            if ((tid >> 6) == 0u) {
-                const uint32_t lane = tid & (kWave - 1u);
-                const uint32_t c0   = lane * 2u;
-                float v[2];
+        bool single_g128 = false;
+        if constexpr (GROUP == 128u) {
+            if (nkb == 1u) {
+                single_g128 = true;
+                if ((tid >> 6) == 0u) {
+                    const uint32_t lane = tid & (kWave - 1u);
+                    const uint32_t c0   = lane * 2u;
+                    float v[2];
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const uint32_t c  = c0 + (uint32_t)j;
-                    const float    gv = WF32 ? ldg_f32((const float*)w + c)
-                                             : bf16_to_f32((uint16_t)ldg_u16((const uint16_t*)w + c));
-                    const float    xv = bf16_to_f32(nr[c]);
-                    const uint16_t h  = f32_to_bf16(xv * rs * (gv + wadd));
-                    if (yr) yr[c] = h;
-                    v[j] = bf16_to_f32(h);
+                    for (int j = 0; j < 2; ++j) {
+                        const uint32_t c  = c0 + (uint32_t)j;
+                        const float    gv = WF32 ? ldg_f32((const float*)w + c)
+                                                 : bf16_to_f32((uint16_t)ldg_u16((const uint16_t*)w + c));
+                        const float    xv = bf16_to_f32(nr[c]);
+                        const uint16_t h  = f32_to_bf16(xv * rs * (gv + wadd));
+                        if (yr) yr[c] = h;
+                        v[j] = bf16_to_f32(h);
+                    }
+                    v20_ar_had_quant_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
                 }
-                v20_ar_had_quant_wave64(v, qr, sr, 0u, lane, q_align2 != 0);
             }
-        } else {
+        }
+        if (!single_g128) {
             const bool nr_a8 = (!RES) || rr_a16;
             const bool w_a16 = WF32 ? ((((uintptr_t)w) & 15u) == 0u)
                                     : ((((uintptr_t)w) & 7u) == 0u);
@@ -1361,7 +1395,10 @@ __global__ __launch_bounds__(THR) void v20_ar_rmsnorm_had_quant_i8g_kernel(
                         yr[c0 + 2u] = hs[2]; yr[c0 + 3u] = hs[3];
                     }
                 }
-                v20_ar_had_quant_half32(v, qr, sr, g, hlane, q_align4 != 0);
+                if constexpr (GROUP == 256u)
+                    v20_ar_had_quant_g256_wave64(v, qr, sr, g >> 1, tid & (kWave - 1u), q_align4 != 0);
+                else
+                    v20_ar_had_quant_half32(v, qr, sr, g, hlane, q_align4 != 0);
             }
         }
 
@@ -2311,12 +2348,14 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
     if (M * n > (long long)in->max_numel) return V20_NO(RAD_E_SHAPE);
 
     const long long grp = v20_geti_or(a, "group", V20_ACT_GROUP);
-    if (grp != V20_ACT_GROUP || (n % V20_ACT_GROUP) != 0) return V20_NO(RAD_E_SHAPE);
+    if ((grp != V20_ACT_GROUP && grp != 2 * V20_ACT_GROUP) || (n % grp) != 0)
+        return V20_NO(RAD_E_SHAPE);
     const long long nkb = n / V20_ACT_GROUP;
+    const long long nsc = n / grp;
 
     if (v20_numel(w) != n) return V20_NO(RAD_E_SHAPE);
     if (q->shape[0] != M || q->shape[1] != n) return V20_NO(RAD_E_SHAPE);
-    if (sc->shape[0] != M || sc->shape[1] != nkb) return V20_NO(RAD_E_SHAPE);
+    if (sc->shape[0] != M || sc->shape[1] != nsc) return V20_NO(RAD_E_SHAPE);
     if (rs && (rs->shape[0] != M || rs->shape[1] != n)) return V20_NO(RAD_E_SHAPE);
     if (ob && (ob->shape[0] != M || ob->shape[1] != n)) return V20_NO(RAD_E_SHAPE);
 
@@ -2365,9 +2404,9 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
         if (nb6 > in->max_blocks) nb6 = in->max_blocks;
         if (nb6 < 1) nb6 = 1;
         uint8_t* local_b = ensure_wht_local(in);
-#define V20_AR_HQ6_LAUNCH_B(WF, RS, T, WB)                                                       \
+#define V20_AR_HQ6_LAUNCH_BG(WF, RS, T, WB, G)                                                   \
         hipLaunchKernelGGL(                                                                      \
-            (v20_ar_rmsnorm_had_quant_i8g_wht6_kernel<WF, RS, T, WB>), dim3((unsigned)nb6), dim3(T), 0, st, \
+            (v20_ar_rmsnorm_had_quant_i8g_wht6_kernel<WF, RS, T, WB, G>), dim3((unsigned)nb6), dim3(T), 0, st, \
             static_cast<uint16_t*>(v20_wp(x)),                                                   \
             rs ? static_cast<uint16_t*>(v20_wp(rs)) : nullptr,                                   \
             v20_p(w),                                                                            \
@@ -2384,6 +2423,11 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
             (uint32_t)rp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,                              \
             (size_t)in->slot_bytes, (unsigned int)kArMaxBlocks,                                  \
             q_align4, q_align2, kUseDiff4Diff)
+#define V20_AR_HQ6_LAUNCH_B(WF, RS, T, WB)                                                       \
+        do {                                                                                     \
+            if (grp == 256) V20_AR_HQ6_LAUNCH_BG(WF, RS, T, WB, 256u);                           \
+            else            V20_AR_HQ6_LAUNCH_BG(WF, RS, T, WB, 128u);                           \
+        } while (0)
 #define V20_AR_HQ6_LAUNCH(WF, RS, T)                                                             \
         do {                                                                                     \
             if (kUseWire4) V20_AR_HQ6_LAUNCH_B(WF, RS, T, 4);                                    \
@@ -2404,12 +2448,13 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
 #undef V20_AR_HQ6_T
 #undef V20_AR_HQ6_LAUNCH
 #undef V20_AR_HQ6_LAUNCH_B
+#undef V20_AR_HQ6_LAUNCH_BG
         return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
     }
 
-#define V20_AR_HQ_LAUNCH(WF, RS, T)                                                              \
+#define V20_AR_HQ_LAUNCH_G(WF, RS, T, G)                                                         \
     hipLaunchKernelGGL(                                                                          \
-        (v20_ar_rmsnorm_had_quant_i8g_kernel<WF, RS, T>), dim3((unsigned)nb), dim3(T), 0, st,    \
+        (v20_ar_rmsnorm_had_quant_i8g_kernel<WF, RS, T, G>), dim3((unsigned)nb), dim3(T), 0, st, \
         static_cast<uint16_t*>(v20_wp(x)),                                                       \
         rs ? static_cast<uint16_t*>(v20_wp(rs)) : nullptr,                                       \
         v20_p(w),                                                                                \
@@ -2425,6 +2470,11 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
         (uint32_t)rp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp,                                  \
         (int)in->slot16, in->rank, (unsigned int)kArMaxBlocks, in->my_stage,                     \
         q_align4, q_align2)
+#define V20_AR_HQ_LAUNCH(WF, RS, T)                                                              \
+    do {                                                                                         \
+        if (grp == 256) V20_AR_HQ_LAUNCH_G(WF, RS, T, 256u);                                     \
+        else            V20_AR_HQ_LAUNCH_G(WF, RS, T, 128u);                                     \
+    } while (0)
 #define V20_AR_HQ_T(WF, RS)                                                                      \
     do {                                                                                         \
         if (wide) V20_AR_HQ_LAUNCH(WF, RS, kArNormThr512);                                       \
@@ -2439,6 +2489,7 @@ extern "C" int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stre
     }
 #undef V20_AR_HQ_T
 #undef V20_AR_HQ_LAUNCH
+#undef V20_AR_HQ_LAUNCH_G
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
 

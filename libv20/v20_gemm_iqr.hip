@@ -24,6 +24,7 @@
 #include "v20_common.h"
 #include "v20_args.h"
 #include "v20_iqr.h"
+#include "rad_planes.h"
 #include "v20_fwht.h"
 
 namespace {
@@ -3715,30 +3716,140 @@ __global__ __launch_bounds__(kWave) void iqr_gated_epilogue_kernel(
     }
 }
 
-/* ================================================================== plain i8a8 / i8a8h kernels
+/* ================================================================== plain i8a8 / i8a8h & IQ8R kernels
  *
- * Row-major i8 weights [N, K] + bf16 [N, K/128] scales (container bytes directly, no relayout),
- * plain row-major i8 activations [M, K] + f32 [M, K/128] scales -> bf16 [M, N].
+ * Row-major i8 weights [N, K] with either:
+ *   - Single-level scale: bf16 / f16 / f32 [N, K/GROUP] (container bytes directly, no relayout), OR
+ *   - Two-level IQ8R scale: joined rad.planes holding u8 "scale" [N, K/GROUP] and bf16/f16/f32
+ *     "scale.1" [N, 1] (effective scale = (float)s1[n, g] * s2[n, 0], matching libref).
+ * Plain row-major i8 activations [M, K] + f32 [M, K/GROUP] scales -> bf16 [M, N], GROUP in {128, 256}.
  */
+
+struct V20I8BScale {
+    const uint8_t* ptr;      /* single-level scale bytes OR joined rad.planes base */
+    int64_t        row_bytes;/* single-level row stride in bytes, or total joined bytes */
+    int            sdt;      /* single-level: 0=bf16, 1=f16, 2=f32; ignored when TWO_LEVEL */
+};
+
+struct V20I8BScaleDev {
+    const uint8_t* s1;
+    int64_t        s1_rb;
+    const uint8_t* s2;
+    int64_t        s2_rb;
+    int            s1dt;     /* -1=u8 (two-level), 0=bf16, 1=f16, 2=f32 */
+    int            s2dt;     /* 0=bf16, 1=f16, 2=f32 */
+};
+
+__device__ __forceinline__ bool v20_i8_role_is(const char* r, const char* want) {
+    for (int i = 0; i < RAD_ENC_STR; ++i) {
+        if (r[i] != want[i]) return false;
+        if (r[i] == '\0') return true;
+    }
+    return true;
+}
+
+__device__ __forceinline__ float v20_i8_load_flt(const uint8_t* p, int dt) {
+    if (dt == 0) return bf16_to_f32((uint16_t)ldg_u16((const uint16_t*)p));
+    if (dt == 1) return f16_to_f32((uint16_t)ldg_u16((const uint16_t*)p));
+    return ldg_f32((const float*)p);
+}
+
+template <bool TWO_LEVEL>
+__device__ __forceinline__ bool v20_i8_resolve_bs(const V20I8BScale& bs, int N, int G,
+                                                  V20I8BScaleDev* out) {
+    if constexpr (!TWO_LEVEL) {
+        out->s1    = bs.ptr;
+        out->s1_rb = bs.row_bytes;
+        out->s2    = nullptr;
+        out->s2_rb = 0;
+        out->s1dt  = bs.sdt;
+        out->s2dt  = 0;
+        return true;
+    } else {
+        out->s1 = nullptr; out->s1_rb = 0; out->s1dt = -1;
+        out->s2 = nullptr; out->s2_rb = 0; out->s2dt = 0;
+        const uint8_t* base = bs.ptr;
+        const RadPlanesHeader* ph = (const RadPlanesHeader*)base;
+        if (ph->magic != RAD_PLANES_MAGIC || ph->n_planes < 2 ||
+            ph->n_planes > RAD_ENC_MAX_PLANES || ph->bytes <= 0 ||
+            (bs.row_bytes > 0 && ph->bytes > bs.row_bytes))
+            return false;
+        const RadPlanesEntry* entries = (const RadPlanesEntry*)(base + sizeof(RadPlanesHeader));
+        const int64_t hdr_end = (int64_t)sizeof(RadPlanesHeader) +
+                                (int64_t)ph->n_planes * (int64_t)sizeof(RadPlanesEntry);
+        if (hdr_end > ph->bytes) return false;
+        for (int i = 0; i < ph->n_planes; ++i) {
+            const RadPlanesEntry& e = entries[i];
+            if (e.offset < hdr_end || e.rows < 0 || e.row_bytes <= 0) continue;
+            if (e.rows > (ph->bytes - e.offset) / e.row_bytes) continue;
+            if (v20_i8_role_is(e.role, "scale")) {
+                if (e.dtype != RAD_U8 || e.rows < (int64_t)N || e.cols < (int64_t)G ||
+                    e.row_bytes < (int64_t)G)
+                    return false;
+                out->s1    = base + e.offset;
+                out->s1_rb = e.row_bytes;
+            } else if (v20_i8_role_is(e.role, "scale.1")) {
+                int s2dt = -1;
+                int64_t al = 2;
+                if (e.dtype == RAD_BF16)      { s2dt = 0; al = 2; }
+                else if (e.dtype == RAD_F16)  { s2dt = 1; al = 2; }
+                else if (e.dtype == RAD_F32)  { s2dt = 2; al = 4; }
+                if (s2dt < 0 || e.rows < (int64_t)N || e.cols < 1 || e.row_bytes < al ||
+                    (e.offset % al) != 0 || (e.row_bytes % al) != 0)
+                    return false;
+                out->s2    = base + e.offset;
+                out->s2_rb = e.row_bytes;
+                out->s2dt  = s2dt;
+            }
+        }
+        return out->s1 != nullptr && out->s2 != nullptr;
+    }
+}
+
+template <bool TWO_LEVEL>
+__device__ __forceinline__ float v20_i8_row_s2(const V20I8BScaleDev& bd, int n) {
+    if constexpr (!TWO_LEVEL) return 1.0f;
+    return v20_i8_load_flt(bd.s2 + (size_t)n * (size_t)bd.s2_rb, bd.s2dt);
+}
+
+template <bool TWO_LEVEL>
+__device__ __forceinline__ float v20_i8_group_sb(const V20I8BScaleDev& bd, int n, int g,
+                                                 float s2_row) {
+    if constexpr (TWO_LEVEL) {
+        return (float)bd.s1[(size_t)n * (size_t)bd.s1_rb + (size_t)g] * s2_row;
+    } else {
+        const size_t elem_b = (bd.s1dt == 2) ? 4u : 2u;
+        return v20_i8_load_flt(bd.s1 + (size_t)n * (size_t)bd.s1_rb + (size_t)g * elem_b,
+                               bd.s1dt);
+    }
+}
 
 constexpr int kI8StreamThreads = 256; /* 4 wave64s */
 constexpr int kI8StreamWaves   = kI8StreamThreads / kWave;
 constexpr int kI8StreamNR      = 2;
 constexpr int kI8StreamRowsBlk = kI8StreamWaves * kI8StreamNR; /* 8 weight rows/block */
 
-/* Zero-LDS wave64 NT streaming decode for plain i8a8 (M <= 4):
- * 8 lanes per 128B group (16B/lane) x 8 groups/wave64 = 1024B contiguous per wave64! */
-template <int MT, bool A_ALIGN16, bool B_ALIGN16>
+/* Zero-LDS wave64 NT streaming decode for plain i8a8 / IQ8R (M <= 4):
+ *   GROUP == 128:  8 lanes/group (16B/lane) x 8 groups/wave64 = 1024B contiguous per wave64.
+ *   GROUP == 256: 16 lanes/group (16B/lane) x 4 groups/wave64 = 1024B contiguous per wave64. */
+template <int MT, bool A_ALIGN16, bool B_ALIGN16, int GROUP, bool TWO_LEVEL>
 __global__ __launch_bounds__(kI8StreamThreads) void i8a8_stream_nt_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS,
-    const int8_t* __restrict__ B, const uint16_t* __restrict__ BS,
+    const int8_t* __restrict__ B, V20I8BScale BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld) {
+    int a_ld, int sa_ld, int b_ld, int y_ld) {
+    static_assert(GROUP == 128 || GROUP == 256, "GROUP must be 128 or 256");
+    constexpr int kLanesPerGrp = GROUP / 16;          /* 8 (g=128) or 16 (g=256) */
+    constexpr int kGrpsPerWave = kWave / kLanesPerGrp;/* 8 (g=128) or 4 (g=256) */
+
+    V20I8BScaleDev bd;
+    if (!v20_i8_resolve_bs<TWO_LEVEL>(BS, N, G, &bd)) return;
+
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid >> 6;
-    const int q    = lane >> 3;          /* 0..7: group offset within 8-group stride */
-    const int kl   = lane & 7;           /* 0..7: 16B word within 128B group */
+    const int q    = lane / kLanesPerGrp;
+    const int kl   = lane & (kLanesPerGrp - 1);
 
     const int n0 = (int)blockIdx.x * kI8StreamRowsBlk + wave * kI8StreamNR;
     if (n0 >= N) return;
@@ -3748,17 +3859,18 @@ __global__ __launch_bounds__(kI8StreamThreads) void i8a8_stream_nt_kernel(
 #pragma unroll
     for (int m = 0; m < MT; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-    const int8_t*   b0_base  = B  + (size_t)n0 * b_ld + (size_t)kl * 16;
-    const int8_t*   b1_base  = B  + (size_t)n1 * b_ld + (size_t)kl * 16;
-    const uint16_t* bs0_base = BS + (size_t)n0 * sb_ld;
-    const uint16_t* bs1_base = BS + (size_t)n1 * sb_ld;
+    const float s2_0 = (kl == 0) ? v20_i8_row_s2<TWO_LEVEL>(bd, n0) : 0.0f;
+    const float s2_1 = (kl == 0) ? v20_i8_row_s2<TWO_LEVEL>(bd, n1) : 0.0f;
 
-    for (int g = q; g < G; g += 8) {
-        const v20_u32x4 b0 = load_i8x16<B_ALIGN16, true>(b0_base + (size_t)g * kBlock);
-        const v20_u32x4 b1 = load_i8x16<B_ALIGN16, true>(b1_base + (size_t)g * kBlock);
-        const float sb0 = (kl == 0) ? bf16_to_f32((uint16_t)ldg_u16(bs0_base + g)) : 0.0f;
-        const float sb1 = (kl == 0) ? bf16_to_f32((uint16_t)ldg_u16(bs1_base + g)) : 0.0f;
-        const size_t k_off = (size_t)g * kBlock + (size_t)kl * 16;
+    const int8_t* b0_base = B + (size_t)n0 * b_ld + (size_t)kl * 16;
+    const int8_t* b1_base = B + (size_t)n1 * b_ld + (size_t)kl * 16;
+
+    for (int g = q; g < G; g += kGrpsPerWave) {
+        const v20_u32x4 b0 = load_i8x16<B_ALIGN16, true>(b0_base + (size_t)g * GROUP);
+        const v20_u32x4 b1 = load_i8x16<B_ALIGN16, true>(b1_base + (size_t)g * GROUP);
+        const float sb0 = (kl == 0) ? v20_i8_group_sb<TWO_LEVEL>(bd, n0, g, s2_0) : 0.0f;
+        const float sb1 = (kl == 0) ? v20_i8_group_sb<TWO_LEVEL>(bd, n1, g, s2_1) : 0.0f;
+        const size_t k_off = (size_t)g * GROUP + (size_t)kl * 16;
 
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -3773,8 +3885,8 @@ __global__ __launch_bounds__(kI8StreamThreads) void i8a8_stream_nt_kernel(
             s1 = sdot4_i8x4(av.y, b1.y, s1);
             s1 = sdot4_i8x4(av.z, b1.z, s1);
             s1 = sdot4_i8x4(av.w, b1.w, s1);
-            const int32_t tot0 = v20_xor_sum_i32<8>(s0);
-            const int32_t tot1 = v20_xor_sum_i32<8>(s1);
+            const int32_t tot0 = v20_xor_sum_i32<kLanesPerGrp>(s0);
+            const int32_t tot1 = v20_xor_sum_i32<kLanesPerGrp>(s1);
             if (kl == 0) {
                 const float sa = ldg_f32(AS + (size_t)mr * sa_ld + g);
                 acc0[m] = acc0[m] + ((float)tot0 * sa) * sb0;
@@ -3783,43 +3895,46 @@ __global__ __launch_bounds__(kI8StreamThreads) void i8a8_stream_nt_kernel(
         }
     }
 
-    /* Reduce the 8 group leaders (lanes 0, 8, 16, ..., 56) across the wave64. */
+    /* Reduce the group leaders across the wave64. */
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
         float v0 = (kl == 0) ? acc0[m] : 0.0f;
-        v0 = v0 + v20_xor_lane<8>(v0);
+        if constexpr (GROUP == 128) v0 = v0 + v20_xor_lane<8>(v0);
         v0 = v0 + v20_xor_lane<16>(v0);
         v0 = v0 + v20_xor_lane<32>(v0);
         if (lane == 0 && m < M) Y[(size_t)m * y_ld + n0] = f32_to_bf16(v0);
 
         float v1 = (kl == 0) ? acc1[m] : 0.0f;
-        v1 = v1 + v20_xor_lane<8>(v1);
+        if constexpr (GROUP == 128) v1 = v1 + v20_xor_lane<8>(v1);
         v1 = v1 + v20_xor_lane<16>(v1);
         v1 = v1 + v20_xor_lane<32>(v1);
         if (lane == 0 && m < M && n0 + 1 < N) Y[(size_t)m * y_ld + n0 + 1] = f32_to_bf16(v1);
     }
 }
 
-/* Fast tiled plain i8a8 kernel for 5 <= M <= 16:
- *   - TM = 16, TN in {32, 64}, KC = 64 (two halves per group of 128).
+/* Fast tiled plain i8a8 / IQ8R kernel for 5 <= M <= 16:
+ *   - TM = 16, TN in {32, 64}, KC = 64 (2 halves for group=128, 4 halves for group=256).
  *   - Stride-18 dword LDS rows (72B, 8-byte aligned) enable bank-conflict-free v20_u32x2
  *     ds_read_b64 with #pragma unroll over kc = 0..14 step 2 and hardware sdot4_i8x4.
  *   - NT loads for B (single M-tile -> B read once, avoids thrashing L2 with weight matrices).
- *   - TN = 32 (128 thr = 2 wave64s, V20_WAVES(4)) for N <= 8192 to saturate MI60's 60 CUs.
- *   - TN = 64 (256 thr = 4 wave64s, V20_WAVES(4)) for N > 8192.
  *   - Exact ascending-group f32 scaling matching libref bit-for-bit, 0 VGPR spills.
  */
 constexpr int kI8M16Pad = 18; /* 16 dwords (64B) + 2 dwords: 8B-aligned, 0-conflict ds_read_b64 */
 
-template <int TN, bool A_ALIGN16, bool B_ALIGN16>
+template <int TN, bool A_ALIGN16, bool B_ALIGN16, int GROUP, bool TWO_LEVEL>
 __global__ __launch_bounds__(TN * 4) V20_WAVES(4) void i8a8_tiled_m16_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS,
-    const int8_t* __restrict__ B, const uint16_t* __restrict__ BS,
+    const int8_t* __restrict__ B, V20I8BScale BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld) {
+    int a_ld, int sa_ld, int b_ld, int y_ld) {
     static_assert(TN == 32 || TN == 64, "TN must be 32 or 64");
-    constexpr int NSTEP  = TN / 4;             /* 8 for TN=32, 16 for TN=64 */
-    constexpr int CSHIFT = (TN == 32) ? 3 : 4; /* tr = tid >> CSHIFT, tc = tid & (NSTEP - 1) */
+    static_assert(GROUP == 128 || GROUP == 256, "GROUP must be 128 or 256");
+    constexpr int kHalves = GROUP / 64;        /* 2 (g=128) or 4 (g=256) */
+    constexpr int NSTEP   = TN / 4;            /* 8 for TN=32, 16 for TN=64 */
+    constexpr int CSHIFT  = (TN == 32) ? 3 : 4;/* tr = tid >> CSHIFT, tc = tid & (NSTEP - 1) */
+
+    V20I8BScaleDev bd;
+    if (!v20_i8_resolve_bs<TWO_LEVEL>(BS, N, G, &bd)) return;
 
     __shared__ __align__(16) uint32_t sA[16][kI8M16Pad];
     __shared__ __align__(16) uint32_t sB[TN][kI8M16Pad];
@@ -3831,13 +3946,20 @@ __global__ __launch_bounds__(TN * 4) V20_WAVES(4) void i8a8_tiled_m16_kernel(
     const int st_row = tid >> 2;               /* 0..31 (TN=32) or 0..63 (TN=64) */
     const int st_stp = tid & 3;                /* 0..3 (four 16B steps across KC=64) */
 
+    float s2_row[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int n = n0 + tc + j * NSTEP;
+        s2_row[j] = (n < N) ? v20_i8_row_s2<TWO_LEVEL>(bd, n) : 0.0f;
+    }
+
     float acc[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
     int32_t sub[4] = { 0, 0, 0, 0 };
 
     for (int g = 0; g < G; ++g) {
 #pragma unroll 1
-        for (int half = 0; half < 2; ++half) {
-            const size_t k_base = (size_t)g * kBlock + (size_t)half * 64;
+        for (int half = 0; half < kHalves; ++half) {
+            const size_t k_base = (size_t)g * GROUP + (size_t)half * 64;
 
             if (st_row < 16) {
                 v20_u32x4 av{ 0u, 0u, 0u, 0u };
@@ -3881,7 +4003,7 @@ __global__ __launch_bounds__(TN * 4) V20_WAVES(4) void i8a8_tiled_m16_kernel(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tc + j * NSTEP;
-            sb[j] = (n < N) ? bf16_to_f32((uint16_t)ldg_u16(BS + (size_t)n * sb_ld + g)) : 0.0f;
+            sb[j] = (n < N) ? v20_i8_group_sb<TWO_LEVEL>(bd, n, g, s2_row[j]) : 0.0f;
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -3899,19 +4021,24 @@ __global__ __launch_bounds__(TN * 4) V20_WAVES(4) void i8a8_tiled_m16_kernel(
     }
 }
 
-/* Tiled plain i8a8 kernel (M > 4): TM in {16, 64}, TN = 64, KC = 64 (two halves per group of 128). */
+/* Tiled plain i8a8 / IQ8R kernel (M > 16): TM in {16, 64}, TN = 64, KC = 64. */
 constexpr int kI8TileThreads = 256;
 constexpr int kI8TN          = 64;
 constexpr int kI8TilePad     = 17; /* 16 dwords (64B) + 1 dword bank pad */
 
-template <int TM, bool A_ALIGN16, bool B_ALIGN16>
+template <int TM, bool A_ALIGN16, bool B_ALIGN16, int GROUP, bool TWO_LEVEL>
 __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS,
-    const int8_t* __restrict__ B, const uint16_t* __restrict__ BS,
+    const int8_t* __restrict__ B, V20I8BScale BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int b_ld, int sb_ld, int y_ld) {
+    int a_ld, int sa_ld, int b_ld, int y_ld) {
     static_assert(TM == 16 || TM == 64, "TM must be 16 or 64");
+    static_assert(GROUP == 128 || GROUP == 256, "GROUP must be 128 or 256");
+    constexpr int kHalves = GROUP / 64; /* 2 (g=128) or 4 (g=256) */
     constexpr int MI = TM / 16;
+
+    V20I8BScaleDev bd;
+    if (!v20_i8_resolve_bs<TWO_LEVEL>(BS, N, G, &bd)) return;
 
     __shared__ uint32_t sA[TM][kI8TilePad];
     __shared__ uint32_t sB[kI8TN][kI8TilePad];
@@ -3924,6 +4051,13 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
     const int st_row = tid >> 2; /* 0..63 */
     const int st_stp = tid & 3;  /* 0..3 (four 16B steps across KC=64) */
 
+    float s2_row[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int n = n0 + tc + j * 16;
+        s2_row[j] = (n < N) ? v20_i8_row_s2<TWO_LEVEL>(bd, n) : 0.0f;
+    }
+
     float acc[MI][4];
     int32_t sub[MI][4];
 #pragma unroll
@@ -3934,8 +4068,8 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
 
     for (int g = 0; g < G; ++g) {
 #pragma unroll 1
-        for (int half = 0; half < 2; ++half) {
-            const size_t k_base = (size_t)g * kBlock + (size_t)half * 64;
+        for (int half = 0; half < kHalves; ++half) {
+            const size_t k_base = (size_t)g * GROUP + (size_t)half * 64;
 
             if (st_row < TM) {
                 const int am = m0 + st_row;
@@ -3995,7 +4129,7 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tc + j * 16;
-            sb[j] = (n < N) ? bf16_to_f32((uint16_t)ldg_u16(BS + (size_t)n * sb_ld + g)) : 0.0f;
+            sb[j] = (n < N) ? v20_i8_group_sb<TWO_LEVEL>(bd, n, g, s2_row[j]) : 0.0f;
         }
 #pragma unroll
         for (int i = 0; i < MI; ++i) {
@@ -4306,36 +4440,92 @@ extern "C" int v20_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
     if (!A || !AS || !B || !BS || !Y) return V20_NO(RAD_E_INVAL);
     if (v20_has(ASUM) || v20_has(BREF)) return V20_NO(RAD_E_DTYPE);
 
-    if (!v20_is_i8(A) || !v20_is_f32(AS) || !v20_is_i8(B) || !v20_is_bf16(BS) || !v20_is_bf16(Y))
+    if (!v20_is_i8(A) || !v20_is_f32(AS) || !v20_is_i8(B) || !v20_is_bf16(Y))
         return V20_NO(RAD_E_DTYPE);
 
-    const long long N = v20_geti_or(a, "N", B->rank >= 2 ? v20_dim(B, (int)B->rank - 2) : 0);
-    const long long K = v20_geti_or(a, "K", B->rank >= 2 ? v20_dim(B, (int)B->rank - 1) : 0);
-    if (N < 1 || K < (long long)kBlock || (K % (long long)kBlock) != 0)
+    const long long N  = v20_geti_or(a, "N", B->rank >= 2 ? v20_dim(B, (int)B->rank - 2) : 0);
+    const long long K  = v20_geti_or(a, "K", B->rank >= 2 ? v20_dim(B, (int)B->rank - 1) : 0);
+    const long long gp = v20_geti_or(a, "group", (long long)kBlock);
+    const long long grp = (gp == 0) ? (long long)kBlock : gp;
+    if (grp != (long long)kBlock && grp != 2LL * (long long)kBlock)
         return V20_NO(RAD_E_SHAPE);
-    const long long gp = v20_geti_or(a, "group", 0);
-    if (gp > 0 && gp != (long long)kBlock) return V20_NO(RAD_E_SHAPE);
+    if (N < 1 || K < grp || (K % grp) != 0)
+        return V20_NO(RAD_E_SHAPE);
 
     const long long ynel = v20_numel(Y);
     if (ynel < N || (ynel % N) != 0) return V20_NO(RAD_E_SHAPE);
     const long long M = ynel / N;
-    const long long G = K / (long long)kBlock;
+    const long long G = K / grp;
     if (M < 1 || M > 0x7fffffffLL || N > 0x7fffffffLL || K > 0x7fffffffLL)
         return V20_NO(RAD_E_SHAPE);
-    if (v20_numel(A) < M * K || v20_numel(AS) < M * G || v20_numel(B) < N * K ||
-        v20_numel(BS) < N * G)
-        return V20_NO(RAD_E_SHAPE);
 
-    long long arows = 0, sarows = 0, brows = 0, sbrows = 0, yrows = 0;
+    /* Joined rad.planes two-level IQ8R scale arrives with dtype RAD_U8 (canonicalized by
+     * v20_rad_layout_i8_rowmajor so scale comes first), either as a rank-1 byte buffe
+     * [lay.bytes] or with its logical declared shape [N, K] (rad_linear.h) / [N, G]
+     * (rad-kbench kf_describe_laid). Also accept logical [N, K] float descriptors defensively.
+     * Single-level scales are BF16/F16/F32 with shape [N, G] (or flat 1D [N * G]). */
+    const bool two_level = (BS->dtype == RAD_U8) ||
+                           (BS->rank >= 2 && v20_dim(BS, (int)BS->rank - 1) == K);
+    V20I8BScale bs_desc{};
+    if (two_level) {
+        if (BS->dtype != RAD_U8 && BS->dtype != RAD_BF16 &&
+            BS->dtype != RAD_F16 && BS->dtype != RAD_F32)
+            return V20_NO(RAD_E_DTYPE);
+        if (BS->rank == 1) {
+            if (BS->stride[0] != 1) return V20_NO(RAD_E_STRIDE);
+            const int64_t min_bytes = (int64_t)sizeof(RadPlanesHeader) +
+                                      2 * (int64_t)sizeof(RadPlanesEntry);
+            if (BS->shape[0] < min_bytes) return V20_NO(RAD_E_SHAPE);
+            bs_desc.row_bytes = BS->shape[0];
+        } else if (BS->rank >= 2) {
+            if (!v20_contig(BS)) return V20_NO(RAD_E_STRIDE);
+            for (uint32_t d = 0; d < BS->rank; ++d) {
+                if (BS->shape[d] <= 0) return V20_NO(RAD_E_SHAPE);
+            }
+            const long long bs_cols = BS->shape[BS->rank - 1];
+            if (bs_cols != K && bs_cols != G) return V20_NO(RAD_E_SHAPE);
+            long long bs_rows = 1;
+            for (uint32_t d = 0; d + 1 < BS->rank; ++d) {
+                const long long dim = BS->shape[d];
+                if (dim > 0x7fffffffLL / bs_rows) {
+                    bs_rows = N;
+                    break;
+                }
+                bs_rows *= dim;
+            }
+            if (bs_rows < N) return V20_NO(RAD_E_SHAPE);
+            bs_desc.row_bytes = 0; /* logical [N, K] or [N, G] descriptor; checked via ph->bytes */
+        } else {
+            return V20_NO(RAD_E_SHAPE);
+        }
+        if (!v20_aligned(v20_p(BS), 8)) return V20_NO(RAD_E_ALIGN);
+        bs_desc.ptr = (const uint8_t*)v20_p(BS);
+        bs_desc.sdt = -1;
+    } else {
+        int sdt = -1;
+        int align_req = 2;
+        if (v20_is_bf16(BS))      { sdt = 0; align_req = 2; }
+        else if (v20_is_f16(BS))  { sdt = 1; align_req = 2; }
+        else if (v20_is_f32(BS))  { sdt = 2; align_req = 4; }
+        else return V20_NO(RAD_E_DTYPE);
+        long long sbrows = 0;
+        const long long sb_ld = v20_rows_pitch(BS, G, &sbrows);
+        if (sb_ld < G) return V20_NO(RAD_E_STRIDE);
+        if (sbrows < N) return V20_NO(RAD_E_SHAPE);
+        if (!v20_aligned(v20_p(BS), align_req)) return V20_NO(RAD_E_ALIGN);
+        bs_desc.ptr       = (const uint8_t*)v20_p(BS);
+        bs_desc.row_bytes = (int64_t)sb_ld * (int64_t)align_req;
+        bs_desc.sdt       = sdt;
+    }
+
+    long long arows = 0, sarows = 0, brows = 0, yrows = 0;
     const long long a_ld  = v20_rows_pitch(A, K, &arows);
     const long long sa_ld = v20_rows_pitch(AS, G, &sarows);
     const long long b_ld  = v20_rows_pitch(B, K, &brows);
-    const long long sb_ld = v20_rows_pitch(BS, G, &sbrows);
     const long long y_ld  = v20_rows_pitch(Y, N, &yrows);
-    if (a_ld < K || (a_ld % 4) != 0 || sa_ld < G || b_ld < K || (b_ld % 4) != 0 ||
-        sb_ld < G || y_ld < N)
+    if (a_ld < K || (a_ld % 4) != 0 || sa_ld < G || b_ld < K || (b_ld % 4) != 0 || y_ld < N)
         return V20_NO(RAD_E_STRIDE);
-    if (arows < M || sarows < M || brows < N || sbrows < N || yrows < M)
+    if (arows < M || sarows < M || brows < N || yrows < M)
         return V20_NO(RAD_E_SHAPE);
     if (!v20_aligned(v20_p(A), 4) || !v20_aligned(v20_p(B), 4)) return V20_NO(RAD_E_ALIGN);
 
@@ -4343,67 +4533,66 @@ extern "C" int v20_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
     const bool b_al16 = v20_aligned(v20_p(B), 16) && ((b_ld % 16) == 0);
     const hipStream_t st = (hipStream_t)stream;
 
-    const int8_t*   Ap  = (const int8_t*)v20_p(A);
-    const float*    ASp = (const float*)v20_p(AS);
-    const int8_t*   Bp  = (const int8_t*)v20_p(B);
-    const uint16_t* BSp = (const uint16_t*)v20_p(BS);
-    uint16_t*       Yp  = (uint16_t*)v20_wp(Y);
+    const int8_t* Ap  = (const int8_t*)v20_p(A);
+    const float*  ASp = (const float*)v20_p(AS);
+    const int8_t* Bp  = (const int8_t*)v20_p(B);
+    uint16_t*     Yp  = (uint16_t*)v20_wp(Y);
 
-    if (M <= 4) {
-        const dim3 grid((unsigned)((N + kI8StreamRowsBlk - 1) / kI8StreamRowsBlk));
-        const dim3 block(kI8StreamThreads);
-#define V20_I8_STRM_AL(MTV, AA, BA)                                                               \
-        i8a8_stream_nt_kernel<MTV, AA, BA><<<grid, block, 0, st>>>(                               \
-            Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                                         \
-            (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld)
-#define V20_I8_STRM(MTV)                                                                          \
-        do {                                                                                      \
-            if (a_al16 && b_al16)      V20_I8_STRM_AL(MTV, true, true);                           \
-            else if (a_al16)           V20_I8_STRM_AL(MTV, true, false);                          \
-            else if (b_al16)           V20_I8_STRM_AL(MTV, false, true);                          \
-            else                       V20_I8_STRM_AL(MTV, false, false);                         \
-        } while (0)
-        if (M == 1)      V20_I8_STRM(1);
-        else if (M <= 2) V20_I8_STRM(2);
-        else             V20_I8_STRM(4);
-#undef V20_I8_STRM
-#undef V20_I8_STRM_AL
-    } else if (M <= 16) {
-#define V20_I8_M16_AL(TNV, AA, BA)                                                                \
-        i8a8_tiled_m16_kernel<TNV, AA, BA><<<grid, block, 0, st>>>(                               \
-            Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                                         \
-            (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld)
-#define V20_I8_M16(TNV)                                                                           \
-        do {                                                                                      \
-            const dim3 grid((unsigned)((N + (TNV) - 1) / (TNV)), 1u);                             \
-            const dim3 block((unsigned)((TNV) * 4));                                              \
-            if (a_al16 && b_al16)      V20_I8_M16_AL(TNV, true, true);                            \
-            else if (a_al16)           V20_I8_M16_AL(TNV, true, false);                           \
-            else if (b_al16)           V20_I8_M16_AL(TNV, false, true);                           \
-            else                       V20_I8_M16_AL(TNV, false, false);                          \
-        } while (0)
-        if (N <= 8192) V20_I8_M16(32);
-        else           V20_I8_M16(64);
-#undef V20_I8_M16
-#undef V20_I8_M16_AL
+#define V20_I8_DISPATCH(GV, TLV)                                                                  \
+    do {                                                                                          \
+        if (M <= 4) {                                                                             \
+            const dim3 grid((unsigned)((N + kI8StreamRowsBlk - 1) / kI8StreamRowsBlk));           \
+            const dim3 block(kI8StreamThreads);                                                   \
+            if (M == 1) {                                                                         \
+                if (a_al16 && b_al16)      i8a8_stream_nt_kernel<1, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (a_al16)           i8a8_stream_nt_kernel<1, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (b_al16)           i8a8_stream_nt_kernel<1, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else                       i8a8_stream_nt_kernel<1, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            } else if (M <= 2) {                                                                  \
+                if (a_al16 && b_al16)      i8a8_stream_nt_kernel<2, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (a_al16)           i8a8_stream_nt_kernel<2, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (b_al16)           i8a8_stream_nt_kernel<2, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else                       i8a8_stream_nt_kernel<2, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            } else {                                                                              \
+                if (a_al16 && b_al16)      i8a8_stream_nt_kernel<4, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (a_al16)           i8a8_stream_nt_kernel<4, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (b_al16)           i8a8_stream_nt_kernel<4, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else                       i8a8_stream_nt_kernel<4, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            }                                                                                     \
+        } else if (M <= 16) {                                                                     \
+            if (N <= 8192) {                                                                      \
+                const dim3 grid((unsigned)((N + 31) / 32), 1u);                                   \
+                const dim3 block(32u * 4u);                                                       \
+                if (a_al16 && b_al16)      i8a8_tiled_m16_kernel<32, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (a_al16)           i8a8_tiled_m16_kernel<32, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (b_al16)           i8a8_tiled_m16_kernel<32, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else                       i8a8_tiled_m16_kernel<32, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            } else {                                                                              \
+                const dim3 grid((unsigned)((N + 63) / 64), 1u);                                   \
+                const dim3 block(64u * 4u);                                                       \
+                if (a_al16 && b_al16)      i8a8_tiled_m16_kernel<64, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (a_al16)           i8a8_tiled_m16_kernel<64, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else if (b_al16)           i8a8_tiled_m16_kernel<64, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+                else                       i8a8_tiled_m16_kernel<64, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            }                                                                                     \
+        } else {                                                                                  \
+            const dim3 grid((unsigned)((N + kI8TN - 1) / kI8TN), (unsigned)((M + 63) / 64));      \
+            const dim3 block(kI8TileThreads);                                                     \
+            if (a_al16 && b_al16)          i8a8_tiled_kernel<64, true,  true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            else if (a_al16)               i8a8_tiled_kernel<64, true,  false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            else if (b_al16)               i8a8_tiled_kernel<64, false, true,  GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            else                           i8a8_tiled_kernel<64, false, false, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+        }                                                                                         \
+    } while (0)
+
+    if (grp == 256) {
+        if (two_level) V20_I8_DISPATCH(256, true);
+        else           V20_I8_DISPATCH(256, false);
     } else {
-        const dim3 grid((unsigned)((N + kI8TN - 1) / kI8TN), (unsigned)((M + 63) / 64));
-        const dim3 block(kI8TileThreads);
-#define V20_I8_TILE_AL(TMV, AA, BA)                                                               \
-        i8a8_tiled_kernel<TMV, AA, BA><<<grid, block, 0, st>>>(                                   \
-            Ap, ASp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                                         \
-            (int)a_ld, (int)sa_ld, (int)b_ld, (int)sb_ld, (int)y_ld)
-#define V20_I8_TILE(TMV)                                                                          \
-        do {                                                                                      \
-            if (a_al16 && b_al16)      V20_I8_TILE_AL(TMV, true, true);                           \
-            else if (a_al16)           V20_I8_TILE_AL(TMV, true, false);                          \
-            else if (b_al16)           V20_I8_TILE_AL(TMV, false, true);                          \
-            else                       V20_I8_TILE_AL(TMV, false, false);                         \
-        } while (0)
-        V20_I8_TILE(64);
-#undef V20_I8_TILE
-#undef V20_I8_TILE_AL
+        if (two_level) V20_I8_DISPATCH(128, true);
+        else           V20_I8_DISPATCH(128, false);
     }
+#undef V20_I8_DISPATCH
 
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
