@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head|v20_attn_dense)_device_test\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_GROUPED_TESTS)
@@ -708,6 +708,22 @@ rad_plugin_device_test(l2clip_device_test HALO_ARGS halo_rad_l2_clip)
 rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
   R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
   HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
+
+# v20_attn_dense_device_test: live gfx906 (MI50/MI60) parity & guard check against libref.
+if(RAD_HIP_FOUND AND TARGET libv20 AND TARGET libref)
+  add_executable(v20_attn_dense_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_dense_device_test.cpp)
+  set_target_properties(v20_attn_dense_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(v20_attn_dense_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v20_attn_dense_device_test libv20 libref)
+  add_test(NAME v20_attn_dense_device_test_card
+           COMMAND v20_attn_dense_device_test ${RAD_PLUGIN_OUT}/kernels/libv20.so ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(v20_attn_dense_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
 
 # ================================================================== the device tests on a card
 #

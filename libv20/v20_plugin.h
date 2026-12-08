@@ -15,6 +15,9 @@ int v20_attn_paged_gate_had_quant(const RadArgs*, RadStream);
 int v20_attn_paged_quant_i8(const RadArgs*, RadStream);
 int64_t v20_attn_scratch(const RadArgs*);
 
+/* --- Dense varlen attention (v20_attn_dense.hip) --- */
+int v20_rad_attn_dense(const RadArgs*, RadStream);
+
 /* --- Gemma 4 Q-only norm+RoPE fusion (v20_gemma4_fused.hip) --- */
 int v20_rad_q_norm_rope(const RadArgs*, RadStream);
 
@@ -83,6 +86,7 @@ void v20_collectives_close(void);
 int v20_shape_gemm_w4a8(const RadParam*, int, int, RadOpdDesc*);
 int v20_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int v20_shape_logits_gemm(const RadParam*, int, int, RadOpdDesc*);
+int v20_shape_attn_dense(const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

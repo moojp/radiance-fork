@@ -19,6 +19,7 @@ set(V20_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemma4_fused.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_had_quant_i8g.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_paged.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_dense.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gdn_prefill.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gdn_decode.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w4a8.hip

@@ -41,6 +41,9 @@ static const RadConstraint cAttnPagedGq[] = {
     C_GE("head_dim", 128), C_LE("head_dim", 256), C_DIV("head_dim", 128),
     C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+static const RadConstraint cAttnDenseBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 512), C_GE("gqa", 1),
+};
 static const RadConstraint cQNormRope[] = {
     C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
 };
@@ -210,6 +213,13 @@ static const RadKernelInfo kKernels[] = {
       "pitched bf16 q, bf16 out, bf16 or i8 KV cache, i32 spec_parent",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnPagedTree), NOTUNE,
       nullptr, nullptr, v20_attn_paged_tree, v20_attn_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+
+    { "v20_attn_dense_bf16", "attn_dense", "attn",
+      "wave64 unpaged varlen dense attention over cu_seqlens segments (vision & encoder towers)",
+      "head_dim in 2..512, any gqa, causal or non-causal, optional window/window_right/block/cu_div",
+      "bf16 q, k, v and out, i32 cu_seqlens, fp32 online softmax",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnDenseBf16), NOTUNE,
+      nullptr, nullptr, v20_rad_attn_dense, nullptr, nullptr, nullptr, v20_shape_attn_dense },
 
     /* --- GEMM & logits --- */
     { "v20_gemm_w4a8", "gemm_nt_q", "gemm",

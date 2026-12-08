@@ -92,4 +92,27 @@ int v20_shape_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     V20_PICK(list);
 }
 
+int v20_shape_attn_dense(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    if (M <= 0 || hd < 2 || hd > 512 || gqa <= 0) return RAD_E_UNSUPPORTED;
+    if (gi(p, n_p, "cu_div", 1) != 1) return RAD_E_UNSUPPORTED;
+    const int64_t msl = gi(p, n_p, "max_seqlen", 0);
+    const int64_t S   = (msl > 0 && M > msl) ? ((M + msl - 1) / msl) : 1;
+    if (S > 65535) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    RadOpdDesc cu = opd((uint32_t)RAD_I32, S + 1);
+    cu.fill  = RAD_FILL_INDEX;
+    cu.flags = (uint32_t)RAD_OPD_F_IDX_CU;
+    const RadOpdDesc list[] = {
+        opd(D, M, gqa, hd),
+        opd(D, M, 1, hd),
+        opd(D, M, 1, hd),
+        cu,
+        opd(D, M, gqa, hd),
+    };
+    V20_PICK(list);
+}
+
 } /* extern "C" */
