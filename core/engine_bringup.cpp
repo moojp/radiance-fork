@@ -164,6 +164,32 @@ static MissReport miss_report(const Program& p, bool host_backend) {
 }
 
 /* ================================================================== 1. devices */
+/* The GPU family a gfx target name belongs to: the same families the core's generic targets name
+ * (core/CMakeLists.txt builds for gfx9-, gfx9-4-, gfx10-1-, gfx10-3-, gfx11- and gfx12-generic).
+ * Chips of one family share the instruction set: a kernel library compiled for each member, as
+ * RAD_GPU_TARGETS 'gfx1201;gfx1200' does, runs the same decisions on both, so ranks may span them
+ * (a 9070 beside a 9060). Chips of different families share no kernels at all, so they may not.
+ * "" for a name that is not a gfx target or whose family is unknown; the caller then falls back to
+ * exact names. */
+static std::string gfx_family(const std::string& arch) {
+    std::string a = arch;
+    /* d_props strips feature suffixes; a generic name is not a card's, but comparing one to a
+     * chip would otherwise find them unrelated. */
+    if (size_t c = a.find(':'); c != std::string::npos) a.resize(c);
+    if (size_t g = a.find("-generic"); g != std::string::npos) a.resize(g);
+    static const struct { const char* p, * fam; } kFam[] = {
+        { "gfx12",  "gfx12"   },  /* RDNA4: gfx1200, gfx1201, ... */
+        { "gfx11",  "gfx11"   },  /* RDNA3 */
+        { "gfx103", "gfx10-3" },  /* RDNA2 */
+        { "gfx101",  "gfx10-1" }, /* RDNA1 */
+        { "gfx94",  "gfx9-4"  },  /* CDNA3 */
+        { "gfx9",   "gfx9"    },  /* CDNA1/2 */
+    };
+    for (const auto& f : kFam)
+        if (a.rfind(f.p, 0) == 0) return f.fam;
+    return {};
+}
+
 /* Enumerate usable devices for an engine or fleet.
  *
  * When `all_arches` is true (fleet discovery), every readable device across architectures —
@@ -171,10 +197,12 @@ static MissReport miss_report(const Program& p, bool host_backend) {
  * pinning (`models.NAME.cards`) onto an iGPU while keeping automatic placement on discrete cards
  * whenever discrete cards exist.
  *
- * When `all_arches` is false (one engine), all ranks of an engine must share one architecture.
+ * When `all_arches` is false (one engine), all ranks of an engine must share one GPU family
+ * (gfx_family): chips of one family share the instruction set, so a rank set may span gfx1200 and
+ * gfx1201 (a 9060 XT beside a 9070 XT), each rank running the code objects built for its own card.
  * Integrated GPUs are skipped beside discrete cards unless `prefer` explicitly names an iGPU
- * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its architecture when
- * listed, else the first kept discrete card's architecture. ROCR_VISIBLE_DEVICES /
+ * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its
+ * family when listed, else the first kept discrete card's family. ROCR_VISIBLE_DEVICES /
  * HIP_VISIBLE_DEVICES control what the runtime exposes.
  *
  * `names` receives every device's product name by index ("" if unreadable), for
@@ -186,7 +214,7 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
     if (n <= 0) return RAD_E_DEVICE;
     names->assign((size_t)n, std::string());
 
-    struct D { int i; std::string arch; bool igpu; };
+    struct D { int i; std::string arch, fam; bool igpu; };
     std::vector<D> all;
     bool any_discrete = false;
     std::string inv;
@@ -196,45 +224,61 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
         (*names)[(size_t)i] = p.name;
         const bool igpu = dev_integrated(i);
         inv += fmt("%s%d:%s%s", i ? " " : "", i, p.arch, igpu ? "(integrated)" : "");
-        all.push_back({ i, p.arch, igpu });
+        all.push_back({ i, p.arch, gfx_family(p.arch), igpu });
         any_discrete |= !igpu;
     }
 
-    std::string want;              /* the arch every taken device has when !all_arches */
+    /* The first taken device's family (or exact arch, for a name with no known family); all ranks
+     * must share it. `prefer`, when it names a device the first rule keeps, chooses the family. */
+    std::string want;              /* the family every taken device has when !all_arches */
     bool allow_igpu = all_arches || !any_discrete;
     if (!all_arches && prefer >= 0) {
         for (const D& d : all) {
             if (d.i == prefer) {
-                want = d.arch;
+                want = d.fam.empty() ? d.arch : d.fam;
                 if (d.igpu) allow_igpu = true;
                 break;
             }
         }
     }
     std::string use, skip;
+    std::vector<std::string> taken_arch;
     for (const D& d : all) {
+        const std::string key = d.fam.empty() ? d.arch : d.fam;
         const bool take = (allow_igpu || !d.igpu) &&
-                          (all_arches || want.empty() || want == d.arch);
-        if (take && !all_arches && want.empty()) want = d.arch;
+                          (all_arches || want.empty() || want == key);
+        if (take && !all_arches && want.empty()) want = key;
         std::string& into = take ? use : skip;
         into += fmt("%s%d:%s", into.empty() ? "" : " ", d.i, d.arch.c_str());
-        if (take) out->push_back(d.i);
+        if (take) {
+            out->push_back(d.i);
+            if (!all_arches &&
+                std::find(taken_arch.begin(), taken_arch.end(), d.arch) == taken_arch.end())
+                taken_arch.push_back(d.arch);
+        }
     }
     *inventory = fmt("%s backend, %d device(s) [%s]", device_backend_name(), n, inv.c_str());
 
     /* The backend already printed the inventory (core/device/dispatch.cpp); note only devices
-     * skipped by the filter. */
+     * skipped by the filter, and a mixed-architecture set the filter accepted. */
     if (skip.empty()) {
         *note = std::string();
     } else {
-        *note = fmt("using %zu of %d [%s], ignoring [%s]: %s; each engine serves one architecture "
-                    "(pin a card explicitly via `cards:` or ROCR_VISIBLE_DEVICES)",
+        *note = fmt("using %zu of %d [%s], ignoring [%s]: integrated graphics beside a discrete "
+                    "card, or a different GPU family from the %s, and a rank placed on one would "
+                    "have no kernels behind it there. A process serves one family; the first card "
+                    "`cards` lists chooses it, and ROCR_VISIBLE_DEVICES chooses the devices "
+                    "explicitly",
                     out->size(), n, use.c_str(), skip.c_str(),
-                    allow_igpu ? "a different architecture from the card selected"
-                               : (prefer >= 0 ? "integrated graphics beside a discrete card, or a "
-                                                "different architecture from the first card listed"
-                                              : "integrated graphics beside a discrete card, or a "
-                                                "different architecture from the first card used"));
+                    prefer >= 0 ? "first card listed" : "first card used");
+    }
+    if (taken_arch.size() > 1) {
+        std::string arches;
+        for (const std::string& a : taken_arch) arches += (arches.empty() ? "" : ", ") + a;
+        if (!note->empty()) *note += ". ";
+        *note += fmt("mixing architectures [%s]: one GPU family, and each rank runs the code "
+                     "objects built for its own card, but a collective step waits for the "
+                     "slowest card", arches.c_str());
     }
     return out->empty() ? RAD_E_DEVICE : RAD_OK;
 }
