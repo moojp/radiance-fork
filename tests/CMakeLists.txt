@@ -1268,10 +1268,6 @@ if(TARGET r4d_ggml_wmma_device_test)
     add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
     set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu"
       SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
-    # ...and with the routed launch walking the experts that have rows (r4d_ggml_wmma_moe).
-    add_test(NAME r4d_ggml_wmma_device_test_card_moe_live COMMAND r4d_ggml_wmma_device_test)
-    set_tests_properties(r4d_ggml_wmma_device_test_card_moe_live PROPERTIES LABELS "gpu"
-      SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0;RADIANCE_R4D_MOE_LIVE=1" TIMEOUT 600)
   endif()
 endif()
 

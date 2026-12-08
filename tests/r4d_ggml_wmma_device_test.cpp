@@ -320,9 +320,9 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
 
 /* A decode step's routing as one rank of three sees it: `tok` tokens at top_k over 3 * ne experts,
  * of which this rank holds the first ne, so its T = tok * top_k slots are mostly without an expert
- * (off[ne] < T < ne). Under RADIANCE_R4D_MOE_LIVE=1 the launch walks the experts that have rows
- * (r4d_ggml_wmma_moe); set or not, every routed row is the gemm's row for its token and expert, bit
- * for bit, plain and chained, so the two grids agree. `hot`: an expert every token routes to (more
+ * (off[ne] < T < ne). The launch walks the experts that have rows (r4d_ggml_wmma_moe), and every
+ * routed row is the gemm's row for its token and expert, bit for bit, plain and chained.
+ * `hot`: an expert every token routes to (more
  * than 16 rows, two passes); `tok` 0: one token with nothing routed here, which must still finish. */
 void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s) {
     const int ne = 64;
@@ -432,8 +432,6 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     moe(m256, g256, 2560, 1024, s);
     /* DeepSeek-V4.1-Flash's routed gate_up at decode (288 tile blocks: one row of them walks the
      * experts), and a short N (64: four rows do). */
-    const char* walk = std::getenv("RADIANCE_R4D_MOE_LIVE");
-    fprintf(stderr, "    RADIANCE_R4D_MOE_LIVE=%s\n", walk ? walk : "(unset: a slot a block)");
     moe_rank(m256, g256, 4608, 5120, s);
     moe_rank(m256, g256, 1024, 2560, s);
     moe_rank(m256, g256, 5120, 2304, s);   /* nine blocks a row: DeepSeek V4's down */

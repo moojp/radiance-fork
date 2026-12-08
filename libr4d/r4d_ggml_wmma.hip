@@ -719,25 +719,26 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     const int L = ne < T ? ne : T;
     const int nb = K / 256, tpb = 8 / (nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1);
     const unsigned gx = (unsigned)((N / 16 + tpb - 1) / tpb);
-    /* RADIANCE_R4D_MOE_LIVE=n (n >= 1), opt-in: with fewer rows than experts (T < ne, a decode step)
-     * most of the L slots find no expert with rows (one chat on a 156-expert rank of three: 2.2 of 6
-     * live, the other slots' blocks a quarter of the launch's time), so n rows of blocks walk the
-     * experts that have rows instead: the same tiles of the same experts, the same bits. The grid
-     * keeps 256 blocks where it had them, so a short N still fills the card. T >= ne keeps a slot a
-     * block.
-     * shortcut: an environment switch, measured on one box (3x R9700, tp 3); make it the grid once
-     * other shapes and an expert streamed from the host (the block's later experts wait for it) are. */
-    static const int walk = [] { const char* e = std::getenv("RADIANCE_R4D_MOE_LIVE"); return e ? std::atoi(e) : 0; }();
+    /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
+     * wave a block. iq2w_moe_sa_kernel takes rows of at least 4 blocks (3 measured slower) whose
+     * passes fit its list (a pass's first row takes 10 bits), where a block holds one expert slot.
+     * Both give the same bytes as the walking kernel. */
+    const bool dx = nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax;
+    const bool sa = nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax;
+    /* With fewer rows than experts (T < ne, a decode step) most of the L slots find no expert with
+     * rows (one chat on a 156-expert rank of three: 2.2 of 6 live, the other slots' blocks a
+     * quarter of the launch's time), so the rows of blocks walk the experts that have rows
+     * instead: the same tiles of the same experts, the same bits. The grid keeps 256 blocks where
+     * it had them, so a short N still fills the card. T >= ne keeps a slot a block, and so does a
+     * launch over one x row that iq2w_moe_sa_kernel serves (one token's gate_up): there its pass
+     * list over a slot is faster than a block walking the live experts. */
     unsigned gy = (unsigned)L;
-    if (walk > 0 && T < ne) {
-        const unsigned fill = (gx + 255u) / gx;
-        gy = fill > (unsigned)walk ? fill : (unsigned)walk;
+    if (T < ne && !(AR == 1 && sa && !dx)) {
+        gy = (gx + 255u) / gx;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
     const dim3 g(gx, gy), b(KW * 32);
-    /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
-     * wave a block; the same bytes. More tokens, or other rows, the kernels below. */
-    if (nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax) {
+    if (dx) {
         const dim3 bd(nb * 32);
 #define GW_MOE_DX(CH) R4D_EMIT(s, iq2w_moe_dx_kernel<CH>, g, bd, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
@@ -745,11 +746,10 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
         return chain ? GW_MOE_DX(r4dchain) : GW_MOE_DX(R4dUnchained);
 #undef GW_MOE_DX
     }
-    /* iq2w_moe_sa_kernel, the same bytes, where a block takes one expert slot (gy == L, the default
-     * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
-     * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
-     * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
-    if (nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+    /* iq2w_moe_sa_kernel where a block takes one expert slot (gy == L; on a decode step's walking
+     * grid a block walks several experts and its first thread's list costs more than it saves);
+     * the walking kernel otherwise. */
+    if (sa && gy == (unsigned)L) {
 #define GW_MOE_SA(CH) R4D_EMIT(s, iq2w_moe_sa_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                               (__hip_bfloat16*)y, (long)y_ld, N, K)
