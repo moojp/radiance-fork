@@ -2315,7 +2315,7 @@ extern "C" int rad_kernel_chain(int i) {
     for (int k = 0; k < NELEM(kChained); ++k)
         if (!strcmp(n, kChained[k])) return 2;
     /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp), as
-     * libr4d's kChainedDs41: rows other plugins issue too, not yet measured chained in their steps.
+     * libr4d's kChainedDs41Shared: rows other plugins issue too, not yet measured chained in their steps.
      * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
     static const bool ds41 = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");

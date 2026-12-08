@@ -5951,7 +5951,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
          * decode attention and merge at seven query heads a KV head; the rotary from a table its
          * talker, vocoder and reference encoder share (DeepSeek V4.1 issues it too, and chains
-         * nothing without RADIANCE_DS41_CHAIN=1, which chained it already) */
+         * it in its decode step) */
         "attn_dense_rope_h64_bf16", "attn_window_h64_gqa7_bf16kv", "ds41_rope_rows_bf16",
         /* ...and its vocoder's and reference encoder's short window */
         "attn_window_small_h64_gqa7_bf16kv",
@@ -6105,37 +6105,42 @@ extern "C" int rad_kernel_chain(int i) {
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
-    /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp). The
-     * rows have chained forms, but several are shared with plugins that chain always (the mHC rows,
-     * the scored router), whose steps have not been measured with them chained. mhc_contract is
-     * libgeneric's row, opted in there (gen_rows.cpp).
-     * shortcut: an environment gate, move a row into kChained once every plugin issuing it is measured. */
-    static const bool ds41 = [] {
+    /* DeepSeek V4.1's decode pass (deepseek41.cpp chains its steps). The rows only deepseek41 issues
+     * always chain. The ones it shares with other plugins that chain always or under speculation
+     * (the GGML-coded linears, lm_head and routed experts, the MoE scatter, the scored router, the
+     * indexer's score and top-k) chain only at RADIANCE_DS41_CHAIN=1: those plugins' steps have not
+     * been measured with them chained. mhc_contract and swiglu_clamped are libgeneric's, opted in
+     * there (gen_rows.cpp).
+     * shortcut: an environment gate, move a shared row into kChained once every plugin issuing it is measured. */
+    static const bool ds41_shared = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");
         return s && !std::strcmp(s, "1");
     }();
-    static const char* const kChainedDs41[] = {
-        /* the GGML-coded weights: linears, lm_head, embedding, and routed experts (the launcher
-         * keeps routed experts plain above 4 tokens so high-concurrency steps do not lose CU space) */
-        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
-        "logits_gemm_ggml_qk32_gemv", "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32",
-        "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
-        /* the MoE scatter (small form only; the general form stays plain) */
-        "moe_scatter_i32", "moe_scatter_inv_i32",
-        /* the elementwise rows of a layer and of the pass's ends */
-        "token_map_i32", "stream_gate_add_bf16", "quant_roundtrip_fp8_bf16",
-        "quant_roundtrip_fp4_bf16", "mhc_mix_bf16", "mhc_collapse_bf16", "softmax_pool_bf16",
-        "entry_store_bf16", "router_scored_topk_f32", "router_scored_topk_vl_f32",
-        "embed_lookup_planes_bf16", "rmsnorm_rope_roundtrip_fp8_bf16",
-        "rmsnorm_rope_roundtrip_fp4_bf16", "rope_rows_roundtrip_fp8_bf16",
-        "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
+    static const char* const kChainedDs41Own[] = {
+        /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
+        "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
+        "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",
+        "mhc_collapse_bf16", "softmax_pool_bf16", "entry_store_bf16", "embed_lookup_planes_bf16",
+        "rmsnorm_rope_roundtrip_fp8_bf16", "rmsnorm_rope_roundtrip_fp4_bf16",
+        "rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
         "mhc_post_collapse_rmsnorm_bf16",
-        /* the sparse attention and its indexer (ar_oneshot_3rank_exact is already in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_score_d128_bf16", "ds41_index_candidates",
-        "ds41_index_topk",
+        /* the sparse attention and the indexer's candidates (ar_oneshot_3rank_exact is in kChained) */
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates",
     };
-    if (ds41)
-        for (const char* p : kChainedDs41)
+    static const char* const kChainedDs41Shared[] = {
+        /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts
+         * plain above 4 tokens so high-concurrency steps do not lose CU space) */
+        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
+        "logits_gemm_ggml_qk32_gemv", "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
+        /* the MoE scatter (small form only; the general form stays plain), the scored router */
+        "moe_scatter_i32", "moe_scatter_inv_i32", "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        /* the indexer's score and top-k */
+        "ds41_index_score_d128_bf16", "ds41_index_topk",
+    };
+    for (const char* p : kChainedDs41Own)
+        if (std::strcmp(k->name, p) == 0) return 2;
+    if (ds41_shared)
+        for (const char* p : kChainedDs41Shared)
             if (std::strcmp(k->name, p) == 0) return 2;
     return 0;
 }

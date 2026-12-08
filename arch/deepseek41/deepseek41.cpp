@@ -2991,11 +2991,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
-    /* Chained launches: the decode step's kernels have chained forms, but the gain is measured on
-     * one box only so far (3x R9700, tp 3), so it is opt-in.
-     * shortcut: an environment variable, set chain_pays outright once more boxes confirm it. */
-    if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
-        if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* Chained launches: the decode step's kernels have chained forms. libr4d chains the rows only
+     * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
+     * (rad_kernel_chain). */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 
