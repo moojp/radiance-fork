@@ -1379,7 +1379,7 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
 
 namespace {
 enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
-       kProgFilter = 6 };
+       kProgFilter = 6, kProgRestoration = 7 };
 bool has_once(const char* t, const char* k) {
     const char* a = t ? std::strstr(t, k) : nullptr;
     return a && !std::strstr(a + 1, k);
@@ -1388,7 +1388,7 @@ bool has_once(const char* t, const char* k) {
 
 int Builder::check_program_kind(const char* fn, const char* nm, int self, bool dup_ok) {
     struct Slot { bool on; const char* label; const char* name; };
-    const Slot slots[7] = {
+    const Slot slots[] = {
         { prog_.logits_buf != RAD_NULL_HANDLE, "logits",
           prog_.logits_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.logits_buf].name.c_str() : "" },
         { prog_.pooled_buf != RAD_NULL_HANDLE, "a pooled output",
@@ -1398,17 +1398,18 @@ int Builder::check_program_kind(const char* fn, const char* nm, int self, bool d
         { prog_.is_video_generator(),   "a video generator",  prog_.vgen_str.name.c_str() },
         { prog_.is_shape_generator(),   "a shape generator",  prog_.sgen_name.c_str() },
         { prog_.is_image_filter(),      "an image filter",    prog_.filt_name.c_str() },
+        { prog_.is_restoration(),       "restoration",        "restoration" },
     };
     if (!dup_ok && slots[self].on) {
         err(RAD_E_STATE, "%s: '%s' was already declared; '%s' is a second one",
             fn, slots[self].name, nm);
         return RAD_E_STATE;
     }
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < (int)std::size(slots); ++i) {
         if (i == self || !slots[i].on) continue;
         err(RAD_E_STATE, "%s '%s': this program already declared %s ('%s'); a program generates "
-                         "text, embeds, makes images, audio, video or shapes, or filters pictures "
-                         "-- one of the seven",
+                         "text, embeds, makes images, audio, video or shapes, filters pictures or "
+                         "restores them -- one of the eight",
             fn, nm, slots[i].label, slots[i].name);
         return RAD_E_STATE;
     }
@@ -1564,6 +1565,22 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
     slot = *d;
     slot_name = nm;
     slot.name = nullptr;   /* the plugin's storage; the name is the copy */
+    return RAD_OK;
+}
+
+int Builder::declare_restoration(const RadRestorationDecl* d) {
+    if (finished_) return err(RAD_E_STATE, "declare_restoration after declare finished");
+    const int rc = check_program_kind("declare_restoration", "restoration", kProgRestoration);
+    if (rc != RAD_OK) return rc;
+    if (!d || d->tile_side <= 0 || d->tile_side > 4096 || d->tile_side % 4 ||
+        d->latent_scale <= 0 || d->tile_side % d->latent_scale ||
+        !d->output || d->output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "invalid restoration tile geometry or output handle");
+    const RadBufDecl& px = prog_.buffers[d->output].decl;
+    if (px.dtype != RAD_BF16 || px.domain != RAD_DOMAIN_DEVICE || px.rank != 2 ||
+        px.shape[0] != int64_t(d->tile_side) * d->tile_side || px.shape[1] != 3)
+        return err(RAD_E_INVAL, "restoration output must be a device BF16 RGB tile");
+    prog_.restoration = *d;
     return RAD_OK;
 }
 
@@ -3228,6 +3245,11 @@ int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_generator(d);
+}
+
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_restoration(d);
 }
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {

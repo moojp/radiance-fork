@@ -7,6 +7,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 #include "kld.h"
@@ -3857,6 +3858,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const bool video_gen = ranks_[0]->program.is_video_generator();
     const bool shape_gen = ranks_[0]->program.is_shape_generator();
     const bool filter = ranks_[0]->program.is_image_filter();
+    const bool restoration = ranks_[0]->program.is_restoration();
+    if (restoration && ranks_.size() != 1) {
+        RAD_ERR("the restoration engine requires tensor parallelism of one");
+        return RAD_E_UNSUPPORTED;
+    }
     const bool generator = ranks_[0]->program.is_pass_driven();
     if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_ && !generator) {
         RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), no pooled output "
@@ -3869,7 +3875,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     if (generator) {
         const char* const what = audio_gen ? "audio" : video_gen ? "video"
-                               : shape_gen ? "shapes" : filter ? "larger pictures" : "images";
+                               : shape_gen ? "shapes" : filter ? "larger pictures"
+                               : restoration ? "restorations" : "images";
         if (cfg_.kld() || cfg_.n_spec > 0) {
             RAD_ERR("the '%s' plugin makes %s: --kld and speculative decoding have no tokens to "
                     "work on", plugins_.arch_plugin.c_str(), what);
@@ -3880,6 +3887,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 ranks_[i]->program.is_video_generator() != video_gen ||
                 ranks_[i]->program.is_shape_generator() != shape_gen ||
                 ranks_[i]->program.is_image_filter() != filter ||
+                ranks_[i]->program.is_restoration() != restoration ||
                 !ranks_[i]->program.is_pass_driven()) {
                 RAD_ERR("rank %zu declared a different generator from rank 0's", i);
                 return RAD_E_STATE;
@@ -3890,6 +3898,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
               "after them"
             : video_gen
             ? "a video generator: a prompt is read by its own request's steps and keeps no KV"
+            : restoration
+            ? "a restoration model: each image tile comes from the source and keeps no KV"
             : shape_gen
             ? "a shape generator: a picture is read by its own request's steps and keeps no KV"
             : filter
@@ -4066,6 +4076,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         flt_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
+    } else if (restoration) {
+        auto d = std::make_unique<gen::RestorationDriver>();
+        RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream()));
+        restoration_ = d.get();
+        gen_ = std::move(d);
     } else if (shape_gen) {
         /* As for the image generator below. */
         std::vector<gen::ShapeDriver::RankIO> gio;

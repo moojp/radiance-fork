@@ -65,7 +65,7 @@ void sweep_buffers_trim();
 class Kld;
 class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
-                struct IPassDriver; }
+                class RestorationDriver; struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -965,6 +965,7 @@ private:
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
     gen::FilterDriver*                flt_gen_ = nullptr;
+    gen::RestorationDriver*           restoration_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them. */

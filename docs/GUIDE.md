@@ -309,6 +309,15 @@ curl -s localhost:8000/v1/videos/$ID
 curl -s localhost:8000/v1/videos/$ID/content -o out.mp4
 ```
 
+**Image upscaling:** an image filter (ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR) or a restoration
+model answers `/v1/images/edits` with the picture upscaled by `scale`, resized to `outscale` or
+`size` (WIDTHxHEIGHT at the picture's aspect) when given. Without `scale`, a target runs the
+smallest scale that reaches it. Requests wait for the one before them.
+```sh
+curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scale=2 \
+  | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
 **Speech / Music (`/v1/audio/speech`) & ASR (`/v1/audio/transcriptions`):**
 ```sh
 curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \

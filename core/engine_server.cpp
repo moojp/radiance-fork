@@ -4,6 +4,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 #include "mm/processor.h"
@@ -431,7 +432,7 @@ int Engine::run_server() {
     o.audio_model = aud_gen_ != nullptr;
     o.video_model = vid_gen_ != nullptr;
     o.shape_model = shp_gen_ != nullptr;
-    o.filter_model = flt_gen_ != nullptr;
+    o.filter_model = flt_gen_ != nullptr || restoration_ != nullptr;
     o.decision_type = rad_meta_gets(&meta_, "decision.type", "");
     /* clef's learned scalars, which the server applies to what the head returns (server/adapters/clef.h);
      * rad-convert writes them beside decision.type. */
@@ -1264,6 +1265,21 @@ int Engine::run_server() {
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
                                           : "takes no images or video");
 
+    struct RestorationBridge final : server::IImageFilter {
+        gen::RestorationDriver* drv = nullptr;
+        const gen::FilterInfo& info() const override { return drv->info(); }
+        int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+        int64_t queued() const override { return drv->queued(); }
+        int64_t running() const override { return drv->running(); }
+    } restoration_bridge;
+    if (restoration_) {
+        restoration_bridge.drv = restoration_;
+        d.filter = &restoration_bridge;
+        RAD_INFO("restoration: a picture to 1, 2 or 4x its size in tiles of %d pixels",
+                 (int)restoration_->info().tile);
+    }
     server::Server srv(d, o);
     {
         std::lock_guard<std::mutex> lk(srv_mu_);
@@ -1345,7 +1361,7 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
-    else if (flt_gen_)
+    else if (flt_gen_ || restoration_)
         RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
                  "are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (shp_gen_)

@@ -1341,6 +1341,20 @@ enum {
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
 
+/* A restoration model, served on a single rank as an image filter is (scales 1, 2 and 4, the
+ * default 4; rad_declare_image_filter) by a driver of its own. A still runs one tile at a time
+ * through the COND, DENOISE and DECODE passes, which carry the tile's reference pixels, its size
+ * and the scale in plugin_words_h[0]; the decoder leaves the tile in `output` as interleaved BF16
+ * RGB in [-1, 1], [tile_side * tile_side, 3]. `latent_scale` is the pixels a latent cell covers,
+ * which a tile's sides are multiples of. */
+typedef struct RadRestorationDecl {
+    int32_t tile_side;
+    int32_t latent_scale;
+    rad_buf output;
+} RadRestorationDecl;
+
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
+
 /* ================================================================== adapter key names */
 /* How LoRA files written for this model name its linears, for an image or video generator served
  * with runtime adapters (--lora, --lora-dir, --max-loras; core/lora/). Adapter files from training

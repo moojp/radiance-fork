@@ -523,10 +523,13 @@ public:
     RadImageFilterDecl filter{};
     std::string        filt_name;
     bool is_image_filter() const { return filter.scale != 0; }
-    /* Driven by passes, not token steps: any generator, and the image filter. */
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator() || is_image_filter();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
