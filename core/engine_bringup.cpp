@@ -77,8 +77,9 @@ namespace rad {
  *     refusing constraint.
  *   - A device miss a host kernel stands in for is not a hole: the planner runs the op on the host
  *     with its weights in the container's mapping (how `embed_lookup_q` serves a table too large
- *     for VRAM). An op with no weights has nothing to place, so on a card its host kernel cannot
- *     stand in (paged attention reads a VRAM cache).
+ *     for VRAM). An op with no weights has nothing to place, and on a card an op reading or
+ *     writing a device-domain buffer cannot move either (a host kernel cannot dereference it), so
+ *     on a card neither's host kernel can stand in (paged attention reads a VRAM cache).
  *   - A host miss only removes one placement option and is normal for a GPU library: one line for
  *     all of them.
  *
@@ -114,9 +115,14 @@ static MissReport miss_report(const Program& p, bool host_backend) {
             p.ops[(size_t)m->index].base.get_i("exact", &exact) && exact == 0)
             r.lossy_wire = true;
         r.device.push_back(m->line());
+        const bool dev_bufs = !host_backend && m->index > 0 && (size_t)m->index < p.ops.size() &&
+                              p.ops[(size_t)m->index].device_bufs;
         if (!no_host.count(std::make_pair(m->index, m->span)))
             r.device.back() += " (its host kernel cannot stand in: the op has no weights for "
                                "the planner to place on the host)";
+        else if (dev_bufs)
+            r.device.back() += " (its host kernel cannot stand in: the op reads or writes a "
+                               "device-domain buffer, which a host kernel cannot dereference)";
     }
 
     std::vector<std::string> host_only_ops;

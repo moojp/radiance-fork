@@ -745,6 +745,35 @@ TEST(a_device_hole_is_decided_per_instance) {
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
 }
 
+/* A weighted op whose buffers live in the device arena cannot move to the host on a card either:
+ * a host kernel cannot dereference device pointers, so the runtime's host-run clause would refuse
+ * it and its device miss is a hole even though a host kernel exists. The host backend ignores the
+ * buffer domains and runs the op on the host. */
+TEST(a_device_bufs_device_miss_is_a_hole_on_a_card_only) {
+    Program p;
+    p.ops.resize(2);
+    p.ops[1].op = "gemm_nt";
+    p.ops[1].index = 1;
+    p.ops[1].weights = { 1 };
+    p.ops[1].device_bufs = true;
+    Program::Miss m;
+    m.op = "gemm_nt";
+    m.span = "M <= 64";
+    m.why = "no kernel matched";
+    m.domain = RAD_DOMAIN_DEVICE;
+    m.index = 1;
+    p.misses.push_back(m);                            /* its host kernel exists */
+
+    CHECK_EQ((int)p.device_holes(false).size(), 1);
+    CHECK_EQ(p.device_holes(false)[0]->index, 1);
+    CHECK_EQ((int)p.device_holes(true).size(), 0);
+
+    /* Without the device buffers the same miss is not a hole: the planner moves the op to the
+     * host by placing its weight there. */
+    p.ops[1].device_bufs = false;
+    CHECK_EQ((int)p.device_holes(false).size(), 0);
+}
+
 /* ================================================================== init, after the whole graph */
 TEST(a_refusing_init_becomes_a_miss_and_not_an_abort) {
     NEED_PLUGIN(reg)

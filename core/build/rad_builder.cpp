@@ -57,7 +57,13 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
         /* An instance with no weight has nothing the planner places, so nothing moves it. */
         const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
                                 ops[(size_t)m.index].weights.empty();
-        if (host_kernel && (host_backend || !weightless)) continue;
+        /* On a card (!host_backend) device-domain buffers are the same wall as no weight: the
+         * runtime's host-run clause refuses an op reading or writing one (ctx.cpp's
+         * !oi.device_bufs), so the op cannot move to the host and its host kernel cannot stand
+         * in. The host backend ignores the domains and runs the op on the host either way. */
+        const bool device_bufs = m.index > 0 && (size_t)m.index < ops.size() &&
+                                 ops[(size_t)m.index].device_bufs;
+        if (host_kernel && (host_backend || (!weightless && !device_bufs))) continue;
         out.push_back(&m);
     }
     return out;
