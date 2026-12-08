@@ -496,29 +496,26 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 
 }  // namespace
 
-/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1,
- * every world declares and issues the stock program, and at 1 every world but three still does. At
- * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
+/* The fused all-reduce + post + collapse at three ranks, against the separate all-reduce (ar_pcn3
+ * cleared): every world but three declares and issues the same program either way, and four ranks
+ * fuse either way. On three ranks the fused op is declared on the layers a four-rank declare has it on, on every
  * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
  * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
  * layer fewer (two on the attention-zero rank, whose post and collapse it also is), and a wider
  * prefill issues the stock ops. Every layer's attention all-reduce goes the same way into the
  * ffn side's post + collapse + norm, on every rank: one more launch a layer fewer. */
-TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
-    struct Pcn3Env {
-        explicit Pcn3Env(const char* v) {
-            if (v) setenv("RADIANCE_DS41_AR_PCN3", v, 1);
-            else unsetenv("RADIANCE_DS41_AR_PCN3");
-        }
-        ~Pcn3Env() { unsetenv("RADIANCE_DS41_AR_PCN3"); }
+TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
+    struct Pcn3 {
+        explicit Pcn3(bool on) { deepseek41::ar_pcn3 = on; }
+        ~Pcn3() { deepseek41::ar_pcn3 = true; }
     };
     const std::string fused = "ar_mhc_post_collapse_rmsnorm", plain = "mhc_post_collapse_rmsnorm";
 
-    /* four ranks: where the fused op is declared, and that the variable changes nothing there */
+    /* four ranks: where the fused op is declared, and that the three-rank choice changes nothing there */
     bool tp4[4] = {};
     uint64_t hash4[2] = {};
     for (int on = 0; on < 2; ++on) {
-        Pcn3Env env(on ? "1" : nullptr);
+        Pcn3 p(on != 0);
         Ds41Meta dm(2, false, false, 4);
         MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
         mk.set("deepseek41.expert_count", "16");
@@ -547,7 +544,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             std::vector<std::string> stock_dec, stock_wide;
             int stock_ar = 0;
             {
-                Pcn3Env env(nullptr);
+                Pcn3 p(false);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -559,14 +556,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
-            {
-                Pcn3Env env("0");
-                StepRun s(rank, world);
-                REQUIRE_EQ(s.rc, RAD_OK);
-                CHECK_EQ(s.hash(), stock);
-            }
-            Pcn3Env env("1");
-            StepRun s(rank, world);
+            StepRun s(rank, world);   /* as declared outside tests: fused at three ranks */
             REQUIRE_EQ(s.rc, RAD_OK);
             CHECK(steps_ok(s.steps));
             if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }

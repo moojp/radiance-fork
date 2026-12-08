@@ -482,10 +482,6 @@ struct Model {
      * the tower keeps vision_config in its metadata but carries neither, and serves text. */
     bool vl = false;
     int n_stage = 0;
-    /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
-     * (ar_pcn_world). Unset, the program at every world is the stock one.
-     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
-    bool ar_pcn3 = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Unset or 0, the program is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -844,10 +840,12 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
  * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
 static constexpr int64_t kArPcnMaxRows = 32;
 
-/* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
- * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
+/* The worlds the fused form below runs at: four, and three on the exact wire (the three-rank row
+ * has no lossy form, and its fold is the three-rank all_reduce's). A test clears ar_pcn3 for the
+ * separate all-reduce at three ranks. */
+static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
-    return m.g.world == 4 || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
+    return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
 }
 
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
@@ -2167,7 +2165,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
-    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
