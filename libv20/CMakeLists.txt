@@ -30,6 +30,7 @@ set(V20_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_vocab_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_collectives.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_moe.hip
 )
 
 set(V20_DECL_SRCS

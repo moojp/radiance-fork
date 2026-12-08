@@ -150,6 +150,25 @@ static const RadConstraint cGdnConvRecurrentTree[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
     C_GE("q_len", 1), C_LE("q_len", 16), C_IN("state_form", "anchor"),
 };
+static const RadConstraint cRouterGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeScatter[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGather[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGemmI8[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_IN("a_group", "128 256"),
+};
+static const RadConstraint cMoeGemmBf16[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 8), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
 
 /* ================================================================== kernel rows */
 
@@ -449,6 +468,57 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2, dtype in f32/u32/i32", "32-bit x -> y",
       RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cAgHost), NOTUNE,
       v20_ar_host_init, v20_ar_fini, v20_rad_all_gather_f32, nullptr, nullptr, nullptr, nullptr },
+
+    /* --- MoE routing, gather, and grouped GEMM (v20_moe.hip) --- */
+    { "v20_router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
+      "wave64 router bf16 GEMM (+ optional shared gate) + exact softmax top-k + stable scatter",
+      "1<=M<=64, M*top_k<=1024, K%16==0, 1<=n_expert<=512, 1<=top_k<=32, dtype=bf16",
+      "bf16 a, b, optional gate_b -> bf16 logits, optional gate, i32 ids, bf16/f32 ew, i32 sorted/off/cnt",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cRouterGemmTopkScatter), NOTUNE,
+      nullptr, nullptr, v20_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_moe_scatter_i32", "moe_scatter", "moe",
+      "wave64 stable counting sort of routing slots by expert (1-WG small path + 3-pass general)",
+      "M>=1, 1<=n_expert<=512, top_k>=1, expert_base>=0, optional protect<=8",
+      "i32 expert_ids -> i32 sorted_tok, expert_offset, expert_count",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeScatter), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_scatter, v20_rad_moe_scatter_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_scatter_inv_i32", "moe_scatter_inv", "moe",
+      "wave64 stable counting sort of routing slots by expert, also writing per-slot inverse map",
+      "M>=1, 1<=n_expert<=512, top_k>=1, expert_base>=0, optional protect<=8",
+      "i32 expert_ids -> i32 sorted_tok, expert_offset, expert_count, inv",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeScatter), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_scatter_inv, v20_rad_moe_scatter_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gather_bf16", "moe_gather", "moe",
+      "wave64 weighted gather back to token order in ascending slot order (+ optional shared arm)",
+      "M>=1, n>=1, top_k>=1, dtype=bf16, act in none/sigmoid",
+      "bf16 y_expert, bf16/f32 expert_w, i32 sorted_tok, optional bf16 shared/gate -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGather), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gather, v20_rad_moe_gather_scratch, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gather_inv_bf16", "moe_gather_inv", "moe",
+      "wave64 weighted gather reading precomputed inverse map from moe_scatter_inv",
+      "M>=1, n>=1, top_k>=1, dtype=bf16, act in none/sigmoid",
+      "bf16 y_expert, bf16/f32 expert_w, i32 inv, optional bf16 shared/gate -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGather), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gather_inv, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gemm_i8a8", "moe_gemm_q", "moe",
+      "wave64 sdot4_i8x4 grouped MoE GEMM (NT streaming decode + LDS-tiled prefill)",
+      "M>=1, N>=1, K%128==0, group=128, a_group in {128,256}, dtype in {i8a8,i8a8h}",
+      "i8 a, f32 a_scale, parity i8 expert tables with bf16/f16/f32 scales -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmI8), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gemm_i8a8, v20_rad_moe_gemm_i8a8_scratch,
+      v20_rad_layout_moe_i8, nullptr, nullptr, nullptr },
+
+    { "v20_moe_gemm_bf16", "moe_gemm", "moe",
+      "wave64 FP32-accumulated BF16 grouped MoE GEMM (NT streaming decode + LDS-tiled prefill)",
+      "M>=1, N>=1, K%8==0, 1<=n_expert<=65536, top_k>=1, dtype=bf16",
+      "bf16 a, bf16 expert table -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cMoeGemmBf16), NOTUNE,
+      nullptr, nullptr, v20_rad_moe_gemm_bf16, v20_rad_moe_gemm_bf16_scratch, nullptr, nullptr, nullptr },
 };
 
 /* ================================================================== plugin exports */
