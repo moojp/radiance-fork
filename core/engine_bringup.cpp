@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
+#include "gpu_family.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -164,31 +165,8 @@ static MissReport miss_report(const Program& p, bool host_backend) {
 }
 
 /* ================================================================== 1. devices */
-/* The GPU family a gfx target name belongs to: the same families the core's generic targets name
- * (core/CMakeLists.txt builds for gfx9-, gfx9-4-, gfx10-1-, gfx10-3-, gfx11- and gfx12-generic).
- * Chips of one family share the instruction set: a kernel library compiled for each member, as
- * RAD_GPU_TARGETS 'gfx1201;gfx1200' does, runs the same decisions on both, so ranks may span them
- * (a 9070 beside a 9060). Chips of different families share no kernels at all, so they may not.
- * "" for a name that is not a gfx target or whose family is unknown; the caller then falls back to
- * exact names. */
-static std::string gfx_family(const std::string& arch) {
-    std::string a = arch;
-    /* d_props strips feature suffixes; a generic name is not a card's, but comparing one to a
-     * chip would otherwise find them unrelated. */
-    if (size_t c = a.find(':'); c != std::string::npos) a.resize(c);
-    if (size_t g = a.find("-generic"); g != std::string::npos) a.resize(g);
-    static const struct { const char* p, * fam; } kFam[] = {
-        { "gfx12",  "gfx12"   },  /* RDNA4: gfx1200, gfx1201, ... */
-        { "gfx11",  "gfx11"   },  /* RDNA3 */
-        { "gfx103", "gfx10-3" },  /* RDNA2 */
-        { "gfx101",  "gfx10-1" }, /* RDNA1 */
-        { "gfx94",  "gfx9-4"  },  /* CDNA3 */
-        { "gfx9",   "gfx9"    },  /* CDNA1/2 */
-    };
-    for (const auto& f : kFam)
-        if (a.rfind(f.p, 0) == 0) return f.fam;
-    return {};
-}
+/* The GPU family a gfx target name belongs to (gpu_family.h, shared with the fleet): chips of one
+ * family share the instruction set, so one engine's ranks may span gfx1200 and gfx1201. */
 
 /* Enumerate usable devices for an engine or fleet.
  *
@@ -6395,7 +6373,7 @@ int Engine::start() {
         devs = cfg_.devices;
     }
     if ((int)devs.size() < cfg_.tp) {
-        RAD_ERR("--tp %d needs %d devices of one architecture; %zu are usable [%s]",
+        RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
                 cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }

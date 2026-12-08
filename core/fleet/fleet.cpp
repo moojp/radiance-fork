@@ -4,6 +4,7 @@
 #include "fleet/policy.h"
 #include "engine.h"
 #include "engine_hostmem.h"
+#include "gpu_family.h"
 #include "hf_model.h"
 #include "rad_internal.h"
 #include "server/front.h"
@@ -588,13 +589,14 @@ private:
         auto it = card_arch_.find(card);
         return it == card_arch_.end() ? std::string() : it->second;
     }
-    /* Group `cards` by GPU architecture in first-seen order; each engine's TP ranks must share
-     * one architecture. */
+    /* Group `cards` by GPU family (gpu_family.h: gfx1200 and gfx1201 are one family) in first-seen
+     * order; each engine's TP ranks must share one family, and each rank then runs the code objects
+     * built for its own card. */
     std::vector<std::vector<int>> group_by_arch(const std::vector<int>& cards) const {
         std::vector<std::string> order;
         std::map<std::string, std::vector<int>> by;
         for (int c : cards) {
-            const std::string a = arch_of(c);
+            const std::string a = gfx_family_key(arch_of(c));
             if (!by.count(a)) order.push_back(a);
             by[a].push_back(c);
         }
@@ -955,23 +957,23 @@ bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std
                std::to_string(may.size()) + " are available";
         return false;
     }
-    /* An engine's TP ranks must all share one GPU architecture: partition candidate cards by
-     * architecture and consider only groups with at least `tp` cards. */
+    /* An engine's TP ranks must all share one GPU family: partition candidate cards by family
+     * (gfx1200 + gfx1201 count as one) and consider only groups with at least `tp` cards. */
     std::vector<std::vector<int>> groups = group_by_arch(may);
     groups.erase(std::remove_if(groups.begin(), groups.end(),
                                 [tp](const std::vector<int>& g) { return (int)g.size() < tp; }),
                  groups.end());
     if (groups.empty()) {
         *why = "tp " + std::to_string(tp) + " needs " + std::to_string(tp) +
-               " cards of one architecture; no available architecture group has enough";
+               " cards of one GPU family; no available family has enough";
         return false;
     }
     if (!use_broker()) {
         out->assign(groups.front().begin(), groups.front().begin() + tp);
         return true;
     }
-    /* The room plan and the fallback below see only cards of one architecture within what this
-     * model may use, so a model is never planned onto another card or split across architectures. */
+    /* The room plan and the fallback below see only cards of one GPU family within what this
+     * model may use, so a model is never planned onto another card or split across families. */
     const std::vector<CardRoom> all_rooms = rooms();
     const int64_t guess = first_guess(m.claim, cfg);
     std::vector<Resident> res = residents(&m);
@@ -2985,8 +2987,8 @@ std::string Fleet::reload() {
             if (tp > (int)max_same_arch) {
                 if (tp <= (int)avail.size())
                     return "models." + e.name + ": tp " + std::to_string(tp) + " needs " +
-                           std::to_string(tp) + " cards of one architecture; at most " +
-                           std::to_string(max_same_arch) + " share an architecture among " +
+                           std::to_string(tp) + " cards of one GPU family; at most " +
+                           std::to_string(max_same_arch) + " share a family among " +
                            cards_str(avail);
                 return "models." + e.name + ": tp " + std::to_string(tp) + " needs " +
                        std::to_string(tp) + " cards; " + std::to_string(avail.size()) +
@@ -3704,8 +3706,8 @@ int Fleet::run() {
         const int tp = std::max(e.cfg.tp, 1);
         if (tp > (int)max_same_arch) {
             if (tp <= (int)avail.size())
-                RAD_ERR("models.%s: tp %d needs %d cards of one architecture; at most %zu share "
-                        "an architecture among %s", e.name.c_str(), e.cfg.tp, tp, max_same_arch,
+                RAD_ERR("models.%s: tp %d needs %d cards of one GPU family; at most %zu share "
+                        "a family among %s", e.name.c_str(), e.cfg.tp, tp, max_same_arch,
                         cards_str(avail).c_str());
             else
                 RAD_ERR("models.%s: tp %d needs %d cards; %zu are available", e.name.c_str(),
