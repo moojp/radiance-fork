@@ -598,14 +598,6 @@ struct MoeQ {
     /* A consumer that takes this block's exact all-reduce on every step of at most this many
      * rows, whatever the world (deepseek41's three-rank fused collapse); 0: none. */
     int64_t ar_out_rows = 0;
-    /* Above 0: on a step of at most this many rows the shared arm's first stage and the caller's
-     * Beside work are issued behind the router's projection, ahead of its selection, instead of
-     * behind the routed gate_up. For a routed gate_up that fills the card on its own (the coded
-     * experts at decode), where that work only queued behind it while the router's small
-     * launches left the card idle. The same ops on the same operands, in another order; only
-     * with the separate sigmoid router. 0 (every other caller): the order pass() describes. */
-    int64_t sh_router_rows = 0;
-
     /* Reads the stored expert format from layer `l`'s first expert's gate_up encoding into `cfg`
      * (expert_w4, expert_rot, ...). That name map is declared here and skipped by declare(). Called
      * before any layer is declared, because the architecture sizes the rotated activation and
@@ -2522,8 +2514,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
-    const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
-                           !(glm_router.masked() && vl_mask_);
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2535,12 +2525,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     } else if (c.sigmoid_router) {
         if (glm_router.masked() && vl_mask_)
             glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
-        else if (sh_router) {
-            glm_router.project(c_, r0, rows, r0);
-            shared_up(c_, T, r0, rows);
-            if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-            glm_router.select(c_, rows, r0);
-        } else
+        else
             glm_router.step(c_, r0, rows, r0);
     } else if (c.ext_router) {
         /* the caller wrote ids and ew for the whole step */
@@ -2598,7 +2583,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
     const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
-    if (sh_first && !sh_router)
+    if (sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
@@ -2654,10 +2639,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
                     brows(w.eoff, ne + 1));
-    if (shared && !sh_first && !sh_router)
+    if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
+    if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of

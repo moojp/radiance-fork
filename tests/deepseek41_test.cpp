@@ -610,32 +610,19 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
     }
 }
 
-/* RADIANCE_DS41_STEP_TRIM is a bit a trim, each off by default: unset or 0, every rank of one and
- * of three declares and issues the stock program. Bit 4 fills the shared arm's ones plane once a
- * step, so a step issues a fill a layer fewer and one more. Bit 2 declares the routing table, a
- * persistent [layers, experts] i32 buffer the routers write by row, and issues what stock does.
- * Bit 1 issues stock's ops in another order: each layer's ffn mix (and the shared gate_up ahead
- * of it) before the router's selection, on a step inside the row bound; a wider prefill keeps
- * stock's order. No bit adds a kind of lint finding, alone or together. */
-TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
-    struct TrimEnv {
-        explicit TrimEnv(const char* v) {
-            if (v) setenv("RADIANCE_DS41_STEP_TRIM", v, 1);
-            else unsetenv("RADIANCE_DS41_STEP_TRIM");
-        }
-        ~TrimEnv() { unsetenv("RADIANCE_DS41_STEP_TRIM"); }
+/* The step's trims, both on: against the untrimmed program (step_trims 0), every rank of one and
+ * of three declares and issues only each trim's own changes. kTrimOnes fills the shared arm's ones
+ * plane once a step, so a step issues a fill a layer fewer and one more. kTrimRouteTable declares
+ * the routing table, a persistent [layers, experts] i32 buffer the routers write by row, and issues
+ * what the untrimmed program does. Neither adds a kind of lint finding, alone or together. */
+TEST(ds41_step_trims_are_on_and_each_changes_only_its_own_ops) {
+    struct Trims {
+        explicit Trims(int t) { deepseek41::step_trims = t; }
+        ~Trims() { deepseek41::step_trims = deepseek41::kTrimRouteTable | deepseek41::kTrimOnes; }
     };
-    const std::string select = "router_scored_topk", mix = "mhc_mix";
     const auto no_fill = [](std::vector<std::string> v) {
         v.erase(std::remove(v.begin(), v.end(), std::string("fill")), v.end());
         return v;
-    };
-    /* what is issued right before each selection */
-    const auto before_select = [&](const std::vector<std::string>& v) {
-        std::vector<std::string> out;
-        for (size_t i = 1; i < v.size(); ++i)
-            if (v[i] == select) out.push_back(v[i - 1]);
-        return out;
     };
     for (int world : { 1, 3 }) {
         for (int rank = 0; rank < world; ++rank) {
@@ -644,7 +631,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
             std::vector<std::string> stock_dec, stock_wide;
             std::set<std::string> stock_lint;
             {
-                TrimEnv env(nullptr);
+                Trims t(0);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -653,20 +640,19 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 stock_routed = s.steps[0]->routed_layers.size();
                 CHECK_EQ(stock_routed, (size_t)4);
                 CHECK_EQ(s.b.route_table, (rad_buf)0);
-                CHECK_EQ(count_issued(before_select(stock_dec), mix), 0);
                 auto wide = kit(s.b, {}, { 40 }, 0);
                 const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
             {
-                TrimEnv env("0");
-                StepRun s(rank, world);
+                StepRun s(rank, world);   /* as declared outside tests: both trims */
                 REQUIRE_EQ(s.rc, RAD_OK);
-                CHECK_EQ(s.hash(), stock);
+                CHECK_EQ(deepseek41::models[rank]->trim, deepseek41::kTrimRouteTable | deepseek41::kTrimOnes);
+                CHECK(s.hash() != stock);
             }
-            for (int bits : { 1, 2, 4, 7 }) {
-                TrimEnv env(std::to_string(bits).c_str());
+            for (int bits : { 2, 4, 6 }) {
+                Trims t(bits);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK(steps_ok(s.steps));
@@ -701,23 +687,9 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 }
                 CHECK_EQ(s.steps[0]->routed_layers.size(), stock_routed);
 
-                /* bit 1: stock's ops, the mix ahead of each selection; not on the wide step */
+                /* the untrimmed program's other ops, in its order */
                 CHECK(no_fill(got_wide) == no_fill(stock_wide));
-                for (int l = 0; l < 4; ++l)
-                    CHECK_EQ(m.layers[(size_t)l].moe.sh_router_rows,
-                             (int64_t)((bits & 1) ? deepseek41::kArPcnMaxRows : 0));
-                if (!(bits & 1)) {
-                    CHECK(no_fill(got) == no_fill(stock_dec));
-                } else {
-                    auto a = no_fill(got), e = no_fill(stock_dec);
-                    CHECK(a != e);
-                    std::sort(a.begin(), a.end());
-                    std::sort(e.begin(), e.end());
-                    CHECK(a == e);
-                    const auto prev = before_select(got);
-                    CHECK_EQ(prev.size(), (size_t)4);
-                    CHECK_EQ(count_issued(prev, mix), 4);
-                }
+                CHECK(no_fill(got) == no_fill(stock_dec));
             }
         }
     }

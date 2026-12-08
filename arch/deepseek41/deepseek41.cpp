@@ -405,8 +405,11 @@ struct IqrQOp {
     int64_t K  = 0;
 };
 
-/* RADIANCE_DS41_STEP_TRIM's bits (Model::trim). */
-enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
+/* The step's trims (Model::trim), neither of which changes a byte of the output: each layer's
+ * router writes its own row of the routing table, and the shared arm's ones plane is filled once a
+ * step instead of once a layer. Declare applies step_trims; a test sets 0 for the untrimmed program. */
+enum { kTrimRouteTable = 2, kTrimOnes = 4 };
+static int step_trims = kTrimRouteTable | kTrimOnes;
 
 struct Model {
     Names nm{};
@@ -486,9 +489,7 @@ struct Model {
      * (ar_pcn_world). Unset, the program at every world is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
     bool ar_pcn3 = false;
-    /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
-     * which changes a byte of the output. Unset or 0, the program is the stock one.
-     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    /* The trims declare applies (kTrim*, from step_trims). */
     int trim = 0;
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
     rad_op shared_one = 0;
@@ -1624,10 +1625,6 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
-    /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
-     * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
-     * row cap is the decode bound here too. */
-    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = kArPcnMaxRows;
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
 }
@@ -2168,7 +2165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
-    if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
+    m.trim = step_trims;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
