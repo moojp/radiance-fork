@@ -2,6 +2,7 @@
 #include "server_fakes.h"
 #include "gen/restoration_driver.h"
 #include "mm/media.h"
+#include "mm/mp4.h"
 #include "rad_device.h"
 #include "rad_plugin.h"
 
@@ -99,4 +100,77 @@ TEST(images_edits_upscales_through_a_restoration_model) {
     CHECK_EQ(json::parse(smaller.body)["scale"], 2);
 }
 
+/* A model that restores clips states their frame count, the upscaled frame's side bound and grid;
+ * one that restores stills only (no clip deps) or a build that cannot encode H.264 states none. */
+TEST(a_clip_restoration_card_states_its_frame_side_and_multiple) {
+    struct Clips final : IRestorationGen {
+        RadRestorationDecl decl{};
+        const RadRestorationDecl& info() const override { return decl; }
+        int submit(gen::ClipRestorationRequest, std::string*) override { return RAD_E_STATE; }
+    } clips;
+    clips.decl.tile_side = 1024;
+    clips.decl.latent_scale = 16;
+    clips.decl.clip_frames = 21;
+    Fixture fixture(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.restoration = &clips; }});
+    json caps = json::parse(fixture.get("/v1/models").body)["data"][0]["capabilities"];
+    if (mm::h264_roundtrip_available()) {
+        CHECK_EQ(caps.value("upscale_max_frames", 0), 256);
+        CHECK_EQ(caps.value("upscale_max_clip_side", 0), 1024);
+        CHECK_EQ(caps.value("upscale_clip_size_multiple", 0), 16);
+    } else {
+        CHECK(!caps.contains("upscale_max_clip_side"));
+    }
+    Fixture stills(Fixture::Tweak{[&](ServerOptions&, Deps&) {}});
+    caps = json::parse(stills.get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(!caps.contains("upscale_max_frames"));
+    CHECK(!caps.contains("upscale_max_clip_side"));
+    CHECK(!caps.contains("upscale_clip_size_multiple"));
+}
+/* A clip job reports the engine's passes as its progress while it runs. */
+TEST(a_clip_job_reports_progress_as_passes_finish) {
+    if (!mm::h264_roundtrip_available()) SKIP("H.264 unavailable");
+    struct Clips final : IRestorationGen {
+        RadRestorationDecl decl{};
+        std::shared_ptr<gen::VideoTicket> ticket;
+        const RadRestorationDecl& info() const override { return decl; }
+        int submit(gen::ClipRestorationRequest r, std::string*) override {
+            r.ticket->steps = 6;
+            ticket = r.ticket;
+            return RAD_OK;
+        }
+    } clips;
+    clips.decl.tile_side = 64;
+    clips.decl.latent_scale = 16;
+    clips.decl.clip_frames = 5;
+    Fixture fixture(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.restoration = &clips; }});
+    std::vector<uint8_t> rgb(3 * 32 * 32 * 3, 100);
+    std::string mp4, why;
+    mm::Mp4Writer writer;
+    REQUIRE(writer.open(32, 32, 24, 1, 0, 0, &why) >= 0);
+    REQUIRE(writer.add_frames(rgb.data(), 3, &why) >= 0);
+    REQUIRE(writer.finish(&mp4, &why) >= 0);
+    HttpRequest create;
+    create.method = "POST";
+    create.path = "/v1/videos";
+    create.form = {{"model", "", "", "test-model"}, {"scale", "", "", "2"},
+                   {"input_reference", "clip.mp4", "video/mp4", mp4}};
+    const auto created = fixture.srv->router().dispatch(create);
+    REQUIRE_EQ(created.status, 200);
+    REQUIRE(clips.ticket);
+    const std::string path = "/v1/videos/" + json::parse(created.body)["id"].get<std::string>();
+    gen::VideoEvent step;
+    step.kind = gen::VideoEvent::STEP;
+    step.steps_done = 3;
+    clips.ticket->push(std::move(step));
+    json job;
+    for (int i = 0; i < 200; ++i) {
+        job = json::parse(fixture.get(path.c_str()).body);
+        if (job.value("progress", 0)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_EQ(job.value("progress", 0), 45);
+    CHECK_EQ(job.value("steps_done", 0), 3);
+    CHECK_EQ(job.value("steps_total", 0), 6);
+    clips.ticket->finish(RAD_E_CANCELLED, "the test is over");
+}
 RAD_TEST_MAIN()

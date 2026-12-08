@@ -1580,6 +1580,15 @@ int Builder::declare_restoration(const RadRestorationDecl* d) {
     if (px.dtype != RAD_BF16 || px.domain != RAD_DOMAIN_DEVICE || px.rank != 2 ||
         px.shape[0] != int64_t(d->tile_side) * d->tile_side || px.shape[1] != 3)
         return err(RAD_E_INVAL, "restoration output must be a device BF16 RGB tile");
+    if (d->clip_frames < 0 || (d->clip_frames == 0) != (d->clip_output == RAD_NULL_HANDLE) ||
+        d->clip_output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "a restoration clip needs both clip_frames and clip_output");
+    if (d->clip_frames) {
+        const RadBufDecl& clip = prog_.buffers[d->clip_output].decl;
+        if (clip.dtype != RAD_U8 || clip.domain != RAD_DOMAIN_DEVICE || clip.rank != 2 || clip.shape[1] != 3 ||
+            clip.shape[0] < int64_t(d->clip_frames) * d->tile_side * d->tile_side)
+            return err(RAD_E_INVAL, "restoration clip_output must be a device U8 RGB buffer for clip_frames tiles");
+    }
     prog_.restoration = *d;
     return RAD_OK;
 }

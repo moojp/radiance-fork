@@ -125,4 +125,70 @@ TEST(restoration_cancellation_releases_the_request_at_a_pass_boundary) {
     CHECK(driver.next(1) == nullptr);
 }
 
+int64_t clip_geometry(int32_t, const int64_t* in, int32_t* out, int64_t cap) {
+    if (out) {
+        std::fill_n(out, cap, 0);
+        out[0] = in[0];
+        out[1] = in[1] / 8;
+        out[2] = in[2] / 8;
+        out[23] = 1 + 4 * ((in[0] + 2) / 4);
+        out[24] = 1 + (out[23] - 1) / 4;
+    }
+    return 25;
+}
+
+TEST(restoration_clip_runs_in_overlapping_windows_that_cross_fade) {
+    rad::Program program;
+    program.restoration = {16, 8, 1, 5, 2};
+    Stream stream;
+    REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
+    RestorationDriver driver;
+    REQUIRE_EQ(driver.init(program, 0, stream.value, clip_geometry), RAD_OK);
+    ClipRestorationRequest request;
+    for (int f = 0; f < 12; ++f) request.frames.push_back({8, 8, std::vector<uint8_t>(8 * 8 * 3, f * 10)});
+    request.factor = 2;
+    request.fps = 24;
+    request.ticket = std::make_shared<VideoTicket>();
+    auto ticket = request.ticket;
+    std::string why;
+    REQUIRE_EQ(driver.submit(std::move(request), &why), RAD_OK);
+    CHECK_EQ(ticket->frames.load(), 12);
+    CHECK_EQ(ticket->steps.load(), 12);
+    // Twelve frames in windows of five start at 0, 2, 4 and 7.
+    const std::array starts{0, 2, 4, 7};
+    int steps = 0;
+    for (int window = 0; window < 4; ++window) {
+        const std::array passes{RAD_GEN_PASS_VENCODE, RAD_GEN_PASS_VSTEP, RAD_GEN_PASS_VDECODE};
+        for (const int pass : passes) {
+            const RadBatch* batch = driver.next(0);
+            REQUIRE(batch);
+            CHECK_EQ(batch->gen, pass);
+            CHECK_EQ(batch->vgen_b->n_frames_out, 5);
+            if (pass == RAD_GEN_PASS_VENCODE) {
+                REQUIRE_EQ(rad_stream_sync(stream.value), RAD_OK);
+                CHECK_EQ(batch->vgen_b->enc_pixels[0], starts[window] * 10.0f);
+            }
+            if (pass == RAD_GEN_PASS_VDECODE) {
+                REQUIRE_EQ(driver.readbacks().size(), 1u);
+                const auto& output = driver.readbacks().front();
+                std::fill_n(static_cast<uint8_t*>(output.host), output.bytes, 80 * window);
+            }
+            REQUIRE_EQ(driver.done(), RAD_OK);
+            VideoEvent step;
+            REQUIRE(ticket->next(&step, 0, nullptr));
+            CHECK_EQ(step.kind, VideoEvent::STEP);
+            CHECK_EQ(step.steps_done, ++steps);
+        }
+    }
+    VideoEvent event;
+    REQUIRE(ticket->next(&event, 0, nullptr));
+    CHECK_EQ(event.kind, VideoEvent::FRAMES);
+    CHECK_EQ(event.n, 12);
+    REQUIRE_EQ(event.rgb.size(), size_t(12 * 16 * 16 * 3));
+    const std::array expected{0, 0, 12, 40, 81, 120, 148, 180, 220, 240, 240, 240};
+    for (int f = 0; f < 12; ++f) CHECK_EQ(int(event.rgb[f * 16 * 16 * 3]), expected[f]);
+    CHECK_EQ(ticket->status(), RAD_OK);
+    CHECK_EQ(driver.running(), 0);
+}
+
 RAD_TEST_MAIN()

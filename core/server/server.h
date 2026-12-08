@@ -58,6 +58,7 @@ struct Deps {
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
+    IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
@@ -460,6 +461,9 @@ private:
     HttpResponse handle_video_content(const HttpRequest& req);
     /* A job's thread: the ticket's events into progress and an MP4 file. */
     void video_work(std::shared_ptr<VideoJob> j);
+    HttpResponse handle_restoration_video(const HttpRequest& req);
+    void restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, int fps_den,
+                                std::shared_ptr<mm::AacTrack> audio);
     /* Drops expired and surplus finished jobs; under videos_m_. */
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */

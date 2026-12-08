@@ -24,8 +24,8 @@ struct RadModelMeta;
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
                 struct ShapeRequest; struct ShapeGenInfo;
-                struct FilterRequest; struct FilterInfo; }
-namespace mm { struct Frame; struct Item; }
+                struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
+namespace mm { struct Frame; struct Item; struct AacTrack; }
 namespace server {
 
 /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
@@ -829,6 +829,17 @@ public:
     virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+};
+
+/* A restoration model's clips (core/gen/restoration_driver.h), beside the image filter its
+ * pictures go through: its declared tile and clip geometry, and its queue of one clip. The server
+ * decodes the clip, queues it, and encodes the frames the ticket hands back. */
+class IRestorationGen {
+public:
+    virtual ~IRestorationGen() = default;
+    virtual const RadRestorationDecl& info() const = 0;
+    /* Queue a clip; refused at once, with `why`, when it cannot run. */
+    virtual int submit(gen::ClipRestorationRequest r, std::string* why) = 0;
 };
 
 }  /* namespace server */

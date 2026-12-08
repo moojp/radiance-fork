@@ -1274,11 +1274,21 @@ int Engine::run_server() {
         int64_t queued() const override { return drv->queued(); }
         int64_t running() const override { return drv->running(); }
     } restoration_bridge;
+    struct ClipBridge final : server::IRestorationGen {
+        gen::RestorationDriver* drv = nullptr;
+        const RadRestorationDecl& info() const override { return drv->decl(); }
+        int submit(gen::ClipRestorationRequest r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+    } clip_bridge;
     if (restoration_) {
         restoration_bridge.drv = restoration_;
         d.filter = &restoration_bridge;
-        RAD_INFO("restoration: a picture to 1, 2 or 4x its size in tiles of %d pixels",
-                 (int)restoration_->info().tile);
+        clip_bridge.drv = restoration_;
+        if (restoration_->decl().clip_frames) d.restoration = &clip_bridge;
+        RAD_INFO("restoration: a picture to 1, 2 or 4x its size in tiles of %d pixels%s",
+                 (int)restoration_->info().tile,
+                 restoration_->decl().clip_frames ? ", and clips on /v1/videos" : "");
     }
     server::Server srv(d, o);
     {

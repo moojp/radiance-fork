@@ -313,6 +313,8 @@ curl -s localhost:8000/v1/videos/$ID/content -o out.mp4
 model answers `/v1/images/edits` with the picture upscaled by `scale`, resized to `outscale` or
 `size` (WIDTHxHEIGHT at the picture's aspect) when given. Without `scale`, a target runs the
 smallest scale that reaches it. Requests wait for the one before them.
+A restoration model that restores clips takes an MP4 or MOV as `input_reference` on `/v1/videos`,
+with `scale` or `size`, as a video job.
 ```sh
 curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scale=2 \
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
