@@ -39,6 +39,17 @@ inline bool json_or_str_num(const json& v, double* out) {
     return !s.empty() && e && *e == '\0';
 }
 
+/* "1344x768" -> (1344, 768); false for anything else. */
+inline bool parse_size(const std::string& s, int64_t* w, int64_t* h) {
+    const size_t x = s.find_first_of("xX");
+    if (x == std::string::npos || x == 0 || x + 1 >= s.size()) return false;
+    char* e = nullptr;
+    *w = std::strtoll(s.c_str(), &e, 10);
+    if (e != s.c_str() + x) return false;
+    *h = std::strtoll(s.c_str() + x + 1, &e, 10);
+    return *e == '\0' && *w > 0 && *h > 0;
+}
+
 /* Bounded JSON parse for a multipart form field holding JSON text. */
 inline bool parse_form_json(const std::string& data, json* out) {
     bool over = false, deep = false;

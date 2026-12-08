@@ -133,17 +133,6 @@ int64_t frame_count(const VideoGenInfo& info, int64_t chunks) {
  * the server allocate before the resize. */
 constexpr int64_t kMaxRefPixels = (int64_t)1 << 26;
 
-/* "1344x768" -> (1344, 768); false for anything else. */
-bool parse_size(const std::string& s, int64_t* w, int64_t* h) {
-    const size_t x = s.find_first_of("xX");
-    if (x == std::string::npos || x == 0 || x + 1 >= s.size()) return false;
-    char* e = nullptr;
-    *w = std::strtoll(s.c_str(), &e, 10);
-    if (e != s.c_str() + x) return false;
-    *h = std::strtoll(s.c_str() + x + 1, &e, 10);
-    return *e == '\0' && *w > 0 && *h > 0;
-}
-
 /* "16:9" -> 16/9 as two positives; false for anything else. */
 bool parse_ratio(const std::string& s, double* a, double* b) {
     const size_t c = s.find(':');
