@@ -1271,4 +1271,129 @@ extern "C" int r3d_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs* a, RadStre
     if (rc != RAD_OK) return rc;
     r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 8>((a), &r);
     return g8bs4_prefill_launch(&r, (hipStream_t)s, 1);
+/* ---- this wave's prefill geometries, the same body at ratios and widths the gqa8 unit above
+ * does not paste its name onto (libhalo's gqa-4 unit's H256 and H64 legs and libr4d's gqa-1
+ * unit): head_dim 256 at 4 queries per KV head (the prefill block width 384 / 4 = 96 query
+ * positions), head_dim 64 at 4 (LFM2's 32 over 8, the h128 option set -- no wide K fetch at 64
+ * and 128, prefetch 4), and head_dim 256 at 1 (plain MHA, 384 query positions a workgroup).
+ * The 24-warp workgroup and the 48-key tile are the gqa8 unit's; the ratios divide 384 rows. ---- */
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa4_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, 4>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 4>((a), &r);
+    if (r.head_dim != 256 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 4) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 256, 4, 16, 1, G8_P_OPT_256>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa4_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, 4>(a, 516);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 256, 516);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 4>((a), &r);
+    if (r.head_dim != 256 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 4) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 256, 4, 16, 0, G8_P_OPT_256 | O_KVI8>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h64_gqa4_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 64, 4>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h64_gqa4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 64);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 64, 4>((a), &r);
+    if (r.head_dim != 64 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 4) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 64, 4, 16, 1, G8_P_OPT_64>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h64_gqa4_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 64, 4>(a, 2 * 64 + 4);
+}
+extern "C" int r3d_rad_attn_prefill_h64_gqa4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 64, 2 * 64 + 4);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 64, 4>((a), &r);
+    if (r.head_dim != 64 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 4) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 64, 4, 16, 0, G8_P_OPT_64 | O_KVI8>(&r, (hipStream_t)s);
+}
+
+/* libr4d's gqa-1 unit (r4d_attn_paged_h256_gqa1.hip, the gqa8 body at R4D_ATTN_GQA 1): plain MHA,
+ * bf16 cache only -- the row serves decompressed MLA prefill's plain form on the card. */
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa1_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, 1>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa1_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 1>((a), &r);
+    if (r.head_dim != 256 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads != r.kv_heads) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 256, 1, 16, 1, G8_P_OPT_256>(&r, (hipStream_t)s);
+}
+
+/* ---- head_dim 128 at 7 and 16 queries per KV head: libhalo's gqa-7 and gqa-16 wrappers' prefill
+ * legs (halo_attn_paged_h128_gqa7.hip / _gqa16.hip -- the gqa8 body at their ratios). The ratio
+ * changes the workgroup's warp count where it does not divide 384 rows: 21 warps at gqa 7 (336
+ * rows, the same 48 query positions a block as the gqa-8 unit), 24 at gqa 16 (384 / 16 = 24).
+ * The h128 option set (G8_P_OPT_128: no wide K fetch, prefetch 4); a token's row in the int8
+ * cache is 2 * 128 + 4 = 260 bytes. ---- */
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa7_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<21, G8_P_TILE, 128, 7>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa7_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<21, G8_P_TILE, 128, 7>((a), &r);
+    if (r.head_dim != 128 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 7) return -2;
+    return r3dh_prefill_launch<21, G8_P_TILE, 128, 7, 16, 1, G8_P_OPT_128>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa7_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<21, G8_P_TILE, 128, 7>(a, 2 * 128 + 4);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa7_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 128, 260);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<21, G8_P_TILE, 128, 7>((a), &r);
+    if (r.head_dim != 128 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 7) return -2;
+    return r3dh_prefill_launch<21, G8_P_TILE, 128, 7, 16, 0, G8_P_OPT_128 | O_KVI8>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa16_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 128, 16>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 128, 16>((a), &r);
+    if (r.head_dim != 128 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 16) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 128, 16, 16, 1, G8_P_OPT_128>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 128, 16>(a, 2 * 128 + 4);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa16_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 128, 260);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 128, 16>((a), &r);
+    if (r.head_dim != 128 || r.block_size != 16) return -1;
+    if (r.kv_heads <= 0 || r.q_heads / r.kv_heads != 16) return -2;
+    return r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 128, 16, 16, 0, G8_P_OPT_128 | O_KVI8>(&r, (hipStream_t)s);
 }

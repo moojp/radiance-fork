@@ -1973,6 +1973,99 @@ A_GHQ_ROT_ENTRIES(8)
 A_GHQ_ROT_ENTRIES(12)
 #undef A_GHQ_ROT_ENTRIES
 
+/* The gate/codes/scales operands of the gate_quant rows, as libhalo's g8_gate_quant_args validates
+ * them: a bf16 gate, E4M3 codes (gate_quant_fp8's own domain) or int8 codes, f32 scales, act
+ * sigmoid, a scale group of 128, and no Hadamard rotation -- that is gate_had_quant's, which
+ * gate_had_quant_args above validates. The merge dispatches GQ 1 (E4M3) or GQ 2 (int8) on gq->i8. */
+[[maybe_unused]] static int gate_quant_args(const RadArgs* a, const HaloArgs& r,
+                                            HaloGateQuant* gq) {
+    const RadTensor* g = r3dh_opt(a, AP_GQ_G);
+    const RadTensor* q = r3dh_opt(a, AP_GQ_Q);
+    const RadTensor* s = r3dh_opt(a, AP_GQ_S);
+    if (!g || !q || !s) return R3DH_NO(RAD_E_INVAL);
+    if (g->dtype != RAD_BF16 || (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) ||
+        s->dtype != RAD_F32)
+        return R3DH_NO(RAD_E_DTYPE);
+    const char* act = r3dh_gets(a, "act");
+    if (!act || std::strcmp(act, "sigmoid")) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (r3dh_geti_or(a, "group", kHaloGqGroup) != kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
+    const long long n = r.head_dim;
+    if (n % kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
+    const long long nkb  = n / kHaloGqGroup;
+    const long long rows = (long long)r3dh_q_total(r) * r.q_heads;
+    if (r3dh_numel(g) < rows * n || r3dh_numel(q) < rows * n || r3dh_numel(s) < rows * nkb)
+        return R3DH_NO(RAD_E_SHAPE);
+    const long long gp = gq_row_pitch(g, n), qp = gq_row_pitch(q, n),
+                    sp = gq_row_pitch(s, nkb);
+    if (gp < 0 || qp < 0 || sp < 0) return R3DH_NO(RAD_E_STRIDE);
+    /* The vector merge reads a lane's gate in one 16-byte access and stores its codes in one 8-byte
+     * access. */
+    if ((r3dh_addr(g) & 15) || (gp % 8) || (r3dh_addr(q) & 7) || (qp % 8))
+        return R3DH_NO(RAD_E_STRIDE);
+    gq->g    = (const uint16_t*)r3dh_addr(g);
+    gq->q    = (uint8_t*)r3dh_addr(q);
+    gq->s    = (float*)r3dh_addr(s);
+    gq->g_ld = (unsigned)gp;
+    gq->q_ld = (unsigned)qp;
+    gq->s_ld = (unsigned)sp;
+    gq->i8   = q->dtype == RAD_I8 ? 1 : 0;
+    gq->rot  = 0;
+    return RAD_OK;
+}
+
+/* ---- the gate_quant (E4M3 codes with an f32 scale per 128 columns) companions of the rotated
+ * pairs above -- libr4d's attn_decode_gq_h256_gqa4/6/8_bs4_i4r / _i6r and attn_decode_gq_h256_gqa12_i4r
+ * / _i6r rows (Qwen4-35B-A3B's QSA layers at 8 over 1 on 4-token pages, Flash-Next's 12): the
+ * rotated decode with gate_quant's gate and quantiser in the merge's epilogue, the merged row
+ * un-rotated before the gate (the launcher's ROT, from O_I4R, so the epilogue sees the model's
+ * basis as over the i8 cache). gate_quant_args leaves gq->rot 0 -- the GQ 1 path, E4M3 codes --
+ * the ghq rows' GQ 3 being gate_had_quant_args' alone. ---- */
+template <int GQA, int BITS>
+static int decode_gq_rot(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+        &r, (hipStream_t)s, &gq);
+}
+#define A_GQ_ROT_ENTRIES(G)                                                                    \
+extern "C" int64_t r3d_rad_attn_decode_gq_h256_gqa##G##_bs4_i4r_scratch(const RadArgs* a) {   \
+    return r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(a);                                  \
+}                                                                                             \
+extern "C" int64_t r3d_rad_attn_decode_gq_h256_gqa##G##_bs4_i6r_scratch(const RadArgs* a) {   \
+    return r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                                  \
+}                                                                                             \
+extern "C" int r3d_rad_attn_decode_gq_h256_gqa##G##_bs4_i4r(const RadArgs* a, RadStream s) {  \
+    return decode_gq_rot<G, 4>(a, s);                                                         \
+}                                                                                             \
+extern "C" int r3d_rad_attn_decode_gq_h256_gqa##G##_bs4_i6r(const RadArgs* a, RadStream s) {  \
+    return decode_gq_rot<G, 6>(a, s);                                                         \
+}
+A_GQ_ROT_ENTRIES(4)
+A_GQ_ROT_ENTRIES(6)
+A_GQ_ROT_ENTRIES(8)
+#undef A_GQ_ROT_ENTRIES
+
+/* The gqa 12 pair: the rows carry no _bs4 suffix, as the i8 and bf16 companions above do not
+ * (the pages are 4-token ones either way). */
+extern "C" int64_t r3d_rad_attn_decode_gq_h256_gqa12_i4r_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa12_i4r_scratch(a);
+}
+extern "C" int64_t r3d_rad_attn_decode_gq_h256_gqa12_i6r_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa12_i6r_scratch(a);
+}
+extern "C" int r3d_rad_attn_decode_gq_h256_gqa12_i4r(const RadArgs* a, RadStream s) {
+    return decode_gq_rot<12, 4>(a, s);
+}
+extern "C" int r3d_rad_attn_decode_gq_h256_gqa12_i6r(const RadArgs* a, RadStream s) {
+    return decode_gq_rot<12, 6>(a, s);
+}
+
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch
  * argument (0 = full attention), q_len * gqa <= 64 (q_len <= 32). WIN = 1 picks the windowed split law and
  * compiles the window walk in. libhalo's entries are halo_attn_paged_h256_gqa2.hip:124-187; the bf16 and
@@ -2034,46 +2127,6 @@ extern "C" int r3d_rad_attn_qrow_decode_h256_gqa2_i8(const RadArgs* a, RadStream
 #ifndef A_GQA12
 #define A_GQA12 12
 #endif
-
-/* The gate/codes/scales operands of the gate_quant rows, as libhalo's g8_gate_quant_args validates
- * them: a bf16 gate, E4M3 codes (gate_quant_fp8's own domain) or int8 codes, f32 scales, act
- * sigmoid, a scale group of 128, and no Hadamard rotation -- that is gate_had_quant's, which
- * gate_had_quant_args above validates. The merge dispatches GQ 1 (E4M3) or GQ 2 (int8) on gq->i8. */
-[[maybe_unused]] static int gate_quant_args(const RadArgs* a, const HaloArgs& r,
-                                            HaloGateQuant* gq) {
-    const RadTensor* g = r3dh_opt(a, AP_GQ_G);
-    const RadTensor* q = r3dh_opt(a, AP_GQ_Q);
-    const RadTensor* s = r3dh_opt(a, AP_GQ_S);
-    if (!g || !q || !s) return R3DH_NO(RAD_E_INVAL);
-    if (g->dtype != RAD_BF16 || (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) ||
-        s->dtype != RAD_F32)
-        return R3DH_NO(RAD_E_DTYPE);
-    const char* act = r3dh_gets(a, "act");
-    if (!act || std::strcmp(act, "sigmoid")) return R3DH_NO(RAD_E_UNSUPPORTED);
-    if (r3dh_geti_or(a, "group", kHaloGqGroup) != kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
-    const long long n = r.head_dim;
-    if (n % kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
-    const long long nkb  = n / kHaloGqGroup;
-    const long long rows = (long long)r3dh_q_total(r) * r.q_heads;
-    if (r3dh_numel(g) < rows * n || r3dh_numel(q) < rows * n || r3dh_numel(s) < rows * nkb)
-        return R3DH_NO(RAD_E_SHAPE);
-    const long long gp = gq_row_pitch(g, n), qp = gq_row_pitch(q, n),
-                    sp = gq_row_pitch(s, nkb);
-    if (gp < 0 || qp < 0 || sp < 0) return R3DH_NO(RAD_E_STRIDE);
-    /* The vector merge reads a lane's gate in one 16-byte access and stores its codes in one 8-byte
-     * access. */
-    if ((r3dh_addr(g) & 15) || (gp % 8) || (r3dh_addr(q) & 7) || (qp % 8))
-        return R3DH_NO(RAD_E_STRIDE);
-    gq->g    = (const uint16_t*)r3dh_addr(g);
-    gq->q    = (uint8_t*)r3dh_addr(q);
-    gq->s    = (float*)r3dh_addr(s);
-    gq->g_ld = (unsigned)gp;
-    gq->q_ld = (unsigned)qp;
-    gq->s_ld = (unsigned)sp;
-    gq->i8   = q->dtype == RAD_I8 ? 1 : 0;
-    gq->rot  = 0;
-    return RAD_OK;
-}
 
 /* ---- gqa 6 over a 4-token page: libhalo's halo_attn_paged_h256_gqa6_bs4.hip unit, bf16 and int8
  * caches, the ghq pair and the gate_quant companions beside them. ---- */
@@ -2294,3 +2347,78 @@ extern "C" int r3d_rad_attn_decode_gq_h256_gqa8_i8(const RadArgs* a, RadStream s
     if (gqrc != RAD_OK) return gqrc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }
+
+/* ---- head_dim 256 at 4 queries per KV head, paged block 16: libhalo's gqa-4 unit's decode leg
+ * (halo_attn_paged_h256_gqa4.hip -- the gqa8 body at HALO_ATTN_GQA 4, whose H256 section is
+ * halo_rad_attn_decode_h256_gqa4_*), window 0 as the row's constraint states, the verify width
+ * 64 / 4 = 16 query rows. The bf16 cache's row is decode_common's default (2 * 256 elements,
+ * KVP 1); the int8 one is A_I8_ROW (O_KVI8). ---- */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa4_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA4, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* ---- head_dim 128 at 7 and 16 queries per KV head (Nanbeige4.3-33B's 56 over 8; Nemotron-H's
+ * 32 over 2): libhalo's gqa-7 and gqa-16 wrappers (halo_attn_paged_h128_gqa7.hip / _gqa16.hip,
+ * the gqa8 body at their ratios), window 0 as the rows' constraints state. The body is the same
+ * split-KV decode at head_dim 128 the h128 gqa4 entries above instantiate; the ratio changes the
+ * verify width only: MAXR 63 at gqa 7 (nine query positions -- 7 divides neither 384 nor 64),
+ * MAXR 128 at gqa 16 (eight, which takes the eight-row-tile kernel, allowed at head_dim 128
+ * where a row tile is one wave). A token's row in the int8 cache is 2 * 128 + 4 bytes. ---- */
+#define A_H128_I8_ROW  (2 * 128 + 4)
+
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa7_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<128, 7, 16, R3DH_D_OPT>(a);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa7_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 7, 16, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 7, 16, R3DH_D_OPT, 1, 0, 63>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa7_i8_scratch(const RadArgs* a) {
+    return decode_scratch<128, 7, 16, R3DH_D_OPT>(a, A_H128_I8_ROW);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa7_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 7, 16, R3DH_D_OPT>(a, &r, A_H128_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 7, 16, R3DH_D_OPT | O_KVI8, 0, 0, 63>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<128, 16, 16, R3DH_D_OPT>(a);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa16_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 16, 16, R3DH_D_OPT, 1, 0, 128>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs* a) {
+    return decode_scratch<128, 16, 16, R3DH_D_OPT>(a, A_H128_I8_ROW);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa16_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r, A_H128_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8, 0, 0, 128>(&r, (hipStream_t)s);
+}
+#undef A_H128_I8_ROW
