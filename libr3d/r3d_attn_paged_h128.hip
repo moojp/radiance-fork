@@ -470,6 +470,33 @@ enum { kKVBF16 = 0, kKVFP8 = 1, kKVI8 = 2 };
  * below records that a misaligned 16-byte load is not sound on this hardware. The byte count is
  * the same either way, the slot's scales are one 4-byte load at a 4-byte-aligned offset (260 is
  * a multiple of 4), and the wave's reads still coalesce. */
+/* The hardware f16 converts behind the int8 and E4M3 legs' widen-and-narrow, per PR #934's
+ * reviewer (LazySaintDaniel, with Claude, on two RX 7900 XTXs; issuecomment-29379053): the
+ * software f16_to_f32 / f32_to_f16 of r3d_codecs.h are a branchy portable RTNE pair -- the
+ * renormalising loop for subnormals -- and the int8 leg spends 128 of the widenings per visible
+ * key per lane in the second walk's V leg alone; at an 8K context that ran ~10x the bf16 leg's
+ * per-call cost (3.48 ms vs 0.33 ms). r3d_codecs.h's note avoids the hardware convert over its
+ * rounding mode and subnormal flushing; neither bites at these sites, and the reviewer checked
+ * rather than argued:
+ *
+ *   - an exhaustive convert test on gfx1100, built with this file's flags (-O3 -ffp-contract=off,
+ *     no denormal flags): all 65,536 f16 patterns widen to the same f32 bits as f16_to_f32 (NaN
+ *     payloads excluded -- sat_f16prod below never passes a NaN to a convert), and every int8
+ *     code x every finite f16 scale, clamped by sat_f16prod, narrows to the same bits as
+ *     f32_to_f16: 16,252,928 cases, 0 mismatches. Re-run on this tree (gp1-review, 2026-12-08):
+ *     0 mismatches in both parts.
+ *   - the narrow is v_cvt_f16_f32 (round-to-nearest-even); v_cvt_pk_rtz_f16_f32's count is
+ *     unchanged (that is the exact bf16->f16 path of bf16x2_to_f16x2 above); the backend folds
+ *     widen-and-multiply into v_fma_mix_f32, every one of them with a neg(0) addend -- a plain
+ *     multiply rounded once, not a contraction (-ffp-contract=off holds).
+ *   - #934's selftest (314 rows) and greedy text with a fixed draft depth are unchanged by the
+ *     converts; the patched .so is 6.1 MB smaller on the reviewer's build.
+ *
+ * The E4M3 leg shares the second walk's V widening below (the KVD != kKVBF16 branch), so it rides
+ * the same fix; the bf16 V path stays on its shift (e35fdf75). */
+__device__ __forceinline__ float f16b_to_f32(uint16_t h) { return (float)__builtin_bit_cast(_Float16, h); }
+__device__ __forceinline__ uint16_t f32_to_f16b(float f) { return __builtin_bit_cast(uint16_t, (_Float16)f); }
+
 __device__ __forceinline__ float sat_f16prod(float a) {
     if (a != a) return 0.0f;                 /* a NaN scale, or a zero code times an infinite one */
     return a > 65504.0f ? 65504.0f : (a < -65504.0f ? -65504.0f : a);
@@ -479,15 +506,15 @@ __device__ __forceinline__ void i8codes16_to_f16x8(const uint8_t* p, uint16_t s1
 {
     const uint32_t* d32 = (const uint32_t*)(const void*)p;
     const uint32_t d[4] = { d32[0], d32[1], d32[2], d32[3] };
-    const float s = f16_to_f32(s16);
+    const float s = f16b_to_f32(s16);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float a0 = sat_f16prod((float)(int8_t)(uint8_t)(d[j] & 0xffu) * s);
         const float a1 = sat_f16prod((float)(int8_t)(uint8_t)((d[j] >> 8) & 0xffu) * s);
         const float a2 = sat_f16prod((float)(int8_t)(uint8_t)((d[j] >> 16) & 0xffu) * s);
         const float a3 = sat_f16prod((float)(int8_t)(uint8_t)(d[j] >> 24) * s);
-        w[j * 2]     = (uint32_t)f32_to_f16(a0) | ((uint32_t)f32_to_f16(a1) << 16);
-        w[j * 2 + 1] = (uint32_t)f32_to_f16(a2) | ((uint32_t)f32_to_f16(a3) << 16);
+        w[j * 2]     = (uint32_t)f32_to_f16b(a0) | ((uint32_t)f32_to_f16b(a1) << 16);
+        w[j * 2 + 1] = (uint32_t)f32_to_f16b(a2) | ((uint32_t)f32_to_f16b(a3) << 16);
     }
 }
 
@@ -866,8 +893,8 @@ void attn_kernel(const Args A)
                 const uint32_t q2 = vp[p];
                 const int d = 2 * p;
                 if constexpr (KVD != kKVBF16) {   /* E4M3 and int8 stage V as f16 pairs */
-                    acc[d] = acc[d] + w * f16_to_f32((uint16_t)(q2 & 0xffffu));
-                    acc[d + 1] = acc[d + 1] + w * f16_to_f32((uint16_t)(q2 >> 16));
+                    acc[d] = acc[d] + w * f16b_to_f32((uint16_t)(q2 & 0xffffu));
+                    acc[d + 1] = acc[d + 1] + w * f16b_to_f32((uint16_t)(q2 >> 16));
                 } else {
                     acc[d] = acc[d] + w * bf16w_lo(q2);
                     acc[d + 1] = acc[d + 1] + w * bf16w_hi(q2);
