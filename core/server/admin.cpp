@@ -444,6 +444,7 @@ json Server::capabilities() const {
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
+        caps["image_max_batch"] = info.max_lanes;
         caps["image_max_ref_images"] = info.max_refs;
         caps["image_max_output_pixels"] = info.max_output_pixels();
         caps["image_size_multiple"] = info.size_multiple;

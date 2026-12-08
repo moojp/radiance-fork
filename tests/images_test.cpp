@@ -113,6 +113,7 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
     CHECK(caps.value("image_generation", false));
     CHECK(caps.value("image_edit", false));
+    CHECK_EQ(caps.value("image_max_batch", -1), 4);
     CHECK_EQ(caps.value("image_max_ref_images", -1), 2);
     CHECK_EQ(caps.value("image_max_output_pixels", -1), 4096 * 16 * 16);
     CHECK_EQ(caps.value("image_size_multiple", -1), 32);
