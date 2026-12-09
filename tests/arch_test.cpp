@@ -4000,6 +4000,101 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
     }
 }
 
+TEST(qwen4exp_cast_pid_pipelines_pure_prefill_and_serializes_decode) {
+    RadModelMeta meta = qwen4exp_meta();
+    const int64_t E = meta.n_embd;
+    const int64_t hc = 4;
+
+    std::vector<float> tgate_tbl((size_t)(2 * hc * E), 0.0f);
+    std::vector<float> tgate_cfg(5, 0.0f);
+    tgate_cfg[2] = 1.0f;
+    tgate_cfg[4] = 7.0f;
+    std::vector<float> tgate_dir((size_t)(hc * E), 0.0f);
+    std::vector<float> pid_cfg(5, 0.0f);
+    pid_cfg[0] = 1.0f;
+    std::vector<float> pid_state((size_t)(4 * 1 * RAD_CONTROL_VECTOR_PID_HIST * 2), 0.0f);
+
+    RadControlVector cv{};
+    cv.n_embd           = E;
+    cv.n_layers         = meta.n_layers;
+    cv.per_stream       = 1;
+    cv.mode             = RAD_CVEC_MODE_CAST;
+    cv.cast_max_slots   = 4;
+    cv.tgate_tbl        = tgate_tbl.data();
+    cv.tgate_cfg        = tgate_cfg.data();
+    cv.tgate_dir        = tgate_dir.data();
+    cv.tgate_gate_layer = 1;
+    cv.tgate_first      = 1;
+    cv.tgate_last       = 1;
+    cv.tgate_n_gates    = 1;
+    cv.tgate_scale      = 1.0f;
+    cv.tgate_pid_cfg    = pid_cfg.data();
+    cv.tgate_pid_state  = pid_state.data();
+    cv.tgate_has_pid    = 1;
+    cv.tgate_gate_layers[0] = 1;
+    cv.tgate_gate_first[0]  = 1;
+    cv.tgate_gate_last[0]   = 1;
+
+    RadBuildCtx c = build_ctx(0, 4);
+    c.max_tok       = 4096;
+    c.max_mixed_tok = 3072;
+    c.max_seqs      = 8;
+    c.max_spec      = 3;
+    c.max_ctx       = 200000;
+    c.cvec          = &cv;
+
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    CHECK(qwen4exp_fp8::g_model[0].pipe_on);
+    CHECK(qwen4exp_fp8::g_model[0].cvec_has_pid);
+
+    int overlap_ar = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "all_reduce" && pint(&o, "overlap") == 1) ++overlap_ar;
+    CHECK(overlap_ar > 0);
+    CHECK_EQ(count_op(b, "hc_token_gate_pid"), 1);
+
+    /* Pure prefill wider than a piece (4096 > 2048) runs on the 2-lane pipelined path. */
+    {
+        auto k = kit(b, {}, { 4096 }, 0);
+        k->b.phase          = RAD_PHASE_PREFILL;
+        k->b.n_tok_decode   = 0;
+        k->b.control_vector = 1;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid") ++pid_ops;
+        }
+        CHECK(lane1 > 0);
+        CHECK_EQ(pid_ops, 0);
+    }
+
+    /* Mixed steps wider than a piece (3072 > 2048) fall back to serial so hc_token_gate_pid sees
+     * the full batch. */
+    {
+        auto k = kit(b, { 1 }, { 3071 }, 0);
+        k->b.phase          = RAD_PHASE_MIXED;
+        k->b.n_tok_decode   = 1;
+        k->b.control_vector = 1;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0;
+        int64_t pid_n = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid") {
+                ++pid_ops;
+                pid_n = iss.n;
+            }
+        }
+        CHECK_EQ(lane1, 0);
+        CHECK_EQ(pid_ops, 1);
+        CHECK_EQ(pid_n, 3072);
+    }
+}
+
 /* Four ranks on Flash-Next: KV heads replicate, expert widths split, most fused collectives drop.
  *
  *   - KV heads cannot be cut four ways, so they are replicated in pairs: one KV head per rank,
