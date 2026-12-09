@@ -74,7 +74,10 @@ int DirectFile::open(const char* path, int flags) {
     const bool want_write = (flags & RAD_DIO_WRITE) != 0;
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
     /* O_RDWR whenever writing: a partial-block write reads the block first (see write_at). */
-    int oflags = want_write ? O_RDWR : O_RDONLY;
+    int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    if (want_write) oflags |= O_NOFOLLOW;
+#endif
     if (flags & RAD_DIO_CREATE) oflags |= O_CREAT;
     if (flags & RAD_DIO_TRUNC)  oflags |= O_TRUNC;
 

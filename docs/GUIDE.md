@@ -143,10 +143,11 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
+| `disk-tier-use` | inherited | Per-model override of `memory.disk-tier-use` (`none`, `all`, or comma-list of `models`, `checkpoints`) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
-| `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
-| `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
+| `checkpoint-dir` / `checkpoint-io` | off / `buffered` (`disk-tier-use`) or `direct` (`checkpoint-dir`) | Legacy alias for `disk-tier` + `disk-tier-use: checkpoints`; `checkpoint-io` overrides `buffered` (page cache) vs `direct` (`O_DIRECT`) |
+| `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for disk checkpoints; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
 | `sched-policy` / `sched-max-wait-ms` | `latency` / `120000` | Request admission order (`latency` FIFO or `throughput` least-remaining-prefill first) and max wait before aging |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `prefill-model` | none | Offload prompt prefill to another model of the same container on disjoint cards ([`docs/DISAGG.md`](DISAGG.md)) |

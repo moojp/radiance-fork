@@ -1216,14 +1216,16 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
-    /* --checkpoint-dir DIR: back checkpoint slots with a named sparse file radiance-ckpt-PID-N.bin
-     * in DIR instead of holding every slot in pinned host RAM. Only a 2-slot pinned staging ring
-     * counts against host RAM; empty (default) keeps all slots in pinned host RAM. */
+    /* --checkpoint-dir DIR (legacy alias for --disk-tier DIR --disk-tier-use checkpoints): back
+     * checkpoint slots with a named sparse file in DIR instead of holding every slot in pinned
+     * host RAM. Only the pinned staging ring (`--checkpoint-staging-slots N`, default 2) counts
+     * against host RAM; empty (default) keeps all slots in pinned host RAM. */
     std::string checkpoint_dir;
-    /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
-     * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
+    /* --checkpoint-io direct|buffered: I/O mode for disk checkpoints. When unset, `--disk-tier-use
+     * checkpoints` defaults to `buffered` (pageable OS page cache) while legacy `--checkpoint-dir`
+     * keeps `direct` (`O_DIRECT`) for backwards compatibility. */
     std::string checkpoint_io = "direct";
-    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+    /* --checkpoint-staging-slots N: pinned staging ring depth for disk checkpoints (default 2,
      * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
      * requests when the background writer is busy. */
     int64_t checkpoint_staging_slots = 2;
@@ -1276,6 +1278,14 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* --disk-tier DIR (and fleet memory.disk-tier): shared directory for disk-backed tiers
+     * (parked models in fleet mode, disk linear-state checkpoints). */
+    std::string disk_tier;
+    /* --disk-tier-use none|all|LIST (comma-separated subset of models,checkpoints): selects
+     * which tiers use `disk_tier`. Setting `--disk-tier` (CLI) or `memory.disk-tier` (fleet YAML)
+     * without `--disk-tier-use` defaults 1:1 to `models` (parked fleet models only, checkpoints
+     * off) with a startup warning, preserving v2.7.0 behavior; empty means unset (`none`). */
+    std::string disk_tier_use;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.
@@ -1685,6 +1695,21 @@ struct Config {
 namespace rad {
 int  config_parse(int argc, char** argv, Config* c);
 void config_usage(const char* argv0);
+/* Parse a --disk-tier-use specification: "none", "all", or a comma-separated list of
+ * "models", "checkpoints" (empty string parses as all-false). Returns false and sets `*err` on an
+ * invalid token. */
+bool parse_disk_tier_use(const std::string& spec, bool* models = nullptr,
+                         bool* checkpoints = nullptr, std::string* err = nullptr);
+/* Resolve whether linear-state checkpoints are disk-backed, and if so into which directory.
+ * Honors `--disk-tier` + `--disk-tier-use checkpoints` and the legacy `--checkpoint-dir` alias.
+ * Returns true for disk backing (setting `*dir`), false for pinned host RAM. On invalid
+ * configuration (e.g. `checkpoints` with no directory), returns false and sets `*err`. */
+bool resolve_checkpoint_dir(const Config& c, std::string* dir = nullptr,
+                            std::string* err = nullptr);
+/* Resolve whether disk checkpoints use buffered (page-cache) I/O. Explicit `--checkpoint-io`
+ * always wins; otherwise `--disk-tier-use checkpoints` defaults to buffered (pageable RAM) while
+ * legacy `--checkpoint-dir` keeps O_DIRECT for backwards compatibility. */
+bool resolve_checkpoint_buffered(const Config& c);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
  * switch) and the help text. The YAML loader (fleet/config.h) reads the table for its key names,

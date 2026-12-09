@@ -139,6 +139,13 @@ struct FleetConfig {
     /* memory: the per-card keys travel inside every model's flag list; these are the fleet's own. */
     int64_t     host_mib = 0;       /* 0 = not set */
     std::string disk_tier;
+    /* memory.disk-tier-use: whether parked-model disk spilling uses `disk_tier`. When unset
+     * (`disk_tier_use_set == false`), setting `memory.disk-tier` enables parked-model spilling
+     * for backwards compatibility; an explicit `memory.disk-tier-use` (e.g. `checkpoints` or
+     * `none`) overrides it. */
+    bool        disk_tier_models = true;
+    bool        disk_tier_use_set = false;
+    bool        disk_tier_models_enabled() const { return !disk_tier.empty() && disk_tier_models; }
     /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
      * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;

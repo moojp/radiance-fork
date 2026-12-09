@@ -14,6 +14,8 @@
 #include <string>
 #include <unordered_set>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace rad {
@@ -55,7 +57,9 @@ void sweep_stale_ckpt_files(const char* dir) {
         const std::string n = f.path().filename().string();
         long long pid = 0;
         unsigned long long seq = 0;
-        if (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin", &pid, &seq) != 2 || pid <= 0)
+        int consumed = 0;
+        if (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin%n", &pid, &seq, &consumed) != 2 ||
+            pid <= 0 || consumed != (int)n.size())
             continue;
         if (pid == self_pid) {
             const std::string key = ckpt_path_key(f.path().string());
@@ -103,13 +107,25 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
                           (force_buffered ? RAD_DIO_BUFFERED
                                           : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
     std::string path;
+    std::string path_key;
     int frc = RAD_E_IO;
     for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
         path = new_ckpt_file(dir);
+        path_key = ckpt_path_key(path);
+        {
+            std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+            g_open_ckpt_paths.insert(path_key);
+        }
         errno = 0;
         frc = file_.open_named(path.c_str(), dio_flags);
         if (frc == RAD_OK) break;
-        if (errno != EEXIST) return frc;
+        const int err = errno;
+        {
+            std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+            g_open_ckpt_paths.erase(path_key);
+        }
+        path_key.clear();
+        if (err != EEXIST) return frc;
     }
     if (frc != RAD_OK) {
         RAD_ERR("checkpoint store: could not create unique checkpoint file in %s after %d attempts",
@@ -148,14 +164,14 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     std::memset(staging_base_, 0, (size_t)stage_total);
 
     disk_path_     = std::move(path);
-    open_path_key_ = path_key;
-    disk_mode_    = true;
-    slot_bytes_   = slot_bytes;
-    stride_bytes_ = stride;
-    cap_slots_    = n_slots;
-    used_         = 0;
-    cursor_       = 0;
-    stop_         = false;
+    open_path_key_ = std::move(path_key);
+    disk_mode_     = true;
+    slot_bytes_    = slot_bytes;
+    stride_bytes_  = stride;
+    cap_slots_     = n_slots;
+    used_          = 0;
+    cursor_        = 0;
+    stop_          = false;
     in_flight_writes_ = 0;
 
     bits_.assign((size_t)((n_slots + 63) / 64), 0ull);
@@ -169,6 +185,10 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     disk_writes_.store(0, std::memory_order_relaxed);
     backpressure_skips_.store(0, std::memory_order_relaxed);
     doomed_frees_.store(0, std::memory_order_relaxed);
+    holes_punched_.store(0, std::memory_order_relaxed);
+    punch_queue_.clear();
+    punching_slot_   = -1;
+    punch_supported_ = true;
 
     writer_thread_ = std::thread(&CheckpointStore::writer_loop, this);
     return RAD_OK;
@@ -210,13 +230,18 @@ void CheckpointStore::close() {
         disk_path_.clear();
     }
     if (!open_path_key_.empty()) {
-        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
-        g_open_ckpt_paths.erase(open_path_key_);
+        {
+            std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+            g_open_ckpt_paths.erase(open_path_key_);
+        }
         open_path_key_.clear();
     }
     bits_.clear();
     slots_.clear();
     write_queue_.clear();
+    punch_queue_.clear();
+    punching_slot_   = -1;
+    punch_supported_ = true;
     write_delay_hook_ = nullptr;
     write_fail_hook_  = nullptr;
 
@@ -238,25 +263,30 @@ int64_t CheckpointStore::used_slots() const {
 
 int32_t CheckpointStore::alloc() {
     if (!disk_mode_) return arena_.alloc();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!file_.is_open() || used_ >= cap_slots_) return -1;
-    int64_t s = -1;
-    for (int pass = 0; pass < 2 && s < 0; ++pass) {
-        const int64_t lo = pass == 0 ? cursor_ : 0;
-        const int64_t hi = pass == 0 ? cap_slots_ : cursor_;
-        for (int64_t i = lo; i < hi;) {
-            const uint64_t w = bits_[(size_t)(i >> 6)];
-            if ((i & 63) == 0 && w == ~0ull) { i += 64; continue; }
-            if (!is_used_locked(i)) { s = i; break; }
-            ++i;
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+        if (!file_.is_open() || used_ >= cap_slots_) return -1;
+        int64_t s = -1;
+        for (int pass = 0; pass < 2 && s < 0; ++pass) {
+            const int64_t lo = pass == 0 ? cursor_ : 0;
+            const int64_t hi = pass == 0 ? cap_slots_ : cursor_;
+            for (int64_t i = lo; i < hi;) {
+                const uint64_t w = bits_[(size_t)(i >> 6)];
+                if ((i & 63) == 0 && w == ~0ull) { i += 64; continue; }
+                if (!is_used_locked(i) && i != punching_slot_) { s = i; break; }
+                ++i;
+            }
         }
+        if (s >= 0) {
+            bits_[(size_t)(s >> 6)] |= 1ull << (s & 63);
+            ++used_;
+            cursor_ = s + 1 >= cap_slots_ ? 0 : s + 1;
+            slots_[(size_t)s] = SlotMeta{};
+            return (int32_t)s;
+        }
+        if (punching_slot_ < 0 || stop_) return -1;
+        free_cv_.wait(lk);
     }
-    if (s < 0) return -1;
-    bits_[(size_t)(s >> 6)] |= 1ull << (s & 63);
-    ++used_;
-    cursor_ = s + 1 >= cap_slots_ ? 0 : s + 1;
-    slots_[(size_t)s] = SlotMeta{};
-    return (int32_t)s;
 }
 
 void CheckpointStore::maybe_reap_doomed_slot_locked(int32_t slot) {
@@ -267,6 +297,10 @@ void CheckpointStore::maybe_reap_doomed_slot_locked(int32_t slot) {
         bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
         m = SlotMeta{};
         --used_;
+        if (punch_supported_) {
+            punch_queue_.push_back(slot);
+            writer_cv_.notify_one();
+        }
     }
 }
 
@@ -290,6 +324,10 @@ void CheckpointStore::free(int32_t slot) {
     bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
     m = SlotMeta{};
     --used_;
+    if (punch_supported_) {
+        punch_queue_.push_back(slot);
+        writer_cv_.notify_one();
+    }
 }
 
 bool CheckpointStore::in_use(int32_t slot) const {
@@ -559,7 +597,10 @@ void CheckpointStore::finish_restore(const RestoreHandle& h) {
 void CheckpointStore::drain() {
     if (!disk_mode_) return;
     std::unique_lock<std::mutex> lk(mu_);
-    free_cv_.wait(lk, [&] { return in_flight_writes_ == 0 && write_queue_.empty(); });
+    free_cv_.wait(lk, [&] {
+        return in_flight_writes_ == 0 && write_queue_.empty() && punch_queue_.empty() &&
+               punching_slot_ < 0;
+    });
 
     std::vector<RadEvent> to_sync;
     for (StagingBuf& b : staging_)
@@ -625,20 +666,57 @@ void CheckpointStore::writer_loop() {
         std::function<bool(int32_t)> fail_hook;
         bool stopping = false;
 
+        int32_t punch_slot = -1;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            writer_cv_.wait(lk, [&] { return !write_queue_.empty() || stop_; });
+            writer_cv_.wait(lk, [&] {
+                return !write_queue_.empty() || !punch_queue_.empty() || stop_;
+            });
             if (write_queue_.empty() && stop_) return;
 
-            bidx = write_queue_.front();
-            write_queue_.pop_front();
-            StagingBuf& b = staging_[(size_t)bidx];
-            slot = b.slot;
-            ptr  = b.ptr;
-            b.save_ev.collect(save_evs);
-            delay_hook = write_delay_hook_;
-            fail_hook  = write_fail_hook_;
-            stopping   = stop_;
+            if (!write_queue_.empty()) {
+                bidx = write_queue_.front();
+                write_queue_.pop_front();
+                StagingBuf& b = staging_[(size_t)bidx];
+                slot = b.slot;
+                ptr  = b.ptr;
+                b.save_ev.collect(save_evs);
+                delay_hook = write_delay_hook_;
+                fail_hook  = write_fail_hook_;
+                stopping   = stop_;
+            } else {
+                const int32_t cand = punch_queue_.front();
+                punch_queue_.pop_front();
+                if (punch_supported_ && file_.fd() >= 0 && cand >= 0 && cand < cap_slots_ &&
+                    !is_used_locked(cand)) {
+                    punching_slot_ = cand;
+                    punch_slot = cand;
+                }
+            }
+        }
+
+        if (bidx < 0) {
+            if (punch_slot >= 0) {
+                bool disable_punch = false;
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+                const off_t off = (off_t)((int64_t)punch_slot * stride_bytes_);
+                if (::fallocate(file_.fd(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                off, (off_t)stride_bytes_) == 0) {
+                    holes_punched_.fetch_add(1, std::memory_order_relaxed);
+                } else if (errno == EOPNOTSUPP || errno == ENOSYS) {
+                    disable_punch = true;
+                }
+#else
+                disable_punch = true;
+#endif
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (disable_punch) punch_supported_ = false;
+                    punching_slot_ = -1;
+                }
+            }
+            free_cv_.notify_all();
+            continue;
         }
 
         /* Always wait for D2H copies on all ranks before reading or freeing the staging buffer,

@@ -1214,4 +1214,64 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     CHECK(meta.at("big").is_number_float());
 }
 
+TEST(memory_disk_tier_use_propagation_and_override) {
+    /* Backwards compat: memory.disk-tier without disk-tier-use keeps models parking on, ckpt off,
+     * and emits a warning once at fleet YAML load. */
+    {
+        fleet::FleetConfig fc;
+        int rc = RAD_E_INVAL;
+        const std::string log = stderr_of([&] {
+            rc = yload(
+                "memory:\n"
+                "  disk-tier: /var/cache/r\n"
+                "models:\n"
+                "  a: {model: /m/a.rad}\n"
+                "  b: {model: /m/b.rad}\n",
+                &fc);
+        });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK_EQ(fc.disk_tier, std::string("/var/cache/r"));
+        CHECK(!fc.disk_tier_use_set);
+        CHECK(fc.disk_tier_models_enabled());
+        CHECK(fc.models[0].cfg.disk_tier_use.empty());
+        CHECK(has(log, "memory.disk-tier"));
+        CHECK(has(log, "defaulting to 'models'"));
+        /* Warn only once at fleet YAML load, not per model. */
+        const size_t first = log.find("defaulting to 'models'");
+        CHECK(first != std::string::npos);
+        CHECK(log.find("defaulting to 'models'", first + 1) == std::string::npos);
+        /* Inheriting fc.disk_tier at load time still leaves checkpoints off (models-only compat). */
+        Config inherited = fc.models[0].cfg;
+        if (inherited.disk_tier.empty()) inherited.disk_tier = fc.disk_tier;
+        std::string dir, err;
+        CHECK(!resolve_checkpoint_dir(inherited, &dir, &err));
+        CHECK(err.empty());
+    }
+
+    /* memory.disk-tier-use propagates to models, can disable parked-model spilling, and models can override. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  disk-tier: /var/cache/r\n"
+            "  disk-tier-use: checkpoints\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad, disk-tier-use: none}\n",
+            &fc), RAD_OK);
+        CHECK(fc.disk_tier_use_set);
+        CHECK(!fc.disk_tier_models_enabled());
+        CHECK_EQ(fc.models[0].cfg.disk_tier_use, std::string("checkpoints"));
+        CHECK_EQ(fc.models[1].cfg.disk_tier_use, std::string("none"));
+    }
+
+    /* Invalid memory.disk-tier-use is rejected. */
+    CHECK(refused(
+        "memory:\n"
+        "  disk-tier: /var/cache/r\n"
+        "  disk-tier-use: invalid\n"
+        "models:\n"
+        "  a: {model: /m/a.rad}\n"));
+}
+
 RAD_TEST_MAIN()

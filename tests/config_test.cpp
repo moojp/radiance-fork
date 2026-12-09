@@ -795,6 +795,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--disk-tier", { "/tmp/tier" } },
+        { "--disk-tier-use", { "checkpoints" } },
     };
     return v;
 }
@@ -1598,12 +1600,36 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
     }
+    /* Buffered I/O default: --disk-tier-use checkpoints defaults to buffered; legacy
+     * --checkpoint-dir keeps direct; explicit --checkpoint-io always wins. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints" }, &c), RAD_OK);
+        CHECK(resolve_checkpoint_buffered(c));
+
+        Config explicit_direct;
+        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints",
+                         "--checkpoint-io", "direct" }, &explicit_direct), RAD_OK);
+        CHECK(!resolve_checkpoint_buffered(explicit_direct));
+
+        Config legacy;
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &legacy), RAD_OK);
+        CHECK(!resolve_checkpoint_buffered(legacy));
+
+        Config legacy_buf;
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck", "--checkpoint-io", "buffered" },
+                       &legacy_buf), RAD_OK);
+        CHECK(resolve_checkpoint_buffered(legacy_buf));
+    }
 }
 
 TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
     Config d;
-    CHECK_EQ(parse({}, &d), RAD_OK);
+    int default_st = RAD_E_INVAL;
+    const std::string default_log = stderr_of([&] { default_st = parse({}, &d); });
+    CHECK_EQ(default_st, (int)RAD_OK);
     CHECK(d.checkpoint_dir.empty());
+    CHECK(!has(default_log, "--checkpoint-dir"));
     auto row = [](const Config& c) {
         for (const diag::ConfigRow& r : diag::config_rows(c))
             if (r.flag == "--checkpoint-dir") return r;
@@ -1613,10 +1639,22 @@ TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
     CHECK(has(row(d).value, "pinned host RAM"));
 
     Config c;
-    CHECK_EQ(parse({ "--checkpoint-dir", "/mnt/nvme/ckpts" }, &c), RAD_OK);
+    int ok_st = RAD_E_INVAL;
+    const std::string warn_log =
+        stderr_of([&] { ok_st = parse({ "--checkpoint-dir", "/mnt/nvme/ckpts" }, &c); });
+    CHECK_EQ(ok_st, (int)RAD_OK);
     CHECK_EQ(c.checkpoint_dir, std::string("/mnt/nvme/ckpts"));
     CHECK_EQ(row(c).value, std::string("/mnt/nvme/ckpts"));
     CHECK_EQ(row(c).source, std::string("command line"));
+    CHECK(has(warn_log, "--checkpoint-dir"));
+    CHECK(has(warn_log, "deprecated"));
+    CHECK(has(warn_log, "--disk-tier DIR --disk-tier-use checkpoints"));
+
+    const std::string usage = stderr_of([] { config_usage("radiance"); });
+    const size_t flag_pos = usage.find("--checkpoint-dir");
+    CHECK(flag_pos != std::string::npos);
+    const size_t line_end = usage.find('\n', flag_pos);
+    CHECK(has(usage.substr(flag_pos, line_end - flag_pos), "DEPRECATED"));
 
     Config bad;
     int st = RAD_OK;
@@ -1668,6 +1706,30 @@ TEST(the_checkpoint_staging_slots_flag_bounds_the_ring_depth) {
         const std::string log = stderr_of([&] { st = parse({ "--checkpoint-staging-slots", bad }, &c); });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-staging-slots"));
+    }
+}
+
+TEST(disk_tier_checkpoints_defaults_to_buffered_io_while_legacy_checkpoint_dir_keeps_direct) {
+    /* Buffered I/O default: --disk-tier-use checkpoints defaults to buffered; legacy
+     * --checkpoint-dir keeps direct; explicit --checkpoint-io always wins. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints" }, &c), RAD_OK);
+        CHECK(resolve_checkpoint_buffered(c));
+
+        Config explicit_direct;
+        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints",
+                         "--checkpoint-io", "direct" }, &explicit_direct), RAD_OK);
+        CHECK(!resolve_checkpoint_buffered(explicit_direct));
+
+        Config legacy;
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &legacy), RAD_OK);
+        CHECK(!resolve_checkpoint_buffered(legacy));
+
+        Config legacy_buf;
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck", "--checkpoint-io", "buffered" },
+                       &legacy_buf), RAD_OK);
+        CHECK(resolve_checkpoint_buffered(legacy_buf));
     }
 }
 
@@ -2260,6 +2322,91 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(disk_tier_flags_and_resolution) {
+    std::string dir, err;
+
+    /* Default is RAM checkpoints (ignores disk_tier until opted in). */
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.disk_tier.empty());
+        CHECK(c.disk_tier_use.empty());
+        CHECK(!resolve_checkpoint_dir(c, &dir, &err));
+        CHECK(dir.empty());
+        CHECK(err.empty());
+
+        c.disk_tier = "/var/llm/cache";
+        CHECK(!resolve_checkpoint_dir(c, &dir, &err));
+        CHECK(err.empty());
+    }
+
+    /* CLI --disk-tier DIR without --disk-tier-use defaults 1:1 with fleet YAML to `models`
+     * (checkpoints off) and emits a warning; explicit `--disk-tier-use all` enables checkpoints. */
+    {
+        Config c;
+        int st = RAD_E_INVAL;
+        const std::string log =
+            stderr_of([&] { st = parse({ "--disk-tier", "/var/llm/cache" }, &c); });
+        CHECK_EQ(st, (int)RAD_OK);
+        CHECK_EQ(c.disk_tier, std::string("/var/llm/cache"));
+        CHECK_EQ(c.disk_tier_use, std::string("models"));
+        CHECK(!resolve_checkpoint_dir(c, &dir, &err));
+        CHECK(err.empty());
+        CHECK(has(log, "--disk-tier"));
+        CHECK(has(log, "--disk-tier-use"));
+        CHECK(has(log, "models"));
+
+        Config all;
+        int all_st = RAD_E_INVAL;
+        const std::string all_log = stderr_of([&] {
+            all_st = parse({ "--disk-tier", "/var/llm/cache", "--disk-tier-use", "all" }, &all);
+        });
+        CHECK_EQ(all_st, (int)RAD_OK);
+        CHECK_EQ(all.disk_tier_use, std::string("all"));
+        CHECK(resolve_checkpoint_dir(all, &dir, &err));
+        CHECK_EQ(dir, std::string("/var/llm/cache"));
+        CHECK(err.empty());
+        CHECK(resolve_checkpoint_buffered(all));
+        CHECK(!has(all_log, "defaulting to 'models'"));
+    }
+
+    /* --disk-tier-use all enables models and checkpoints. */
+    {
+        bool m = false, ck = false;
+        CHECK(parse_disk_tier_use("all", &m, &ck, &err));
+        CHECK(m && ck);
+        CHECK(parse_disk_tier_use("none", &m, &ck, &err));
+        CHECK(!m && !ck);
+        CHECK(parse_disk_tier_use("models,checkpoints", &m, &ck, &err));
+        CHECK(m && ck);
+    }
+
+    /* --disk-tier-use checkpoints requires --disk-tier; legacy --checkpoint-dir still works. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--disk-tier-use", "checkpoints" }, &c), RAD_OK);
+        CHECK(!resolve_checkpoint_dir(c, &dir, &err));
+        CHECK(!err.empty());
+
+        c.disk_tier = "/tmp/tier";
+        CHECK(resolve_checkpoint_dir(c, &dir, &err));
+        CHECK_EQ(dir, std::string("/tmp/tier"));
+        CHECK(err.empty());
+
+        Config legacy;
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &legacy), RAD_OK);
+        CHECK(resolve_checkpoint_dir(legacy, &dir, &err));
+        CHECK_EQ(dir, std::string("/tmp/ck"));
+        CHECK(err.empty());
+    }
+
+    /* Invalid --disk-tier-use values are refused. */
+    for (const char* bad : { "mmap", "disk", "checkpoints,", ",checkpoints", "models,bad",
+                             "all,checkpoints" }) {
+        CHECK_EQ(parse_fresh({ "--disk-tier-use", bad }), RAD_E_INVAL);
+    }
 }
 
 RAD_TEST_MAIN()

@@ -51,7 +51,8 @@ const char* const kServerKeys[] = {
 /* The memory level's options: the per-card pair (gpu-memory-mib, gpu-headroom-mib) and the host
  * headroom. Under memory: they apply to every model; a model that states either half of the card
  * pair itself replaces the memory level's pair, which is how models sharing a card divide it. */
-const char* const kMemoryFlagKeys[] = { "gpu-headroom-mib", "gpu-memory-mib", "host-headroom-mib" };
+const char* const kMemoryFlagKeys[] = { "gpu-headroom-mib", "gpu-memory-mib", "host-headroom-mib",
+                                        "disk-tier-use" };
 
 /* Options with no YAML key: the switches the YAML spells differently, and help. */
 struct Replaced { const char* flag; const char* instead; };
@@ -416,6 +417,19 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             if (int s = scalar_text(it, &out->disk_tier); s < 0) return s;
             continue;
         }
+        if (k == "disk-tier-use") {
+            std::string v, err;
+            if (int s = scalar_text(it, &v); s < 0) return s;
+            bool models = false;
+            if (!parse_disk_tier_use(v, &models, nullptr, &err))
+                return fail(it.node, it.path + ": " + err);
+            out->disk_tier_models = models;
+            out->disk_tier_use_set = true;
+            /* Also propagate as the default --disk-tier-use for every model. */
+            if (int s = flag_args(it, &memory_args_); s < 0) return s;
+            shared_given_[flags_.at(k)->name] = it.path;
+            continue;
+        }
         if (k == "pinned-numa-node") {
             /* A node number of the mbind mask's width, the device layer's bound; whether the host
              * has that many nodes is a placement question the kernel answers, not a load error. */
@@ -457,6 +471,11 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
         }
         if (int s = flag_args(it, &memory_args_); s < 0) return s;
         shared_given_[flags_.at(k)->name] = it.path;
+    }
+    if (!out->disk_tier.empty() && !out->disk_tier_use_set) {
+        RAD_WARN("memory.disk-tier is set without memory.disk-tier-use; defaulting to 'models' "
+                 "(parked fleet models only). Pass memory.disk-tier-use: all (or "
+                 "models,checkpoints) to enable disk checkpoints");
     }
     return RAD_OK;
 }
@@ -1199,7 +1218,11 @@ void print_reference(FILE* to) {
         "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
-        "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
+        "  disk-tier: DIR                       shared directory for disk-backed tiers (parked models,\n"
+        "                                       disk checkpoints)\n"
+        "  disk-tier-use: LIST                  which tiers use disk-tier: none, all, or comma-list of\n"
+        "                                       models, checkpoints (default: models when disk-tier is\n"
+        "                                       set; models may override checkpoints per model)\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
         "                                       (default: the node nearest each card)\n");
     print_keys(to, memory, "  ");

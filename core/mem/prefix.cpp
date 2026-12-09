@@ -118,6 +118,21 @@ void GeometricBackoff::select(const std::vector<int64_t>& pos, std::vector<int64
     for (size_t i = 0; i < pos.size(); ++i) if (mark[i]) keep->push_back(pos[i]);
 }
 
+bool GeometricBackoff::keeps_boundary(int64_t pos, int64_t tip, int64_t interval) const {
+    const int64_t step = interval > 0 ? interval : interval_;
+    if (pos <= 0 || pos >= tip || step <= 0) return true;
+    for (int64_t s = interval_;; s *= 2) {
+        const int64_t b = tip / s;
+        for (int64_t j = b > 0 ? b - 1 : 0; j <= b; ++j) {
+            /* Smallest positive multiple of `step` in [j*s, (j+1)*s). */
+            const int64_t first = (j == 0) ? step : j * s;
+            if (pos == first) return true;
+        }
+        if (b == 0 || s > INT64_MAX / 4) break;
+    }
+    return false;
+}
+
 void KeepTipOnly::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
     if (pos.empty()) return;
@@ -127,6 +142,14 @@ void KeepTipOnly::select(const std::vector<int64_t>& pos, std::vector<int64_t>* 
         if (it != pos.begin()) keep->push_back(*(it - 1));
     }
     keep->push_back(tip);
+}
+
+bool KeepTipOnly::keeps_boundary(int64_t pos, int64_t tip, int64_t interval) const {
+    if (pos <= 0 || pos >= tip || interval <= 0) return true;
+    if (floor_ <= 0) return false;
+    const int64_t cut = tip - floor_;
+    if (cut < interval) return false;
+    return pos == (cut / interval) * interval;
 }
 
 void KeepAll::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {

@@ -116,7 +116,7 @@ int Engine::configure_kv() {
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
-            still += cfg_.checkpoint_dir.empty()
+            still += !resolve_checkpoint_dir(cfg_)
                          ? slot * cfg_.checkpoint_slots
                          : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         }
@@ -215,18 +215,24 @@ int Engine::configure_kv() {
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
-            if (!cfg_.checkpoint_dir.empty()) {
+            std::string ckpt_dir, ckpt_err;
+            const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir, &ckpt_err);
+            if (!ckpt_err.empty()) {
+                RAD_ERR("checkpoint slots: %s", ckpt_err.c_str());
+                return RAD_E_INVAL;
+            }
+            if (disk_ckpt) {
+                const int stage_slots = (int)cfg_.checkpoint_staging_slots;
                 const int64_t stride = align_up(slot, DirectFile::alignment());
                 const bool sized = n <= INT64_MAX / stride;
-                const int64_t stage_bytes =
-                    CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+                const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot, stage_slots);
                 auto refuse_disk = [&](const std::string& reason, int err = RAD_E_NOMEM) {
                     RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
-                            "%s pinned staging): %s", (long long)n, what,
+                            "%s pinned staging across %d slot(s)): %s", (long long)n, what,
                             sized_auto ? " (auto)" : "", humanb(slot).c_str(),
-                            cfg_.checkpoint_dir.c_str(),
+                            ckpt_dir.c_str(),
                             sized ? humanb(stride * n).c_str() : "more than 8 EiB",
-                            humanb(stage_bytes).c_str(), reason.c_str());
+                            humanb(stage_bytes).c_str(), stage_slots, reason.c_str());
                     return err;
                 };
                 if (!sized) return refuse_disk("exceeds addressable file size");
@@ -236,18 +242,19 @@ int Engine::configure_kv() {
                     host_headroom_bytes());
                 if (!lockable_room(stage_bytes, 0, marg, false, &why))
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
-                const bool force_buffered = cfg_.checkpoint_io == "buffered";
-                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
-                                                    (int)cfg_.checkpoint_staging_slots,
+                const bool force_buffered = resolve_checkpoint_buffered(cfg_);
+                const int drc = ck_store_.open_disk(ckpt_dir.c_str(), slot, n, stage_slots,
                                                     /*allow_buffered=*/true, force_buffered);
                 if (drc != RAD_OK)
                     return refuse_disk(std::string("could not open disk checkpoint store: ") +
                                        rad_strerror(drc), drc);
                 if (!sized_auto)
                     RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in %s (%s on disk, "
-                             "%s pinned staging, %s)%s", (long long)n, what, humanb(slot).c_str(),
-                             cfg_.checkpoint_dir.c_str(), humanb(ck_store_.cap_bytes()).c_str(),
+                             "%s pinned staging across %d slot(s), %s)%s", (long long)n, what,
+                             humanb(slot).c_str(), ckpt_dir.c_str(),
+                             humanb(ck_store_.cap_bytes()).c_str(),
                              humanb(ck_store_.pinned_bytes()).c_str(),
+                             ck_store_.staging_slots(),
                              ck_store_.direct() ? "O_DIRECT" : "buffered", stored.c_str());
             } else {
                 /* Pinned all at once and outside every pool. A store larger than the memory left would

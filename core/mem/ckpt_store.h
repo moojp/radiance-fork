@@ -82,6 +82,7 @@ public:
     int64_t pinned_bytes() const {
         return disk_mode_ ? stride_bytes_ * (int64_t)staging_.size() : arena_.cap_bytes();
     }
+    int     staging_slots() const { return disk_mode_ ? (int)staging_.size() : 0; }
 
     int64_t used_slots() const;
     int64_t free_slots() const { return capacity() - used_slots(); }
@@ -150,6 +151,7 @@ public:
     uint64_t disk_writes() const        { return disk_writes_.load(std::memory_order_relaxed); }
     uint64_t backpressure_skips() const { return backpressure_skips_.load(std::memory_order_relaxed); }
     uint64_t doomed_frees() const       { return doomed_frees_.load(std::memory_order_relaxed); }
+    uint64_t holes_punched() const      { return holes_punched_.load(std::memory_order_relaxed); }
 
     /* Test hook: invoked on the writer thread right before writing a slot to disk. */
     void set_write_delay_hook(std::function<void(int32_t slot)> hook);
@@ -226,6 +228,9 @@ private:
     std::vector<SlotMeta> slots_;
     std::vector<StagingBuf> staging_;
     std::deque<int32_t>   write_queue_;
+    std::deque<int32_t>   punch_queue_;
+    int32_t               punching_slot_ = -1;
+    bool                  punch_supported_ = true;
     int                   in_flight_writes_ = 0;
 
     std::thread writer_thread_;
@@ -237,6 +242,7 @@ private:
     std::atomic<uint64_t> disk_writes_{0};
     std::atomic<uint64_t> backpressure_skips_{0};
     std::atomic<uint64_t> doomed_frees_{0};
+    std::atomic<uint64_t> holes_punched_{0};
 };
 
 }  /* namespace rad */

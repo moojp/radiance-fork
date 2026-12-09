@@ -2555,7 +2555,7 @@ int Engine::plan() {
         const int64_t ck_cap = INT64_MAX / 8;
         const int64_t ck_store =
             !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
-            : !cfg_.checkpoint_dir.empty()
+            : resolve_checkpoint_dir(cfg_)
                 ? std::min(CheckpointStore::staging_bytes_for(ck_slot, (int)cfg_.checkpoint_staging_slots), ck_cap)
             : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
         /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
@@ -3127,29 +3127,35 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
         return r;
     };
     int64_t room = room_with(margin, &limit);
-    if (!cfg_.checkpoint_dir.empty()) {
+    std::string ckpt_dir, ckpt_err;
+    const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir, &ckpt_err);
+    if (!ckpt_err.empty()) {
+        RAD_ERR("checkpoint slots: %s", ckpt_err.c_str());
+        return RAD_E_INVAL;
+    }
+    if (disk_ckpt) {
         /* Disk-backed checkpoint store: only the pinned staging ring counts against
          * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
          * on disk. */
-        const int64_t stage_bytes =
-            CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+        const int stage_slots = (int)cfg_.checkpoint_staging_slots;
+        const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot, stage_slots);
         if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
             const int64_t wider = room_with(keep, &limit);
             gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
                            "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
-                           (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
+                           stage_slots, humanb(keep).c_str());
             room = wider;
         }
         if (room < stage_bytes) {
             cfg_.checkpoint_slots = 0;
             decide("--checkpoint-slots", "0",
-                   fmt("the host cannot pin the %s staging ring for --checkpoint-dir %s: %s%s",
-                       humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
-                       limit.c_str(), gave_way.c_str()));
-            RAD_WARN("checkpoint slots: the host cannot pin the %s staging ring for "
-                     "--checkpoint-dir %s: %s%s. Every prefix hit on this model prefills from the "
-                     "start.", humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
-                     limit.c_str(), gave_way.c_str());
+                   fmt("the host cannot pin the %s staging ring (%d slot(s)) for disk checkpoints "
+                       "in %s: %s%s", humanb(stage_bytes).c_str(), stage_slots,
+                       ckpt_dir.c_str(), limit.c_str(), gave_way.c_str()));
+            RAD_WARN("checkpoint slots: the host cannot pin the %s staging ring (%d slot(s)) for "
+                     "disk checkpoints in %s: %s%s. Every prefix hit on this model prefills from "
+                     "the start.", humanb(stage_bytes).c_str(), stage_slots,
+                     ckpt_dir.c_str(), limit.c_str(), gave_way.c_str());
             return RAD_OK;
         }
         const int64_t want = checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval);
@@ -3158,7 +3164,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
         if (stride > 0 && chosen > INT64_MAX / stride) chosen = INT64_MAX / stride;
         std::string bound;
         struct statvfs stv{};
-        if (::statvfs(cfg_.checkpoint_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
+        if (::statvfs(ckpt_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
             const uint64_t avail = (uint64_t)stv.f_bavail > UINT64_MAX / (uint64_t)stv.f_frsize
                                        ? UINT64_MAX
                                        : (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
@@ -3167,27 +3173,30 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
             if (disk_cap < chosen) {
                 chosen = disk_cap;
                 bound = fmt("; %lld wanted, held to half of free disk space in %s (%s)",
-                            (long long)want, cfg_.checkpoint_dir.c_str(),
+                            (long long)want, ckpt_dir.c_str(),
                             humanb(half_avail).c_str());
             }
         }
-        cfg_.checkpoint_slots = chosen;
         const int64_t per_seq = pol->held(ctx, interval) + 1;
         const std::string need =
             fmt("%lld a sequence for --max-num-seqs %lld: %s keeps %lld for a %lld-token session "
                 "at a %lld-token interval, and one more for a running turn", (long long)per_seq,
                 (long long)cfg_.max_seqs, pol->name(), (long long)(per_seq - 1), (long long)ctx,
                 (long long)interval);
-        decide("--checkpoint-slots", std::to_string(chosen), need + bound + gave_way);
         if (chosen == 0) {
-            RAD_WARN("checkpoint slots: --checkpoint-dir %s has no room for one %s snapshot of %s",
-                     cfg_.checkpoint_dir.c_str(), what, humanb(stride).c_str());
+            cfg_.checkpoint_slots = 0;
+            decide("--checkpoint-slots", "0", need + bound);
+            RAD_WARN("checkpoint slots: %s has no room for one %s snapshot of %s",
+                     ckpt_dir.c_str(), what, humanb(stride).c_str());
             return RAD_OK;
         }
+        cfg_.checkpoint_slots = chosen;
+        decide("--checkpoint-slots", std::to_string(chosen), need + bound + gave_way);
         RAD_INFO("checkpoint slots: auto: %lld %s snapshot(s) of %s in %s (%s on disk, %s pinned "
-                 "staging); %s%s%s", (long long)chosen, what, humanb(slot).c_str(),
-                 cfg_.checkpoint_dir.c_str(), humanb(stride * chosen).c_str(),
-                 humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
+                 "staging across %d slot(s)); %s%s%s", (long long)chosen, what,
+                 humanb(slot).c_str(), ckpt_dir.c_str(),
+                 humanb(stride * chosen).c_str(), humanb(stage_bytes).c_str(), stage_slots,
+                 need.c_str(), bound.c_str(), gave_way.c_str());
         return RAD_OK;
     }
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {

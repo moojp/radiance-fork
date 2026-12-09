@@ -123,6 +123,13 @@ public:
      * retain. The tip, positions.back(), must always be kept: an appending transcript resumes
      * from it. */
     virtual void select(const std::vector<int64_t>& positions, std::vector<int64_t>* keep) const = 0;
+    /* Whether an interval boundary `pos` (< `tip`) survives `select()` once the prompt reaches
+     * `tip`. Used during prefill to skip transient interval checkpoints that the retention policy
+     * would immediately discard, producing the identical final checkpoint ladder at `tip`. */
+    virtual bool keeps_boundary(int64_t pos, int64_t tip, int64_t interval) const {
+        (void)pos; (void)tip; (void)interval;
+        return true;
+    }
     /* The most snapshots the policy keeps for one session that grows to `ctx` tokens with a
      * checkpoint on every `interval`, retention applied after each: the session's standing share
      * of the store. The base applies select() to its own output one checkpoint at a time, which
@@ -146,6 +153,7 @@ public:
     explicit GeometricBackoff(int64_t interval) : interval_(interval > 0 ? interval : 1) {}
     const char* name() const override { return "geometric-backoff"; }
     void select(const std::vector<int64_t>& positions, std::vector<int64_t>* keep) const override;
+    bool keeps_boundary(int64_t pos, int64_t tip, int64_t interval) const override;
 
 private:
     int64_t interval_;
@@ -159,6 +167,7 @@ class KeepTipOnly final : public CheckpointPolicy {
 public:
     const char* name() const override { return "tip-only"; }
     void select(const std::vector<int64_t>& positions, std::vector<int64_t>* keep) const override;
+    bool keeps_boundary(int64_t pos, int64_t tip, int64_t interval) const override;
     int64_t held(int64_t, int64_t) const override { return floor_ > 0 ? 2 : 1; }
     void set_floor(int64_t tokens) override { floor_ = tokens > 0 ? tokens : 0; }
 private:
@@ -617,6 +626,11 @@ public:
         int64_t drop[kDropFroms][kDropWhys] = {};
     };
     const Stats& stats() const { return stats_; }
+
+    /* Whether an interval boundary `pos` (< `tip`) survives the active checkpoint policy at `tip`. */
+    bool keeps_prefill_checkpoint(int64_t pos, int64_t tip) const {
+        return !policy_ || interval_ <= 0 || policy_->keeps_boundary(pos, tip, interval_);
+    }
 
 private:
     struct Entry {

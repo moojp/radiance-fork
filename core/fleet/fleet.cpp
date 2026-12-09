@@ -1694,7 +1694,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
      * unloads instead. */
     constexpr double kDiskWrite = 1.5e9, kDiskRead = 6.5e9;
     if (to_disk > 0 &&
-        (fc_.disk_tier.empty() ||
+        (!fc_.disk_tier_models_enabled() ||
          (double)to_disk / kDiskWrite + (double)to_disk / kDiskRead > std::max(m.load_s, 1.0))) {
         RAD_INFO("model %s: parking would write %s to disk and read it back, longer than its %.1f s "
                  "load; it unloads", m.entry.name.c_str(), humanb(to_disk).c_str(), m.load_s);
@@ -1718,7 +1718,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     PageOut req;
     req.want = want;
     req.host_budget = host_room();
-    req.dir = fc_.disk_tier;
+    req.dir = fc_.disk_tier_models_enabled() ? fc_.disk_tier : std::string();
     PageResult got;
     std::string w;
     if (const int rc = m.engine->park(fc_.drain_timeout_ms, req, &got, &w); rc < 0) {
@@ -1851,7 +1851,7 @@ void Fleet::join_spill(Model& m) {
  * background (paused while a model loads, since its container reads share the drive), so a later
  * squeeze on host memory lets them go instead of the model. */
 void Fleet::start_spill(Model& m) {
-    if (fc_.disk_tier.empty() || !m.engine) return;
+    if (!fc_.disk_tier_models_enabled() || !m.engine) return;
     struct statvfs st {};
     if (statvfs(fc_.disk_tier.c_str(), &st) != 0) return;
     if ((int64_t)st.f_bavail * (int64_t)st.f_frsize < ((int64_t)24 << 30)) return;
@@ -2113,11 +2113,11 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
      * room writes straight to disk instead. Not for a park's own copy (`evict` false): the model
      * being parked unloads when its copy has no room, which costs one model its place where this
      * cost every parked one theirs. */
-    if ((fc_.disk_tier.empty() || force) && evict)
+    if ((!fc_.disk_tier_models_enabled() || force) && evict)
         for (Model* m : parked) {
             int expect = kIdle;
             if (!m->op.compare_exchange_strong(expect, kUnload)) continue;
-            if (!fc_.disk_tier.empty()) {
+            if (fc_.disk_tier_models_enabled()) {
                 /* The background spill pauses while a model loads, so it is done here. */
                 join_spill(*m);
                 const auto t0 = std::chrono::steady_clock::now();
@@ -2630,6 +2630,7 @@ void Fleet::load_op(Model& m) {
     front_.loading(name);
     Config cfg = m.entry.cfg;
     cfg.card_headroom_mib = card_headroom_mib_;
+    if (cfg.disk_tier.empty()) cfg.disk_tier = fc_.disk_tier;
     if (cfg.proceed_incompatible) Engine::print_unsupported_banner();
     if (!resolve_hf_model(cfg)) {
         fail(m, "its repository could not be fetched (see the log)");
@@ -4168,8 +4169,10 @@ int Fleet::run() {
         namespace fs = std::filesystem;
         std::set<std::string> sweep_dirs;
         if (!fc_.disk_tier.empty()) sweep_dirs.insert(fc_.disk_tier);
-        for (const ModelEntry& e : fc_.models)
+        for (const ModelEntry& e : fc_.models) {
+            if (!e.cfg.disk_tier.empty()) sweep_dirs.insert(e.cfg.disk_tier);
             if (!e.cfg.checkpoint_dir.empty()) sweep_dirs.insert(e.cfg.checkpoint_dir);
+        }
         for (const std::string& dir : sweep_dirs) {
             std::error_code ec;
             for (const auto& f : fs::directory_iterator(dir, ec)) {

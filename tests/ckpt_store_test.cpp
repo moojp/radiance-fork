@@ -7,6 +7,7 @@
 #include "mem/ckpt_store.h"
 #include "mem/kv.h"
 #include "mem/pools.h"
+#include "mem/prefix.h"
 #include "rad_internal.h"
 
 #include <atomic>
@@ -555,6 +556,68 @@ models:
     CHECK_EQ(fleet::parse(bad_staging_yaml, "bad_ckpt_staging.yaml", &bad_staging_fc), RAD_E_INVAL);
 }
 
+TEST(disk_mode_custom_staging_ring_size_scales_pinned_bytes_and_concurrency) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 12345;   /* pads to 16384 B stride */
+    constexpr int64_t kStride    = 16384;
+    constexpr int     kRing4     = 4;
+    constexpr int     kRing8     = 8;
+
+    CHECK_EQ(CheckpointStore::staging_bytes_for(kSlotBytes, kRing4), kStride * kRing4);
+    CHECK_EQ(CheckpointStore::staging_bytes_for(kSlotBytes, kRing8), kStride * kRing8);
+    CHECK_EQ(CheckpointStore::staging_bytes_for(kSlotBytes, 0), 0ll);
+
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 8, kRing4), RAD_OK);
+    CHECK_EQ(store.staging_slots(), kRing4);
+    CHECK_EQ(store.pinned_bytes(), CheckpointStore::staging_bytes_for(kSlotBytes, kRing4));
+
+    /* Hold the writer thread on the first write so all 4 staging buffers stay occupied, proving
+     * 4 saves can be staged concurrently before the 5th hits RAD_E_FULL backpressure. */
+    Gate gate;
+    store.set_write_delay_hook([&](int32_t) { gate.block_here(); });
+
+    std::vector<int32_t> slots;
+    for (int i = 0; i < kRing4 + 1; ++i) {
+        int32_t s = store.alloc();
+        REQUIRE(s >= 0);
+        slots.push_back(s);
+    }
+
+    for (int i = 0; i < kRing4; ++i) {
+        CheckpointStore::SaveHandle sh;
+        REQUIRE_EQ(store.begin_save(slots[(size_t)i], &sh), RAD_OK);
+        fill_pattern(sh.ptr, (size_t)kSlotBytes, (uint8_t)(0x40 + i));
+        store.commit_save(sh);
+        if (i == 0) gate.wait_entered();
+    }
+
+    CheckpointStore::SaveHandle overflow;
+    CHECK_EQ(store.begin_save(slots[(size_t)kRing4], &overflow), RAD_E_FULL);
+    CHECK_EQ(store.backpressure_skips(), 1ull);
+
+    gate.open();
+    store.drain();
+    CHECK_EQ(store.disk_writes(), (uint64_t)kRing4);
+
+    for (int i = 0; i < kRing4; ++i) {
+        CheckpointStore::RestoreHandle rh;
+        REQUIRE_EQ(store.acquire_restore(slots[(size_t)i], &rh), RAD_OK);
+        CHECK(!rh.from_staging);
+        CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, (uint8_t)(0x40 + i)));
+        store.finish_restore(rh);
+    }
+    store.close();
+
+    /* Also verify opening with 8 staging slots. */
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 10, kRing8), RAD_OK);
+    CHECK_EQ(store.staging_slots(), kRing8);
+    CHECK_EQ(store.pinned_bytes(), kStride * kRing8);
+    store.close();
+}
+
 TEST(free_during_active_restore_defers_recycling_until_finish_restore) {
     TempDir td;
     REQUIRE(!td.path.empty());
@@ -841,6 +904,109 @@ TEST(concurrent_open_disk_in_same_dir_preserves_every_live_backing_file) {
         struct stat st{};
         CHECK_EQ(::stat(stores[(size_t)t].disk_path().c_str(), &st), 0);
         stores[(size_t)t].close();
+    }
+}
+
+TEST(async_hole_punch_on_free_drains_and_handles_reallocated_slot) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 1, /*staging_slots=*/2,
+                               /*allow_buffered=*/true, /*force_buffered=*/true),
+               RAD_OK);
+
+    /* Save a slot, free it, and verify drain() waits for the async hole-punch to finish. */
+    const int32_t s0 = store.alloc();
+    REQUIRE_EQ(s0, 0);
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s0, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x5B);
+    store.commit_save(sh);
+    store.drain();
+
+    store.free(s0);
+    store.drain();
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+    CHECK(store.holes_punched() > 0ull);
+#endif
+
+    /* Repeated free() -> immediate alloc() -> drain() exercises both the skipped-punch branch
+     * (punch_slot < 0 because the slot was reallocated) and waiting on punching_slot_ >= 0. */
+    for (int iter = 0; iter < 32; ++iter) {
+        const int32_t s = store.alloc();
+        REQUIRE_EQ(s, 0);
+        REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+        fill_pattern(sh.ptr, (size_t)kSlotBytes, (uint8_t)(0x10 + iter));
+        store.commit_save(sh);
+        store.drain();
+
+        store.free(s);
+        const int32_t s_re = store.alloc();
+        REQUIRE_EQ(s_re, 0);
+        store.drain();   /* must never hang when punch_slot was skipped */
+        store.free(s_re);
+        store.drain();
+    }
+
+    store.close();
+}
+
+TEST(prefill_checkpoint_pruning_matches_retention_policy) {
+    /* GeometricBackoff::keeps_boundary(p, tip, I) must produce the bit-for-bit identical final
+     * checkpoint ladder as saving every interval boundary and running select() at tip. */
+    const int64_t I = 2048;
+    GeometricBackoff geo(I);
+    for (int64_t tip : { 4096ll, 6000ll, 8192ll, 16384ll, 32000ll, 65536ll, 98304ll,
+                         120000ll, 131072ll, 200000ll, 262144ll }) {
+        std::vector<int64_t> all, kept_all, pruned, kept_pruned;
+        for (int64_t p = I; p < tip; p += I) {
+            all.push_back(p);
+            if (geo.keeps_boundary(p, tip, I)) pruned.push_back(p);
+        }
+        all.push_back(tip);
+        pruned.push_back(tip);
+
+        geo.select(all, &kept_all);
+        geo.select(pruned, &kept_pruned);
+        CHECK(pruned == kept_all);
+        CHECK(kept_pruned == kept_all);
+    }
+
+    /* For a 120k prompt at I=2048 (58 boundaries), GeometricBackoff keeps only 7 boundaries + tip
+     * (~88% of intermediate prefill checkpoint writes pruned). */
+    {
+        int kept_boundaries = 0;
+        for (int64_t p = I; p < 120000; p += I)
+            if (geo.keeps_boundary(p, 120000, I)) ++kept_boundaries;
+        CHECK_EQ(kept_boundaries, 7);
+    }
+
+    /* KeepTipOnly without floor skips every p < tip; with floor keeps only the deepest boundary
+     * <= tip - floor. */
+    {
+        KeepTipOnly tip_only;
+        for (int64_t p = I; p < 120000; p += I)
+            CHECK(!tip_only.keeps_boundary(p, 120000, I));
+
+        tip_only.set_floor(4096);
+        std::vector<int64_t> all, kept_all, pruned;
+        for (int64_t p = I; p < 120000; p += I) {
+            all.push_back(p);
+            if (tip_only.keeps_boundary(p, 120000, I)) pruned.push_back(p);
+        }
+        all.push_back(120000);
+        pruned.push_back(120000);
+        tip_only.select(all, &kept_all);
+        CHECK(pruned == kept_all);
+    }
+
+    /* KeepAll never prunes. */
+    {
+        KeepAll keep_all;
+        for (int64_t p = I; p < 32768; p += I)
+            CHECK(keep_all.keeps_boundary(p, 32768, I));
     }
 }
 

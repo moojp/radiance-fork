@@ -860,17 +860,19 @@ int64_t Engine::release_host_spare() {
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    const bool force_buffered = cfg_.checkpoint_io == "buffered";
-    const int rc = cfg_.checkpoint_dir.empty()
+    const bool force_buffered = resolve_checkpoint_buffered(cfg_);
+    std::string ckpt_dir;
+    const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir);
+    const int rc = !disk_ckpt
                        ? ck_store_.open(ck_slot_, ck_cap_)
-                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_,
+                       : ck_store_.open_disk(ckpt_dir.c_str(), ck_slot_, ck_slots_,
                                              (int)cfg_.checkpoint_staging_slots,
                                              /*allow_buffered=*/true, force_buffered);
     if (rc != RAD_OK) {
-        *why = cfg_.checkpoint_dir.empty()
+        *why = !disk_ckpt
                    ? "the checkpoint slots' " + humanb(ck_pinned_) +
                          " of pinned host memory could not be pinned again: " + rad_strerror(rc)
-                   : "the disk checkpoint store in " + cfg_.checkpoint_dir + " (" +
+                   : "the disk checkpoint store in " + ckpt_dir + " (" +
                          humanb(ck_pinned_) + " pinned staging) could not be reopened: " +
                          rad_strerror(rc);
         return rc;
@@ -4756,10 +4758,16 @@ std::string Engine::engine_info() const {
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
-    if (!cfg_.checkpoint_dir.empty()) {
-        e["checkpoint_dir"]           = cfg_.checkpoint_dir;
-        e["checkpoint_io"]            = cfg_.checkpoint_io;
-        e["checkpoint_staging_slots"] = cfg_.checkpoint_staging_slots;
+    std::string ckpt_dir;
+    if (resolve_checkpoint_dir(cfg_, &ckpt_dir)) {
+        e["checkpoint_dir"]           = ckpt_dir;
+        e["checkpoint_io"]            = ck_store_.disk_mode()
+                                            ? (ck_store_.direct() ? "direct" : "buffered")
+                                            : (resolve_checkpoint_buffered(cfg_) ? "buffered"
+                                                                                 : "direct");
+        e["checkpoint_staging_slots"] = ck_store_.disk_mode()
+                                            ? (int64_t)ck_store_.staging_slots()
+                                            : cfg_.checkpoint_staging_slots;
     }
     e["deterministic"]          = cfg_.deterministic;
 

@@ -305,6 +305,12 @@ struct IPrefixCache {
      * checkpoint lands on a boundary. */
     virtual int64_t next_checkpoint_after(int64_t pos) const = 0;
 
+    /* Whether an interval boundary `pos` (< `tip`) survives the active checkpoint policy at `tip`. */
+    virtual bool keeps_prefill_checkpoint(int64_t pos, int64_t tip) const {
+        (void)pos; (void)tip;
+        return true;
+    }
+
     /* Reserve the snapshot slot the scheduler is about to write. Retention is budgeted (§7.3: on
      * Qwen3.5-27B a snapshot is 144 MiB, and a 128K session at the default interval is 64 of them,
      * about 9 GiB), so RAD_E_FULL is ordinary: no checkpoint is written at that boundary and a
@@ -730,6 +736,9 @@ struct PCBinding final : IPrefixCache {
     int64_t held_tokens() const override { return m->unshared_tokens(); }
 
     int64_t next_checkpoint_after(int64_t p) const override { return m->next_checkpoint_after(p); }
+    bool keeps_prefill_checkpoint(int64_t pos, int64_t tip) const override {
+        return m->keeps_prefill_checkpoint(pos, tip);
+    }
     int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
         /* A snapshot is keyed by the chained hash of the prefix it covers, built here because the
          * cache does not hold the tokens. It must match the chain lookup() walks, or the linear

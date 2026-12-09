@@ -13,6 +13,7 @@
 #include "server/http.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
+#include "mem/ckpt_store.h"
 #include "util/kernel_list.h"
 #include "place/planner.h"
 #include "util/json.h"
@@ -893,6 +894,30 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_str("--disk-tier", "DIR",
+                "shared directory for disk-backed tiers (parked models in fleet\n"
+                "                                    mode, disk linear-state checkpoints). Select which\n"
+                "                                    tiers use it with --disk-tier-use (in fleet YAML:\n"
+                "                                    memory.disk-tier)",
+                &Config::disk_tier, "(none)"),
+        opt_custom("--disk-tier-use", "LIST",
+                "which tiers spill to --disk-tier: models (default when\n"
+                "                                    --disk-tier is set), none (default when unset),\n"
+                "                                    all, or a comma-separated list of models,\n"
+                "                                    checkpoints. `checkpoints` backs linear-state\n"
+                "                                    checkpoints on disk; `models` enables disk spilling\n"
+                "                                    for parked fleet models",
+                [](const char* a, const char* v, Config* c, ParseCtx*) {
+                    std::string err;
+                    const std::string s(v ? v : "");
+                    if (!parse_disk_tier_use(s, nullptr, nullptr, &err)) {
+                        RAD_ERR("%s: %s", a, err.c_str());
+                        return false;
+                    }
+                    c->disk_tier_use = s;
+                    return true;
+                },
+                [](const Config& c) { return or_none(c.disk_tier_use, "none"); }),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"
@@ -1096,18 +1121,21 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) { return c.checkpoint_dtype; }),
         opt_str("--checkpoint-dir", "DIR",
-                "back checkpoint slots with a named sparse file\n"
+                "DEPRECATED: use --disk-tier DIR --disk-tier-use checkpoints.\n"
+                "                                    Back checkpoint slots with a named sparse file\n"
                 "                                    radiance-ckpt-PID-N.bin in DIR instead of holding every\n"
-                "                                    slot in pinned host RAM. Only a 2-slot pinned staging ring\n"
-                "                                    uses host RAM; empty (default) keeps all slots in pinned\n"
-                "                                    host RAM",
+                "                                    slot in pinned host RAM. Only the pinned staging ring\n"
+                "                                    (--checkpoint-staging-slots N, default 2) uses host RAM;\n"
+                "                                    empty (default) keeps all slots in pinned host RAM",
                 &Config::checkpoint_dir, "none: pinned host RAM"),
         opt_str_enum("--checkpoint-io", "MODE",
-                "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
-                "                                    or buffered (Linux page cache)",
+                "I/O mode for disk checkpoints: direct (O_DIRECT) or buffered\n"
+                "                                    (Linux page cache). Defaults to buffered with\n"
+                "                                    --disk-tier-use checkpoints and direct with legacy\n"
+                "                                    --checkpoint-dir",
                 &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
         opt_int("--checkpoint-staging-slots", "N",
-                "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+                "pinned staging ring depth for disk checkpoints (2..32,\n"
                 "                                    default 2); larger rings prevent dropped checkpoints under\n"
                 "                                    fast prefill or concurrent requests",
                 &Config::checkpoint_staging_slots, 2, 32),
@@ -2111,7 +2139,86 @@ int config_parse(int argc, char** argv, Config* c) {
      * rank's share of it, whichever of the two options came first. */
     if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
 
+    if (!c->disk_tier.empty() && !c->given.count("--disk-tier-use")) {
+        c->disk_tier_use = "models";
+        RAD_WARN("--disk-tier is set without --disk-tier-use; defaulting to 'models' "
+                 "(parked fleet models only). Pass --disk-tier-use all (or "
+                 "models,checkpoints) to enable disk checkpoints");
+    }
+
+    if (c->given.count("--checkpoint-dir")) {
+        RAD_WARN("--checkpoint-dir is deprecated; use --disk-tier DIR --disk-tier-use checkpoints");
+    }
+
     return RAD_OK;
+}
+
+bool parse_disk_tier_use(const std::string& spec, bool* models,
+                         bool* checkpoints, std::string* err) {
+    if (models) *models = false;
+    if (checkpoints) *checkpoints = false;
+    if (err) err->clear();
+    if (spec.empty() || spec == "none") return true;
+    if (spec == "all") {
+        if (models) *models = true;
+        if (checkpoints) *checkpoints = true;
+        return true;
+    }
+    bool m = false, ck = false;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t comma = spec.find(',', pos);
+        const std::string tok = comma == std::string::npos ? spec.substr(pos)
+                                                           : spec.substr(pos, comma - pos);
+        if (tok == "models") {
+            m = true;
+        } else if (tok == "checkpoints") {
+            ck = true;
+        } else {
+            if (err) {
+                *err = "expected none, all, or a comma-separated list of models, checkpoints "
+                       "(got '" + spec + "')";
+            }
+            return false;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (models) *models = m;
+    if (checkpoints) *checkpoints = ck;
+    return true;
+}
+
+bool resolve_checkpoint_dir(const Config& c, std::string* dir, std::string* err) {
+    if (dir) dir->clear();
+    if (err) err->clear();
+    if (!c.checkpoint_dir.empty()) {
+        if (dir) *dir = c.checkpoint_dir;
+        return true;
+    }
+    bool use_ckpt = false;
+    std::string parse_err;
+    if (!parse_disk_tier_use(c.disk_tier_use, nullptr, &use_ckpt, &parse_err)) {
+        if (err) *err = "--disk-tier-use: " + parse_err;
+        return false;
+    }
+    if (!use_ckpt) return false;
+    if (c.disk_tier.empty()) {
+        if (err)
+            *err = "--disk-tier-use checkpoints requires --disk-tier DIR "
+                   "(or memory.disk-tier in fleet YAML)";
+        return false;
+    }
+    if (dir) *dir = c.disk_tier;
+    return true;
+}
+
+bool resolve_checkpoint_buffered(const Config& c) {
+    if (c.checkpoint_io == "buffered") return true;
+    if (c.given.count("--checkpoint-io")) return false;
+    /* --disk-tier-use checkpoints defaults to buffered (pageable OS page cache); legacy
+     * --checkpoint-dir keeps O_DIRECT unless --checkpoint-io buffered is set. */
+    return c.checkpoint_dir.empty() && resolve_checkpoint_dir(c);
 }
 
 namespace diag {

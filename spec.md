@@ -1172,8 +1172,12 @@ rule again each time the store fills keeps the same ladder instead of thinning i
 class (`core/mem/prefix.h`), so a new policy is a new class (§19.1).
 
 `checkpoint-slots` bounds the snapshots for the whole server, not per sequence: they come from
-one free list in pinned host memory (or a sparse file under `checkpoint-dir` using `checkpoint-io:
-direct | buffered`, with snapshot precision controlled by `checkpoint-dtype: f32 | bf16 | f16`).
+one free list in pinned host memory (or a sparse file under `disk-tier` with `disk-tier-use:
+checkpoints` — `buffered` by default — or the legacy `checkpoint-dir` alias — `direct` by default
+— overridable via `checkpoint-io: direct | buffered`, with an optional `,S` staging-ring size in
+`checkpoint-slots: N[,S]`, freed slot space reclaimed on disk, and snapshot precision controlled by
+`checkpoint-dtype: f32 | bf16 | f16`). During prompt prefill, interval boundaries that the active
+retention policy would discard before the prompt tip are skipped.
 The default, `auto`, gives every sequence `max-num-seqs`
 admits what the policy keeps for one session at `max-model-len`, plus one for the checkpoint a
 running turn writes (geometric backoff keeps 9 for a 200K-token session at a 2048-token interval,

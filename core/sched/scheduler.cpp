@@ -1184,6 +1184,28 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
     if (kv_->has_runtime_window(r.id)) return;
+    /* During prompt prefill, skip interval checkpoints that the retention policy is guaranteed to
+     * discard before the prompt finishes (e.g. ~85% of boundaries in a long prefill under
+     * GeometricBackoff). Never prune the effective tip (tail or final interval boundary), explicit
+     * Request::checkpoint_at, or decode-phase checkpoints. */
+    if (r.output.empty() && geo_.checkpoint_interval > 0 && pc_ &&
+        geo_.span <= 1 &&
+        (!geo_.exact || (geo_.grid > 0 && geo_.grid_origin == 0 &&
+                         geo_.checkpoint_interval % geo_.grid == 0))) {
+        const int64_t I = geo_.checkpoint_interval;
+        const bool chat = !geo_.exact && r.history_end > 0 && cfg_.prefix_cache &&
+                          cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
+        const int64_t tip = chat ? r.history_end : (int64_t)r.prompt.size();
+        const int64_t tail = (geo_.exact || cfg_.prefill_tail_snapshot || geo_.window_ckpt)
+                                 ? tail_checkpoint(tip) : -1;
+        const int64_t eff_tip = tail > 0 ? tail : (tip / I) * I;
+        const int64_t keep_at =
+            r.checkpoint_at > 0 ? (r.checkpoint_at / geo_.quantum * geo_.quantum) : -1;
+        if (pos < eff_tip && pos != keep_at && pos % I == 0 &&
+            !pc_->keeps_prefill_checkpoint(pos, eff_tip)) {
+            return;
+        }
+    }
     if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
     e.ckpt_tok = tok;
     e.ckpt_slot = cs;
