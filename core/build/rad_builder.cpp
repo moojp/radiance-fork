@@ -1728,11 +1728,21 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     if (d->tmpl_ref) {
         const char* au = d->ref_item ? std::strstr(d->ref_item, "{audio}") : nullptr;
         const char* tx = d->ref_item ? std::strstr(d->ref_item, "{text}") : nullptr;
-        if (!has_once(d->tmpl_ref, "{references}") || !has_once(d->tmpl_ref, "{input}") ||
-            std::strstr(d->tmpl_ref, "{instructions}") || !has_once(d->ref_item, "{audio}") ||
-            !has_once(d->ref_item, "{text}") || !au || !tx || tx > au) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {references} and "
-                             "{input} once each, and ref_item {text} before its one {audio}", nm);
+        /* Or the transcripts and the clips apart: {ref_text} then {ref_audio}, no item. */
+        const char* rt = std::strstr(d->tmpl_ref, "{ref_text}");
+        const char* ra = std::strstr(d->tmpl_ref, "{ref_audio}");
+        const bool item = has_once(d->tmpl_ref, "{references}") && !rt && !ra &&
+                          has_once(d->ref_item, "{audio}") && has_once(d->ref_item, "{text}") &&
+                          au && tx && tx < au;
+        const bool apart = !std::strstr(d->tmpl_ref, "{references}") && !d->ref_item &&
+                           has_once(d->tmpl_ref, "{ref_text}") &&
+                           has_once(d->tmpl_ref, "{ref_audio}") && rt < ra;
+        if ((!item && !apart) || !has_once(d->tmpl_ref, "{input}") ||
+            std::strstr(d->tmpl_ref, "{instructions}")) {
+            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {input} once and "
+                             "either {references} once with ref_item's {text} before its one "
+                             "{audio}, or {ref_text} before {ref_audio}, once each, with no "
+                             "ref_item", nm);
             return RAD_E_INVAL;
         }
         if (!d->prompt_whole || d->ref_rate <= 0 || d->ref_hop <= 0 ||
@@ -1790,11 +1800,18 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         return RAD_E_INVAL;
     }
     const bool chunked = d->voc_chunk > 0;
-    if (chunked && (d->voc_context < 0 || d->lat_num != 1 || d->lat_den != 1)) {
+    if (chunked && (d->voc_context < 0 || d->voc_lookahead < 0 || d->lat_num != 1 ||
+                    d->lat_den != 1)) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a vocoder that plays frames as they are "
-                         "made reads a frame as one latent (lat_num = lat_den = 1) and a context "
-                         "of >= 0 frames; got %lld/%lld and %lld", nm, (long long)d->lat_num,
-            (long long)d->lat_den, (long long)d->voc_context);
+                         "made reads a frame as one latent (lat_num = lat_den = 1), a context "
+                         "and a lookahead of >= 0 frames; got %lld/%lld, %lld and %lld", nm,
+            (long long)d->lat_num, (long long)d->lat_den, (long long)d->voc_context,
+            (long long)d->voc_lookahead);
+        return RAD_E_INVAL;
+    }
+    if (!chunked && d->voc_lookahead != 0) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': voc_lookahead %lld is a chunked "
+                         "vocoder's (voc_chunk > 0)", nm, (long long)d->voc_lookahead);
         return RAD_E_INVAL;
     }
     if (d->max_frames <= 0 || d->frame_rate_num <= 0 || d->frame_rate_den <= 0 ||

@@ -153,7 +153,7 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     }
     /* A FRAME pass carries both branches of every lane; a window's step at least one window, a
      * chunk's vocode its frames and their context, and a whole prompt both its branches. */
-    const int64_t step_rows = chunked() ? decl_.voc_context + decl_.voc_chunk
+    const int64_t step_rows = chunked() ? decl_.voc_context + decl_.voc_chunk + decl_.voc_lookahead
                                         : 2 * (decl_.win_lead + win_latents(decl_.win_frames));
     const int64_t prompt_rows = decl_.prompt_whole ? nb_ * decl_.max_prompt : nb_;
     if (max_seqs_ < nb_ * decl_.max_lanes || max_tok_ < nb_ * decl_.max_lanes ||
@@ -347,7 +347,8 @@ bool AudioDriver::window_ready(const Job& j) const {
 
 bool AudioDriver::chunk_due(const Job& j) const {
     const int64_t ready = j.kept - j.played;
-    return !j.finished && (ready >= decl_.voc_chunk || (j.ar_done && ready > 0));
+    return !j.finished &&
+           (ready >= decl_.voc_chunk + decl_.voc_lookahead || (j.ar_done && ready > 0));
 }
 
 int AudioDriver::window_last(const Job& j, int32_t k) const {
@@ -833,13 +834,14 @@ const RadBatch* AudioDriver::build_vocode(Job& j, int step) {
     return &out_[0];
 }
 
-/* A chunk of a lane's kept frames, after the frames it reads again for context. Its rows are
- * the frames, at their positions in the piece. */
+/* A chunk of a lane's kept frames, after the frames it reads again for context and before the
+ * ones it looks ahead to. Its rows are the frames, at their positions in the piece. */
 const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
     for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
     const int64_t n = std::min<int64_t>(decl_.voc_chunk, j.kept - j.played);
     const int64_t ctx = std::min<int64_t>(decl_.voc_context, j.played);
-    const int64_t f0 = j.played - ctx, nl = ctx + n;
+    const int64_t right = std::min<int64_t>(decl_.voc_lookahead, j.kept - j.played - n);
+    const int64_t f0 = j.played - ctx, nl = ctx + n + right;
     int32_t* cu = hptr<int32_t>(R_CU);
     int32_t* pos = hptr<int32_t>(R_POS);
     cu[0] = 0;
@@ -856,7 +858,7 @@ const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
         A.voc_window = j.windows_played;
         A.voc_latents = (int32_t)nl;
         A.voc_left = (int32_t)ctx;
-        A.voc_right = 0;
+        A.voc_right = (int32_t)right;
         A.voc_frame0 = f0;
     }
     const int64_t samples = n * decl_.samples_per_latent;

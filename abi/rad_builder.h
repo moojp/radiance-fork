@@ -1421,7 +1421,10 @@ typedef struct RadAudioGenDecl {
      * instructions (a piece's description, a voice's) and `{input}` by its input text (lyrics, the
      * words to speak), each first rewritten by the plugin's rad_arch_text_prepare when it exports
      * one. Special tokens are spelled as text. NULL for a model that takes no instructions, which
-     * then declares `tmpl_plain` and has a request's instructions refused. */
+     * then declares `tmpl_plain` and has a request's instructions refused. Any of the templates
+     * may also hold `{voice}` and `{language}` (rad_arch_text_prepare's RAD_TEXT_VOICE and
+     * RAD_TEXT_LANGUAGE); a request's `language` is refused by a model whose template for it has
+     * no `{language}`, and its `voice` is ignored by one whose template has no `{voice}`. */
     const char* tmpl;
     /* The unconditional branch is the conditional prompt with every token but the first
      * `neg_keep_head` and the last `neg_keep_tail` replaced by `neg_token`, so the two branches
@@ -1478,8 +1481,10 @@ typedef struct RadAudioGenDecl {
     int32_t     first_frame;
     /* Nonzero: no denoiser and no windows. The vocoder plays the kept frames as they are made, at
      * most `voc_chunk` a VOCODE pass, reading `voc_context` frames before them again (and not
-     * playing them) so that a causal vocoder needs no state between passes. A frame is then one
-     * latent: `lat_num` = `lat_den` = 1, `samples_per_latent` samples a frame. */
+     * playing them; RadAudioGenBatch::voc_left), and `voc_lookahead` frames after them (not
+     * played either: voc_right). A causal vocoder may keep its own state between a lane's passes
+     * instead of reading context again. A frame is one latent: `lat_num` = `lat_den` = 1,
+     * `samples_per_latent` samples a frame. */
     int64_t     voc_chunk;
     int64_t     voc_context;
 
@@ -1499,7 +1504,10 @@ typedef struct RadAudioGenDecl {
      * each a transcript and a clip of the voice saying it, which the plugin encodes into frames
      * in the request's PROMPT pass (whole prompts only: `prompt_whole`). `tmpl_ref` is the prompt
      * of a request with references, `{references}` each of them rendered from `ref_item` in turn
-     * and `{input}` as in `tmpl_plain`. `ref_item` is one reference: `{index}` its number from 1,
+     * and `{input}` as in `tmpl_plain`; or, for a model that puts a reference's transcript and its
+     * clip apart, `{ref_text}` then `{ref_audio}` in place of `{references}` (no `ref_item`):
+     * every reference's transcript, each its own segment, and every one's frames, in order.
+     * `ref_item` is one reference: `{index}` its number from 1,
      * `{text}` its transcript (rewritten by rad_arch_text_prepare as RAD_TEXT_REFERENCE) and
      * `{audio}` its frames, one prompt row each (RadAudioGenBatch::ref_frame); the text before
      * `{audio}` is tokenised as one segment with its special tokens (the transcript's own, which
@@ -1522,6 +1530,13 @@ typedef struct RadAudioGenDecl {
      * their text lengths and reference-frame maps may differ. NULL: direction refused. */
     const char* tmpl_ref_instruct;
     const char* neg_tmpl_ref;
+
+    /* ---- appended in ABI 50 */
+    /* With `voc_chunk`: the frames a VOCODE pass reads after the ones it plays, which a vocoder
+     * looking ahead (an upsampler interpolating towards the next frame) needs. A chunk waits for
+     * them while the piece is still being made; the piece's last chunk has as many as remain
+     * (voc_right 0 on the very last). 0: none. */
+    int64_t     voc_lookahead;
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
@@ -2328,12 +2343,23 @@ const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
  * their own and lower case, no markdown in a description -- and only the plugin knows them.
  *
  * `field` is RAD_TEXT_*, `in` NUL-terminated UTF-8: the instructions, the input, or a
- * reference's transcript (RadAudioGenDecl::ref_item's `{text}`). Writes at most `cap` bytes, the
- * NUL included, and returns the length the whole result needs without its NUL (call again with
- * more room when it is >= cap), or a negative status for text the model cannot take, with the
- * reason in `out` (NUL-terminated within `cap`) when it has one to give the caller. Called on
- * HTTP threads, so it keeps no state. */
-enum { RAD_TEXT_INSTRUCTIONS = 1, RAD_TEXT_INPUT = 2, RAD_TEXT_REFERENCE = 3 };
+ * reference's transcript (RadAudioGenDecl::ref_item's `{text}`, or the `{ref_text}` slot). Two
+ * more are asked only of a model whose template has their slot, since a plugin that does not
+ * know a field gives it back as it is: RAD_TEXT_VOICE, the request's `voice` (a name), whose
+ * result fills `{voice}` tokenised with its special tokens -- the plugin's own text for the
+ * voice, empty for a voice it plays as its default -- and RAD_TEXT_LANGUAGE, the request's
+ * `language`, whose result is written into the template's text at `{language}` before it is
+ * tokenised. Writes at most `cap` bytes, the NUL included, and returns the length the whole
+ * result needs without its NUL (call again with more room when it is >= cap), or a negative
+ * status for text the model cannot take, with the reason in `out` (NUL-terminated within `cap`)
+ * when it has one to give the caller. Called on HTTP threads, so it keeps no state. */
+enum {
+    RAD_TEXT_INSTRUCTIONS = 1,
+    RAD_TEXT_INPUT = 2,
+    RAD_TEXT_REFERENCE = 3,
+    RAD_TEXT_VOICE = 4,
+    RAD_TEXT_LANGUAGE = 5
+};
 int64_t rad_arch_text_prepare(int field, const char* in, char* out, int64_t cap);
 
 /* The layout of a video generator's passes (rad_declare_video_generator), which only the model

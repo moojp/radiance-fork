@@ -186,6 +186,11 @@ TEST(a_model_that_asks_has_its_input_read_with_special_tokens_and_one_branch_has
     s.f->tok.last_parse_special = false;
     CHECK_EQ(s.post({ { "input", "hi" } }).status, 200);
     CHECK(s.f->tok.last_parse_special);
+    /* One branch whose guidance is the plugin's own (default_cfg above 1) takes a scale ... */
+    CHECK_EQ(s.post({ { "input", "hi" }, { "guidance_scale", 2.0 } }).status, 200);
+    CHECK_EQ(s.last().cfg, 2.0f);
+    /* ... and one without (default_cfg 1) refuses any but 1. */
+    s.gen.inf.default_cfg = 1.0;
     CHECK_EQ(s.refused({ { "input", "hi" }, { "guidance_scale", 2.0 } }),
              std::string("guidance_scale"));
     CHECK_EQ(s.post({ { "input", "hi" }, { "guidance_scale", 1.0 } }).status, 200);
@@ -308,6 +313,70 @@ TEST(a_cloning_model_takes_references_as_clips_and_transcripts_in_its_prompt) {
              std::string("references[0].text"));
     Speech m;
     CHECK_EQ(m.refused(Speech::body({ { "references", refs } })), std::string("references"));
+}
+
+/* A template's {voice} takes the plugin's text for the request's voice, tokenised with special
+ * tokens, and {language} is written into the template's text; a template without {voice} ignores
+ * the voice (instructions win), and a model without {language} refuses it by name, as it does a
+ * voice or language that is not a string or that the plugin refuses. A blank language is none. */
+TEST(a_template_takes_the_voice_and_the_language_where_its_slots_are) {
+    Speech s;
+    s.gen.inf.tmpl_plain = "<s>{language}|{input}|{voice}";
+    s.gen.inf.tmpl = "<s>{language}|{input}|{instructions}";
+    s.gen.inf.branches = 1;
+    s.gen.inf.default_steps = 0;
+    auto bytes = [](const std::string& t) { return std::vector<int32_t>(t.begin(), t.end()); };
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "V" }, { "language", "L" } }).status, 200);
+    CHECK(s.last().tokens == bytes("<s>L|hi|V"));
+    CHECK(s.f->tok.last_parse_special);
+    CHECK_EQ(s.post({ { "input", "hi" } }).status, 200);
+    CHECK(s.last().tokens == bytes("<s>|hi|"));
+    CHECK_EQ(s.post({ { "input", "hi" }, { "language", " " } }).status, 200);
+    CHECK(s.last().tokens == bytes("<s>|hi|"));
+    CHECK_EQ(s.post({ { "input", "hi" }, { "instructions", "calm" }, { "voice", "V" },
+                      { "language", "L" } }).status, 200);
+    CHECK(s.last().tokens == bytes("<s>L|hi|calm"));
+    CHECK_EQ(s.refused({ { "input", "hi" }, { "voice", 3 } }), std::string("voice"));
+    CHECK_EQ(s.refused({ { "input", "hi" }, { "voice", "REFUSE" } }), std::string("voice"));
+    CHECK_EQ(s.refused({ { "input", "hi" }, { "language", "REFUSE" } }), std::string("language"));
+    CHECK_EQ(s.refused({ { "input", "hi" }, { "language", 1 } }), std::string("language"));
+    Speech m;
+    CHECK_EQ(m.post(Speech::body({ { "voice", 3 } })).status, 200);
+    CHECK_EQ(m.refused(Speech::body({ { "language", "en" } })), std::string("language"));
+}
+
+/* {ref_text} and {ref_audio}: each reference's transcript a segment of its own where the one
+ * stands, every clip's frames (rows of token 0, numbered in order) where the other does. */
+TEST(a_cloning_template_may_put_the_transcripts_and_the_clips_apart) {
+    if (!mm::decoder_available()) SKIP("audio decoder unavailable");
+    Speech s;
+    s.gen.inf.tmpl_plain = "<s>{input}";
+    s.gen.inf.tmpl_ref = "<s>{ref_text}{input}<a>{ref_audio}";
+    s.gen.inf.ref_rate = 8000;
+    s.gen.inf.ref_hop = 4;
+    s.gen.inf.ref_max_samples = 16;
+    s.gen.inf.ref_max = 2;
+    s.gen.inf.default_steps = 0;
+    s.gen.inf.branches = 1;
+    const std::string w1 = wav_of({ 1000, -2000, 3000, 4000, 5000 }, 8000);
+    const std::string w2 = wav_of({ -16384, 16384 }, 8000);
+    const std::string b1 = base64_encode((const uint8_t*)w1.data(), w1.size());
+    const std::string b2 = base64_encode((const uint8_t*)w2.data(), w2.size());
+    json refs = json::array({ json{ { "audio", b1 }, { "text", "one" } },
+                              json{ { "audio", b2 }, { "text", "two" } } });
+    CHECK_EQ(s.post({ { "input", "hi" }, { "references", refs } }).status, 200);
+    const gen::AudioRequest& q = s.last();
+    std::vector<int32_t> want_tok, want_frame;
+    for (unsigned char c : std::string("<s>onetwohi<a>")) {
+        want_tok.push_back(c);
+        want_frame.push_back(-1);
+    }
+    for (int32_t f = 0; f < 3; ++f) {
+        want_tok.push_back(0);
+        want_frame.push_back(f);
+    }
+    CHECK(q.tokens == want_tok);
+    CHECK(q.ref_frame == want_frame);
 }
 
 /* ================================================================== the response */

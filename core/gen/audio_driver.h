@@ -19,8 +19,8 @@
  *
  *   1. VOCODE a finished window is owed (it frees the lane's latent for the next window and gives
  *      the caller audio), or, for a vocoder that plays frames as they are made
- *      (RadAudioGenDecl::voc_chunk), a chunk of frames is ready: `voc_chunk` of them, or the
- *      piece's last.
+ *      (RadAudioGenDecl::voc_chunk), a chunk of frames is ready: `voc_chunk` of them and the
+ *      `voc_lookahead` after them, or the piece's last.
  *   2. PROMPT an admitted request's prompt is not all in the KV: the next chunk of it, both
  *      branches.
  *   3. FRAME and WINDOW, taking turns when both have work: one frame of every request in its

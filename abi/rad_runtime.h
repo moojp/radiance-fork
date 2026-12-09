@@ -639,7 +639,7 @@ typedef struct RadAudioGenBatch {
     int32_t         voc_window;
     int32_t         voc_latents;   /* the window's latents */
     int32_t         voc_left;      /* latents at its start not played */
-    int32_t         voc_right;     /* latents at its end not played */
+    int32_t         voc_right;     /* latents at its end not played (a chunk's lookahead) */
 
     /* VOCODE with RadAudioGenDecl::voc_chunk: the lane's first frame the pass reads, counted
      * from the first kept frame. 64 bits so that it starts past the struct's ABI 18 end. */

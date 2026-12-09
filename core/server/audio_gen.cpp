@@ -4,8 +4,10 @@
  * The request is OpenAI's speech request: `input` is the text the audio carries (a song's lyrics,
  * as SGLang-Omni reads it for a music model, or the words to speak) and `instructions` describes
  * it (the piece, or the voice). A model with a template for requests without instructions takes
- * them as optional. `voice` is accepted and ignored (the instructions say who sings or speaks),
- * `speed` must be 1. The length is `max_new_tokens`, in the model's frames as SGLang-Omni counts
+ * them as optional. `voice` is a name the plugin turns into its own text for the template's
+ * `{voice}`, and is ignored by a template without that slot (the instructions say who sings or
+ * speaks); `language`, for a template with `{language}`, is written into its text there and is
+ * refused by any other. `speed` must be 1. The length is `max_new_tokens`, in the model's frames as SGLang-Omni counts
  * it, or `duration` in seconds; without either the audio may run to the model's longest, and the
  * model usually ends it before that. Also read: `seed` (-1 or absent picks one),
  * `guidance_scale` (the model's guidance: the denoiser's for a music model, the frame model's for
@@ -15,7 +17,9 @@
  * array of {"audio", "text"}, a clip of the voice (a data: URL or the base64 of an audio file,
  * decoded to mono at the model's rate and padded to whole frames) and what it says; at most the
  * model's count of them and seconds together. The prompt is then the references' template, each
- * reference rendered from the model's item, its transcript and a row a frame of its clip.
+ * reference rendered from the model's item, its transcript and a row a frame of its clip; or, for
+ * a template with `{ref_text}` and `{ref_audio}`, the transcripts at the one and the clips' frames
+ * at the other.
  *
  * Prompt: the plugin's template with its slots filled, each text first rewritten by the plugin
  * into the form the model was trained on (rad_arch_text_prepare). The template is tokenised with
@@ -264,11 +268,36 @@ int Server::speech_request(const json& body, const std::string& text,
                                                      "this model has no guided reference template"));
 
     /* ---- the prompt */
-    std::string i2, t2, why;
+    const std::string& tmpl = ref_direction ? info.tmpl_ref_instruct
+                              : !refs.empty() ? info.tmpl_ref
+                              : inst.empty()  ? info.tmpl_plain
+                                              : info.tmpl;
+    std::string i2, t2, v2, l2, why;
     if (!inst.empty() && deps_.audio->prepare(RAD_TEXT_INSTRUCTIONS, inst, &i2, &why) < 0)
         return fail(err_bad("instructions", why));
     if (deps_.audio->prepare(RAD_TEXT_INPUT, text, &t2, &why) < 0)
         return fail(err_bad("input", why));
+    /* The voice fills a template's {voice} with the plugin's text for it (empty: its default);
+     * a template without the slot plays its own voice whatever is asked, as OpenAI's clients
+     * always send one. */
+    if (tmpl.find("{voice}") != std::string::npos && body.contains("voice") &&
+        !body["voice"].is_null()) {
+        if (!body["voice"].is_string()) return fail(err_bad("voice", "expected a string"));
+        if (deps_.audio->prepare(RAD_TEXT_VOICE, body["voice"].get<std::string>(), &v2, &why) < 0)
+            return fail(err_bad("voice", why));
+    }
+    /* The language is written into the template's text at {language}: the model tokenises it
+     * with the words around it. */
+    std::string lang;
+    const int has_lang = str("language", &lang);
+    if (has_lang < 0) return fail(err_bad("language", "expected a string"));
+    if (has_lang > 0 && !blank(lang)) {
+        if (tmpl.find("{language}") == std::string::npos)
+            return fail(err_unsupported("language", "this model takes no language; it speaks "
+                                                    "the input's own"));
+        if (deps_.audio->prepare(RAD_TEXT_LANGUAGE, lang, &l2, &why) < 0)
+            return fail(err_bad("language", why));
+    }
     auto encode = [&](const std::string& t, bool special, std::vector<int32_t>* ids_out) {
         if (t.empty()) return;
         const auto ids = deps_.tok->encode(t, false, /*parse_special=*/special);
@@ -298,34 +327,55 @@ int Server::speech_request(const json& body, const std::string& text,
         encode(subst(info.ref_item.substr(a + kAudio.size()), "{index}", idx), true, ids_out);
     };
     /* A template a segment at a time: its own text with special tokens, each slot without. */
-    auto render = [&](const std::string& t, std::vector<int32_t>* ids_out,
+    auto render = [&](const std::string& t0, std::vector<int32_t>* ids_out,
                       std::vector<int32_t>* frame_map) {
-        static const std::string kInst = "{instructions}", kInput = "{input}",
-                                 kRefs = "{references}";
+        enum { kInst, kInput, kRefs, kVoice, kRefText, kRefAudio, kN };
+        static const std::string kSlot[kN] = { "{instructions}", "{input}", "{references}",
+                                               "{voice}", "{ref_text}", "{ref_audio}" };
+        const std::string t = subst(t0, "{language}", l2);
         size_t at = 0;
         int64_t frame0 = 0;
         while (at <= t.size()) {
-            const size_t a = t.find(kInst, at), b = t.find(kInput, at), c = t.find(kRefs, at);
-            const size_t p = std::min(a, std::min(b, c));
+            size_t p = std::string::npos;
+            int k = -1;
+            for (int s = 0; s < kN; ++s)
+                if (const size_t q = t.find(kSlot[s], at); q < p) {
+                    p = q;
+                    k = s;
+                }
             encode(t.substr(at, p == std::string::npos ? std::string::npos : p - at), true,
                    ids_out);
             if (p == std::string::npos) break;
-            if (p == c) {
+            at = p + kSlot[k].size();
+            switch (k) {
+            case kRefs:
                 for (size_t i = 0; i < refs.size(); ++i) render_ref(i, ids_out, frame_map, frame0);
-                at = p + kRefs.size();
-                continue;
-            }
-            const bool is_inst = p == a;
+                break;
+            /* A transcript apart from its clip: its own segment, with the speaker tags prepare()
+             * allows; the clips' frames, a row each, where {ref_audio} stands. */
+            case kRefText:
+                for (const Ref& ref : refs) encode(ref.text, true, ids_out);
+                break;
+            case kRefAudio:
+                if (!frame_map) break;
+                frame_map->resize(ids_out->size(), -1);
+                for (const Ref& ref : refs)
+                    for (int64_t f = 0; f < ref.frames; ++f) {
+                        ids_out->push_back(0);
+                        frame_map->push_back((int32_t)frame0++);
+                    }
+                break;
+            /* The plugin's own text for the voice, with its special tokens. */
+            case kVoice: encode(v2, true, ids_out); break;
             /* The input keeps its special tokens only for a model that asks (its speaker tags);
              * the plugin's prepare() has refused the ones a caller may not write. */
-            encode(is_inst ? i2 : t2, !is_inst && info.input_special, ids_out);
-            at = p + (is_inst ? kInst : kInput).size();
+            case kInst: encode(i2, false, ids_out); break;
+            default: encode(t2, info.input_special, ids_out); break;
+            }
         }
         if (frame_map) frame_map->resize(ids_out->size(), -1);
     };
-    render(ref_direction ? info.tmpl_ref_instruct : !refs.empty() ? info.tmpl_ref :
-           inst.empty() ? info.tmpl_plain : info.tmpl, &r->tokens,
-           refs.empty() ? nullptr : &r->ref_frame);
+    render(tmpl, &r->tokens, refs.empty() ? nullptr : &r->ref_frame);
     if (ref_direction)
         render(info.neg_tmpl_ref, &r->neg_tokens, &r->neg_ref_frame);
     else if (!info.neg_tmpl.empty()) render(info.neg_tmpl, &r->neg_tokens, nullptr);
@@ -354,9 +404,9 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
             return error_response(err, req.peer);
     }
     if (ApiError verr; !vet_known_fields(body, {
-            "model", "input", "instructions", "voice", "response_format", "speed", "stream",
-            "stream_format", "seed", "max_new_tokens", "duration", "num_inference_steps",
-            "guidance_scale", "user", "references" }, "/v1/audio/speech", &verr))
+            "model", "input", "instructions", "voice", "language", "response_format", "speed",
+            "stream", "stream_format", "seed", "max_new_tokens", "duration",
+            "num_inference_steps", "guidance_scale", "user", "references" }, "/v1/audio/speech", &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     std::string text, fmt;

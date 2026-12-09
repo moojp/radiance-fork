@@ -152,6 +152,69 @@ TEST(a_chunked_request_vocodes_each_chunk_as_its_frames_are_made) {
     CHECK_EQ(t->windows, (int64_t)3);
 }
 
+/* With a lookahead of one frame, a chunk waits for the frame after it and reads it without playing
+ * it (voc_right); the piece's last chunk has none left to read. The samples still come back once
+ * each, in order. A model ending early leaves a last chunk of what remains, right 0. */
+TEST(a_chunk_reads_its_lookahead_frames_and_the_last_has_none) {
+    for (int early = 0; early < 2; ++early) {
+        AudioFixture f;
+        f.build();
+        f.prog.audio_gen.voc_context = 0;
+        f.prog.audio_gen.voc_lookahead = 1;
+        CHECK_OK(f.start());
+        std::string why;
+        auto r = f.req(1.0f);
+        auto t = r->ticket;
+        CHECK_OK(f.drv.submit(std::move(r), &why));
+        std::string kinds;
+        std::vector<std::vector<int32_t>> voc;   /* frame0, latents, left, right per VOCODE */
+        float next_sample = 0.0f;
+        int frames = 0;
+        for (int i = 0; i < 20; ++i) {
+            const RadBatch* b = f.drv.next(i);
+            if (!b) break;
+            const RadAudioGenBatch* A = b->agen_b;
+            REQUIRE(A != nullptr);
+            int32_t st = 0;
+            if (b->gen == RAD_GEN_PASS_PROMPT) kinds += 'P';
+            if (b->gen == RAD_GEN_PASS_FRAME) {
+                kinds += 'F';
+                if (early && ++frames == 4) st = -1;     /* three frames kept, then the end */
+            }
+            if (b->gen == RAD_GEN_PASS_VOCODE) {
+                kinds += 'V';
+                voc.push_back({ (int32_t)A->voc_frame0, A->voc_latents, A->voc_left,
+                                A->voc_right });
+                CHECK_EQ(b->n_tok, (int64_t)A->voc_latents);
+            }
+            f.answer(b, st, next_sample);
+            if (b->gen == RAD_GEN_PASS_VOCODE)
+                next_sample += (float)((A->voc_latents - A->voc_left - A->voc_right) * 4);
+            CHECK_OK(f.drv.done());
+        }
+        std::vector<float> all;
+        gen::AudioChunk c;
+        bool to = false;
+        while (t->next(&c, 0, &to)) all.insert(all.end(), c.samples.begin(), c.samples.end());
+        CHECK_EQ(t->status(), (int)RAD_OK);
+        if (!early) {
+            CHECK_EQ(kinds, std::string("PFFFVFFVV"));
+            REQUIRE_EQ(voc.size(), (size_t)3);
+            CHECK(voc[0] == std::vector<int32_t>({ 0, 3, 0, 1 }));   /* 0, 1; reads 2 */
+            CHECK(voc[1] == std::vector<int32_t>({ 2, 3, 0, 1 }));   /* 2, 3; reads 4 */
+            CHECK(voc[2] == std::vector<int32_t>({ 4, 1, 0, 0 }));   /* 4, the last */
+            REQUIRE_EQ(all.size(), (size_t)20);
+        } else {
+            CHECK_EQ(kinds, std::string("PFFFVFV"));
+            REQUIRE_EQ(voc.size(), (size_t)2);
+            CHECK(voc[0] == std::vector<int32_t>({ 0, 3, 0, 1 }));
+            CHECK(voc[1] == std::vector<int32_t>({ 2, 1, 0, 0 }));
+            REQUIRE_EQ(all.size(), (size_t)12);
+        }
+        for (size_t i = 0; i < all.size(); ++i) CHECK_EQ(all[i], (float)i);
+    }
+}
+
 /* The model ending the piece right after a chunk was played leaves nothing owed: the request ends
  * at that FRAME pass, with no empty vocode. Ending it before the first frame fails the request. */
 TEST(a_chunked_request_ends_with_the_model_and_fails_before_its_first_frame) {

@@ -66,11 +66,13 @@ constexpr int64_t kD = 896, kHeads = 14, kKvHeads = 2, kHd = 64, kFf = 4864;
 constexpr int64_t kDd = 1024, kDHeads = 16, kDFf = 4096, kTFreq = 256;
 static const double kEps = 1e-6;
 
+/* {language}: upstream's "Target language: X." line, part of the prompt string it encodes. */
 static const char* kHead =
     "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
-    "Please generate speech based on the following description.\n";
+    "Please generate speech based on the following description.\n{language}";
+/* {voice}: a built-in (IP) voice's caption and its <|im_end|>, or nothing (text_prepare). */
 static const std::string kPlain = std::string(kHead) +
-    " Text input:\n{input}<|im_end|>\n<|im_start|>assistant\n<audio>";
+    " Text input:\n{input}<|im_end|>\n<|im_start|>assistant\n{voice}<audio>";
 /* A voice description (upstream's FREEFORM, the speaker slot zero). */
 static const std::string kDesign = std::string(kHead) +
     "  speaker_1:<|vision_start|><|vision_pad|><|vision_end|>\n Text input:\n{input}<|im_end|>\n"
@@ -945,13 +947,76 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }
 
 /* ================================================================== the request's texts */
-/* Upstream strips the text and the instructions (tts_tasks.py). */
+/* OpenAI's voices, which a stock client always sends: Ming's own default voice. */
+static const char* const kOpenAiVoices[] = { "alloy", "ash",   "ballad", "cedar", "coral",
+                                             "default", "echo", "fable", "marin", "nova",
+                                             "onyx",  "sage",  "shimmer", "verse" };
+/* tts_tasks.py's _TARGET_LANGUAGE_NAMES: the ids and names the "Target language:" line takes. */
+static const char* const kLanguages[][2] = {
+    { "zh", "Chinese" },  { "zh-cn", "Chinese" },  { "chinese", "Chinese" }, { "en", "English" },
+    { "english", "English" }, { "ja", "Japanese" }, { "japanese", "Japanese" },
+    { "ko", "Korean" },   { "korean", "Korean" },   { "de", "German" },     { "german", "German" },
+    { "fr", "French" },   { "french", "French" },   { "es", "Spanish" },    { "spanish", "Spanish" },
+    { "yue", "Chinese" }, { "zh-yue", "Chinese" },  { "cantonese", "Chinese" },
+};
+
+static std::string strip(const std::string& t) {
+    const size_t a = t.find_first_not_of(" \t\r\n"), z = t.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : t.substr(a, z - a + 1);
+}
+
+static std::string lower(std::string t) {
+    for (char& c : t)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return t;
+}
+
+/* A built-in voice as upstream's IP task asks for it: build_structured_instruction's caption in
+ * its default (zh) schema, json.dumps' separators, the name as given, then the caption's EOS. */
+static std::string ip_caption(const std::string& name) {
+    return "{\"audio_sequence\": [{\"序号\": 1, \"说话人\": \"speaker_1\", \"方言\": null, "
+           "\"风格\": null, \"语速\": null, \"基频\": null, \"音量\": null, \"情感\": null, "
+           "\"BGM\": {\"Genre\": null, \"Mood\": null, \"Instrument\": null, \"Theme\": null, "
+           "\"ENV\": null, \"SNR\": null}, \"IP\": \"" + name + "\"}]}<|im_end|>";
+}
+
+/* Upstream strips the text and the instructions (tts_tasks.py). A voice is OpenAI's (the default
+ * voice: nothing in the prompt) or one of Ming's built-in voices by its `ip` name
+ * (cookbooks/instruction_en.md), passed on as upstream passes any name; it is tokenised with
+ * special tokens, so it may hold none of the characters that spell one or break the caption. A
+ * language is one of upstream's ids or names. */
 static int64_t text_prepare(int field, const char* in, char* out, int64_t cap) {
     if (!in) return RAD_E_INVAL;
+    auto refuse = [&](const char* why) -> int64_t {
+        if (cap > 0) {
+            std::snprintf(out, (size_t)cap, "%s", why);
+        }
+        return RAD_E_INVAL;
+    };
     std::string r = in;
-    if (field == RAD_TEXT_INPUT || field == RAD_TEXT_INSTRUCTIONS) {
-        const size_t a = r.find_first_not_of(" \t\r\n"), z = r.find_last_not_of(" \t\r\n");
-        r = a == std::string::npos ? std::string() : r.substr(a, z - a + 1);
+    if (field == RAD_TEXT_INPUT || field == RAD_TEXT_INSTRUCTIONS) r = strip(r);
+    if (field == RAD_TEXT_VOICE) {
+        r = strip(r);
+        bool openai = r.empty();
+        for (const char* v : kOpenAiVoices) openai = openai || lower(r) == v;
+        if (openai) {
+            r.clear();
+        } else {
+            if (r.size() > 128 || r.find_first_of("<>{}[]\"\\\n\r\t") != std::string::npos)
+                return refuse("a voice is one of Ming's built-in voices by its name "
+                              "(US_Emma, UK_George, 灵小柔, ...) or one of OpenAI's");
+            r = ip_caption(r);
+        }
+    }
+    if (field == RAD_TEXT_LANGUAGE) {
+        const std::string k = lower(strip(r));
+        r.clear();
+        for (const auto& l : kLanguages)
+            if (k == l[0]) r = std::string("Target language: ") + l[1] + ".\n";
+        if (r.empty())
+            return refuse("the language is one of zh, en, ja, ko, de, fr, es or yue (or its name: "
+                          "chinese, english, japanese, korean, german, french, spanish, "
+                          "cantonese)");
     }
     if ((int64_t)r.size() < cap) {
         std::memcpy(out, r.data(), r.size());

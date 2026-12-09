@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 49 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 50 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -219,7 +219,7 @@
 { "RadAudioGenBatch", "ref_frame", 328, 8 },
 { "RadAudioGenBatch", "ref_frame_h", 336, 8 },
 { "RadAudioGenBatch", "prompt_cu_h", 344, 8 },
-{ "RadAudioGenDecl", "", 0, 296 },
+{ "RadAudioGenDecl", "", 0, 304 },
 { "RadAudioGenDecl", "name", 0, 8 },
 { "RadAudioGenDecl", "tmpl", 8, 8 },
 { "RadAudioGenDecl", "neg_token", 16, 4 },
@@ -261,6 +261,7 @@
 { "RadAudioGenDecl", "ref_max", 272, 4 },
 { "RadAudioGenDecl", "tmpl_ref_instruct", 280, 8 },
 { "RadAudioGenDecl", "neg_tmpl_ref", 288, 8 },
+{ "RadAudioGenDecl", "voc_lookahead", 296, 8 },
 { "RadControlVector", "", 0, 392 },
 { "RadControlVector", "dir", 0, 8 },
 { "RadControlVector", "scales", 8, 8 },
