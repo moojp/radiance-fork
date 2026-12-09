@@ -67,13 +67,14 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `mul_weight` | `M`(range) `n` `dtype` `scalar`/opt | `x`, `w`w → `y` (w one element or one row) |
 | `act_mul` | `M`(range) `n` `act` `dtype` | `a`, `b` → `y` (act(a)·b, two operands) |
 | `seg_mean` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (one mean row a segment) |
+| `stats_pool` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (mean and unbiased std, a row a segment) |
 | `seg_softmax_pool` | `M`(range) `n` `dtype` | `score`, `v`, `cu_seqlens` → `y` (one softmax-weighted row a segment) |
 | `seg_mean_bf16_sum` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (BF16 sum, then BF16 quotient) |
 | `pool_rows` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean row a window of k rows) |
 | `pool_cols` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean column a window of k columns) |
 | `relu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `clamp` | `M`(range) `n` `dtype` | `x`, `lo`w, `hi`w → `y` |
-| `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
+| `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt `stride_w`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
 | `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
 | `pixtral_merge` | `M`(range) `n` `merge` `dtype` | `x`, `coord` → `y` |
 | `conv1d_dw` | `M`(range) `n` `k` `cu_div`/opt `dtype` | `x`, `w`w, `cu_seqlens` → `y`; `b`w? |
@@ -259,6 +260,8 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `stop_status` | `M`(range) `min_frame` `cap` | `logits`, `lane`, `frame`, `pos`, `ended`:inout, `status`:inout |
 | `spec_polar` | `M`(range) `n` `dtype` `clip`:f64 | `x` → `y` |
 | `istft_ola` | `M`(range) `n_fft` `hop` `lead` | `frames`, `w`w → `y` |
+| `kaldi_fbank` | `M`(range) `frame` `shift` `bins` `n_mel` `cmn`/opt `dtype` | `x`, `basis`w, `mel`w → `y` |
+| `gauss_sample` | `M`(range) `n` `stream` `min_std`:f64 `dtype` | `x`, `seed` → `y` |
 | `ras_pick` | `M`(range) `win` `lo` `hi` `rep`/opt `clear`/opt | `first`, `alt`, `lane`, `hist`:inout → `ids` |
 | `frame_store` | `M`(range) `n_codes` `stride` `rep`/opt `skip`/opt | `codes`, `lane`, `frame`, `status`, `dst`:inout |
 | `resample_nearest` | `M`(range) `n` `dtype` | `x` → `y` |

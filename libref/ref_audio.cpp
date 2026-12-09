@@ -730,6 +730,85 @@ int ref_istft_ola(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ kaldi_fbank */
+/* Kaldi-style log-mel filterbank frames (torchaudio.compliance.kaldi.fbank, snip_edges): frame m
+ * is samples [m shift, m shift + frame) of x f32; its spectrum is basis f32 [2 bins, frame] times
+ * the frame (rows [0, bins) the real parts, [bins, 2 bins) the imaginary; whatever is linear in the
+ * frame -- DC removal, pre-emphasis, the window, zero padding, the DFT -- folded in), each sum in
+ * f32 in order; power re^2 + im^2; mel f32 [n_mel, bins] times the power; log(max(e, FLT_EPSILON)).
+ * With `cmn` 1 each column's mean over the M frames (summed in f64) is subtracted in f32. y [M,
+ * n_mel] is rounded once to its dtype. */
+int ref_kaldi_fbank(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *B = &a->t[1], *mel = &a->t[2], *y = &a->t[3];
+    const int64_t fr = p_int(a, "frame", 0), sh = p_int(a, "shift", 0);
+    const int64_t K = p_int(a, "bins", 0), nm = p_int(a, "n_mel", 0);
+    const bool cmn = p_int(a, "cmn", 0) != 0;
+    const int64_t M = rows_of(y, nm);
+    if (fr <= 0 || sh <= 0 || K <= 0 || nm <= 0 || M <= 0 || numel(B) < 2 * K * fr ||
+        numel(mel) < nm * K || numel(x) < (M - 1) * sh + fr)
+        return RAD_E_SHAPE;
+    std::vector<float> l((size_t)(M * nm));
+    REF_PAR_FOR(M * K * fr)
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<float> p((size_t)K);
+        for (int64_t k = 0; k < K; ++k) {
+            float re = 0.0f, im = 0.0f;
+            for (int64_t j = 0; j < fr; ++j) {
+                const float v = ldt(x, offlin(x, m * sh + j));
+                re += ldt(B, offlin(B, k * fr + j)) * v;
+                im += ldt(B, offlin(B, (K + k) * fr + j)) * v;
+            }
+            p[(size_t)k] = re * re + im * im;
+        }
+        for (int64_t b = 0; b < nm; ++b) {
+            float e = 0.0f;
+            for (int64_t k = 0; k < K; ++k) e += ldt(mel, offlin(mel, b * K + k)) * p[(size_t)k];
+            l[(size_t)(m * nm + b)] = ref_log(std::fmax(e, 1.1920928955078125e-7f));
+        }
+    }
+    for (int64_t b = 0; b < nm; ++b) {
+        float mean = 0.0f;
+        if (cmn) {
+            double sum = 0.0;
+            for (int64_t m = 0; m < M; ++m) sum += l[(size_t)(m * nm + b)];
+            mean = (float)(sum / (double)M);
+        }
+        for (int64_t m = 0; m < M; ++m)
+            stt(y, rowoff(y, m, nm) + b * laststride(y), l[(size_t)(m * nm + b)] - mean);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gauss_sample */
+/* A diagonal Gaussian's sample (Stable Audio's Oobleck posterior): x [M, 2n] is [mean | scale];
+ * y [M, n] = mean + std z, std = softplus(scale) + min_std, z element m n + c of the normal stream
+ * (seed, `stream`) (abi/rad_philox.h). Every step is rounded to y's dtype, as the reference's
+ * tensors of that dtype hold it: rd(mean + rd(rd(rd(softplus) + min_std) rd(z))). */
+int ref_gauss_sample(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *seed = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), stream = p_int(a, "stream", 0);
+    const float min_std = p_f32(a, "min_std", 0.0f);
+    const int64_t M = rows_of(y, n);
+    if (n <= 0 || M <= 0 || stream < 0 || rows_of(x, 2 * n) < M || numel(seed) < 2)
+        return RAD_E_SHAPE;
+    const uint64_t sd = (uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 0)) |
+                        ((uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 1)) << 32);
+    const uint32_t dt = y->dtype;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t xb = rowoff(x, m, 2 * n), yb = rowoff(y, m, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float mu = ldt(x, xb + c * laststride(x));
+            const float sc = ldt(x, xb + (n + c) * laststride(x));
+            const float sd_ = round_dt(dt, round_dt(dt, act_softplus(sc, 20.0f)) + min_std);
+            const float z = round_dt(dt, rad_philox_normal_s(sd, (uint64_t)stream, (uint64_t)(m * n + c)));
+            stt(y, yb + c * laststride(y), mu + round_dt(dt, sd_ * z));
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ frame_store */
 /* A frame's codes into its lane's history: dst[(lane[i] n_codes + k) stride + frame[i] - skip] =
  * codes[k, rep i] for every k, when frame[i] >= skip and status[lane[i]] >= 0. codes is code-major

@@ -470,6 +470,76 @@ TEST(spec_polar_rounds_the_phase_to_the_inputs_dtype_and_clips_the_magnitude) {
 /* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
  * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
  * that row's square alone; a zero envelope gives 0. */
+/* kaldi_fbank over a two-sample frame, one bin and one mel band: the basis's real row sums the
+ * frame, its imaginary row takes the second sample; power, the band's gain of 2 and the log. With
+ * `cmn` the column mean over the frames comes off; a band with no energy is log(FLT_EPSILON). */
+TEST(kaldi_fbank_frames_the_samples_through_the_basis_and_subtracts_the_mean) {
+    T x(RAD_F32, {3}); x.f({1, 2, 3});
+    T B(RAD_F32, {2, 2}); B.f({1, 1,   0, 1});
+    T mel(RAD_F32, {2, 1}); mel.f({2, 0});
+    for (int cmn = 0; cmn < 2; ++cmn) {
+        T y(RAD_F32, {2, 2});
+        REQUIRE_EQ(run("kaldi_fbank", A().t(x).t(B).t(mel).t(y).i("M", 2).i("frame", 2)
+                                          .i("shift", 1).i("bins", 1).i("n_mel", 2).i("cmn", cmn)
+                                          .s("dtype", "f32")), RAD_OK);
+        /* frame 0 [1, 2]: re 3, im 2, power 13; frame 1 [2, 3]: re 5, im 3, power 34. */
+        const float l0 = std::log(26.0f), l1 = std::log(68.0f), m = cmn ? (l0 + l1) / 2 : 0.0f;
+        const float le = std::log(1.1920928955078125e-7f);
+        CHECK_NEAR(y.at(0), l0 - m, 1e-5f);
+        CHECK_NEAR(y.at(2), l1 - m, 1e-5f);
+        CHECK_NEAR(y.at(1), cmn ? 0.0f : le, 1e-5f);
+        CHECK_NEAR(y.at(3), cmn ? 0.0f : le, 1e-5f);
+    }
+}
+
+/* stats_pool: a segment's mean and its unbiased std; a one-row segment's std is 0. */
+TEST(stats_pool_gives_each_segments_mean_and_unbiased_std) {
+    T x(RAD_F32, {4, 1}); x.f({1, 2, 4, 5});
+    T cu(RAD_I32, {3}); cu.n({0, 3, 4});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("stats_pool", A().t(x).t(cu).t(y).i("M", 4).i("n", 1).s("dtype", "f32")), RAD_OK);
+    CHECK_NEAR(y.at(0), 7.0f / 3.0f, 1e-6f);
+    CHECK_NEAR(y.at(1), std::sqrt(7.0f / 3.0f), 1e-6f);
+    CHECK_NEAR(y.at(2), 5.0f, 1e-6f);
+    CHECK_EQ(y.at(3), 0.0f);
+}
+
+/* gauss_sample: mean + (softplus(scale) + min_std) z, z from the seed's stream `stream`; at bf16
+ * every step is rounded. */
+TEST(gauss_sample_draws_the_seeds_stream_through_a_softplus_std) {
+    const uint64_t seed = 0x1234567890abcdefull;
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        T x(dt, {2, 2}); x.f({0.5f, -3.0f,   0.0f, 25.0f});   /* rows [mean | scale] */
+        T sd(RAD_I32, {2}); sd.n({(int64_t)(int32_t)(uint32_t)seed, (int64_t)(int32_t)(uint32_t)(seed >> 32)});
+        T y(dt, {2, 1});
+        REQUIRE_EQ(run("gauss_sample", A().t(x).t(sd).t(y).i("M", 2).i("n", 1).i("stream", 1)
+                                           .d("min_std", 1e-4)
+                                           .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        const float sp0 = std::log1p(std::exp(x.at(1))), sp1 = x.at(3);   /* 25 > 20: identity */
+        const float z0 = rd(rad_philox_normal_s(seed, 1, 0)), z1 = rd(rad_philox_normal_s(seed, 1, 1));
+        const float e0 = rd(x.at(0) + rd(rd(rd(sp0) + 1e-4f) * z0));
+        const float e1 = rd(x.at(2) + rd(rd(rd(sp1) + 1e-4f) * z1));
+        CHECK_NEAR(y.at(0), e0, dt == RAD_F32 ? 1e-6f : 0.0f);
+        CHECK_NEAR(y.at(1), e1, dt == RAD_F32 ? 1e-5f : 0.0f);
+    }
+}
+
+/* conv2d's stride_w steps the width alone: a 1x1 kernel at stride_w 2 keeps the even columns of
+ * every row, all rows kept. */
+TEST(conv2d_stride_w_strides_the_width_and_keeps_every_row) {
+    T x(RAD_F32, {2, 4}); x.f({1, 2, 3, 4,   5, 6, 7, 8});
+    T w(RAD_F32, {1, 1, 1, 1}); w.f({1});
+    T cu(RAD_I32, {2}); cu.n({0, 2});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("conv2d", A().t(x).t(w).t(cu).tnull().t(y).i("M", 2).i("width", 4).i("cin", 1)
+                                 .i("cout", 1).i("kh", 1).i("kw", 1).i("stride", 1).i("pad", 0)
+                                 .i("stride_w", 2).s("dtype", "f32")), RAD_OK);
+    CHECK_EQ(y.at(0), 1.0f); CHECK_EQ(y.at(1), 3.0f);
+    CHECK_EQ(y.at(2), 5.0f); CHECK_EQ(y.at(3), 7.0f);
+}
+
 TEST(istft_ola_divides_the_overlap_add_by_the_rows_window_envelope) {
     T fr(RAD_F32, {3, 4}); fr.f({1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12});
     T w(RAD_F32, {4}); w.f({0.5f, 1.0f, 1.0f, 0.0f});
@@ -2615,6 +2685,9 @@ TEST(op_vocabulary) {
         /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept, and its
          * vocoder's ISTFT head. */
         "stop_status", "spec_polar", "istft_ola",
+        /* and its reference clip's: the speaker encoder's filterbank and statistics pooling, the
+         * prompt encoder's posterior. */
+        "kaldi_fbank", "stats_pool", "gauss_sample",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
@@ -14223,6 +14296,11 @@ std::vector<Geo> geometries() {
         G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
         G("spec_polar", "M", 2, a.i("M", R).i("n", 9).s("dtype", "bf16").d("clip", 100.0)),
         G("istft_ola", "M", 2, a.i("M", R).i("n_fft", 16).i("hop", 4).i("lead", 6)),
+        G("kaldi_fbank", "M", 2, a.i("M", R).i("frame", 24).i("shift", 8).i("bins", 9).i("n_mel", 5)
+                                  .i("cmn", 1).s("dtype", "f32")),
+        G("stats_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("gauss_sample", "M", 2, a.i("M", R).i("n", 8).i("stream", 1).d("min_std", 1e-4)
+                                   .s("dtype", "bf16")),
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),

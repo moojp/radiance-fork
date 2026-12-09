@@ -821,6 +821,32 @@ SHAPE_FN(seg_mean) {
     return Opd().t(D, { M, n }).cu(S).t(D, { S, n }).finish("seg_mean", operand, out);
 }
 
+/* [S, 2n]: each segment's mean and std. */
+SHAPE_FN(stats_pool) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    return Opd().t(D, { M, n }).cu(S).t(D, { S, 2 * n }).finish("stats_pool", operand, out);
+}
+
+/* The samples M frames read, the folded basis and the mel matrix (f32), y at the dtype. */
+SHAPE_FN(kaldi_fbank) {
+    const int64_t M = G("M"), fr = G("frame"), sh = G("shift"), K = G("bins"), nm = G("n_mel");
+    if (M <= 0 || fr <= 0 || sh <= 0 || K <= 0 || nm <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ (M - 1) * sh + fr }).f32({ 2 * K, fr }).f32({ nm, K })
+        .t(act_dt(p, n_p), { M, nm }).finish("kaldi_fbank", operand, out);
+}
+
+/* [M, 2n] mean | scale, a seed's two words, y [M, n]. */
+SHAPE_FN(gauss_sample) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0 || GD("stream", 0) < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, 2 * n }).idx({ 2 }, (int64_t)1 << 30).t(D, { M, n })
+        .finish("gauss_sample", operand, out);
+}
+
 SHAPE_FN(seg_softmax_pool) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");
@@ -880,7 +906,9 @@ static bool conv2d_geom(const RadParam* p, int n_p, int64_t* T, int64_t* W, int6
     if (M <= 0 || *W <= 0 || st <= 0 || cdiv <= 0 || *vst <= 0 || M % (cdiv * st)) return false;
     *T = M / cdiv;
     *To = (*T + 2 * pad - *kh) / st + 1;
-    *Wo = (*W + 2 * pad - *kw) / st + 1;
+    const int64_t sw = GD("stride_w", st);   /* conv2d's own width stride; conv2d_unfold has none */
+    if (sw <= 0) return false;
+    *Wo = (*W + 2 * pad - *kw) / sw + 1;
     return true;
 }
 

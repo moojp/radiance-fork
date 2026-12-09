@@ -1515,6 +1515,167 @@ extern "C" int gen_rad_istft_ola(const RadArgs* a, RadStream s) {
     return st_of(hipGetLastError());
 }
 
+// docs/OPS.md kaldi_fbank: a workgroup a frame. The frame and its power spectrum in LDS; each bin's
+// sums run over the frame in order and each band's over the bins in order, unfused, as libref's.
+constexpr int kFbFrame = 1024, kFbBins = 1024;
+__global__ __launch_bounds__(kT) void kaldi_fbank_kernel(const float* __restrict__ x,
+                                                         const float* __restrict__ B,
+                                                         const float* __restrict__ mel,
+                                                         float* __restrict__ y, int fr, int sh,
+                                                         int K, int nm) {
+    __shared__ float xs[kFbFrame];
+    __shared__ float ps[kFbBins];
+    const int m = blockIdx.x;
+    for (int j = threadIdx.x; j < fr; j += kT) xs[j] = x[(size_t)m * sh + j];
+    __syncthreads();
+    for (int k = threadIdx.x; k < K; k += kT) {
+        const float* br = B + (size_t)k * fr;
+        const float* bi = B + (size_t)(K + k) * fr;
+        float re = 0.0f, im = 0.0f;
+        for (int j = 0; j < fr; ++j) {
+            re = __fadd_rn(re, __fmul_rn(br[j], xs[j]));
+            im = __fadd_rn(im, __fmul_rn(bi[j], xs[j]));
+        }
+        ps[k] = __fadd_rn(__fmul_rn(re, re), __fmul_rn(im, im));
+    }
+    __syncthreads();
+    for (int b = threadIdx.x; b < nm; b += kT) {
+        const float* mr = mel + (size_t)b * K;
+        float e = 0.0f;
+        for (int k = 0; k < K; ++k) e = __fadd_rn(e, __fmul_rn(mr[k], ps[k]));
+        y[(size_t)m * nm + b] = logf(fmaxf(e, 1.1920928955078125e-7f));
+    }
+}
+
+// The column means over the M frames (f64 sums) taken off in place, a thread a band.
+__global__ __launch_bounds__(kT) void fbank_cmn_kernel(float* __restrict__ y, int M, int nm) {
+    const int b = blockIdx.x * kT + threadIdx.x;
+    if (b >= nm) return;
+    double sum = 0.0;
+    for (int m = 0; m < M; ++m) sum += (double)y[(size_t)m * nm + b];
+    const float mean = (float)(sum / (double)M);
+    for (int m = 0; m < M; ++m) y[(size_t)m * nm + b] = __fsub_rn(y[(size_t)m * nm + b], mean);
+}
+
+extern "C" int gen_rad_kaldi_fbank(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *B = gen_opt(a, 1), *mel = gen_opt(a, 2), *y = gen_opt(a, 3);
+    if (!x || !B || !mel || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(x) || !is_f32(B) || !is_f32(mel) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    if (!gen_contig(x) || !gen_contig(B) || !gen_contig(mel) || !gen_contig(y))
+        return GEN_NO(RAD_E_STRIDE);
+    const long long fr = gen_geti_or(a, "frame", 0), sh = gen_geti_or(a, "shift", 0);
+    const long long K = gen_geti_or(a, "bins", 0), nm = gen_geti_or(a, "n_mel", 0);
+    const bool cmn = gen_geti_or(a, "cmn", 0) != 0;
+    if (fr <= 0 || fr > kFbFrame || sh <= 0 || K <= 0 || K > kFbBins || nm <= 0)
+        return GEN_NO(RAD_E_SHAPE);
+    const long long M = gen_numel(y) / nm;
+    if (M <= 0 || M > 65535 || gen_numel(B) < 2 * K * fr || gen_numel(mel) < nm * K ||
+        gen_numel(x) < (M - 1) * sh + fr)
+        return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(kaldi_fbank_kernel, dim3((unsigned)M), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)x->data, (const float*)B->data, (const float*)mel->data,
+                       (float*)y->data, (int)fr, (int)sh, (int)K, (int)nm);
+    if (cmn)
+        hipLaunchKernelGGL(fbank_cmn_kernel, dim3((unsigned)((nm + kT - 1) / kT)), dim3(kT), 0,
+                           (hipStream_t)s, (float*)y->data, (int)M, (int)nm);
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md gauss_sample: a thread an element; each step rounded to y's dtype (bf16 or f32).
+__global__ __launch_bounds__(kT) void gauss_sample_kernel(const void* __restrict__ x, long long x_ld,
+                                                          const uint32_t* __restrict__ seed,
+                                                          void* __restrict__ y, long long y_ld,
+                                                          int bf, int M, int n,
+                                                          unsigned long long stream, float min_std) {
+    const long long e = (long long)blockIdx.x * kT + threadIdx.x;
+    if (e >= (long long)M * n) return;
+    const int m = (int)(e / n), c = (int)(e % n);
+    auto rd = [&](float v) { return bf ? bfr(v) : v; };
+    float mu, sc;
+    if (bf) {
+        const uint16_t* xr = (const uint16_t*)x + (size_t)m * x_ld;
+        mu = bf2f(xr[c]);
+        sc = bf2f(xr[n + c]);
+    } else {
+        const float* xr = (const float*)x + (size_t)m * x_ld;
+        mu = xr[c];
+        sc = xr[n + c];
+    }
+    const float sp = sc > 20.0f ? sc : sc > 0.0f ? sc + log1pf(expf(-sc)) : log1pf(expf(sc));
+    const uint64_t sd = (uint64_t)seed[0] | ((uint64_t)seed[1] << 32);
+    const float z = rd(rad_philox_normal_s(sd, stream, (uint64_t)e));
+    const float std_ = rd(__fadd_rn(rd(sp), min_std));
+    const float v = __fadd_rn(mu, rd(__fmul_rn(std_, z)));
+    if (bf) ((uint16_t*)y)[(size_t)m * y_ld + c] = f32_to_bf16(v);
+    else    ((float*)y)[(size_t)m * y_ld + c] = v;
+}
+
+extern "C" int gen_rad_gauss_sample(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *sd = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !sd || !y) return GEN_NO(RAD_E_INVAL);
+    const bool bf = is_bf16(y);
+    if ((!bf && !is_f32(y)) || x->dtype != y->dtype || (!is_i32(sd) && sd->dtype != RAD_U32))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), stream = gen_geti_or(a, "stream", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y);
+    if (n <= 0 || stream < 0 || xl < 2 * n || yl < n || gen_numel(sd) < 2 || !gen_contig(sd))
+        return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[0];
+    if (M <= 0 || x->shape[0] < M) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(gauss_sample_kernel, dim3(blocks_for(M * n)), dim3(kT), 0, (hipStream_t)s,
+                       x->data, xl, (const uint32_t*)sd->data, y->data, yl, bf ? 1 : 0, (int)M,
+                       (int)n, (unsigned long long)stream, (float)gen_getf(a, "min_std", 0.0));
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md stats_pool: a thread a (segment, column); the mean and the unbiased std in f64.
+__global__ __launch_bounds__(kT) void stats_pool_kernel(const void* __restrict__ x, long long x_ld,
+                                                        const int* __restrict__ cu,
+                                                        void* __restrict__ y, long long y_ld,
+                                                        int bf, int n) {
+    const int sg = blockIdx.y, c = blockIdx.x * kT + threadIdx.x;
+    if (c >= n) return;
+    const int r0 = cu[sg], r1 = cu[sg + 1], T = r1 - r0;
+    auto ld = [&](int r) {
+        return bf ? bf2f(((const uint16_t*)x)[(size_t)r * x_ld + c])
+                  : ((const float*)x)[(size_t)r * x_ld + c];
+    };
+    double sum = 0.0;
+    for (int r = r0; r < r1; ++r) sum += (double)ld(r);
+    const double mean = T > 0 ? sum / (double)T : 0.0;
+    double ss = 0.0;
+    for (int r = r0; r < r1; ++r) {
+        const double d = (double)ld(r) - mean;
+        ss += d * d;
+    }
+    const float mv = (float)mean, sv = T > 1 ? (float)sqrt(ss / (double)(T - 1)) : 0.0f;
+    if (bf) {
+        uint16_t* yr = (uint16_t*)y + (size_t)sg * y_ld;
+        yr[c] = f32_to_bf16(mv);
+        yr[n + c] = f32_to_bf16(sv);
+    } else {
+        float* yr = (float*)y + (size_t)sg * y_ld;
+        yr[c] = mv;
+        yr[n + c] = sv;
+    }
+}
+
+extern "C" int gen_rad_stats_pool(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *cu = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !cu || !y) return GEN_NO(RAD_E_INVAL);
+    const bool bf = is_bf16(x);
+    if ((!bf && !is_f32(x)) || x->dtype != y->dtype || !is_i32(cu)) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y), S = gen_numel(cu) - 1;
+    if (n <= 0 || xl < n || yl < 2 * n || S <= 0 || S > 65535 || y->shape[0] < S ||
+        !gen_contig(cu))
+        return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(stats_pool_kernel, dim3((unsigned)((n + kT - 1) / kT), (unsigned)S),
+                       dim3(kT), 0, (hipStream_t)s, x->data, xl, (const int*)cu->data, y->data, yl,
+                       bf ? 1 : 0, (int)n);
+    return st_of(hipGetLastError());
+}
+
 extern "C" int gen_rad_frame_store(const RadArgs* a, RadStream s) {
     const RadTensor *codes = gen_opt(a, 0), *lane = gen_opt(a, 1), *fr = gen_opt(a, 2);
     const RadTensor *st = gen_opt(a, 3), *dst = gen_opt(a, 4);

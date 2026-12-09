@@ -85,6 +85,10 @@ std::vector<Case> build_cases() {
         add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 6), HI("cout", 10), HI("kh", 3),
                         HI("kw", 3), HI("stride", 2), HI("pad", 1), HS("dtype", dt),
                         HI("t_last", 1), HS("act", "gelu") });
+        /* CAM++'s head: a [freq, time] kernel stepping the frequency alone (stride_w). */
+        add("conv2d", { HI("M", 12), HI("width", 10), HI("cin", 4), HI("cout", 6), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 1), HI("pad", 1), HI("stride_w", 2),
+                        HS("dtype", dt), HI("t_last", 1) });
         add("conv2d", { HI("M", 8), HI("width", 16), HI("cin", 6), HI("cout", 20), HI("kh", 1),
                         HI("kw", 16), HI("stride", 1), HI("pad", 0), HS("dtype", dt) });
         /* A kernel taller than sixteen rows. */
@@ -1447,6 +1451,15 @@ std::vector<Case> build_cases() {
         add("spec_polar", { HI("M", 5), HI("n", 37), HS("dtype", dt), HF("clip", 100.0) });
     add("istft_ola", { HI("M", 100), HI("n_fft", 32), HI("hop", 8), HI("lead", 12) });
     add("istft_ola", { HI("M", 24), HI("n_fft", 16), HI("hop", 16), HI("lead", 0) });
+    add("kaldi_fbank", { HI("M", 7), HI("frame", 40), HI("shift", 16), HI("bins", 17), HI("n_mel", 6),
+                         HI("cmn", 1), HS("dtype", "f32") });
+    add("kaldi_fbank", { HI("M", 3), HI("frame", 8), HI("shift", 8), HI("bins", 5), HI("n_mel", 4),
+                         HS("dtype", "bf16") });
+    for (const char* dt : { "bf16", "f32" }) {
+        add("gauss_sample", { HI("M", 6), HI("n", 9), HI("stream", 1), HF("min_std", 1e-4),
+                              HS("dtype", dt) });
+        add("stats_pool", { HI("M", 12), HI("n", 10), HS("dtype", dt) });
+    }
     add("ras_pick", { HI("M", 4), HI("win", 16), HI("lo", 1), HI("hi", 9), HI("rep", 1) });
     add("ras_pick", { HI("M", 2), HI("win", 4), HI("lo", 0), HI("hi", 12), HI("rep", 2),
                       HI("clear", 1) });
