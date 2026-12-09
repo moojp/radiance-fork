@@ -29,8 +29,10 @@ struct Ds41Meta {
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
      * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
-     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4). */
-    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3) {
+     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
+     * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
+    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
+                      bool engram = false) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -69,6 +71,17 @@ struct Ds41Meta {
                 { "deepseek41.dspark.markov_rank", "32" },
             };
             for (const auto& e : dk) { k.push_back(e.first); v.push_back(e.second); }
+        }
+        if (engram) {
+            const std::pair<const char*, const char*> ek[] = {
+                { "deepseek41.ple.layers", "1" },
+                { "deepseek41.ple.ngram_size", "3" },
+                { "deepseek41.ple.heads_per_ngram", "2" },
+                { "deepseek41.embedding_length_per_layer_input", "32" },
+                { "deepseek41.engram.pad_token_id", "0" },
+                { "deepseek41.ple.head_vocab_sizes", "16,16,16,16" },
+            };
+            for (const auto& e : ek) { k.push_back(e.first); v.push_back(e.second); }
         }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
@@ -463,8 +476,8 @@ struct StepRun {
     int rc = RAD_OK;
     std::unique_ptr<Kit> dec, pre;
     std::vector<std::unique_ptr<RadCtx>> steps;
-    StepRun(int rank, int world) {
-        Ds41Meta dm(2, false, false, 4);
+    StepRun(int rank, int world, bool engram = false) {
+        Ds41Meta dm(2, false, false, 4, engram);
         b.kv_block = 2;
         ds41_encs(b);
         const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
@@ -607,6 +620,98 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             CHECK(steps_ok(ws));
             CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
         }
+    }
+}
+
+/* Over several ranks a one-token step row-shards each Engram projection (Model::e_cols): a rank
+ * keeps the replicated weight and also declares its block of the (hc + 1) * D = 1280 output rows,
+ * the blocks tile the width in rank order, and at one token the rank's GEMM writes its block before
+ * one all_gather lays the blocks out as engram_kv's row: one op more than the replicated
+ * projection (deepseek41::engram_split cleared). Wider steps, decode and prefill, issue the
+ * replicated projection's ops, and no new kind of lint finding appears. Three ranks do not split
+ * 1280 into whole 16-byte words: blocks of 432 (16s), the last rank's GEMM 416 columns of its
+ * block, 16 columns nothing reads at the end of the row. One rank declares and issues the
+ * replicated program. */
+TEST(ds41_engram_projection_is_row_sharded_at_one_token_steps) {
+    struct Split {
+        explicit Split(bool on) { deepseek41::engram_split = on; }
+        ~Split() { deepseek41::engram_split = true; }
+    };
+    /* StepRun's steps (two decode rows, an 8-row prefill), then a one-token step. */
+    struct Run {
+        StepRun s;
+        std::unique_ptr<Kit> one;
+        uint64_t hash = 0;
+        Run(int rank, int world) : s(rank, world, true) {
+            if (s.rc != RAD_OK) return;
+            hash = s.hash();
+            one = kit(s.b, { 1 }, {});
+            for (auto& c : run_passes(s.b, deepseek41::step, { one.get() }, rank, world))
+                s.steps.push_back(std::move(c));
+        }
+    };
+    const int64_t E = 1280;
+    for (int world : { 1, 2, 3 }) {
+        int64_t next = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            int stock_gath = 0;
+            std::set<std::string> stock_lint;
+            std::vector<std::vector<std::string>> stock_ops;
+            {
+                Split off(false);
+                Run r(rank, world);
+                REQUIRE_EQ(r.s.rc, RAD_OK);
+                CHECK(steps_ok(r.s.steps));
+                CHECK_EQ(deepseek41::models[rank]->e_cols, (int64_t)0);
+                stock = r.hash;
+                stock_gath = count_op(r.s.b, "all_gather");
+                stock_lint = r.s.lint();
+                for (const auto& c : r.s.steps) stock_ops.push_back(issued_ops(r.s.b, *c));
+            }
+            Run r(rank, world);
+            REQUIRE_EQ(r.s.rc, RAD_OK);
+            CHECK(steps_ok(r.s.steps));
+            const auto& m = *deepseek41::models[rank];
+            const RecWeight* full = find_w(r.s.b, "blk.1.engram_kv.weight");
+            REQUIRE(full != nullptr);
+            CHECK_EQ(full->d.shape[0], E);
+            CHECK_EQ(full->d.shard, (int)RAD_SHARD_NONE);
+            const RecWeight* w = find_w(r.s.b, "blk.1.engram_kv_rows.weight");
+            if (world == 1) {
+                CHECK_EQ(m.e_cols, (int64_t)0);
+                CHECK(w == nullptr);
+                CHECK_EQ(r.hash, stock);
+                continue;
+            }
+            const int64_t cols = world == 3 ? 432 : E / world;
+            CHECK_EQ(m.e_cols, cols);
+            CHECK_EQ(m.e_n, std::min(cols, E - rank * cols));
+            REQUIRE(w != nullptr);
+            CHECK(w->d.source && std::string(w->d.source) == "blk.1.engram_kv.weight");
+            CHECK(find_map(r.s.b, "blk.1.engram_kv_rows.weight") == nullptr);
+            CHECK_EQ(w->d.shard, (int)RAD_SHARD_ROW);
+            CHECK_EQ(w->d.shape[0], m.e_n);
+            if (w->span_set) {
+                CHECK_EQ(w->span_lo, rank * cols);
+                CHECK_EQ(w->span_hi, rank * cols + m.e_n);
+            }
+            CHECK_EQ(rank * cols, next);
+            next += m.e_n;
+            const RecBuf* kv = find_b(r.s.b, "engram_kv");
+            REQUIRE(kv != nullptr);
+            CHECK_EQ(kv->d.shape[1], world * cols);
+            CHECK_EQ(count_op(r.s.b, "all_gather"), stock_gath + 1);
+            REQUIRE_EQ(r.s.steps.size(), stock_ops.size());
+            for (size_t i = 0; i < r.s.steps.size(); ++i) {
+                const auto got = issued_ops(r.s.b, *r.s.steps[i]);
+                const int more = i + 1 == r.s.steps.size() ? 1 : 0;
+                CHECK_EQ(count_issued(got, "all_gather"), count_issued(stock_ops[i], "all_gather") + more);
+                CHECK_EQ(got.size(), stock_ops[i].size() + (size_t)more);
+            }
+            CHECK_EQ(new_lint(r.s.lint(), stock_lint), (size_t)0);
+        }
+        if (world > 1) CHECK_EQ(next, E);
     }
 }
 
