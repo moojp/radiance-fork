@@ -106,6 +106,7 @@ public:
     static int64_t max_seq_rows(const RadAudioGenDecl& d) {
         return d.max_prompt + d.max_frames + std::max<int64_t>(d.first_frame, 0) + 1;
     }
+    int64_t seq_rows(int64_t prompt, int64_t frames) const;
     /* State slots a state_index row holds at most: the state, and the scratch a kernel serving
      * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
     static constexpr int64_t kMaxStateWidth = 8;
@@ -164,7 +165,7 @@ private:
 
     RadAudioGenDecl     decl_{};
     std::string         name_;
-    int64_t             max_tok_ = 0, max_seqs_ = 0;
+    int64_t             max_tok_ = 0, max_seqs_ = 0, max_ctx_ = 0;
     int64_t             block_size_ = 0, max_blocks_ = 0;
     int32_t             kv_group_ = 0;
     std::vector<StateGroup> state_groups_;

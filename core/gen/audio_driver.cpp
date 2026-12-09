@@ -142,6 +142,7 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     nb_ = decl_.branches == 1 ? 1 : 2;
     const Sizes z = sizes_of(prog, block_size_);
     max_tok_    = z.T;
+    max_ctx_    = prog.ctx.max_ctx;
     max_seqs_   = z.S;
     max_blocks_ = z.NB;
     neg_own_ = !prog.agen_str.neg_tmpl.empty();
@@ -192,6 +193,14 @@ void AudioDriver::fini_extra() {
 }
 
 /* ================================================================== requests */
+/* A branch's rows for the whole piece: its prompt and every frame, but never past the context the
+ * cache is sized for (RadArchProbe::gen_ctx), which a model whose prompt and frames share one cap
+ * (Ming-3.0-tts) ends the piece at. */
+int64_t AudioDriver::seq_rows(int64_t prompt, int64_t frames) const {
+    const int64_t rows = prompt + frames + std::max<int64_t>(decl_.first_frame, 0) + 1;
+    return max_ctx_ > 0 ? std::min(rows, max_ctx_) : rows;
+}
+
 int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
     if (!r || !r->ticket) return RAD_E_INVAL;
     const RadAudioGenDecl& d = decl_;
@@ -241,8 +250,7 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                                           std::to_string(d.ref_max_samples) + " samples together"
                                     : std::string("this model takes no reference audio"));
     }
-    const int64_t lead_frames = std::max<int64_t>(d.first_frame, 0);
-    if (!kv_->can_ever_fit(std::max(T, Tn) + r->max_frames + lead_frames + 1))
+    if (!kv_->can_ever_fit(seq_rows(std::max(T, Tn), r->max_frames)))
         return no("a piece of " + std::to_string(r->max_frames) + " frames after a " +
                   std::to_string(T) + "-token prompt does not fit the KV cache even when it is "
                   "empty; ask for a shorter piece");
@@ -285,9 +293,8 @@ int AudioDriver::admit_locked() {
         /* Every branch for the whole piece, so nothing in flight ever waits for KV. */
         bool ok = true;
         bool waiting_for_fleet = false;
-        const int64_t lead_frames = std::max<int64_t>(decl_.first_frame, 0);
         for (int b = 0; b < nb_ && ok; ++b) {
-            const int64_t rows = (b ? (int64_t)neg.size() : j.T) + r.max_frames + lead_frames + 1;
+            const int64_t rows = seq_rows(b ? (int64_t)neg.size() : j.T, r.max_frames);
             j.seq[b] = ((uint64_t)1 << 61) | next_seq_++;
             if (kv_->add_sequence(j.seq[b]) < 0) {
                 ok = false;

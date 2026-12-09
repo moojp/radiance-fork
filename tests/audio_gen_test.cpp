@@ -402,6 +402,31 @@ TEST(a_hybrid_model_of_one_branch_stages_its_state_groups) {
     CHECK_EQ(cv1, cv0);
 }
 
+/* A request reserves its prompt and every frame, but no more than the context the cache is sized
+ * for: two requests of 40 frames, two branches each, fit a pool that holds four sequences at that
+ * context (16 rows) though not one request's two branches at 45 rows each, and are admitted
+ * together. */
+TEST(a_request_reserves_no_more_kv_than_the_context_holds) {
+    AudioFixture f;
+    f.build();
+    f.prog.audio_gen.max_frames = 40;
+    f.prog.audio_gen.voc_chunk = 0;
+    f.prog.audio_gen.voc_context = 0;
+    f.prog.ctx.max_ctx = 16;
+    f.kv.setup(f.prog.kv_groups, 16, 64, 4);
+    CHECK_OK(f.start());
+    std::string why;
+    auto r1 = f.req(1.0f, 40), r2 = f.req(1.0f, 40);
+    const auto t1 = r1->ticket, t2 = r2->ticket;
+    CHECK_OK(f.drv.submit(std::move(r1), &why));
+    CHECK_OK(f.drv.submit(std::move(r2), &why));
+    const RadBatch* b = f.drv.next(0);
+    REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
+    /* Both admitted at once: admission stamps a ticket's prompt length. */
+    CHECK_EQ(t1->in_tokens, (int64_t)4);
+    CHECK_EQ(t2->in_tokens, (int64_t)4);
+}
+
 /* The driver stages one paged group beside state groups: a second paged group is refused at init,
  * by name. */
 TEST(a_second_paged_group_is_refused) {
