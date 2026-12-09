@@ -551,18 +551,19 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * the group's dtype, and the drafter's cache takes the same dtype (declare_dflash2).
      *
      * --kv-cache-dtype i6r / i4r is the rotated int6 / int4 cache (abi/rad_kv_i4r.h), as
-     * qwen4exp_fp8 serves it: libr4d's rows are at head_dim 256 with 4-token pages and six or
-     * twelve queries a KV head. The 27B's 24 heads over 4 KV heads are six a KV head at tp 1 and 2,
-     * so its attention layers and the MTP head page at 4 tokens under it; any other geometry (the
-     * 35B-A3B's 16 over 2 is eight) is refused here, by name. A DFlash2 drafter's own cache keeps
-     * int8 (drafter_kv_group). */
+     * qwen4exp_fp8 serves it: the rows (libr4d, libhalo, libr3d) are at head_dim 256 with 4-token
+     * pages and four, six, eight or twelve queries a KV head. The 27B's 24 heads over 4 KV heads
+     * are six a KV head at tp 1 and 2, and a 9B's 16 over 4 are four, so their attention layers
+     * and the MTP head page at 4 tokens under it; any other geometry is refused here, by name. A
+     * DFlash2 drafter's own cache keeps int8 (drafter_kv_group). */
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
     fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) &&
-        (g.head_dim != 256 || (g.gqa() != 6 && g.gqa() != 12))) {
+        (g.head_dim != 256 ||
+         (g.gqa() != 4 && g.gqa() != 6 && g.gqa() != 8 && g.gqa() != 12))) {
         fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows are at "
-                        "head_dim 256 with six or twelve queries a KV head, this model's are %lld "
+                        "head_dim 256 with four, six, eight or twelve queries a KV head, this model's are %lld "
                         "and %lld; i8 is the 8-bit cache\n",
                 fd.dtype == RAD_I6R ? "i6r" : "i4r", (long long)g.head_dim, (long long)g.gqa());
         return RAD_E_UNSUPPORTED;

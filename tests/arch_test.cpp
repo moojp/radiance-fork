@@ -16777,16 +16777,21 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
     }
 }
 
-/* The dense Qwen3.5/3.8-27B serves them too: 24 query heads over 4 KV heads at head_dim 256 are six
- * a KV head at tp 1 and 2, one of the geometries the rotated rows are at. Its attention group is
- * the rotated cache, every op that reads or writes it bands on the dtype and pages at 4 tokens (the
+/* The dense Qwen3.5/3.8 models serve them too: at head_dim 256 the rotated rows are at four, six,
+ * eight and twelve queries a KV head, so the 27B's 24 query heads over 4 KV heads (six), a 9B's 16
+ * over 4 (four) and 16 over 2 (eight) all take them, at tp 1 and 2. The attention group is the
+ * rotated cache, every op that reads or writes it bands on the dtype and pages at 4 tokens (the
  * MTP head's included), and a DFlash2 drafter's own group keeps int8. A geometry the rows are not
- * at (eight queries a KV head, the 35B-A3B's) is refused, by name. */
-TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
+ * at (two queries a KV head) is refused, by name. */
+TEST(qwen35_fp8_serves_the_rotated_caches_at_four_six_and_eight_queries_a_kv_head) {
+    struct Heads { int64_t n_head, n_head_kv; };
     for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
         const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+        for (const Heads h : { Heads{ 24, 4 }, Heads{ 16, 4 }, Heads{ 16, 2 } })
         for (const int world : { 1, 2 }) {
             MetaKV mk = q35fp8_meta();
+            mk.m.n_head    = h.n_head;
+            mk.m.n_head_kv = h.n_head_kv;
             RadBuilder b;
             RadBuildCtx ctx = build_ctx(0, world);
             ctx.kv_dtype = (int)dt;
@@ -16837,10 +16842,10 @@ TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
             CHECK_EQ(attn, 1);
             CHECK_EQ(draft, 1);
         }
-        {   /* Sixteen heads over two: eight a KV head, no rotated rows. */
+        {   /* Sixteen heads over eight: two a KV head, no rotated rows. */
             MetaKV mk = q35fp8_meta();
             mk.m.n_head    = 16;
-            mk.m.n_head_kv = 2;
+            mk.m.n_head_kv = 8;
             RadBuilder b;
             RadBuildCtx ctx = build_ctx();
             ctx.kv_dtype = (int)dt;
