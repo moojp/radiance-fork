@@ -590,6 +590,16 @@ extern "C" int r4d_shape_hc_cast_add(const RadParam* p, int n_p, int operand, Ra
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_sample_logit_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), nv = pi(p, n_p, "n_vocab");
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_idx(M, 0, nv, -1),
+        opd((uint32_t)RAD_F32, M),
+    };
+    R4D_PICK(l);
+}
 extern "C" int r4d_shape_hc_token_gate_eval(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t ng = pi(p, n_p, "n_gates");

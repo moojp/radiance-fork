@@ -802,14 +802,18 @@ private:
         int32_t tok   = -1;
         float   boost = 0.0f;
     };
-    using ThinkExitBiasFn = int (*)(float* logits, int64_t width,
-                                    const int32_t* rows, const int32_t* cols,
-                                    const float* boosts, int32_t count,
-                                    RadStream stream);
+    struct TgatePidSlot {
+        uint64_t req_id = 0;
+        bool     valid  = false;
+        float    prev_e[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES] = {};
+        float    pid_u[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+        float    u_max[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+    };
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     bool think_exit_needs_pid() const;
     int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
+    void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -1260,11 +1264,14 @@ private:
     std::vector<RadControlVector>  cvec_views_;
     CvecCastState                  cvec_cast_;
     std::vector<ThinkExitRow>      think_exit_rows_;
-    ThinkExitBiasFn                think_exit_bias_fn_     = nullptr;
-    float*                         tgate_pid_host_         = nullptr;
+    /* Double-buffered pinned host shadow of rank 0's tgate_pid_state so an issued-ahead step
+     * never races with the async D2H copy of the step being collected. */
+    float*                         tgate_pid_host_[2]      = { nullptr, nullptr };
     int64_t                        tgate_pid_floats_       = 0;
     int64_t                        tgate_pid_max_slots_    = 0;
-    bool                           tgate_pid_valid_        = false;
+    int                            tgate_pid_wr_           = 0;
+    bool                           tgate_pid_issued_       = false;
+    std::vector<TgatePidSlot>      tgate_pid_slots_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

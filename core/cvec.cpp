@@ -379,6 +379,7 @@ struct CastPackageJson {
     int64_t                  cast_n_experts    = 0;
     int64_t                  cast_think_after  = 24;
     float                    cast_min_margin   = 0.0f;
+    bool                     cast_skip_answer_on_tools = false;
     std::vector<float>       cast_bias;
     std::vector<int32_t>     cast_rmap;
     std::vector<std::string> cast_route_names;
@@ -719,6 +720,7 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 out->cast_n_experts    = cj->value("n_experts", (int64_t) 0);
                 out->cast_think_after  = cj->value("think_after", (int64_t) 24);
                 out->cast_min_margin   = (float) cj->value("min_margin", 0.0);
+                out->cast_skip_answer_on_tools = cj->value("skip_answer_on_tools", false);
                 if (const auto b = cj->find("router_bias"); b != cj->end() && b->is_array()) {
                     for (const auto& v : *b) out->cast_bias.push_back((float) v.get<double>());
                 }
@@ -1138,6 +1140,7 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             out->cast_n_experts    = n_experts;
             out->cast_think_after  = pj.cast_think_after;
             out->cast_min_margin   = pj.cast_min_margin;
+            out->cast_skip_answer_on_tools = pj.cast_skip_answer_on_tools;
             out->cast_route_names  = pj.cast_route_names;
 
             if (!pj.cast_expert_mode.empty()) {

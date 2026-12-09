@@ -15,10 +15,11 @@ namespace rad {
 /* Per-engine CAST routing state (avoids process-global statics across multi-model Fleet engines). */
 struct CvecCastState {
     struct RouteSlotEntry { int32_t step; int32_t slot; };
-    bool                        enabled     = false;
-    int64_t                     think_after = 24;
-    bool                        has_router  = true;
-    bool                        trace       = false;
+    bool                        enabled              = false;
+    int64_t                     think_after          = 24;
+    bool                        has_router           = true;
+    bool                        trace                = false;
+    bool                        skip_answer_on_tools = false;
     std::vector<RouteSlotEntry> route_slots;
 };
 
@@ -55,7 +56,8 @@ int              derive_count();
 
 /* CAST per-step control-vector helpers. */
 void                 cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after = 24,
-                                        bool has_router = true, bool trace = false);
+                                        bool has_router = true, bool trace = false,
+                                        bool skip_answer_on_tools = false);
 std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st, int32_t step = -1);
 int32_t              cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st);
 bool                 cvec_cast_entry_active(const StepEntry& e, const CvecCastState& st);

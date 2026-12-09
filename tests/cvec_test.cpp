@@ -1371,10 +1371,10 @@ TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
     CHECK_EQ(cv.think_exit_for_effort("max").max_think_tokens, 8192);
     CHECK_EQ(cv.think_exit_for_effort("minimal").max_think_tokens, 512);
 
-    /* 2. tools-present Answer-phase bypass: phase 1 (router) and phase 2/3 (<think>) stay active,
-     * while phase 4 (Answer) returns 0 on both host-derived and card-advance paths. */
+    /* 2. Opt-in tools-present Answer-phase bypass: disabled by default so agentic/TER vectors
+     * and Answer-phase token gates stay active; enabled via cast.skip_answer_on_tools = true. */
     rad::CvecCastState st;
-    rad::cvec_set_cast_mode(&st, true, 2, true, false);
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, /*skip_answer_on_tools=*/false);
 
     rad::Request r;
     r.sp.use_control_vector = true;
@@ -1383,6 +1383,21 @@ TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
     r.sp.reasoning.starts_open = false;
     r.prompt = { 1, 2, 3, 4 };
     r.output = { 100, 10, 11, 12, 101, 20, 21 };
+
+    /* Default (skip_answer_on_tools=false): phase 4 remains active even with tools present. */
+    r.has_tools = true;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 4);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 4);
+    {
+        rad::StepEntry e0{};
+        e0.req = &r; e0.card = 7; e0.ctx_len = 4; e0.n_tokens = 1;
+        rad::AdvCvecInit init0{};
+        rad::cvec_fill_init(e0, st, &init0);
+        CHECK_EQ(init0.skip_answer, 0);
+    }
+
+    /* Opt-in (skip_answer_on_tools=true): phase 4 bypassed on tools, phase 1/2/3 stay active. */
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, /*skip_answer_on_tools=*/true);
 
     r.has_tools = false;
     CHECK_EQ(rad::cvec_cast_phase(&r, 3, st), 1);

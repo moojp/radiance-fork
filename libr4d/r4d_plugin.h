@@ -503,10 +503,7 @@ int     r4d_rad_hc_token_gate_eval(const RadArgs*, RadStream);
 int     r4d_rad_hc_token_gate_pid(const RadArgs*, RadStream);
 int     r4d_rad_hc_token_gate_add(const RadArgs*, RadStream);
 int     r4d_rad_hc_cast_tgate_add(const RadArgs*, RadStream);
-int     r4d_cast_think_exit_bias(float* logits, int64_t width,
-                                 const int32_t* rows, const int32_t* cols,
-                                 const float* boosts, int32_t count,
-                                 RadStream stream);
+int     r4d_rad_sample_logit_bias(const RadArgs*, RadStream);
 int     r4d_rad_mtp_enter      (const RadArgs*, RadStream);
 int64_t r4d_rad_mtp_enter_scratch(const RadArgs*);
 int     r4d_rad_hc_read        (const RadArgs*, RadStream);
@@ -937,6 +934,7 @@ int r4d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_cast_route  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_cast_add    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_token_gate_eval(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_sample_logit_bias(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_token_gate_pid(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_token_gate_add(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_cast_tgate_add(const RadParam*, int, int operand, RadOpdDesc*);

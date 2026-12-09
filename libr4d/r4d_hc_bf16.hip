@@ -698,31 +698,21 @@ __device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, flo
 
 /* ============================================================== hc_cast_think_exit_bias
  *
- * Zero-sync per-row logit bias for CAST think_exit: packs up to 32 (row, col, boost) entries
- * by value into a POD kernarg struct so the caller needs no device staging buffer, no H2D/D2H
- * memcpy, and no stream sync. Preserves non-finite entries (e.g. -inf grammar masks). */
-static constexpr int kThinkExitBiasChunk = 32;
-
-struct ThinkExitBiasBatch {
-    int32_t row[kThinkExitBiasChunk];
-    int32_t col[kThinkExitBiasChunk];
-    float   boost[kThinkExitBiasChunk];
-};
-
-__global__ __launch_bounds__(kThinkExitBiasChunk)
-void hc_cast_think_exit_bias_kernel(float* __restrict__ logits,
-                                    int64_t width,
-                                    ThinkExitBiasBatch batch,
-                                    int32_t count) {
-    const int i = (int)threadIdx.x;
-    if (i >= count) return;
-    const int32_t row = batch.row[i];
-    const int32_t col = batch.col[i];
-    const float   b   = batch.boost[i];
-    if (row < 0 || col < 0 || (int64_t)col >= width || !isfinite(b) || b == 0.0f) return;
-    const int64_t idx = (int64_t)row * width + (int64_t)col;
+ * Zero-sync per-row single-token additive logit bias (op `sample_logit_bias`).
+ * Preserves non-finite entries (e.g. -inf grammar masks). */
+__global__ __launch_bounds__(64)
+void sample_logit_bias_kernel(float* __restrict__ logits,
+                              const int32_t* __restrict__ cols,
+                              const float* __restrict__ boosts,
+                              long rows, long width, long lrow) {
+    const long m = (long)blockIdx.x * 64L + (long)threadIdx.x;
+    if (m >= rows) return;
+    const int32_t c = cols[m];
+    const float   b = boosts[m];
+    if (c < 0 || (long)c >= width || !isfinite(b) || b <= 0.0f) return;
+    const long idx = m * lrow + (long)c;
     const float v = logits[idx];
-    if (isfinite(v)) atomicAdd(&logits[idx], b);
+    if (isfinite(v)) logits[idx] = v + b;
 }
 
 template <int kMaxReg>
@@ -6786,27 +6776,23 @@ extern "C" int r4d_rad_hc_cast_tgate_add(const RadArgs* a, RadStream stream) {
                     gate_mask);
 }
 
-extern "C" __attribute__((visibility("default")))
-int r4d_cast_think_exit_bias(float* logits, int64_t width,
-                             const int32_t* rows, const int32_t* cols,
-                             const float* boosts, int32_t count,
-                             RadStream stream) {
-    if (count <= 0) return RAD_OK;
-    if (!logits || width <= 0 || !rows || !cols || !boosts) return R4D_NO(RAD_E_INVAL);
-    for (int32_t off = 0; off < count; off += kThinkExitBiasChunk) {
-        const int32_t n = (count - off < kThinkExitBiasChunk) ? (count - off) : kThinkExitBiasChunk;
-        ThinkExitBiasBatch batch{};
-        for (int32_t i = 0; i < n; ++i) {
-            batch.row[i]   = rows[off + i];
-            batch.col[i]   = cols[off + i];
-            batch.boost[i] = boosts[off + i];
-        }
-        const int rc = R4D_EMIT(stream, hc_cast_think_exit_bias_kernel,
-                                dim3(1), dim3(kThinkExitBiasChunk), 0,
-                                logits, width, batch, n);
-        if (rc != RAD_OK) return rc;
-    }
-    return RAD_OK;
+extern "C" int r4d_rad_sample_logit_bias(const RadArgs* a, RadStream stream) {
+    const RadTensor* lg     = r4d_opt(a, 0);
+    const RadTensor* cols   = r4d_opt(a, 1);
+    const RadTensor* boosts = r4d_opt(a, 2);
+    if (!lg || !cols || !boosts) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(lg, RAD_F32); R4D_DT(cols, RAD_I32); R4D_DT(boosts, RAD_F32);
+    const long long width = r4d_geti_or(a, "n_vocab", 0);
+    if (width <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long rows = 0;
+    const long long lrow = r4d_rows_pitch(lg, width, &rows);
+    if (lrow < 0 || rows <= 0) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(cols) < rows || r4d_numel(boosts) < rows) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_contig(cols) || !r4d_contig(boosts)) return R4D_NO(RAD_E_STRIDE);
+    const unsigned grid = (unsigned)((rows + 63) / 64);
+    return R4D_EMIT(stream, sample_logit_bias_kernel, dim3(grid), dim3(64), 0,
+                    (float*)lg->data, (const int32_t*)cols->data, (const float*)boosts->data,
+                    (long)rows, (long)width, (long)lrow);
 }
 
 enum { MTE_H = 0, MTE_E, MTE_WH, MTE_WE, MTE_FCH, MTE_FCE, MTE_X };

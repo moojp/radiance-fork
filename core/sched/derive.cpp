@@ -95,12 +95,13 @@ static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, i
  * All zeros is the ordinary model, byte for byte: the op skips a zero row without writing, so a
  * request that did not ask for the vector computes what it computes with no vector loaded. */
 void cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after, bool has_router,
-                        bool trace) {
+                        bool trace, bool skip_answer_on_tools) {
     if (!st) return;
-    st->enabled     = enabled;
-    st->think_after = std::max<int64_t>(0, think_after);
-    st->has_router  = has_router;
-    st->trace       = trace;
+    st->enabled              = enabled;
+    st->think_after          = std::max<int64_t>(0, think_after);
+    st->has_router           = has_router;
+    st->trace                = trace;
+    st->skip_answer_on_tools = skip_answer_on_tools;
     st->route_slots.clear();
 }
 
@@ -148,10 +149,11 @@ int32_t cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st) 
     if (!cvec_cast_token_active(r, pos, st)) return 0;
     const int64_t prompt_len = (int64_t) r->prompt.size();
     if (pos == prompt_len - 1) return st.has_router ? 1 : 0;
-    if (!r->sp.reasoning.known()) return r->has_tools ? 0 : 4;
+    const bool skip_ans = st.skip_answer_on_tools && r->has_tools;
+    if (!r->sp.reasoning.known()) return skip_ans ? 0 : 4;
     int64_t body = 0;
     const int64_t max_out = std::max<int64_t>(0, pos - prompt_len + 1);
-    if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return r->has_tools ? 0 : 4;
+    if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return skip_ans ? 0 : 4;
     const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
     const int64_t extra = std::max<int64_t>(0, pos - committed_last);
     return ((body + extra) < st.think_after) ? 2 : 3;
@@ -189,7 +191,7 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
     }
     out->rc_st       = (int32_t)rc.st;
     out->rc_body     = (int32_t)rc.body;
-    out->skip_answer = r->has_tools ? 1 : 0;
+    out->skip_answer = (st.skip_answer_on_tools && r->has_tools) ? 1 : 0;
 }
 
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
@@ -237,7 +239,8 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                                 ++rc.body;
                             }
                         }
-                        f = (rc.st == ReasoningCount::Done) ? (e.req->has_tools ? 0 : 4)
+                        const bool skip_ans = st.skip_answer_on_tools && e.req->has_tools;
+                        f = (rc.st == ReasoningCount::Done) ? (skip_ans ? 0 : 4)
                           : (rc.body < st.think_after ? 2 : 3);
                     }
                 } else {

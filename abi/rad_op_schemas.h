@@ -562,6 +562,7 @@ static const RadOperandSpec kRadSo_222[] = { RAD_SO_IN("logits"), RAD_SO_IN("par
 static const RadOperandSpec kRadSo_223[] = { RAD_SO_IN("logits"), RAD_SO_INO("query"), RAD_SO_IN("u"), RAD_SO_OUT("draw") };
 static const RadOperandSpec kRadSo_224[] = { RAD_SO_IO("logits"), RAD_SO_IN("params"), RAD_SO_IN("history"), RAD_SO_INO("breakers") };
 static const RadOperandSpec kRadSo_225[] = { RAD_SO_IN("logits"), RAD_SO_INO("params"), RAD_SO_OUT("stats") };
+static const RadOperandSpec kRadSo_225b[] = { RAD_SO_IO("logits"), RAD_SO_IN("cols"), RAD_SO_IN("boosts") };
 static const RadOperandSpec kRadSo_226[] = { RAD_SO_IO("logits"), RAD_SO_IN("params"), RAD_SO_IN("bitmask") };
 static const RadOperandSpec kRadSo_227[] = { RAD_SO_IN("gathered"), RAD_SO_IN("params"), RAD_SO_OUT("cand_idx"), RAD_SO_OUT("cand_val") };
 static const RadOperandSpec kRadSo_228[] = { RAD_SO_IO("cand_idx"), RAD_SO_IO("cand_val"), RAD_SO_IN("params") };
@@ -1036,6 +1037,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "sample_argmax", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_222), "Greedy, ties to the lower token id." },
     { "sample_chain", RAD_SCH_ARR(kRadSp_205), RAD_SCH_ARR(kRadSo_223), "the whole vLLM sampler chain in one workgroup a position -- temperature, softmax, top_k, top_p, min_p, renormalise, draw -- plus the exclusive draw and the accept probability a greedy-draft rejection-sampling verify needs. Not docs/OPS.md's eight-op chain: one launch over an L2-resident row instead of eight over a 248K vocabulary." },
     { "sample_dry", RAD_SCH_ARR(kRadSp_206), RAD_SCH_ARR(kRadSo_224), "DRY: each token that would extend a suffix of the window which has occurred before is penalised ONCE, by multiplier * base^(L - allowed_length) for the longest such repeat L, repeats capped at the row's dry_rep_limit. Only lengths at or above allowed_length count, and a token the optional `breakers` plane marks is never penalised. dry_penalty_last_n windows the TAIL of the history; 0 turns the stage off for the row. Columns are ids less vocab_off." },
+    { "sample_logit_bias", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_225b), "Per-row single-token additive logit bias: for each row m with 0 <= cols[m] < n_vocab and finite boosts[m] > 0, adds boosts[m] to logits[m, cols[m]] when that logit is finite." },
     { "sample_logprobs", RAD_SCH_ARR(kRadSp_207), RAD_SCH_ARR(kRadSo_225), "For a row with RAD_SP_LOGPROBS: the raw logits' max, sum of exp(l - max) and k largest as (id, logit) pairs, descending, ties to the lower id. Other rows are not written." },
     { "sample_mask", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_226), "A SET BIT MEANS ALLOWED. Word w bit b covers token 32w + b; a cleared bit sets -infinity. The row's mask_row selects the plane row, or -1 for an unconstrained sequence." },
     { "sample_merge_topk", RAD_SCH_ARR(kRadSp_208), RAD_SCH_ARR(kRadSo_227), "The vocab-parallel merge: the k largest of the all-gathered per-rank candidate sets, in the same descending form the single-rank path produces. Token ids in `gathered` are already global." },

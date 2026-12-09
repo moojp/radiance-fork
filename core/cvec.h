@@ -199,6 +199,7 @@ struct ControlVector {
     int64_t                  cast_n_experts    = 0;
     int64_t                  cast_think_after  = 24;
     float                    cast_min_margin   = 0.0f;
+    bool                     cast_skip_answer_on_tools = false;
     std::vector<std::string> cast_route_names;
 
     /* CAST expert geometry and OOD router fields (empty / 0 when unused). */

@@ -398,6 +398,7 @@ REF_OP_DECL(ref_sample_typical);
 REF_OP_DECL(ref_sample_xtc);
 REF_OP_DECL(ref_sample_merge_topk);
 REF_OP_DECL(ref_sample_mask);
+REF_OP_DECL(ref_sample_logit_bias);
 REF_OP_DECL(ref_sample_pick);
 REF_OP_DECL(ref_sample_argmax);
 REF_OP_DECL(ref_sample_logprobs);

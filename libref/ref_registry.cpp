@@ -771,6 +771,8 @@ SIMPLE("ref_sample_minp", "sample_minp", "sample", "min-p narrowing in place", D
        ref_sample_minp),
 SIMPLE("ref_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        ref_sample_mask),
+SIMPLE("ref_sample_logit_bias", "sample_logit_bias", "sample", "per-row single-token logit bias",
+       DT_FLOAT, ref_sample_logit_bias),
 SIMPLE("ref_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        ref_sample_pick),
 SIMPLE("ref_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, ref_sample_argmax),

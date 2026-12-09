@@ -151,6 +151,9 @@ static const RadConstraint cHcTokenGatePid[] = {
     C_GE("M", 1), C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
     C_GE("max_slots", 1), C_GE("pid_hist", 1),
 };
+static const RadConstraint cSampleLogitBias[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1),
+};
 static const RadConstraint cHcCastTgateAdd[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
     C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
@@ -4323,6 +4326,12 @@ ROW_DEV_NOTUNE("hc_cast_tgate_add_bf16", "hc_cast_tgate_add", "norm",
     "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16, n_gates 1..8",
     "bf16 stream, f32 directions/gates/cfgs, i32 metadata",
     R4D_PRIO_ONLY, cHcCastTgateAdd, r4d_rad_hc_cast_tgate_add, nullptr, nullptr, nullptr, r4d_shape_hc_cast_tgate_add),
+
+ROW_DEV_NOTUNE("sample_logit_bias_f32", "sample_logit_bias", "sample",
+    "per-row single-token additive logit bias",
+    "any M, any n_vocab",
+    "f32 logits, i32 cols, f32 boosts",
+    R4D_PRIO_ONLY, cSampleLogitBias, r4d_rad_sample_logit_bias, nullptr, nullptr, nullptr, r4d_shape_sample_logit_bias),
 
 ROW_DEV_NOTUNE("mtp_enter_bf16", "mtp_enter", "norm",
     "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

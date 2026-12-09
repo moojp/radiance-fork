@@ -1155,23 +1155,11 @@ int Engine::load_plugins() {
     reg_->set_ar_windowed(probe.ar_slots_bounded ? 1 : 0);
     if (probe.ar_slots_bounded)
         RAD_INFO("ar scratch: bounded slots, a wider message through them in windows (this model asks)");
-    /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic), and the
-     * optional zero-sync GPU logit-bias launcher for CAST think_exit (r4d_cast_think_exit_bias). */
+    /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
     Ctx::set_traffic_source(nullptr);
-    think_exit_bias_fn_ = nullptr;
-    bool traffic_found = false;
     for (const Plugin& pl : reg_->plugins()) {
-        if (!pl.handle) continue;
-        if (!traffic_found) {
-            if (void* f = dlsym(pl.handle, "r4d_ar_traffic_rank")) {
-                Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f));
-                traffic_found = true;
-            }
-        }
-        if (!think_exit_bias_fn_) {
-            if (void* f = dlsym(pl.handle, "r4d_cast_think_exit_bias"))
-                think_exit_bias_fn_ = reinterpret_cast<ThinkExitBiasFn>(f);
-        }
+        void* f = pl.handle ? dlsym(pl.handle, "r4d_ar_traffic_rank") : nullptr;
+        if (f) { Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f)); break; }
     }
     const Plugin* ap = reg_->plugin(plugins_.arch_plugin);
     arch_step_ = ap ? ap->arch_step : nullptr;
@@ -1899,7 +1887,8 @@ int Engine::declare() {
         cvec_default_.store(default_on);
         if (cvec_.is_cast() || cvec_.has_token_gates()) {
             cvec_set_cast_mode(&cvec_cast_, true, cvec_.cast_think_after, cvec_.is_cast(),
-                               control_vector_cast_trace_enabled());
+                               control_vector_cast_trace_enabled(),
+                               cvec_.cast_skip_answer_on_tools);
         } else {
             cvec_set_cast_mode(&cvec_cast_, false);
         }
