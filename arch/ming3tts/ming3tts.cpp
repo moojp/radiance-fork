@@ -350,6 +350,12 @@ static rad_buf pb(RadBuilder* b, Names& nm, const char* name, uint32_t dt,
     return decl_b(b, nm.f("%s", name), dt, shape, RAD_BUF_PERSIST);
 }
 
+/* A transient: one pass's scratch, shared with the other passes' by the buffer plan. */
+static rad_buf tb(RadBuilder* b, Names& nm, const char* name, uint32_t dt,
+                  std::initializer_list<int64_t> shape) {
+    return decl_b(b, nm.f("%s", name), dt, shape);
+}
+
 static rad_weight W(RadBuilder* b, Names& nm, const char* dn, const char* src, uint32_t dt,
                     std::initializer_list<int64_t> shape, int group) {
     return wcopy(b, nm.f("%s", dn), src, dt, shape, RAD_ACCESS_PER_TOKEN, group);
@@ -1013,22 +1019,22 @@ static int declare_reference(RadBuilder* b, Model& m) {
     if (!r.fc1 || !r.fc2 || !r.fc2b || !r.enorm || !r.cls || !r.anorm || !r.fc3 || !r.fc3b)
         return RAD_E_INVAL;
     r.nblk = (RE + m.kv_bs - 1) / m.kv_bs;
-    r.b_ef = pb(b, nm, "ref.enc.frames", RAD_BF16, { kEncRows, kHopK });
-    r.b_ex = pb(b, nm, "ref.enc.x", RAD_BF16, { RE, D });
-    r.b_eh = pb(b, nm, "ref.enc.h", RAD_BF16, { RE, D });
-    r.b_eqkv = pb(b, nm, "ref.enc.qkv", RAD_BF16, { RE, kQkv });
-    r.b_ea = pb(b, nm, "ref.enc.attn", RAD_BF16, { RE, qd });
-    r.b_eh2 = pb(b, nm, "ref.enc.h2", RAD_BF16, { RE, D });
-    r.b_egu = pb(b, nm, "ref.enc.gu", RAD_BF16, { RE, 2 * kFf });
-    r.b_eff = pb(b, nm, "ref.enc.ff", RAD_BF16, { RE, kFf });
-    r.b_ekv = pb(b, nm, "ref.enc.kv", RAD_BF16, { r.nblk, kKvHeads, m.kv_bs, 2 * kHd });
-    r.b_ebt = pb(b, nm, "ref.enc.btab", RAD_I32, { 1, r.nblk });
-    r.b_ep = pb(b, nm, "ref.enc.patches", RAD_BF16, { kRefLat, 5 * D });
-    r.b_ezero = pb(b, nm, "ref.enc.zero", RAD_I32, { kRefLat });
-    r.b_esel = pb(b, nm, "ref.enc.sel", RAD_I32, { kRefLat });
-    r.b_el = pb(b, nm, "ref.enc.last", RAD_BF16, { kRefLat, D });
-    r.b_eln = pb(b, nm, "ref.enc.lastn", RAD_BF16, { kRefLat, D });
-    r.b_ems = pb(b, nm, "ref.enc.moments", RAD_BF16, { kRefLat, 2 * kLat });
+    r.b_ef = tb(b, nm, "ref.enc.frames", RAD_BF16, { kEncRows, kHopK });
+    r.b_ex = tb(b, nm, "ref.enc.x", RAD_BF16, { RE, D });
+    r.b_eh = tb(b, nm, "ref.enc.h", RAD_BF16, { RE, D });
+    r.b_eqkv = tb(b, nm, "ref.enc.qkv", RAD_BF16, { RE, kQkv });
+    r.b_ea = tb(b, nm, "ref.enc.attn", RAD_BF16, { RE, qd });
+    r.b_eh2 = tb(b, nm, "ref.enc.h2", RAD_BF16, { RE, D });
+    r.b_egu = tb(b, nm, "ref.enc.gu", RAD_BF16, { RE, 2 * kFf });
+    r.b_eff = tb(b, nm, "ref.enc.ff", RAD_BF16, { RE, kFf });
+    r.b_ekv = tb(b, nm, "ref.enc.kv", RAD_BF16, { r.nblk, kKvHeads, m.kv_bs, 2 * kHd });
+    r.b_ebt = tb(b, nm, "ref.enc.btab", RAD_I32, { 1, r.nblk });
+    r.b_ep = tb(b, nm, "ref.enc.patches", RAD_BF16, { kRefLat, 5 * D });
+    r.b_ezero = tb(b, nm, "ref.enc.zero", RAD_I32, { kRefLat });
+    r.b_esel = tb(b, nm, "ref.enc.sel", RAD_I32, { kRefLat });
+    r.b_el = tb(b, nm, "ref.enc.last", RAD_BF16, { kRefLat, D });
+    r.b_eln = tb(b, nm, "ref.enc.lastn", RAD_BF16, { kRefLat, D });
+    r.b_ems = tb(b, nm, "ref.enc.moments", RAD_BF16, { kRefLat, 2 * kLat });
 
     r.op_ebt = iota_op(b, r.nblk, r.nblk, r.b_ebt);
     r.op_efill = fill_op(b, kEncRows, kHopK, "bf16", 0.0, r.b_ef);
@@ -1141,31 +1147,31 @@ static int declare_reference(RadBuilder* b, Model& m) {
         !r.spkb || !r.tokspk)
         return RAD_E_INVAL;
 
-    r.b_pair = pb(b, nm, "cam.pairs", RAD_I32, { 6 });
-    r.b_scu = pb(b, nm, "cam.segcu", RAD_I32, { NS + 1 });
-    r.b_rs = pb(b, nm, "cam.wave16", RAD_F32, { kRsRows, kRsOut });
-    r.b_fb32 = pb(b, nm, "cam.fbank32", RAD_F32, { TF, 80 });
+    r.b_pair = tb(b, nm, "cam.pairs", RAD_I32, { 6 });
+    r.b_scu = tb(b, nm, "cam.segcu", RAD_I32, { NS + 1 });
+    r.b_rs = tb(b, nm, "cam.wave16", RAD_F32, { kRsRows, kRsOut });
+    r.b_fb32 = tb(b, nm, "cam.fbank32", RAD_F32, { TF, 80 });
     const int64_t fw[9] = { 80, 2560, 1280, 1280, 1280, 640, 640, 640, 320 };
-    for (int i = 0; i < 9; ++i) r.fb[i] = pb(b, nm, nm.ckpt("cam.fcm%d", i), RAD_BF16, { TF, fw[i] });
-    r.b_cat = pb(b, nm, "cam.cat", RAD_BF16, { T2, 1024 });
-    r.b_bn = pb(b, nm, "cam.bn", RAD_BF16, { T2, 1024 });
-    r.b_l1 = pb(b, nm, "cam.l1", RAD_BF16, { T2, 128 });
-    r.b_loc = pb(b, nm, "cam.local", RAD_BF16, { T2, 32 });
-    r.b_gm = pb(b, nm, "cam.gmean", RAD_BF16, { 1, 128 });
-    r.b_sm = pb(b, nm, "cam.smean", RAD_BF16, { NS, 128 });
-    r.b_sc = pb(b, nm, "cam.ctx", RAD_BF16, { NS, 128 });
-    r.b_c1 = pb(b, nm, "cam.c1", RAD_BF16, { NS, 64 });
-    r.b_m = pb(b, nm, "cam.mask", RAD_BF16, { NS, 32 });
-    r.b_me = pb(b, nm, "cam.maskx", RAD_BF16, { NS * kCamSeg, 32 });
-    r.b_cm = pb(b, nm, "cam.out", RAD_BF16, { T2, 32 });
-    r.b_t3 = pb(b, nm, "cam.t3", RAD_BF16, { T2, 512 });
-    r.b_st = pb(b, nm, "cam.stats", RAD_BF16, { 1, 1024 });
-    r.b_st32 = pb(b, nm, "cam.stats32", RAD_F32, { 1, 1024 });
-    r.b_e = pb(b, nm, "cam.emb0", RAD_F32, { 1, 192 });
-    r.b_e2 = pb(b, nm, "cam.emb32", RAD_F32, { 1, 192 });
-    r.b_e3 = pb(b, nm, "cam.emb", RAD_BF16, { 1, 192 });
-    r.b_spk = pb(b, nm, "ref.spk", RAD_BF16, { 1, D });
-    r.b_tsidx = pb(b, nm, "ref.spk_rows", RAD_I32, { T });
+    for (int i = 0; i < 9; ++i) r.fb[i] = tb(b, nm, nm.ckpt("cam.fcm%d", i), RAD_BF16, { TF, fw[i] });
+    r.b_cat = tb(b, nm, "cam.cat", RAD_BF16, { T2, 1024 });
+    r.b_bn = tb(b, nm, "cam.bn", RAD_BF16, { T2, 1024 });
+    r.b_l1 = tb(b, nm, "cam.l1", RAD_BF16, { T2, 128 });
+    r.b_loc = tb(b, nm, "cam.local", RAD_BF16, { T2, 32 });
+    r.b_gm = tb(b, nm, "cam.gmean", RAD_BF16, { 1, 128 });
+    r.b_sm = tb(b, nm, "cam.smean", RAD_BF16, { NS, 128 });
+    r.b_sc = tb(b, nm, "cam.ctx", RAD_BF16, { NS, 128 });
+    r.b_c1 = tb(b, nm, "cam.c1", RAD_BF16, { NS, 64 });
+    r.b_m = tb(b, nm, "cam.mask", RAD_BF16, { NS, 32 });
+    r.b_me = tb(b, nm, "cam.maskx", RAD_BF16, { NS * kCamSeg, 32 });
+    r.b_cm = tb(b, nm, "cam.out", RAD_BF16, { T2, 32 });
+    r.b_t3 = tb(b, nm, "cam.t3", RAD_BF16, { T2, 512 });
+    r.b_st = tb(b, nm, "cam.stats", RAD_BF16, { 1, 1024 });
+    r.b_st32 = tb(b, nm, "cam.stats32", RAD_F32, { 1, 1024 });
+    r.b_e = tb(b, nm, "cam.emb0", RAD_F32, { 1, 192 });
+    r.b_e2 = tb(b, nm, "cam.emb32", RAD_F32, { 1, 192 });
+    r.b_e3 = tb(b, nm, "cam.emb", RAD_BF16, { 1, 192 });
+    r.b_spk = tb(b, nm, "ref.spk", RAD_BF16, { 1, D });
+    r.b_tsidx = tb(b, nm, "ref.spk_rows", RAD_I32, { T });
     for (rad_buf x : { r.b_pair, r.b_scu, r.b_rs, r.b_fb32, r.b_cat, r.b_bn, r.b_l1,
                        r.b_loc, r.b_gm, r.b_sm, r.b_sc, r.b_c1, r.b_m, r.b_me, r.b_cm, r.b_t3,
                        r.b_st, r.b_st32, r.b_e, r.b_e2, r.b_e3, r.b_spk, r.b_tsidx })
