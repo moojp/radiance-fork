@@ -361,6 +361,10 @@ static int decode_common(const RadArgs* a, R4DArgs* r, int head_dim, int which, 
     return RAD_OK;
 }
 
+/* The Laguna S 2.1 windowed decode entry points are defined in their own unit. */
+extern "C" int r4d_attn_decode_h128_gqa9w_i8kv(const R4DArgs*, hipStream_t);
+extern "C" int r4d_attn_decode_h128_gqa9w_bf16kv(const R4DArgs*, hipStream_t);
+
 #define DEF_SCR(name, ...) \
     extern "C" int64_t name(const RadArgs* a) { return decode_scratch(a, __VA_ARGS__); }
 #define DEF_DEC(name, fn, chk, ...)                                                                \
@@ -406,6 +410,13 @@ DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_scratch, 128, 4)
 DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_i8_scratch, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_i8, r4d_attn_decode_h128_gqa8w_i8kv, false, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_attn_decode_h128_gqa8w_bf16kv, false, 128, 4)
+
+/* Laguna S 2.1's sliding-window layers and DFlash drafter (head_dim 128, gqa 9, window 512).
+ * Its scratch is the windowed geometry's law; `which` 4 reads the ratio from the call's args. */
+DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_scratch, 128, 4)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_i8_scratch, 128, 4, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_i8, r4d_attn_decode_h128_gqa9w_i8kv, false, 128, 4, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_bf16, r4d_attn_decode_h128_gqa9w_bf16kv, false, 128, 4)
 
 /* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)

@@ -162,6 +162,14 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* Laguna S 2.1's sliding-window layers and DFlash drafter (r4d_attn_paged_h128_gqa9w.hip):
+ * head_dim 128, 9 queries per KV head, window >= 1, decode up to 128 rows. */
+int     r4d_rad_attn_prefill_h128_gqa9w_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa9w_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa9w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa9w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa9w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa9w_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
 int     r4d_rad_attn_qrow_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
@@ -353,6 +361,14 @@ int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
+/* Six queries per KV head at head_dim 128 (Laguna S 2.1's global layers):
+ * r4d_attn_paged_h128_gqa6.hip. */
+int     r4d_rad_attn_prefill_h128_gqa6_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa6_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa6_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa6_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);

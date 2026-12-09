@@ -58,6 +58,11 @@ set(R4D_UNITS
   # Eight queries per KV head, one body instantiated at head_dim 256 (the routed 35B-A3B) and 128
   # (MiniCPM5-2B).
   "r4d_attn_paged_gqa8|"
+  # Six queries per KV head at head_dim 128: Laguna S 2.1's global layers (48 over 8).
+  "r4d_attn_paged_h128_gqa6|"
+  # Nine queries per KV head at head_dim 128, sliding window: Laguna S 2.1's SWA layers and its
+  # DFlash drafter (72 over 8, window 512); 18 warps keep the prefill block at 32 query positions.
+  "r4d_attn_paged_h128_gqa9w|"
   # The gqa12, gqa4 and gqa6_bs4 units set the ratio and include the parameterised body above.
   # gqa12, head_dim 256: Qwen3.8-Flash-Next's QSA layers (24 query heads over 2).
   "r4d_attn_paged_h256_gqa12|"

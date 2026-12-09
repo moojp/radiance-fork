@@ -1334,13 +1334,13 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 // LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows, and
 // the full-attention legs' merge constants (two rows a block, the wave form from 256 rows).
 // Returns 0, a negative code for a shape it does not serve, or -100 - hipError_t.
-template <int HEAD_DIM, int GQA, int OPT, int KVP>
+template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64>
 static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     constexpr int TILE = 16, BS = 16, JPB = 2, VECMIN = 256, PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
     if (a->q_heads / a->kv_heads != GQA) return -2;
     const int rows = a->q_len * GQA;
-    if (rows > 64) return -4;
+    if (rows > MAX_ROWS) return -4;
     const int nw = (rows + 15) / 16;
     const int splits = r4d_decode_splits_win(a, TILE);
 #define R4D_WIN_LAUNCH(NW) do { if (a->chain)                                                  \
@@ -1353,6 +1353,9 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
+#if MAX_ROWS > 64
+    else if (nw > 4)  R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
+#endif
     else              R4D_WIN_LAUNCH(4);
 #undef R4D_WIN_LAUNCH
     hipError_t e = hipGetLastError();

@@ -674,6 +674,24 @@ static const RadConstraint cAttnPrefillH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* Laguna S 2.1's sliding-window layers and DFlash drafter (r4d_attn_paged_h128_gqa9w.hip):
+ * head_dim 128, 9 queries per kv head, window >= 1. Decode holds 128 rows, q_len <= 14. */
+static const RadConstraint cAttnDecodeH128Gqa9wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 9), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 14), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa9wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 9), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 14), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa9wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 9), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa9wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 9), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Eight queries per KV head, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
  * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
@@ -1113,6 +1131,25 @@ static const RadConstraint cAttnDecodeH128G16I8[] = {
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+
+/* Six queries per KV head at head_dim 128: Laguna S 2.1's global layers (48 over 8). The decode
+ * workgroup holds 64 rows of q_len * gqa, so a block of eight drafts fits with room to spare. */
+static const RadConstraint cAttnPrefillH128G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G6Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G6Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
@@ -3040,6 +3077,31 @@ ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa9w_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 9 queries per kv head, paged block 16, varlen, window >= 1",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa9wI8, r4d_rad_attn_prefill_h128_gqa9w_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa9w_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 9 queries per kv head, paged block 16, varlen, window >= 1",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa9wBf16, r4d_rad_attn_prefill_h128_gqa9w_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa9w_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 9 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa9wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa9w_i8, r4d_rad_attn_decode_h128_gqa9w_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa9w_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 9 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa9wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa9w_bf16, r4d_rad_attn_decode_h128_gqa9w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
 /* The same decode under attn_paged_qrow, reading q at its own row pitch: Gemma 4 31B's sliding
  * layers read q in the fused q|k|v row. It outranks the windowed qrow rows (R4D_PRIO_ONLY) in its
  * band, as attn_paged's does, since it takes 0.26-0.71 of their time there; above q_len 32 the
@@ -3987,6 +4049,30 @@ ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa6_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 6 queries per kv head, paged block 16, varlen",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G6I8, r4d_rad_attn_prefill_h128_gqa6_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa6_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 6 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G6Bf16, r4d_rad_attn_prefill_h128_gqa6_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa6_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 6 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G6I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa6_i8, r4d_rad_attn_decode_h128_gqa6_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa6_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 6 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G6Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa6_bf16, r4d_rad_attn_decode_h128_gqa6_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",

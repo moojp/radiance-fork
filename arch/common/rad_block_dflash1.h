@@ -533,6 +533,8 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
 
     /* ---------------------------------------------------------------- self-allocated buffers (Gemma 4) */
     if (!wire_in) {
+        if (cfg.tap_norm)
+            w.srcn = decl_b(b, nm.f("df_srcn"), g.act_dtype, {g.max_tok, tw});
         decl_pair(b, nm, "df_srcq", "df_srcs", g.max_tok, tw, &w.srcq, &w.srcs);
         w.c = decl_b(b, nm.f("df_c"), g.act_dtype, {g.max_tok, E});
         if (cfg.ctx_layer_norm)
@@ -556,11 +558,23 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         }
         w.attn.x = decl_b(b, nm.f("df_attn"), g.act_dtype, {qrows, qd});
         decl_pair(b, nm, "df_atq", "df_ats", qrows, qd, &w.attn.q, &w.attn.s);
+        if (cfg.gate) {
+            w.gate  = decl_b(b, nm.f("df_gate"),  g.act_dtype, {qrows, g.n_head});
+            w.gaten = decl_b(b, nm.f("df_gaten"), g.act_dtype, {qrows, g.n_head});
+            w.attng = decl_b(b, nm.f("df_attng"), g.act_dtype, {qrows, qd});
+        }
         w.gate_up = decl_b(b, nm.f("df_gate_up"), g.act_dtype, {qrows, 2 * g.n_ff});
         w.ffn.x   = decl_b(b, nm.f("df_ffn"), g.act_dtype, {qrows, g.n_ff});
         decl_pair(b, nm, "df_ffq", "df_ffs", qrows, g.n_ff, &w.ffn.q, &w.ffn.s);
         w.sel_h = decl_b(b, nm.f("df_selh"), g.act_dtype, {srows, E});
-        w.dlog  = decl_b(b, nm.f("df_dlog"), g.act_dtype, {srows, g.n_vocab});
+        w.dlog  = decl_b(b, nm.f("df_dlog"), is_f32 ? RAD_F32 : g.act_dtype, {srows, g.n_vocab});
+        if (is_f32) {
+            /* The f32 head's bf16 copy for the argmax, and the gathered copy at TP > 1. */
+            w.dlog_bf = decl_b(b, nm.f("df_dlog_bf"), RAD_BF16, {srows, g.n_vocab});
+            if (sharded)
+                w.dlog_all = decl_b(b, nm.f("df_dlog_all"), RAD_BF16, {srows, g.n_vocab_all});
+            w.best_score = decl_b(b, nm.f("df_best_score"), RAD_F32, {srows});
+        }
         if (sharded) {
             w.cand  = decl_b(b, nm.f("df_cand"),  RAD_I32, {srows, kTopR});
             w.unary = decl_b(b, nm.f("df_unary"), RAD_F32, {srows, kTopR});
