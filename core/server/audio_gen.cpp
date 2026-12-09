@@ -21,6 +21,15 @@
  * a template with `{ref_text}` and `{ref_audio}`, the transcripts at the one and the clips' frames
  * at the other.
  *
+ * Pieces: a model that reads a passage best a few clauses at a time (RadAudioGenDecl::split_words)
+ * has its input cut at its clauses, packed into pieces of at most that many words, each piece its
+ * own generation, one after the other, the audio one response; `split_granularity` "none",
+ * "sentence" or "clause" chooses for the request (any model; packed only where the model packs).
+ * The length (`max_new_tokens`, `duration`) is each piece's, and piece i's seed the response's
+ * plus i. A voice the instructions describe is held across the pieces of a model with directed
+ * references: each after the first takes the first piece and its text as its reference, as Ming's
+ * own frontend does.
+ *
  * Prompt: the plugin's template with its slots filled, each text first rewritten by the plugin
  * into the form the model was trained on (rad_arch_text_prepare). The template is tokenised with
  * its special tokens and the texts without, so a caller cannot write the model's control tokens
@@ -39,6 +48,7 @@
 #include "server.h"
 #include "media_req.h"
 #include "oai.h"
+#include "text_split.h"
 
 #include "gen/audio.h"
 #include "mm/media.h"
@@ -99,7 +109,8 @@ std::string wav_header(int64_t bytes, int64_t rate, int64_t channels) {
  * length, the denoiser's steps, the guidance and the seed, and the prompt rendered from the
  * model's templates. */
 int Server::speech_request(const json& body, const std::string& text,
-                           std::unique_ptr<gen::AudioRequest>* out, ApiError* err) {
+                           std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
+                           const SpeechRef* held) {
     const AudioGenInfo& info = deps_.audio->info();
     auto fail = [&](ApiError e) {
         *err = std::move(e);
@@ -192,6 +203,32 @@ int Server::speech_request(const json& body, const std::string& text,
     /* ---- the references: a clip of a voice and what it says, each */
     struct Ref { std::string text; int64_t frames = 0; };
     std::vector<Ref> refs;
+    const int64_t hop = std::max<int64_t>(1, info.ref_hop);
+    /* A clip, mono at the model's rate, and its transcript: padded to whole frames within what is
+     * left of the budget. */
+    auto add_ref = [&](const std::string& at, std::vector<float> pcm, const std::string& said) {
+        const int64_t left = info.ref_max_samples - (int64_t)r->ref_audio.size();
+        if (pcm.empty()) return fail(err_bad(at + ".audio", "the clip holds no audio"));
+        const int64_t padded = ((int64_t)pcm.size() + hop - 1) / hop * hop;
+        if (padded > left)
+            return fail(err_bad(at + ".audio", "the references hold more than " +
+                                                   rad::fmt("%g", (double)info.ref_max_samples /
+                                                                      (double)info.ref_rate) +
+                                                   " seconds together; this model takes no "
+                                                   "more"));
+        r->ref_len.push_back((int32_t)pcm.size());
+        if (info.ref_pad_left) pcm.insert(pcm.begin(), (size_t)padded - pcm.size(), 0.0f);
+        else pcm.resize((size_t)padded, 0.0f);
+        r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
+        r->ref_cu.push_back((int32_t)r->ref_audio.size());
+        Ref ref;
+        std::string why;
+        if (deps_.audio->prepare(RAD_TEXT_REFERENCE, said, &ref.text, &why) < 0)
+            return fail(err_bad(at + ".text", why));
+        ref.frames = padded / hop;
+        refs.push_back(std::move(ref));
+        return 0;
+    };
     if (body.contains("references") && !body["references"].is_null()) {
         const json& rs = body["references"];
         if (!rs.is_array())
@@ -202,7 +239,6 @@ int Server::speech_request(const json& body, const std::string& text,
         if ((int64_t)rs.size() > info.ref_max)
             return fail(err_bad("references", "at most " + std::to_string(info.ref_max) +
                                                   " references a request"));
-        const int64_t hop = std::max<int64_t>(1, info.ref_hop);
         r->ref_cu.assign(1, 0);
         for (size_t i = 0; i < rs.size(); ++i) {
             const std::string at = "references[" + std::to_string(i) + "]";
@@ -235,28 +271,16 @@ int Server::speech_request(const json& body, const std::string& text,
             if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate, left + 1,
                                  &pcm, &dwhy) < 0)
                 return fail(err_bad(at + ".audio", "the clip could not be used: " + dwhy));
-            if (pcm.empty()) return fail(err_bad(at + ".audio", "the clip holds no audio"));
-            const int64_t padded = ((int64_t)pcm.size() + hop - 1) / hop * hop;
-            if (padded > left)
-                return fail(err_bad(at + ".audio", "the references hold more than " +
-                                                       rad::fmt("%g", (double)info.ref_max_samples /
-                                                                          (double)info.ref_rate) +
-                                                       " seconds together; this model takes no "
-                                                       "more"));
-            r->ref_len.push_back((int32_t)pcm.size());
-            if (info.ref_pad_left) pcm.insert(pcm.begin(), (size_t)padded - pcm.size(), 0.0f);
-            else pcm.resize((size_t)padded, 0.0f);
-            r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
-            r->ref_cu.push_back((int32_t)r->ref_audio.size());
-            Ref ref;
-            std::string why;
-            if (deps_.audio->prepare(RAD_TEXT_REFERENCE, e["text"].get<std::string>(), &ref.text,
-                                     &why) < 0)
-                return fail(err_bad(at + ".text", why));
-            ref.frames = padded / hop;
-            refs.push_back(std::move(ref));
+            if (add_ref(at, std::move(pcm), e["text"].get<std::string>()) < 0) return -1;
         }
         if (refs.empty()) r->ref_cu.clear(), r->ref_len.clear();
+    }
+    /* A clip handed over whole (a long input's first piece, holding its voice for the rest). */
+    if (held && refs.empty()) {
+        if (info.tmpl_ref.empty())
+            return fail(err_unsupported("references", "this model takes no reference audio"));
+        r->ref_cu.assign(1, 0);
+        if (add_ref("references[0]", held->samples, held->text) < 0) return -1;
     }
     const bool ref_direction = !refs.empty() && !inst.empty();
     if (ref_direction && info.tmpl_ref_instruct.empty())
@@ -390,6 +414,20 @@ int Server::speech_request(const json& body, const std::string& text,
     return 0;
 }
 
+/* A speech response's pieces, each its own generation: the requests built at admission (a piece's
+ * taken when it is submitted), and, when the response holds a described voice, the first piece's
+ * samples as it plays and the reference they make for the rest. */
+struct SpeechPlan {
+    std::vector<std::string> pieces;
+    std::vector<json> bodies;
+    std::vector<std::unique_ptr<gen::AudioRequest>> reqs;
+    size_t next = 0;
+    int64_t n_tok = 0;
+    bool hold = false;
+    std::vector<float> first;
+    std::unique_ptr<SpeechRef> ref;
+};
+
 HttpResponse Server::handle_speech(const HttpRequest& req) {
     if (!deps_.audio || !deps_.tok)
         return error_response(err_not_implemented(
@@ -408,7 +446,8 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     if (ApiError verr; !vet_known_fields(body, {
             "model", "input", "instructions", "voice", "language", "response_format", "speed",
             "stream", "stream_format", "seed", "max_new_tokens", "duration",
-            "num_inference_steps", "guidance_scale", "user", "references" }, "/v1/audio/speech", &verr))
+            "num_inference_steps", "guidance_scale", "user", "references",
+            "split_granularity" }, "/v1/audio/speech", &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     std::string text, fmt;
@@ -443,22 +482,64 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     if (sse && fmt != "pcm")
         return error_response(err_unsupported("response_format", "an event carries raw PCM; set "
                                                                  "response_format pcm"), req.peer);
-    std::unique_ptr<gen::AudioRequest> r;
+    /* ---- the pieces: the input whole, or cut where the model or the request asks */
+    TextSplit split = info.split_words > 0 ? TextSplit::Clause : TextSplit::None;
     {
-        ApiError err;
-        if (speech_request(body, text, &r, &err) < 0) return error_response(err, req.peer);
+        std::string g;
+        if (str("split_granularity", &g) < 0 ||
+            (!g.empty() && g != "none" && g != "sentence" && g != "clause")) {
+            ApiError e = err_bad("split_granularity", "none, sentence or clause");
+            e.supported = { "none", "sentence", "clause" };
+            return error_response(e, req.peer);
+        }
+        if (g == "none") split = TextSplit::None;
+        if (g == "sentence") split = TextSplit::Sentence;
+        if (g == "clause") split = TextSplit::Clause;
     }
+    auto plan = std::make_shared<SpeechPlan>();
+    if (split != TextSplit::None) {
+        std::string pending = text;
+        plan->pieces = pack_text_units(take_text_units(&pending, split, true), info.split_words);
+    }
+    if (plan->pieces.size() <= 1) plan->pieces.assign(1, text);
+    const bool pieces = plan->pieces.size() > 1;
+    /* One seed for the response, each piece its own from it (the first's the response's). */
+    if (pieces) {
+        std::unique_ptr<gen::AudioRequest> probe;
+        ApiError err;
+        if (speech_request(body, plan->pieces[0], &probe, &err) < 0)
+            return error_response(err, req.peer);
+        body["seed"] = (int64_t)probe->seed;
+    }
+    for (size_t i = 0; i < plan->pieces.size(); ++i) {
+        json bi = body;
+        if (pieces) bi["seed"] = body["seed"].get<int64_t>() + (int64_t)i;
+        std::unique_ptr<gen::AudioRequest> r;
+        ApiError err;
+        if (speech_request(bi, plan->pieces[i], &r, &err) < 0) return error_response(err, req.peer);
+        plan->bodies.push_back(std::move(bi));
+        plan->reqs.push_back(std::move(r));
+    }
+    /* A voice the instructions describe is drawn afresh by each generation; a model that cuts its
+     * input and takes directed references keeps the first piece's voice for the rest. */
+    {
+        std::string inst;
+        plan->hold = pieces && info.split_words > 0 && !info.tmpl_ref_instruct.empty() &&
+                     info.ref_rate == info.sample_rate && info.channels == 1 &&
+                     str("instructions", &inst) > 0 &&
+                     inst.find_first_not_of(" \t\r\n") != std::string::npos &&
+                     (!body.contains("references") || body["references"].is_null() ||
+                      body["references"].empty());
+    }
+    const uint64_t seed = plan->reqs[0]->seed;
+    const int64_t frames_max = plan->reqs[0]->max_frames;
 
-    /* ---- admitted and queued */
+    /* ---- admitted and queued: one slot for the whole response, its pieces one at a time */
     if (auto no = admit(1, req.peer)) return *no;
-    r->ticket = std::make_shared<gen::AudioTicket>();
-    std::shared_ptr<gen::AudioTicket> ticket = r->ticket;
-    const int64_t frames_max = r->max_frames;
-    const uint64_t seed = r->seed;
-    const int64_t n_tok = (int64_t)r->tokens.size();
+    std::shared_ptr<gen::AudioTicket> ticket;
     {
         std::string w;
-        const int s = deps_.audio->submit(std::move(r), &w);
+        const int s = speech_next(*plan, &ticket, &w);
         if (s < 0) {
             release(1);
             ApiError e = err_bad("", w.empty() ? std::string(rad_strerror(s)) : w);
@@ -466,57 +547,85 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
             return error_response(e, req.peer);
         }
     }
-    RAD_INFO("audio: %lld prompt tokens, up to %lld frames, seed=%llu", (long long)n_tok,
-             (long long)frames_max, (unsigned long long)seed);
+    RAD_INFO("audio: %lld prompt tokens, up to %lld frames, seed=%llu%s", (long long)plan->n_tok,
+             (long long)frames_max, (unsigned long long)seed,
+             pieces ? rad::fmt(", the first of %zu pieces%s", plan->pieces.size(),
+                               plan->hold ? " holding its voice" : "").c_str()
+                    : "");
 
-    if (sse || raw) return stream_speech(ticket, info, n_tok, seed, sse, fmt == "wav");
+    if (sse || raw) return stream_speech(plan, ticket, info, seed, sse, fmt == "wav");
 
-    /* ---- the windows as they are played, in order */
-    std::vector<gen::AudioChunk> chunks;
-    for (;;) {
-        gen::AudioChunk c;
-        bool to = false;
-        if (ticket->next(&c, 200, &to)) {
-            chunks.push_back(std::move(c));
-            continue;
+    /* ---- each piece's windows as they are played, in order, the pieces end to end */
+    std::string pcm;
+    int64_t frames = 0, windows = 0;
+    bool model_ended = true;
+    const int64_t t0 = ticket->t_submit_ns;
+    int64_t t_first = 0, t_done = 0;
+    for (size_t piece = 0; ticket; ++piece) {
+        std::vector<gen::AudioChunk> chunks;
+        for (;;) {
+            gen::AudioChunk c;
+            bool to = false;
+            if (ticket->next(&c, 200, &to)) {
+                chunks.push_back(std::move(c));
+                continue;
+            }
+            if (!to) break;
+            if (req.peer_gone()) {
+                ticket->cancel.store(true);
+                release(1);
+                return client_closed();
+            }
+            if (stopping_.load()) {
+                ticket->cancel.store(true);
+                release(1);
+                return error_response(err_overloaded("the server is shutting down"), req.peer);
+            }
         }
-        if (!to) break;
-        if (req.peer_gone()) {
-            ticket->cancel.store(true);
+        if (ticket->status() < 0 || chunks.empty()) {
             release(1);
-            return client_closed();
+            /* RAD_E_INVAL is the driver's refusal of this request (or the model ending the piece
+             * before it began), so a 400; anything else failed while running. */
+            ApiError e;
+            const bool client = ticket->status() == RAD_E_INVAL;
+            e.status = client ? 400 : 500;
+            e.type = client ? "invalid_request_error" : "server_error";
+            e.message = ticket->why().empty() ? "the audio generator failed" : ticket->why();
+            if (pieces) e.message += rad::fmt(" (piece %zu of %zu)", piece + 1, plan->pieces.size());
+            return error_response(e, req.peer);
         }
-        if (stopping_.load()) {
-            ticket->cancel.store(true);
+        std::sort(chunks.begin(), chunks.end(),
+                  [](const gen::AudioChunk& a, const gen::AudioChunk& b) { return a.window < b.window; });
+        for (const gen::AudioChunk& c : chunks) {
+            append_pcm16(c.samples, &pcm);
+            if (plan->hold && piece == 0)
+                plan->first.insert(plan->first.end(), c.samples.begin(), c.samples.end());
+        }
+        frames += ticket->frames;
+        windows += ticket->windows;
+        model_ended = model_ended && ticket->model_ended;
+        if (!t_first) t_first = ticket->t_first_audio_ns;
+        t_done = ticket->t_done_ns;
+        std::string w;
+        const int s = speech_next(*plan, &ticket, &w);
+        if (s < 0) {
             release(1);
-            return error_response(err_overloaded("the server is shutting down"), req.peer);
+            ApiError e = err_bad("", (w.empty() ? std::string(rad_strerror(s)) : w) +
+                                         rad::fmt(" (piece %zu of %zu)", piece + 2,
+                                                  plan->pieces.size()));
+            if (s != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
+            return error_response(e, req.peer);
         }
+        if (s == 0) ticket.reset();
     }
     release(1);
-    if (ticket->status() < 0 || chunks.empty()) {
-        /* RAD_E_INVAL is the driver's refusal of this request (or the model ending the piece
-         * before it began), so a 400; anything else failed while running. */
-        ApiError e;
-        const bool client = ticket->status() == RAD_E_INVAL;
-        e.status = client ? 400 : 500;
-        e.type = client ? "invalid_request_error" : "server_error";
-        e.message = ticket->why().empty() ? "the audio generator failed" : ticket->why();
-        return error_response(e, req.peer);
-    }
-    std::sort(chunks.begin(), chunks.end(), [](const gen::AudioChunk& a, const gen::AudioChunk& b) {
-        return a.window < b.window;
-    });
-    std::string pcm;
-    for (const gen::AudioChunk& c : chunks) append_pcm16(c.samples, &pcm);
     const double secs = (double)pcm.size() / 2.0 / (double)(info.channels * info.sample_rate);
     auto sec = [](int64_t a, int64_t b) { return a > 0 && b >= a ? (double)(b - a) * 1e-9 : 0.0; };
-    RAD_INFO("audio: %.1f s from %lld frames in %lld windows, %.1f s: queue and prompt %.1f s, "
-             "first audio %.1f s, frames %.1f s%s", secs, (long long)ticket->frames,
-             (long long)ticket->windows, sec(ticket->t_submit_ns, ticket->t_done_ns),
-             sec(ticket->t_submit_ns, ticket->t_prompt_ns),
-             sec(ticket->t_submit_ns, ticket->t_first_audio_ns),
-             sec(ticket->t_prompt_ns, ticket->t_frames_ns),
-             ticket->model_ended ? "" : " (the request's length)");
+    RAD_INFO("audio: %.1f s from %lld frames in %lld windows%s, %.1f s: first audio %.1f s%s",
+             secs, (long long)frames, (long long)windows,
+             pieces ? rad::fmt(" and %zu pieces", plan->pieces.size()).c_str() : "",
+             sec(t0, t_done), sec(t0, t_first),
+             model_ended ? "" : " (the request's length)");
     HttpResponse res;
     res.status = 200;
     if (fmt == "wav") {
@@ -533,11 +642,37 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     return res;
 }
 
-/* The piece as it is played: each window's samples once every earlier window has gone (the driver
- * may finish them out of order), as bytes or as `speech.audio.delta` events. */
-HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
-                                   const AudioGenInfo& info, int64_t n_tok, uint64_t seed,
-                                   bool sse, bool wav) {
+/* The next piece: its request as built at admission, or, when the plan holds the voice and the
+ * first piece has played, rebuilt to take that piece as its reference (as built at admission
+ * when that cannot be, the first piece too long a clip, say). */
+int Server::speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why) {
+    if (p.next >= p.pieces.size()) return 0;
+    const size_t i = p.next++;
+    std::unique_ptr<gen::AudioRequest> r = std::move(p.reqs[i]);
+    if (p.hold && i > 0 && !p.first.empty()) {
+        if (!p.ref) p.ref = std::make_unique<SpeechRef>(SpeechRef{ p.first, p.pieces[0] });
+        std::unique_ptr<gen::AudioRequest> h;
+        ApiError e;
+        if (speech_request(p.bodies[i], p.pieces[i], &h, &e, p.ref.get()) == 0) {
+            h->seed = r->seed;
+            r = std::move(h);
+        } else {
+            RAD_INFO("audio: piece %zu draws its own voice: %s", i + 1, e.message.c_str());
+        }
+    }
+    r->ticket = std::make_shared<gen::AudioTicket>();
+    *t = r->ticket;
+    p.n_tok += (int64_t)r->tokens.size();
+    const int s = deps_.audio->submit(std::move(r), why);
+    return s < 0 ? s : 1;
+}
+
+/* The pieces as they are played: each window's samples once every earlier window has gone (the
+ * driver may finish them out of order), a piece's after the one before it, as bytes or as
+ * `speech.audio.delta` events. */
+HttpResponse Server::stream_speech(std::shared_ptr<SpeechPlan> plan,
+                                   std::shared_ptr<gen::AudioTicket> ticket,
+                                   const AudioGenInfo& info, uint64_t seed, bool sse, bool wav) {
     HttpResponse res;
     if (sse) {
         init_sse_response(&res);
@@ -549,14 +684,18 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
     res.set_header("X-Audio-Channels", std::to_string(info.channels));
     res.set_header("X-Seed", std::to_string(seed));
     struct State {
+        std::shared_ptr<gen::AudioTicket> ticket;     /* the piece playing */
         std::map<int32_t, std::vector<float>> held;   /* windows ahead of the next one */
         int32_t next = 0;
+        size_t piece = 0;
+        int64_t frames = 0;
         bool header = false, finished = false, released = false;
     };
     auto st = std::make_shared<State>();
+    st->ticket = std::move(ticket);
     st->header = !wav || sse;
     const int64_t rate = info.sample_rate, channels = info.channels;
-    res.next = [this, ticket, st, sse, rate, channels, n_tok](std::string& chunk) -> bool {
+    res.next = [this, plan, st, sse, rate, channels](std::string& chunk) -> bool {
         if (st->finished) return false;
         chunk.clear();
         if (!st->header) {
@@ -565,12 +704,14 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
         }
         gen::AudioChunk c;
         bool to = false;
-        if (ticket->next(&c, 100, &to)) {
+        if (st->ticket->next(&c, 100, &to)) {
             st->held[c.window] = std::move(c.samples);
             std::string pcm;
             for (auto it = st->held.find(st->next); it != st->held.end();
                  it = st->held.find(st->next)) {
                 append_pcm16(it->second, &pcm);
+                if (plan->hold && st->piece == 0)
+                    plan->first.insert(plan->first.end(), it->second.begin(), it->second.end());
                 st->held.erase(it);
                 ++st->next;
             }
@@ -590,7 +731,7 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
         }
         if (to) {
             if (!stopping_.load()) return true;
-            ticket->cancel.store(true);
+            st->ticket->cancel.store(true);
             st->finished = true;
             if (!st->released) { st->released = true; release(1); }
             if (!sse) return !chunk.empty();
@@ -598,23 +739,43 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
                                      "the server is shutting down", "the audio generator failed");
             return true;
         }
+        /* The piece has ended: the next one, unless it failed or was the last. */
+        int status = st->ticket->status();
+        std::string why = st->ticket->why();
+        const bool played = st->next > 0;
+        st->frames += st->ticket->frames;
+        if (status >= 0 && played) {
+            std::string w;
+            const int s = speech_next(*plan, &st->ticket, &w);
+            if (s > 0) {
+                ++st->piece;
+                st->next = 0;
+                st->held.clear();
+                return true;
+            }
+            if (s < 0) { status = s; why = w; }
+        }
         st->finished = true;
         if (!st->released) { st->released = true; release(1); }
-        if (!sse) return !chunk.empty();
-        if (ticket->status() < 0 || st->next == 0) {
-            chunk += sse_error_event("speech.audio.error", ticket->status(), ticket->why(),
+        if (status < 0 || !played) {
+            if (plan->pieces.size() > 1)
+                RAD_WARN("audio: a streamed response ended at piece %zu of %zu: %s",
+                         st->piece + 1, plan->pieces.size(), why.c_str());
+            if (!sse) return !chunk.empty();
+            chunk += sse_error_event("speech.audio.error", status < 0 ? status : RAD_E_INVAL, why,
                                      "the audio generator failed");
-        } else {
-            json ev;
-            ev["type"] = "speech.audio.done";
-            ev["usage"] = json{ { "input_tokens", n_tok }, { "output_tokens", ticket->frames },
-                                { "total_tokens", n_tok + ticket->frames } };
-            chunk += sse_typed_event(ev);
+            return true;
         }
+        if (!sse) return !chunk.empty();
+        json ev;
+        ev["type"] = "speech.audio.done";
+        ev["usage"] = json{ { "input_tokens", plan->n_tok }, { "output_tokens", st->frames },
+                            { "total_tokens", plan->n_tok + st->frames } };
+        chunk += sse_typed_event(ev);
         return true;
     };
-    res.on_close = [this, ticket, st](bool ok) {
-        if (!ok || !st->finished) ticket->cancel.store(true);
+    res.on_close = [this, st](bool ok) {
+        if (!ok || !st->finished) st->ticket->cancel.store(true);
         if (!st->released) { st->released = true; release(1); }
     };
     metrics_.observe_http(200);

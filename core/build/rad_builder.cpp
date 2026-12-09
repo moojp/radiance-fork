@@ -1725,6 +1725,11 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     /* References: a template with both of its slots, an item with one transcript before its one
      * clip, and the clips' geometry. Two branches may repeat the same reference prompt at
      * guidance 1; reference CFG would need a separate unconditional frame map and is refused. */
+    if (d->split_words < 0 || d->split_words > 4096) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': split_words %d: 0 (the input whole) or the "
+                         "most words a piece, at most 4096", nm, (int)d->split_words);
+        return RAD_E_INVAL;
+    }
     if (d->tmpl_ref) {
         const char* au = d->ref_item ? std::strstr(d->ref_item, "{audio}") : nullptr;
         const char* tx = d->ref_item ? std::strstr(d->ref_item, "{text}") : nullptr;

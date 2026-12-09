@@ -554,6 +554,134 @@ TEST(an_event_stream_carries_the_samples_then_the_usage) {
 /* A refusal at submit is a 400 (the request can never run) or a 503; a failure while running is a
  * 400 or a 500 with the generator's reason, and on an event stream a speech.audio.error of the
  * same type. */
+/* ================================================================== a long input in pieces */
+
+/* A model that reads a passage a few clauses at a time has its input cut at its clauses and packed
+ * into pieces of at most its words: one generation each, in order, the audio one response whole
+ * or streamed either way, the seed the response's for the first piece and one more for each after,
+ * the usage the pieces' together. */
+TEST(a_long_input_is_spoken_in_pieces_of_the_models_size) {
+    Speech s;
+    s.gen.inf.split_words = 3;
+    const std::string pcm = expected_pcm(s.gen);
+    const std::string three = pcm + pcm + pcm;
+    const json b = Speech::body({ { "input", "one two three, four five six, seven." }, { "seed", 7 } });
+    HttpResponse r = s.post(b);
+    CHECK_EQ(r.status, 200);
+    REQUIRE(s.gen.n_got() == 3);
+    CHECK_EQ(s.gen.prompt_of(0), std::string("<s>pop|one two three,"));
+    CHECK_EQ(s.gen.prompt_of(1), std::string("<s>pop|four five six,"));
+    CHECK_EQ(s.gen.prompt_of(2), std::string("<s>pop|seven."));
+    for (size_t i = 0; i < 3; ++i) CHECK_EQ(s.gen.got[i]->seed, (uint64_t)(7 + i));
+    CHECK_EQ(header(r, "X-Seed"), std::string("7"));
+    REQUIRE(r.body.size() == 44 + three.size());
+    CHECK(r.body.substr(44) == three);
+
+    json raw = b;
+    raw["stream_format"] = "audio";
+    raw["response_format"] = "pcm";
+    HttpResponse rs = s.post(raw);
+    CHECK_EQ(rs.status, 200);
+    CHECK(drain(rs) == three);
+    CHECK_EQ(s.gen.n_got(), (size_t)6);
+
+    json ev = b;
+    ev["stream"] = true;
+    ev["max_new_tokens"] = 30;
+    const std::vector<json> es = sse_events(drain(*std::make_unique<HttpResponse>(s.post(ev))));
+    REQUIRE(es.size() >= 2);
+    std::string got;
+    for (size_t i = 0; i + 1 < es.size(); ++i) {
+        std::vector<uint8_t> a;
+        CHECK(base64_decode(es[i].value("audio", ""), &a));
+        got.append(a.begin(), a.end());
+    }
+    CHECK(got == three);
+    CHECK_EQ(es.back().value("type", ""), std::string("speech.audio.done"));
+    const int in = (int)(std::strlen("<s>pop|one two three,") + std::strlen("<s>pop|four five six,") +
+                         std::strlen("<s>pop|seven."));
+    CHECK_EQ(es.back()["usage"].value("input_tokens", 0), in);
+    CHECK_EQ(es.back()["usage"].value("output_tokens", 0), 90);
+    CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+}
+
+/* split_granularity chooses for the request: none keeps the input whole, sentence cuts only at
+ * sentences, clause at clauses (on a model that declares no size, each clause a piece of its own);
+ * anything else is refused. An input that makes one piece is the request as it always was. */
+TEST(a_request_chooses_how_its_input_is_cut) {
+    Speech s;
+    s.gen.inf.split_words = 3;
+    const std::string text = "one two three, four five six. seven.";
+    CHECK_EQ(s.post(Speech::body({ { "input", text }, { "split_granularity", "none" } })).status, 200);
+    REQUIRE(s.gen.n_got() == 1);
+    CHECK_EQ(s.gen.prompt_of(0), "<s>pop|" + text);
+    CHECK_EQ(s.post(Speech::body({ { "input", text }, { "split_granularity", "sentence" } })).status, 200);
+    REQUIRE(s.gen.n_got() == 3);
+    CHECK_EQ(s.gen.prompt_of(1), std::string("<s>pop|one two three, four five six."));
+    CHECK_EQ(s.gen.prompt_of(2), std::string("<s>pop|seven."));
+    CHECK_EQ(s.refused(Speech::body({ { "split_granularity", "word" } })), std::string("split_granularity"));
+    CHECK_EQ(s.post(Speech::body({ { "input", "short one." } })).status, 200);
+    CHECK_EQ(s.gen.n_got(), (size_t)4);
+    CHECK_EQ(s.gen.prompt_of(3), std::string("<s>pop|short one."));
+
+    Speech plain;
+    CHECK_EQ(plain.post(Speech::body({ { "input", text } })).status, 200);
+    CHECK_EQ(plain.gen.n_got(), (size_t)1);
+    CHECK_EQ(plain.post(Speech::body({ { "input", "a, b." }, { "split_granularity", "clause" } })).status, 200);
+    REQUIRE(plain.gen.n_got() == 3);
+    CHECK_EQ(plain.gen.prompt_of(1), std::string("<s>pop|a,"));
+    CHECK_EQ(plain.gen.prompt_of(2), std::string("<s>pop|b."));
+}
+
+/* A voice the instructions describe is held across the pieces of a model with directed references:
+ * each piece after the first takes the first piece's samples and text as its one reference. With
+ * no instructions, or references of the request's own, every piece is drawn as before. */
+TEST(a_described_voice_is_held_by_the_first_piece_as_reference) {
+    Speech s;
+    auto& info = s.gen.inf;
+    info.split_words = 3;
+    info.channels = 1;
+    info.tmpl_plain = "<s>{input}";
+    info.tmpl_ref = "<s>R{references}|{input}";
+    info.tmpl_ref_instruct = "<s>I{instructions}R{references}|{input}";
+    info.ref_item = "[{text}]{audio}.";
+    info.ref_rate = 8000;
+    info.ref_hop = 4;
+    info.ref_max_samples = 4000;
+    info.ref_max = 1;
+    info.branches = 1;
+    info.default_steps = 0;
+    CHECK_EQ(s.post(Speech::body({ { "input", "one two three, four five." } })).status, 200);
+    REQUIRE(s.gen.n_got() == 2);
+    CHECK(s.gen.got[0]->ref_audio.empty());
+    const gen::AudioRequest& q = *s.gen.got[1];
+    const size_t first = s.gen.order.size() * (size_t)s.gen.per_window;  /* 18 samples, 20 padded */
+    CHECK_EQ(q.ref_audio.size(), (first + 3) / 4 * 4);
+    REQUIRE(q.ref_len.size() == 1);
+    CHECK_EQ((size_t)q.ref_len[0], first);
+    /* The first piece's samples in window order. */
+    CHECK_EQ(q.ref_audio[0], FakeAudioGen::sample(0, 0));
+    CHECK_EQ(q.ref_audio[(size_t)s.gen.per_window], FakeAudioGen::sample(1, 0));
+    const std::string p = s.gen.prompt_of(1);
+    CHECK(p.rfind("<s>Ipop", 0) == 0);
+    CHECK(p.find("[one two three,]") != std::string::npos);
+    CHECK(p.find("|four five.") != std::string::npos);
+
+    /* Streamed, the same. */
+    CHECK_EQ(drain(*std::make_unique<HttpResponse>(s.post(Speech::body(
+                 { { "input", "one two three, four five." }, { "stream_format", "audio" } })))).size() > 0,
+             true);
+    REQUIRE(s.gen.n_got() == 4);
+    CHECK_EQ(s.gen.got[3]->ref_audio.size(), q.ref_audio.size());
+
+    /* No instructions: nothing to hold. */
+    json b = { { "input", "one two three, four five." } };
+    CHECK_EQ(s.post(b).status, 200);
+    REQUIRE(s.gen.n_got() == 6);
+    CHECK(s.gen.got[5]->ref_audio.empty());
+    CHECK_EQ(s.gen.prompt_of(5), std::string("<s>four five."));
+}
+
 TEST(a_generators_failure_is_a_400_or_a_500_streamed_or_not) {
     Speech s;
     s.gen.submit_status = RAD_E_INVAL;

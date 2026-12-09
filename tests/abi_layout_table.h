@@ -264,6 +264,7 @@
 { "RadAudioGenDecl", "neg_tmpl_ref", 288, 8 },
 { "RadAudioGenDecl", "voc_lookahead", 296, 8 },
 { "RadAudioGenDecl", "ref_pad_left", 304, 4 },
+{ "RadAudioGenDecl", "split_words", 308, 4 },
 { "RadControlVector", "", 0, 392 },
 { "RadControlVector", "dir", 0, 8 },
 { "RadControlVector", "scales", 8, 8 },

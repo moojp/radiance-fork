@@ -1115,6 +1115,7 @@ int Engine::run_server() {
         in.ref_max_samples = ad.ref_max_samples;
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
+        in.split_words = ad.split_words;
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;

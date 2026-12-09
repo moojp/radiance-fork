@@ -735,6 +735,8 @@ struct AudioGenInfo {
     int64_t ref_rate = 0, ref_hop = 0, ref_max_samples = 0;
     int32_t ref_max = 0;
     bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
+    /* RadAudioGenDecl::split_words: the most words a piece of a long input, 0 for none. */
+    int64_t split_words = 0;
 };
 
 class IAudioGen {

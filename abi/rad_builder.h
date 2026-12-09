@@ -1542,6 +1542,14 @@ typedef struct RadAudioGenDecl {
      * last frame (a model that pads its prompt audio at the front). Either way each clip's own
      * length is RadAudioGenBatch::ref_len_h. */
     int32_t     ref_pad_left;
+    /* The server's cut of a long input (POST /v1/audio/speech), for a model that reads a passage
+     * best a few clauses at a time and ends one read whole too soon: N > 0 cuts the input at its
+     * clauses and packs them in order into pieces of at most N words (a CJK, kana or Hangul
+     * character counting as one; a longer clause is a piece of its own, never cut), each piece its
+     * own generation, the audio one response. 0: the input is one piece. A request may choose
+     * with `split_granularity`. With `tmpl_ref_instruct`, a voice the instructions describe is held
+     * across pieces: each after the first takes the first piece and its text as its reference. */
+    int32_t     split_words;
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);

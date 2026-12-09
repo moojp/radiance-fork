@@ -318,6 +318,12 @@ curl -s localhost:8000/v1/audio/transcriptions \
   -F model=qwen3-asr -F file=@speech.wav
 ```
 
+A model that reads a passage best a few clauses at a time (Ming-3.0-TTS) declares a piece size: a
+longer `input` is cut at its clauses into pieces of at most that many words (a CJK character counts
+as one), each generated in turn and returned or streamed as one response; a voice described by
+`instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
+`"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
+
 **Live concurrency tuning:**
 ```sh
 # Global cap (0 = unlimited)

@@ -40,6 +40,16 @@
 namespace rad {
 namespace server {
 
+/* A speech response's pieces (audio_gen.cpp): a long input cut where the model asks, each piece
+ * its own generation, one after the other. */
+struct SpeechPlan;
+/* A clip to use as a request's reference without decoding a file: samples mono at the model's
+ * reference rate, and what they say. */
+struct SpeechRef {
+    std::vector<float> samples;
+    std::string        text;
+};
+
 struct Deps {
     IScheduler*       sched   = nullptr;   /* required */
     /* Counts the jobs running with no open request (a video, an async shape), which the holder of
@@ -445,11 +455,17 @@ private:
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
     /* The audio a speech request describes, `text` its input, as the generator's request; -1 with
-     * `err` naming the field. Shared by the route and the realtime session. */
+     * `err` naming the field. Shared by the route and the realtime session. `held`, for a request
+     * without references of its own: the clip it takes as its one reference. */
     int speech_request(const json& body, const std::string& text,
-                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err);
-    HttpResponse stream_speech(std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
-                               int64_t n_tok, uint64_t seed, bool sse, bool wav);
+                       std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
+                       const SpeechRef* held = nullptr);
+    /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
+     * generator's refusal (< 0, with *why). */
+    int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
+    HttpResponse stream_speech(std::shared_ptr<SpeechPlan> plan,
+                               std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
+                               uint64_t seed, bool sse, bool wav);
 
     /* ------------------------------------------------------------------ videos.cpp
      * OpenAI's video jobs: created by POST, made in the background, polled and downloaded. */
