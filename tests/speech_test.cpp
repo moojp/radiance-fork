@@ -365,12 +365,16 @@ TEST(a_template_takes_the_voice_and_the_language_where_its_slots_are) {
 }
 
 /* {ref_text} and {ref_audio}: each reference's transcript a segment of its own where the one
- * stands, every clip's frames (rows of token 0, numbered in order) where the other does. */
+ * stands, every clip's frames (rows of token 0, numbered in order) where the other does.
+ * Reference transcripts parse special tokens only when input_special is set, and one-branch
+ * models may declare tmpl_ref_instruct without neg_tmpl_ref. */
 TEST(a_cloning_template_may_put_the_transcripts_and_the_clips_apart) {
     if (!mm::decoder_available()) SKIP("audio decoder unavailable");
     Speech s;
+    s.f->tok.fim = true;
     s.gen.inf.tmpl_plain = "<s>{input}";
     s.gen.inf.tmpl_ref = "<s>{ref_text}{input}<a>{ref_audio}";
+    s.gen.inf.tmpl_ref_instruct = "<s>{ref_text}{input}<i_>{instructions}<a>{ref_audio}";
     s.gen.inf.ref_rate = 8000;
     s.gen.inf.ref_hop = 4;
     s.gen.inf.ref_max_samples = 16;
@@ -381,12 +385,12 @@ TEST(a_cloning_template_may_put_the_transcripts_and_the_clips_apart) {
     const std::string w2 = wav_of({ -16384, 16384 }, 8000);
     const std::string b1 = base64_encode((const uint8_t*)w1.data(), w1.size());
     const std::string b2 = base64_encode((const uint8_t*)w2.data(), w2.size());
-    json refs = json::array({ json{ { "audio", b1 }, { "text", "one" } },
+    json refs = json::array({ json{ { "audio", b1 }, { "text", "<PRE>" } },
                               json{ { "audio", b2 }, { "text", "two" } } });
     CHECK_EQ(s.post({ { "input", "hi" }, { "references", refs } }).status, 200);
     const gen::AudioRequest& q = s.last();
     std::vector<int32_t> want_tok, want_frame;
-    for (unsigned char c : std::string("<s>onetwohi<a>")) {
+    for (unsigned char c : std::string("<s><PRE>twohi<a>")) {
         want_tok.push_back(c);
         want_frame.push_back(-1);
     }
@@ -396,6 +400,22 @@ TEST(a_cloning_template_may_put_the_transcripts_and_the_clips_apart) {
     }
     CHECK(q.tokens == want_tok);
     CHECK(q.ref_frame == want_frame);
+
+    CHECK_EQ(s.post({ { "input", "hi" }, { "instructions", "calm" }, { "references", refs } }).status,
+             200);
+    const gen::AudioRequest& qd = s.last();
+    std::vector<int32_t> want_dir, want_dir_frame;
+    for (unsigned char c : std::string("<s><PRE>twohi<i_>calm<a>")) {
+        want_dir.push_back(c);
+        want_dir_frame.push_back(-1);
+    }
+    for (int32_t f = 0; f < 3; ++f) {
+        want_dir.push_back(0);
+        want_dir_frame.push_back(f);
+    }
+    CHECK(qd.tokens == want_dir);
+    CHECK(qd.ref_frame == want_dir_frame);
+    CHECK(qd.neg_tokens.empty());
 }
 
 /* ================================================================== the response */

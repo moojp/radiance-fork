@@ -1761,12 +1761,34 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         }
     }
     if (d->tmpl_ref_instruct || d->neg_tmpl_ref) {
-        if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref || d->branches == 1 ||
-            !has_once(d->tmpl_ref_instruct, "{references}") ||
-            !has_once(d->tmpl_ref_instruct, "{input}") ||
-            !has_once(d->tmpl_ref_instruct, "{instructions}") ||
-            !has_once(d->neg_tmpl_ref, "{references}") || !has_once(d->neg_tmpl_ref, "{input}") ||
-            std::strstr(d->neg_tmpl_ref, "{instructions}")) {
+        const auto slots_match = [&](const char* tmpl) {
+            if (!tmpl) return false;
+            if (d->ref_item)
+                return has_once(tmpl, "{references}") && !std::strstr(tmpl, "{ref_text}") &&
+                       !std::strstr(tmpl, "{ref_audio}");
+            const char* rt = std::strstr(tmpl, "{ref_text}");
+            const char* ra = std::strstr(tmpl, "{ref_audio}");
+            return !std::strstr(tmpl, "{references}") && has_once(tmpl, "{ref_text}") &&
+                   has_once(tmpl, "{ref_audio}") && rt < ra;
+        };
+        if (d->branches == 1) {
+            if (!d->tmpl_ref || !d->tmpl_ref_instruct || d->neg_tmpl_ref ||
+                !slots_match(d->tmpl_ref_instruct) ||
+                !has_once(d->tmpl_ref_instruct, "{input}") ||
+                !has_once(d->tmpl_ref_instruct, "{instructions}")) {
+                err(RAD_E_INVAL, "declare_audio_generator '%s': one-branch reference direction "
+                                 "needs tmpl_ref and tmpl_ref_instruct with matching reference "
+                                 "slots, {input} and {instructions} once each, and no neg_tmpl_ref",
+                    nm);
+                return RAD_E_INVAL;
+            }
+        } else if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref ||
+                   !has_once(d->tmpl_ref_instruct, "{references}") ||
+                   !has_once(d->tmpl_ref_instruct, "{input}") ||
+                   !has_once(d->tmpl_ref_instruct, "{instructions}") ||
+                   !has_once(d->neg_tmpl_ref, "{references}") ||
+                   !has_once(d->neg_tmpl_ref, "{input}") ||
+                   std::strstr(d->neg_tmpl_ref, "{instructions}")) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': reference direction needs paired "
                              "conditional/reference-only templates with one references/input "
                              "slot each and instructions only in the conditional template", nm);

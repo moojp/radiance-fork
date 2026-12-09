@@ -353,10 +353,10 @@ int Server::speech_request(const json& body, const std::string& text,
             case kRefs:
                 for (size_t i = 0; i < refs.size(); ++i) render_ref(i, ids_out, frame_map, frame0);
                 break;
-            /* A transcript apart from its clip: its own segment, with the speaker tags prepare()
-             * allows; the clips' frames, a row each, where {ref_audio} stands. */
+            /* A transcript apart from its clip: its own segment, keeping special tokens only when
+             * input_special allows them (matching {input}); the clips' frames sit at {ref_audio}. */
             case kRefText:
-                for (const Ref& ref : refs) encode(ref.text, true, ids_out);
+                for (const Ref& ref : refs) encode(ref.text, info.input_special, ids_out);
                 break;
             case kRefAudio:
                 if (!frame_map) break;
@@ -378,7 +378,7 @@ int Server::speech_request(const json& body, const std::string& text,
         if (frame_map) frame_map->resize(ids_out->size(), -1);
     };
     render(tmpl, &r->tokens, refs.empty() ? nullptr : &r->ref_frame);
-    if (ref_direction)
+    if (ref_direction && !info.neg_tmpl_ref.empty())
         render(info.neg_tmpl_ref, &r->neg_tokens, &r->neg_ref_frame);
     else if (!info.neg_tmpl.empty()) render(info.neg_tmpl, &r->neg_tokens, nullptr);
     const size_t n_prompt = std::max(r->tokens.size(), r->neg_tokens.size());

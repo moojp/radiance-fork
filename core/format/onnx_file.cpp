@@ -284,6 +284,10 @@ int OnnxFile::parse(std::string* why) {
             }
             n *= (uint64_t)d;
         }
+        if (n > UINT64_MAX / size) {
+            *why = what + " has a bad shape";
+            return RAD_E_FORMAT;
+        }
         o.shape = t.dims;
         o.bytes = n * size;
         if (t.raw.p) {

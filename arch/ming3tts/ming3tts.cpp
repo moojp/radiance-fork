@@ -104,6 +104,10 @@ static const std::string kDesign = std::string(kHead) +
 static const std::string kClone = std::string(kHead) +
     "  speaker_1:<|vision_start|><|vision_pad|><|vision_end|>\n Text input:\n{ref_text}{input}"
     "<|im_end|>\n<|im_start|>assistant\n<audio>{ref_audio}";
+/* Directed cloning: reference clip + transcript plus an instruction caption. */
+static const std::string kCloneInstruct = std::string(kHead) +
+    "  speaker_1:<|vision_start|><|vision_pad|><|vision_end|>\n Text input:\n{ref_text}{input}"
+    "<|im_end|>\n<|im_start|>assistant\n{instructions}<|im_end|><audio>{ref_audio}";
 
 enum : int { kGrpLm = 0, kGrpDit = 100, kGrpAgg = 200, kGrpHead = 300, kGrpVoc = 400,
              kGrpEnc = 500, kGrpCam = 600 };
@@ -1532,6 +1536,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.voc_lookahead = 1;
         if (m.clone) {
             d.tmpl_ref = kClone.c_str();
+            d.tmpl_ref_instruct = kCloneInstruct.c_str();
             d.ref_rate = kSampleRate;
             d.ref_hop = kSamplesPerLatent;
             d.ref_max_samples = kRefSamples;

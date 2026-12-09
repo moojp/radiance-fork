@@ -1524,10 +1524,11 @@ typedef struct RadAudioGenDecl {
     int64_t     ref_hop;
     int64_t     ref_max_samples;
     int32_t     ref_max;
-    /* ABI 40: reference-plus-instructions uses tmpl_ref_instruct ({references},
-     * {instructions}, {input} once each). Its guidance baseline is neg_tmpl_ref
-     * ({references}, {input}, no instructions). Both branches retain the same clips;
-     * their text lengths and reference-frame maps may differ. NULL: direction refused. */
+    /* ABI 40: reference-plus-instructions uses tmpl_ref_instruct (the model's reference slot(s),
+     * {instructions}, {input} once each). For two branches its guidance baseline is neg_tmpl_ref
+     * ({references}, {input}, no instructions); one-branch models leave neg_tmpl_ref NULL. Both
+     * branches retain the same clips; their text lengths and reference-frame maps may differ.
+     * NULL: direction refused. */
     const char* tmpl_ref_instruct;
     const char* neg_tmpl_ref;
 
