@@ -1157,6 +1157,8 @@ extern "C" int v20_rad_layout_i8_rowmajor(const RadParam* p, int n_p, int operan
     if (operand != IL_B && operand != IL_BSCALE) return RAD_E_UNSUPPORTED;
 
     const char* dt = v20_pgets(p, n_p, "dtype");
+    if (dt && dt[0] != '\0' && std::strcmp(dt, "i8a8") != 0 && std::strcmp(dt, "i8a8h") != 0)
+        return RAD_E_DTYPE;
     const bool rot = dt && std::strcmp(dt, "i8a8h") == 0;
     const char* want_tr = rot ? "fwht128" : "";
     if (!rad_enc_is(enc, "affine") || std::strncmp(enc->transform, want_tr, RAD_ENC_STR) != 0)

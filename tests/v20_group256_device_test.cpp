@@ -725,6 +725,21 @@ void test_gemm_i8a8_iq8r(const KernelPlugin& v20, const KernelPlugin& ref) {
         {  1,   64,  512, 128, false, RAD_BF16, false, true,  0, 0, "gemm_g128_m1_s1_nonreg" },
         {  8,   64,  512, 128, false, RAD_BF16, false, true,  0, 0, "gemm_g128_m8_s1_nonreg" },
         { 20,   64,  512, 128, true,  RAD_BF16, false, true,  0, 0, "gemm_g128_m20_iq8r_nonreg" },
+        /* Optimized dispatch branch coverage (NR=2 large-N, KW4 KC128 TN=16, KW4 TN=32,
+         * TM=32/64 B_NT, and TM=64 L2-swizzled multi-group M with partial swizzle tail). */
+        {  1, 1041, 1280, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m1_nr2_n1041" },
+        {  6, 1041, 1280, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m6_kc128_tn16" },
+        {  6, 1041, 1280, 256, true,  RAD_F16,  true,  false, 4, 4, "gemm_iq8r_g256_m6_kc128_unaligned" },
+        { 12, 1041, 1280, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m12_kw4_tn32" },
+        { 12, 1041, 1280, 256, true,  RAD_F32,  false, true,  4, 0, "gemm_iq8r_g256_m12_kw4_tn32_aal4" },
+        { 48,  135, 1024, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m48_tm64_nt" },
+        {540,  195,  512, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m540_swz_tail" },
+        {  6, 1040,  640, 128, false, RAD_BF16, false, true,  0, 0, "gemm_g128_m6_kc128_tn16_nonreg" },
+        { 12, 1040,  640, 128, true,  RAD_BF16, false, true,  0, 0, "gemm_g128_m12_kw4_tn32_nonreg" },
+        {540,  192,  384, 128, true,  RAD_BF16, false, true,  0, 0, "gemm_g128_m540_swz_tail_nonreg" },
+        {  2, 1041, 1280, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m2_nr2_n1041" },
+        {  4, 1041, 1280, 256, true,  RAD_F16,  false, true,  0, 0, "gemm_iq8r_g256_m4_nr2_n1041" },
+        { 12, 1041,  512, 256, true,  RAD_BF16, false, true,  0, 0, "gemm_iq8r_g256_m12_kw4_tn32_g2" },
     };
 
     for (const auto& c : cases) {
@@ -932,6 +947,44 @@ void test_gemm_i8a8_iq8r(const KernelPlugin& v20, const KernelPlugin& ref) {
             return;
         }
         hipcheck(hipDeviceSynchronize(), "gemm_neg_corrupt_magic_sync");
+        /* M > 65535 * 64 must return RAD_E_SHAPE (gfx906 gridDim.y <= 65535 guard). */
+        {
+            const int64_t bigM = 65535LL * 64LL + 1LL;
+            RadTensor tb[5] = {
+                tens(dA.p, RAD_I8, {bigM, 256}),
+                tens(dAS.p, RAD_F32, {bigM, 1}),
+                tens(dB.p, RAD_I8, {16, 256}),
+                tens(dBS_bad.p, RAD_BF16, {16, 1}),
+                tens(dY.p, RAD_BF16, {bigM, 16})
+            };
+            const RadParam pb[] = { RAD_INT("M", bigM), RAD_INT("N", 16), RAD_INT("K", 256),
+                                    RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") };
+            RadArgs ab{}; ab.t = tb; ab.n_t = 5; ab.p = pb; ab.n_p = 5;
+            if (kv256->launch(&ab, nullptr) != RAD_E_SHAPE) {
+                fail_msg("gemm_neg_big_m_grid_y", "expected RAD_E_SHAPE");
+                return;
+            }
+        }
+        /* Leading dimension > INT32_MAX must return RAD_E_STRIDE (no 32-bit int truncation). */
+        {
+            const int64_t bigLd = 0x80000000LL;
+            RadTensor tA_bad = tens(dA.p, RAD_I8, {2, 256});
+            tA_bad.stride[0] = bigLd; tA_bad.stride[1] = 1;
+            RadTensor tb[5] = {
+                tA_bad,
+                tens(dAS.p, RAD_F32, {2, 1}),
+                tens(dB.p, RAD_I8, {16, 256}),
+                tens(dBS_bad.p, RAD_BF16, {16, 1}),
+                tens(dY.p, RAD_BF16, {2, 16})
+            };
+            const RadParam pb[] = { RAD_INT("M", 2), RAD_INT("N", 16), RAD_INT("K", 256),
+                                    RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") };
+            RadArgs ab{}; ab.t = tb; ab.n_t = 5; ab.p = pb; ab.n_p = 5;
+            if (kv256->launch(&ab, nullptr) != RAD_E_STRIDE) {
+                fail_msg("gemm_neg_big_ld_trunc", "expected RAD_E_STRIDE");
+                return;
+            }
+        }
         pass_msg("gemm_neg_guards_and_corrupt_header_safe");
     }
 
