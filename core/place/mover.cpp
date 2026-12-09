@@ -192,7 +192,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
 
     /* Spare pinned host pool bytes past what every class initially holds become free slots on
      * movable classes, so initial-VRAM donors can demote under active loans without starving the
-     * pool or bouncing off donor_slot. */
+     * pool or bouncing off donor_slot. The file tier's staging reserve (slots, windows, dummy
+     * region) is charged against the host budget by the planner and reserved below, after the
+     * pools; it is not spare, however much of the pool the classes do not initially hold. */
     int64_t spare_host = 0;
     if (budget_ && plan.dynamic) {
         int64_t planned_pool = 0;
@@ -200,7 +202,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             if (n_pool[c] > 0)
                 planned_pool += align_up(n_pool[c] * plan.classes[c].stride, RAD_ALIGN_UNIT);
         spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
-                                              RAD_ALIGN_UNIT);
+                                              plan.file_stage_reserve - RAD_ALIGN_UNIT);
     }
 
     /* ---- allocate ------------------------------------------------------------------------- */
