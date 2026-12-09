@@ -1475,6 +1475,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.voc_chunk = m.vc;
         d.voc_context = 0;
         d.voc_lookahead = 1;
+        /* Upstream's synthesize() reads a passage in fragments of ~24 words (split_text,
+         * max_length 24); read whole, the stop head ends most long ones early. */
+        d.split_words = 24;
         if (m.clone) {
             d.tmpl_ref = kClone.c_str();
             d.tmpl_ref_instruct = kCloneInstruct.c_str();
