@@ -304,8 +304,9 @@ std::string weight_class_key(const std::string& name) {
  * host-only op, so the unit's other members are normally that op's scales and constants. A plugin
  * that groups a host-only weight with a device one collapses the group onto the host, and gets a
  * warning. */
-void Planner::pin_mapped(const Program& prog, Plan* p) {
+int Planner::pin_mapped(const Program& prog, Plan* p) {
     const TablePlacement ng = in_.config->ngram_resolved;
+    int rc = RAD_OK;
     for (MoveUnit& mu : p->units) {
         /* `stored`: every weight is in the container exactly as its kernel reads it. */
         bool host_only = false, stored = true;
@@ -335,9 +336,11 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
         } else {
             mu.site = Site::Host;
             mu.reason = "--ngram-placement disk: the host gather reads it from the container";
-            if (!host_kernel(mu))
+            if (!host_kernel(mu)) {
                 note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
                                   "and none was loaded");
+                rc = RAD_E_UNSUPPORTED;
+            }
         }
         /* --ngram-placement ram: the load phase copies the table out of the mapping into locked
          * memory (host gather) or pinned memory (device gather). Pools still see the mapped tier;
@@ -349,12 +352,15 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
         }
         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
          * or copied out of, the mapping; a load-time relayout or a shard cannot (spec §5.1). */
-        if (!in_.container)
+        if (!in_.container) {
             note_unfit(p, mu, "it must be read from a container's mapping, and a checkpoint served "
                               "directly has none; convert it to a container");
-        else if (!stored)
+            rc = RAD_E_UNSUPPORTED;
+        } else if (!stored) {
             note_unfit(p, mu, "it must be read from the container's mapping, and its stored form "
                               "is not the container's (a relayout, a dtype conversion or a shard)");
+            rc = RAD_E_UNSUPPORTED;
+        }
         if (host_only)
             for (rad_weight w : mu.weights)
                 if (w < device_ok_.size() && device_ok_[w])
@@ -362,6 +368,7 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
                              "read, so the whole group stays in the container's mapping",
                              prog.weights[w].name.c_str());
     }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ units */
@@ -723,6 +730,9 @@ int Planner::assign_expert_tiered(Plan* p) {
      * spare count is an upper bound for the second. */
     HostFall fall{host_spent, p->host_budget, ssd_};
     int rc = RAD_OK;
+    /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
+     * dense layer_offload fallback); each fill pass resets only its own entries. */
+    const std::vector<Plan::Unfit> unfit_before = p->unfit;
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging
@@ -742,7 +752,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.reason = "fits in vram";
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
-        p->unfit.clear();
+        p->unfit = unfit_before;
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
@@ -903,12 +913,13 @@ void Planner::note_unfit(Plan* p, const MoveUnit& mu, const char* why) const {
  * cannot read VRAM and a device kernel cannot read pageable memory. A disagreement collapses to
  * the device side, staged, since staging works from every tier. The repair is logged; it usually
  * means a plugin put a per-layer weight in a model-level group. */
-void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
+int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
     /* On the host backend the weights pool is host memory and every op runs its host kernel, which
      * reads the pool and the container's mapping alike: an op reading a mapped weight beside a
      * converted one in the pool (hc_read's norm gain and its joined E4M3 mixing matrices) has no
      * disagreement to repair. */
-    if (in_.host_backend) return;
+    if (in_.host_backend) return RAD_OK;
+    int rc = RAD_OK;
     for (const OpInfo& o : prog.ops) {
         bool any_host = false, any_dev = false;
         for (rad_weight w : o.weights) {
@@ -933,6 +944,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
                                        o.op.c_str()));
                 RAD_ERR("placement: op '%s' mixes a mapped weight with a device one. The mapped "
                         "weight has no device kernel to be staged for.", o.op.c_str());
+                rc = RAD_E_UNSUPPORTED;
                 continue;
             }
             mu.site = Site::DeviceStaged;
@@ -943,6 +955,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
                      "%d demoted to staged", o.op.c_str(), (int)mu.layer);
         }
     }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ prefetch */
@@ -1264,7 +1277,7 @@ int Planner::plan(Plan* out) {
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
-    pin_mapped(prog, out);
+    const int mrc = pin_mapped(prog, out);
     build_classes(out);
 
     /* After build_classes: a unit's slot_bytes is its class's stride, and the pins below charge
@@ -1308,12 +1321,13 @@ int Planner::plan(Plan* out) {
     }
 
     int rc = assign(out);
-    enforce_op_site_agreement(prog, out);
+    const int arc = enforce_op_site_agreement(prog, out);
+    if (rc >= 0) rc = arc;
     schedule_prefetch(out);
     /* After the strategy: it has put the hot set in VRAM, and pinning marks those resident. */
     pin_hot(cfg, out);
     finish(prog, out);
-    return hrc < 0 ? hrc : rc;
+    return mrc < 0 ? mrc : (hrc < 0 ? hrc : rc);
 }
 
 int Planner::assign(Plan* p) {

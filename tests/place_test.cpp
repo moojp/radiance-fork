@@ -3537,7 +3537,8 @@ TEST(a_mapped_unit_that_cannot_be_read_in_place_is_counted_once) {
     cfg.vram_weights_mib = 8;
     Plan plan;
     PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
-    (void)Planner(in).plan(&plan);
+    CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+    CHECK(!plan.fits());
     CHECK(plan.weight[a].tier == Tier::Mapped);
     REQUIRE_EQ(plan.unfit.size(), (size_t)1);
     CHECK_EQ(plan.unfit[0].count, 1ll);
@@ -5841,6 +5842,60 @@ TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
     std::vector<Swap> sw2;
     CHECK_OK(t.h.step(&sw2));
     CHECK_EQ(sw2.size(), (size_t)0);
+}
+
+TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
+    /* A widened host-only weight pinned to Tier::Mapped cannot be read in place from the container.
+     * Even under expert_tiered (whose two-pass fill resets its own spill misfits), pin_mapped's
+     * unfit entry must be preserved and Planner::plan() must fail with RAD_E_UNSUPPORTED rather
+     * than returning RAD_OK and failing later in the loader. */
+    {
+        Fixture f;
+        const rad_weight hc_norm = f.weight("blk.0.ffn_hc_norm.weight", 1 * MiB,
+                                            RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.prog.weights[hc_norm].widen = true;
+        f.host_op("hc_write_read", { hc_norm });
+        for (int e = 0; e < 4; ++e) {
+            const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 2 * MiB,
+                                           RAD_ACCESS_CONDITIONAL, 0, e);
+            f.op("moe", { ew }, /*host_kernel=*/false);
+        }
+
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 16;
+        cfg.host_pool_mib = 16;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(plan.weight[hc_norm].tier == Tier::Mapped);
+        REQUIRE_EQ(plan.unfit.size(), (size_t)1);
+        CHECK(has(plan.unfit[0].what, "blk.*.ffn_hc_norm.weight"));
+    }
+
+    /* An op mixing a mapped host-only weight with a device weight also fails plan() with
+     * RAD_E_UNSUPPORTED (via enforce_op_site_agreement's note). */
+    {
+        Fixture f;
+        const rad_weight mapped = f.weight("blk.0.mapped.weight", 1 * MiB,
+                                           RAD_ACCESS_PER_TOKEN, -1, -1);
+        const rad_weight dev = f.weight("blk.0.dev.weight", 1 * MiB,
+                                        RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.host_op("host_only", { mapped });
+        f.op("mixed", { mapped, dev }, /*host_kernel=*/false);
+
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.vram_weights_mib = 8;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = Planner(in).plan(&plan); });
+        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(has(err, "mixes a mapped weight"));
+    }
 }
 
 RAD_TEST_MAIN()

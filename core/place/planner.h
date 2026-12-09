@@ -334,7 +334,7 @@ private:
     /* Whether every weight of the unit has a host kernel. */
     bool host_kernel(const MoveUnit& mu) const;
     void build_units(const Program& prog, Plan* p);
-    void pin_mapped(const Program& prog, Plan* p);
+    int  pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_towers(const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
@@ -345,7 +345,7 @@ private:
     int  assign_all_vram(Plan* p);
     int  assign_layer_offload(Plan* p);
     int  assign_expert_tiered(Plan* p);
-    void enforce_op_site_agreement(const Program& prog, Plan* p);
+    int  enforce_op_site_agreement(const Program& prog, Plan* p);
     void schedule_prefetch(Plan* p);
     void finish(const Program& prog, Plan* p);
     /* Folds one stranded unit into the list aggregated by (unit label, reason). The label names
