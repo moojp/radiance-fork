@@ -1589,10 +1589,11 @@ extern "C" int gen_rad_irfft(const RadArgs* a, RadStream s) {
     if (!is_f32(x) || !is_f32(w) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
     const long long N = gen_geti_or(a, "n_fft", 0);
     if (N < 2 || (N & 1) || N > kFftMax) return GEN_NO(RAD_E_SHAPE);
-    const long long M = y->shape[0], xl = gen_row_pitch(x), yl = gen_row_pitch(y);
-    if (M <= 0 || x->shape[0] < M || xl < N + 2 || yl < N || gen_numel(y) < M * N ||
-        gen_numel(w) < N || !gen_contig(w) || x->stride[x->rank - 1] != 1 ||
-        y->stride[y->rank - 1] != 1)
+    long long rx = 0, M = 0;
+    const long long xl = gen_rows_pitch(x, N + 2, &rx), yl = gen_rows_pitch(y, N, &M);
+    if (xl < 0 || yl < 0 || x->stride[x->rank - 1] != 1 || y->stride[y->rank - 1] != 1)
+        return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || rx < M || xl < N + 2 || yl < N || gen_numel(w) < N || !gen_contig(w))
         return GEN_NO(RAD_E_SHAPE);
     IrfftPlan P{};
     long long n = N;
