@@ -1180,6 +1180,12 @@ static const RadConstraint cAttnDenseH64[] = {
 };
 /* attn_dense_rope at head_dim 64 over segments of at most 8 rows (max_seqlen bounds them: the
  * kernel holds a segment in LDS). */
+/* attn_paged over a causal window of 1..93 keys at head_dim 64, seven queries per kv head, a bf16
+ * cache in blocks of 16 (r4d_attn_window_small_h64.hip). Any q_len, varlen. */
+static const RadConstraint cAttnWinSmallH64G7[] = {
+    C_EQ("head_dim", 64), C_EQ("gqa", 7), C_EQ("block_size", 16), C_EQ("causal", 1),
+    C_GE("window", 1), C_LE("window", 93), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseRopeH64[] = {
     C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
 };
@@ -4183,6 +4189,11 @@ ROW_DEV_NOTUNE("attn_dense_rope_h64_bf16", "attn_dense_rope", "attn",
     "head_dim 64, multi-head, segments of at most 8 rows (max_seqlen <= 8); q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
     "bf16 query / key / value / out, f32 cos | sin plane, i32 positions; the rotated q and k rounded to bf16, fp32 scores and softmax in libref's order",
     R4D_PRIO_ONLY, cAttnDenseRopeH64, r4d_rad_attn_dense_rope_h64),
+ROW_DEV_NOTUNE("attn_window_small_h64_gqa7_bf16kv", "attn_paged", "attn",
+    "paged attention over a short causal window: one block a (4 query positions, kv head), the window's keys staged in LDS, libref's order; no split, no scratch",
+    "head_dim 64, 7 queries per kv head, causal, window 1..93, paged block 16, any q_len, varlen",
+    "bf16 query, bf16 kv cache, bf16 out, f32 scores",
+    R4D_PRIO_ATTN_WINSMALL, cAttnWinSmallH64G7, r4d_rad_attn_window_small_h64_gqa7_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     D_9,
@@ -5942,6 +5953,8 @@ extern "C" int rad_kernel_chain(int i) {
          * talker, vocoder and reference encoder share (DeepSeek V4.1 issues it too, and chains
          * nothing without RADIANCE_DS41_CHAIN=1, which chained it already) */
         "attn_dense_rope_h64_bf16", "attn_window_h64_gqa7_bf16kv", "ds41_rope_rows_bf16",
+        /* ...and its vocoder's and reference encoder's short window */
+        "attn_window_small_h64_gqa7_bf16kv",
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",

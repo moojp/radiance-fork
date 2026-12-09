@@ -12749,6 +12749,103 @@ void attn_dense_rope_cases(const Plugin& pl) {
     }
 }
 
+/* attn_paged over a short causal window (attn_window_small_h64_gqa7_bf16kv) against libref's
+ * attn_paged on the same bytes: Ming-3.0-tts's vocoder (18 rows at position 2050 over a shuffled
+ * block table, q a column view of the fused [q | k | v] row), and the edges its geometry never
+ * reaches -- varlen with cu, k and v descales, an unmapped block, a sequence whose every key is
+ * unmapped (zero rows), windows 1 and 93, a context shorter than the window. */
+void attn_window_small_cases(const Plugin& pl) {
+    const char* name = "attn_window_small_h64_gqa7_bf16kv";
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const RadKernelInfo* oracle = find_libref_row("attn_paged");
+    if (!oracle) { ok(name, false, "libref attn_paged absent"); return; }
+    const int64_t hd = 64, kvh = 2, G = 7, nq = kvh * G, qw = nq * hd, fw = qw + 2 * kvh * hd;
+    struct C { std::vector<int32_t> qlen, ctx; int64_t window; bool cu, des, hole, view; };
+    const std::vector<C> cases = {
+        { { 18 }, { 2050 }, 65, false, false, false, true },     /* the vocoder */
+        { { 30 }, { 1000 }, 65, false, false, false, true },     /* voc-chunk 7 */
+        { { 5, 1, 9, 3 }, { 40, 3, 200, 70 }, 65, true, true, true, false },
+        { { 11 }, { 11 }, 93, false, false, false, false },      /* ctx inside the window */
+        { { 7, 4 }, { 300, 52 }, 1, true, false, false, false },
+        { { 6, 6 }, { 500, 90 }, 93, false, true, false, true },
+    };
+    for (const C& c : cases) {
+        const int64_t S = (int64_t)c.qlen.size();
+        int64_t rows = 0, maxq = 0, maxctx = 0;
+        std::vector<int32_t> cu{ 0 };
+        for (int64_t i = 0; i < S; ++i) {
+            rows += c.qlen[(size_t)i];
+            maxq = std::max<int64_t>(maxq, c.qlen[(size_t)i]);
+            maxctx = std::max<int64_t>(maxctx, c.ctx[(size_t)i]);
+            cu.push_back((int32_t)rows);
+        }
+        if (!c.cu) rows = S * c.qlen[0];
+        const int64_t mb = (maxctx + 15) / 16, nblk = S * mb + 3;
+        /* Each sequence's blocks scattered over the pool; sequence 2's second-to-last block
+         * unmapped with `hole`, and sequence 1 (a single short block) unmapped outright. */
+        std::vector<int32_t> bt((size_t)(S * mb), -1);
+        for (int64_t i = 0; i < S; ++i)
+            for (int64_t b = 0; b * 16 < c.ctx[(size_t)i]; ++b)
+                bt[(size_t)(i * mb + b)] = (int32_t)((i * mb + b) * 7 % nblk);
+        if (c.hole) {
+            const int64_t last2 = (c.ctx[2] - 1) / 16 - 1;
+            bt[(size_t)(2 * mb + last2)] = -1;
+            bt[(size_t)(1 * mb)] = -1;
+        }
+        std::vector<float> kv = randv((size_t)(nblk * kvh * 16 * 2 * hd), 1.0f);
+        std::vector<float> q = randv((size_t)(rows * fw), 1.0f);
+        std::vector<float> kd = { 0.75f, 1.25f, 0.5f, 1.0f, 1.5f, 0.9f, 1.1f, 0.6f };
+        std::vector<float> vd = { 1.5f, 0.8f, 1.0f, 0.7f, 1.2f, 0.95f, 1.3f, 0.65f };
+        kd.resize((size_t)(S * kvh), 1.0f);
+        vd.resize((size_t)(S * kvh), 1.0f);
+        void* dkv = up_bf16(kv);
+        void* dq = up_bf16(q);
+        void* dout = dalloc((size_t)(rows * qw) * 2);
+        std::vector<int32_t> su(c.ctx.begin(), c.ctx.end());
+        RadTensor tq = T(dq, RAD_BF16, { rows, qw });
+        if (c.view) tq.stride[0] = fw;             /* the q columns of a fused [q | k | v] row */
+        std::vector<RadParam> ps = { PI("q_len", maxq), PI("head_dim", hd), PI("gqa", G),
+            PI("block_size", 16), PI("causal", 1), PI("window", c.window), PS("q_dtype", "bf16"),
+            PS("kv_dtype", "bf16"), PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", mb * 16) };
+        const RadTensor none{};
+        const int rc = launch(r, { tq, T(dkv, RAD_BF16, { nblk, kvh, 16, 2 * hd }),
+                                   T(up_i32(bt), RAD_I32, { S, mb }), T(up_i32(su), RAD_I32, { S }),
+                                   c.des ? T(up_f32(kd), RAD_F32, { S * kvh }) : none,
+                                   c.des ? T(up_f32(vd), RAD_F32, { S * kvh }) : none,
+                                   c.cu ? T(up_i32(cu), RAD_I32, { S + 1 }) : none,
+                                   T(dout, RAD_BF16, { rows, qw }) }, ps);
+        const std::string tag = fmt("%s %lld rows over %lld sequence(s), window %lld%s%s%s%s", name,
+                                    (long long)rows, (long long)S, (long long)c.window,
+                                    c.cu ? ", cu" : "", c.des ? ", descales" : "",
+                                    c.hole ? ", unmapped blocks" : "", c.view ? ", q a column view" : "");
+        if (rc != RAD_OK) { ok(tag.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        std::vector<uint16_t> hkv(kv.size()), hq(q.size()), want((size_t)(rows * qw), 0);
+        for (size_t i = 0; i < kv.size(); ++i) hkv[i] = h_to_bf16(kv[i]);
+        for (size_t i = 0; i < q.size(); ++i) hq[i] = h_to_bf16(q[i]);
+        RadTensor hq_t = T(hq.data(), RAD_BF16, { rows, qw });
+        if (c.view) hq_t.stride[0] = fw;
+        std::vector<RadTensor> ts{ hq_t, T(hkv.data(), RAD_BF16, { nblk, kvh, 16, 2 * hd }),
+                                   T(bt.data(), RAD_I32, { S, mb }), T(su.data(), RAD_I32, { S }),
+                                   c.des ? T(kd.data(), RAD_F32, { S * kvh }) : none,
+                                   c.des ? T(vd.data(), RAD_F32, { S * kvh }) : none,
+                                   c.cu ? T(cu.data(), RAD_I32, { S + 1 }) : none,
+                                   T(want.data(), RAD_BF16, { rows, qw }) };
+        RadArgs oa = make_args(ts, ps);
+        oa.world_size = 1;
+        if (oracle->launch(&oa, nullptr) != RAD_OK) { ok(tag.c_str(), false, "libref refused"); continue; }
+        std::vector<float> wf(want.size());
+        for (size_t i = 0; i < want.size(); ++i) wf[i] = h_bf16(want[i]);
+        const std::vector<float> got = down_bf16(dout, wf.size());
+        check(tag, got, wf, 4e-3);
+        if (c.hole) {
+            /* Sequence 1's one block is unmapped: its row sees no key and is zero. */
+            bool zero = true;
+            for (int64_t t = 0; t < qw; ++t) zero = zero && got[(size_t)(cu[1] * qw + t)] == 0.0f;
+            ok((tag + ": a row with no mapped key is zero").c_str(), zero);
+        }
+    }
+}
+
 /* One wide head over every pixel, 384 and 512. */
 void attn_wide_cases(const Plugin& pl) {
     for (const int64_t hd : { 384, 512 }) {
@@ -39329,6 +39426,7 @@ static void device_phase(const Plugin& pl) {
         { "attn_dense_ref_h128_bf16", g3::attn_dense_ref_cases },
         { "attn_dense_h80_bf16", g3::attn_dense_h80_cases },
         { "attn_dense_rope_h64_bf16", g3::attn_dense_rope_cases },
+        { "attn_window_small_h64_gqa7_bf16kv", g3::attn_window_small_cases },
     });
     if (sel("attn_dense_h384_bf16") || sel("attn_dense_h512_bf16")) g3::attn_wide_cases(pl);
     if (sel("rms_mod_bf16")) g3::rms_mod_forms(pl);

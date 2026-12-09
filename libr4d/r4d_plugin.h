@@ -46,6 +46,10 @@ enum {
      * 33..512, bf16 cache similar. The windowed rows keep that geometry's non-causal band past
      * q_len 32, and attn_paged_qrow, which no other kernel serves. */
     R4D_PRIO_ATTN_WINDOW  = 50,
+    /* A causal window of at most 93 keys at h64/gqa7 (r4d_attn_window_small_h64.hip) outranks the
+     * windowed row there: at Ming-3.0-tts's vocoder (18 rows, a 65-key window) the windowed kernel
+     * and its merge took ~31 us a layer. */
+    R4D_PRIO_ATTN_WINSMALL = 55,
 
     /* At M<=16 with K%256==0 both bf16 skinny rows match and the m16 (dot2) kernel is taken. The
      * m64 WMMA kernel is faster on every shape measured, so a caller wanting it at low M asks with
@@ -900,6 +904,7 @@ int r4d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*
 int r4d_rad_gemm_nt_bias    (const RadArgs*, RadStream);
 int r4d_rad_gemm_bf16_nt_bias_m64(const RadArgs*, RadStream);
 int r4d_rad_attn_dense_rope_h64(const RadArgs*, RadStream);
+int r4d_rad_attn_window_small_h64_gqa7_bf16(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);
