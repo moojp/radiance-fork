@@ -3515,6 +3515,13 @@ SHAPE_FN(spec_polar) {
         .finish("spec_polar", operand, out);
 }
 
+/* x [M, 2 (n_fft/2 + 1)], the window [n_fft], y [M, n_fft]. */
+SHAPE_FN(irfft) {
+    const int64_t M = G("M"), N = G("n_fft");
+    if (M <= 0 || N < 2 || (N & 1)) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, N + 2 }).f32({ N }).f32({ M, N }).finish("irfft", operand, out);
+}
+
 /* The rows that cover samples [lead, lead + M), and one more. */
 SHAPE_FN(istft_ola) {
     const int64_t M = G("M"), nf = G("n_fft"), hop = G("hop"), lead = G("lead");

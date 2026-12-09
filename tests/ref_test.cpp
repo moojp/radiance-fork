@@ -467,6 +467,30 @@ TEST(spec_polar_rounds_the_phase_to_the_inputs_dtype_and_clips_the_magnitude) {
     }
 }
 
+/* irfft: bin 1 alone is 2 cos(2 pi n / N) / N, Nyquist alone (-1)^n / N, DC's and Nyquist's
+ * imaginary parts are ignored, bin 1's imaginary part is -2 sin(2 pi n / N) / N; the window
+ * multiplies each sample. */
+TEST(irfft_inverts_the_half_spectrum_and_windows_each_sample) {
+    const int N = 8, K = N / 2 + 1;
+    T w(RAD_F32, {N}); w.f({ 1, 2, 1, 0.5f, 1, 1, 3, 1 });
+    T x(RAD_F32, {3, 2 * K});
+    std::vector<float> xv((size_t)(3 * 2 * K), 0.0f);
+    xv[1] = 1.0f;                               /* row 0: re[1] */
+    xv[(size_t)(2 * K + N / 2)] = 1.0f;         /* row 1: re[N/2], with DC's and Nyquist's */
+    xv[(size_t)(2 * K + K)] = 5.0f;             /*        imaginary parts set (ignored) */
+    xv[(size_t)(2 * K + K + N / 2)] = -7.0f;
+    xv[(size_t)(4 * K + K + 1)] = 1.0f;         /* row 2: im[1] */
+    x.f(xv);
+    T y(RAD_F32, {3, N});
+    REQUIRE_EQ(run("irfft", A().t(x).t(w).t(y).i("M", 3).i("n_fft", N)), RAD_OK);
+    for (int n = 0; n < N; ++n) {
+        const double t = 2.0 * 3.14159265358979323846 * n / N;
+        CHECK_NEAR(y.at(n), (float)(w.at(n) * 2.0 * std::cos(t) / N), 1e-7f);
+        CHECK_NEAR(y.at(N + n), (float)(w.at(n) * ((n & 1) ? -1.0 : 1.0) / N), 1e-7f);
+        CHECK_NEAR(y.at(2 * N + n), (float)(-w.at(n) * 2.0 * std::sin(t) / N), 1e-7f);
+    }
+}
+
 /* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
  * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
  * that row's square alone; a zero envelope gives 0. */
@@ -2720,7 +2744,7 @@ TEST(op_vocabulary) {
         "ras_pick", "vq_encode", "vq_euclidean", "elu",
         /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept, and its
          * vocoder's ISTFT head. */
-        "stop_status", "spec_polar", "istft_ola",
+        "stop_status", "spec_polar", "irfft", "istft_ola",
         /* and its reference clip's: the speaker encoder's filterbank and statistics pooling, the
          * prompt encoder's posterior. */
         "kaldi_fbank", "stats_pool", "gauss_sample",
@@ -14333,6 +14357,7 @@ std::vector<Geo> geometries() {
         G("end_status", "M", 2, a.i("M", R).i("end", 5).i("rep", 2)),
         G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
         G("spec_polar", "M", 2, a.i("M", R).i("n", 9).s("dtype", "bf16").d("clip", 100.0)),
+        G("irfft", "M", 2, a.i("M", R).i("n_fft", 12)),
         G("istft_ola", "M", 2, a.i("M", R).i("n_fft", 16).i("hop", 4).i("lead", 6)),
         G("kaldi_fbank", "M", 2, a.i("M", R).i("frame", 24).i("shift", 8).i("bins", 9).i("n_mel", 5)
                                   .i("cmn", 1).s("dtype", "f32")),

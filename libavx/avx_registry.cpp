@@ -732,6 +732,8 @@ SIMPLE("avx_stop_status", "stop_status", "elem", "a frame's status from a two-wa
        DT_ANY, L(stop_status)),
 SIMPLE("avx_spec_polar", "spec_polar", "elem", "a spectrum from log-magnitude and phase rows",
        DT_FLOAT, L(spec_polar)),
+SIMPLE("avx_irfft", "irfft", "elem", "an inverse real DFT a row, windowed (f64 sums)", DT_ANY,
+       L(irfft)),
 SIMPLE("avx_istft_ola", "istft_ola", "elem", "an inverse STFT's overlap-add and window envelope",
        DT_ANY, L(istft_ola)),
 SIMPLE("avx_kaldi_fbank", "kaldi_fbank", "elem", "Kaldi log-mel filterbank frames from a folded basis",

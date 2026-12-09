@@ -1,7 +1,7 @@
 /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
  *
  * Every kernel plugin loaded together must declare every shared op with identical parameters and
- * operands (core/plugin/loader.cpp, schema_same). Keeping the 445 op schemas once here in abi/
+ * operands (core/plugin/loader.cpp, schema_same). Keeping the 446 op schemas once here in abi/
  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
  *
@@ -340,6 +340,7 @@ static const RadParamSpec kRadSp_297[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_298[] = { RAD_SP_I("M"), RAD_SP_I("n_fft"), RAD_SP_I("hop"), RAD_SP_I("lead") };
 static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD_SP_I("shift"), RAD_SP_I("bins"), RAD_SP_I("n_mel"), RAD_SP_IO("cmn"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
@@ -679,6 +680,7 @@ static const RadOperandSpec kRadSo_333[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_334[] = { RAD_SO_IN("frames"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis"), RAD_SO_WGT("mel"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 
 static const RadOpSchema kRadOpSchemas[] = {
@@ -881,6 +883,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "int_affine", RAD_SCH_ARR(kRadSp_110), RAD_SCH_ARR(kRadSo_2), "y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j] over three integer lists: shapes and bounds derived from a pass's device geometry." },
     { "interleave2", RAD_SCH_ARR(kRadSp_111), RAD_SCH_ARR(kRadSo_0), "two streams interleaved, y [rows, 2] = (a[r], b[r])." },
     { "iota", RAD_SCH_ARR(kRadSp_112), RAD_SCH_ARR(kRadSo_69), "y[i] = start + i * step over y's elements, or start + (i % period) * step with `period`." },
+    { "irfft", RAD_SCH_ARR(kRadSp_302), RAD_SCH_ARR(kRadSo_338), "an inverse real DFT a row, windowed: x f32 [M, 2 bins] is [re | im] of bins 0 .. n_fft/2 (bins = n_fft/2 + 1; the imaginary parts of DC and Nyquist ignored, as torch's irfft does); y f32 [M, n_fft], y[m, n] = w[n] irfft(x[m])[n] with the backward norm (1 / n_fft). Defined as the f64 sum rounded once to f32; an f32 FFT answers within its error." },
     { "istft_ola", RAD_SCH_ARR(kRadSp_298), RAD_SCH_ARR(kRadSo_334), "an inverse STFT's overlap-add and window envelope: frames f32 [R, n_fft] are windowed frames, row r starting at sample r hop; y[s] (f32 [M]) at t = lead + s is the sum over the rows covering t (r ascending) of frames[r, t - r hop] over the same rows' sum of w[t - r hop]^2 (f32, each square rounded), or 0 where that envelope is not above 1e-11." },
     { "join_add_scale", RAD_SCH_ARR(kRadSp_113), RAD_SCH_ARR(kRadSo_122), "x = (x + rmsnorm(rmsnorm(d) * w_d + rmsnorm(r) * w_r) * w_j) * s, over [M, n] rows, s one element; and with w_n and y, y = rmsnorm(x) * w_n over the x written. Rounding where the unfused chain rounds. Two arms' post-norms, their sum, its norm, the residual add, a per-layer scalar and the next layer's input norm (Gemma 4's feed-forward join)." },
     { "kaldi_fbank", RAD_SCH_ARR(kRadSp_299), RAD_SCH_ARR(kRadSo_335), "Kaldi log-mel filterbank frames, snip_edges: frame m is x[m shift, m shift + frame), its spectrum basis [2 bins, frame] times it (real rows, then imaginary; DC removal, pre-emphasis, window and DFT folded in), power re^2 + im^2, mel [n_mel, bins] times that, log(max(e, FLT_EPSILON)); `cmn` 1 subtracts each column's mean over the M frames. f32 throughout, y rounded once." },

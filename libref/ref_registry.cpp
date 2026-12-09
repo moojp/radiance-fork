@@ -933,6 +933,8 @@ SIMPLE("ref_stop_status", "stop_status", "elem", "a frame's status from a two-wa
        DT_ANY, ref_stop_status),
 SIMPLE("ref_spec_polar", "spec_polar", "elem", "a spectrum from log-magnitude and phase rows",
        DT_FLOAT, ref_spec_polar),
+SIMPLE("ref_irfft", "irfft", "elem", "an inverse real DFT a row, windowed (f64 sums)", DT_ANY,
+       ref_irfft),
 SIMPLE("ref_istft_ola", "istft_ola", "elem", "an inverse STFT's overlap-add and window envelope",
        DT_ANY, ref_istft_ola),
 SIMPLE("ref_kaldi_fbank", "kaldi_fbank", "elem", "Kaldi log-mel filterbank frames from a folded basis",

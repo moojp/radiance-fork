@@ -34,7 +34,6 @@ voc.*.attn_norm.weight               cast dtype=f32
 voc.*.ffn_norm.weight                cast dtype=f32
 voc.norm.weight                      cast dtype=f32
 voc.window                           cast dtype=f32
-voc.istft                            cast dtype=f32
 voc.*                                cast dtype=bf16
 ref.enc.*.attn_norm.weight           cast dtype=f32
 ref.enc.*.ffn_norm.weight            cast dtype=f32

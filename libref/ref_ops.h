@@ -309,6 +309,7 @@ REF_OP_DECL(ref_frame_mix_store);
 REF_OP_DECL(ref_end_status);
 REF_OP_DECL(ref_stop_status);
 REF_OP_DECL(ref_spec_polar);
+REF_OP_DECL(ref_irfft);
 REF_OP_DECL(ref_istft_ola);
 REF_OP_DECL(ref_kaldi_fbank);
 REF_OP_DECL(ref_gauss_sample);

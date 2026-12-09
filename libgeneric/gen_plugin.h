@@ -243,6 +243,7 @@ int gen_rad_frame_mix_store(const RadArgs* a, RadStream s);
 int gen_rad_end_status(const RadArgs* a, RadStream s);
 int gen_rad_stop_status(const RadArgs* a, RadStream s);
 int gen_rad_spec_polar(const RadArgs* a, RadStream s);
+int gen_rad_irfft(const RadArgs* a, RadStream s);
 int gen_rad_istft_ola(const RadArgs* a, RadStream s);
 int gen_rad_kaldi_fbank(const RadArgs* a, RadStream s);
 int gen_rad_gauss_sample(const RadArgs* a, RadStream s);

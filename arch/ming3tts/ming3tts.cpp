@@ -255,19 +255,20 @@ struct Model {
     int64_t kv_bs = 0, kv_rb = 0;         /* the decoder cache's block size; blocks a ring */
     int64_t kv_nblk = 0;                  /* blocks a lane's rows span, the block table's */
     rad_buf b_audio = 0;                  /* [vc 3528] f32 */
-    rad_weight w_fc1 = 0, w_fc1b = 0, w_dnorm = 0, w_head = 0, w_headb = 0, w_basis = 0;
+    rad_weight w_fc1 = 0, w_fc1b = 0, w_dnorm = 0, w_head = 0, w_headb = 0;
     rad_weight w_win = 0;
     std::vector<LmLayer> dec;
     /* PERSIST: index tables sliced at issue (rows, ring slots, ring blocks, upsample geometry),
      * the decoder's KV rings [lanes 24 rb, 2 heads, bs, 128] and its output rows
      * [lanes 2048, 896]. */
-    rad_buf b_rowtab = 0, b_slot = 0, b_btab = 0, b_geom = 0, b_dkv = 0, b_dhid = 0;
+    rad_buf b_rowtab = 0, b_slot = 0, b_btab = 0, b_geom = 0, b_dkv = 0, b_dhid = 0, b_dtail = 0;
     rad_buf b_vfc = 0, b_vfc32 = 0, b_vup = 0, b_vh = 0, b_vqkv = 0;
     rad_buf b_vattn = 0, b_vo = 0, b_vo32 = 0, b_vgu = 0, b_vff = 0;
     rad_buf b_vspec = 0, b_vpol = 0, b_vfr = 0;
     rad_op op_rowtab = 0, op_slot = 0, op_btab = 0, op_geom = 0;
     rad_op op_vfc = 0, op_vcast = 0, op_vup = 0, op_vnorm = 0, op_vhead = 0, op_vpolar = 0;
-    rad_op op_vbasis = 0, op_vola[2] = {};
+    rad_op op_vtin = 0, op_vtout = 0;   /* the head's overlap rows from and to the lane's tail */
+    rad_op op_virfft = 0, op_vola[2] = {};
 
     Ref ref{};
 };
@@ -816,10 +817,9 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
                  { 2 * kBins, D }, kGrpVoc);
     m.w_headb = W(b, nm, "voc.head.bias", "audio.decoder.head.out.bias", RAD_BF16, { 2 * kBins },
                   kGrpVoc);
-    m.w_basis = W(b, nm, "voc.istft", "ming.istft", RAD_F32, { kFft, 2 * kBins }, kGrpVoc);
     m.w_win = W(b, nm, "voc.window", "audio.decoder.head.istft.window", RAD_F32, { kFft },
                 kGrpVoc);
-    if (!m.w_fc1 || !m.w_fc1b || !m.w_dnorm || !m.w_head || !m.w_headb || !m.w_basis || !m.w_win)
+    if (!m.w_fc1 || !m.w_fc1b || !m.w_dnorm || !m.w_head || !m.w_headb || !m.w_win)
         return RAD_E_INVAL;
 
     m.b_rowtab = pb(b, nm, "voc.rowtab", RAD_I32, { kDecRows + 2 });
@@ -827,7 +827,10 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
     m.b_btab = pb(b, nm, "voc.btab", RAD_I32, { 1, nblk });
     m.b_geom = pb(b, nm, "voc.geom", RAD_I32, { UP * 5 });
     m.b_dkv = pb(b, nm, "voc.kv", RAD_BF16, { Lx * nl * m.kv_rb, kKvHeads, m.kv_bs, 2 * kHd });
-    m.b_dhid = pb(b, nm, "voc.hid", RAD_BF16, { Lx * kDecRows, D });
+    /* The head's input: the pass's normed rows after the previous pass's last 4, which a lane
+     * keeps (its tail) between passes. */
+    m.b_dhid = decl_b(b, nm.f("voc.hid"), RAD_BF16, { HR, D });
+    m.b_dtail = pb(b, nm, "voc.hid_tail", RAD_BF16, { Lx * 4, D });
     m.b_vfc = decl_b(b, nm.f("voc.fc"), RAD_BF16, { UP, D });
     m.b_vfc32 = decl_b(b, nm.f("voc.fc32"), RAD_F32, { UP, D });
     m.b_vup = decl_b(b, nm.f("voc.up"), RAD_F32, { 4 * UP, D });
@@ -906,17 +909,19 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
             !L.op_act || !L.op_down || !L.op_c2 || !L.op_add2)
             return RAD_E_INVAL;
     }
+    m.op_vtin = cast_op(b, 4, D, "bf16", "bf16", m.b_dtail, m.b_dhid);
     m.op_vnorm = norm_op(b, KR, D, m.w_dnorm, m.b_vup, m.b_dhid);
     m.op_vhead = bias_op(b, HR, 2 * kBins, D, m.w_head, m.w_headb, m.b_dhid, m.b_vspec);
+    m.op_vtout = cast_op(b, 4, D, "bf16", "bf16", m.b_dhid, m.b_dtail);
     m.op_vpolar = rw(b, RAD_OP(b, "spec_polar",
                                RAD_PARAMS(RAD_RANGE("M", 1, HR), RAD_INT("n", kBins),
                                           RAD_STR("dtype", "bf16"), RAD_F64("clip", 100.0)),
                                RAD_NOWEIGHTS),
                      { m.b_vspec }, { m.b_vpol });
-    m.op_vbasis = rw(b, RAD_OP(b, "gemm_nt",
-                               RAD_PARAMS(RAD_RANGE("M", 1, HR), RAD_INT("N", kFft),
-                                          RAD_INT("K", 2 * kBins), RAD_STR("dtype", "f32")),
-                               RAD_WEIGHTS(m.w_basis)),
+    /* Each row's frame: irfft (torch's backward norm) times the window. */
+    m.op_virfft = rw(b, RAD_OP(b, "irfft",
+                               RAD_PARAMS(RAD_RANGE("M", 1, HR), RAD_INT("n_fft", kFft)),
+                               RAD_WEIGHTS(m.w_win)),
                      { m.b_vpol }, { m.b_vfr });
     /* The first chunk's samples start at "same" padding's (n_fft - hop) / 2 into its first row;
      * a later chunk's rows start two hops before its first latent's. */
@@ -928,7 +933,8 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
                                     RAD_WEIGHTS(m.w_win)),
                           { m.b_vfr }, { m.b_audio });
     return m.op_rowtab && m.op_slot && m.op_btab && m.op_geom && m.op_vfc && m.op_vcast &&
-                   m.op_vup && m.op_vnorm && m.op_vhead && m.op_vpolar && m.op_vbasis &&
+                   m.op_vup && m.op_vtin && m.op_vnorm && m.op_vhead && m.op_vtout &&
+                   m.op_vpolar && m.op_virfft &&
                    m.op_vola[0] && m.op_vola[1]
                ? RAD_OK
                : RAD_E_INVAL;
@@ -1920,12 +1926,16 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
         RAD_ISSUE_N(c, Ly.op_c2, k, brows(m.b_vo, k), brows(m.b_vo32, k));
         RAD_ISSUE_N(c, Ly.op_add2, k, x, brows(m.b_vo32, k), x);
     }
-    RAD_ISSUE_N(c, m.op_vnorm, k, x, RAD_W(m.w_dnorm),
-                brow_slice(m.b_dhid, L * kDecRows + R0, k, D));
-    RAD_ISSUE_N(c, m.op_vhead, hr, brow_slice(m.b_dhid, L * kDecRows + F0, hr, D),
-                RAD_W(m.w_head), RAD_W(m.w_headb), RAD_NONE, brows(m.b_vspec, hr));
+    /* The head's rows [F0, R1): the lane's tail (the previous pass's last 4, rows [F0, R0)),
+     * then this pass's; its last 4 become the tail. */
+    const RadOperand tail = brow_slice(m.b_dtail, L * 4, 4, D);
+    if (!first) RAD_ISSUE_N(c, m.op_vtin, 4, tail, brows(m.b_dhid, 4));
+    RAD_ISSUE_N(c, m.op_vnorm, k, x, RAD_W(m.w_dnorm), brow_slice(m.b_dhid, R0 - F0, k, D));
+    RAD_ISSUE_N(c, m.op_vhead, hr, brows(m.b_dhid, hr), RAD_W(m.w_head), RAD_W(m.w_headb),
+                RAD_NONE, brows(m.b_vspec, hr));
+    if (!last) RAD_ISSUE_N(c, m.op_vtout, 4, brow_slice(m.b_dhid, hr - 4, 4, D), tail);
     RAD_ISSUE_N(c, m.op_vpolar, hr, brows(m.b_vspec, hr), brows(m.b_vpol, hr));
-    RAD_ISSUE_N(c, m.op_vbasis, hr, brows(m.b_vpol, hr), RAD_W(m.w_basis), brows(m.b_vfr, hr));
+    RAD_ISSUE_N(c, m.op_virfft, hr, brows(m.b_vpol, hr), RAD_W(m.w_win), brows(m.b_vfr, hr));
     RAD_ISSUE_N(c, m.op_vola[first ? 0 : 1], n * kSamplesPerLatent, brows(m.b_vfr, hr),
                 RAD_W(m.w_win), brows(m.b_audio, n * kSamplesPerLatent));
 }

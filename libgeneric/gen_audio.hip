@@ -1477,6 +1477,137 @@ extern "C" int gen_rad_spec_polar(const RadArgs* a, RadStream s) {
     return st_of(hipGetLastError());
 }
 
+// docs/OPS.md irfft: a workgroup a row. The row's Hermitian spectrum completed to n_fft complex bins
+// in LDS (bin N - k the conjugate of bin k; DC's and Nyquist's imaginary parts dropped), a
+// mixed-radix Stockham inverse FFT (radices 8, 9, 7, 5, 4, 3, 2 from the host, natural order out,
+// ping-pong between two LDS planes), then the real part times w[n] / N. f32 throughout, each
+// twiddle e^(2 pi i k r / (Ns R)) reduced exactly in integers (fft_cis): rel_l2 ~1e-7 against libref's f64 sum, a third of
+// the error of the f32 DFT-as-GEMM it replaces.
+constexpr int kFftMax = 4000, kFftPasses = 12;
+struct IrfftPlan {
+    int np;
+    int r[kFftPasses];
+};
+
+// e^(2 pi i num / D), 0 <= num < D < 2^24: the quadrant and the reflection about pi/4 exact in
+// integers, then sin and cos of the reduced angle (at most pi/4) by their Taylor series to the
+// 9th and 10th power (truncation below 2e-9), each step rounded as written.
+__device__ __forceinline__ float2 fft_cis(int num, int D) {
+    const int q = (int)(((long long)num * 4) / D), rem = 4 * num - q * D;   // angle = q pi/2 + rem pi/(2D)
+    const bool refl = 2 * rem > D;
+    const float t = __fmul_rn(1.57079632679489662f, __fdiv_rn((float)(refl ? D - rem : rem), (float)D));
+    const float t2 = __fmul_rn(t, t);
+    float sn = 1.0f / 362880.0f;
+    sn = __fadd_rn(__fmul_rn(sn, t2), -1.0f / 5040.0f);
+    sn = __fadd_rn(__fmul_rn(sn, t2), 1.0f / 120.0f);
+    sn = __fadd_rn(__fmul_rn(sn, t2), -1.0f / 6.0f);
+    sn = __fadd_rn(__fmul_rn(__fmul_rn(sn, t2), t), t);
+    float cs = -1.0f / 3628800.0f;
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f / 40320.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), -1.0f / 720.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f / 24.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), -0.5f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f);
+    const float c = refl ? sn : cs, sv = refl ? cs : sn;   // cos and sin of rem pi/(2D)
+    switch (q & 3) {
+    case 0: return make_float2(c, sv);
+    case 1: return make_float2(-sv, c);
+    case 2: return make_float2(-c, -sv);
+    default: return make_float2(sv, -c);
+    }
+}
+
+__device__ __forceinline__ float2 fft_mul(float2 a, float2 b) {
+    return make_float2(__fsub_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)),
+                       __fadd_rn(__fmul_rn(a.x, b.y), __fmul_rn(a.y, b.x)));
+}
+
+// One Stockham pass of radix R: R sub-transforms of Ns points become one of Ns R.
+template <int R>
+__device__ void irfft_pass(const float2* __restrict__ in, float2* __restrict__ out, int N, int Ns) {
+    float2 root[R];
+    for (int q = 0; q < R; ++q) root[q] = fft_cis(q, R);
+    const int Q = N / R;
+    for (int j = threadIdx.x; j < Q; j += kT) {
+        const int k = j % Ns;
+        float2 v[R];
+        for (int r = 0; r < R; ++r) v[r] = in[j + r * Q];
+        if (Ns > 1)
+            for (int r = 1; r < R; ++r)
+                v[r] = fft_mul(v[r], fft_cis(k * r, Ns * R));
+        const int base = (j / Ns) * Ns * R + k;
+        for (int q = 0; q < R; ++q) {
+            float2 acc = v[0];
+            for (int r = 1; r < R; ++r) {
+                const float2 t = fft_mul(v[r], root[(r * q) % R]);
+                acc = make_float2(__fadd_rn(acc.x, t.x), __fadd_rn(acc.y, t.y));
+            }
+            out[base + q * Ns] = acc;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kT) void irfft_kernel(const float* __restrict__ x, long long x_ld,
+                                                   const float* __restrict__ w,
+                                                   float* __restrict__ y, long long y_ld, int N,
+                                                   IrfftPlan P) {
+    __shared__ float2 buf[2][kFftMax];
+    const int m = blockIdx.x, K = N / 2 + 1;
+    const float* xr = x + (size_t)m * x_ld;
+    for (int k = threadIdx.x; k < N; k += kT) {
+        const int b = k < K ? k : N - k;
+        const float re = xr[b];
+        const float im = (b == 0 || b == N / 2) ? 0.0f : xr[K + b];
+        buf[0][k] = make_float2(re, k < K ? im : -im);
+    }
+    __syncthreads();
+    int Ns = 1, src = 0;
+    for (int p = 0; p < P.np; ++p) {
+        const float2* in = buf[src];
+        float2* out = buf[src ^ 1];
+        switch (P.r[p]) {
+        case 2: irfft_pass<2>(in, out, N, Ns); break;
+        case 3: irfft_pass<3>(in, out, N, Ns); break;
+        case 4: irfft_pass<4>(in, out, N, Ns); break;
+        case 5: irfft_pass<5>(in, out, N, Ns); break;
+        case 7: irfft_pass<7>(in, out, N, Ns); break;
+        case 8: irfft_pass<8>(in, out, N, Ns); break;
+        default: irfft_pass<9>(in, out, N, Ns); break;
+        }
+        Ns *= P.r[p];
+        src ^= 1;
+        __syncthreads();
+    }
+    const float inv = 1.0f / (float)N;
+    for (int n = threadIdx.x; n < N; n += kT)
+        y[(size_t)m * y_ld + n] = __fmul_rn(__fmul_rn(buf[src][n].x, w[n]), inv);
+}
+
+extern "C" int gen_rad_irfft(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *w = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !w || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(x) || !is_f32(w) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long N = gen_geti_or(a, "n_fft", 0);
+    if (N < 2 || (N & 1) || N > kFftMax) return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[0], xl = gen_row_pitch(x), yl = gen_row_pitch(y);
+    if (M <= 0 || x->shape[0] < M || xl < N + 2 || yl < N || gen_numel(y) < M * N ||
+        gen_numel(w) < N || !gen_contig(w) || x->stride[x->rank - 1] != 1 ||
+        y->stride[y->rank - 1] != 1)
+        return GEN_NO(RAD_E_SHAPE);
+    IrfftPlan P{};
+    long long n = N;
+    for (int R : { 8, 9, 7, 5, 4, 3, 2 })
+        while (n % R == 0 && P.np < kFftPasses) {
+            P.r[P.np++] = R;
+            n /= R;
+        }
+    if (n != 1) return GEN_NO(RAD_E_UNSUPPORTED);
+    hipLaunchKernelGGL(irfft_kernel, dim3((unsigned)M), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)x->data, xl, (const float*)w->data, (float*)y->data, yl,
+                       (int)N, P);
+    return st_of(hipGetLastError());
+}
+
 // docs/OPS.md istft_ola: overlap-add of windowed frames and the window envelope's division, a
 // thread an output sample; the rows covering it summed in order, the envelope's squares rounded
 // each as torch's w.square() is.

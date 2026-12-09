@@ -19,6 +19,7 @@
 #include "rad_philox.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -1068,6 +1069,44 @@ AVX_KERNEL(spec_polar) {
 
 /* ------------------------------------------------------------------ istft_ola */
 /* libref's: the rows covering t = lead + s summed in order, over their window squares' sum. */
+/* ------------------------------------------------------------------ irfft */
+/* libref's definition: f64 sums, each angle from (k n mod N), rounded once; rows in parallel. */
+AVX_KERNEL(irfft) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2];
+    const int64_t N = p_int(a, "n_fft", 0), K = N / 2 + 1;
+    if (N < 2 || (N & 1)) return RAD_E_SHAPE;
+    const int64_t M = rows_of(y, N);
+    if (M <= 0 || rows_of(x, 2 * K) < M || numel(w) < N) return RAD_E_SHAPE;
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    std::vector<double> cs((size_t)(2 * N));
+    for (int64_t n = 0; n < N; ++n) {
+        const double t = 6.283185307179586476925 * (double)n / (double)N;
+        cs[(size_t)(2 * n)] = std::cos(t);
+        cs[(size_t)(2 * n + 1)] = std::sin(t);
+    }
+    const int64_t xs = laststride(x), ys = laststride(y);
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<double> re((size_t)K), im((size_t)K);
+        const int64_t xb = rowoff(x, m, 2 * K), yb = rowoff(y, m, N);
+        for (int64_t k = 0; k < K; ++k) {
+            re[(size_t)k] = ldt(x, xb + k * xs);
+            im[(size_t)k] = (k == 0 || k == N / 2) ? 0.0 : ldt(x, xb + (K + k) * xs);
+        }
+        for (int64_t n = 0; n < N; ++n) {
+            double h = 0.0;
+            for (int64_t k = 1; k < N / 2; ++k) {
+                const int64_t j = (k * n) % N;
+                h += re[(size_t)k] * cs[(size_t)(2 * j)] - im[(size_t)k] * cs[(size_t)(2 * j + 1)];
+            }
+            const double v = re[0] + ((n & 1) ? -re[(size_t)(N / 2)] : re[(size_t)(N / 2)]) + 2.0 * h;
+            stt(y, yb + n * ys, (float)(v * (double)ldt(w, offlin(w, n)) / (double)N));
+        }
+    }
+    return RAD_OK;
+}
+
 AVX_KERNEL(istft_ola) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *fr = &a->t[0], *w = &a->t[1], *y = &a->t[2];

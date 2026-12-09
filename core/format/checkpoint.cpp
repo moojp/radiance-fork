@@ -5624,8 +5624,6 @@ int Checkpoint::qwen4exp_layouts() {
  *                              rounded to bf16
  *   ming.tok_zero  [V] i32     ids, the speaker slot's <|vision_pad|> (151654) mapped to -1: a zero row
  *   ming.tok_spk   [V] i32     -1 everywhere but the speaker slot (0): the row its embedding goes to
- *   ming.istft     [3528, 3530] the ISTFT head's inverse real DFT (n_fft 3528, torch's `backward`
- *                              norm) with the bf16 Hann window folded in: frame = [m cos | m sin] B^T
  *
  * With campplus.onnx (CAM++, the speaker encoder a reference's embedding comes from):
  *   campplus.<bn>.scale/.shift [C]  each batch norm as x scale + shift (eval, eps 1e-5)
@@ -5770,31 +5768,6 @@ int Checkpoint::ming3tts_tables() {
         sp[kPad] = 0;
         add_i32("ming.tok_zero", z);
         add_i32("ming.tok_spk", sp);
-    }
-    /* The ISTFT head: B[n, k] = w[n] c_k cos(2 pi k n / N) / N for the first N/2 + 1 columns and
-     * -w[n] c_k sin(2 pi k n / N) / N for the next, c_k 1 at DC and Nyquist and 2 between (irfft
-     * ignores those two bins' imaginary parts, so their sine columns are 0). */
-    {
-        const SrcTensor* wt = find("audio.decoder.head.istft.window");
-        constexpr int64_t N = 3528, K = N / 2 + 1;
-        if (!wt || wt->numel() != N) {
-            RAD_ERR("ming3tts: audio.decoder.head.istft.window is missing or not %lld wide",
-                    (long long)N);
-            return RAD_E_FORMAT;
-        }
-        std::vector<float> w((size_t)N);
-        RAD_TRY(piece_f32(*wt, 0, N, w.data()));
-        std::vector<float> B((size_t)(N * 2 * K));
-        for (int64_t n = 0; n < N; ++n)
-            for (int64_t k = 0; k < K; ++k) {
-                const double ck = (k == 0 || k == N / 2) ? 1.0 : 2.0;
-                const double a = 2.0 * M_PI * (double)((k * n) % N) / (double)N;
-                const double s = (double)w[(size_t)n] * ck / (double)N;
-                B[(size_t)(n * 2 * K + k)] = (float)(s * std::cos(a));
-                B[(size_t)(n * 2 * K + K + k)] = (k == 0 || k == N / 2) ? 0.0f
-                                                                        : (float)(-s * std::sin(a));
-            }
-        add_f32("ming.istft", { N, 2 * K }, std::move(B));
     }
     /* The speaker encoder's, when campplus.onnx was read. */
     if (find("campplus.xvector.tdnn.linear.weight")) {

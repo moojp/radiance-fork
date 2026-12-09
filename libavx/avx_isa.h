@@ -185,7 +185,7 @@ int         avx_par_force(int threads);
     X(win_finish)           X(chan_split)           X(interleave2)          X(iota)               \
     X(cu_repeat)            X(snake_aa)             X(int_affine)           X(sub_i32)            \
     X(ras_pick)             X(vq_encode)            X(vq_euclidean)         X(elu)                \
-    X(stop_status)          X(spec_polar)           X(istft_ola)                                  \
+    X(stop_status)          X(spec_polar)           X(istft_ola)            X(irfft)              \
     X(kaldi_fbank)          X(gauss_sample)         X(stats_pool)                                 \
     /* ---- sampling, and the drafter's token walk */                                             \
     X(sample_penalties)     X(sample_dry)           X(sample_temp)          X(sample_topk)        \

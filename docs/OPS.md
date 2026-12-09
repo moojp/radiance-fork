@@ -260,6 +260,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `end_status` | `M`(range) `end` `rep` | `ids`, `lane`, `status`:inout |
 | `stop_status` | `M`(range) `min_frame` `cap` | `logits`, `lane`, `frame`, `pos`, `ended`:inout, `status`:inout |
 | `spec_polar` | `M`(range) `n` `dtype` `clip`:f64 | `x` → `y` |
+| `irfft` | `M`(range) `n_fft` | `x`, `w`w → `y` |
 | `istft_ola` | `M`(range) `n_fft` `hop` `lead` | `frames`, `w`w → `y` |
 | `kaldi_fbank` | `M`(range) `frame` `shift` `bins` `n_mel` `cmn`/opt `dtype` | `x`, `basis`w, `mel`w → `y` |
 | `gauss_sample` | `M`(range) `n` `stream` `min_std`:f64 `dtype` | `x`, `seed` → `y` |

@@ -1455,6 +1455,7 @@ std::vector<Case> build_cases() {
     add("stop_status", { HI("M", 4), HI("min_frame", 0), HI("cap", 8) });
     for (const char* dt : { "bf16", "f32" })
         add("spec_polar", { HI("M", 5), HI("n", 37), HS("dtype", dt), HF("clip", 100.0) });
+    for (int nf : { 16, 30, 3528 }) add("irfft", { HI("M", 3), HI("n_fft", nf) });
     add("istft_ola", { HI("M", 100), HI("n_fft", 32), HI("hop", 8), HI("lead", 12) });
     add("istft_ola", { HI("M", 24), HI("n_fft", 16), HI("hop", 16), HI("lead", 0) });
     add("kaldi_fbank", { HI("M", 7), HI("frame", 40), HI("shift", 16), HI("bins", 17), HI("n_mel", 6),
