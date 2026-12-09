@@ -820,7 +820,10 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         if (!op_qat) return RAD_E_INVAL;
     }
 
-    const bool has_nq = !cfg.f32_stream &&
+    /* The fused norm+quantiser replaces the plain norm only when the linears read its codes.
+     * With bf16 linears (quant false) it would write codes nothing reads and leave the bf16
+     * plane stale, however available the op is in a loaded library. */
+    const bool has_nq = quant && !cfg.f32_stream &&
         (cfg.fused_norm_only ||
          rad_op_declared(b, i8 ? "rmsnorm_quant_i8" : "rmsnorm_quant_fp8") != 0);
     const int64_t nq_grp = cfg.act_i8 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
