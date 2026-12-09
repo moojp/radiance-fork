@@ -335,6 +335,7 @@ int gen_rad_grid_embed(const RadArgs* a, RadStream s);
 int gen_rad_grid_embed_aa(const RadArgs* a, RadStream s);
 int gen_rad_grid_embed_cpe(const RadArgs* a, RadStream s);
 int gen_rad_grid_embed_hw(const RadArgs* a, RadStream s);
+int gen_rad_grid_embed_sf(const RadArgs* a, RadStream s);
 int gen_rad_posemb_resample(const RadArgs* a, RadStream s);
 int gen_rad_conv3d_plain(const RadArgs* a, RadStream s);
 int gen_rad_group_norm(const RadArgs* a, RadStream s);

@@ -1655,6 +1655,12 @@ ROW_DEV_NOTUNE("grid_embed_hw_bf16", "grid_embed_hw", "elem",
     D_1,
     GEN_PRIO_ONLY, cGridEmbed, gen_rad_grid_embed_hw, nullptr, nullptr, nullptr, gen_shape_grid_embed_cpe),
 
+ROW_DEV_NOTUNE("grid_embed_sf_bf16", "grid_embed_sf", "elem",
+    "a learned position grid resampled half-pixel bilinear at scale_factor (size + offset) / side (Hy4-Flash)",
+    D_3,
+    D_1,
+    GEN_PRIO_ONLY, cGridEmbed, gen_rad_grid_embed_sf, nullptr, nullptr, nullptr, gen_shape_grid_embed),
+
 ROW_DEV_NOTUNE("posemb_resample", "posemb_resample", "elem",
     "a learned position table resampled bilinearly to a T_h x T_w grid, written as a table",
     "any S, T and n; table [S_h * S_w, n] and y contiguous",
