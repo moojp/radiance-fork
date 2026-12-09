@@ -76,6 +76,17 @@ constexpr int64_t kD = 896, kHeads = 14, kKvHeads = 2, kHd = 64, kFf = 4864;
 /* The flow head and the aggregator. */
 constexpr int64_t kDd = 1024, kDHeads = 16, kDFf = 4096, kTFreq = 256;
 static const double kEps = 1e-6;
+/* References (voice cloning): one clip of at most kRefLat latents, 19.2 s. Its AudioVAE encoder
+ * runs 4 frames of 882 a latent, then 5 rows a latent through its aggregator. */
+constexpr int64_t kRefLat = 240, kRefSamples = kRefLat * kSamplesPerLatent;
+constexpr int64_t kEncRows = 4 * kRefLat, kEncAggRows = 5 * kRefLat, kEncLayers = 24, kEncAgg = 4;
+constexpr int64_t kHopK = 896;   /* a frame's 882 samples and 14 zeros: a device GEMM's K */
+/* CAM++ (campplus.onnx) at 16 kHz: torchaudio's 44.1 -> 16 kHz resampler as a convolution over
+ * rows of 441 samples (160 out each), Kaldi fbank frames of 400 every 160, its TDNN halving them,
+ * context segments of 100 rows in its dense layers. */
+constexpr int64_t kRsIn = 441, kRsOut = 160, kRsRows = kRefSamples / kRsIn;
+constexpr int64_t kCamFrames = 1 + (kRsRows * kRsOut - 400) / 160, kCamT2 = (kCamFrames - 1) / 2 + 1;
+constexpr int64_t kCamSeg = 100, kCamSegs = (kCamT2 + kCamSeg - 1) / kCamSeg;
 
 /* {language}: upstream's "Target language: X." line, part of the prompt string it encodes. */
 static const char* kHead =
@@ -88,8 +99,14 @@ static const std::string kPlain = std::string(kHead) +
 static const std::string kDesign = std::string(kHead) +
     "  speaker_1:<|vision_start|><|vision_pad|><|vision_end|>\n Text input:\n{input}<|im_end|>\n"
     "<|im_start|>assistant\n{instructions}<|im_end|><audio>";
+/* A reference (upstream's zero-shot cloning with use_spk_emb): the speaker slot holds the clip's
+ * CAM++ embedding, its transcript goes before the text and its latents after `<audio>`. */
+static const std::string kClone = std::string(kHead) +
+    "  speaker_1:<|vision_start|><|vision_pad|><|vision_end|>\n Text input:\n{ref_text}{input}"
+    "<|im_end|>\n<|im_start|>assistant\n<audio>{ref_audio}";
 
-enum : int { kGrpLm = 0, kGrpDit = 100, kGrpAgg = 200, kGrpHead = 300, kGrpVoc = 400 };
+enum : int { kGrpLm = 0, kGrpDit = 100, kGrpAgg = 200, kGrpHead = 300, kGrpVoc = 400,
+             kGrpEnc = 500, kGrpCam = 600 };
 
 /* ================================================================== the networks */
 struct LmLayer {
@@ -111,10 +128,60 @@ struct Block {
 struct Stack {
     std::vector<Block> blk;
     rad_weight nf = 0, lin = 0, linb = 0, xe = 0, xeb = 0;
-    int64_t rows = 0, seq = 0;
+    int64_t rows = 0, seq = 0, idx_rows = 0;   /* the most rows; the idx table's entries */
     rad_buf cu = 0, pos = 0, last = 0, idx = 0;
     rad_op op_cu = 0, op_pos = 0, op_last = 0, op_idx = 0, op_gl = 0, op_nf = 0, op_lin = 0;
     rad_op op_xe = 0, op_asm = 0;
+};
+
+/* CAM++'s front: its FCM's convolutions, relus and residual adds over the fcm buffers. */
+struct CamStep {
+    char kind = 0;                 /* 'c' conv2d, 'r' relu, 'a' add */
+    int x = 0, y = 0, z = 0;       /* fcm buffer indices: in, (add's other), out */
+    rad_weight w = 0, bias = 0;
+    rad_op op = 0;
+};
+
+/* One of CAM++'s dense layers: BN + relu over the concatenation's first C channels, linear1 (BN
+ * folded) + relu, then the CAM layer (a dilated local conv masked by a context gate over the
+ * whole utterance's mean and its 100-row segments'), appended at column C. */
+struct CamDense {
+    int64_t C = 0, dil = 1;
+    rad_weight bs = 0, bh = 0, l1 = 0, l1b = 0, loc = 0, c1 = 0, c1b = 0, c2 = 0, c2b = 0;
+    rad_op op_bn = 0, op_bnr = 0, op_l1 = 0, op_l1r = 0, op_loc = 0, op_gm = 0, op_sm = 0;
+    rad_op op_ctx = 0, op_c1 = 0, op_c1r = 0, op_c2 = 0, op_c2s = 0, op_exp = 0, op_mul = 0;
+    rad_op op_cat = 0;
+};
+
+/* A reference's encoders, run in its PROMPT pass: the AudioVAE encoder (its latents) and CAM++
+ * (its speaker embedding). Every buffer is PERSIST: the pass runs them before the talker. */
+struct Ref {
+    /* ---- the AudioVAE encoder: frames of 882 -> fc1, fc2 -> 24 Qwen2 layers (window 65) -> norm;
+     * a cls row after every 4 -> 4 layers -> norm of each cls row -> fc3 -> the posterior's draw */
+    rad_weight fc1 = 0, fc2 = 0, fc2b = 0, enorm = 0, cls = 0, anorm = 0, fc3 = 0, fc3b = 0;
+    std::vector<LmLayer> enc, agg;
+    int64_t nblk = 0;
+    rad_buf b_ef = 0, b_ex = 0, b_eh = 0, b_eq = 0, b_ek = 0, b_ev = 0, b_ea = 0, b_eh2 = 0;
+    rad_buf b_egu = 0, b_eff = 0, b_ekv = 0, b_ebt = 0, b_ep = 0, b_ezero = 0, b_esel = 0, b_el = 0;
+    rad_buf b_eln = 0, b_ems = 0;
+    rad_op op_ebt = 0, op_efill = 0, op_ecast = 0, op_efc1 = 0, op_efc2 = 0, op_enorm = 0;
+    rad_op op_epf = 0, op_ezero = 0, op_ecls = 0, op_eflat = 0;
+    rad_op op_esel = 0, op_eg = 0, op_eanorm = 0, op_efc3 = 0, op_egs = 0;
+    /* ---- CAM++ */
+    rad_weight rs = 0, fbb = 0, fbm = 0, td = 0, tdb = 0, dense = 0, dbs = 0, dbh = 0;
+    rad_weight spk = 0, spkb = 0, tokspk = 0;
+    rad_weight tbs[3] = {}, tbh[3] = {}, tw[3] = {}, t3b = 0;
+    std::vector<CamStep> fcm;
+    std::vector<CamDense> dl;
+    rad_buf fb[9] = {};            /* fbank bf16, then the FCM's planes */
+    rad_buf b_pair = 0, b_scu = 0, b_rs = 0, b_fb32 = 0, b_cat = 0, b_bn = 0;
+    rad_buf b_l1 = 0, b_loc = 0, b_gm = 0, b_sm = 0, b_sc = 0, b_c1 = 0, b_m = 0, b_me = 0;
+    rad_buf b_cm = 0, b_t3 = 0, b_st = 0, b_st32 = 0, b_e = 0, b_e2 = 0, b_e3 = 0, b_spk = 0;
+    rad_buf b_tsidx = 0;
+    rad_op op_pair = 0, op_scu[kCamSegs] = {}, op_rs = 0, op_fb = 0, op_fbc = 0;
+    rad_op op_td = 0, op_tdr = 0, op_tbn[3] = {}, op_tbr[3] = {}, op_tl[3] = {}, op_t3r = 0;
+    rad_op op_stats = 0, op_st32 = 0, op_dense = 0, op_dbn = 0, op_e3 = 0, op_spk = 0, op_smap = 0, op_sgather = 0;
+    rad_op op_sadd = 0;
 };
 
 struct Model {
@@ -163,6 +230,13 @@ struct Model {
     rad_op op_nl[kMaxLanes] = {}, op_nf = 0, op_noise = 0, op_hgather = 0, op_y = 0;
     rad_op op_vd = 0, op_vg = 0, op_vdt = 0, op_step = 0, op_lstore = 0, op_hstore = 0;
     Stack dit{}, agg{};
+    int64_t agg_rows = 0;     /* the aggregator's most rows: lanes', or a reference's entries */
+
+    /* ---- references (m.clone): the clip's latents through the aggregator, its history */
+    bool clone = false;
+    rad_buf b_plat = 0, b_pxe = 0, b_pc = 0, b_pzero = 0;
+    rad_op op_pxe = 0, op_pzero = 0, op_pcls = 0, op_pxc = 0, op_pasm = 0, op_plin = 0;
+    rad_op op_hclone = 0;
 
     /* ---- the vocoder: AudioVAE's decoder (fc1, 4x linear upsample, 24 Qwen2 layers over an f32
      * residual, sliding window 65) and its ISTFT head (Linear 896 -> 3530, polar, inverse DFT as
@@ -184,6 +258,8 @@ struct Model {
     rad_op op_rowtab = 0, op_slot = 0, op_btab = 0, op_geom = 0;
     rad_op op_vfc = 0, op_vcast = 0, op_vup = 0, op_vnorm = 0, op_vhead = 0, op_vpolar = 0;
     rad_op op_vbasis = 0, op_vola[2] = {};
+
+    Ref ref{};
 };
 
 static Model g_model[MAX_SLOTS];
@@ -515,16 +591,18 @@ static int declare_frame(RadBuilder* b, Model& m) {
     m.b_y = pb(b, nm, "frame.y", RAD_BF16, { L2, D });
     m.b_xh = pb(b, nm, "frame.xh", RAD_BF16, { L2, kLat });
     m.b_xe = pb(b, nm, "frame.xe", RAD_BF16, { L2, D });
-    const int64_t R = 3 * L2;
-    m.b_sx = pb(b, nm, "frame.sx", RAD_BF16, { R, D });
-    m.b_sh = pb(b, nm, "frame.sh", RAD_BF16, { R, D });
-    m.b_sq = pb(b, nm, "frame.sq", RAD_BF16, { R, D });
-    m.b_sk = pb(b, nm, "frame.sk", RAD_BF16, { R, D });
-    m.b_sv = pb(b, nm, "frame.sv", RAD_BF16, { R, D });
-    m.b_sa = pb(b, nm, "frame.sa", RAD_BF16, { R, D });
-    m.b_sff = pb(b, nm, "frame.sff", RAD_BF16, { R, kDFf });
-    m.b_dl = pb(b, nm, "frame.dl", RAD_BF16, { L2, D });
-    m.b_dn = pb(b, nm, "frame.dn", RAD_BF16, { L2, D });
+    /* The stacks' rows: the flow head's 3 an entry, the aggregator's 2 (a reference's latents
+     * are entries of it too). */
+    const int64_t R = 3 * L2, RB = std::max(R, m.agg_rows), EB = std::max(L2, m.agg_rows / 2);
+    m.b_sx = pb(b, nm, "frame.sx", RAD_BF16, { RB, D });
+    m.b_sh = pb(b, nm, "frame.sh", RAD_BF16, { RB, D });
+    m.b_sq = pb(b, nm, "frame.sq", RAD_BF16, { RB, D });
+    m.b_sk = pb(b, nm, "frame.sk", RAD_BF16, { RB, D });
+    m.b_sv = pb(b, nm, "frame.sv", RAD_BF16, { RB, D });
+    m.b_sa = pb(b, nm, "frame.sa", RAD_BF16, { RB, D });
+    m.b_sff = pb(b, nm, "frame.sff", RAD_BF16, { RB, kDFf });
+    m.b_dl = pb(b, nm, "frame.dl", RAD_BF16, { EB, D });
+    m.b_dn = pb(b, nm, "frame.dn", RAD_BF16, { EB, D });
     m.b_vel = pb(b, nm, "frame.vel", RAD_BF16, { L2, kLat });
     m.b_vd = pb(b, nm, "frame.vd", RAD_BF16, { Lx, kLat });
     m.b_vg = pb(b, nm, "frame.vg", RAD_BF16, { Lx, kLat });
@@ -626,6 +704,7 @@ static int declare_frame(RadBuilder* b, Model& m) {
             v.push_back(-1 - (Lx + e % Lx));      /* the latent */
         }
         m.dit.op_idx = const_op(b, v, m.dit.idx, m.dit.idx);
+        m.dit.idx_rows = (int64_t)v.size();
     }
     m.op_y = add_op(b, L2, D, m.b_cemb, m.b_te, m.b_y);
     m.dit.op_asm = rows_op(b, "gather_rows2", R, D, { m.b_y, m.b_xe, m.dit.idx }, { m.b_sx });
@@ -653,18 +732,39 @@ static int declare_frame(RadBuilder* b, Model& m) {
     m.op_hstore = rows_op(b, "scatter_rows", Lx, kLat, { m.b_xh }, { m.b_hist });
 
     /* ---- 7. the aggregator: lanes entries of [cls, x(latent)], row 0 the talker's next input */
-    RAD_ARCH_TRY(declare_stack(b, m, m.agg, "agg", "linear_proj_audio", 2 * Lx, 2, kD, kGrpAgg));
+    RAD_ARCH_TRY(declare_stack(b, m, m.agg, "agg", "linear_proj_audio", m.agg_rows, 2, kD,
+                               kGrpAgg));
     m.agg.op_xe = bias_op(b, Lx, D, kLat, m.agg.xe, m.agg.xeb, m.b_xh, m.b_xe);
     {
+        /* Entry e is [cls, latent e]; a frame's lanes are a reference's first entries. */
         std::vector<int64_t> v;
         for (int64_t e = 0; e < Lx; ++e) {
             v.push_back(0);
             v.push_back(-1 - e);
         }
         m.agg.op_idx = const_op(b, v, m.agg.idx, m.agg.idx);
+        m.agg.idx_rows = (int64_t)v.size();
     }
     m.agg.op_asm = rows_op(b, "gather_rows2", 2 * Lx, D, { m.b_xe, m.agg.idx }, { m.b_sx });
     m.agg.op_lin = bias_op(b, Lx, kD, D, m.agg.lin, m.agg.linb, m.b_dn, m.b_x);
+    if (m.clone) {
+        /* A reference's latents: [cls, latent] each, laid out as [latents, 2 D] rows and read
+         * back as 2 rows each; row 0 into the prompt row it is. */
+        m.b_plat = pb(b, nm, "ref.latents", RAD_BF16, { kRefLat, kLat });
+        m.b_pxe = pb(b, nm, "ref.xe", RAD_BF16, { kRefLat, D });
+        m.b_pc = pb(b, nm, "ref.agg_in", RAD_BF16, { kRefLat, 2 * D });
+        m.b_pzero = pb(b, nm, "ref.agg_zero", RAD_I32, { kRefLat });
+        m.op_pxe = bias_op(b, kRefLat, D, kLat, m.agg.xe, m.agg.xeb, m.b_plat, m.b_pxe);
+        m.op_pzero = rad::arch::iota_op(b, kRefLat, 0, 0, m.b_pzero);
+        m.op_pcls = rows_op(b, "gather_rows", kRefLat, D, { m.b_pzero }, { m.b_pc });
+        m.op_pxc = cast_op(b, kRefLat, D, "bf16", "bf16", m.b_pxe, m.b_pc);
+        m.op_pasm = cast_op(b, 2 * kRefLat, D, "bf16", "bf16", m.b_pc, m.b_sx);
+        m.op_plin = bias_op(b, kRefLat, kD, D, m.agg.lin, m.agg.linb, m.b_dn, m.b_x);
+        m.op_hclone = rows_op(b, "scatter_rows", Lx, kLat, { m.b_plat }, { m.b_hist });
+        if (!m.b_plat || !m.b_pxe || !m.b_pc || !m.b_pzero || !m.op_pxe || !m.op_pzero ||
+            !m.op_pcls || !m.op_pxc || !m.op_pasm || !m.op_plin || !m.op_hclone)
+            return RAD_E_INVAL;
+    }
 
     return m.op_czero && m.op_zgather && m.op_stop && m.op_status && m.op_t0 && m.op_tsilu &&
                    m.op_t2 && m.op_cemb && m.op_m1 && m.op_s && m.op_sb && m.op_m1b && m.op_xzero &&
@@ -859,6 +959,484 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
                : RAD_E_INVAL;
 }
 
+/* ================================================================== a reference's encoders */
+/* Whether the model carries a reference's encoders: spk_head, the AudioVAE encoder and CAM++
+ * (campplus.onnx beside the checkpoint). Without them references are refused. A builder with no
+ * model behind it (a test) declares them. Maps the three weights it asks about
+ * (declare_reference declares them). */
+static const char* const kRefProbe[][2] = {
+    { "ref.spk.weight", "spk_head.weight" },
+    { "ref.enc.fc2.weight", "audio.encoder.fc2.weight" },
+    { "cam.dense.weight", "campplus.xvector.dense.linear.weight" },
+};
+
+static bool reference_weights(RadBuilder* b, Names& nm) {
+    for (const auto& n : kRefProbe)
+        if (map_copy(b, nm.f("%s", n[0]), n[1]) < 0) return false;
+    RadEncoding enc{};
+    if (rad_weight_encoding(b, nm.f("lm.tok.weight"), &enc, nullptr, nullptr) == RAD_E_NOTFOUND)
+        return true;
+    for (const auto& n : kRefProbe)
+        if (rad_weight_encoding(b, nm.f("%s", n[0]), &enc, nullptr, nullptr) != RAD_OK)
+            return false;
+    return true;
+}
+
+/* A weight reference_weights mapped. */
+static rad_weight probed(RadBuilder* b, Names& nm, const char* dn, uint32_t dt,
+                         std::initializer_list<int64_t> shape, int group) {
+    return decl_w(b, nm.f("%s", dn), dt, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                  grp_layer(group));
+}
+
+/* y = list over exactly the list's rows (int_affine reading x[src] where src >= 0). */
+static rad_op affine_op(RadBuilder* b, const std::vector<int64_t>& src,
+                        const std::vector<int64_t>& mul, const std::vector<int64_t>& add, rad_buf x,
+                        rad_buf y) {
+    std::string s, m, a;
+    for (size_t j = 0; j < src.size(); ++j) {
+        if (j) { s += ' '; m += ' '; a += ' '; }
+        s += std::to_string(src[j]);
+        m += std::to_string(mul[j]);
+        a += std::to_string(add[j]);
+    }
+    const int64_t n = (int64_t)src.size();
+    return rw(b, RAD_OP(b, "int_affine",
+                        RAD_PARAMS(RAD_RANGE("M", n, n), RAD_STR("src", s.c_str()),
+                                   RAD_STR("mul", m.c_str()), RAD_STR("add", a.c_str())),
+                        RAD_NOWEIGHTS),
+              { x }, { y });
+}
+
+static int declare_reference(RadBuilder* b, Model& m) {
+    Names& nm = m.nm;
+    Ref& r = m.ref;
+    const int64_t D = kD, qd = kHeads * kHd, kd = kKvHeads * kHd, RE = kEncAggRows;
+    const int64_t T = m.g.max_tok, V = m.g.n_vocab_all;
+    auto w = [&](const char* dn, const std::string& src, uint32_t dt,
+                 std::initializer_list<int64_t> sh, int grp) {
+        return wcopy(b, nm.f("%s", dn), src.c_str(), dt, sh, RAD_ACCESS_PER_TOKEN, grp);
+    };
+
+    /* ---------------------------------------------------------------- the AudioVAE encoder */
+    const std::string ep = "audio.encoder.";
+    /* fc1's 882 inputs zero-padded to kHopK. */
+    if (map_pad(b, nm.f("ref.enc.fc1.weight"), (ep + "fc1.weight").c_str(), 1, kHopK) < 0)
+        return RAD_E_INVAL;
+    r.fc1 = decl_w(b, nm.f("ref.enc.fc1.weight"), RAD_BF16, { D, kHopK }, RAD_ACCESS_PER_TOKEN,
+                   RAD_SHARD_NONE, grp_layer(kGrpEnc));
+    r.fc2 = probed(b, nm, "ref.enc.fc2.weight", RAD_BF16, { D, D }, kGrpEnc);
+    r.fc2b = w("ref.enc.fc2.bias", ep + "fc2.bias", RAD_BF16, { D }, kGrpEnc);
+    r.enorm = w("ref.enc.norm.weight", ep + "encoder.norm.weight", RAD_F32, { D }, kGrpEnc);
+    r.cls = w("ref.enc.cls", ep + "cls_embed", RAD_BF16, { 1, D }, kGrpEnc);
+    r.anorm = w("ref.agg.norm.weight", ep + "aggregator.norm.weight", RAD_F32, { D }, kGrpEnc);
+    r.fc3 = w("ref.enc.fc3.weight", ep + "fc3.weight", RAD_BF16, { 2 * kLat, D }, kGrpEnc);
+    r.fc3b = w("ref.enc.fc3.bias", ep + "fc3.bias", RAD_BF16, { 2 * kLat }, kGrpEnc);
+    if (!r.fc1 || !r.fc2 || !r.fc2b || !r.enorm || !r.cls || !r.anorm || !r.fc3 || !r.fc3b)
+        return RAD_E_INVAL;
+    r.nblk = (RE + m.kv_bs - 1) / m.kv_bs;
+    r.b_ef = pb(b, nm, "ref.enc.frames", RAD_BF16, { kEncRows, kHopK });
+    r.b_ex = pb(b, nm, "ref.enc.x", RAD_BF16, { RE, D });
+    r.b_eh = pb(b, nm, "ref.enc.h", RAD_BF16, { RE, D });
+    r.b_eq = pb(b, nm, "ref.enc.q", RAD_BF16, { RE, qd });
+    r.b_ek = pb(b, nm, "ref.enc.k", RAD_BF16, { RE, kd });
+    r.b_ev = pb(b, nm, "ref.enc.v", RAD_BF16, { RE, kd });
+    r.b_ea = pb(b, nm, "ref.enc.attn", RAD_BF16, { RE, qd });
+    r.b_eh2 = pb(b, nm, "ref.enc.h2", RAD_BF16, { RE, D });
+    r.b_egu = pb(b, nm, "ref.enc.gu", RAD_BF16, { RE, 2 * kFf });
+    r.b_eff = pb(b, nm, "ref.enc.ff", RAD_BF16, { RE, kFf });
+    r.b_ekv = pb(b, nm, "ref.enc.kv", RAD_BF16, { r.nblk, kKvHeads, m.kv_bs, 2 * kHd });
+    r.b_ebt = pb(b, nm, "ref.enc.btab", RAD_I32, { 1, r.nblk });
+    r.b_ep = pb(b, nm, "ref.enc.patches", RAD_BF16, { kRefLat, 5 * D });
+    r.b_ezero = pb(b, nm, "ref.enc.zero", RAD_I32, { kRefLat });
+    r.b_esel = pb(b, nm, "ref.enc.sel", RAD_I32, { kRefLat });
+    r.b_el = pb(b, nm, "ref.enc.last", RAD_BF16, { kRefLat, D });
+    r.b_eln = pb(b, nm, "ref.enc.lastn", RAD_BF16, { kRefLat, D });
+    r.b_ems = pb(b, nm, "ref.enc.moments", RAD_BF16, { kRefLat, 2 * kLat });
+
+    r.op_ebt = iota_op(b, r.nblk, r.nblk, r.b_ebt);
+    r.op_efill = fill_op(b, kEncRows, kHopK, "bf16", 0.0, r.b_ef);
+    r.op_ecast = rw(b, RAD_OP(b, "cast",
+                              RAD_PARAMS(RAD_RANGE("M", 1, kEncRows), RAD_INT("n", kHop),
+                                         RAD_STR("from", "f32"), RAD_STR("to", "bf16")),
+                              RAD_NOWEIGHTS),
+                    {}, { r.b_ef });
+    r.op_efc1 = gemm_op(b, kEncRows, D, kHopK, r.fc1, r.b_ef, r.b_eh);
+    r.op_efc2 = bias_op(b, kEncRows, D, D, r.fc2, r.fc2b, r.b_eh, r.b_ex);
+    for (int st = 0; st < 2; ++st) {
+        std::vector<LmLayer>& stack = st ? r.agg : r.enc;
+        const int64_t nl = st ? kEncAgg : kEncLayers;
+        stack.resize((size_t)nl);
+        for (int64_t l = 0; l < nl; ++l) {
+            LmLayer& L = stack[(size_t)l];
+            const int li = (int)l, grp = kGrpEnc + 1 + st * 32 + li;
+            const char* sp = st ? "aggregator" : "encoder";
+            const char* dp = st ? "ref.agg" : "ref.enc";
+            auto src = [&](const char* t) {
+                return nm.ckpt("audio.encoder.%s.layers.%d.%s", sp, li, t);
+            };
+            auto dn = [&](const char* t) { return nm.f("%s.%d.%s", dp, li, t); };
+            L.n1 = wcopy(b, dn("attn_norm.weight"), src("input_layernorm.weight"), RAD_F32, { D },
+                         RAD_ACCESS_PER_TOKEN, grp);
+            L.n2 = wcopy(b, dn("ffn_norm.weight"), src("post_attention_layernorm.weight"), RAD_F32,
+                         { D }, RAD_ACCESS_PER_TOKEN, grp);
+            L.q = wcopy(b, dn("q.weight"), src("self_attn.q_proj.weight"), RAD_BF16, { qd, D },
+                        RAD_ACCESS_PER_TOKEN, grp);
+            L.qb = wcopy(b, dn("q.bias"), src("self_attn.q_proj.bias"), RAD_BF16, { qd },
+                         RAD_ACCESS_PER_TOKEN, grp);
+            L.k = wcopy(b, dn("k.weight"), src("self_attn.k_proj.weight"), RAD_BF16, { kd, D },
+                        RAD_ACCESS_PER_TOKEN, grp);
+            L.kb = wcopy(b, dn("k.bias"), src("self_attn.k_proj.bias"), RAD_BF16, { kd },
+                         RAD_ACCESS_PER_TOKEN, grp);
+            L.v = wcopy(b, dn("v.weight"), src("self_attn.v_proj.weight"), RAD_BF16, { kd, D },
+                        RAD_ACCESS_PER_TOKEN, grp);
+            L.vb = wcopy(b, dn("v.bias"), src("self_attn.v_proj.bias"), RAD_BF16, { kd },
+                         RAD_ACCESS_PER_TOKEN, grp);
+            L.o = wcopy(b, dn("o.weight"), src("self_attn.o_proj.weight"), RAD_BF16, { D, qd },
+                        RAD_ACCESS_PER_TOKEN, grp);
+            if (map_concat(b, dn("gate_up.weight"),
+                           { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") }) < 0)
+                return RAD_E_INVAL;
+            L.gu = decl_w(b, dn("gate_up.weight"), RAD_BF16, { 2 * kFf, D }, RAD_ACCESS_PER_TOKEN,
+                          RAD_SHARD_NONE, grp_layer(grp));
+            L.down = wcopy(b, dn("down.weight"), src("mlp.down_proj.weight"), RAD_BF16, { D, kFf },
+                           RAD_ACCESS_PER_TOKEN, grp);
+            if (!L.n1 || !L.n2 || !L.q || !L.qb || !L.k || !L.kb || !L.v || !L.vb || !L.o ||
+                !L.gu || !L.down)
+                return RAD_E_INVAL;
+            /* Qwen2 in bf16 (upstream casts the waveform to bf16 first): the residual bf16, causal
+             * attention over a window of 65 keys (flash_attention_2's (64, 64)), all the rows of
+             * the clip one sequence at positions 0 on. */
+            L.op_n1 = norm_op(b, RE, D, L.n1, r.b_ex, r.b_eh);
+            L.op_q = bias_op(b, RE, qd, D, L.q, L.qb, r.b_eh, r.b_eq);
+            L.op_k = bias_op(b, RE, kd, D, L.k, L.kb, r.b_eh, r.b_ek);
+            L.op_v = bias_op(b, RE, kd, D, L.v, L.vb, r.b_eh, r.b_ev);
+            L.op_rq = rope_op(b, RE, kHeads, "neox", r.b_eq, m.b_rowtab);
+            L.op_rk = rope_op(b, RE, kKvHeads, "neox", r.b_ek, m.b_rowtab);
+            L.op_kv = rw(b, RAD_OP(b, "kv_store",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, RE), RAD_INT("head_dim", kHd),
+                                              RAD_INT("n_head_kv", kKvHeads),
+                                              RAD_INT("block_size", m.kv_bs),
+                                              RAD_STR("kv_dtype", "bf16")),
+                                   RAD_NOWEIGHTS),
+                         { r.b_ek, r.b_ev, m.b_rowtab }, { r.b_ekv });
+            L.op_attn = rw(b, RAD_OP(b, "attn_paged",
+                                     RAD_PARAMS(RAD_RANGE("q_len", 1, RE), RAD_INT("head_dim", kHd),
+                                                RAD_INT("gqa", kHeads / kKvHeads),
+                                                RAD_INT("causal", 1), RAD_INT("window", kDecWin),
+                                                RAD_INT("n_head", kHeads),
+                                                RAD_INT("block_size", m.kv_bs),
+                                                RAD_INT("max_seqs", 1),
+                                                RAD_INT("max_ctx", r.nblk * m.kv_bs),
+                                                RAD_STR("q_dtype", "bf16"),
+                                                RAD_STR("kv_dtype", "bf16")),
+                                     RAD_NOWEIGHTS),
+                           { r.b_eq, r.b_ekv, r.b_ebt, m.b_rowtab }, { r.b_ea });
+            L.op_o = gemm_op(b, RE, D, qd, L.o, r.b_ea, r.b_eh2);
+            L.op_add1 = add_op(b, RE, D, r.b_ex, r.b_eh2, r.b_ex);
+            L.op_n2 = norm_op(b, RE, D, L.n2, r.b_ex, r.b_eh);
+            L.op_gu = gemm_op(b, RE, 2 * kFf, D, L.gu, r.b_eh, r.b_egu);
+            L.op_act = rows_op(b, "silu_mul", RE, kFf, { r.b_egu }, { r.b_eff });
+            L.op_down = gemm_op(b, RE, D, kFf, L.down, r.b_eff, r.b_eh2);
+            L.op_add2 = add_op(b, RE, D, r.b_ex, r.b_eh2, r.b_ex);
+            if (!L.op_n1 || !L.op_q || !L.op_k || !L.op_v || !L.op_rq || !L.op_rk || !L.op_kv ||
+                !L.op_attn || !L.op_o || !L.op_add1 || !L.op_n2 || !L.op_gu || !L.op_act ||
+                !L.op_down || !L.op_add2)
+                return RAD_E_INVAL;
+        }
+    }
+    r.op_enorm = norm_op(b, kEncRows, D, r.enorm, r.b_ex, r.b_eh);
+    /* Each patch of 4 frames, then the cls row: [latents, 5 D] rows, read back as 5 rows each
+     * (copies of contiguous rows at another width). */
+    r.op_epf = cast_op(b, kRefLat, 4 * D, "bf16", "bf16", r.b_eh, r.b_ep);
+    r.op_ezero = rad::arch::iota_op(b, kRefLat, 0, 0, r.b_ezero);
+    r.op_ecls = rows_op(b, "gather_rows", kRefLat, D, { r.b_ezero }, { r.b_ep });
+    r.op_eflat = cast_op(b, RE, D, "bf16", "bf16", r.b_ep, r.b_ex);
+    r.op_esel = rad::arch::iota_op(b, kRefLat, 4, 5, r.b_esel);
+    r.op_eg = rows_op(b, "gather_rows", kRefLat, D, { r.b_ex, r.b_esel }, { r.b_el });
+    r.op_eanorm = norm_op(b, kRefLat, D, r.anorm, r.b_el, r.b_eln);
+    r.op_efc3 = bias_op(b, kRefLat, 2 * kLat, D, r.fc3, r.fc3b, r.b_eln, r.b_ems);
+    /* OobleckDiagonalGaussianDistribution.sample: mean + (softplus(scale) + 1e-4) z, z the
+     * request seed's stream 1, element t 64 + d (the lane's frame noise is stream 0). */
+    r.op_egs = rw(b, RAD_OP(b, "gauss_sample",
+                            RAD_PARAMS(RAD_RANGE("M", 1, kRefLat), RAD_INT("n", kLat),
+                                       RAD_INT("stream", 1), RAD_F64("min_std", 1e-4),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_NOWEIGHTS),
+                  { r.b_ems }, { m.b_plat });
+    if (!r.b_ef || !r.b_ex || !r.b_eh || !r.b_eq || !r.b_ek || !r.b_ev || !r.b_ea || !r.b_eh2 ||
+        !r.b_egu || !r.b_eff || !r.b_ekv || !r.b_ebt || !r.b_ep || !r.b_ezero || !r.b_esel || !r.b_el ||
+        !r.b_eln || !r.b_ems || !r.op_ebt || !r.op_ecast || !r.op_efc1 || !r.op_efc2 ||
+        !r.op_enorm || !r.op_efill || !r.op_epf || !r.op_ezero || !r.op_ecls || !r.op_eflat ||
+        !r.op_esel || !r.op_eg || !r.op_eanorm ||
+        !r.op_efc3 || !r.op_egs)
+        return RAD_E_INVAL;
+
+    /* ---------------------------------------------------------------- CAM++ */
+    const int64_t TF = kCamFrames, T2 = kCamT2, NS = kCamSegs;
+    const std::string cp = "campplus.";
+    auto cw = [&](const std::string& dn, const std::string& src, uint32_t dt,
+                  std::initializer_list<int64_t> sh) {
+        return wcopy(b, nm.f("%s", dn.c_str()), (cp + src).c_str(), dt, sh, RAD_ACCESS_PER_TOKEN,
+                     kGrpCam);
+    };
+    r.rs = W(b, nm, "cam.resample", "ming.resample16k", RAD_F32, { kRsOut, kRsIn, 3 }, kGrpCam);
+    r.fbb = W(b, nm, "cam.fbank.basis", "ming.fbank_basis", RAD_F32, { 514, 400 }, kGrpCam);
+    r.fbm = W(b, nm, "cam.fbank.mel", "ming.fbank_mel", RAD_F32, { 80, 257 }, kGrpCam);
+    r.td = W(b, nm, "cam.tdnn.weight", "ming.cam_tdnn", RAD_BF16, { 128, 320, 5 }, kGrpCam);
+    r.tdb = cw("cam.tdnn.bias", "xvector.tdnn.linear.bias", RAD_BF16, { 128 });
+    r.dense = probed(b, nm, "cam.dense.weight", RAD_F32, { 192, 1024 }, kGrpCam);
+    r.dbs = cw("cam.dense.bn.scale", "xvector.dense.nonlinear.batchnorm.scale", RAD_F32, { 192 });
+    r.dbh = cw("cam.dense.bn.shift", "xvector.dense.nonlinear.batchnorm.shift", RAD_F32, { 192 });
+    r.spk = probed(b, nm, "ref.spk.weight", RAD_BF16, { D, 192 }, kGrpCam);
+    r.spkb = W(b, nm, "ref.spk.bias", "spk_head.bias", RAD_BF16, { D }, kGrpCam);
+    r.tokspk = W(b, nm, "lm.tok_spk", "ming.tok_spk", RAD_I32, { V }, kGrpCam);
+    if (!r.rs || !r.fbb || !r.fbm || !r.td || !r.tdb || !r.dense || !r.dbs || !r.dbh || !r.spk ||
+        !r.spkb || !r.tokspk)
+        return RAD_E_INVAL;
+
+    r.b_pair = pb(b, nm, "cam.pairs", RAD_I32, { 6 });
+    r.b_scu = pb(b, nm, "cam.segcu", RAD_I32, { NS + 1 });
+    r.b_rs = pb(b, nm, "cam.wave16", RAD_F32, { kRsRows, kRsOut });
+    r.b_fb32 = pb(b, nm, "cam.fbank32", RAD_F32, { TF, 80 });
+    const int64_t fw[9] = { 80, 2560, 1280, 1280, 1280, 640, 640, 640, 320 };
+    for (int i = 0; i < 9; ++i) r.fb[i] = pb(b, nm, nm.ckpt("cam.fcm%d", i), RAD_BF16, { TF, fw[i] });
+    r.b_cat = pb(b, nm, "cam.cat", RAD_BF16, { T2, 1024 });
+    r.b_bn = pb(b, nm, "cam.bn", RAD_BF16, { T2, 1024 });
+    r.b_l1 = pb(b, nm, "cam.l1", RAD_BF16, { T2, 128 });
+    r.b_loc = pb(b, nm, "cam.local", RAD_BF16, { T2, 32 });
+    r.b_gm = pb(b, nm, "cam.gmean", RAD_BF16, { 1, 128 });
+    r.b_sm = pb(b, nm, "cam.smean", RAD_BF16, { NS, 128 });
+    r.b_sc = pb(b, nm, "cam.ctx", RAD_BF16, { NS, 128 });
+    r.b_c1 = pb(b, nm, "cam.c1", RAD_BF16, { NS, 64 });
+    r.b_m = pb(b, nm, "cam.mask", RAD_BF16, { NS, 32 });
+    r.b_me = pb(b, nm, "cam.maskx", RAD_BF16, { NS * kCamSeg, 32 });
+    r.b_cm = pb(b, nm, "cam.out", RAD_BF16, { T2, 32 });
+    r.b_t3 = pb(b, nm, "cam.t3", RAD_BF16, { T2, 512 });
+    r.b_st = pb(b, nm, "cam.stats", RAD_BF16, { 1, 1024 });
+    r.b_st32 = pb(b, nm, "cam.stats32", RAD_F32, { 1, 1024 });
+    r.b_e = pb(b, nm, "cam.emb0", RAD_F32, { 1, 192 });
+    r.b_e2 = pb(b, nm, "cam.emb32", RAD_F32, { 1, 192 });
+    r.b_e3 = pb(b, nm, "cam.emb", RAD_BF16, { 1, 192 });
+    r.b_spk = pb(b, nm, "ref.spk", RAD_BF16, { 1, D });
+    r.b_tsidx = pb(b, nm, "ref.spk_rows", RAD_I32, { T });
+    for (rad_buf x : { r.b_pair, r.b_scu, r.b_rs, r.b_fb32, r.b_cat, r.b_bn, r.b_l1,
+                       r.b_loc, r.b_gm, r.b_sm, r.b_sc, r.b_c1, r.b_m, r.b_me, r.b_cm, r.b_t3,
+                       r.b_st, r.b_st32, r.b_e, r.b_e2, r.b_e3, r.b_spk, r.b_tsidx })
+        if (!x) return RAD_E_INVAL;
+    for (rad_buf x : r.fb)
+        if (!x) return RAD_E_INVAL;
+
+    /* Sequence bounds from the pass's lengths: x is rowtab's entry n (n itself). [0, n] ... */
+    r.op_pair = affine_op(b, { -1, 0 }, { 0, 1 }, { 0, 0 }, m.b_rowtab, r.b_pair);
+    /* ... and the 100-row segments of n rows, one op a segment count. */
+    for (int64_t S = 1; S <= NS; ++S) {
+        std::vector<int64_t> src, mul, add;
+        for (int64_t k = 0; k < S; ++k) src.push_back(-1), mul.push_back(0), add.push_back(k * kCamSeg);
+        src.push_back(0), mul.push_back(1), add.push_back(0);
+        r.op_scu[S - 1] = affine_op(b, src, mul, add, m.b_rowtab, r.b_scu);
+        if (!r.op_scu[S - 1]) return RAD_E_INVAL;
+    }
+    /* The resampler over the clip's rows of 441 (read in place: the clip ends the batch's samples,
+     * a hop of zeros after it), Kaldi's fbank with the utterance mean taken off, bf16 from there
+     * (the reference runs CAM++ in f32: bf16 keeps its embedding within cosine 0.9999). */
+    r.op_rs = rw(b, RAD_OP(b, "conv1d",
+                           RAD_PARAMS(RAD_RANGE("M", 1, kRsRows), RAD_INT("cin", kRsIn),
+                                      RAD_INT("cout", kRsOut), RAD_INT("k", 3), RAD_INT("dil", 1),
+                                      RAD_STR("dtype", "f32")),
+                           RAD_WEIGHTS(r.rs)),
+                 { r.b_pair }, { r.b_rs });
+    r.op_fb = rw(b, RAD_OP(b, "kaldi_fbank",
+                           RAD_PARAMS(RAD_RANGE("M", 1, TF), RAD_INT("frame", 400),
+                                      RAD_INT("shift", 160), RAD_INT("bins", 257),
+                                      RAD_INT("n_mel", 80), RAD_INT("cmn", 1),
+                                      RAD_STR("dtype", "f32")),
+                           RAD_WEIGHTS(r.fbb, r.fbm)),
+                 { r.b_rs }, { r.b_fb32 });
+    r.op_fbc = cast_op(b, TF, 80, "f32", "bf16", r.b_fb32, r.fb[0]);
+    if (!r.op_pair || !r.op_rs || !r.op_fb || !r.op_fbc) return RAD_E_INVAL;
+
+    /* The FCM: conv1, two residual layers of two blocks (the first halving the frequencies, with
+     * a 1x1 shortcut), conv2 halving them again: [T, 80] -> [T, 10 x 32]. A kernel [freq, time]
+     * is conv2d's t_last; frequency is its width, stepped by stride_w. */
+    auto conv = [&](const std::string& nmw, int x, int y, int64_t W, int64_t cin, int64_t k,
+                    int64_t sw) -> int {
+        CamStep st;
+        st.kind = 'c', st.x = x, st.y = y;
+        st.w = cw("cam." + nmw + ".weight", "head." + nmw + ".weight", RAD_BF16, { 32, cin, k, k });
+        st.bias = cw("cam." + nmw + ".bias", "head." + nmw + ".bias", RAD_BF16, { 32 });
+        if (!st.w || !st.bias) return RAD_E_INVAL;
+        st.op = rw(b, RAD_OP(b, "conv2d",
+                             RAD_PARAMS(RAD_RANGE("M", 1, TF), RAD_INT("width", W),
+                                        RAD_INT("cin", cin), RAD_INT("cout", 32), RAD_INT("kh", k),
+                                        RAD_INT("kw", k), RAD_INT("stride", 1),
+                                        RAD_INT("pad", k / 2), RAD_INT("stride_w", sw),
+                                        RAD_INT("t_last", 1), RAD_STR("dtype", "bf16")),
+                             RAD_WEIGHTS(st.w, st.bias)),
+                   { r.fb[x], r.b_pair }, { r.fb[y] });
+        if (!st.op) return RAD_E_INVAL;
+        r.fcm.push_back(st);
+        return RAD_OK;
+    };
+    auto relu = [&](int y) -> int {
+        CamStep st;
+        st.kind = 'r', st.x = st.y = y;
+        st.op = unary(b, "relu", TF, fw[y], r.fb[y], r.fb[y]);
+        if (!st.op) return RAD_E_INVAL;
+        r.fcm.push_back(st);
+        return RAD_OK;
+    };
+    auto addr = [&](int x, int z, int y) -> int {
+        CamStep st;
+        st.kind = 'a', st.x = x, st.z = z, st.y = y;
+        st.op = add_op(b, TF, fw[y], r.fb[x], r.fb[z], r.fb[y]);
+        if (!st.op) return RAD_E_INVAL;
+        r.fcm.push_back(st);
+        return relu(y);
+    };
+    /* fb: 0 fbank, 1 [T, 80x32], 2-4 [T, 40x32], 5-7 [T, 20x32], 8 [T, 10x32] */
+    RAD_ARCH_TRY(conv("conv1", 0, 1, 80, 1, 3, 1));
+    RAD_ARCH_TRY(relu(1));
+    RAD_ARCH_TRY(conv("layer1.layer1.0.conv1", 1, 2, 80, 32, 3, 2));
+    RAD_ARCH_TRY(relu(2));
+    RAD_ARCH_TRY(conv("layer1.layer1.0.conv2", 2, 3, 40, 32, 3, 1));
+    RAD_ARCH_TRY(conv("layer1.layer1.0.shortcut.shortcut.0", 1, 4, 80, 32, 1, 2));
+    RAD_ARCH_TRY(addr(3, 4, 3));
+    RAD_ARCH_TRY(conv("layer1.layer1.1.conv1", 3, 2, 40, 32, 3, 1));
+    RAD_ARCH_TRY(relu(2));
+    RAD_ARCH_TRY(conv("layer1.layer1.1.conv2", 2, 4, 40, 32, 3, 1));
+    RAD_ARCH_TRY(addr(4, 3, 4));
+    RAD_ARCH_TRY(conv("layer2.layer2.0.conv1", 4, 5, 40, 32, 3, 2));
+    RAD_ARCH_TRY(relu(5));
+    RAD_ARCH_TRY(conv("layer2.layer2.0.conv2", 5, 6, 20, 32, 3, 1));
+    RAD_ARCH_TRY(conv("layer2.layer2.0.shortcut.shortcut.0", 4, 7, 40, 32, 1, 2));
+    RAD_ARCH_TRY(addr(6, 7, 6));
+    RAD_ARCH_TRY(conv("layer2.layer2.1.conv1", 6, 5, 20, 32, 3, 1));
+    RAD_ARCH_TRY(relu(5));
+    RAD_ARCH_TRY(conv("layer2.layer2.1.conv2", 5, 7, 20, 32, 3, 1));
+    RAD_ARCH_TRY(addr(7, 6, 7));
+    RAD_ARCH_TRY(conv("conv2", 7, 8, 20, 32, 3, 2));
+    RAD_ARCH_TRY(relu(8));
+
+    /* The TDNN: k 5, stride 2 (zero padding 2) + relu, into the concatenation's first 128. */
+    r.op_td = rw(b, RAD_OP(b, "conv1d",
+                           RAD_PARAMS(RAD_RANGE("M", 1, TF), RAD_INT("cin", 320),
+                                      RAD_INT("cout", 128), RAD_INT("k", 5), RAD_INT("dil", 1),
+                                      RAD_INT("stride", 2), RAD_INT("pad", 2),
+                                      RAD_STR("dtype", "bf16")),
+                           RAD_WEIGHTS(r.td, r.tdb)),
+                 { r.fb[8], r.b_pair }, { r.b_cat });
+    r.op_tdr = unary(b, "relu", T2, 128, r.b_cat, r.b_cat);
+    if (!r.op_td || !r.op_tdr) return RAD_E_INVAL;
+
+    const int64_t blocks[3][3] = { { 12, 128, 1 }, { 24, 256, 2 }, { 16, 512, 2 } };
+    for (int bi = 0; bi < 3; ++bi) {
+        for (int64_t i = 1; i <= blocks[bi][0]; ++i) {
+            CamDense L;
+            L.C = blocks[bi][1] + 32 * (i - 1);
+            L.dil = blocks[bi][2];
+            const std::string sp = "xvector.block" + std::to_string(bi + 1) + ".tdnnd" +
+                                   std::to_string(i) + ".";
+            const std::string dp = "cam.b" + std::to_string(bi + 1) + "." + std::to_string(i) + ".";
+            L.bs = cw(dp + "bn.scale", sp + "nonlinear1.batchnorm.scale", RAD_F32, { L.C });
+            L.bh = cw(dp + "bn.shift", sp + "nonlinear1.batchnorm.shift", RAD_F32, { L.C });
+            L.l1 = cw(dp + "l1.weight", sp + "linear1.weight", RAD_BF16, { 128, L.C });
+            L.l1b = cw(dp + "l1.bias", sp + "linear1.bias", RAD_BF16, { 128 });
+            L.loc = cw(dp + "local.weight", sp + "cam_layer.linear_local.weight", RAD_BF16,
+                       { 32, 128, 3 });
+            L.c1 = cw(dp + "c1.weight", sp + "cam_layer.linear1.weight", RAD_BF16, { 64, 128 });
+            L.c1b = cw(dp + "c1.bias", sp + "cam_layer.linear1.bias", RAD_BF16, { 64 });
+            L.c2 = cw(dp + "c2.weight", sp + "cam_layer.linear2.weight", RAD_BF16, { 32, 64 });
+            L.c2b = cw(dp + "c2.bias", sp + "cam_layer.linear2.bias", RAD_BF16, { 32 });
+            if (!L.bs || !L.bh || !L.l1 || !L.l1b || !L.loc || !L.c1 || !L.c1b || !L.c2 || !L.c2b)
+                return RAD_E_INVAL;
+            L.op_bn = rw(b, RAD_OP(b, "chan_stats",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, T2), RAD_INT("n", L.C),
+                                              RAD_STR("mode", "denorm"), RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(L.bh, L.bs)),
+                         { r.b_cat }, { r.b_bn });
+            L.op_bnr = unary(b, "relu", T2, L.C, r.b_bn, r.b_bn);
+            L.op_l1 = bias_op(b, T2, 128, L.C, L.l1, L.l1b, r.b_bn, r.b_l1);
+            L.op_l1r = unary(b, "relu", T2, 128, r.b_l1, r.b_l1);
+            L.op_loc = rw(b, RAD_OP(b, "conv1d",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T2), RAD_INT("cin", 128),
+                                               RAD_INT("cout", 32), RAD_INT("k", 3),
+                                               RAD_INT("dil", L.dil), RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(L.loc)),
+                          { r.b_l1, r.b_pair }, { r.b_loc });
+            L.op_gm = rows_op(b, "seg_mean", 1, 128, { r.b_l1, r.b_pair }, { r.b_gm });
+            L.op_sm = rows_op(b, "seg_mean", NS, 128, { r.b_l1, r.b_scu }, { r.b_sm });
+            L.op_ctx = add_op(b, NS, 128, r.b_sm, r.b_gm, r.b_sc);
+            L.op_c1 = bias_op(b, NS, 64, 128, L.c1, L.c1b, r.b_sc, r.b_c1);
+            L.op_c1r = unary(b, "relu", NS, 64, r.b_c1, r.b_c1);
+            L.op_c2 = bias_op(b, NS, 32, 64, L.c2, L.c2b, r.b_c1, r.b_m);
+            L.op_c2s = unary(b, "sigmoid", NS, 32, r.b_m, r.b_m);
+            /* Each segment's mask over its 100 rows. */
+            L.op_exp = rows_op(b, "resample_nearest", NS * kCamSeg, 32, { r.b_m }, { r.b_me });
+            L.op_mul = rows_op(b, "mul", T2, 32, { r.b_loc, r.b_me }, { r.b_cm });
+            L.op_cat = cast_op(b, T2, 32, "bf16", "bf16", r.b_cm, r.b_cat);
+            if (!L.op_bn || !L.op_bnr || !L.op_l1 || !L.op_l1r || !L.op_loc || !L.op_gm ||
+                !L.op_sm || !L.op_ctx || !L.op_c1 || !L.op_c1r || !L.op_c2 || !L.op_c2s || !L.op_exp ||
+                !L.op_mul || !L.op_cat)
+                return RAD_E_INVAL;
+            r.dl.push_back(L);
+        }
+        /* The transit: BN + relu, 1x1 halving the channels (transit3's carries out_nonlinear's
+         * BN folded in, then its relu). */
+        const int64_t Cf = blocks[bi][1] + 32 * blocks[bi][0], Co = Cf / 2;
+        const std::string sp = "xvector.transit" + std::to_string(bi + 1) + ".";
+        const std::string dp = "cam.t" + std::to_string(bi + 1) + ".";
+        r.tbs[bi] = cw(dp + "bn.scale", sp + "nonlinear.batchnorm.scale", RAD_F32, { Cf });
+        r.tbh[bi] = cw(dp + "bn.shift", sp + "nonlinear.batchnorm.shift", RAD_F32, { Cf });
+        r.tw[bi] = cw(dp + "weight", sp + "linear.weight", RAD_BF16, { Co, Cf });
+        if (!r.tbs[bi] || !r.tbh[bi] || !r.tw[bi]) return RAD_E_INVAL;
+        r.op_tbn[bi] = rw(b, RAD_OP(b, "chan_stats",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T2), RAD_INT("n", Cf),
+                                               RAD_STR("mode", "denorm"), RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(r.tbh[bi], r.tbs[bi])),
+                          { r.b_cat }, { r.b_bn });
+        r.op_tbr[bi] = unary(b, "relu", T2, Cf, r.b_bn, r.b_bn);
+        if (bi < 2) {
+            r.op_tl[bi] = gemm_op(b, T2, Co, Cf, r.tw[bi], r.b_bn, r.b_cat);
+        } else {
+            r.t3b = cw(dp + "bias", sp + "linear.bias", RAD_BF16, { Co });
+            if (!r.t3b) return RAD_E_INVAL;
+            r.op_tl[bi] = bias_op(b, T2, Co, Cf, r.tw[bi], r.t3b, r.b_bn, r.b_t3);
+            r.op_t3r = unary(b, "relu", T2, Co, r.b_t3, r.b_t3);
+        }
+        if (!r.op_tbn[bi] || !r.op_tbr[bi] || !r.op_tl[bi]) return RAD_E_INVAL;
+    }
+    /* Statistics pooling (mean, unbiased std), the dense layer and its BN: the embedding; then
+     * spk_head into the speaker slot's row of the prompt. The BN has no affine and a small
+     * variance: it takes the mean off after scaling, which bf16 would cancel badly, so the dense
+     * layer and it run in f32 (the reference's precision). */
+    r.op_stats = rows_op(b, "stats_pool", 1, 512, { r.b_t3, r.b_pair }, { r.b_st });
+    r.op_st32 = cast_op(b, 1, 1024, "bf16", "f32", r.b_st, r.b_st32);
+    r.op_dense = rw(b, RAD_OP(b, "gemm_nt",
+                              RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("N", 192),
+                                         RAD_INT("K", 1024), RAD_STR("dtype", "f32")),
+                              RAD_WEIGHTS(r.dense)),
+                    { r.b_st32 }, { r.b_e });
+    r.op_dbn = rw(b, RAD_OP(b, "chan_stats",
+                            RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", 192),
+                                       RAD_STR("mode", "denorm"), RAD_STR("dtype", "f32")),
+                            RAD_WEIGHTS(r.dbh, r.dbs)),
+                  { r.b_e }, { r.b_e2 });
+    r.op_e3 = cast_op(b, 1, 192, "f32", "bf16", r.b_e2, r.b_e3);
+    r.op_spk = bias_op(b, 1, D, 192, r.spk, r.spkb, r.b_e3, r.b_spk);
+    r.op_smap = rw(b, RAD_OP(b, "token_map",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_vocab", V)),
+                             RAD_WEIGHTS(r.tokspk)),
+                   {}, { r.b_tsidx });
+    r.op_sgather = rows_op(b, "gather_rows", T, D, { r.b_spk, r.b_tsidx }, { m.b_h });
+    r.op_sadd = add_op(b, T, D, m.b_x, m.b_h, m.b_x);
+    return r.op_t3r && r.op_stats && r.op_st32 && r.op_dense && r.op_dbn && r.op_e3 &&
+                   r.op_spk && r.op_smap &&
+                   r.op_sgather && r.op_sadd
+               ? RAD_OK
+               : RAD_E_INVAL;
+}
+
 /* ================================================================== check_format, declare */
 static int check_format(const RadModelMeta* meta) {
     if (rad_meta_geti(meta, "llm_config.hidden_size", 0) != kD ||
@@ -922,8 +1500,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     RAD_ARCH_TRY(declare_talker(b, ctx, m));
+    m.clone = !ctx->shape_probe && reference_weights(b, m.nm);
+    m.agg_rows = 2 * (m.clone ? std::max(m.lanes, kRefLat) : m.lanes);
     RAD_ARCH_TRY(declare_frame(b, m));
     RAD_ARCH_TRY(declare_vocoder(b, m));
+    if (m.clone) RAD_ARCH_TRY(declare_reference(b, m));
 
     if (!ctx->shape_probe) {
         RadAudioGenDecl d{};
@@ -949,6 +1530,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.voc_chunk = m.vc;
         d.voc_context = 0;
         d.voc_lookahead = 1;
+        if (m.clone) {
+            d.tmpl_ref = kClone.c_str();
+            d.ref_rate = kSampleRate;
+            d.ref_hop = kSamplesPerLatent;
+            d.ref_max_samples = kRefSamples;
+            d.ref_max = 1;
+            d.ref_pad_left = 1;
+        }
         RAD_ARCH_TRY(rad_declare_audio_generator(b, &d));
     }
     rad_note(b, "Ming-3.0-tts -- talker %lld layers (%lld heads over %lld KV), flow head and "
@@ -1001,6 +1590,8 @@ static void step_talker(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_hid, m.lanes));
 }
 
+static bool step_reference(RadCtx* c, const RadBatch* batch, const Model& m);
+
 static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadAudioGenBatch* A = batch->agen_b;
     const int64_t T = batch->n_tok, n = A->n_lane, Lx = m.lanes;
@@ -1011,6 +1602,10 @@ static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_map, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tokmap),
                 brows(m.b_ids, T));
     RAD_ISSUE_N(c, m.op_embed, T, brows(m.b_ids, T), RAD_W(m.w_tok), brows(m.b_x, T));
+    if (A->n_ref > 0 && (!m.clone || !step_reference(c, batch, m))) {
+        if (!m.clone) rad_step_fail(c, "ming3tts: this model carries no reference encoders");
+        return;
+    }
     step_talker(c, batch, m);
     /* The lanes' noise streams (a prompt's last pass: `last` is randn_lanes' first-step flag) and
      * an empty history. */
@@ -1020,11 +1615,17 @@ static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
                 lanes, brows(m.b_ncu, n + 1), brows(m.b_noise, Lx * kCap));
     RAD_ISSUE_N(c, m.op_zero, n, brows(m.b_zero, n));
     RAD_ISSUE_N(c, m.op_hreset, n, brows(m.b_zero, n), lanes, brows(m.b_hist, Lx));
+    /* With a reference, upstream's history starts as its last latent. */
+    if (A->n_ref > 0) {
+        const int64_t nl = A->ref_cu_h[1] / kSamplesPerLatent;
+        RAD_ISSUE_N(c, m.op_hclone, 1, brow_slice(m.b_plat, nl - 1, 1, kLat), lanes,
+                    brows(m.b_hist, Lx));
+    }
 }
 
 /* A stack over its fixed rows: the sequence already assembled in b_sx. */
-static void step_stack(RadCtx* c, const Model& m, const Stack& s) {
-    const int64_t R = s.rows, E = R / s.seq;
+static void step_stack(RadCtx* c, const Model& m, const Stack& s, int64_t R) {
+    const int64_t E = R / s.seq;
     const RadOperand cu = brows(s.cu, E + 1), pos = brows(s.pos, R);
     const RadOperand rope = RAD_W(m.w_drope);
     for (const Block& B : s.blk) {
@@ -1052,11 +1653,197 @@ static void step_stack(RadCtx* c, const Model& m, const Stack& s) {
     RAD_ISSUE_N(c, s.op_nf, E, brows(m.b_dl, E), RAD_W(s.nf), brows(m.b_dn, E));
 }
 
-static void stack_tables(RadCtx* c, const Stack& s) {
-    const int64_t R = s.rows, E = R / s.seq;
+/* A stack's tables for R rows; the idx table always whole (a device int_affine's lists are its
+ * rows). */
+static void stack_tables(RadCtx* c, const Stack& s, int64_t R) {
+    const int64_t E = R / s.seq, I = s.idx_rows;
     RAD_ISSUE_N(c, s.op_cu, E + 1, brows(s.cu, E + 1));
     RAD_ISSUE_N(c, s.op_pos, R, brows(s.pos, R));
-    RAD_ISSUE_N(c, s.op_idx, R, brows(s.idx, R), brows(s.idx, R));
+    RAD_ISSUE_N(c, s.op_idx, I, brows(s.idx, I), brows(s.idx, I));
+}
+
+/* A reference's encoders, before the talker: the clip's latents into its prompt rows (and the
+ * lane's history), its speaker embedding into the speaker slot's row. The clip is padded at its
+ * front to whole latents (ref_pad_left), its own samples last. */
+static bool step_reference(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadAudioGenBatch* A = batch->agen_b;
+    const Ref& r = m.ref;
+    const int64_t T = batch->n_tok, D = kD;
+    if (A->n_ref != 1 || !A->ref_cu_h || !A->ref_len_h || !A->ref_frame_h) {
+        rad_step_fail(c, "ming3tts: a prompt carries one reference");
+        return false;
+    }
+    const int64_t P = A->ref_cu_h[1], len = A->ref_len_h[0], nl = P / kSamplesPerLatent;
+    int64_t t0 = -1, nf = 0;
+    for (int64_t t = 0; t < T; ++t)
+        if (A->ref_frame_h[t] >= 0) {
+            if (t0 < 0) t0 = t;
+            if (A->ref_frame_h[t] != t - t0) t0 = -2;
+            ++nf;
+        }
+    /* torchaudio's resample keeps ceil(160 len / 441) samples; Kaldi frames of 400 every 160. */
+    const int64_t R = (len + kRsIn - 1) / kRsIn, N16 = (kRsOut * len + kRsIn - 1) / kRsIn;
+    if (P <= 0 || P % kSamplesPerLatent || nl > kRefLat || len <= 0 || len > P || t0 < 0 ||
+        nf != nl || t0 + nl > T) {
+        rad_step_fail(c, "ming3tts: a reference's frames are not its clip's latents");
+        return false;
+    }
+    if (N16 < 400) {
+        rad_step_fail(c, "ming3tts: a reference clip shorter than 25 ms");
+        return false;
+    }
+    const int64_t TF = 1 + (N16 - 400) / 160, T2 = (TF - 1) / 2 + 1;
+    const int64_t NS = (T2 + kCamSeg - 1) / kCamSeg;
+    const int64_t Te = P / kHop, Ra = 5 * nl;
+    auto pair = [&](int k) { return brow_slice(r.b_pair, 2 * k, 2, 1); };
+    auto rowtab_at = [&](int64_t n) { return brow_slice(m.b_rowtab, n, 1, 1); };
+
+    RAD_ISSUE_N(c, m.op_rowtab, kDecRows + 2, brows(m.b_rowtab, kDecRows + 2));
+    /* ---------------------------------------------------------------- CAM++ */
+    RAD_ISSUE_N(c, r.op_pair, 2, rowtab_at(R), pair(0));
+    RAD_ISSUE_N(c, r.op_pair, 2, rowtab_at(TF), pair(1));
+    RAD_ISSUE_N(c, r.op_pair, 2, rowtab_at(T2), pair(2));
+    RAD_ISSUE_N(c, r.op_scu[NS - 1], NS + 1, rowtab_at(T2), brows(r.b_scu, NS + 1));
+    RAD_ISSUE_N(c, r.op_rs, R, praw2(A->ref_audio + (P - len), RAD_F32, R, kRsIn), RAD_W(r.rs),
+                pair(0), RAD_NONE, brows(r.b_rs, R), RAD_NONE);
+    RAD_ISSUE_N(c, r.op_fb, TF, brows(r.b_rs, R), RAD_W(r.fbb), RAD_W(r.fbm),
+                brows(r.b_fb32, TF));
+    RAD_ISSUE_N(c, r.op_fbc, TF, brows(r.b_fb32, TF), brows(r.fb[0], TF));
+    for (const CamStep& st : r.fcm) {
+        if (st.kind == 'c')
+            RAD_ISSUE_N(c, st.op, TF, brows(r.fb[st.x], TF), RAD_W(st.w), pair(1), RAD_NONE,
+                        brows(r.fb[st.y], TF), RAD_W(st.bias));
+        else if (st.kind == 'r')
+            RAD_ISSUE_N(c, st.op, TF, brows(r.fb[st.x], TF), brows(r.fb[st.y], TF));
+        else
+            RAD_ISSUE_N(c, st.op, TF, brows(r.fb[st.x], TF), brows(r.fb[st.z], TF),
+                        brows(r.fb[st.y], TF));
+    }
+    RAD_ISSUE_N(c, r.op_td, TF, brows(r.fb[8], TF), RAD_W(r.td), pair(1), RAD_NONE,
+                bcol(r.b_cat, 0, 128, T2), RAD_W(r.tdb));
+    RAD_ISSUE_N(c, r.op_tdr, T2, bcol(r.b_cat, 0, 128, T2), bcol(r.b_cat, 0, 128, T2));
+    size_t li = 0;
+    const int64_t nblk[3] = { 12, 24, 16 };
+    for (int bi = 0; bi < 3; ++bi) {
+        for (int64_t i = 0; i < nblk[bi]; ++i, ++li) {
+            const CamDense& L = r.dl[li];
+            const int64_t C = L.C;
+            RAD_ISSUE_N(c, L.op_bn, T2, bcol(r.b_cat, 0, C, T2), RAD_W(L.bh), RAD_W(L.bs),
+                        bcol(r.b_bn, 0, C, T2));
+            RAD_ISSUE_N(c, L.op_bnr, T2, bcol(r.b_bn, 0, C, T2), bcol(r.b_bn, 0, C, T2));
+            RAD_ISSUE_N(c, L.op_l1, T2, bcol(r.b_bn, 0, C, T2), RAD_W(L.l1), RAD_W(L.l1b),
+                        RAD_NONE, brows(r.b_l1, T2));
+            RAD_ISSUE_N(c, L.op_l1r, T2, brows(r.b_l1, T2), brows(r.b_l1, T2));
+            RAD_ISSUE_N(c, L.op_loc, T2, brows(r.b_l1, T2), RAD_W(L.loc), pair(2), RAD_NONE,
+                        brows(r.b_loc, T2), RAD_NONE);
+            RAD_ISSUE_N(c, L.op_gm, 1, brows(r.b_l1, T2), pair(2), brows(r.b_gm, 1));
+            RAD_ISSUE_N(c, L.op_sm, NS, brows(r.b_l1, T2), brows(r.b_scu, NS + 1),
+                        brows(r.b_sm, NS));
+            RAD_ISSUE_N(c, L.op_ctx, NS, brows(r.b_sm, NS), brows(r.b_gm, 1), brows(r.b_sc, NS));
+            RAD_ISSUE_N(c, L.op_c1, NS, brows(r.b_sc, NS), RAD_W(L.c1), RAD_W(L.c1b), RAD_NONE,
+                        brows(r.b_c1, NS));
+            RAD_ISSUE_N(c, L.op_c1r, NS, brows(r.b_c1, NS), brows(r.b_c1, NS));
+            RAD_ISSUE_N(c, L.op_c2, NS, brows(r.b_c1, NS), RAD_W(L.c2), RAD_W(L.c2b), RAD_NONE,
+                        brows(r.b_m, NS));
+            RAD_ISSUE_N(c, L.op_c2s, NS, brows(r.b_m, NS), brows(r.b_m, NS));
+            RAD_ISSUE_N(c, L.op_exp, NS * kCamSeg, brows(r.b_m, NS),
+                        brows(r.b_me, NS * kCamSeg));
+            RAD_ISSUE_N(c, L.op_mul, T2, brows(r.b_loc, T2), brows(r.b_me, T2), brows(r.b_cm, T2));
+            RAD_ISSUE_N(c, L.op_cat, T2, brows(r.b_cm, T2), bcol(r.b_cat, C, 32, T2));
+        }
+        const int64_t Cf = r.dl[li - 1].C + 32, Co = Cf / 2;
+        RAD_ISSUE_N(c, r.op_tbn[bi], T2, bcol(r.b_cat, 0, Cf, T2), RAD_W(r.tbh[bi]),
+                    RAD_W(r.tbs[bi]), bcol(r.b_bn, 0, Cf, T2));
+        RAD_ISSUE_N(c, r.op_tbr[bi], T2, bcol(r.b_bn, 0, Cf, T2), bcol(r.b_bn, 0, Cf, T2));
+        if (bi < 2) {
+            RAD_ISSUE_N(c, r.op_tl[bi], T2, bcol(r.b_bn, 0, Cf, T2), RAD_W(r.tw[bi]),
+                        bcol(r.b_cat, 0, Co, T2));
+        } else {
+            RAD_ISSUE_N(c, r.op_tl[bi], T2, bcol(r.b_bn, 0, Cf, T2), RAD_W(r.tw[bi]),
+                        RAD_W(r.t3b), RAD_NONE, brows(r.b_t3, T2));
+            RAD_ISSUE_N(c, r.op_t3r, T2, brows(r.b_t3, T2), brows(r.b_t3, T2));
+        }
+    }
+    RAD_ISSUE_N(c, r.op_stats, 1, brows(r.b_t3, T2), pair(2), brows(r.b_st, 1));
+    RAD_ISSUE_N(c, r.op_st32, 1, brows(r.b_st, 1), brows(r.b_st32, 1));
+    RAD_ISSUE_N(c, r.op_dense, 1, brows(r.b_st32, 1), RAD_W(r.dense), brows(r.b_e, 1));
+    RAD_ISSUE_N(c, r.op_dbn, 1, brows(r.b_e, 1), RAD_W(r.dbh), RAD_W(r.dbs), brows(r.b_e2, 1));
+    RAD_ISSUE_N(c, r.op_e3, 1, brows(r.b_e2, 1), brows(r.b_e3, 1));
+    RAD_ISSUE_N(c, r.op_spk, 1, brows(r.b_e3, 1), RAD_W(r.spk), RAD_W(r.spkb), RAD_NONE,
+                brows(r.b_spk, 1));
+    /* The speaker slot's row (its token embedded as zeros) takes the embedding; every other row
+     * adds a zero row. */
+    RAD_ISSUE_N(c, r.op_smap, T, praw(batch->token_ids, RAD_I32, T), RAD_W(r.tokspk),
+                brows(r.b_tsidx, T));
+    RAD_ISSUE_N(c, r.op_sgather, T, brows(r.b_spk, 1), brows(r.b_tsidx, T), brows(m.b_h, T));
+    RAD_ISSUE_N(c, r.op_sadd, T, brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
+
+    /* ---------------------------------------------------------------- the AudioVAE encoder */
+    RAD_ISSUE_N(c, r.op_ebt, r.nblk, brows(r.b_ebt, 1));
+    RAD_ISSUE_N(c, r.op_efill, Te, brows(r.b_ef, Te));
+    RAD_ISSUE_N(c, r.op_ecast, Te, praw2(A->ref_audio, RAD_F32, Te, kHop),
+                bcol(r.b_ef, 0, kHop, Te));
+    RAD_ISSUE_N(c, r.op_efc1, Te, brows(r.b_ef, Te), RAD_W(r.fc1), brows(r.b_eh, Te));
+    RAD_ISSUE_N(c, r.op_efc2, Te, brows(r.b_eh, Te), RAD_W(r.fc2), RAD_W(r.fc2b), RAD_NONE,
+                brows(r.b_ex, Te));
+    const RadOperand rope = RAD_W(m.w_rope);
+    const int64_t kvw = kKvHeads * m.kv_bs * 2 * kHd;
+    auto layers = [&](const std::vector<LmLayer>& stack, int64_t n) {
+        const RadOperand pos = brows(m.b_rowtab, n), kv = brow_slice(r.b_ekv, 0, r.nblk, kvw);
+        for (const LmLayer& L : stack) {
+            RAD_ISSUE_N(c, L.op_n1, n, brows(r.b_ex, n), RAD_W(L.n1), brows(r.b_eh, n));
+            RAD_ISSUE_N(c, L.op_q, n, brows(r.b_eh, n), RAD_W(L.q), RAD_W(L.qb), RAD_NONE,
+                        brows(r.b_eq, n));
+            RAD_ISSUE_N(c, L.op_k, n, brows(r.b_eh, n), RAD_W(L.k), RAD_W(L.kb), RAD_NONE,
+                        brows(r.b_ek, n));
+            RAD_ISSUE_N(c, L.op_v, n, brows(r.b_eh, n), RAD_W(L.v), RAD_W(L.vb), RAD_NONE,
+                        brows(r.b_ev, n));
+            RAD_ISSUE_N(c, L.op_rq, n, brows(r.b_eq, n), rope, pos);
+            RAD_ISSUE_N(c, L.op_rk, n, brows(r.b_ek, n), rope, pos);
+            RAD_ISSUE_N(c, L.op_kv, n, brows(r.b_ek, n), brows(r.b_ev, n), pos, kv);
+            RAD_ISSUE_N(c, L.op_attn, n, brows(r.b_eq, n), kv, brows(r.b_ebt, 1), rowtab_at(n),
+                        RAD_NONE, RAD_NONE, RAD_NONE, brows(r.b_ea, n));
+            RAD_ISSUE_N(c, L.op_o, n, brows(r.b_ea, n), RAD_W(L.o), brows(r.b_eh2, n));
+            RAD_ISSUE_N(c, L.op_add1, n, brows(r.b_ex, n), brows(r.b_eh2, n), brows(r.b_ex, n));
+            RAD_ISSUE_N(c, L.op_n2, n, brows(r.b_ex, n), RAD_W(L.n2), brows(r.b_eh, n));
+            RAD_ISSUE_N(c, L.op_gu, n, brows(r.b_eh, n), RAD_W(L.gu), brows(r.b_egu, n));
+            RAD_ISSUE_N(c, L.op_act, n, brows(r.b_egu, n), brows(r.b_eff, n));
+            RAD_ISSUE_N(c, L.op_down, n, brows(r.b_eff, n), RAD_W(L.down), brows(r.b_eh2, n));
+            RAD_ISSUE_N(c, L.op_add2, n, brows(r.b_ex, n), brows(r.b_eh2, n), brows(r.b_ex, n));
+        }
+    };
+    layers(r.enc, Te);
+    RAD_ISSUE_N(c, r.op_enorm, Te, brows(r.b_ex, Te), RAD_W(r.enorm), brows(r.b_eh, Te));
+    RAD_ISSUE_N(c, r.op_epf, nl, brows(r.b_eh, Te), bcol(r.b_ep, 0, 4 * D, nl));
+    RAD_ISSUE_N(c, r.op_ezero, nl, brows(r.b_ezero, nl));
+    RAD_ISSUE_N(c, r.op_ecls, nl, RAD_W(r.cls), brows(r.b_ezero, nl), bcol(r.b_ep, 4 * D, D, nl));
+    RAD_ISSUE_N(c, r.op_eflat, Ra, brows(r.b_ep, nl), brows(r.b_ex, Ra));
+    layers(r.agg, Ra);
+    RAD_ISSUE_N(c, r.op_esel, nl, brows(r.b_esel, nl));
+    RAD_ISSUE_N(c, r.op_eg, nl, brows(r.b_ex, Ra), brows(r.b_esel, nl), brows(r.b_el, nl));
+    RAD_ISSUE_N(c, r.op_eanorm, nl, brows(r.b_el, nl), RAD_W(r.anorm), brows(r.b_eln, nl));
+    RAD_ISSUE_N(c, r.op_efc3, nl, brows(r.b_eln, nl), RAD_W(r.fc3), RAD_W(r.fc3b), RAD_NONE,
+                brows(r.b_ems, nl));
+    RAD_ISSUE_N(c, r.op_egs, nl, brows(r.b_ems, nl), praw(A->seed, RAD_U32, 2),
+                brows(m.b_plat, nl));
+
+    /* ---------------------------------------------------------------- the latents' rows */
+    const int64_t RA = 2 * nl;
+    RAD_ISSUE_N(c, m.op_pxe, nl, brows(m.b_plat, nl), RAD_W(m.agg.xe), RAD_W(m.agg.xeb), RAD_NONE,
+                brows(m.b_pxe, nl));
+    {
+        const Stack& s = m.agg;
+        RAD_ISSUE_N(c, s.op_cu, nl + 1, brows(s.cu, nl + 1));
+        RAD_ISSUE_N(c, s.op_pos, RA, brows(s.pos, RA));
+    }
+    RAD_ISSUE_N(c, m.op_pzero, nl, brows(m.b_pzero, nl));
+    RAD_ISSUE_N(c, m.op_pcls, nl, RAD_W(m.w_cls), brows(m.b_pzero, nl), bcol(m.b_pc, 0, kDd, nl));
+    RAD_ISSUE_N(c, m.op_pxc, nl, brows(m.b_pxe, nl), bcol(m.b_pc, kDd, kDd, nl));
+    RAD_ISSUE_N(c, m.op_pasm, RA, brows(m.b_pc, nl), brows(m.b_sx, RA));
+    step_stack(c, m, m.agg, RA);
+    RAD_ISSUE_N(c, m.op_plin, nl, brows(m.b_dn, nl), RAD_W(m.agg.lin), RAD_W(m.agg.linb), RAD_NONE,
+                brow_slice(m.b_x, t0, nl, D));
+    return true;
 }
 
 static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
@@ -1098,7 +1885,7 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_noise, n, brows(m.b_noise, Lx * kCap), brows(m.b_nidx, n), hi(m.b_xh, kLat));
     RAD_ISSUE_N(c, m.op_hgather, n, brows(m.b_hist, Lx), lanes, brows(m.b_xh, n));
     /* 4. ten guided Euler steps */
-    stack_tables(c, m.dit);
+    stack_tables(c, m.dit, m.dit.rows);
     RAD_ISSUE_N(c, m.dit.op_xe, Lx, brows(m.b_xh, Lx), RAD_W(m.dit.xe), RAD_W(m.dit.xeb), RAD_NONE,
                 brows(m.b_xe, Lx));
     const int64_t R = m.dit.rows;
@@ -1109,7 +1896,7 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
                     RAD_W(m.dit.xeb), RAD_NONE, brow_slice(m.b_xe, Lx, Lx, D));
         RAD_ISSUE_N(c, m.dit.op_asm, R, brows(m.b_y, L2), brows(m.b_xe, L2), brows(m.dit.idx, R),
                     brows(m.b_sx, R));
-        step_stack(c, m, m.dit);
+        step_stack(c, m, m.dit, R);
         RAD_ISSUE_N(c, m.dit.op_lin, L2, brows(m.b_dn, L2), RAD_W(m.dit.lin), RAD_W(m.dit.linb),
                     RAD_NONE, brows(m.b_vel, L2));
         RAD_ISSUE_N(c, m.op_vd, n, hi(m.b_vel, kLat), brows(m.b_m1b, n), brows(m.b_vel, n),
@@ -1127,12 +1914,12 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_lat, Lx * kCap));
     RAD_ISSUE_N(c, m.op_hstore, n, hi(m.b_xh, kLat), lanes, brows(m.b_hist, Lx));
     /* 6. the aggregator, its row 0 the talker's input */
-    stack_tables(c, m.agg);
+    stack_tables(c, m.agg, 2 * Lx);
     RAD_ISSUE_N(c, m.agg.op_xe, Lx, brow_slice(m.b_xh, Lx, Lx, kLat), RAD_W(m.agg.xe),
                 RAD_W(m.agg.xeb), RAD_NONE, brows(m.b_xe, Lx));
     RAD_ISSUE_N(c, m.agg.op_asm, 2 * Lx, RAD_W(m.w_cls), brows(m.b_xe, Lx),
                 brows(m.agg.idx, 2 * Lx), brows(m.b_sx, 2 * Lx));
-    step_stack(c, m, m.agg);
+    step_stack(c, m, m.agg, 2 * Lx);
     RAD_ISSUE_N(c, m.agg.op_lin, n, brows(m.b_dn, n), RAD_W(m.agg.lin), RAD_W(m.agg.linb),
                 RAD_NONE, brows(m.b_x, n));
     /* 7. the talker over the frame */

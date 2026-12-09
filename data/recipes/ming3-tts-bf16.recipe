@@ -9,6 +9,11 @@
 # but for the timestep sinusoid, whose values are already bf16 and which a bf16 GEMM reads. The
 # vocoder's ISTFT basis (the inverse DFT with the Hann window folded in) and the window, whose
 # squares make the overlap-add's envelope, are f32 as upstream's f32 ISTFT reads them.
+#
+# A reference's encoders: the AudioVAE encoder like the decoder (bf16, norms f32); CAM++
+# (campplus.onnx, f32) in bf16 but for its batch norms' per-channel scale and shift, its f32
+# front end (the 44.1 -> 16 kHz resampler and the Kaldi fbank's basis and mel matrix) and its
+# last dense layer, whose batch norm cancels its mean after scaling.
 
 lm.*.attn_norm.weight                cast dtype=f32
 lm.*.ffn_norm.weight                 cast dtype=f32
@@ -32,3 +37,16 @@ voc.norm.weight                      cast dtype=f32
 voc.window                           cast dtype=f32
 voc.istft                            cast dtype=f32
 voc.*                                cast dtype=bf16
+ref.enc.*.attn_norm.weight           cast dtype=f32
+ref.enc.*.ffn_norm.weight            cast dtype=f32
+ref.agg.*.attn_norm.weight           cast dtype=f32
+ref.agg.*.ffn_norm.weight            cast dtype=f32
+ref.enc.norm.weight                  cast dtype=f32
+ref.agg.norm.weight                  cast dtype=f32
+ref.*                                cast dtype=bf16
+cam.*.scale                          cast dtype=f32
+cam.*.shift                          cast dtype=f32
+cam.resample                         cast dtype=f32
+cam.fbank.*                          cast dtype=f32
+cam.dense.weight                     cast dtype=f32
+cam.*                                cast dtype=bf16
