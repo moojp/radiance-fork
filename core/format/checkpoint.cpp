@@ -2169,6 +2169,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
+        RAD_TRY(add_onnx_files());
     }
     /* HYV3's FP8 release indexes its static per-layer K/V cache descales as scalar F32 tensors in
      * kv_cache_scales.safetensors. They are runtime attention parameters, not model weights; carry
@@ -2310,6 +2311,52 @@ int Checkpoint::add_torch_files() {
         RAD_INFO("%s: %zu tensors under '%s', read from the pickle as data", path.c_str(),
                  tz->tensors().size(), prefix.c_str());
         torch_.push_back(std::move(tz));
+    }
+    return RAD_OK;
+}
+
+/* ONNX models beside the safetensors (onnx_file.h): a model part that ships only as ONNX, such as
+ * Ming-3.0-tts' CAM++ speaker encoder (campplus.onnx), its initializers read as data under
+ * `<stem>.`, in name order. A file the reader refuses is not an error of the checkpoint, only of a
+ * plugin that maps its tensors, which then finds them absent; the warning says why. */
+int Checkpoint::add_onnx_files() {
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
+        if (!de.is_regular_file(ec)) continue;
+        const std::string f = de.path().filename().string();
+        if (f.size() <= 5 || f.compare(f.size() - 5, 5, ".onnx") != 0) continue;
+        files.push_back(f);
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) {
+        auto ox = std::make_unique<OnnxFile>();
+        std::string why;
+        const std::string path = dir_ + "/" + f;
+        if (ox->open(path, &why) < 0) {
+            RAD_WARN("%s: not read (%s); a plugin that maps its tensors will not find them",
+                     path.c_str(), why.c_str());
+            continue;
+        }
+        const std::string prefix = f.substr(0, f.size() - 5) + ".";
+        for (const OnnxTensor& t : ox->tensors()) {
+            if (index_.count(prefix + t.name)) {
+                RAD_ERR("%s: '%s%s' is already in the checkpoint", path.c_str(), prefix.c_str(),
+                        t.name.c_str());
+                return RAD_E_FORMAT;
+            }
+            SrcTensor s;
+            s.name      = prefix + t.name;
+            s.rad_dtype = t.dtype;
+            s.shape     = t.shape;
+            s.data      = t.data;
+            s.bytes     = (int64_t)t.bytes;
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        RAD_INFO("%s: %zu tensors under '%s', read from the protobuf as data", path.c_str(),
+                 ox->tensors().size(), prefix.c_str());
+        onnx_.push_back(std::move(ox));
     }
     return RAD_OK;
 }
@@ -5577,6 +5624,15 @@ int Checkpoint::qwen4exp_layouts() {
  *   ming.istft     [3528, 3530] the ISTFT head's inverse real DFT (n_fft 3528, torch's `backward`
  *                              norm) with the bf16 Hann window folded in: frame = [m cos | m sin] B^T
  *
+ * With campplus.onnx (CAM++, the speaker encoder a reference's embedding comes from):
+ *   campplus.<bn>.scale/.shift [C]  each batch norm as x scale + shift (eval, eps 1e-5)
+ *   ming.cam_tdnn  [128, 320, 5] the TDNN's weight, its inputs (frequency, channel) as the front
+ *                              end lays them out
+ *   ming.resample16k [160, 441, 3] torchaudio's 44.1 -> 16 kHz resampler as a 3-tap convolution
+ *                              over rows of 441 samples
+ *   ming.fbank_basis [514, 400] Kaldi's frame pipeline (DC, pre-emphasis, Povey window, rfft 512)
+ *   ming.fbank_mel [80, 257]   Kaldi's mel triangles, 20 Hz to Nyquist
+ *
  * The schedule's eleven bf16 values were checked against the reference sampler (CFM.sample). */
 int Checkpoint::ming3tts_tables() {
     auto bf = [](float v) -> float {
@@ -5704,6 +5760,134 @@ int Checkpoint::ming3tts_tables() {
                                                                         : (float)(-s * std::sin(a));
             }
         add_f32("ming.istft", { N, 2 * K }, std::move(B));
+    }
+    /* The speaker encoder's, when campplus.onnx was read. */
+    if (find("campplus.xvector.tdnn.linear.weight")) {
+        /* Each batch norm as the per-channel affine x scale + shift (eval mode, eps 1e-5): scale
+         * = w / sqrt(var + eps) and shift = b - mean scale, w 1 and b 0 when it has none (the
+         * embedding's last). */
+        std::vector<std::string> bns;
+        const std::string rm = ".running_mean";
+        for (const SrcTensor& t : tensors_)
+            if (t.name.rfind("campplus.", 0) == 0 && t.name.size() > rm.size() &&
+                t.name.compare(t.name.size() - rm.size(), rm.size(), rm) == 0)
+                bns.push_back(t.name.substr(0, t.name.size() - rm.size()));
+        for (const std::string& p : bns) {
+            const SrcTensor *mu = find(p + rm), *var = find(p + ".running_var");
+            const SrcTensor *w = find(p + ".weight"), *b = find(p + ".bias");
+            const int64_t C = mu->numel();
+            if (!var || var->numel() != C || (w && w->numel() != C) || (b && b->numel() != C)) {
+                RAD_ERR("ming3tts: %s's statistics do not agree in width", p.c_str());
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> m((size_t)C), v((size_t)C), g((size_t)C, 1.0f), z((size_t)C, 0.0f);
+            RAD_TRY(piece_f32(*mu, 0, C, m.data()));
+            RAD_TRY(piece_f32(*var, 0, C, v.data()));
+            if (w) RAD_TRY(piece_f32(*w, 0, C, g.data()));
+            if (b) RAD_TRY(piece_f32(*b, 0, C, z.data()));
+            std::vector<float> sc((size_t)C), sh((size_t)C);
+            for (int64_t i = 0; i < C; ++i) {
+                const double s = (double)g[(size_t)i] / std::sqrt((double)v[(size_t)i] + 1e-5);
+                sc[(size_t)i] = (float)s;
+                sh[(size_t)i] = (float)((double)z[(size_t)i] - (double)m[(size_t)i] * s);
+            }
+            add_f32(p + ".scale", { C }, std::move(sc));
+            add_f32(p + ".shift", { C }, std::move(sh));
+        }
+        /* The TDNN's weight with its input channels in the order the front end lays them out:
+         * (frequency, channel), where the reshape of [32, 10, T] reads (channel, frequency). */
+        {
+            constexpr int64_t O = 128, Cc = 32, Fq = 10, K = 5;
+            const SrcTensor* td = find("campplus.xvector.tdnn.linear.weight");   /* after adds */
+            if (td->shape != std::vector<int64_t>{ O, Cc * Fq, K }) {
+                RAD_ERR("ming3tts: campplus.xvector.tdnn.linear.weight is not [128, 320, 5]");
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> in((size_t)(O * Cc * Fq * K)), out(in.size());
+            RAD_TRY(piece_f32(*td, 0, (int64_t)in.size(), in.data()));
+            for (int64_t o = 0; o < O; ++o)
+                for (int64_t c = 0; c < Cc; ++c)
+                    for (int64_t f = 0; f < Fq; ++f)
+                        for (int64_t k = 0; k < K; ++k)
+                            out[(size_t)(((o * Fq + f) * Cc + c) * K + k)] =
+                                in[(size_t)(((o * Cc + c) * Fq + f) * K + k)];
+            add_f32("ming.cam_tdnn", { O, Cc * Fq, K }, std::move(out));
+        }
+        /* torchaudio's Resample(44100, 16000) (sinc_interp_hann, lowpass width 6, rolloff 0.99):
+         * 441 samples in, 160 out, each output phase o a 475-tap filter reaching 17 samples
+         * either side. Laid out as a 1-D convolution of three taps over rows of 441 samples:
+         * w[o, i, j] is the filter's tap 441 (j - 1) + i + 17 (zero outside 0..474), so output
+         * row r is input rows r - 1, r and r + 1, as the reference's stride-441 convolution over
+         * its zero-padded clip reads them. Computed in f64, rounded to f32, as torchaudio does. */
+        {
+            constexpr int64_t Or = 441, Nw = 160, Wd = 17, Kt = 2 * Wd + Or;
+            const double base = 160.0 * 0.99, lw = 6.0;
+            std::vector<double> ker((size_t)(Nw * Kt));
+            for (int64_t o = 0; o < Nw; ++o)
+                for (int64_t k = 0; k < Kt; ++k) {
+                    double t = (-(double)o / (double)Nw + (double)(k - Wd) / (double)Or) * base;
+                    t = std::min(lw, std::max(-lw, t));
+                    const double c = std::cos(t * M_PI / lw / 2.0), win = c * c;
+                    t *= M_PI;
+                    const double s = t == 0.0 ? 1.0 : std::sin(t) / t;
+                    ker[(size_t)(o * Kt + k)] = s * win * (base / (double)Or);
+                }
+            std::vector<float> w((size_t)(Nw * Or * 3), 0.0f);
+            for (int64_t o = 0; o < Nw; ++o)
+                for (int64_t i = 0; i < Or; ++i)
+                    for (int64_t j = 0; j < 3; ++j) {
+                        const int64_t k = Or * (j - 1) + i + Wd;
+                        if (k >= 0 && k < Kt)
+                            w[(size_t)((o * Or + i) * 3 + j)] = (float)ker[(size_t)(o * Kt + k)];
+                    }
+            add_f32("ming.resample16k", { Nw, Or, 3 }, std::move(w));
+        }
+        /* Kaldi's fbank as torchaudio computes it for CAM++ (80 bins at 16 kHz, frames of 400
+         * every 160, snip_edges, no dither): each frame's DC removed, pre-emphasis 0.97 (its
+         * first sample against itself), the Povey window (Hann, not periodic, to the 0.85), zero
+         * padded to 512 and transformed. All of that is linear in the frame, so it is one basis:
+         * rows k the real part of bin k, rows 257 + k the imaginary part. The mel matrix is
+         * Kaldi's triangles from 20 Hz to Nyquist, zero at bin 256. */
+        {
+            constexpr int64_t L = 400, Nf = 512, Kb = Nf / 2 + 1, Nm = 80;
+            std::vector<double> A((size_t)(L * L), 0.0);   /* window . preemphasis . DC */
+            std::vector<double> win((size_t)L);
+            for (int64_t j = 0; j < L; ++j)
+                win[(size_t)j] = std::pow(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)j / (double)(L - 1)),
+                                          0.85);
+            for (int64_t j = 0; j < L; ++j)
+                for (int64_t n = 0; n < L; ++n) {
+                    auto dc = [&](int64_t r) { return (r == n ? 1.0 : 0.0) - 1.0 / (double)L; };
+                    const double pre = j == 0 ? dc(0) - 0.97 * dc(0) : dc(j) - 0.97 * dc(j - 1);
+                    A[(size_t)(j * L + n)] = win[(size_t)j] * pre;
+                }
+            std::vector<float> B((size_t)(2 * Kb * L));
+            for (int64_t k = 0; k < Kb; ++k)
+                for (int64_t n = 0; n < L; ++n) {
+                    double re = 0.0, im = 0.0;
+                    for (int64_t j = 0; j < L; ++j) {
+                        const double a = 2.0 * M_PI * (double)((k * j) % Nf) / (double)Nf;
+                        re += std::cos(a) * A[(size_t)(j * L + n)];
+                        im -= std::sin(a) * A[(size_t)(j * L + n)];
+                    }
+                    B[(size_t)(k * L + n)] = (float)re;
+                    B[(size_t)((Kb + k) * L + n)] = (float)im;
+                }
+            add_f32("ming.fbank_basis", { 2 * Kb, L }, std::move(B));
+            auto mel = [](double f) { return 1127.0 * std::log(1.0 + f / 700.0); };
+            const double lo = mel(20.0), hi = mel(8000.0), d = (hi - lo) / (double)(Nm + 1);
+            std::vector<float> M((size_t)(Nm * Kb), 0.0f);
+            for (int64_t b = 0; b < Nm; ++b) {
+                const double l = lo + (double)b * d, c = lo + (double)(b + 1) * d,
+                             r = lo + (double)(b + 2) * d;
+                for (int64_t i = 0; i < Nf / 2; ++i) {
+                    const double m = mel(16000.0 / (double)Nf * (double)i);
+                    const double v = std::min((m - l) / (c - l), (r - m) / (r - c));
+                    M[(size_t)(b * Kb + i)] = (float)std::max(0.0, v);
+                }
+            }
+            add_f32("ming.fbank_mel", { Nm, Kb }, std::move(M));
+        }
     }
     return RAD_OK;
 }

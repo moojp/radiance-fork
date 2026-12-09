@@ -24,6 +24,7 @@
 #include "../rad_internal.h"
 #include "../rad_core.h"
 #include "safetensors.h"
+#include "onnx_file.h"
 #include "torch_zip.h"
 #include "../text/gguf.h"
 
@@ -287,6 +288,7 @@ private:
     int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
+    int add_onnx_files();
     int open_gguf(const std::string& path);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
@@ -324,6 +326,7 @@ private:
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
     std::vector<std::unique_ptr<TorchZipFile>>    torch_;
+    std::vector<std::unique_ptr<OnnxFile>>        onnx_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */
