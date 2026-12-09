@@ -1067,8 +1067,6 @@ AVX_KERNEL(spec_polar) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ istft_ola */
-/* libref's: the rows covering t = lead + s summed in order, over their window squares' sum. */
 /* ------------------------------------------------------------------ irfft */
 /* libref's definition: f64 sums, each angle from (k n mod N), rounded once; rows in parallel. */
 AVX_KERNEL(irfft) {
@@ -1107,6 +1105,8 @@ AVX_KERNEL(irfft) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ istft_ola */
+/* libref's: the rows covering t = lead + s summed in order, over their window squares' sum. */
 AVX_KERNEL(istft_ola) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *fr = &a->t[0], *w = &a->t[1], *y = &a->t[2];

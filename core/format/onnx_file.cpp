@@ -82,7 +82,7 @@ struct RawTensor {
 };
 
 struct RawNode {
-    std::string              name, op;
+    std::string              name;
     std::vector<std::string> in;
 };
 
@@ -129,12 +129,11 @@ bool parse_node(Pb n, RawNode* o) {
     bool bad = false;
     while (n.key(&f, &w, &bad)) {
         Pb s{};
-        if (w == 2 && (f == 1 || f == 3 || f == 4)) {
+        if (w == 2 && (f == 1 || f == 3)) {
             if (!n.bytes(&s)) return false;
             std::string v((const char*)s.p, (size_t)(s.e - s.p));
             if (f == 1) o->in.push_back(std::move(v));
-            else if (f == 3) o->name = std::move(v);
-            else o->op = std::move(v);
+            else o->name = std::move(v);
         } else if (!n.skip(w)) {
             return false;
         }
@@ -171,7 +170,6 @@ void OnnxFile::close() {
 
 int OnnxFile::open(const std::string& path, std::string* why) {
     close();
-    path_ = path;
     fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) {
         *why = std::strerror(errno);
@@ -197,21 +195,6 @@ int OnnxFile::open(const std::string& path, std::string* why) {
     return s;
 }
 
-int OnnxFile::open_bytes(const uint8_t* data, uint64_t bytes, std::string* why) {
-    close();
-    path_ = "<memory>";
-    base_ = data;
-    bytes_ = bytes;
-    const int s = parse(why);
-    if (s < 0) {
-        base_ = nullptr;
-        bytes_ = 0;
-        tensors_.clear();
-        owned_.clear();
-    }
-    return s;
-}
-
 int OnnxFile::parse(std::string* why) {
     /* ModelProto: the graph is field 7. */
     Pb m{base_, base_ + bytes_}, graph{nullptr, nullptr};
@@ -219,7 +202,7 @@ int OnnxFile::parse(std::string* why) {
     bool bad = false;
     while (m.key(&f, &w, &bad)) {
         if (f == 7 && w == 2) {
-            if (!m.bytes(&graph)) break;
+            if (!m.bytes(&graph)) { bad = true; break; }
         } else if (!m.skip(w)) {
             bad = true;
             break;

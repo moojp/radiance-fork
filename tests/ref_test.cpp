@@ -491,9 +491,6 @@ TEST(irfft_inverts_the_half_spectrum_and_windows_each_sample) {
     }
 }
 
-/* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
- * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
- * that row's square alone; a zero envelope gives 0. */
 /* kaldi_fbank over a two-sample frame, one bin and one mel band: the basis's real row sums the
  * frame, its imaginary row takes the second sample; power, the band's gain of 2 and the log. With
  * `cmn` the column mean over the frames comes off; a band with no energy is log(FLT_EPSILON). */
@@ -600,6 +597,9 @@ TEST(conv2d_stride_w_strides_the_width_and_keeps_every_row) {
     CHECK_EQ(y.at(2), 5.0f); CHECK_EQ(y.at(3), 7.0f);
 }
 
+/* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
+ * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
+ * that row's square alone; a zero envelope gives 0. */
 TEST(istft_ola_divides_the_overlap_add_by_the_rows_window_envelope) {
     T fr(RAD_F32, {3, 4}); fr.f({1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12});
     T w(RAD_F32, {4}); w.f({0.5f, 1.0f, 1.0f, 0.0f});

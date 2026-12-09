@@ -1178,14 +1178,14 @@ static const RadConstraint cCastF32[] = {
 static const RadConstraint cAttnDenseH64[] = {
     C_EQ("head_dim", 64), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
-/* attn_dense_rope at head_dim 64 over segments of at most 8 rows (max_seqlen bounds them: the
- * kernel holds a segment in LDS). */
 /* attn_paged over a causal window of 1..93 keys at head_dim 64, seven queries per kv head, a bf16
  * cache in blocks of 16 (r4d_attn_window_small_h64.hip). Any q_len, varlen. */
 static const RadConstraint cAttnWinSmallH64G7[] = {
     C_EQ("head_dim", 64), C_EQ("gqa", 7), C_EQ("block_size", 16), C_EQ("causal", 1),
     C_GE("window", 1), C_LE("window", 93), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* attn_dense_rope at head_dim 64 over segments of at most 8 rows (max_seqlen bounds them: the
+ * kernel holds a segment in LDS). */
 static const RadConstraint cAttnDenseRopeH64[] = {
     C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
 };
@@ -4190,7 +4190,7 @@ ROW_DEV_NOTUNE("attn_dense_rope_h64_bf16", "attn_dense_rope", "attn",
     "bf16 query / key / value / out, f32 cos | sin plane, i32 positions; the rotated q and k rounded to bf16, fp32 scores and softmax in libref's order",
     R4D_PRIO_ONLY, cAttnDenseRopeH64, r4d_rad_attn_dense_rope_h64),
 ROW_DEV_NOTUNE("attn_window_small_h64_gqa7_bf16kv", "attn_paged", "attn",
-    "paged attention over a short causal window: one block a (4 query positions, kv head), the window's keys staged in LDS, libref's order; no split, no scratch",
+    "paged attention over a short causal window: one block a (2 query positions, kv head), the window's keys staged in LDS, dot and value sums in key order; no split, no scratch",
     "head_dim 64, 7 queries per kv head, causal, window 1..93, paged block 16, any q_len, varlen",
     "bf16 query, bf16 kv cache, bf16 out, f32 scores",
     R4D_PRIO_ATTN_WINSMALL, cAttnWinSmallH64G7, r4d_rad_attn_window_small_h64_gqa7_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),

@@ -13,7 +13,6 @@
 // as libref takes it; the softmax a wave a row (its max and sum butterflies, so the sum's order is
 // not libref's); the weighted values accumulated over the keys in order, times 1 / sum, rounded to
 // bf16. A row with no visible key is zero. No split, no scratch, no merge.
-#include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_common.h"
@@ -32,7 +31,6 @@ constexpr int kThreads = 256;
 constexpr int kKp = kHd + 8;               // an LDS key row in bf16: 144 bytes, 16-byte rows whose
                                            // 128-bit reads land on distinct banks, 8 lanes a pass
 
-__device__ __forceinline__ float ws_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 // rad_f32_to_bf16: round to nearest even, a NaN quieted.
 __device__ __forceinline__ uint16_t ws_bf16(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -124,12 +122,12 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
             const uint32_t ww[4] = { w.x, w.y, w.z, w.w };
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                sq[r][c + 2 * e] = ws_bf((uint16_t)(ww[e] & 0xffffu));
-                sq[r][c + 2 * e + 1] = ws_bf((uint16_t)(ww[e] >> 16));
+                sq[r][c + 2 * e] = bf16_to_f32((uint16_t)(ww[e] & 0xffffu));
+                sq[r][c + 2 * e + 1] = bf16_to_f32((uint16_t)(ww[e] >> 16));
             }
         } else {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) sq[r][c + e] = ws_bf(src[e]);
+            for (int e = 0; e < 8; ++e) sq[r][c + e] = bf16_to_f32(src[e]);
         }
     }
 #pragma unroll
@@ -159,8 +157,8 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
                 const float qv[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    dot += qv[2 * e] * (ws_bf((uint16_t)(w[e] & 0xffffu)) * kds);
-                    dot += qv[2 * e + 1] * (ws_bf((uint16_t)(w[e] >> 16)) * kds);
+                    dot += qv[2 * e] * (bf16_to_f32((uint16_t)(w[e] & 0xffffu)) * kds);
+                    dot += qv[2 * e + 1] * (bf16_to_f32((uint16_t)(w[e] >> 16)) * kds);
                 }
             }
             sc = dot * A.scale;
@@ -200,7 +198,7 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
         float vv[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e)
-            vv[e] = j0 + e < nk ? ws_bf(v16[(j0 + e) * kKp + d]) * vds : 0.0f;
+            vv[e] = j0 + e < nk ? bf16_to_f32(v16[(j0 + e) * kKp + d]) * vds : 0.0f;
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
             const int r = rg + i * RG;

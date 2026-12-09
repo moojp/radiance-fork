@@ -1481,8 +1481,8 @@ extern "C" int gen_rad_spec_polar(const RadArgs* a, RadStream s) {
 // in LDS (bin N - k the conjugate of bin k; DC's and Nyquist's imaginary parts dropped), a
 // mixed-radix Stockham inverse FFT (radices 8, 9, 7, 5, 4, 3, 2 from the host, natural order out,
 // ping-pong between two LDS planes), then the real part times w[n] / N. f32 throughout, each
-// twiddle e^(2 pi i k r / (Ns R)) reduced exactly in integers (fft_cis): rel_l2 ~1e-7 against libref's f64 sum, a third of
-// the error of the f32 DFT-as-GEMM it replaces.
+// twiddle e^(2 pi i k r / (Ns R)) reduced exactly in integers (fft_cis): rel_l2 ~1e-7 against
+// libref's f64 sum.
 constexpr int kFftMax = 4000, kFftPasses = 12;
 struct IrfftPlan {
     int np;

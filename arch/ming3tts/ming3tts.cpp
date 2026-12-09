@@ -29,8 +29,8 @@
  *   64 -> 896, a 4x linear upsample (f32, align_corners False), Qwen2 24 layers of 896 like the
  *   talker's but with a sliding window (flash_attention_2's (64, 64): 65 keys) over an f32
  *   residual, the final norm, then Vocos' ISTFT head: Linear 896 -> 3530, magnitude
- *   min(exp(.), 100) and the phase's bf16 cosine and sine, the inverse DFT (an f32 GEMM with the
- *   Hann window folded in), overlap-add over the window envelope, "same" padding. Upstream decodes
+ *   min(exp(.), 100) and the phase's bf16 cosine and sine, irfft (windowed inverse real FFT),
+ *   overlap-add over the window envelope, "same" padding. Upstream decodes
  *   the whole piece at once; a VOCODE pass here plays voc-chunk latents of it with the next one's
  *   lookahead, every row interpolating and attending as the whole piece's does.
  *
@@ -66,7 +66,6 @@ constexpr int64_t kLat = 64, kSteps = 10, kMinStop = 4;
 /* 4 frames of 882 samples a latent at 44.1 kHz. */
 constexpr int64_t kSamplesPerLatent = 3528, kSampleRate = 44100;
 constexpr int64_t kVocChunk = 4;
-/* The talker. */
 /* The vocoder: a VOCODE pass plays 1..kVocChunkMax latents (plugin option voc-chunk), reading
  * one after them; the decoder runs 4 rows a latent with a sliding window of 65 keys (upstream's
  * pinned flash_attention_2, window_size (64, 64)), at most kDecRows rows a lane. */
@@ -156,7 +155,7 @@ struct CamStep {
  * folded) + relu, then the CAM layer (a dilated local conv masked by a context gate over the
  * whole utterance's mean and its 100-row segments'), appended at column C. */
 struct CamDense {
-    int64_t C = 0, dil = 1;
+    int64_t C = 0;
     rad_weight bs = 0, bh = 0, l1 = 0, l1b = 0, loc = 0, c1 = 0, c1b = 0, c2 = 0, c2b = 0;
     rad_op op_bn = 0, op_bnr = 0, op_l1 = 0, op_l1r = 0, op_loc = 0, op_gm = 0, op_sm = 0;
     rad_op op_ctx = 0, op_c1 = 0, op_c1r = 0, op_c2 = 0, op_c2s = 0, op_exp = 0, op_mul = 0;
@@ -164,7 +163,7 @@ struct CamDense {
 };
 
 /* A reference's encoders, run in its PROMPT pass: the AudioVAE encoder (its latents) and CAM++
- * (its speaker embedding). Every buffer is PERSIST: the pass runs them before the talker. */
+ * (its speaker embedding). Its buffers are transients, packed with the activation arena. */
 struct Ref {
     /* ---- the AudioVAE encoder: frames of 882 -> fc1, fc2 -> 24 Qwen2 layers (window 65) -> norm;
      * a cls row after every 4 -> 4 layers -> norm of each cls row -> fc3 -> the posterior's draw */
@@ -248,8 +247,8 @@ struct Model {
     rad_op op_hclone = 0;
 
     /* ---- the vocoder: AudioVAE's decoder (fc1, 4x linear upsample, 24 Qwen2 layers over an f32
-     * residual, sliding window 65) and its ISTFT head (Linear 896 -> 3530, polar, inverse DFT as
-     * an f32 GEMM, overlap-add with the window envelope). */
+     * residual, sliding window 65) and its ISTFT head (Linear 896 -> 3530, polar, windowed irfft,
+     * overlap-add with the window envelope). */
     int64_t vc = 0;                       /* latents a VOCODE pass plays */
     int64_t kv_bs = 0, kv_rb = 0;         /* the decoder cache's block size; blocks a ring */
     int64_t kv_nblk = 0;                  /* blocks a lane's rows span, the block table's */
@@ -258,8 +257,8 @@ struct Model {
     rad_weight w_win = 0;
     std::vector<LmLayer> dec;
     /* PERSIST: index tables sliced at issue (rows, ring slots, ring blocks, upsample geometry),
-     * the decoder's KV rings [lanes 24 rb, 2 heads, bs, 128] and its output rows
-     * [lanes 2048, 896]. */
+     * the decoder's KV rings [lanes 24 rb, 2 heads, bs, 128] and each lane's 4-row head tail
+     * [lanes 4, 896]; voc.hid itself is transient [HR, 896]. */
     rad_buf b_rowtab = 0, b_slot = 0, b_btab = 0, b_geom = 0, b_dkv = 0, b_dhid = 0, b_dtail = 0;
     rad_buf b_vfc = 0, b_vfc32 = 0, b_vup = 0, b_vh = 0, b_vqkv = 0;
     rad_buf b_vattn = 0, b_vo = 0, b_vgu = 0, b_vff = 0;
@@ -308,12 +307,11 @@ static rad_op bias_op(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_wei
     return rw(b, h, { x }, { y });
 }
 
-static rad_op rope_op(RadBuilder* b, int64_t rows, int64_t heads, const char* mode, rad_buf x,
-                      rad_buf pos) {
+static rad_op rope_op(RadBuilder* b, int64_t rows, rad_buf x, rad_buf pos) {
     return rw(b, RAD_OP(b, "ds41_rope_rows",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_head", heads),
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_head", kHeads + kKvHeads),
                                    RAD_INT("head_dim", kHd), RAD_INT("rot", kHd), RAD_INT("off", 0),
-                                   RAD_STR("mode", mode), RAD_INT("inverse", 0),
+                                   RAD_STR("mode", "neox"), RAD_INT("inverse", 0),
                                    RAD_STR("dtype", "bf16")),
                         RAD_NOWEIGHTS),
               pos ? std::initializer_list<rad_buf>{ x, pos } : std::initializer_list<rad_buf>{ x },
@@ -440,7 +438,7 @@ static int declare_talker(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
         RAD_ARCH_TRY(lm_weights(b, L, src, dn, grp));
         if (l == 0) L.op_n1 = norm_op(b, T, D, L.n1, m.b_x, m.b_h);   /* later ones: op_anx */
         L.op_qkv = bias_op(b, T, kQkv, D, L.qkv, L.qkvb, m.b_h, m.b_qkv);
-        L.op_rope = rope_op(b, T, kHeads + kKvHeads, "neox", m.b_qkv, 0);
+        L.op_rope = rope_op(b, T, m.b_qkv, 0);
         L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHd),
                                           RAD_INT("n_head_kv", kKvHeads),
@@ -881,7 +879,7 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
          * (add_f32 reads it as bf16 and widens it exactly, with no cast between). */
         L.op_n1 = norm_op(b, KR, D, L.n1, m.b_vup, m.b_vh);
         L.op_qkv = bias_op(b, KR, kQkv, D, L.qkv, L.qkvb, m.b_vh, m.b_vqkv);
-        L.op_rope = rope_op(b, KR, kHeads + kKvHeads, "neox", m.b_vqkv, m.b_rowtab);
+        L.op_rope = rope_op(b, KR, m.b_vqkv, m.b_rowtab);
         L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, KR), RAD_INT("head_dim", kHd),
                                           RAD_INT("n_head_kv", kKvHeads),
@@ -1064,7 +1062,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
              * the clip one sequence at positions 0 on. */
             L.op_n1 = norm_op(b, RE, D, L.n1, r.b_ex, r.b_eh);
             L.op_qkv = bias_op(b, RE, kQkv, D, L.qkv, L.qkvb, r.b_eh, r.b_eqkv);
-            L.op_rope = rope_op(b, RE, kHeads + kKvHeads, "neox", r.b_eqkv, m.b_rowtab);
+            L.op_rope = rope_op(b, RE, r.b_eqkv, m.b_rowtab);
             L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                    RAD_PARAMS(RAD_RANGE("M", 1, RE), RAD_INT("head_dim", kHd),
                                               RAD_INT("n_head_kv", kKvHeads),
@@ -1286,7 +1284,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
         for (int64_t i = 1; i <= blocks[bi][0]; ++i) {
             CamDense L;
             L.C = blocks[bi][1] + 32 * (i - 1);
-            L.dil = blocks[bi][2];
+            const int64_t dil = blocks[bi][2];
             const std::string sp = "xvector.block" + std::to_string(bi + 1) + ".tdnnd" +
                                    std::to_string(i) + ".";
             const std::string dp = "cam.b" + std::to_string(bi + 1) + "." + std::to_string(i) + ".";
@@ -1313,7 +1311,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
             L.op_loc = rw(b, RAD_OP(b, "conv1d",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T2), RAD_INT("cin", 128),
                                                RAD_INT("cout", 32), RAD_INT("k", 3),
-                                               RAD_INT("dil", L.dil), RAD_STR("dtype", "bf16")),
+                                               RAD_INT("dil", dil), RAD_STR("dtype", "bf16")),
                                     RAD_WEIGHTS(L.loc)),
                           { r.b_l1, r.b_pair }, { r.b_loc });
             L.op_gm = rows_op(b, "seg_mean", 1, 128, { r.b_l1, r.b_pair }, { r.b_gm });
@@ -1428,12 +1426,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     Geom& g = m.g;
     g.n_layer = rad_meta_geti(meta, "llm_config.num_hidden_layers", 24);
-    g.n_embd = kD;
-    g.n_head = g.n_head_all = kHeads;
-    g.n_head_kv = g.n_head_kv_all = kKvHeads;
-    g.head_dim = kHd;
-    g.n_ff = g.n_ff_all = kFf;
-    g.n_vocab = g.n_vocab_all = rad_meta_geti(meta, "llm_config.vocab_size", 151936);
+    g.n_vocab_all = rad_meta_geti(meta, "llm_config.vocab_size", 151936);
     g.max_tok = ctx->max_tok;
     g.max_seqs = ctx->max_seqs;
     g.max_ctx = ctx->max_ctx;

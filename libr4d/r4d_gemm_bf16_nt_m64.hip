@@ -437,11 +437,8 @@ static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int 
 }
 
 /* This row's own law for the axes left untuned (cfg_for's is the decode GEMMs'): its callers are
- * wide, cold weights at one or two row tiles (a flow head's 1024 x 4096 and 4096 x 1024 at 24
- * rows), where cfg_for's split (the smallest reaching 128 waves) and one block a row tile (each
- * re-reading the weight) leave the card short of loads in flight. Measured cold on R9700 (rad-kbench
- * --timing-only over wv 1..4, sk 1..16, mb 1..2): N = 1024, K = 4096, M = 24 from 21.1 to 17.6 us,
- * N = 4096, K = 1024, M = 24 (tanh GELU) from 23.2 to 18.2, N = 1024, K = 1024 from 9.2 to 6.9.
+ * wide, cold weights at one or two row tiles, where cfg_for's split and one block a row tile
+ * leave the card short of loads in flight.
  *
  *   sk  the largest ladder split with at most kBiasWaves waves (N tiles x sk) whose slices keep at
  *       least 8 WMMA steps of K; from N and K alone, so a row's sums never depend on M

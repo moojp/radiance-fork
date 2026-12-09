@@ -9,7 +9,6 @@
 // over the 64 columns in order in f32, the softmax as exp(s - max) with the sum and the weighted
 // values accumulated over the keys in order, one multiply by 1 / sum, rounded to bf16. (A 32-lane
 // butterfly per score measured slower, 5.4 against 5.0 us at 24 rows: the launch is the cost.)
-#include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_common.h"
@@ -23,7 +22,6 @@ namespace {
 
 constexpr int kHd = 64, kSeg = 8;
 
-__device__ __forceinline__ float ar_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 // rad_f32_to_bf16: round to nearest even, a NaN quieted.
 __device__ __forceinline__ uint16_t ar_bf16(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -37,7 +35,6 @@ struct ArArgs {
     const float* cs;
     long cp, cst, tab_rows;        // the cos | sin plane's row pitch, column stride, rows
     const int32_t* pos;
-    long ps;
     const int32_t* cu;
     uint16_t* o;
     long op;
@@ -47,7 +44,7 @@ struct ArArgs {
 
 // Column d of a row rotated (or left, past `rot` or at a position outside the table), as bf16.
 __device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, long p, const ArArgs& A) {
-    const float x = ar_bf(row[d]);
+    const float x = bf16_to_f32(row[d]);
     if (d >= A.rot || p < 0 || p >= A.tab_rows) return x;
     int i, partner;
     bool first;
@@ -61,9 +58,9 @@ __device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, long p, c
         partner = first ? d + A.half : d - A.half;
     }
     const float c = A.cs[p * A.cp + (long)i * A.cst], s = A.cs[p * A.cp + (long)(A.half + i) * A.cst];
-    const float y = ar_bf(row[partner]);
+    const float y = bf16_to_f32(row[partner]);
     const float va = first ? x : y, vb = first ? y : x;
-    return ar_bf(ar_bf16(first ? va * c - vb * s : va * s + vb * c));
+    return bf16_to_f32(ar_bf16(first ? va * c - vb * s : va * s + vb * c));
 }
 
 __device__ __forceinline__ void ar_run(const ArArgs& A) {
@@ -72,10 +69,10 @@ __device__ __forceinline__ void ar_run(const ArArgs& A) {
     const long b0 = A.cu[seg];
     const int n = (int)min((long)A.cu[seg + 1] - b0, (long)kSeg);
     for (int r = 0; r < n; ++r) {
-        const long m = b0 + r, p = A.pos[m * A.ps];
+        const long m = b0 + r, p = A.pos[m];
         sq[r][d] = ar_rotate(A.q + m * A.qp + h * kHd, d, p, A);
         sk[r][d] = ar_rotate(A.k + m * A.kp + h * kHd, d, p, A);
-        sv[r][d] = ar_bf(A.v[m * A.vp + h * kHd + d]);
+        sv[r][d] = bf16_to_f32(A.v[m * A.vp + h * kHd + d]);
     }
     __syncthreads();
     if (d < n * n) {
@@ -155,7 +152,6 @@ extern "C" int r4d_rad_attn_dense_rope_h64(const RadArgs* a, RadStream stream) {
     A.cst = (long)cs->stride[1];
     A.tab_rows = (long)cs->shape[0];
     A.pos = (const int32_t*)pos->data;
-    A.ps = 1;
     A.cu = (const int32_t*)cu->data;
     A.o = (uint16_t*)o->data;
     A.op = (long)ldo;

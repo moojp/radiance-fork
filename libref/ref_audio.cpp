@@ -701,12 +701,6 @@ int ref_spec_polar(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ istft_ola */
-/* An inverse STFT's overlap-add and window envelope: frames f32 [R, n_fft] are windowed frames,
- * row r starting at sample r * hop; output sample s sits at t = lead + s and is the sum over the
- * rows covering t (0 <= t - r hop < n_fft, r ascending) of frames[r, t - r hop], divided by the
- * sum over the same rows of w[t - r hop]^2 (f32), or 0 where that is not above 1e-11. "Same"
- * padding is a lead of (n_fft - hop) / 2; a later chunk's lead counts from its first row. */
 /* ------------------------------------------------------------------ irfft */
 /* An inverse real DFT a row, windowed (docs/OPS.md): bins 0 .. n_fft/2 from x's [re | im] (the
  * imaginary parts of DC and Nyquist ignored), y[m, n] = w[n] (re0 + (-1)^n re_{N/2} + 2 sum over
@@ -748,6 +742,12 @@ int ref_irfft(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ istft_ola */
+/* An inverse STFT's overlap-add and window envelope: frames f32 [R, n_fft] are windowed frames,
+ * row r starting at sample r * hop; output sample s sits at t = lead + s and is the sum over the
+ * rows covering t (0 <= t - r hop < n_fft, r ascending) of frames[r, t - r hop], divided by the
+ * sum over the same rows of w[t - r hop]^2 (f32), or 0 where that is not above 1e-11. "Same"
+ * padding is a lead of (n_fft - hop) / 2; a later chunk's lead counts from its first row. */
 int ref_istft_ola(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *fr = &a->t[0], *w = &a->t[1], *y = &a->t[2];

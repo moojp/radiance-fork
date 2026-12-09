@@ -312,11 +312,9 @@ private:
      * b's, and spell the results under the plugin's ckpt names; a source that already spells
      * them (the GGUF export) is left alone. */
     int raon_mhc_fuse();
-    /* Ming-3.0-tts's fixed tables, which its reference computes at run time in bf16 from model
-     * buffers (the model is loaded `.to(bfloat16)`, so even its rotary frequencies and ISTFT window
-     * are bf16) and the plugin reads as weights: the Qwen2 stacks' rotary cos/sin, the flow head's,
-     * its ten timesteps' sinusoidal inputs and schedule, the speaker slot's token maps, and the
-     * ISTFT head's inverse DFT with the window folded in. */
+    /* Ming-3.0-tts's fixed tables, which its reference computes at run time from model buffers
+     * (`ming.rope`, `ming.drope`, `ming.dt`, `ming.temb`, `ming.tok_zero`, `ming.tok_spk`, and
+     * CAM++ batch-norm/filterbank tables when campplus.onnx is present). */
     int ming3tts_tables();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;

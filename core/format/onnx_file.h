@@ -40,12 +40,9 @@ public:
 
     /* RAD_OK, or a negative RAD_E_* with `why` saying what was refused. */
     int  open(const std::string& path, std::string* why);
-    /* The same over bytes the caller keeps alive (a test's model in memory). */
-    int  open_bytes(const uint8_t* data, uint64_t bytes, std::string* why);
     void close();
 
     const std::vector<OnnxTensor>& tensors() const { return tensors_; }
-    const std::string&             path() const { return path_; }
 
 private:
     int parse(std::string* why);
@@ -54,7 +51,6 @@ private:
     uint8_t*       map_ = nullptr;
     const uint8_t* base_ = nullptr;
     uint64_t       bytes_ = 0;
-    std::string    path_;
     std::vector<OnnxTensor> tensors_;
     std::vector<std::unique_ptr<uint8_t[]>> owned_;
 };
