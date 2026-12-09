@@ -73,8 +73,10 @@ constexpr int64_t kVocChunk = 4;
 constexpr int64_t kVocChunkMax = 7, kDecRows = 4 * 512, kDecWin = 65, kDecLayers = 24;
 constexpr int64_t kHop = 882, kFft = 4 * kHop, kBins = kFft / 2 + 1;
 constexpr int64_t kD = 896, kHeads = 14, kKvHeads = 2, kHd = 64, kFf = 4864;
+/* A Qwen2 layer's fused projection: [q | k | v] columns. */
+constexpr int64_t kQd = kHeads * kHd, kKd = kKvHeads * kHd, kQkv = kQd + 2 * kKd;
 /* The flow head and the aggregator. */
-constexpr int64_t kDd = 1024, kDHeads = 16, kDFf = 4096, kTFreq = 256;
+constexpr int64_t kDd = 1024, kDHeads = 16, kDFf = 4096;
 static const double kEps = 1e-6;
 /* References (voice cloning): one clip of at most kRefLat latents, 19.2 s. Its AudioVAE encoder
  * runs 4 frames of 882 a latent, then 5 rows a latent through its aggregator. */
@@ -113,18 +115,23 @@ enum : int { kGrpLm = 0, kGrpDit = 100, kGrpAgg = 200, kGrpHead = 300, kGrpVoc =
              kGrpEnc = 500, kGrpCam = 600 };
 
 /* ================================================================== the networks */
+/* A Qwen2 layer. q, k and v are one [q | k | v] projection (kQkv wide) and one rotary over the
+ * q and k heads together. */
 struct LmLayer {
-    rad_weight n1 = 0, n2 = 0, q = 0, qb = 0, k = 0, kb = 0, v = 0, vb = 0, o = 0, gu = 0, down = 0;
-    rad_op op_n1 = 0, op_q = 0, op_k = 0, op_v = 0, op_rq = 0, op_rk = 0, op_kv = 0, op_attn = 0;
+    rad_weight n1 = 0, n2 = 0, qkv = 0, qkvb = 0, o = 0, gu = 0, down = 0;
+    rad_op op_n1 = 0, op_qkv = 0, op_rope = 0, op_kv = 0, op_attn = 0;
     rad_op op_o = 0, op_add1 = 0, op_n2 = 0, op_gu = 0, op_act = 0, op_down = 0, op_add2 = 0;
     rad_op op_c1 = 0, op_c2 = 0;   /* the decoder's: its f32 residual takes the bf16 outputs */
+    /* The talker's: add1 + n2, and add2 + the next layer's n1, as add_rmsnorm (byte-identical to
+     * each pair); its last layer keeps add2. */
+    rad_op op_an2 = 0, op_anx = 0;
 };
 
 /* A DiT block (the flow head's and the aggregator's). */
 struct Block {
-    rad_weight n1 = 0, n2 = 0, q = 0, qb = 0, k = 0, kb = 0, v = 0, vb = 0, o = 0, ob = 0;
+    rad_weight n1 = 0, n2 = 0, qkv = 0, qkvb = 0, o = 0, ob = 0;
     rad_weight f0 = 0, f0b = 0, f2 = 0, f2b = 0;
-    rad_op op_n1 = 0, op_q = 0, op_k = 0, op_v = 0, op_rq = 0, op_rk = 0, op_attn = 0, op_o = 0;
+    rad_op op_n1 = 0, op_qkv = 0, op_rope = 0, op_attn = 0, op_o = 0;
     rad_op op_n2 = 0, op_f0 = 0, op_f2 = 0;
 };
 
@@ -165,7 +172,7 @@ struct Ref {
     rad_weight fc1 = 0, fc2 = 0, fc2b = 0, enorm = 0, cls = 0, anorm = 0, fc3 = 0, fc3b = 0;
     std::vector<LmLayer> enc, agg;
     int64_t nblk = 0;
-    rad_buf b_ef = 0, b_ex = 0, b_eh = 0, b_eq = 0, b_ek = 0, b_ev = 0, b_ea = 0, b_eh2 = 0;
+    rad_buf b_ef = 0, b_ex = 0, b_eh = 0, b_eqkv = 0, b_ea = 0, b_eh2 = 0;
     rad_buf b_egu = 0, b_eff = 0, b_ekv = 0, b_ebt = 0, b_ep = 0, b_ezero = 0, b_esel = 0, b_el = 0;
     rad_buf b_eln = 0, b_ems = 0;
     rad_op op_ebt = 0, op_efill = 0, op_ecast = 0, op_efc1 = 0, op_efc2 = 0, op_enorm = 0;
@@ -197,7 +204,7 @@ struct Model {
     /* ---- the talker */
     rad_weight w_tok = 0, w_tokmap = 0, w_rope = 0, w_norm = 0;
     rad_op op_map = 0, op_embed = 0;
-    rad_buf b_ids = 0, b_x = 0, b_h = 0, b_q = 0, b_k = 0, b_v = 0, b_attn = 0, b_h2 = 0;
+    rad_buf b_ids = 0, b_x = 0, b_h = 0, b_qkv = 0, b_attn = 0, b_h2 = 0;
     rad_buf b_gu = 0, b_ff = 0;
     std::vector<LmLayer> lm;
     rad_op op_plast = 0, op_pnorm = 0, op_pstore = 0;
@@ -216,20 +223,19 @@ struct Model {
     /* ---- the frame (PERSIST, max_lanes entries; guidance halves 2 lanes) */
     rad_buf b_c = 0;          /* [2 lanes, 896]: z then zeros */
     rad_buf b_slog = 0;       /* [lanes, 2] */
-    rad_buf b_te0 = 0, b_te1 = 0, b_te = 0;   /* [10, 1024] */
     rad_buf b_cemb = 0, b_y = 0;              /* [2 lanes, 1024] */
     rad_buf b_xh = 0;         /* [2 lanes, 64]: the history, then the latent being integrated */
     rad_buf b_xe = 0;         /* [2 lanes, 1024]: their embeddings */
-    rad_buf b_sx = 0, b_sh = 0, b_sq = 0, b_sk = 0, b_sv = 0, b_sa = 0, b_sff = 0;  /* blocks */
+    rad_buf b_sx = 0, b_sh = 0, b_sqkv = 0, b_sa = 0, b_sff = 0;  /* blocks */
     rad_buf b_dl = 0, b_dn = 0, b_vel = 0;    /* last rows, normed, velocity [2 lanes, .] */
     rad_buf b_vd = 0, b_vg = 0, b_vdt = 0;    /* [lanes, 64] */
     rad_buf b_s = 0, b_m1 = 0;                /* [lanes, 1] f32: guidance - 1; -1 a lane */
     rad_buf b_sb = 0, b_m1b = 0;              /* the two in bf16, scale_rows' scalar */
     rad_buf b_nidx = 0;       /* [lanes] i32: lane kCap + frame */
-    rad_weight w_stop = 0, w_stopb = 0, w_t0 = 0, w_t0b = 0, w_t2 = 0, w_t2b = 0, w_tfreq = 0;
+    rad_weight w_stop = 0, w_stopb = 0, w_temb = 0;   /* temb: the ten steps' t embeddings */
     rad_weight w_cemb = 0, w_cembb = 0, w_drope = 0, w_dt = 0, w_cls = 0;
     rad_op op_czero = 0, op_xzero = 0, op_zgather = 0, op_stop = 0, op_status = 0;
-    rad_op op_t0 = 0, op_tsilu = 0, op_t2 = 0, op_cemb = 0, op_m1 = 0, op_s = 0;
+    rad_op op_cemb = 0, op_m1 = 0, op_s = 0;
     rad_op op_sb = 0, op_m1b = 0;
     rad_op op_nl[kMaxLanes] = {}, op_nf = 0, op_noise = 0, op_hgather = 0, op_y = 0;
     rad_op op_vd = 0, op_vg = 0, op_vdt = 0, op_step = 0, op_lstore = 0, op_hstore = 0;
@@ -256,7 +262,7 @@ struct Model {
      * the decoder's KV rings [lanes 24 rb, 2 heads, bs, 128] and its output rows
      * [lanes 2048, 896]. */
     rad_buf b_rowtab = 0, b_slot = 0, b_btab = 0, b_geom = 0, b_dkv = 0, b_dhid = 0;
-    rad_buf b_vfc = 0, b_vfc32 = 0, b_vup = 0, b_vh = 0, b_vq = 0, b_vk = 0, b_vv = 0;
+    rad_buf b_vfc = 0, b_vfc32 = 0, b_vup = 0, b_vh = 0, b_vqkv = 0;
     rad_buf b_vattn = 0, b_vo = 0, b_vo32 = 0, b_vgu = 0, b_vff = 0;
     rad_buf b_vspec = 0, b_vpol = 0, b_vfr = 0;
     rad_op op_rowtab = 0, op_slot = 0, op_btab = 0, op_geom = 0;
@@ -275,6 +281,16 @@ static rad_op norm_op(RadBuilder* b, int64_t rows, int64_t n, rad_weight w, rad_
                                    RAD_STR("dtype", "bf16")),
                         RAD_WEIGHTS(w)),
               { x }, { y });
+}
+
+/* x += a, then y = rmsnorm(x) w: byte-identical to add_op then norm_op. */
+static rad_op add_norm_op(RadBuilder* b, int64_t rows, int64_t n, rad_weight w, rad_buf x,
+                          rad_buf a, rad_buf y) {
+    return rw(b, RAD_OP(b, "add_rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", kEps),
+                                   RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(w)),
+              { x, a }, { x, y });
 }
 
 static rad_op bias_op(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
@@ -339,11 +355,37 @@ static rad_weight W(RadBuilder* b, Names& nm, const char* dn, const char* src, u
     return wcopy(b, nm.f("%s", dn), src, dt, shape, RAD_ACCESS_PER_TOKEN, group);
 }
 
+/* A Qwen2 layer's weights (the talker's, the decoder's, a reference encoder's): q, k and v
+ * concatenated at convert into one [kQkv, D] projection and its bias, gate and up into one. */
+template <class Src, class Dn>
+static int lm_weights(RadBuilder* b, LmLayer& L, Src src, Dn dn, int grp) {
+    const int64_t D = kD;
+    auto w = [&](const char* d, const char* s, uint32_t dt, std::initializer_list<int64_t> sh) {
+        return wcopy(b, dn(d), src(s), dt, sh, RAD_ACCESS_PER_TOKEN, grp);
+    };
+    auto cat = [&](const char* d, std::initializer_list<const char*> parts, uint32_t dt,
+                   std::initializer_list<int64_t> sh) -> rad_weight {
+        if (map_concat(b, dn(d), parts) < 0) return 0;
+        return decl_w(b, dn(d), dt, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
+    };
+    L.n1 = w("attn_norm.weight", "input_layernorm.weight", RAD_F32, { D });
+    L.n2 = w("ffn_norm.weight", "post_attention_layernorm.weight", RAD_F32, { D });
+    L.qkv = cat("qkv.weight", { src("self_attn.q_proj.weight"), src("self_attn.k_proj.weight"),
+                                src("self_attn.v_proj.weight") }, RAD_BF16, { kQkv, D });
+    L.qkvb = cat("qkv.bias", { src("self_attn.q_proj.bias"), src("self_attn.k_proj.bias"),
+                               src("self_attn.v_proj.bias") }, RAD_BF16, { kQkv });
+    L.o = w("o.weight", "self_attn.o_proj.weight", RAD_BF16, { D, kQd });
+    L.gu = cat("gate_up.weight", { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") },
+               RAD_BF16, { 2 * kFf, D });
+    L.down = w("down.weight", "mlp.down_proj.weight", RAD_BF16, { D, kFf });
+    return L.n1 && L.n2 && L.qkv && L.qkvb && L.o && L.gu && L.down ? RAD_OK : RAD_E_INVAL;
+}
+
 /* ================================================================== the talker */
 static int declare_talker(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     Geom& g = m.g;
     Names& nm = m.nm;
-    const int64_t T = g.max_tok, D = kD, qd = kHeads * kHd, kd = kKvHeads * kHd;
+    const int64_t T = g.max_tok, D = kD, qd = kQd;
     {
         RadKVGroupDecl kdcl{};
         kdcl.kind = RAD_KV_FULL;
@@ -366,9 +408,7 @@ static int declare_talker(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     m.b_ids = decl_b(b, nm.f("lm.ids"), RAD_I32, { T });
     m.b_x = decl_b(b, nm.f("lm.x"), RAD_BF16, { T, D });
     m.b_h = decl_b(b, nm.f("lm.h"), RAD_BF16, { T, D });
-    m.b_q = decl_b(b, nm.f("lm.q"), RAD_BF16, { T, qd });
-    m.b_k = decl_b(b, nm.f("lm.k"), RAD_BF16, { T, kd });
-    m.b_v = decl_b(b, nm.f("lm.v"), RAD_BF16, { T, kd });
+    m.b_qkv = decl_b(b, nm.f("lm.qkv"), RAD_BF16, { T, kQkv });
     m.b_attn = decl_b(b, nm.f("lm.attn"), RAD_BF16, { T, qd });
     m.b_h2 = decl_b(b, nm.f("lm.h2"), RAD_BF16, { T, D });
     m.b_gu = decl_b(b, nm.f("lm.gu"), RAD_BF16, { T, 2 * kFf });
@@ -391,47 +431,17 @@ static int declare_talker(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
         const int li = (int)l, grp = kGrpLm + 1 + li;
         auto src = [&](const char* s) { return nm.ckpt("model.model.layers.%d.%s", li, s); };
         auto dn = [&](const char* s) { return nm.f("lm.%d.%s", li, s); };
-        L.n1 = wcopy(b, dn("attn_norm.weight"), src("input_layernorm.weight"), RAD_F32, { D },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.n2 = wcopy(b, dn("ffn_norm.weight"), src("post_attention_layernorm.weight"), RAD_F32,
-                     { D }, RAD_ACCESS_PER_TOKEN, grp);
-        L.q = wcopy(b, dn("q.weight"), src("self_attn.q_proj.weight"), RAD_BF16, { qd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.qb = wcopy(b, dn("q.bias"), src("self_attn.q_proj.bias"), RAD_BF16, { qd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.k = wcopy(b, dn("k.weight"), src("self_attn.k_proj.weight"), RAD_BF16, { kd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.kb = wcopy(b, dn("k.bias"), src("self_attn.k_proj.bias"), RAD_BF16, { kd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.v = wcopy(b, dn("v.weight"), src("self_attn.v_proj.weight"), RAD_BF16, { kd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.vb = wcopy(b, dn("v.bias"), src("self_attn.v_proj.bias"), RAD_BF16, { kd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.o = wcopy(b, dn("o.weight"), src("self_attn.o_proj.weight"), RAD_BF16, { D, qd },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        if (map_concat(b, dn("gate_up.weight"),
-                       { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") }) < 0)
-            return RAD_E_INVAL;
-        L.gu = decl_w(b, dn("gate_up.weight"), RAD_BF16, { 2 * kFf, D }, RAD_ACCESS_PER_TOKEN,
-                      RAD_SHARD_NONE, grp_layer(grp));
-        L.down = wcopy(b, dn("down.weight"), src("mlp.down_proj.weight"), RAD_BF16, { D, kFf },
-                       RAD_ACCESS_PER_TOKEN, grp);
-        if (!L.n1 || !L.n2 || !L.q || !L.qb || !L.k || !L.kb || !L.v || !L.vb || !L.o || !L.gu ||
-            !L.down)
-            return RAD_E_INVAL;
-        L.op_n1 = norm_op(b, T, D, L.n1, m.b_x, m.b_h);
-        L.op_q = bias_op(b, T, qd, D, L.q, L.qb, m.b_h, m.b_q);
-        L.op_k = bias_op(b, T, kd, D, L.k, L.kb, m.b_h, m.b_k);
-        L.op_v = bias_op(b, T, kd, D, L.v, L.vb, m.b_h, m.b_v);
-        L.op_rq = rope_op(b, T, kHeads, "neox", m.b_q, 0);
-        L.op_rk = rope_op(b, T, kKvHeads, "neox", m.b_k, 0);
+        RAD_ARCH_TRY(lm_weights(b, L, src, dn, grp));
+        if (l == 0) L.op_n1 = norm_op(b, T, D, L.n1, m.b_x, m.b_h);   /* later ones: op_anx */
+        L.op_qkv = bias_op(b, T, kQkv, D, L.qkv, L.qkvb, m.b_h, m.b_qkv);
+        L.op_rope = rope_op(b, T, kHeads + kKvHeads, "neox", m.b_qkv, 0);
         L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHd),
                                           RAD_INT("n_head_kv", kKvHeads),
                                           RAD_INT("block_size", RAD_KV_BLOCK),
                                           RAD_STR("kv_dtype", g.kv_dtype)),
                                RAD_NOWEIGHTS),
-                     { m.b_k, m.b_v }, {});
+                     { m.b_qkv }, {});
         /* Causal over the cache, a prompt's rows and a frame's one row alike. */
         L.op_attn = rw(b, RAD_OP(b, "attn_paged",
                                  RAD_PARAMS(RAD_RANGE("q_len", 1, T), RAD_INT("head_dim", kHd),
@@ -443,18 +453,27 @@ static int declare_talker(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
                                             RAD_STR("q_dtype", "bf16"),
                                             RAD_STR("kv_dtype", g.kv_dtype)),
                                  RAD_NOWEIGHTS),
-                       { m.b_q }, { m.b_attn });
+                       { m.b_qkv }, { m.b_attn });
         L.op_o = gemm_op(b, T, D, qd, L.o, m.b_attn, m.b_h2);
-        L.op_add1 = add_op(b, T, D, m.b_x, m.b_h2, m.b_x);
-        L.op_n2 = norm_op(b, T, D, L.n2, m.b_x, m.b_h);
+        L.op_an2 = add_norm_op(b, T, D, L.n2, m.b_x, m.b_h2, m.b_h);
         L.op_gu = gemm_op(b, T, 2 * kFf, D, L.gu, m.b_h, m.b_gu);
         L.op_act = rows_op(b, "silu_mul", T, kFf, { m.b_gu }, { m.b_ff });
         L.op_down = gemm_op(b, T, D, kFf, L.down, m.b_ff, m.b_h2);
-        L.op_add2 = add_op(b, T, D, m.b_x, m.b_h2, m.b_x);
-        if (!L.op_n1 || !L.op_q || !L.op_k || !L.op_v || !L.op_rq || !L.op_rk || !L.op_kv ||
-            !L.op_attn || !L.op_o || !L.op_add1 || !L.op_n2 || !L.op_gu || !L.op_act ||
-            !L.op_down || !L.op_add2)
+        if ((l == 0 && !L.op_n1) || !L.op_qkv || !L.op_rope || !L.op_kv || !L.op_attn ||
+            !L.op_o || !L.op_an2 || !L.op_gu || !L.op_act || !L.op_down)
             return RAD_E_INVAL;
+    }
+    /* The residual add after each FFN and the next layer's input norm as one launch; the last
+     * layer's sum feeds the lane gather plain. */
+    for (int64_t l = 0; l < g.n_layer; ++l) {
+        LmLayer& L = m.lm[(size_t)l];
+        if (l + 1 < g.n_layer) {
+            L.op_anx = add_norm_op(b, T, D, m.lm[(size_t)l + 1].n1, m.b_x, m.b_h2, m.b_h);
+            if (!L.op_anx) return RAD_E_INVAL;
+        } else {
+            L.op_add2 = add_op(b, T, D, m.b_x, m.b_h2, m.b_x);
+            if (!L.op_add2) return RAD_E_INVAL;
+        }
     }
     /* The last row of each sequence, normed, into its lane. */
     const int64_t Lx = m.lanes;
@@ -487,27 +506,29 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
         };
         B.n1 = w("n1.weight", "norm1.weight", RAD_F32, { D });
         B.n2 = w("n2.weight", "norm2.weight", RAD_F32, { D });
-        B.q = w("q.weight", "attn.to_q.weight", RAD_BF16, { D, D });
-        B.qb = w("q.bias", "attn.to_q.bias", RAD_BF16, { D });
-        B.k = w("k.weight", "attn.to_k.weight", RAD_BF16, { D, D });
-        B.kb = w("k.bias", "attn.to_k.bias", RAD_BF16, { D });
-        B.v = w("v.weight", "attn.to_v.weight", RAD_BF16, { D, D });
-        B.vb = w("v.bias", "attn.to_v.bias", RAD_BF16, { D });
+        /* q, k and v as one [q | k | v] projection, concatenated at convert. */
+        auto cat = [&](const char* dd, const char* part, std::initializer_list<int64_t> sh) {
+            char p[3][32];
+            for (int j = 0; j < 3; ++j)
+                std::snprintf(p[j], sizeof p[j], "attn.to_%c.%s", "qkv"[j], part);
+            if (map_concat(b, d(dd), { src(p[0]), src(p[1]), src(p[2]) }) < 0) return (rad_weight)0;
+            return decl_w(b, d(dd), RAD_BF16, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                          grp_layer(grp));
+        };
+        B.qkv = cat("qkv.weight", "weight", { 3 * D, D });
+        B.qkvb = cat("qkv.bias", "bias", { 3 * D });
         B.o = w("o.weight", "attn.to_out.0.weight", RAD_BF16, { D, D });
         B.ob = w("o.bias", "attn.to_out.0.bias", RAD_BF16, { D });
         B.f0 = w("ff0.weight", "mlp.ff.0.0.weight", RAD_BF16, { kDFf, D });
         B.f0b = w("ff0.bias", "mlp.ff.0.0.bias", RAD_BF16, { kDFf });
         B.f2 = w("ff2.weight", "mlp.ff.2.weight", RAD_BF16, { D, kDFf });
         B.f2b = w("ff2.bias", "mlp.ff.2.bias", RAD_BF16, { D });
-        if (!B.n1 || !B.n2 || !B.q || !B.qb || !B.k || !B.kb || !B.v || !B.vb || !B.o || !B.ob ||
-            !B.f0 || !B.f0b || !B.f2 || !B.f2b)
+        if (!B.n1 || !B.n2 || !B.qkv || !B.qkvb || !B.o || !B.ob || !B.f0 || !B.f0b || !B.f2 ||
+            !B.f2b)
             return RAD_E_INVAL;
         B.op_n1 = norm_op(b, rows, D, B.n1, m.b_sx, m.b_sh);
-        B.op_q = bias_op(b, rows, D, D, B.q, B.qb, m.b_sh, m.b_sq);
-        B.op_k = bias_op(b, rows, D, D, B.k, B.kb, m.b_sh, m.b_sk);
-        B.op_v = bias_op(b, rows, D, D, B.v, B.vb, m.b_sh, m.b_sv);
-        B.op_rq = rope_op(b, rows, kDHeads, "gptj", m.b_sq, 0);
-        B.op_rk = rope_op(b, rows, kDHeads, "gptj", m.b_sk, 0);
+        B.op_qkv = bias_op(b, rows, 3 * D, D, B.qkv, B.qkvb, m.b_sh, m.b_sqkv);
+        B.op_rope = rope_op(b, rows, 2 * kDHeads, "gptj", m.b_sqkv, 0);
         B.op_attn = rw(b, RAD_OP(b, "attn_dense",
                                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", kHd),
                                             RAD_INT("gqa", 1), RAD_INT("causal", 0),
@@ -515,15 +536,15 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
                                             RAD_F64("scale", 1.0 / std::sqrt((double)kHd)),
                                             RAD_INT("max_seqlen", seq)),
                                  RAD_NOWEIGHTS),
-                       { m.b_sq, m.b_sk, m.b_sv }, { m.b_sa });
+                       { m.b_sqkv }, { m.b_sa });
         /* x + attn(...) and x + mlp(...): the residual in the projections' store, each sum
          * rounded once as the reference's bf16 adds are. */
         B.op_o = bias_op(b, rows, D, D, B.o, B.ob, m.b_sa, m.b_sx, nullptr, true);
         B.op_n2 = norm_op(b, rows, D, B.n2, m.b_sx, m.b_sh);
         B.op_f0 = bias_op(b, rows, kDFf, D, B.f0, B.f0b, m.b_sh, m.b_sff, "gelu_tanh");
         B.op_f2 = bias_op(b, rows, D, kDFf, B.f2, B.f2b, m.b_sff, m.b_sx, nullptr, true);
-        if (!B.op_n1 || !B.op_q || !B.op_k || !B.op_v || !B.op_rq || !B.op_rk || !B.op_attn ||
-            !B.op_o || !B.op_n2 || !B.op_f0 || !B.op_f2)
+        if (!B.op_n1 || !B.op_qkv || !B.op_rope || !B.op_attn || !B.op_o || !B.op_n2 ||
+            !B.op_f0 || !B.op_f2)
             return RAD_E_INVAL;
     }
     const int64_t E = rows / seq;   /* entries */
@@ -559,8 +580,7 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
     for (const Block& B : s.blk) {
         const rad_buf rd[] = { s.cu, s.pos };
         RAD_ARCH_TRY(rad_op_reads(b, B.op_attn, rd, 1));
-        RAD_ARCH_TRY(rad_op_reads(b, B.op_rq, rd + 1, 1));
-        RAD_ARCH_TRY(rad_op_reads(b, B.op_rk, rd + 1, 1));
+        RAD_ARCH_TRY(rad_op_reads(b, B.op_rope, rd + 1, 1));
     }
     return RAD_OK;
 }
@@ -588,9 +608,6 @@ static int declare_frame(RadBuilder* b, Model& m) {
     /* ---- the frame's buffers */
     m.b_c = pb(b, nm, "frame.c", RAD_BF16, { L2, kD });
     m.b_slog = pb(b, nm, "frame.stop", RAD_BF16, { Lx, 2 });
-    m.b_te0 = pb(b, nm, "frame.te0", RAD_BF16, { kSteps, D });
-    m.b_te1 = pb(b, nm, "frame.te1", RAD_BF16, { kSteps, D });
-    m.b_te = pb(b, nm, "frame.te", RAD_BF16, { kSteps, D });
     m.b_cemb = pb(b, nm, "frame.cemb", RAD_BF16, { L2, D });
     m.b_y = pb(b, nm, "frame.y", RAD_BF16, { L2, D });
     m.b_xh = pb(b, nm, "frame.xh", RAD_BF16, { L2, kLat });
@@ -600,9 +617,7 @@ static int declare_frame(RadBuilder* b, Model& m) {
     const int64_t R = 3 * L2, RB = std::max(R, m.agg_rows), EB = std::max(L2, m.agg_rows / 2);
     m.b_sx = pb(b, nm, "frame.sx", RAD_BF16, { RB, D });
     m.b_sh = pb(b, nm, "frame.sh", RAD_BF16, { RB, D });
-    m.b_sq = pb(b, nm, "frame.sq", RAD_BF16, { RB, D });
-    m.b_sk = pb(b, nm, "frame.sk", RAD_BF16, { RB, D });
-    m.b_sv = pb(b, nm, "frame.sv", RAD_BF16, { RB, D });
+    m.b_sqkv = pb(b, nm, "frame.sqkv", RAD_BF16, { RB, 3 * D });
     m.b_sa = pb(b, nm, "frame.sa", RAD_BF16, { RB, D });
     m.b_sff = pb(b, nm, "frame.sff", RAD_BF16, { RB, kDFf });
     m.b_dl = pb(b, nm, "frame.dl", RAD_BF16, { EB, D });
@@ -618,8 +633,8 @@ static int declare_frame(RadBuilder* b, Model& m) {
     m.b_nidx = pb(b, nm, "frame.nidx", RAD_I32, { Lx });
     m.b_audio = pb(b, nm, "voc.audio", RAD_F32, { m.vc * kSamplesPerLatent, 1 });
     if (!m.b_hist || !m.b_noise || !m.b_lat || !m.b_ended || !m.b_status || !m.b_ncu ||
-        !m.b_zero || !m.b_c || !m.b_slog || !m.b_te0 || !m.b_te1 || !m.b_te || !m.b_cemb ||
-        !m.b_y || !m.b_xh || !m.b_xe || !m.b_sx || !m.b_sh || !m.b_sq || !m.b_sk || !m.b_sv ||
+        !m.b_zero || !m.b_c || !m.b_slog || !m.b_cemb ||
+        !m.b_y || !m.b_xh || !m.b_xe || !m.b_sx || !m.b_sh || !m.b_sqkv ||
         !m.b_sa || !m.b_sff || !m.b_dl || !m.b_dn || !m.b_vel || !m.b_vd || !m.b_vg ||
         !m.b_vdt || !m.b_s || !m.b_m1 || !m.b_sb || !m.b_m1b || !m.b_nidx || !m.b_audio)
         return RAD_E_INVAL;
@@ -628,15 +643,8 @@ static int declare_frame(RadBuilder* b, Model& m) {
     const char* fp = "flowloss.cfm.model";
     m.w_stop = W(b, nm, "head.stop.weight", "stop_head.weight", RAD_BF16, { 2, kD }, kGrpHead);
     m.w_stopb = W(b, nm, "head.stop.bias", "stop_head.bias", RAD_BF16, { 2 }, kGrpHead);
-    m.w_tfreq = W(b, nm, "dit.tfreq", "ming.tfreq", RAD_BF16, { kSteps, kTFreq }, kGrpDit);
-    m.w_t0 = W(b, nm, "dit.t0.weight", nm.ckpt("%s.t_embedder.time_mlp.0.weight", fp), RAD_BF16,
-               { D, kTFreq }, kGrpDit);
-    m.w_t0b = W(b, nm, "dit.t0.bias", nm.ckpt("%s.t_embedder.time_mlp.0.bias", fp), RAD_BF16, { D },
-                kGrpDit);
-    m.w_t2 = W(b, nm, "dit.t2.weight", nm.ckpt("%s.t_embedder.time_mlp.2.weight", fp), RAD_BF16,
-               { D, D }, kGrpDit);
-    m.w_t2b = W(b, nm, "dit.t2.bias", nm.ckpt("%s.t_embedder.time_mlp.2.bias", fp), RAD_BF16, { D },
-                kGrpDit);
+    /* The timestep embedder over the fixed schedule, run once by the converter (ming.temb). */
+    m.w_temb = W(b, nm, "dit.temb", "ming.temb", RAD_BF16, { kSteps, D }, kGrpDit);
     m.w_cemb = W(b, nm, "dit.c.weight", nm.ckpt("%s.c_embedder.cond_embedder.weight", fp), RAD_BF16,
                  { D, kD }, kGrpDit);
     m.w_cembb = W(b, nm, "dit.c.bias", nm.ckpt("%s.c_embedder.cond_embedder.bias", fp), RAD_BF16,
@@ -645,8 +653,7 @@ static int declare_frame(RadBuilder* b, Model& m) {
     m.w_dt = W(b, nm, "dit.dt", "ming.dt", RAD_F32, { kSteps }, kGrpDit);
     m.w_cls = W(b, nm, "agg.cls.weight", "linear_proj_audio.word_embedder.weight", RAD_BF16,
                 { 1, D }, kGrpAgg);
-    if (!m.w_stop || !m.w_stopb || !m.w_tfreq || !m.w_t0 || !m.w_t0b || !m.w_t2 || !m.w_t2b ||
-        !m.w_cemb || !m.w_cembb || !m.w_drope || !m.w_dt || !m.w_cls)
+    if (!m.w_stop || !m.w_stopb || !m.w_temb || !m.w_cemb || !m.w_cembb || !m.w_drope || !m.w_dt || !m.w_cls)
         return RAD_E_INVAL;
 
     /* ---- 1. the condition: z (by entry) then zeros, and the stop head */
@@ -658,10 +665,7 @@ static int declare_frame(RadBuilder* b, Model& m) {
                                           RAD_INT("cap", kCap)),
                                RAD_NOWEIGHTS),
                      { m.b_slog, m.b_ended, m.b_status }, { m.b_ended, m.b_status });
-    /* ---- 2. the ten timesteps' embeddings, the conditions' */
-    m.op_t0 = bias_op(b, kSteps, D, kTFreq, m.w_t0, m.w_t0b, 0, m.b_te0);
-    m.op_tsilu = unary(b, "silu", kSteps, D, m.b_te0, m.b_te1);
-    m.op_t2 = bias_op(b, kSteps, D, D, m.w_t2, m.w_t2b, m.b_te1, m.b_te);
+    /* ---- 2. the conditions' embeddings */
     m.op_cemb = bias_op(b, L2, D, kD, m.w_cemb, m.w_cembb, m.b_c, m.b_cemb);
     /* Upstream's guidance s per entry, from the request's g = s + 1. */
     m.op_m1 = fill_op(b, Lx, 1, "f32", -1.0, m.b_m1);
@@ -710,7 +714,7 @@ static int declare_frame(RadBuilder* b, Model& m) {
         m.dit.op_idx = const_op(b, v, m.dit.idx, m.dit.idx);
         m.dit.idx_rows = (int64_t)v.size();
     }
-    m.op_y = add_op(b, L2, D, m.b_cemb, m.b_te, m.b_y);
+    m.op_y = add_op(b, L2, D, m.b_cemb, 0, m.b_y);   /* + the step's row of dit.temb */
     m.dit.op_asm = rows_op(b, "gather_rows2", R, D, { m.b_y, m.b_xe, m.dit.idx }, { m.b_sx });
     m.dit.op_lin = bias_op(b, L2, kLat, D, m.dit.lin, m.dit.linb, m.b_dn, m.b_vel);
     /* ---- 5. guidance and the Euler step */
@@ -770,8 +774,8 @@ static int declare_frame(RadBuilder* b, Model& m) {
             return RAD_E_INVAL;
     }
 
-    return m.op_czero && m.op_zgather && m.op_stop && m.op_status && m.op_t0 && m.op_tsilu &&
-                   m.op_t2 && m.op_cemb && m.op_m1 && m.op_s && m.op_sb && m.op_m1b && m.op_xzero &&
+    return m.op_czero && m.op_zgather && m.op_stop && m.op_status && m.op_cemb && m.op_m1 &&
+                   m.op_s && m.op_sb && m.op_m1b && m.op_xzero &&
                    m.op_nf && m.op_noise && m.op_hgather && m.dit.op_xe && m.dit.op_idx &&
                    m.op_y && m.dit.op_asm && m.dit.op_lin && m.op_vd && m.op_vg && m.op_vdt &&
                    m.op_step && m.op_lstore && m.op_hstore && m.agg.op_xe && m.agg.op_idx &&
@@ -793,7 +797,7 @@ static rad_op iota_op(RadBuilder* b, int64_t rows, int64_t period, rad_buf y) {
 
 static int declare_vocoder(RadBuilder* b, Model& m) {
     Names& nm = m.nm;
-    const int64_t Lx = m.lanes, D = kD, qd = kHeads * kHd, kd = kKvHeads * kHd;
+    const int64_t Lx = m.lanes, D = kD, qd = kQd;
     const int64_t nl = kDecLayers;
     /* A pass's rows: the chunk's 4 a latent and the 2 its lookahead's interpolation completes;
      * the head reads the previous pass's last 4 again (their frames overlap the chunk's). */
@@ -829,9 +833,7 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
     m.b_vfc32 = decl_b(b, nm.f("voc.fc32"), RAD_F32, { UP, D });
     m.b_vup = decl_b(b, nm.f("voc.up"), RAD_F32, { 4 * UP, D });
     m.b_vh = decl_b(b, nm.f("voc.h"), RAD_BF16, { KR, D });
-    m.b_vq = decl_b(b, nm.f("voc.q"), RAD_BF16, { KR, qd });
-    m.b_vk = decl_b(b, nm.f("voc.k"), RAD_BF16, { KR, kd });
-    m.b_vv = decl_b(b, nm.f("voc.v"), RAD_BF16, { KR, kd });
+    m.b_vqkv = decl_b(b, nm.f("voc.qkv"), RAD_BF16, { KR, kQkv });
     m.b_vattn = decl_b(b, nm.f("voc.attn"), RAD_BF16, { KR, qd });
     m.b_vo = decl_b(b, nm.f("voc.o"), RAD_BF16, { KR, D });
     m.b_vo32 = decl_b(b, nm.f("voc.o32"), RAD_F32, { KR, D });
@@ -867,49 +869,19 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
             return nm.ckpt("audio.decoder.decoder.layers.%d.%s", li, s);
         };
         auto dn = [&](const char* s) { return nm.f("voc.%d.%s", li, s); };
-        L.n1 = wcopy(b, dn("attn_norm.weight"), src("input_layernorm.weight"), RAD_F32, { D },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.n2 = wcopy(b, dn("ffn_norm.weight"), src("post_attention_layernorm.weight"), RAD_F32,
-                     { D }, RAD_ACCESS_PER_TOKEN, grp);
-        L.q = wcopy(b, dn("q.weight"), src("self_attn.q_proj.weight"), RAD_BF16, { qd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.qb = wcopy(b, dn("q.bias"), src("self_attn.q_proj.bias"), RAD_BF16, { qd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.k = wcopy(b, dn("k.weight"), src("self_attn.k_proj.weight"), RAD_BF16, { kd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.kb = wcopy(b, dn("k.bias"), src("self_attn.k_proj.bias"), RAD_BF16, { kd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.v = wcopy(b, dn("v.weight"), src("self_attn.v_proj.weight"), RAD_BF16, { kd, D },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        L.vb = wcopy(b, dn("v.bias"), src("self_attn.v_proj.bias"), RAD_BF16, { kd },
-                     RAD_ACCESS_PER_TOKEN, grp);
-        L.o = wcopy(b, dn("o.weight"), src("self_attn.o_proj.weight"), RAD_BF16, { D, qd },
-                    RAD_ACCESS_PER_TOKEN, grp);
-        if (map_concat(b, dn("gate_up.weight"),
-                       { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") }) < 0)
-            return RAD_E_INVAL;
-        L.gu = decl_w(b, dn("gate_up.weight"), RAD_BF16, { 2 * kFf, D }, RAD_ACCESS_PER_TOKEN,
-                      RAD_SHARD_NONE, grp_layer(grp));
-        L.down = wcopy(b, dn("down.weight"), src("mlp.down_proj.weight"), RAD_BF16, { D, kFf },
-                       RAD_ACCESS_PER_TOKEN, grp);
-        if (!L.n1 || !L.n2 || !L.q || !L.qb || !L.k || !L.kb || !L.v || !L.vb || !L.o || !L.gu ||
-            !L.down)
-            return RAD_E_INVAL;
+        RAD_ARCH_TRY(lm_weights(b, L, src, dn, grp));
         /* Upstream's residual is f32 (the upsample's output); each norm's f32 product is rounded
          * once into the bf16 projections, and each bf16 output added into the f32 stream. */
         L.op_n1 = norm_op(b, KR, D, L.n1, m.b_vup, m.b_vh);
-        L.op_q = bias_op(b, KR, qd, D, L.q, L.qb, m.b_vh, m.b_vq);
-        L.op_k = bias_op(b, KR, kd, D, L.k, L.kb, m.b_vh, m.b_vk);
-        L.op_v = bias_op(b, KR, kd, D, L.v, L.vb, m.b_vh, m.b_vv);
-        L.op_rq = rope_op(b, KR, kHeads, "neox", m.b_vq, m.b_rowtab);
-        L.op_rk = rope_op(b, KR, kKvHeads, "neox", m.b_vk, m.b_rowtab);
+        L.op_qkv = bias_op(b, KR, kQkv, D, L.qkv, L.qkvb, m.b_vh, m.b_vqkv);
+        L.op_rope = rope_op(b, KR, kHeads + kKvHeads, "neox", m.b_vqkv, m.b_rowtab);
         L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, KR), RAD_INT("head_dim", kHd),
                                           RAD_INT("n_head_kv", kKvHeads),
                                           RAD_INT("block_size", m.kv_bs),
                                           RAD_STR("kv_dtype", "bf16")),
                                RAD_NOWEIGHTS),
-                     { m.b_vk, m.b_vv, m.b_slot }, { m.b_dkv });
+                     { m.b_vqkv, m.b_slot }, { m.b_dkv });
         L.op_attn = rw(b, RAD_OP(b, "attn_paged",
                                  RAD_PARAMS(RAD_RANGE("q_len", 1, KR), RAD_INT("head_dim", kHd),
                                             RAD_INT("gqa", kHeads / kKvHeads), RAD_INT("causal", 1),
@@ -920,7 +892,7 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
                                             RAD_STR("q_dtype", "bf16"),
                                             RAD_STR("kv_dtype", "bf16")),
                                  RAD_NOWEIGHTS),
-                       { m.b_vq, m.b_dkv, m.b_btab, m.b_rowtab }, { m.b_vattn });
+                       { m.b_vqkv, m.b_dkv, m.b_btab, m.b_rowtab }, { m.b_vattn });
         L.op_o = gemm_op(b, KR, D, qd, L.o, m.b_vattn, m.b_vo);
         L.op_c1 = cast_op(b, KR, D, "bf16", "f32", m.b_vo, m.b_vo32);
         L.op_add1 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo32, m.b_vup);
@@ -930,7 +902,7 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
         L.op_down = gemm_op(b, KR, D, kFf, L.down, m.b_vff, m.b_vo);
         L.op_c2 = cast_op(b, KR, D, "bf16", "f32", m.b_vo, m.b_vo32);
         L.op_add2 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo32, m.b_vup);
-        if (!L.op_n1 || !L.op_q || !L.op_k || !L.op_v || !L.op_rq || !L.op_rk || !L.op_kv ||
+        if (!L.op_n1 || !L.op_qkv || !L.op_rope || !L.op_kv ||
             !L.op_attn || !L.op_o || !L.op_c1 || !L.op_add1 || !L.op_n2 || !L.op_gu ||
             !L.op_act || !L.op_down || !L.op_c2 || !L.op_add2)
             return RAD_E_INVAL;
@@ -1015,7 +987,7 @@ static rad_op affine_op(RadBuilder* b, const std::vector<int64_t>& src,
 static int declare_reference(RadBuilder* b, Model& m) {
     Names& nm = m.nm;
     Ref& r = m.ref;
-    const int64_t D = kD, qd = kHeads * kHd, kd = kKvHeads * kHd, RE = kEncAggRows;
+    const int64_t D = kD, qd = kQd, RE = kEncAggRows;
     const int64_t T = m.g.max_tok, V = m.g.n_vocab_all;
     auto w = [&](const char* dn, const std::string& src, uint32_t dt,
                  std::initializer_list<int64_t> sh, int grp) {
@@ -1042,9 +1014,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
     r.b_ef = pb(b, nm, "ref.enc.frames", RAD_BF16, { kEncRows, kHopK });
     r.b_ex = pb(b, nm, "ref.enc.x", RAD_BF16, { RE, D });
     r.b_eh = pb(b, nm, "ref.enc.h", RAD_BF16, { RE, D });
-    r.b_eq = pb(b, nm, "ref.enc.q", RAD_BF16, { RE, qd });
-    r.b_ek = pb(b, nm, "ref.enc.k", RAD_BF16, { RE, kd });
-    r.b_ev = pb(b, nm, "ref.enc.v", RAD_BF16, { RE, kd });
+    r.b_eqkv = pb(b, nm, "ref.enc.qkv", RAD_BF16, { RE, kQkv });
     r.b_ea = pb(b, nm, "ref.enc.attn", RAD_BF16, { RE, qd });
     r.b_eh2 = pb(b, nm, "ref.enc.h2", RAD_BF16, { RE, D });
     r.b_egu = pb(b, nm, "ref.enc.gu", RAD_BF16, { RE, 2 * kFf });
@@ -1080,50 +1050,20 @@ static int declare_reference(RadBuilder* b, Model& m) {
                 return nm.ckpt("audio.encoder.%s.layers.%d.%s", sp, li, t);
             };
             auto dn = [&](const char* t) { return nm.f("%s.%d.%s", dp, li, t); };
-            L.n1 = wcopy(b, dn("attn_norm.weight"), src("input_layernorm.weight"), RAD_F32, { D },
-                         RAD_ACCESS_PER_TOKEN, grp);
-            L.n2 = wcopy(b, dn("ffn_norm.weight"), src("post_attention_layernorm.weight"), RAD_F32,
-                         { D }, RAD_ACCESS_PER_TOKEN, grp);
-            L.q = wcopy(b, dn("q.weight"), src("self_attn.q_proj.weight"), RAD_BF16, { qd, D },
-                        RAD_ACCESS_PER_TOKEN, grp);
-            L.qb = wcopy(b, dn("q.bias"), src("self_attn.q_proj.bias"), RAD_BF16, { qd },
-                         RAD_ACCESS_PER_TOKEN, grp);
-            L.k = wcopy(b, dn("k.weight"), src("self_attn.k_proj.weight"), RAD_BF16, { kd, D },
-                        RAD_ACCESS_PER_TOKEN, grp);
-            L.kb = wcopy(b, dn("k.bias"), src("self_attn.k_proj.bias"), RAD_BF16, { kd },
-                         RAD_ACCESS_PER_TOKEN, grp);
-            L.v = wcopy(b, dn("v.weight"), src("self_attn.v_proj.weight"), RAD_BF16, { kd, D },
-                        RAD_ACCESS_PER_TOKEN, grp);
-            L.vb = wcopy(b, dn("v.bias"), src("self_attn.v_proj.bias"), RAD_BF16, { kd },
-                         RAD_ACCESS_PER_TOKEN, grp);
-            L.o = wcopy(b, dn("o.weight"), src("self_attn.o_proj.weight"), RAD_BF16, { D, qd },
-                        RAD_ACCESS_PER_TOKEN, grp);
-            if (map_concat(b, dn("gate_up.weight"),
-                           { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") }) < 0)
-                return RAD_E_INVAL;
-            L.gu = decl_w(b, dn("gate_up.weight"), RAD_BF16, { 2 * kFf, D }, RAD_ACCESS_PER_TOKEN,
-                          RAD_SHARD_NONE, grp_layer(grp));
-            L.down = wcopy(b, dn("down.weight"), src("mlp.down_proj.weight"), RAD_BF16, { D, kFf },
-                           RAD_ACCESS_PER_TOKEN, grp);
-            if (!L.n1 || !L.n2 || !L.q || !L.qb || !L.k || !L.kb || !L.v || !L.vb || !L.o ||
-                !L.gu || !L.down)
-                return RAD_E_INVAL;
+            RAD_ARCH_TRY(lm_weights(b, L, src, dn, grp));
             /* Qwen2 in bf16 (upstream casts the waveform to bf16 first): the residual bf16, causal
              * attention over a window of 65 keys (flash_attention_2's (64, 64)), all the rows of
              * the clip one sequence at positions 0 on. */
             L.op_n1 = norm_op(b, RE, D, L.n1, r.b_ex, r.b_eh);
-            L.op_q = bias_op(b, RE, qd, D, L.q, L.qb, r.b_eh, r.b_eq);
-            L.op_k = bias_op(b, RE, kd, D, L.k, L.kb, r.b_eh, r.b_ek);
-            L.op_v = bias_op(b, RE, kd, D, L.v, L.vb, r.b_eh, r.b_ev);
-            L.op_rq = rope_op(b, RE, kHeads, "neox", r.b_eq, m.b_rowtab);
-            L.op_rk = rope_op(b, RE, kKvHeads, "neox", r.b_ek, m.b_rowtab);
+            L.op_qkv = bias_op(b, RE, kQkv, D, L.qkv, L.qkvb, r.b_eh, r.b_eqkv);
+            L.op_rope = rope_op(b, RE, kHeads + kKvHeads, "neox", r.b_eqkv, m.b_rowtab);
             L.op_kv = rw(b, RAD_OP(b, "kv_store",
                                    RAD_PARAMS(RAD_RANGE("M", 1, RE), RAD_INT("head_dim", kHd),
                                               RAD_INT("n_head_kv", kKvHeads),
                                               RAD_INT("block_size", m.kv_bs),
                                               RAD_STR("kv_dtype", "bf16")),
                                    RAD_NOWEIGHTS),
-                         { r.b_ek, r.b_ev, m.b_rowtab }, { r.b_ekv });
+                         { r.b_eqkv, m.b_rowtab }, { r.b_ekv });
             L.op_attn = rw(b, RAD_OP(b, "attn_paged",
                                      RAD_PARAMS(RAD_RANGE("q_len", 1, RE), RAD_INT("head_dim", kHd),
                                                 RAD_INT("gqa", kHeads / kKvHeads),
@@ -1135,7 +1075,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
                                                 RAD_STR("q_dtype", "bf16"),
                                                 RAD_STR("kv_dtype", "bf16")),
                                      RAD_NOWEIGHTS),
-                           { r.b_eq, r.b_ekv, r.b_ebt, m.b_rowtab }, { r.b_ea });
+                           { r.b_eqkv, r.b_ekv, r.b_ebt, m.b_rowtab }, { r.b_ea });
             L.op_o = gemm_op(b, RE, D, qd, L.o, r.b_ea, r.b_eh2);
             L.op_add1 = add_op(b, RE, D, r.b_ex, r.b_eh2, r.b_ex);
             L.op_n2 = norm_op(b, RE, D, L.n2, r.b_ex, r.b_eh);
@@ -1143,7 +1083,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
             L.op_act = rows_op(b, "silu_mul", RE, kFf, { r.b_egu }, { r.b_eff });
             L.op_down = gemm_op(b, RE, D, kFf, L.down, r.b_eff, r.b_eh2);
             L.op_add2 = add_op(b, RE, D, r.b_ex, r.b_eh2, r.b_ex);
-            if (!L.op_n1 || !L.op_q || !L.op_k || !L.op_v || !L.op_rq || !L.op_rk || !L.op_kv ||
+            if (!L.op_n1 || !L.op_qkv || !L.op_rope || !L.op_kv ||
                 !L.op_attn || !L.op_o || !L.op_add1 || !L.op_n2 || !L.op_gu || !L.op_act ||
                 !L.op_down || !L.op_add2)
                 return RAD_E_INVAL;
@@ -1168,7 +1108,7 @@ static int declare_reference(RadBuilder* b, Model& m) {
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                   { r.b_ems }, { m.b_plat });
-    if (!r.b_ef || !r.b_ex || !r.b_eh || !r.b_eq || !r.b_ek || !r.b_ev || !r.b_ea || !r.b_eh2 ||
+    if (!r.b_ef || !r.b_ex || !r.b_eh || !r.b_eqkv || !r.b_ea || !r.b_eh2 ||
         !r.b_egu || !r.b_eff || !r.b_ekv || !r.b_ebt || !r.b_ep || !r.b_ezero || !r.b_esel || !r.b_el ||
         !r.b_eln || !r.b_ems || !r.op_ebt || !r.op_ecast || !r.op_efc1 || !r.op_efc2 ||
         !r.op_enorm || !r.op_efill || !r.op_epf || !r.op_ezero || !r.op_ecls || !r.op_eflat ||
@@ -1560,30 +1500,29 @@ static void step_talker(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadKVGroupBatch* kvb = kv_batch(batch, m.kv);
     const RadOperand bt = praw2(kvb->block_table, RAD_I32, batch->n_seq, kvb->block_table_pitch);
     const RadOperand bcu = praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1);
-    int layer = 0;
-    for (const LmLayer& L : m.lm) {
-        RAD_ISSUE_N(c, L.op_n1, T, brows(m.b_x, T), RAD_W(L.n1), brows(m.b_h, T));
-        RAD_ISSUE_N(c, L.op_q, T, brows(m.b_h, T), RAD_W(L.q), RAD_W(L.qb), RAD_NONE,
-                    brows(m.b_q, T));
-        RAD_ISSUE_N(c, L.op_k, T, brows(m.b_h, T), RAD_W(L.k), RAD_W(L.kb), RAD_NONE,
-                    brows(m.b_k, T));
-        RAD_ISSUE_N(c, L.op_v, T, brows(m.b_h, T), RAD_W(L.v), RAD_W(L.vb), RAD_NONE,
-                    brows(m.b_v, T));
-        RAD_ISSUE_N(c, L.op_rq, T, brows(m.b_q, T), rope, pos);
-        RAD_ISSUE_N(c, L.op_rk, T, brows(m.b_k, T), rope, pos);
-        RAD_ISSUE_N(c, L.op_kv, T, brows(m.b_k, T), brows(m.b_v, T),
-                    praw(kvb->slot_mapping, RAD_I32, T), kv_cache(m.kv, layer));
-        RAD_ISSUE_N(c, L.op_attn, batch->max_q_len, brows(m.b_q, T), kv_cache(m.kv, layer), bt,
-                    praw(kvb->seqused, RAD_I32, batch->n_seq), RAD_NONE, RAD_NONE, bcu,
-                    brows(m.b_attn, T));
+    RAD_ISSUE_N(c, m.lm[0].op_n1, T, brows(m.b_x, T), RAD_W(m.lm[0].n1), brows(m.b_h, T));
+    const int64_t nl = (int64_t)m.lm.size();
+    for (int64_t layer = 0; layer < nl; ++layer) {
+        const LmLayer& L = m.lm[(size_t)layer];
+        RAD_ISSUE_N(c, L.op_qkv, T, brows(m.b_h, T), RAD_W(L.qkv), RAD_W(L.qkvb), RAD_NONE,
+                    brows(m.b_qkv, T));
+        RAD_ISSUE_N(c, L.op_rope, T, bcol(m.b_qkv, 0, kQd + kKd, T), rope, pos);
+        RAD_ISSUE_N(c, L.op_kv, T, bcol(m.b_qkv, kQd, kKd, T), bcol(m.b_qkv, kQd + kKd, kKd, T),
+                    praw(kvb->slot_mapping, RAD_I32, T), kv_cache(m.kv, (int)layer));
+        RAD_ISSUE_N(c, L.op_attn, batch->max_q_len, bcol(m.b_qkv, 0, kQd, T),
+                    kv_cache(m.kv, (int)layer), bt, praw(kvb->seqused, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE, bcu, brows(m.b_attn, T));
         RAD_ISSUE_N(c, L.op_o, T, brows(m.b_attn, T), RAD_W(L.o), brows(m.b_h2, T));
-        RAD_ISSUE_N(c, L.op_add1, T, brows(m.b_x, T), brows(m.b_h2, T), brows(m.b_x, T));
-        RAD_ISSUE_N(c, L.op_n2, T, brows(m.b_x, T), RAD_W(L.n2), brows(m.b_h, T));
+        RAD_ISSUE_N(c, L.op_an2, T, brows(m.b_x, T), brows(m.b_h2, T), RAD_W(L.n2),
+                    brows(m.b_h, T));
         RAD_ISSUE_N(c, L.op_gu, T, brows(m.b_h, T), RAD_W(L.gu), brows(m.b_gu, T));
         RAD_ISSUE_N(c, L.op_act, T, brows(m.b_gu, T), brows(m.b_ff, T));
         RAD_ISSUE_N(c, L.op_down, T, brows(m.b_ff, T), RAD_W(L.down), brows(m.b_h2, T));
-        RAD_ISSUE_N(c, L.op_add2, T, brows(m.b_x, T), brows(m.b_h2, T), brows(m.b_x, T));
-        ++layer;
+        if (layer + 1 < nl)
+            RAD_ISSUE_N(c, L.op_anx, T, brows(m.b_x, T), brows(m.b_h2, T),
+                        RAD_W(m.lm[(size_t)layer + 1].n1), brows(m.b_h, T));
+        else
+            RAD_ISSUE_N(c, L.op_add2, T, brows(m.b_x, T), brows(m.b_h2, T), brows(m.b_x, T));
     }
     /* Each sequence's last row, normed, into its lane (slot = lane: one branch). */
     const int64_t S = batch->n_seq;
@@ -1633,18 +1572,14 @@ static void step_stack(RadCtx* c, const Model& m, const Stack& s, int64_t R) {
     const int64_t E = R / s.seq;
     const RadOperand cu = brows(s.cu, E + 1), pos = brows(s.pos, R);
     const RadOperand rope = RAD_W(m.w_drope);
+    const int64_t D = kDd;
     for (const Block& B : s.blk) {
         RAD_ISSUE_N(c, B.op_n1, R, brows(m.b_sx, R), RAD_W(B.n1), brows(m.b_sh, R));
-        RAD_ISSUE_N(c, B.op_q, R, brows(m.b_sh, R), RAD_W(B.q), RAD_W(B.qb), RAD_NONE,
-                    brows(m.b_sq, R));
-        RAD_ISSUE_N(c, B.op_k, R, brows(m.b_sh, R), RAD_W(B.k), RAD_W(B.kb), RAD_NONE,
-                    brows(m.b_sk, R));
-        RAD_ISSUE_N(c, B.op_v, R, brows(m.b_sh, R), RAD_W(B.v), RAD_W(B.vb), RAD_NONE,
-                    brows(m.b_sv, R));
-        RAD_ISSUE_N(c, B.op_rq, R, brows(m.b_sq, R), rope, pos);
-        RAD_ISSUE_N(c, B.op_rk, R, brows(m.b_sk, R), rope, pos);
-        RAD_ISSUE_N(c, B.op_attn, R, brows(m.b_sq, R), brows(m.b_sk, R), brows(m.b_sv, R), cu,
-                    brows(m.b_sa, R));
+        RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_sh, R), RAD_W(B.qkv), RAD_W(B.qkvb), RAD_NONE,
+                    brows(m.b_sqkv, R));
+        RAD_ISSUE_N(c, B.op_rope, R, bcol(m.b_sqkv, 0, 2 * D, R), rope, pos);
+        RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_sqkv, 0, D, R), bcol(m.b_sqkv, D, D, R),
+                    bcol(m.b_sqkv, 2 * D, D, R), cu, brows(m.b_sa, R));
         RAD_ISSUE_N(c, B.op_o, R, brows(m.b_sa, R), RAD_W(B.o), RAD_W(B.ob), brows(m.b_sx, R),
                     brows(m.b_sx, R));
         RAD_ISSUE_N(c, B.op_n2, R, brows(m.b_sx, R), RAD_W(B.n2), brows(m.b_sh, R));
@@ -1797,17 +1732,13 @@ static bool step_reference(RadCtx* c, const RadBatch* batch, const Model& m) {
         const RadOperand pos = brows(m.b_rowtab, n), kv = brow_slice(r.b_ekv, 0, r.nblk, kvw);
         for (const LmLayer& L : stack) {
             RAD_ISSUE_N(c, L.op_n1, n, brows(r.b_ex, n), RAD_W(L.n1), brows(r.b_eh, n));
-            RAD_ISSUE_N(c, L.op_q, n, brows(r.b_eh, n), RAD_W(L.q), RAD_W(L.qb), RAD_NONE,
-                        brows(r.b_eq, n));
-            RAD_ISSUE_N(c, L.op_k, n, brows(r.b_eh, n), RAD_W(L.k), RAD_W(L.kb), RAD_NONE,
-                        brows(r.b_ek, n));
-            RAD_ISSUE_N(c, L.op_v, n, brows(r.b_eh, n), RAD_W(L.v), RAD_W(L.vb), RAD_NONE,
-                        brows(r.b_ev, n));
-            RAD_ISSUE_N(c, L.op_rq, n, brows(r.b_eq, n), rope, pos);
-            RAD_ISSUE_N(c, L.op_rk, n, brows(r.b_ek, n), rope, pos);
-            RAD_ISSUE_N(c, L.op_kv, n, brows(r.b_ek, n), brows(r.b_ev, n), pos, kv);
-            RAD_ISSUE_N(c, L.op_attn, n, brows(r.b_eq, n), kv, brows(r.b_ebt, 1), rowtab_at(n),
-                        RAD_NONE, RAD_NONE, RAD_NONE, brows(r.b_ea, n));
+            RAD_ISSUE_N(c, L.op_qkv, n, brows(r.b_eh, n), RAD_W(L.qkv), RAD_W(L.qkvb), RAD_NONE,
+                        brows(r.b_eqkv, n));
+            RAD_ISSUE_N(c, L.op_rope, n, bcol(r.b_eqkv, 0, kQd + kKd, n), rope, pos);
+            RAD_ISSUE_N(c, L.op_kv, n, bcol(r.b_eqkv, kQd, kKd, n),
+                        bcol(r.b_eqkv, kQd + kKd, kKd, n), pos, kv);
+            RAD_ISSUE_N(c, L.op_attn, n, bcol(r.b_eqkv, 0, kQd, n), kv, brows(r.b_ebt, 1),
+                        rowtab_at(n), RAD_NONE, RAD_NONE, RAD_NONE, brows(r.b_ea, n));
             RAD_ISSUE_N(c, L.op_o, n, brows(r.b_ea, n), RAD_W(L.o), brows(r.b_eh2, n));
             RAD_ISSUE_N(c, L.op_add1, n, brows(r.b_ex, n), brows(r.b_eh2, n), brows(r.b_ex, n));
             RAD_ISSUE_N(c, L.op_n2, n, brows(r.b_ex, n), RAD_W(L.n2), brows(r.b_eh, n));
@@ -1870,12 +1801,7 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_slog, n));
     RAD_ISSUE_N(c, m.op_status, n, brows(m.b_slog, n), lanes, frame,
                 praw(batch->positions, RAD_I32, n), brows(m.b_ended, Lx), brows(m.b_status, Lx));
-    /* 2. the timesteps' embeddings, the conditions', the guidance */
-    RAD_ISSUE_N(c, m.op_t0, kSteps, RAD_W(m.w_tfreq), RAD_W(m.w_t0), RAD_W(m.w_t0b), RAD_NONE,
-                brows(m.b_te0, kSteps));
-    RAD_ISSUE_N(c, m.op_tsilu, kSteps, brows(m.b_te0, kSteps), brows(m.b_te1, kSteps));
-    RAD_ISSUE_N(c, m.op_t2, kSteps, brows(m.b_te1, kSteps), RAD_W(m.w_t2), RAD_W(m.w_t2b),
-                RAD_NONE, brows(m.b_te, kSteps));
+    /* 2. the conditions' embeddings, the guidance */
     RAD_ISSUE_N(c, m.op_cemb, L2, brows(m.b_c, L2), RAD_W(m.w_cemb), RAD_W(m.w_cembb), RAD_NONE,
                 brows(m.b_cemb, L2));
     RAD_ISSUE_N(c, m.op_m1, n, brows(m.b_m1, n));
@@ -1895,8 +1821,10 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_xe, Lx));
     const int64_t R = m.dit.rows;
     for (int64_t k = 0; k < kSteps; ++k) {
-        RAD_ISSUE_N(c, m.op_y, L2, brows(m.b_cemb, L2), brow_slice(m.b_te, k, 1, D),
-                    brows(m.b_y, L2));
+        RadOperand te = RAD_W(m.w_temb);
+        te.offset = k * D;
+        te.rows = 1;
+        RAD_ISSUE_N(c, m.op_y, L2, brows(m.b_cemb, L2), te, brows(m.b_y, L2));
         RAD_ISSUE_N(c, m.dit.op_xe, Lx, brow_slice(m.b_xh, Lx, Lx, kLat), RAD_W(m.dit.xe),
                     RAD_W(m.dit.xeb), RAD_NONE, brow_slice(m.b_xe, Lx, Lx, D));
         RAD_ISSUE_N(c, m.dit.op_asm, R, brows(m.b_y, L2), brows(m.b_xe, L2), brows(m.dit.idx, R),
@@ -1977,17 +1905,13 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
         const LmLayer& Ly = m.dec[(size_t)l];
         const RadOperand kv = brow_slice(m.b_dkv, (L * nl + l) * m.kv_rb, m.kv_rb, blk);
         RAD_ISSUE_N(c, Ly.op_n1, k, x, RAD_W(Ly.n1), brows(m.b_vh, k));
-        RAD_ISSUE_N(c, Ly.op_q, k, brows(m.b_vh, k), RAD_W(Ly.q), RAD_W(Ly.qb), RAD_NONE,
-                    brows(m.b_vq, k));
-        RAD_ISSUE_N(c, Ly.op_k, k, brows(m.b_vh, k), RAD_W(Ly.k), RAD_W(Ly.kb), RAD_NONE,
-                    brows(m.b_vk, k));
-        RAD_ISSUE_N(c, Ly.op_v, k, brows(m.b_vh, k), RAD_W(Ly.v), RAD_W(Ly.vb), RAD_NONE,
-                    brows(m.b_vv, k));
-        RAD_ISSUE_N(c, Ly.op_rq, k, brows(m.b_vq, k), rope, pos);
-        RAD_ISSUE_N(c, Ly.op_rk, k, brows(m.b_vk, k), rope, pos);
-        RAD_ISSUE_N(c, Ly.op_kv, k, brows(m.b_vk, k), brows(m.b_vv, k), slot, kv);
-        RAD_ISSUE_N(c, Ly.op_attn, k, brows(m.b_vq, k), kv, brows(m.b_btab, 1), used, RAD_NONE,
-                    RAD_NONE, RAD_NONE, brows(m.b_vattn, k));
+        RAD_ISSUE_N(c, Ly.op_qkv, k, brows(m.b_vh, k), RAD_W(Ly.qkv), RAD_W(Ly.qkvb), RAD_NONE,
+                    brows(m.b_vqkv, k));
+        RAD_ISSUE_N(c, Ly.op_rope, k, bcol(m.b_vqkv, 0, kQd + kKd, k), rope, pos);
+        RAD_ISSUE_N(c, Ly.op_kv, k, bcol(m.b_vqkv, kQd, kKd, k), bcol(m.b_vqkv, kQd + kKd, kKd, k),
+                    slot, kv);
+        RAD_ISSUE_N(c, Ly.op_attn, k, bcol(m.b_vqkv, 0, kQd, k), kv, brows(m.b_btab, 1), used,
+                    RAD_NONE, RAD_NONE, RAD_NONE, brows(m.b_vattn, k));
         RAD_ISSUE_N(c, Ly.op_o, k, brows(m.b_vattn, k), RAD_W(Ly.o), brows(m.b_vo, k));
         RAD_ISSUE_N(c, Ly.op_c1, k, brows(m.b_vo, k), brows(m.b_vo32, k));
         RAD_ISSUE_N(c, Ly.op_add1, k, x, brows(m.b_vo32, k), x);

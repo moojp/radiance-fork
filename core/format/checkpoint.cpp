@@ -5617,8 +5617,11 @@ int Checkpoint::qwen4exp_layouts() {
  *                              bf16, angle bf16(inv * p), cos | sin rounded to bf16
  *   ming.dt        [10]        each step's bf16(t[k + 1] - t[k]) over the ten-step EPSS schedule with
  *                              sway (coefficient -1), every operation in bf16
- *   ming.tfreq     [10, 256]   the timestep embedder's sinusoid at each step's t: [sin | cos] of
- *                              f32(bf16(1000 t) * exp(-i ln(1e4) / 127)), rounded to bf16
+ *   ming.temb      [10, 1024]  the flow head's timestep embedder at each step's t, the schedule being
+ *                              fixed: its sinusoid [sin | cos] of f32(bf16(1000 t) exp(-i ln(1e4) /
+ *                              127)) rounded to bf16, then time_mlp (Linear, SiLU, Linear) as a bf16
+ *                              torch Linear runs it, each output bf16(f32 sum + bias), SiLU in f32
+ *                              rounded to bf16
  *   ming.tok_zero  [V] i32     ids, the speaker slot's <|vision_pad|> (151654) mapped to -1: a zero row
  *   ming.tok_spk   [V] i32     -1 everywhere but the speaker slot (0): the row its embedding goes to
  *   ming.istft     [3528, 3530] the ISTFT head's inverse real DFT (n_fft 3528, torch's `backward`
@@ -5717,7 +5720,39 @@ int Checkpoint::ming3tts_tables() {
                 f[(size_t)(k * 2 * half + half + i)] = bf((float)std::cos((double)a));
             }
         }
-        add_f32("ming.tfreq", { 10, 2 * half }, std::move(f));
+        /* time_mlp over the ten sinusoids, sums in f64 (one bf16 rounding a sum below the
+         * f32 accumulation's own error). */
+        const char* tm = "flowloss.cfm.model.t_embedder.time_mlp.";
+        const SrcTensor *w0 = find(std::string(tm) + "0.weight"), *b0 = find(std::string(tm) + "0.bias");
+        const SrcTensor *w2 = find(std::string(tm) + "2.weight"), *b2 = find(std::string(tm) + "2.bias");
+        constexpr int64_t F = 2 * half, D = 1024;
+        if (!w0 || !b0 || !w2 || !b2 || w0->numel() != D * F || b0->numel() != D ||
+            w2->numel() != D * D || b2->numel() != D) {
+            RAD_ERR("ming3tts: %s{0,2}.{weight,bias} are missing or not [1024, 256] and [1024, 1024]",
+                    tm);
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> W0((size_t)(D * F)), B0((size_t)D), W2((size_t)(D * D)), B2((size_t)D);
+        RAD_TRY(piece_f32(*w0, 0, D * F, W0.data()));
+        RAD_TRY(piece_f32(*b0, 0, D, B0.data()));
+        RAD_TRY(piece_f32(*w2, 0, D * D, W2.data()));
+        RAD_TRY(piece_f32(*b2, 0, D, B2.data()));
+        std::vector<float> h((size_t)D), e((size_t)(10 * D));
+        for (int k = 0; k < 10; ++k) {
+            const float* x = &f[(size_t)(k * F)];
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < F; ++i) acc += (double)x[i] * W0[(size_t)(o * F + i)];
+                const float t = bf((float)acc + B0[(size_t)o]);
+                h[(size_t)o] = bf(t / (1.0f + std::exp(-t)));
+            }
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)h[(size_t)i] * W2[(size_t)(o * D + i)];
+                e[(size_t)(k * D + o)] = bf((float)acc + B2[(size_t)o]);
+            }
+        }
+        add_f32("ming.temb", { 10, D }, std::move(e));
     }
     /* The speaker slot's token maps. */
     {
