@@ -156,6 +156,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |
 | `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
+| `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
@@ -237,7 +238,7 @@ option reads no plugin.
 | **Embeddings, Rerank & Classify** | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/classify` (sequence classifiers; vLLM's request and response) |
 | **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` |
 | **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` |
-| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
+| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `GET /v1/audio/voices`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
 | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
@@ -323,6 +324,23 @@ longer `input` is cut at its clauses into pieces of at most that many words (a C
 as one), each generated in turn and returned or streamed as one response; a voice described by
 `instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
 `"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
+
+**Voice library:** a model that clones a voice can serve one from `voice-dir`. The layout is
+audio.cpp's, so one folder serves both:
+
+```
+voices/
+  narrator.wav            # the clip
+  prompt_text             # one line per clip: narrator|What the clip says, word for word.
+```
+
+A request's `"voice": "narrator"` then clones `narrator.wav` with its transcript, exactly as
+sending them in `references` would. Instructions still direct it on a model that takes both. A
+request's own `references` win, and a name the library doesn't hold is the model's own voice
+(a library name shadows a built-in voice of the same name). `GET /v1/audio/voices` lists the
+library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
+built-in voices are not listed; their names are in the model's documentation. There is no
+default folder.
 
 **Live concurrency tuning:**
 ```sh

@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -429,6 +430,14 @@ int Engine::run_server() {
     o.embedding_model = embedding_;
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;
+    o.voice_dir = cfg_.voice_dir;
+    if (!o.voice_dir.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(o.voice_dir, ec)) {
+            RAD_ERR("--voice-dir %s: not a directory", o.voice_dir.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     o.video_model = vid_gen_ != nullptr;
     o.shape_model = shp_gen_ != nullptr;
     o.filter_model = flt_gen_ != nullptr;

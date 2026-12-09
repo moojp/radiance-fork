@@ -158,6 +158,8 @@ struct ServerOptions {
     /* An audio generator (rad_declare_audio_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/audio/speech. */
     bool        audio_model = false;
+    /* --voice-dir: the voice library of a model that clones a voice (audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
     /* A video generator (rad_declare_video_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
@@ -454,6 +456,11 @@ private:
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
+    /* GET /v1/audio/voices: the voice library's names. */
+    HttpResponse handle_voices(const HttpRequest& req);
+    /* The library's clip a request's `voice` names, for a model that clones a voice and a request
+     * without references of its own; empty when it names none. */
+    std::string library_voice(const json& body) const;
     /* The audio a speech request describes, `text` its input, as the generator's request; -1 with
      * `err` naming the field. Shared by the route and the realtime session. `held`, for a request
      * without references of its own: the clip it takes as its one reference. */

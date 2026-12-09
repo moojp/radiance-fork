@@ -1390,6 +1390,11 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_str("--override-chat-template", "PATH",
                 "a Jinja chat template file, used in place of the one the container carries",
                 &Config::override_chat_template, "none (the container's)"),
+        opt_str("--voice-dir", "PATH",
+                "a speech model's voice library: <name>.wav clips and a prompt_text file\n"
+                "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
+                "                                    clones it; GET /v1/audio/voices lists them",
+                &Config::voice_dir, "none"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",

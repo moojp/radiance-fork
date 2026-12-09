@@ -1601,6 +1601,10 @@ struct Config {
      * directory) carries, for chat rendering and for the reply format derived from it (reasoning
      * markers, tool calls). Empty serves the container's. */
     std::string override_chat_template;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
+     * voice from it (server/audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

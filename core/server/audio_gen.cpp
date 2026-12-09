@@ -21,6 +21,12 @@
  * a template with `{ref_text}` and `{ref_audio}`, the transcripts at the one and the clips' frames
  * at the other.
  *
+ * The voice library (--voice-dir), audio.cpp's layout: a `voice` naming one of its `<name>.wav`
+ * clips, on a model that clones a voice and a request without references of its own, is that clip
+ * and the transcript its `<name>|<transcript>` line of `prompt_text` gives, the request's one
+ * reference; the model's own voice of that name is not asked for. GET /v1/audio/voices lists the
+ * library's voices that have both.
+ *
  * Pieces: a model that reads a passage best a few clauses at a time (RadAudioGenDecl::split_words)
  * has its input cut at its clauses, packed into pieces of at most that many words, each piece its
  * own generation, one after the other, the audio one response; `split_granularity` "none",
@@ -57,8 +63,12 @@
 #include "util/json.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
 
@@ -69,6 +79,29 @@ namespace {
 
 void put_le(std::string* s, uint32_t v, int bytes) {
     for (int i = 0; i < bytes; ++i) s->push_back((char)((v >> (8 * i)) & 0xff));
+}
+
+/* A voice of the library is a file's own name there, never a path out of it. */
+bool library_name(const std::string& n) {
+    return !n.empty() && n != "." && n != ".." &&
+           n.find_first_of(std::string("/\\\0", 3)) == std::string::npos;
+}
+
+/* The library's transcripts: `prompt_text`'s `<name>|<transcript>` lines, a name's trailing
+ * blanks and a line's CR dropped (audio.cpp reads the same file). */
+std::map<std::string, std::string> library_texts(const std::string& dir) {
+    std::map<std::string, std::string> out;
+    std::ifstream f(std::filesystem::path(dir) / "prompt_text");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t bar = line.find('|');
+        if (bar == std::string::npos) continue;
+        std::string name = line.substr(0, bar);
+        while (!name.empty() && std::isspace((unsigned char)name.back())) name.pop_back();
+        out.emplace(name, line.substr(bar + 1));
+    }
+    return out;
 }
 
 }  /* namespace */
@@ -275,6 +308,31 @@ int Server::speech_request(const json& body, const std::string& text,
         }
         if (refs.empty()) r->ref_cu.clear(), r->ref_len.clear();
     }
+    /* A voice of the library: its clip and its transcript, the request's one reference. */
+    const std::string lib = library_voice(body);
+    if (!lib.empty()) {
+        const std::string name = body["voice"].get<std::string>();
+        const auto texts = library_texts(opt_.voice_dir);
+        const auto said = texts.find(name);
+        if (said == texts.end() || blank(said->second))
+            return fail(err_bad("voice", "the voice library has no transcript for '" + name +
+                                             "': prompt_text needs a line '" + name +
+                                             "|<what the clip says>'"));
+        std::ifstream f(lib, std::ios::binary);
+        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                         std::istreambuf_iterator<char>());
+        std::vector<float> pcm;
+        std::string dwhy;
+        if (!f.good() && !f.eof())
+            return fail(err_bad("voice", "the voice library's clip for '" + name +
+                                             "' could not be read"));
+        if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
+                             info.ref_max_samples + 1, &pcm, &dwhy) < 0)
+            return fail(err_bad("voice", "the voice library's clip for '" + name +
+                                             "' could not be used: " + dwhy));
+        r->ref_cu.assign(1, 0);
+        if (add_ref("voice", std::move(pcm), said->second) < 0) return -1;
+    }
     /* A clip handed over whole (a long input's first piece, holding its voice for the rest). */
     if (held && refs.empty()) {
         if (info.tmpl_ref.empty())
@@ -306,7 +364,7 @@ int Server::speech_request(const json& body, const std::string& text,
     /* The voice fills a template's {voice} with the plugin's text for it (empty: its default);
      * a template without the slot plays its own voice whatever is asked, as OpenAI's clients
      * always send one. */
-    if (tmpl.find("{voice}") != std::string::npos && body.contains("voice") &&
+    if (lib.empty() && tmpl.find("{voice}") != std::string::npos && body.contains("voice") &&
         !body["voice"].is_null()) {
         if (!body["voice"].is_string()) return fail(err_bad("voice", "expected a string"));
         if (deps_.audio->prepare(RAD_TEXT_VOICE, body["voice"].get<std::string>(), &v2, &why) < 0)
@@ -428,6 +486,48 @@ struct SpeechPlan {
     std::unique_ptr<SpeechRef> ref;
 };
 
+std::string Server::library_voice(const json& body) const {
+    if (opt_.voice_dir.empty() || !deps_.audio || deps_.audio->info().tmpl_ref.empty())
+        return std::string();
+    if (body.contains("references") && body["references"].is_array() &&
+        !body["references"].empty())
+        return std::string();
+    if (!body.contains("voice") || !body["voice"].is_string()) return std::string();
+    const std::string& name = body["voice"].get_ref<const std::string&>();
+    if (!library_name(name)) return std::string();
+    const std::filesystem::path wav = std::filesystem::path(opt_.voice_dir) / (name + ".wav");
+    std::error_code ec;
+    return std::filesystem::is_regular_file(wav, ec) ? wav.string() : std::string();
+}
+
+/* The library's voices, as audio.cpp lists its own: `{"voices": [names]}`, each a `<name>.wav`
+ * with a transcript, sorted. A model's own voices are its names, not listed; a model that clones
+ * no voice takes none from the library. */
+HttpResponse Server::handle_voices(const HttpRequest& req) {
+    if (!deps_.audio)
+        return error_response(err_not_implemented(
+            std::string("/v1/audio/voices requires an audio generation model; this one ") +
+            (opt_.image_model ? "makes images" : "generates text")), req.peer);
+    std::vector<std::string> names;
+    if (!opt_.voice_dir.empty() && !deps_.audio->info().tmpl_ref.empty()) {
+        const auto texts = library_texts(opt_.voice_dir);
+        std::error_code ec;
+        for (auto it = std::filesystem::directory_iterator(opt_.voice_dir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            std::error_code fe;
+            const std::filesystem::path& p = it->path();
+            if (p.extension() != ".wav" || !it->is_regular_file(fe)) continue;
+            const std::string name = p.stem().string();
+            const auto t = texts.find(name);
+            if (library_name(name) && t != texts.end() &&
+                t->second.find_first_not_of(" \t\r\n") != std::string::npos)
+                names.push_back(name);
+        }
+        std::sort(names.begin(), names.end());
+    }
+    return HttpResponse::json_body(200, json{ { "voices", names } }.dump());
+}
+
 HttpResponse Server::handle_speech(const HttpRequest& req) {
     if (!deps_.audio || !deps_.tok)
         return error_response(err_not_implemented(
@@ -529,7 +629,8 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
                      str("instructions", &inst) > 0 &&
                      inst.find_first_not_of(" \t\r\n") != std::string::npos &&
                      (!body.contains("references") || body["references"].is_null() ||
-                      body["references"].empty());
+                      body["references"].empty()) &&
+                     library_voice(body).empty();
     }
     const uint64_t seed = plan->reqs[0]->seed;
     const int64_t frames_max = plan->reqs[0]->max_frames;

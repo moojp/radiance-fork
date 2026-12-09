@@ -10,16 +10,19 @@
 #include "server_fakes.h"
 
 #include <cstring>
+#include <fstream>
+#include <filesystem>
 
 namespace {
 
 struct Speech {
     FakeAudioGen gen;
     std::unique_ptr<Fixture> f;
-    Speech() {
-        f.reset(new Fixture(Fixture::Tweak{ [this](ServerOptions& o, Deps& d) {
+    explicit Speech(const std::string& voice_dir = std::string()) {
+        f.reset(new Fixture(Fixture::Tweak{ [this, voice_dir](ServerOptions& o, Deps& d) {
             d.audio = &gen;
             o.audio_model = true;
+            o.voice_dir = voice_dir;
         } }));
     }
     static json body(json extra = json::object()) {
@@ -364,6 +367,109 @@ TEST(a_template_takes_the_voice_and_the_language_where_its_slots_are) {
     CHECK_EQ(m.refused(Speech::body({ { "language", "en" } })), std::string("language"));
 }
 
+/* A voice library in audio.cpp's layout: two voices with transcripts (one named with a trailing
+ * blank, its line ending in CR), one clip without a transcript, and a file that is no clip. */
+static void write_library(const radtest::TempDir& d) {
+    auto put = [&](const std::string& name, const std::string& bytes) {
+        std::ofstream(d / name, std::ios::binary) << bytes;
+    };
+    put("a.wav", wav_of({ 1000, -2000, 3000, 4000, 5000 }, 8000));
+    put("b.wav", wav_of({ -16384, 16384 }, 8000));
+    put("c.wav", wav_of({ 1, 2 }, 8000));
+    put("d.txt", "not a clip");
+    put("prompt_text", "a|one\nb |two\r\nd|four\nnoise without a bar\n");
+}
+
+static void cloning_model(AudioGenInfo* inf) {
+    inf->tmpl_plain = "<s>{input}|{voice}";
+    inf->tmpl_ref = "<s>R{references}|{input}";
+    inf->ref_item = "[{index}:{text}]{audio}.";
+    inf->ref_rate = 8000;
+    inf->ref_hop = 4;
+    inf->ref_max_samples = 16;
+    inf->ref_max = 2;
+    inf->default_steps = 0;
+    inf->branches = 1;
+}
+
+/* A `voice` naming a clip of the library (--voice-dir) on a model that clones a voice is that clip
+ * and its prompt_text transcript, the request's one reference, and the model is not asked for a
+ * voice of that name. A name the library lacks, or one that would be a path out of it, is the
+ * model's own; references of the request's own win; a clip without a transcript is refused by
+ * `voice`. Without a library, or on a model that clones no voice, every name is the model's. */
+TEST(a_voice_of_the_library_is_its_clip_and_transcript) {
+    if (!mm::decoder_available()) SKIP("audio decoder unavailable");
+    radtest::TempDir dir("voices", false, true);
+    REQUIRE(dir.ok());
+    write_library(dir);
+    Speech s(dir.path);
+    cloning_model(&s.gen.inf);
+    auto bytes = [](const std::string& t) { return std::vector<int32_t>(t.begin(), t.end()); };
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "a" } }).status, 200);
+    {
+        const gen::AudioRequest& q = s.last();
+        std::vector<int32_t> want = bytes("<s>R[1:one]");
+        want.insert(want.end(), { 0, 0 });
+        const std::vector<int32_t> tail = bytes(".|hi");
+        want.insert(want.end(), tail.begin(), tail.end());
+        CHECK(q.tokens == want);
+        CHECK(q.ref_len == std::vector<int32_t>({ 5 }));
+        CHECK(q.ref_cu == std::vector<int32_t>({ 0, 8 }));
+        REQUIRE(q.ref_audio.size() == 8);
+        CHECK(std::fabs(q.ref_audio[0] - 1000.0f / 32768.0f) < 1e-6f);
+    }
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "b" } }).status, 200);
+    CHECK(s.last().ref_len == std::vector<int32_t>({ 2 }));
+    CHECK(s.gen.prompt_of(s.gen.n_got() - 1).find("[1:two]") != std::string::npos);
+    /* The model's own voices. */
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "zz" } }).status, 200);
+    CHECK(s.last().tokens == bytes("<s>hi|zz"));
+    CHECK(s.last().ref_audio.empty());
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "../" + std::filesystem::path(dir.path).filename().string() + "/a" } }).status, 200);
+    CHECK(s.last().ref_audio.empty());
+    /* The request's own references win. */
+    const std::string w = wav_of({ -16384, 16384, 1 }, 8000);
+    const json refs = json::array({ json{ { "audio", base64_encode((const uint8_t*)w.data(), w.size()) },
+                                          { "text", "own" } } });
+    CHECK_EQ(s.post({ { "input", "hi" }, { "voice", "a" }, { "references", refs } }).status, 200);
+    CHECK(s.last().ref_len == std::vector<int32_t>({ 3 }));
+    CHECK(s.gen.prompt_of(s.gen.n_got() - 1).find("[1:own]") != std::string::npos);
+    /* A clip without a transcript. */
+    CHECK_EQ(s.refused({ { "input", "hi" }, { "voice", "c" } }), std::string("voice"));
+    /* No library, or a model that clones no voice: the model's names. */
+    Speech m;
+    cloning_model(&m.gen.inf);
+    CHECK_EQ(m.post({ { "input", "hi" }, { "voice", "a" } }).status, 200);
+    CHECK(m.last().tokens == bytes("<s>hi|a"));
+    Speech n(dir.path);
+    cloning_model(&n.gen.inf);
+    n.gen.inf.tmpl_ref.clear();
+    CHECK_EQ(n.post({ { "input", "hi" }, { "voice", "a" } }).status, 200);
+    CHECK(n.last().tokens == bytes("<s>hi|a"));
+}
+
+/* GET /v1/audio/voices lists the library's voices, as audio.cpp does: each clip with a transcript,
+ * sorted. None without a library or on a model that clones no voice; a text model answers 501. */
+TEST(the_voice_library_lists_its_voices) {
+    radtest::TempDir dir("voices", false, true);
+    REQUIRE(dir.ok());
+    write_library(dir);
+    Speech s(dir.path);
+    cloning_model(&s.gen.inf);
+    auto voices = [](const HttpResponse& r) {
+        CHECK_EQ(r.status, 200);
+        return json::parse(r.body, nullptr, false)["voices"];
+    };
+    CHECK(voices(s.f->get("/v1/audio/voices")) == json::array({ "a", "b" }));
+    Speech m;
+    cloning_model(&m.gen.inf);
+    CHECK(voices(m.f->get("/v1/audio/voices")) == json::array());
+    Speech n(dir.path);
+    CHECK(voices(n.f->get("/v1/audio/voices")) == json::array());
+    Fixture t;
+    CHECK_EQ(t.get("/v1/audio/voices").status, 501);
+}
+
 /* {ref_text} and {ref_audio}: each reference's transcript a segment of its own where the one
  * stands, every clip's frames (rows of token 0, numbered in order) where the other does.
  * Reference transcripts parse special tokens only when input_special is set, and one-branch
@@ -680,6 +786,32 @@ TEST(a_described_voice_is_held_by_the_first_piece_as_reference) {
     REQUIRE(s.gen.n_got() == 6);
     CHECK(s.gen.got[5]->ref_audio.empty());
     CHECK_EQ(s.gen.prompt_of(5), std::string("<s>four five."));
+}
+
+/* A voice of the library is every piece's reference, with instructions or without: nothing is
+ * held from the first piece. */
+TEST(a_library_voice_is_the_reference_of_every_piece) {
+    if (!mm::decoder_available()) SKIP("audio decoder unavailable");
+    radtest::TempDir dir("voices", false, true);
+    REQUIRE(dir.ok());
+    write_library(dir);
+    Speech s(dir.path);
+    auto& info = s.gen.inf;
+    cloning_model(&info);
+    info.split_words = 3;
+    info.channels = 1;
+    info.tmpl_ref_instruct = "<s>I{instructions}R{references}|{input}";
+    for (const bool inst : { false, true }) {
+        json b = { { "input", "one two three, four five." }, { "voice", "a" } };
+        if (inst) b["instructions"] = "calm";
+        const int64_t n0 = s.gen.n_got();
+        CHECK_EQ(s.post(b).status, 200);
+        REQUIRE(s.gen.n_got() == n0 + 2);
+        for (int64_t i = n0; i < n0 + 2; ++i) {
+            CHECK(s.gen.got[(size_t)i]->ref_len == std::vector<int32_t>({ 5 }));
+            CHECK(s.gen.prompt_of(i).find("[1:one]") != std::string::npos);
+        }
+    }
 }
 
 TEST(a_generators_failure_is_a_400_or_a_500_streamed_or_not) {
