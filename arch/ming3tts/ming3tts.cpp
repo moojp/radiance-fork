@@ -121,7 +121,6 @@ struct LmLayer {
     rad_weight n1 = 0, n2 = 0, qkv = 0, qkvb = 0, o = 0, gu = 0, down = 0;
     rad_op op_n1 = 0, op_qkv = 0, op_rope = 0, op_kv = 0, op_attn = 0;
     rad_op op_o = 0, op_add1 = 0, op_n2 = 0, op_gu = 0, op_act = 0, op_down = 0, op_add2 = 0;
-    rad_op op_c1 = 0, op_c2 = 0;   /* the decoder's: its f32 residual takes the bf16 outputs */
     /* The talker's: add1 + n2, and add2 + the next layer's n1, as add_rmsnorm (byte-identical to
      * each pair); its last layer keeps add2. */
     rad_op op_an2 = 0, op_anx = 0;
@@ -263,7 +262,7 @@ struct Model {
      * [lanes 2048, 896]. */
     rad_buf b_rowtab = 0, b_slot = 0, b_btab = 0, b_geom = 0, b_dkv = 0, b_dhid = 0, b_dtail = 0;
     rad_buf b_vfc = 0, b_vfc32 = 0, b_vup = 0, b_vh = 0, b_vqkv = 0;
-    rad_buf b_vattn = 0, b_vo = 0, b_vo32 = 0, b_vgu = 0, b_vff = 0;
+    rad_buf b_vattn = 0, b_vo = 0, b_vgu = 0, b_vff = 0;
     rad_buf b_vspec = 0, b_vpol = 0, b_vfr = 0;
     rad_op op_rowtab = 0, op_slot = 0, op_btab = 0, op_geom = 0;
     rad_op op_vfc = 0, op_vcast = 0, op_vup = 0, op_vnorm = 0, op_vhead = 0, op_vpolar = 0;
@@ -838,7 +837,6 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
     m.b_vqkv = decl_b(b, nm.f("voc.qkv"), RAD_BF16, { KR, kQkv });
     m.b_vattn = decl_b(b, nm.f("voc.attn"), RAD_BF16, { KR, qd });
     m.b_vo = decl_b(b, nm.f("voc.o"), RAD_BF16, { KR, D });
-    m.b_vo32 = decl_b(b, nm.f("voc.o32"), RAD_F32, { KR, D });
     m.b_vgu = decl_b(b, nm.f("voc.gu"), RAD_BF16, { KR, 2 * kFf });
     m.b_vff = decl_b(b, nm.f("voc.ff"), RAD_BF16, { KR, kFf });
     m.b_vspec = decl_b(b, nm.f("voc.spec"), RAD_BF16, { HR, 2 * kBins });
@@ -873,7 +871,8 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
         auto dn = [&](const char* s) { return nm.f("voc.%d.%s", li, s); };
         RAD_ARCH_TRY(lm_weights(b, L, src, dn, grp));
         /* Upstream's residual is f32 (the upsample's output); each norm's f32 product is rounded
-         * once into the bf16 projections, and each bf16 output added into the f32 stream. */
+         * once into the bf16 projections, and each bf16 output added into the f32 stream
+         * (add_f32 reads it as bf16 and widens it exactly, with no cast between). */
         L.op_n1 = norm_op(b, KR, D, L.n1, m.b_vup, m.b_vh);
         L.op_qkv = bias_op(b, KR, kQkv, D, L.qkv, L.qkvb, m.b_vh, m.b_vqkv);
         L.op_rope = rope_op(b, KR, kHeads + kKvHeads, "neox", m.b_vqkv, m.b_rowtab);
@@ -896,17 +895,15 @@ static int declare_vocoder(RadBuilder* b, Model& m) {
                                  RAD_NOWEIGHTS),
                        { m.b_vqkv, m.b_dkv, m.b_btab, m.b_rowtab }, { m.b_vattn });
         L.op_o = gemm_op(b, KR, D, qd, L.o, m.b_vattn, m.b_vo);
-        L.op_c1 = cast_op(b, KR, D, "bf16", "f32", m.b_vo, m.b_vo32);
-        L.op_add1 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo32, m.b_vup);
+        L.op_add1 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo, m.b_vup);
         L.op_n2 = norm_op(b, KR, D, L.n2, m.b_vup, m.b_vh);
         L.op_gu = gemm_op(b, KR, 2 * kFf, D, L.gu, m.b_vh, m.b_vgu);
         L.op_act = rows_op(b, "silu_mul", KR, kFf, { m.b_vgu }, { m.b_vff });
         L.op_down = gemm_op(b, KR, D, kFf, L.down, m.b_vff, m.b_vo);
-        L.op_c2 = cast_op(b, KR, D, "bf16", "f32", m.b_vo, m.b_vo32);
-        L.op_add2 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo32, m.b_vup);
+        L.op_add2 = add_op(b, KR, D, "f32", m.b_vup, m.b_vo, m.b_vup);
         if (!L.op_n1 || !L.op_qkv || !L.op_rope || !L.op_kv ||
-            !L.op_attn || !L.op_o || !L.op_c1 || !L.op_add1 || !L.op_n2 || !L.op_gu ||
-            !L.op_act || !L.op_down || !L.op_c2 || !L.op_add2)
+            !L.op_attn || !L.op_o || !L.op_add1 || !L.op_n2 || !L.op_gu ||
+            !L.op_act || !L.op_down || !L.op_add2)
             return RAD_E_INVAL;
     }
     m.op_vtin = cast_op(b, 4, D, "bf16", "bf16", m.b_dtail, m.b_dhid);
@@ -1917,14 +1914,12 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
         RAD_ISSUE_N(c, Ly.op_attn, k, bcol(m.b_vqkv, 0, kQd, k), kv, brows(m.b_btab, 1), used,
                     RAD_NONE, RAD_NONE, RAD_NONE, brows(m.b_vattn, k));
         RAD_ISSUE_N(c, Ly.op_o, k, brows(m.b_vattn, k), RAD_W(Ly.o), brows(m.b_vo, k));
-        RAD_ISSUE_N(c, Ly.op_c1, k, brows(m.b_vo, k), brows(m.b_vo32, k));
-        RAD_ISSUE_N(c, Ly.op_add1, k, x, brows(m.b_vo32, k), x);
+        RAD_ISSUE_N(c, Ly.op_add1, k, x, brows(m.b_vo, k), x);
         RAD_ISSUE_N(c, Ly.op_n2, k, x, RAD_W(Ly.n2), brows(m.b_vh, k));
         RAD_ISSUE_N(c, Ly.op_gu, k, brows(m.b_vh, k), RAD_W(Ly.gu), brows(m.b_vgu, k));
         RAD_ISSUE_N(c, Ly.op_act, k, brows(m.b_vgu, k), brows(m.b_vff, k));
         RAD_ISSUE_N(c, Ly.op_down, k, brows(m.b_vff, k), RAD_W(Ly.down), brows(m.b_vo, k));
-        RAD_ISSUE_N(c, Ly.op_c2, k, brows(m.b_vo, k), brows(m.b_vo32, k));
-        RAD_ISSUE_N(c, Ly.op_add2, k, x, brows(m.b_vo32, k), x);
+        RAD_ISSUE_N(c, Ly.op_add2, k, x, brows(m.b_vo, k), x);
     }
     /* The head's rows [F0, R1): the lane's tail (the previous pass's last 4, rows [F0, R0)),
      * then this pass's; its last 4 become the tail. */

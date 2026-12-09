@@ -5938,8 +5938,10 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and its biased form (gemm_nt_bias at decode heights) */
         "gemm_bf16_nt_bias_m64",
         /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
-         * decode attention and merge at seven query heads a KV head */
-        "attn_dense_rope_h64_bf16", "attn_window_h64_gqa7_bf16kv",
+         * decode attention and merge at seven query heads a KV head; the rotary from a table its
+         * talker, vocoder and reference encoder share (DeepSeek V4.1 issues it too, and chains
+         * nothing without RADIANCE_DS41_CHAIN=1, which chained it already) */
+        "attn_dense_rope_h64_bf16", "attn_window_h64_gqa7_bf16kv", "ds41_rope_rows_bf16",
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
@@ -6108,7 +6110,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the MoE scatter (small form only; the general form stays plain) */
         "moe_scatter_i32", "moe_scatter_inv_i32",
         /* the elementwise rows of a layer and of the pass's ends */
-        "token_map_i32", "stream_gate_add_bf16", "ds41_rope_rows_bf16", "quant_roundtrip_fp8_bf16",
+        "token_map_i32", "stream_gate_add_bf16", "quant_roundtrip_fp8_bf16",
         "quant_roundtrip_fp4_bf16", "mhc_mix_bf16", "mhc_collapse_bf16", "softmax_pool_bf16",
         "entry_store_bf16", "router_scored_topk_f32", "router_scored_topk_vl_f32",
         "embed_lookup_planes_bf16", "rmsnorm_rope_roundtrip_fp8_bf16",

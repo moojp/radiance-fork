@@ -14642,24 +14642,25 @@ void gemm_f32_cases(const Plugin& pl) {
 }
 
 /* The f32 elementwise rows and the f32 forms of the bf16 rows, as a video decoder and a vocoder
- * issue them. */
+ * issue them; `b16` a bf16 `b` (a bf16 projection added into an f32 residual), widened exactly. */
 void add_f32_cases(const Plugin& pl) {
     FIND_ROW_OR_RETURN(r, pl, "add_f32");
-    struct C { int64_t M, n; double div; int alias; bool bcast; };
-    for (const C& c : { C{ 1000, 8, 3.0, 0, false }, C{ 70000, 8, 1.0, 1, false },
-                        C{ 37, 2048, 1.0, 1, false }, C{ 37, 33, 1.0, 0, true },
-                        C{ 64, 100, 3.0, 1, false } }) {
+    struct C { int64_t M, n; double div; int alias; bool bcast; bool b16; };
+    for (const C& c : { C{ 1000, 8, 3.0, 0, false, false }, C{ 70000, 8, 1.0, 1, false, false },
+                        C{ 37, 2048, 1.0, 1, false, false }, C{ 37, 33, 1.0, 0, true, false },
+                        C{ 64, 100, 3.0, 1, false, false }, C{ 7, 896, 1.0, 1, false, true },
+                        C{ 37, 33, 1.0, 0, true, true }, C{ 1000, 8, 3.0, 0, false, true } }) {
         std::vector<float> a = randv((size_t)(c.M * c.n), 2.0f);
         std::vector<float> b = randv((size_t)(c.bcast ? c.n : c.M * c.n), 2.0f);
-        void* da = up_f32(a), *db = up_f32(b);
+        void* da = up_f32(a), *db = c.b16 ? up_bf16(b) : up_f32(b);
         void* dy = c.alias ? da : dalloc((size_t)(c.M * c.n) * 4);
         std::vector<RadParam> ps = { PI("M", c.M), PI("n", c.n), PS("dtype", "f32") };
         if (c.div != 1.0) ps.push_back(PF("div", c.div));
-        const std::string nm = fmt("add_f32 %lld x %lld%s%s%s", (long long)c.M, (long long)c.n,
+        const std::string nm = fmt("add_f32 %lld x %lld%s%s%s%s", (long long)c.M, (long long)c.n,
                                    c.div != 1.0 ? " div 3" : "", c.alias ? " in place" : "",
-                                   c.bcast ? " broadcast" : "");
+                                   c.bcast ? " broadcast" : "", c.b16 ? " bf16 b" : "");
         const int rc = launch(r, { T(da, RAD_F32, { c.M, c.n }),
-                                   T(db, RAD_F32, { c.bcast ? 1 : c.M, c.n }),
+                                   T(db, c.b16 ? RAD_BF16 : RAD_F32, { c.bcast ? 1 : c.M, c.n }),
                                    T(dy, RAD_F32, { c.M, c.n }) }, ps);
         if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
         std::vector<float> want(a.size());

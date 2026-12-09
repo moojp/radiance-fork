@@ -1700,7 +1700,7 @@ ROW_DEV_NOTUNE("add_bf16", "add", "elem",
 ROW_DEV_NOTUNE("add_f32", "add", "elem",
     "elementwise f32 sum, the same broadcast rule and `div`, flat over the extent so a narrow row over a million rows keeps every lane busy",
     "any M and n; `y` may be `a` (an in-place residual)",
-    "f32 in and out",
+    "f32 `a` and `y`; `b` f32 or bf16 (a bf16 projection into an f32 stream), widened exactly",
     GEN_PRIO_ONLY, cF32Row, gen_rad_add, nullptr, nullptr, nullptr, gen_shape_binary),
 
 ROW_DEV_NOTUNE("add_i32", "add", "elem",
