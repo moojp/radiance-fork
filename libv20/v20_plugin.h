@@ -60,6 +60,7 @@ int v20_rad_gdn_conv_recurrent_update_had_tree(const RadArgs*, RadStream);
 /* --- GEMM / logits (v20_gemm_*.hip, v20_vocab_bf16.hip, v20_logits_i8.hip) --- */
 int v20_rad_gemm_w4a8(const RadArgs*, RadStream);
 int v20_rad_gemm_w8a8(const RadArgs*, RadStream);
+int v20_rad_gemm_mxfp4(const RadArgs*, RadStream);
 int v20_rad_gemm_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_i8(const RadArgs*, RadStream);

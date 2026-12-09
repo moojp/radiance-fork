@@ -153,6 +153,60 @@ V20_HD float e4m3_to_f32(uint8_t b) {
     return float_of(sign | ((ex + 120u) << 23) | (mn << 20));
 }
 
+/* Exact branchless FP8 E4M3 -> IEEE FP16 (all 256 codes represent exactly in FP16). */
+V20_HD uint16_t e4m3_to_f16(uint8_t b) {
+    const uint32_t mag  = (uint32_t)b & 0x7fu;
+    const uint32_t sign = (uint32_t)(b & 0x80u) << 8;
+    uint32_t norm = (mag + 0x40u) << 7;
+    if (mag < 8u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t hi = __builtin_amdgcn_perm(0x23222120u, 0x1e1c1800u, mag) & 0xffu;
+        norm = hi << 8;
+#else
+        static const uint16_t kSub[8] = {
+            0x0000u, 0x1800u, 0x1c00u, 0x1e00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u
+        };
+        norm = kSub[mag];
+#endif
+    } else if (mag == 0x7fu) {
+        norm = 0x7e00u;
+    }
+    return (uint16_t)(sign | norm);
+}
+
+/* Exact 6-instruction branchless OCP FP4 E2M1 (8 packed nibbles) -> 4 IEEE FP16 half2s.
+ * All 8 E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6} have exact FP16 representations with low byte 0x00. */
+V20_HD void fp4_e2m1x8_to_f16x8(uint32_t wv, uint32_t& h0, uint32_t& h1, uint32_t& h2, uint32_t& h3) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t ev = wv & 0x0f0f0f0fu;
+    const uint32_t od = (wv >> 4) & 0x0f0f0f0fu;
+    const uint32_t he = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, ev & 0x07070707u) | ((ev & 0x08080808u) << 4);
+    const uint32_t ho = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, od & 0x07070707u) | ((od & 0x08080808u) << 4);
+    h0 = __builtin_amdgcn_perm(ho, he, 0x040c000cu);
+    h1 = __builtin_amdgcn_perm(ho, he, 0x050c010cu);
+    h2 = __builtin_amdgcn_perm(ho, he, 0x060c020cu);
+    h3 = __builtin_amdgcn_perm(ho, he, 0x070c030cu);
+#else
+    static const uint16_t kMag[8] = {
+        0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u
+    };
+    auto dec = [&](uint32_t nib) -> uint32_t {
+        return (uint32_t)kMag[nib & 7u] | ((nib & 8u) << 12);
+    };
+    h0 = dec(wv & 0xfu)         | (dec((wv >> 4)  & 0xfu) << 16);
+    h1 = dec((wv >> 8)  & 0xfu) | (dec((wv >> 12) & 0xfu) << 16);
+    h2 = dec((wv >> 16) & 0xfu) | (dec((wv >> 20) & 0xfu) << 16);
+    h3 = dec((wv >> 24) & 0xfu) | (dec((wv >> 28) & 0xfu) << 16);
+#endif
+}
+
+/* OCP E8M0 block exponent scale -> f32 (2^(e-127); 0 -> 2^-127 subnormal, 255 -> NaN). */
+V20_HD float e8m0_to_f32(uint8_t e) {
+    if (e == 0xffu) return float_of(0x7fc00000u);
+    if (e == 0x00u) return float_of(0x00400000u);
+    return float_of((uint32_t)e << 23);
+}
+
 /* ================================================================== int8 */
 V20_HD int8_t f32_to_i8_rtne(float f) {
     if (!(f == f)) return 0;

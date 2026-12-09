@@ -23,6 +23,7 @@ set(V20_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gdn_decode.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w4a8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w8a8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_mxfp4.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_iqr.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_logits_vocab.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_logits_i8.hip

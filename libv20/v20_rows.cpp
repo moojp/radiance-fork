@@ -51,6 +51,14 @@ static const RadConstraint cGemmW4A8[] = {
     C_IN("dtype", "w4a8"), C_EQ("group", 128),
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 128), C_DIV("K", 128),
 };
+static const RadConstraint cGemmMxfp4G128[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 128),
+    C_GE("M", 1), C_LE("M", 65535 * 64), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+};
+static const RadConstraint cGemmMxfp4G32[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32),
+    C_GE("M", 1), C_LE("M", 65535 * 64), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+};
 static const RadConstraint cGemmW8A8[] = {
     C_IN("dtype", "w8a8"), C_EQ("group", 128),
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 128), C_DIV("K", 128),
@@ -218,6 +226,20 @@ static const RadKernelInfo kKernels[] = {
       "i8 step-order a, f32 a_scale, canonical i4 b, f16 b_scale -> bf16 y",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmW4A8), NOTUNE,
       nullptr, nullptr, v20_rad_gemm_w4a8, nullptr, nullptr, nullptr, v20_shape_gemm_w4a8 },
+
+    { "v20_gemm_mxfp4", "gemm_nt_q", "gemm",
+      "gfx906 v_dot2_f32_f16 OCP-MXFP4 (mxfp4a8, group=128) GEMM (4-lane NT decode + BK=64 tiled)",
+      "dtype=mxfp4a8, group=128, K%32==0, 1 <= M <= 65535*64, N >= 1 (opt b_ref, pb1/pb2)",
+      "fp8_e4m3 a + f32 a_scale, packed fp4_e2m1 b + e8m0 b_scale -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmMxfp4G128), NOTUNE,
+      nullptr, nullptr, v20_rad_gemm_mxfp4, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_gemm_mxfp4_g32", "gemm_nt_q", "gemm",
+      "gfx906 v_dot2_f32_f16 OCP-MXFP4 (mxfp4a8, group=32) GEMM (4-lane NT decode + BK=64 tiled)",
+      "dtype=mxfp4a8, group=32, K%32==0, 1 <= M <= 65535*64, N >= 1 (opt b_ref, pb1/pb2)",
+      "fp8_e4m3 a + f32 a_scale, packed fp4_e2m1 b + e8m0 b_scale -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmMxfp4G32), NOTUNE,
+      nullptr, nullptr, v20_rad_gemm_mxfp4, nullptr, nullptr, nullptr, nullptr },
 
     { "v20_gemm_w8a8", "gemm_nt_q", "gemm",
       "gfx906 v_dot4_i32_i8 (sdot4) symmetric w8a8 GEMM (DFlash2 8-bit draft head + decode/tiled)",
