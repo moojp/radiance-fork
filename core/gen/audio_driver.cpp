@@ -200,7 +200,7 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
         return RAD_E_INVAL;
     };
     const int64_t T = (int64_t)r->tokens.size(), Tn = (int64_t)r->neg_tokens.size();
-    if (nb_ == 1 && r->cfg != 0.0f && r->cfg != 1.0f)
+    if (nb_ == 1 && d.default_cfg == 1.0 && r->cfg != 0.0f && r->cfg != 1.0f)
         return no("this model runs without guidance; guidance_scale must be 1");
     if (nb_ == 2 && !neg_own_ && T <= d.neg_keep_head + d.neg_keep_tail)
         return no("the prompt is " + std::to_string(T) + " tokens, too short to hold its own "

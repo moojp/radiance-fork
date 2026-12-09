@@ -1766,11 +1766,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
                          "or 2 (0 means 2)", nm, (int)d->branches);
         return RAD_E_INVAL;
     }
-    /* One branch has no unconditional prompt to render and no guidance to apply. */
-    if (d->branches == 1 && (d->neg_tmpl || d->default_cfg != 1.0)) {
+    /* One branch has no unconditional prompt to render. Its guidance, if any (default_cfg > 1),
+     * is the plugin's own, applied inside the FRAME pass from RadAudioGenBatch::cfg. */
+    if (d->branches == 1 && (d->neg_tmpl || !(d->default_cfg >= 1.0))) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a model of one branch has no "
-                         "unconditional template and no guidance (default_cfg %g)", nm,
-            d->default_cfg);
+                         "unconditional template, and its guidance is at least 1 (default_cfg %g)",
+            nm, d->default_cfg);
         return RAD_E_INVAL;
     }
     if (d->neg_tmpl && !d->prompt_whole) {

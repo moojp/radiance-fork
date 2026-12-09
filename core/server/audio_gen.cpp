@@ -168,7 +168,8 @@ int Server::speech_request(const json& body, const std::string& text,
         if (!body["guidance_scale"].is_number() || !(body["guidance_scale"].get<double>() >= 1.0) ||
             body["guidance_scale"].get<double>() > 30.0)
             return fail(err_bad("guidance_scale", "expected a number in [1, 30]"));
-        if (info.branches == 1 && body["guidance_scale"].get<double>() != 1.0)
+        if (info.branches == 1 && info.default_cfg == 1.0 &&
+            body["guidance_scale"].get<double>() != 1.0)
             return fail(err_unsupported("guidance_scale", "this model runs without guidance"));
         r->cfg = (float)body["guidance_scale"].get<double>();
     }

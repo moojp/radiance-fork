@@ -1485,10 +1485,11 @@ typedef struct RadAudioGenDecl {
 
     /* ---- appended in ABI 27 (one-branch speech over a hybrid model, references) */
     /* Sequences a request runs: 0 or 2, the conditional and unconditional branches above; 1, the
-     * conditional one alone, for a model without guidance (no unconditional prompt is rendered,
-     * a request's guidance must be 1, and every per-entry array of a PROMPT or FRAME pass has one
-     * entry a lane, its `slot` the lane itself). The KV, the prompt's rows and a frame's rows then
-     * cost half. */
+     * conditional one alone (no unconditional prompt is rendered, and every per-entry array of a
+     * PROMPT or FRAME pass has one entry a lane, its `slot` the lane itself). The KV, the prompt's
+     * rows and a frame's rows then cost half. With default_cfg 1 the model has no guidance and a
+     * request's must be 1; above 1 the plugin guides inside its own FRAME pass (a flow head run
+     * with and without its condition), each lane's guidance in RadAudioGenBatch::cfg. */
     int32_t     branches;
     /* Nonzero: the `{input}` slot is tokenised with its special tokens, which the template's own
      * text always is, so a caller can write the model's speaker tags. The plugin's
