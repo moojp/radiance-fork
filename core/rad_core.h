@@ -1208,6 +1208,10 @@ struct Config {
     /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
      * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
     std::string checkpoint_io = "direct";
+    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
+     * requests when the background writer is busy. */
+    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per

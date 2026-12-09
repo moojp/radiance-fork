@@ -2504,7 +2504,7 @@ int Engine::plan() {
         const int64_t ck_store =
             !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
             : !cfg_.checkpoint_dir.empty()
-                ? std::min(CheckpointStore::staging_bytes_for(ck_slot), ck_cap)
+                ? std::min(CheckpointStore::staging_bytes_for(ck_slot, (int)cfg_.checkpoint_staging_slots), ck_cap)
             : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
         /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
          * for each parcel it may have out (docs/DISAGG.md). */
@@ -3074,15 +3074,16 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     };
     int64_t room = room_with(margin, &limit);
     if (!cfg_.checkpoint_dir.empty()) {
-        /* Disk-backed checkpoint store: only the 2-slot pinned staging ring counts against
+        /* Disk-backed checkpoint store: only the pinned staging ring counts against
          * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
          * on disk. */
-        const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+        const int64_t stage_bytes =
+            CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
             const int64_t wider = room_with(keep, &limit);
             gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
                            "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
-                           CheckpointStore::kDefaultStagingSlots, humanb(keep).c_str());
+                           (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
             room = wider;
         }
         if (room < stage_bytes) {
