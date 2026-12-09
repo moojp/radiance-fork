@@ -2025,5 +2025,14 @@ extern "C" int r3dh_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s) {
     return moe_gemm_launch<5>(a, s, 4);
 }
 
+/* The plain (two-class) form of the int8-expert GEMM, as libhalo's halo_rad_moe_gemm_i8a8: dtype
+ * i8a8 / i8a8h, a_group 128 or 256 (one activation scale per 256 of K, kModeAg2). The native shim
+ * r3d_rad_moe_gemm_i8a8 serves only a_group 128; this is the row's 256 band. */
+extern "C" int r3dh_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h"))) return R3DH_NO(RAD_E_DTYPE);
+    return moe_gemm_launch<5>(a, s);
+}
+
 /* The run map's bytes for the q row's own scratch slot: one body, as in libhalo. */
 extern "C" int64_t r3dh_rad_moe_gemm_q_scratch(const RadArgs* a) { return moeq_map_scratch(a); }

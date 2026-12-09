@@ -1271,6 +1271,8 @@ extern "C" int r3d_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs* a, RadStre
     if (rc != RAD_OK) return rc;
     r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 8>((a), &r);
     return g8bs4_prefill_launch(&r, (hipStream_t)s, 1);
+}
+
 /* ---- this wave's prefill geometries, the same body at ratios and widths the gqa8 unit above
  * does not paste its name onto (libhalo's gqa-4 unit's H256 and H64 legs and libr4d's gqa-1
  * unit): head_dim 256 at 4 queries per KV head (the prefill block width 384 / 4 = 96 query

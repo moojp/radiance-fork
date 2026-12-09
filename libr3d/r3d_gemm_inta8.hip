@@ -251,9 +251,18 @@ extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale
     if (M < 1 || N < 1 || K < 1) return -2;
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
-    const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    int mt = mt_for(M);
+    int chunk = 2048 / mt;
+    if (K % chunk) {
+        /* The band promises K % 128, not K % (2048 / mt): when the chosen tile's chunk does not
+         * divide K, run the finest tile instead of refusing -- MT = 16's chunk is the 128 group,
+         * which divides every K the band admits. Staging zero-fills rows r >= M and the store
+         * masks m < M, so MT = 16 serves any M <= 16 as-is. (Gemma-4's MTP drafter: N=1024,
+         * K=5632 = 44*128, at M=1.) */
+        mt = kMTMax;
+        chunk = kGroup;
+        if (K % chunk) return -2;   /* band-excluded; past the shim's own K % 128 check */
+    }
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;
@@ -283,9 +292,15 @@ extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale
     if (M < 1 || N < 1 || K < 1) return -2;
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
-    const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    int mt = mt_for(M);
+    int chunk = 2048 / mt;
+    if (K % chunk) {
+        /* The w4a8 dispatcher's fallback, verbatim: the band promises K % 128, so the finest
+         * tile (MT = 16, one group a chunk) serves any K the band admits at any M <= 16. */
+        mt = kMTMax;
+        chunk = kGroup;
+        if (K % chunk) return -2;   /* band-excluded; past the shim's own K % 128 check */
+    }
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;

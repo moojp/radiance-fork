@@ -284,6 +284,7 @@ int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);
 int r3dh_rad_moe_gemm_w4a8_mod4(const RadArgs* a, RadStream s);
 int r3dh_rad_moe_gemm_w4a8i8_mod4(const RadArgs* a, RadStream s);
 int r3dh_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_q_scratch(const RadArgs* a);
 int halo_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const RadTensor* pl, int n, RadLayout* out);

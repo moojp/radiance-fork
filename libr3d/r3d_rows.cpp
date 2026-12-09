@@ -1036,11 +1036,22 @@ static const RadConstraint cMoeGemmI8A8[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
     C_GE("a_group", 128), C_LE("a_group", 256), C_DIV("a_group", 128),
 };
-/* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8 narrowed to the codebook names;
- * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
+/* The same dtype's a_group=256 band, on r3dh's two-class int8-expert launch (the mod4 row's kernel),
+ * which folds one activation scale per 256 of K (kModeAg2). Bounded, not listed: `a_group` is an
+ * int, and a C_IN string list on an int parameter matches nothing. */
+static const RadConstraint cMoeGemmI8A8Ag2[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_GE("a_group", 256), C_LE("a_group", 256),
+};
+/* moe_gemm_q dtype w4a8i8 / w4a8i8h / w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8's four
+ * names, as the mod4 row's list; the entry r3dh_rad_moe_gemm_w4a8i8 dispatches all four -- forms
+ * 1 to 3); a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and
+ * 256). */
 static const RadConstraint cMoeGemmW4nl[] = { C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
-    C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128), C_LE("a_group", 256) };
+    C_IN("dtype", "w4a8i8 w4a8i8h w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128),
+    C_LE("a_group", 256) };
 /* The four-class (mod 4) forms of the same kernels, over moe_gemm_q_mod4: libhalo's constraint
  * bands verbatim, except `a_group` -- the op declares it an int, and a C_IN string list on an int
  * parameter matches nothing (check_table refuses it), so the "128 256" list becomes the bounded
@@ -1974,10 +1985,21 @@ static const RadConstraint cAttnDecodeGqH256G12I6r[] = {
     C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+/* The native h128 kernel splits its waves by a shift over {1, 2, 4, 8} and its shim refuses every
+ * other gqa (RAD_E_SHAPE), so the band must not claim a ratio the kernel cannot serve: at the
+ * decode and prefill priorities these rows tie with the ported gqa-7 and gqa-16 rows, and a tie
+ * goes to the row declared first (core/plugin/select.cpp) -- these are declared first, so an
+ * unbounded gqa band wins the tie and the step dies at issue (Nemotron-H's 32 over 2 bf16 prefill
+ * did). C_LE 8 is the tightest band the constraint language allows on an int parameter (a C_IN
+ * list matches nothing on one, as at cMoeGemmW4nl); it leaves gqa 3, 5, 6 and 7 inside, which the
+ * kernel also refuses -- a pre-existing gap no arch hits. The i8 cache has no native generic row
+ * to tie with, and no fp8 gqa-16 row exists, so neither dtype is banded here. */
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                  C_EQ("head_dim", 128), C_LE("q_len", 16),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                  C_EQ("head_dim", 128), C_GE("q_len", 17),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
@@ -3546,6 +3568,21 @@ ROW_DEV_NOTUNE("moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
     "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
     R3D_PRIO_ONLY, cMoeGemmI8A8, tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr, nullptr, nullptr, r3d_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
+   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
+   *
+   * The a_group=256 band of the int8-expert GEMM: the libhalo-derived kernel the mod4 row's i8a8
+   * form launches (r3dh_rad_moe_gemm_i8a8, the plain two-class twin of its _mod4), which folds one
+   * activation scale per 256 of K (kModeAg2) -- an int8 activation quantised as IQ8R's are. The
+   * native shim's row above stops at a_group 128; this row carries the band over, as libhalo's one
+   * row does. No layout hook (the stored form is the mod4 row's: row-major codes, bf16 weight
+   * scale per (row, 128 of K), f32 activation scale per (row, a_group of K)); check_moe_i8a8_ag256
+   * numerics runs it by value.
+   */
+  ROW_DEV_NOTUNE("moe_gemm_i8a8_ag256", "moe_gemm_q", "moe",
+    "The grouped int8 GEMM over the expert-sorted rows, at one activation scale per 256 of K: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted row i; int8 codes on both sides, each 128-block of K summed exactly and folded by (sub * scale_a) * scale_w in f32, the activation scale shared by its pair of 128-blocks",
+    "as moe_gemm_i8a8, but K % 256 and a_group 256: the libhalo kernel's launches (the decode-band run grid or the prefill grid by the band), the same two-class tables",
+    "as moe_gemm_i8a8, but an f32 a_scale per (row, 256 of K)",
+    R3D_PRIO_ONLY, cMoeGemmI8A8Ag2, r3dh_rad_moe_gemm_i8a8, r3dh_rad_moe_gemm_q_scratch, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *
    * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels

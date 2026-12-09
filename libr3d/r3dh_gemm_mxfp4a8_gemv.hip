@@ -361,12 +361,16 @@ static int rad_mxfp4_gemv(const RadArgs* a, RadStream s, long long m_lo, long lo
      * (K, SK) alone, but the weight is read and unpacked once for all the rows instead of once a
      * row tile, and the activation is shared through LDS. One row tile (M <= 16) and narrow N
      * stay here, where the skinny kernel's split-K waves are the parallelism. */
-    /* The M > 16 && N >= 3072 forward to the LDS-staged tile path is omitted: r3d carries no
-     * mxt2 machinery (r3dh_mxfp4a8_tiled_split is declared in r3dh_gemm_args.h, undefined here).
-     * The forward is a performance path only -- libhalo's own comment states the two paths are
-     * byte-identical ("the same bytes, since a row's order is the split law's (K, SK) alone") --
-     * so the skinny plane below serves the same output bits at a slower weight-read pattern.
-     * The decode batch restores the forward when it ports mxt2. */
+    /* The M > 16 && N >= 3072 forward now runs, at one split: byte-identical to the skinny plane
+     * below, since a row's order is the split law's (K, SK) alone and the split law answers sk = 1
+     * at these widths -- the c.sk == 1 guard makes the byte-identity argument exact. The function
+     * lives in r3dh_gemm_mxfp4a8_tiled.hip, the same target; the decode row already carries the
+     * same forward (r3dh_gemm_mxfp4a8_decode.hip). RAD_E_UNSUPPORTED falls through to the skinny
+     * path below unchanged. */
+    if (g.M > 16 && g.N >= 3072 && c.sk == 1) {
+        int rc2 = r3dh_mxfp4a8_tiled_split(a, s, g, mp, as_group, as_rs, 1);
+        if (rc2 != RAD_E_UNSUPPORTED) return rc2;
+    }
     const long long kb = (g.K + 127) / 128;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];

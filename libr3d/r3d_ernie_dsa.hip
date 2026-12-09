@@ -78,6 +78,22 @@ __device__ __forceinline__ uint32_t bytes4(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
 }
+/* Two E4M3 codes in one dword (bytes 0,1, or HI, bytes 2,3) to two f32 -- mirrors
+ * r3d_ds41_sparse.hip's ds_e4m3x2 (anonymous namespace, separate translation unit, no clash).
+ * v_cvt_pk_f32_fp8 is exact for E4M3 (four exponent and three mantissa bits fit f32), and the
+ * software fallback e4m3_to_f32 (r3d_codecs.h) is the very decode this kernel's scalar loop
+ * called, bit-identical to it, so both paths give the same f32 values the per-byte software
+ * decode did. */
+template <bool HI>
+__device__ __forceinline__ float2 ds_e4m3x2(uint32_t c) {
+#if __has_builtin(__builtin_amdgcn_cvt_pk_f32_fp8)
+    const auto v = __builtin_amdgcn_cvt_pk_f32_fp8((int)c, HI);
+    return make_float2(v[0], v[1]);
+#else
+    const uint32_t s = HI ? 16u : 0u;
+    return make_float2(e4m3_to_f32((uint8_t)(c >> s)), e4m3_to_f32((uint8_t)(c >> (s + 8u))));
+#endif
+}
 /* A wave's inclusive suffix sum in registers (libr4d's r4d_wave_suffix_u32, the same DPP
  * row_shl butterflies; libr3d keeps its copy in the halo header, which this unit does not pull
  * in). Lane L ends with the sum over lanes L..31. Integer sums, so combine order is free. */
@@ -234,8 +250,26 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
             for (int hh = 0; hh < 16; ++hh) {
                 const int h = w * 16 + hh;
                 float dot = 0.0f;
-                for (int d = 0; d < 128; ++d)
-                    dot += e4m3_to_f32(qa[h * 136 + d]) * e4m3_to_f32(kb[t * 136 + d]);
+                /* Dword LDS reads and the pair fp8 decode. The row pitch 136 is a multiple of
+                 * four and the rows are 16-aligned, so h*136 + 4*j is dword-aligned; the four
+                 * adds per dword run in d order -- pair 0 for d = 4j, 4j+1, pair 1 for 4j+2,
+                 * 4j+3 -- so the f32 add sequence is exactly the scalar loop's. The decoded
+                 * values are the same exact f32 the per-byte software decode produced (the pk
+                 * convert is exact for E4M3, and the fallback is e4m3_to_f32 itself), so the
+                 * accumulation order and the bits are unchanged -- only the instruction count
+                 * drops. */
+                for (int j = 0; j < 32; ++j) {
+                    const uint32_t a = *reinterpret_cast<const uint32_t*>(qa + h * 136 + 4 * j);
+                    const uint32_t b = *reinterpret_cast<const uint32_t*>(kb + t * 136 + 4 * j);
+                    const float2 a0 = ds_e4m3x2<false>(a);    /* d = 4j, 4j + 1     */
+                    const float2 a1 = ds_e4m3x2<true>(a);     /* d = 4j + 2, 4j + 3 */
+                    const float2 b0 = ds_e4m3x2<false>(b);
+                    const float2 b1 = ds_e4m3x2<true>(b);
+                    dot += a0.x * b0.x;
+                    dot += a0.y * b0.y;
+                    dot += a1.x * b1.x;
+                    dot += a1.y * b1.y;
+                }
                 val += fmaxf(dot, 0.0f) * coeffs[h];
             }
             partial[w][t] = val;
