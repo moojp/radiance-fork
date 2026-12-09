@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head|v20_iqr_prefill)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_GROUPED_TESTS)
@@ -1294,6 +1294,24 @@ endif()
 add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+
+# v20_iqr_prefill_device_test: live gfx906 (MI50/MI60) parity & guard test for MAD-trellis and s4/t4 prefill GEMMs.
+if(RAD_HIP_FOUND AND TARGET libv20)
+  add_executable(v20_iqr_prefill_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v20_iqr_prefill_device_test.cpp)
+  set_target_properties(v20_iqr_prefill_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(v20_iqr_prefill_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/libv20)
+  target_compile_options(v20_iqr_prefill_device_test PRIVATE -ffp-contract=off)
+  target_link_libraries(v20_iqr_prefill_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v20_iqr_prefill_device_test libv20)
+  add_test(NAME v20_iqr_prefill_device_test
+           COMMAND v20_iqr_prefill_device_test $<TARGET_FILE:libv20>)
+  set_tests_properties(v20_iqr_prefill_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
 
 # ================================================================== tiers
 #
