@@ -737,6 +737,22 @@ static int find_prefix(RadBuilder* b, Model& m, const char** marker) {
     return RAD_OK;
 }
 
+/* The DiT's depth, counted by its blocks' q-norm weights as ComfyUI's count_blocks does: 28 for
+ * Anima 2B, 40 for the 2.9B preview, otherwise the same model. A container holds the weights; at
+ * convert the checkpoint is asked through a probe map (a block's own map is declared with it). */
+static int64_t dit_depth(RadBuilder* b, Model& m) {
+    int n = 0;
+    for (; n < 256; ++n) {
+        RadEncoding e{};
+        if (weight_enc(b, m.nm.f("dit.blk.%d.q_norm.weight", n), &e)) continue;
+        const char* probe = m.nm.f("dit.depth.%d", n);
+        if (map_copy(b, probe, m.nm.ckpt("%sblocks.%d.self_attn.q_norm.weight", m.pre.c_str(), n)) < 0 ||
+            !weight_enc(b, probe, &e))
+            break;
+    }
+    return n;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -768,7 +784,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     ga.w_bf16 = true;
     Geom& gd = m.gd;
     gd = m.gt;
-    gd.n_layer = 28;
+    gd.n_layer = dit_depth(b, m);
+    if (gd.n_layer != 28 && gd.n_layer != 40)
+        gd.n_layer = 28; /* fallback to Anima 2B's 28 depth if nor 2B or 2.9B not supported */
     gd.n_embd = 2048;
     gd.n_head = gd.n_head_all = gd.n_head_kv = gd.n_head_kv_all = 16;
     gd.head_dim = 128;
