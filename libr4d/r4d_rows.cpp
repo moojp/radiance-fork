@@ -761,6 +761,7 @@ static const RadConstraint cAttnPrefillH64G4Bf16[] = {
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
 R4D_WIN_C(cWinH64G8Bf16, 64, 8, "bf16", 0) R4D_WIN_C(cWinH64G8I8, 64, 8, "i8", 0)
+R4D_WIN_C(cWinH64G7Bf16, 64, 7, "bf16", 0) R4D_WIN_C(cWinH64G7I8, 64, 7, "i8", 0)
 R4D_WIN_C(cWinH128G1Bf16, 128, 1, "bf16", 0) R4D_WIN_C(cWinH128G1I8, 128, 1, "i8", 0)
 R4D_WIN_C(cWinH128G4Bf16, 128, 4, "bf16", 0) R4D_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
 R4D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 0) R4D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
@@ -3334,6 +3335,7 @@ ROW_DEV_NOTUNE("attn_prefill_h64_gqa4_bf16kv", "attn_paged", "attn",
 #define R4D_WIN_PAIR(HD, GQ)                                                                       \
     R4D_WIN_ROW(HD, GQ, bf16kv, bf16, cWinH##HD##G##GQ##Bf16, "bf16")                              \
     R4D_WIN_ROW(HD, GQ, i8kv, i8, cWinH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_WIN_PAIR(64, 7)     /* Ming-3.0-tts's Qwen2 stacks: 14 query heads over 2, full and windowed */
 R4D_WIN_PAIR(128, 1) R4D_WIN_PAIR(128, 4)
 R4D_WIN_PAIR(128, 16)   /* Muse Glimmer's 32/2-head sliding layers */
 R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)

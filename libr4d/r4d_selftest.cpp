@@ -37180,6 +37180,11 @@ static void device_phase(const Plugin& pl) {
             { "attn_window_h512_gqa16_bf16kv", 512, 16, 1, "bf16", 0 },
             { "attn_window_h128_gqa4_bf16kv", 128, 4, 32, "bf16", 1 },
             { "attn_window_h128_gqa4_bf16kv", 128, 4, 32, "bf16", 1, 256 },
+            /* Ming-3.0-tts's Qwen2 stacks: 14 query heads over 2 of 64, a prompt, a decode row
+             * and the AudioVAE's 65-key window. */
+            { "attn_window_h64_gqa7_bf16kv", 64, 7, 32, "bf16", 1 },
+            { "attn_window_h64_gqa7_bf16kv", 64, 7, 1, "bf16", 0 },
+            { "attn_window_h64_gqa7_bf16kv", 64, 7, 32, "bf16", 1, 65 },
             { "attn_prefill_h128_gqa2_bf16kv", 128, 2, 32, "bf16", 1 },
             { "attn_decode_h128_gqa2_bf16kv", 128, 2, 1, "bf16", 0 },
             { "attn_prefill_h128_gqa16_bf16kv", 128, 16, 32, "bf16", 1 },

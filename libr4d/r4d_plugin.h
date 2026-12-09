@@ -175,6 +175,9 @@ int64_t r4d_rad_attn_qrow_h128_gqa8_scratch(const RadArgs*);
 /* Paged attention at head_dim 256 and 512, 1/2/4/8 queries per KV head, any window, causal or not
  * (r4d_attn_paged_window.hip): one entry point per geometry and cache dtype, every q_len and any q
  * row pitch, so they serve both attn_paged and attn_paged_qrow. */
+/* h64 gqa7: Ming-3.0-tts's Qwen2 stacks, 14 query heads over 2 KV heads (56-row tiles). */
+int     r4d_rad_attn_window_h64_gqa7_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_window_h64_gqa7_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa1_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa1_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa4_bf16(const RadArgs*, RadStream);
