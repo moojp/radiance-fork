@@ -145,13 +145,16 @@ static inline void fail(Tally& T, const Impl& im, const char* what, int M, int R
 }
 
 /* ------------------------------------------------------------------------------- lora_shrink */
+/* `aligned`: `a` packed at K from an aligned base (the layout gemm_nt_q's activations have, which
+ * an MFMA row may require) instead of the padded, offset rows; `group` the scale stream's width. */
 static inline void shrink_case(Tally& T, const std::vector<Impl>& impls, std::mt19937& rng, int M,
-                               int R, int K, uint32_t adt, int off) {
+                               int R, int K, uint32_t adt, int off, bool aligned = false,
+                               int group = 128) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_real_distribution<float> ud(0.01f, 0.05f);
     const bool sc = coded(adt);
-    const int group = 128, groups = (K + group - 1) / group;
-    const int lda = K + 7, a_off = 3, lds = groups + 3, s_off = 1;
+    const int groups = (K + group - 1) / group;
+    const int lda = aligned ? K : K + 7, a_off = aligned ? 0 : 3, lds = groups + 3, s_off = 1;
     const size_t es = esize(adt);
     const float amp = adt == RAD_I8 ? 40.0f : (sc ? 4.0f : 1.0f);
     std::vector<uint8_t> abuf((size_t)(M * lda + a_off) * es);

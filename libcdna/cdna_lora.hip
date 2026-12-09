@@ -299,6 +299,106 @@ __global__ __launch_bounds__(kLT) void lora_shrink_mfma_kernel(ShrinkArgs A, int
     }
 }
 
+/* Two int8 codes as a pair of bf16: every code (|c| <= 128) is a bf16 exactly. */
+__device__ __forceinline__ uint32_t i8x2_bf16(uint32_t w, int sh)
+{
+    const float lo = (float)(int8_t)(w >> sh), hi = (float)(int8_t)(w >> (sh + 8));
+    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+}
+
+/* lora_shrink over int8 codes with a group scale (gemm_nt_q's i8 activations: IQ8R and the i8a8
+ * GEMMs): t[m, j] = sum_g as[m, g] * sum_{k in g} code[m, k] A[s, j, k]. The codes are exact in
+ * bf16, so each group's inner sum is the bf16 MFMA's exact-input f32 sum, scaled by its group's
+ * f32 scale once and added to the row's total. The wave and slot structure is
+ * lora_shrink_mfma_kernel's; a group is whole 32-wide chunks. */
+__global__ __launch_bounds__(kLT) void lora_shrink_mfma_i8_kernel(ShrinkArgs A, int M)
+{
+    const int wave = (int)(threadIdx.x >> 6), lane = (int)(threadIdx.x & 63u);
+    const int r = lane & 15, g = lane >> 4;
+    const long long m0 = ((long long)blockIdx.x * kLWaves + wave) * kMRows;
+    if (m0 >= M) return;
+    const long long mr = m0 + r;
+    const int sr = mr < M ? A.slot[mr * A.slot_st] : -1;
+    const int live = sr >= 0 && sr < A.S;
+    unsigned long long todo = __ballot(live && lane < kMRows);
+    const int8_t* xrow = (const int8_t*)A.a + (mr < M ? mr : m0) * A.a_rs;
+    /* the scale rows of the accumulator's rows m0 + 4g + e (clamped: a row past M is not written) */
+    const float* srow[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const long long m = m0 + 4 * g + e;
+        srow[e] = A.as + (m < M ? m : m0) * A.s_rs;
+    }
+    const int cpg = A.group / kMChunk;                /* chunks a group */
+    while (todo) {
+        const int lead = __ffsll((long long)todo) - 1;
+        const int s = __shfl(sr, lead, 64);
+        todo &= ~__ballot(live && sr == s && lane < kMRows);
+        const uint16_t* pool = A.la + (long long)s * A.la_s0;
+        #pragma unroll 1
+        for (int j0 = 0; j0 < A.R; j0 += 64) {
+            v4float tot[4], acc[4];
+#pragma unroll
+            for (int jt = 0; jt < 4; ++jt) {
+                tot[jt] = v4float{ 0.f, 0.f, 0.f, 0.f };
+                acc[jt] = v4float{ 0.f, 0.f, 0.f, 0.f };
+            }
+            const int njt = (A.R - j0 + 15) / 16;
+            const bool xok = mr < M;
+            const int8_t* xp = xrow + 8 * g;
+            const uint16_t* wp[4];
+#pragma unroll
+            for (int jt = 0; jt < 4; ++jt) {
+                const int j = j0 + jt * 16 + r;
+                wp[jt] = pool + (long long)(j < A.R ? j : 0) * A.la_s1 + 8 * g;
+            }
+            int c = 0, gi = 0;
+#pragma unroll 1
+            for (int k0 = 0; k0 < A.K; k0 += kMChunk) {
+                const uint2 xw = xok ? *(const uint2*)(xp + k0) : uint2{ 0u, 0u };
+                const uint32_t x0 = i8x2_bf16(xw.x, 0), x1 = i8x2_bf16(xw.x, 16);
+                const uint32_t x2 = i8x2_bf16(xw.y, 0), x3 = i8x2_bf16(xw.y, 16);
+#pragma unroll
+                for (int jt = 0; jt < 4; ++jt) {
+                    if (jt >= njt) break;
+                    const uint4 wv = *(const uint4*)(wp[jt] + k0);
+                    acc[jt] = mfma_bf16(v2s(x0), v2s(wv.x), acc[jt]);
+                    acc[jt] = mfma_bf16(v2s(x1), v2s(wv.y), acc[jt]);
+                    acc[jt] = mfma_bf16(v2s(x2), v2s(wv.z), acc[jt]);
+                    acc[jt] = mfma_bf16(v2s(x3), v2s(wv.w), acc[jt]);
+                }
+                if (++c == cpg || k0 + kMChunk >= A.K) {   /* the group ends: scale and fold */
+                    float sc[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) sc[e] = srow[e][(long long)gi * A.s_cs];
+#pragma unroll
+                    for (int jt = 0; jt < 4; ++jt) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) tot[jt][e] = tot[jt][e] + acc[jt][e] * sc[e];
+                        acc[jt] = v4float{ 0.f, 0.f, 0.f, 0.f };
+                    }
+                    c = 0;
+                    ++gi;
+                }
+            }
+            bool mine[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) mine[e] = __shfl(sr, 4 * g + e, 64) == s;
+#pragma unroll
+            for (int jt = 0; jt < 4; ++jt) {
+                const int j = j0 + jt * 16 + r;
+                if (j >= A.R) continue;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const long long m = m0 + 4 * g + e;
+                    if (m < M && mine[e])
+                        A.t[m * A.t_rs + (long long)j * A.t_cs] = shrink_out(A, s, j, tot[jt][e]);
+                }
+            }
+        }
+    }
+}
+
 /* lora_expand_mm: y[m, n] += scale[s, n] * sum_j bf16(t[m, j]) B[s, n, j].
  *
  * The MFMA computes the transpose, D[n, m] = B[s] bf16(t)^T: B[s]'s rows are the A operand and t's
@@ -648,6 +748,17 @@ extern "C" int cdna_rad_lora_shrink(const RadArgs* a, RadStream s)
     if (mfma) {
         const dim3 grid((unsigned)((M + kLWaves * kMRows - 1) / (kLWaves * kMRows)));
         CDNA_KLAUNCH(lora_shrink_mfma_kernel, grid, dim3(kLT), hs(s), P, (int)M);
+        return st_of(hipGetLastError());
+    }
+    /* The int8 MFMA row: codes with a group scale whose groups are whole 32-wide chunks, rows
+     * 8-byte aligned (a lane group's eight codes), lora_a as the bf16 row needs it. */
+    const bool mfma_i8 = adt == kI8 && P.as && P.group % kMChunk == 0 && P.K % kMChunk == 0 &&
+                         P.a_cs == 1 && P.la_s2 == 1 && (uintptr_t)P.a % 8 == 0 &&
+                         P.a_rs % 8 == 0 && (uintptr_t)P.la % 16 == 0 && P.la_s1 % 8 == 0 &&
+                         P.la_s0 % 8 == 0;
+    if (mfma_i8) {
+        const dim3 grid((unsigned)((M + kLWaves * kMRows - 1) / (kLWaves * kMRows)));
+        CDNA_KLAUNCH(lora_shrink_mfma_i8_kernel, grid, dim3(kLT), hs(s), P, (int)M);
         return st_of(hipGetLastError());
     }
     const dim3 grid((unsigned)M);

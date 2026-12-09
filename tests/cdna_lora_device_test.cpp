@@ -246,6 +246,27 @@ int main(int argc, char** argv) {
         if (T.cases <= 0) ++fails;
         fails += T.fails;
     }
+    {
+        /* gemm_nt_q's int8 activations as the generators' IQ8R passes give them: rows packed at
+         * K, a 128- or 256-wide scale group -- libcdna's int8 MFMA shrink. R 192 is a fused
+         * qkv's three rank-64 modules; K 1000 (not whole 32-wide chunks) keeps the scalar row. */
+        std::vector<lora_cases::Impl> impls = {
+            { "libref", ref.shrink, nullptr, false, nullptr },
+            { "libcdna", dev_shrink, nullptr, true, nullptr },
+        };
+        lora_cases::Tally T;
+        std::mt19937 rng(13);
+        for (int M : {1, 17, 130, 300})
+            for (int R : {16, 64, 192})
+                for (int K : {256, 1000, 6144})
+                    for (int group : {128, 256})
+                        for (int off : {2, 0})
+                            lora_cases::shrink_case(T, impls, rng, M, R, K, RAD_I8, off, true, group);
+        std::printf("  lora_shrink, int8 rows packed at K: %d implementation-cases, %d failure(s); "
+                    "worst |err|/tol %.3f\n", T.cases, T.fails, T.worst_shrink);
+        if (T.cases <= 0) ++fails;
+        fails += T.fails;
+    }
     double worst = 0;
     fails += expand_mm_cases(&worst);
     if (g_device_errors) std::printf("  %d device call(s) failed\n", g_device_errors);
