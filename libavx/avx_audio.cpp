@@ -1043,6 +1043,55 @@ AVX_KERNEL(stop_status) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ spec_polar */
+/* libref's: y = [mag rd(cos p) | mag rd(sin p)], mag = min(exp(m), clip), rounded to x's dtype. */
+AVX_KERNEL(spec_polar) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float clip = p_f32(a, "clip", 100.0f);
+    const int64_t M = rows_of(y, 2 * n);
+    if (n <= 0 || M <= 0 || rows_of(x, 2 * n) < M) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t xb = rowoff(x, r, 2 * n), yb = rowoff(y, r, 2 * n);
+        for (int64_t k = 0; k < n; ++k) {
+            const float mag = std::fmin(rad_host::exp(ldt(x, xb + k * xs)), clip);
+            const float p = ldt(x, xb + (n + k) * xs);
+            stt(y, yb + k * ys, mag * narrow1(x->dtype, rad_host::cos(p)));
+            stt(y, yb + (n + k) * ys, mag * narrow1(x->dtype, rad_host::sin(p)));
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ istft_ola */
+/* libref's: the rows covering t = lead + s summed in order, over their window squares' sum. */
+AVX_KERNEL(istft_ola) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *fr = &a->t[0], *w = &a->t[1], *y = &a->t[2];
+    const int64_t nf = p_int(a, "n_fft", 0), hop = p_int(a, "hop", 0), lead = p_int(a, "lead", 0);
+    const int64_t R = rows_of(fr, nf), M = numel(y);
+    if (nf <= 0 || hop <= 0 || hop > nf || lead < 0 || R <= 0 || M <= 0 || numel(w) < nf)
+        return RAD_E_SHAPE;
+    const int64_t fs = laststride(fr);
+    AVX_PARALLEL_FOR_IF(M >= AVX_PAR_MIN)
+    for (int64_t s = 0; s < M; ++s) {
+        const int64_t t = lead + s;
+        const int64_t lo = t < nf ? 0 : (t - nf) / hop + 1, hi = std::min<int64_t>(R - 1, t / hop);
+        float num = 0.0f, env = 0.0f;
+        for (int64_t r = lo; r <= hi; ++r) {
+            const int64_t j = t - r * hop;
+            num = keep(num + ldt(fr, rowoff(fr, r, nf) + j * fs));
+            const float wv = ldt(w, offlin(w, j));
+            env = keep(env + keep(wv * wv));
+        }
+        stt(y, offlin(y, s), env > 1e-11f ? num / env : 0.0f);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ frame_store */
 /* dst[(lane n_codes + k) stride + frame - skip] = codes[k, rep i] for each entry whose frame is at
  * least `skip` and whose lane has not ended, every entry checked first. codes is read at libref's

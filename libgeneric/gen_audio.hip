@@ -1435,6 +1435,86 @@ extern "C" int gen_rad_stop_status(const RadArgs* a, RadStream s) {
     return st_of(hipGetLastError());
 }
 
+// docs/OPS.md spec_polar: [log-magnitude | phase] rows to [re | im] f32, mag = min(exp(m), clip),
+// cos and sin rounded to x's dtype (bf16: torch's cos of a bf16 tensor). A thread a bin.
+__global__ __launch_bounds__(kT) void spec_polar_kernel(const void* __restrict__ x, int x_bf16,
+                                                        long long x_ld, float* __restrict__ y,
+                                                        long long y_ld, int n, float clip) {
+    const int r = blockIdx.y, k = blockIdx.x * kT + threadIdx.x;
+    if (k >= n) return;
+    float m, p;
+    if (x_bf16) {
+        const uint16_t* xr = (const uint16_t*)x + (size_t)r * x_ld;
+        m = bf2f(xr[k]);
+        p = bf2f(xr[n + k]);
+    } else {
+        const float* xr = (const float*)x + (size_t)r * x_ld;
+        m = xr[k];
+        p = xr[n + k];
+    }
+    const float mag = fminf(expf(m), clip);
+    float c = cosf(p), sn = sinf(p);
+    if (x_bf16) {
+        c = bfr(c);
+        sn = bfr(sn);
+    }
+    y[(size_t)r * y_ld + k] = __fmul_rn(mag, c);
+    y[(size_t)r * y_ld + n + k] = __fmul_rn(mag, sn);
+}
+
+extern "C" int gen_rad_spec_polar(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_bf16(x) && !is_f32(x)) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y);
+    if (n <= 0 || xl < 2 * n || yl < 2 * n) return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[0];
+    if (M <= 0 || x->shape[0] < M || M > 65535) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(spec_polar_kernel, dim3((unsigned)((n + kT - 1) / kT), (unsigned)M),
+                       dim3(kT), 0, (hipStream_t)s, x->data, is_bf16(x) ? 1 : 0, xl,
+                       (float*)y->data, yl, (int)n, (float)gen_getf(a, "clip", 100.0));
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md istft_ola: overlap-add of windowed frames and the window envelope's division, a
+// thread an output sample; the rows covering it summed in order, the envelope's squares rounded
+// each as torch's w.square() is.
+__global__ __launch_bounds__(kT) void istft_ola_kernel(const float* __restrict__ fr, long long f_ld,
+                                                       int R, const float* __restrict__ w,
+                                                       float* __restrict__ y, int M, int nf,
+                                                       int hop, int lead) {
+    const int s = blockIdx.x * kT + threadIdx.x;
+    if (s >= M) return;
+    const int t = lead + s;
+    const int lo = t < nf ? 0 : (t - nf) / hop + 1, hi = min(R - 1, t / hop);
+    float num = 0.0f, env = 0.0f;
+    for (int r = lo; r <= hi; ++r) {
+        const int j = t - r * hop;
+        num = __fadd_rn(num, fr[(size_t)r * f_ld + j]);
+        env = __fadd_rn(env, __fmul_rn(w[j], w[j]));
+    }
+    y[s] = env > 1e-11f ? __fdiv_rn(num, env) : 0.0f;
+}
+
+extern "C" int gen_rad_istft_ola(const RadArgs* a, RadStream s) {
+    const RadTensor *fr = gen_opt(a, 0), *w = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!fr || !w || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(fr) || !is_f32(w) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long nf = gen_geti_or(a, "n_fft", 0), hop = gen_geti_or(a, "hop", 0);
+    const long long lead = gen_geti_or(a, "lead", 0);
+    const long long ld = gen_row_pitch(fr), M = gen_numel(y);
+    if (nf <= 0 || hop <= 0 || hop > nf || lead < 0 || ld < nf || gen_numel(w) < nf || M <= 0 ||
+        !gen_contig(w) || !gen_contig(y))
+        return GEN_NO(RAD_E_SHAPE);
+    const long long R = fr->shape[0];
+    if (R <= 0) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(istft_ola_kernel, dim3(blocks_for(M)), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)fr->data, ld, (int)R, (const float*)w->data,
+                       (float*)y->data, (int)M, (int)nf, (int)hop, (int)lead);
+    return st_of(hipGetLastError());
+}
+
 extern "C" int gen_rad_frame_store(const RadArgs* a, RadStream s) {
     const RadTensor *codes = gen_opt(a, 0), *lane = gen_opt(a, 1), *fr = gen_opt(a, 2);
     const RadTensor *st = gen_opt(a, 3), *dst = gen_opt(a, 4);

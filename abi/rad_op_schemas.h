@@ -1,7 +1,7 @@
 /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
  *
  * Every kernel plugin loaded together must declare every shared op with identical parameters and
- * operands (core/plugin/loader.cpp, schema_same). Keeping the 370 op schemas once here in abi/
+ * operands (core/plugin/loader.cpp, schema_same). Keeping the 441 op schemas once here in abi/
  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
  *
@@ -336,6 +336,8 @@ static const RadParamSpec kRadSp_293[] = { RAD_SP_I("M"), RAD_SP_I("n_gates"), R
 static const RadParamSpec kRadSp_294[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("n_gates"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_IO("gate_mask") };
 static const RadParamSpec kRadSp_295[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("n_routes"), RAD_SP_I("n_experts"), RAD_SP_I("max_slots"), RAD_SP_I("n_gates"), RAD_SP_F("scale"), RAD_SP_F("tscale"), RAD_SP_S("dtype"), RAD_SP_IO("gate_mask") };
 static const RadParamSpec kRadSp_296[] = { RAD_SP_I("M"), RAD_SP_I("min_frame"), RAD_SP_I("cap") };
+static const RadParamSpec kRadSp_297[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("dtype"), RAD_SP_F("clip") };
+static const RadParamSpec kRadSp_298[] = { RAD_SP_I("M"), RAD_SP_I("n_fft"), RAD_SP_I("hop"), RAD_SP_I("lead") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -670,6 +672,8 @@ static const RadOperandSpec kRadSo_329[] = { RAD_SO_IO("row_gates"), RAD_SO_IN("
 static const RadOperandSpec kRadSo_330[] = { RAD_SO_IO("h"), RAD_SO_IN("v"), RAD_SO_IN("row_gates"), RAD_SO_INO("gsteer") };
 static const RadOperandSpec kRadSo_331[] = { RAD_SO_IO("h"), RAD_SO_IN("v"), RAD_SO_IN("on"), RAD_SO_IN("seq_route"), RAD_SO_IN("rmap"), RAD_SO_IN("tv"), RAD_SO_IN("row_gates"), RAD_SO_INO("ecfg"), RAD_SO_INO("gsteer") };
 static const RadOperandSpec kRadSo_332[] = { RAD_SO_IN("logits"), RAD_SO_IN("lane"), RAD_SO_IN("frame"), RAD_SO_IN("pos"), RAD_SO_IO("ended"), RAD_SO_IO("status") };
+static const RadOperandSpec kRadSo_333[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_334[] = { RAD_SO_IN("frames"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -869,6 +873,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "int_affine", RAD_SCH_ARR(kRadSp_110), RAD_SCH_ARR(kRadSo_2), "y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j] over three integer lists: shapes and bounds derived from a pass's device geometry." },
     { "interleave2", RAD_SCH_ARR(kRadSp_111), RAD_SCH_ARR(kRadSo_0), "two streams interleaved, y [rows, 2] = (a[r], b[r])." },
     { "iota", RAD_SCH_ARR(kRadSp_112), RAD_SCH_ARR(kRadSo_69), "y[i] = start + i * step over y's elements, or start + (i % period) * step with `period`." },
+    { "istft_ola", RAD_SCH_ARR(kRadSp_298), RAD_SCH_ARR(kRadSo_334), "an inverse STFT's overlap-add and window envelope: frames f32 [R, n_fft] are windowed frames, row r starting at sample r hop; y[s] (f32 [M]) at t = lead + s is the sum over the rows covering t (r ascending) of frames[r, t - r hop] over the same rows' sum of w[t - r hop]^2 (f32, each square rounded), or 0 where that envelope is not above 1e-11." },
     { "join_add_scale", RAD_SCH_ARR(kRadSp_113), RAD_SCH_ARR(kRadSo_122), "x = (x + rmsnorm(rmsnorm(d) * w_d + rmsnorm(r) * w_r) * w_j) * s, over [M, n] rows, s one element; and with w_n and y, y = rmsnorm(x) * w_n over the x written. Rounding where the unfused chain rounds. Two arms' post-norms, their sum, its norm, the residual add, a per-layer scalar and the next layer's input norm (Gemma 4's feed-forward join)." },
     { "kd_input", RAD_SCH_ARR(kRadSp_68), RAD_SCH_ARR(kRadSo_123), "a k-diffusion sampler's model input per entry that moves a lane: on a first step the lane becomes its seed's normal stream times sqrt(1 + sigma^2); y = rd(x / sqrt(sigma^2 + 1)) at the entry's rows and at its pair's (docs/OPS.md)." },
     { "kd_step", RAD_SCH_ARR(kRadSp_114), RAD_SCH_ARR(kRadSo_124), "one k-diffusion sampler step over a discrete-time denoiser per entry that moves a lane: the clean estimate D from an eps or v output, guided against the pair, then Euler, Euler ancestral or DPM++ 2M by the entry's sampler, the lane f32; flag 4 previews D, `hist` keeps it (docs/OPS.md)." },
@@ -1068,6 +1073,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "snake_aa", RAD_SCH_ARR(kRadSp_213), RAD_SCH_ARR(kRadSo_243), "BigVGAN's alias-free SnakeBeta over each sequence, f32: replicate-padded, upsampled `ratio` times by the transposed `f_up` filter, SnakeBeta, replicate-padded and filtered by `f_down` at stride `ratio` (docs/OPS.md has the paddings and crops); `log` 1 reads alpha and beta as logarithms." },
     { "softmax", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "Row-wise, f32, with the maximum subtracted." },
     { "softmax_pool", RAD_SCH_ARR(kRadSp_214), RAD_SCH_ARR(kRadSo_244), "Channel-wise softmax pooling of `ratio` rows: stage [M*ratio, 2n] f32 holds each entry's values then scores; out[w,c] = sum_i softmax_i(score[i,c]) value[i,c] in f32, rounded once. An entry whose optional page is negative is not written." },
+    { "spec_polar", RAD_SCH_ARR(kRadSp_297), RAD_SCH_ARR(kRadSo_333), "a spectrum from [log-magnitude | phase] rows: y f32 [M, 2n] = [mag rd(cos p) | mag rd(sin p)], mag = min(exp(m), clip) in f32, the cosine and sine computed in f32 and rounded to x's dtype (torch's cos of a bf16 tensor), each product one f32 multiply." },
     { "ssd_update", RAD_SCH_ARR(kRadSp_215), RAD_SCH_ARR(kRadSo_245), "Mamba-2 selective state update: dt'=softplus(dt+dt_bias) (identity above 20, no clamp), S*=exp(-exp(A_log)*dt'); S+=dt'*x*B^T; o=S*C+D*x, B and C shared by heads/groups heads. State is f32 [slot,heads,head_dim,d_state]. verify reads state_idx[seq,num_accepted-1] and writes each candidate state_idx[seq,t]; prefill reads/writes column zero, committing only the final state. cu offsets are absolute; has_init=0 starts from zero and a negative initial slot emits zero output. state_form anchor: one committed state (column 0) and a scratch slot (column width/2) of per-token records (decay, dt' x, B) replayed up to num_accepted. No output norm." },
     { "stft_logmel", RAD_SCH_ARR(kRadSp_216), RAD_SCH_ARR(kRadSo_246), "each channel's causal log-mel spectrogram from a windowed DFT basis and a mel filterbank, every stored tensor rounded to y's dtype: frames S / hop, columns h n_mel + m." },
     { "stop_status", RAD_SCH_ARR(kRadSp_296), RAD_SCH_ARR(kRadSo_332), "a frame's status from a two-way stop head, the stop frame kept: status[lane[i]] = frame[i] > 0 && ended[lane[i]] ? -1 : frame[i], then ended[lane[i]] = (frame[i] >= min_frame && p1 > 0.5) || pos[i] + 1 >= cap, p1 = softmax(logits[i, 0..2))[1] in f32 rounded to the logits' dtype." },

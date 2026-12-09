@@ -445,6 +445,44 @@ TEST(stop_status_keeps_the_stop_frame_and_ends_the_next) {
     }
 }
 
+/* spec_polar (Ming-3.0-tts's ISTFT head): mag = min(exp(m), clip) in f32, the cosine and sine
+ * rounded to x's dtype before the product; a log-magnitude past log(clip) is clipped. */
+TEST(spec_polar_rounds_the_phase_to_the_inputs_dtype_and_clips_the_magnitude) {
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T x(dt, {2, 4}); x.f({0.0f, 10.0f, 1.0f, 0.5f,   -1.0f, 2.0f, -2.0f, 3.0f});
+        T y(RAD_F32, {2, 4});
+        REQUIRE_EQ(run("spec_polar", A().t(x).t(y).i("M", 2).i("n", 2)
+                                         .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")
+                                         .d("clip", 100.0)), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        auto xv = [&](int i) { return x.at(i); };   /* x as stored (bf16 rounds its inputs) */
+        const float m0 = std::exp(xv(0)), m1 = 100.0f;
+        CHECK_NEAR(y.at(0), m0 * rd(std::cos(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(1), m1 * rd(std::cos(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(2), m0 * rd(std::sin(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(3), m1 * rd(std::sin(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(4), std::exp(xv(4)) * rd(std::cos(xv(6))), 1e-6f);
+        CHECK_NEAR(y.at(7), std::exp(xv(5)) * rd(std::sin(xv(7))), 1e-5f);
+    }
+}
+
+/* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
+ * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
+ * that row's square alone; a zero envelope gives 0. */
+TEST(istft_ola_divides_the_overlap_add_by_the_rows_window_envelope) {
+    T fr(RAD_F32, {3, 4}); fr.f({1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12});
+    T w(RAD_F32, {4}); w.f({0.5f, 1.0f, 1.0f, 0.0f});
+    T y(RAD_F32, {7});
+    REQUIRE_EQ(run("istft_ola", A().t(fr).t(w).t(y).i("M", 7).i("n_fft", 4).i("hop", 2)
+                                   .i("lead", 1)), RAD_OK);
+    /* t = 1..7: t1 row0[1]; t2 row0[2]+row1[0]; t3 row0[3]+row1[1]; t4 row1[2]+row2[0];
+     * t5 row1[3]+row2[1]; t6 row2[2]; t7 row2[3] (envelope 0). */
+    const float e[7] = { 2.0f / 1.0f, (3 + 5) / 1.25f, (4 + 6) / 1.0f, (7 + 9) / 1.25f,
+                         (8 + 10) / 1.0f, 11.0f / 1.0f, 0.0f };
+    for (int i = 0; i < 7; ++i) CHECK_NEAR(y.at(i), e[i], 1e-6f);
+}
+
 /* rope_rows over DeepSeek-V4's layout: the last rot columns of each head, adjacent pairs, angles
  * from rope_table with YaRN. The rotation is the complex product, the inverse undoes it, the head's
  * other columns and a row with a negative position are untouched, and neox pairs i with i+rot/2. */
@@ -2574,8 +2612,9 @@ TEST(op_vocabulary) {
         /* Fish Audio drama-3's (arch/fishomni): the repetition-aware choice between two draws,
          * and its codec encoder's residual quantiser step. */
         "ras_pick", "vq_encode", "vq_euclidean", "elu",
-        /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept. */
-        "stop_status",
+        /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept, and its
+         * vocoder's ISTFT head. */
+        "stop_status", "spec_polar", "istft_ola",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
@@ -14182,6 +14221,8 @@ std::vector<Geo> geometries() {
                                      .i("rep", 2).s("dtype", "bf16")),
         G("end_status", "M", 2, a.i("M", R).i("end", 5).i("rep", 2)),
         G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
+        G("spec_polar", "M", 2, a.i("M", R).i("n", 9).s("dtype", "bf16").d("clip", 100.0)),
+        G("istft_ola", "M", 2, a.i("M", R).i("n_fft", 16).i("hop", 4).i("lead", 6)),
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),

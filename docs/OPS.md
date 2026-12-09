@@ -257,6 +257,8 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `frame_mix_store` | `M`(range) `n_embd` `L` `stride` `rep`/opt `dtype` | `hid`, `logits`w, `scale`w, `lane`, `frame`, `status`, `dst`:inout |
 | `end_status` | `M`(range) `end` `rep` | `ids`, `lane`, `status`:inout |
 | `stop_status` | `M`(range) `min_frame` `cap` | `logits`, `lane`, `frame`, `pos`, `ended`:inout, `status`:inout |
+| `spec_polar` | `M`(range) `n` `dtype` `clip`:f64 | `x` → `y` |
+| `istft_ola` | `M`(range) `n_fft` `hop` `lead` | `frames`, `w`w → `y` |
 | `ras_pick` | `M`(range) `win` `lo` `hi` `rep`/opt `clear`/opt | `first`, `alt`, `lane`, `hist`:inout → `ids` |
 | `frame_store` | `M`(range) `n_codes` `stride` `rep`/opt `skip`/opt | `codes`, `lane`, `frame`, `status`, `dst`:inout |
 | `resample_nearest` | `M`(range) `n` `dtype` | `x` → `y` |

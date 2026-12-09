@@ -1443,6 +1443,10 @@ std::vector<Case> build_cases() {
     add("end_status", { HI("M", 4), HI("end", 3), HI("rep", 1) });
     add("stop_status", { HI("M", 2), HI("min_frame", 4), HI("cap", 16) });
     add("stop_status", { HI("M", 4), HI("min_frame", 0), HI("cap", 8) });
+    for (const char* dt : { "bf16", "f32" })
+        add("spec_polar", { HI("M", 5), HI("n", 37), HS("dtype", dt), HF("clip", 100.0) });
+    add("istft_ola", { HI("M", 100), HI("n_fft", 32), HI("hop", 8), HI("lead", 12) });
+    add("istft_ola", { HI("M", 24), HI("n_fft", 16), HI("hop", 16), HI("lead", 0) });
     add("ras_pick", { HI("M", 4), HI("win", 16), HI("lo", 1), HI("hi", 9), HI("rep", 1) });
     add("ras_pick", { HI("M", 2), HI("win", 4), HI("lo", 0), HI("hi", 12), HI("rep", 2),
                       HI("clear", 1) });

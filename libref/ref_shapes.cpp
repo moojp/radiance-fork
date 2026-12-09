@@ -3466,6 +3466,22 @@ SHAPE_FN(stop_status) {
     return o.finish("stop_status", operand, out);
 }
 
+/* x [M, 2n] at the dtype, y f32. */
+SHAPE_FN(spec_polar) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, 2 * n }).f32({ M, 2 * n })
+        .finish("spec_polar", operand, out);
+}
+
+/* The rows that cover samples [lead, lead + M), and one more. */
+SHAPE_FN(istft_ola) {
+    const int64_t M = G("M"), nf = G("n_fft"), hop = G("hop"), lead = G("lead");
+    if (M <= 0 || nf <= 0 || hop <= 0 || hop > nf || lead < 0) return RAD_E_UNSUPPORTED;
+    const int64_t R = (lead + M + hop - 1) / hop + 1;
+    return Opd().f32({ R, nf }).f32({ nf }).f32({ M }).finish("istft_ola", operand, out);
+}
+
 SHAPE_FN(ras_pick) {
     const int64_t M = G("M"), rep = GD("rep", 1), W = G("win"), hi = G("hi");
     if (M <= 0 || rep < 1 || W <= 0 || hi <= 0 || M > REF_LANES) return RAD_E_UNSUPPORTED;
