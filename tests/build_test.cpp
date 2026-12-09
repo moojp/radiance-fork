@@ -2826,4 +2826,52 @@ TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
     }
 }
 
+/* On a device backend, an optional op probe (RAD_OP_OPT / decl_op(..., optional=true)) that has
+ * only a non-reference host kernel must still be declined even when it carries weight operands;
+ * otherwise the host-only op strips device availability from shared weights and forces them onto
+ * the mapped tier. On the host backend (no_device_code), the same host kernel resolves cleanly. */
+TEST(optional_op_declines_host_only_match_on_device_backend) {
+    Registry reg;
+    if (load(reg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+
+        /* radtest_base's t_norm_specialised requires n == 4096; t_norm_host accepts any n. */
+        const RadParam p_miss[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                                    RAD_STR("dtype", "bf16") };
+        CHECK_EQ(b.decl_op("t_norm", p_miss, 3, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        REQUIRE(b.program().ops.size() == 2);
+        CHECK(b.program().ops[1].optional_declined);
+        CHECK(b.program().ops[1].weights.empty());
+
+        /* With n == 4096, t_norm_specialised matches on the device domain and resolves. */
+        const RadParam p_hit[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 4096),
+                                   RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p_hit, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+
+    /* Host backend: no GPU code runs, so the optional op resolves against t_norm_host. */
+    Registry hreg;
+    hreg.set_no_device_code(true);
+    if (load(hreg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+    {
+        Builder b(hreg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+        const RadParam p[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                               RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+}
+
 RAD_TEST_MAIN()

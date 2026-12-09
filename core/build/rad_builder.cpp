@@ -907,13 +907,13 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
     if (optional && resolved && !ref_ && !reg_.no_device_code()) {
+        /* On a device backend, an optional fusion probe (RAD_OP_OPT) must resolve to a real
+         * device kernel on every band; falling back to a host-only kernel would pull its shared
+         * weights onto the host/mapped tier (breaking widened/relaid weights and device ops). */
         for (const Band& b : oi.bands) {
             const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
                                   !b.dom[RAD_DOMAIN_DEVICE].row->reference;
-            if (dev_real) continue;
-            const bool host_real = b.dom[RAD_DOMAIN_HOST] && b.dom[RAD_DOMAIN_HOST].row &&
-                                   !b.dom[RAD_DOMAIN_HOST].row->reference;
-            if (!host_real || oi.weights.empty()) { resolved = false; break; }
+            if (!dev_real) { resolved = false; break; }
         }
     }
     if (optional && !resolved) {
