@@ -310,6 +310,14 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
         if (out->arch == "qwen4moe") out->arch = "qwen4exp";
+        /* Ming-3.0-tts (BailingMM's dense form): `dense` names only its talker's kind, a Qwen2.5
+         * language model; the flow head's config marks the speech generator around it. */
+        if (out->arch == "dense") {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "BailingMMNativeForConditionalGeneration") == 0 &&
+                gs("ditar_config.depth"))
+                out->arch = "ming3tts";
+        }
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -2202,6 +2210,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(regroup_inkling_static_w());
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
+    if (meta_.arch == "ming3tts") RAD_TRY(ming3tts_tables());
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
@@ -5548,6 +5557,153 @@ int Checkpoint::qwen4exp_layouts() {
             v = std::log(-v);
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
+    }
+    return RAD_OK;
+}
+
+/* Ming-3.0-tts (checkpoint.h). Every value is what the reference computes, rounding included:
+ *
+ *   ming.rope      [4096, 64]  the Qwen2 stacks' (talker, AudioVAE encoder and decoder; head_dim 64,
+ *                              theta 1e6): inv_freq bf16, angle f32(inv * p), cos | sin each rounded
+ *                              to bf16 (transformers' Qwen2RotaryEmbedding after `.to(bf16)`)
+ *   ming.dit_rope  [3, 64]     the flow head's and aggregator's (x_transformers, base 1e4): inv_freq
+ *                              bf16, angle bf16(inv * p), cos | sin rounded to bf16
+ *   ming.dt        [10]        each step's bf16(t[k + 1] - t[k]) over the ten-step EPSS schedule with
+ *                              sway (coefficient -1), every operation in bf16
+ *   ming.tfreq     [10, 256]   the timestep embedder's sinusoid at each step's t: [sin | cos] of
+ *                              f32(bf16(1000 t) * exp(-i ln(1e4) / 127)), rounded to bf16
+ *   ming.tok_zero  [V] i32     ids, the speaker slot's <|vision_pad|> (151654) mapped to -1: a zero row
+ *   ming.tok_spk   [V] i32     -1 everywhere but the speaker slot (0): the row its embedding goes to
+ *   ming.istft     [3528, 3530] the ISTFT head's inverse real DFT (n_fft 3528, torch's `backward`
+ *                              norm) with the bf16 Hann window folded in: frame = [m cos | m sin] B^T
+ *
+ * The schedule's eleven bf16 values were checked against the reference sampler (CFM.sample). */
+int Checkpoint::ming3tts_tables() {
+    auto bf = [](float v) -> float {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+        float r;
+        std::memcpy(&r, &u, 4);
+        return r;
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float>&& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_F32;
+        s.shape = std::move(shape);
+        s.owned = std::move(v);
+        s.data = s.owned.data();
+        s.bytes = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    auto add_i32 = [&](const std::string& name, const std::vector<int32_t>& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_I32;
+        s.shape = { (int64_t)v.size() };
+        s.owned_raw.resize(v.size() * 4);
+        std::memcpy(s.owned_raw.data(), v.data(), v.size() * 4);
+        s.data = s.owned_raw.data();
+        s.bytes = (int64_t)s.owned_raw.size();
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    /* Qwen2's rotary: inv_freq = 1 / 1e6^(2i / 64) in f32, then bf16. */
+    {
+        const int64_t P = 4096, half = 32;
+        std::vector<float> t((size_t)(P * 2 * half));
+        float inv[32];
+        for (int i = 0; i < half; ++i)
+            inv[i] = bf(1.0f / (float)std::pow(1000000.0, (double)(2 * i) / 64.0));
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const float a = inv[i] * (float)p;
+                t[(size_t)(p * 2 * half + i)] = bf((float)std::cos((double)a));
+                t[(size_t)(p * 2 * half + half + i)] = bf((float)std::sin((double)a));
+            }
+        add_f32("ming.rope", { P, 2 * half }, std::move(t));
+    }
+    /* x_transformers' rotary at the flow head's three positions (the aggregator uses two). */
+    {
+        const int64_t P = 3, half = 32;
+        std::vector<float> t((size_t)(P * 2 * half));
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const float inv = bf((float)(1.0 / std::pow(10000.0, (double)(2 * i) / 64.0)));
+                const float a = bf(inv * (float)p);
+                t[(size_t)(p * 2 * half + i)] = bf((float)std::cos((double)a));
+                t[(size_t)(p * 2 * half + half + i)] = bf((float)std::sin((double)a));
+            }
+        add_f32("ming.dit_rope", { P, 2 * half }, std::move(t));
+    }
+    /* The schedule (bf16 throughout) and each step's sinusoid. */
+    static const float kSched[11] = { 0.0f, 0.00390625f, 0.01953125f, 0.04296875f, 0.07421875f,
+                                      0.16796875f, 0.29296875f, 0.4453125f, 0.6171875f,
+                                      0.8046875f, 1.0f };
+    {
+        std::vector<float> s(10);
+        for (int k = 0; k < 10; ++k) s[(size_t)k] = bf(kSched[k + 1] - kSched[k]);
+        add_f32("ming.dt", { 10 }, std::move(s));
+        const int half = 128;
+        const float step = (float)(std::log(10000.0) / (half - 1));
+        std::vector<float> f(10 * 2 * half);
+        for (int k = 0; k < 10; ++k) {
+            const float st = bf(1000.0f * kSched[k]);
+            for (int i = 0; i < half; ++i) {
+                const float e = (float)std::exp((double)((float)i * -step));
+                const float a = st * e;
+                f[(size_t)(k * 2 * half + i)] = bf((float)std::sin((double)a));
+                f[(size_t)(k * 2 * half + half + i)] = bf((float)std::cos((double)a));
+            }
+        }
+        add_f32("ming.tfreq", { 10, 2 * half }, std::move(f));
+    }
+    /* The speaker slot's token maps. */
+    {
+        const SrcTensor* emb = find("model.model.embed_tokens.weight");
+        constexpr int32_t kPad = 151654;
+        if (!emb || emb->shape.size() != 2 || emb->shape[0] <= kPad) {
+            RAD_ERR("ming3tts: model.model.embed_tokens.weight is missing or narrower than %d rows",
+                    kPad + 1);
+            return RAD_E_FORMAT;
+        }
+        const int64_t V = emb->shape[0];
+        std::vector<int32_t> z((size_t)V), sp((size_t)V, -1);
+        for (int64_t i = 0; i < V; ++i) z[(size_t)i] = (int32_t)i;
+        z[kPad] = -1;
+        sp[kPad] = 0;
+        add_i32("ming.tok_zero", z);
+        add_i32("ming.tok_spk", sp);
+    }
+    /* The ISTFT head: B[n, k] = w[n] c_k cos(2 pi k n / N) / N for the first N/2 + 1 columns and
+     * -w[n] c_k sin(2 pi k n / N) / N for the next, c_k 1 at DC and Nyquist and 2 between (irfft
+     * ignores those two bins' imaginary parts, so their sine columns are 0). */
+    {
+        const SrcTensor* wt = find("audio.decoder.head.istft.window");
+        constexpr int64_t N = 3528, K = N / 2 + 1;
+        if (!wt || wt->numel() != N) {
+            RAD_ERR("ming3tts: audio.decoder.head.istft.window is missing or not %lld wide",
+                    (long long)N);
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> w((size_t)N);
+        RAD_TRY(piece_f32(*wt, 0, N, w.data()));
+        std::vector<float> B((size_t)(N * 2 * K));
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t k = 0; k < K; ++k) {
+                const double ck = (k == 0 || k == N / 2) ? 1.0 : 2.0;
+                const double a = 2.0 * M_PI * (double)((k * n) % N) / (double)N;
+                const double s = (double)w[(size_t)n] * ck / (double)N;
+                B[(size_t)(n * 2 * K + k)] = (float)(s * std::cos(a));
+                B[(size_t)(n * 2 * K + K + k)] = (k == 0 || k == N / 2) ? 0.0f
+                                                                        : (float)(-s * std::sin(a));
+            }
+        add_f32("ming.istft", { N, 2 * K }, std::move(B));
     }
     return RAD_OK;
 }
