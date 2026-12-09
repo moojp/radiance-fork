@@ -1353,10 +1353,12 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
-#if MAX_ROWS > 64
-    else if (nw > 4)  R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
-#endif
-    else              R4D_WIN_LAUNCH(4);
+    else if constexpr (MAX_ROWS > 64) {
+        if (nw > 4) R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
+        else        R4D_WIN_LAUNCH(4);
+    } else {
+        R4D_WIN_LAUNCH(4);
+    }
 #undef R4D_WIN_LAUNCH
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return -100 - (int)e;
