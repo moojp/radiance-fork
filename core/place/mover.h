@@ -498,6 +498,10 @@ public:
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
      * waits on; gate the two rather than add a queue. */
     RadStream transfer_stream() const { return mover_; }
+    /* The prefill stager's stream: its own when the mover shares the compute stream (DMA mover),
+     * so a layer's bulk stage copy (rad_memcpy_list_async, whose barriers hold the stream it is
+     * issued on until the copy lands) runs ahead of compute instead of stalling it. */
+    RadStream stage_stream() const { return stage_strm_ ? stage_strm_ : mover_; }
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the
@@ -851,6 +855,7 @@ private:
     bool           owns_memory_ = false;
 
     RadStream mover_ = nullptr;
+    RadStream stage_strm_ = nullptr;   /* the dedicated stream kept for prefill staging (DMA mover) */
     RadStream compute_ = nullptr;
     bool      mover_shared_ = false;   /* mover_ is compute_ (DMA mover shares compute stream) */
     /* Copies out of pinned host memory and swap copies go to the card's prefetch DMA queue

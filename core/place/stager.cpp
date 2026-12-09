@@ -112,7 +112,7 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     }
     /* An empty list makes the backend open the card's DMA queue now, at bring-up, rather than in
      * the first long prompt's first step. */
-    return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
+    return rad_memcpy_list_async(nullptr, 0, 0, mover_->stage_stream());
 }
 
 /* Arms only for a trunk pass whose level has a ring and with at least min_rows tokens (see
@@ -160,7 +160,7 @@ void PrefillStager::retire(Place& p) {
 int PrefillStager::recycle_front() {
     const int32_t i = ring_order_.front();
     Place& p = place_[i];
-    if (p.free_rec) RAD_TRY(rad_event_wait(mover_->transfer_stream(), p.free));
+    if (p.free_rec) RAD_TRY(rad_event_wait(mover_->stage_stream(), p.free));
     p.li = -1;
     p.free_rec = p.read = p.retired = false;
     ring_order_.pop_front();
@@ -175,7 +175,7 @@ int PrefillStager::recycle_front() {
  * the first copy into the new place waits for the compute work already queued, which used it. */
 int PrefillStager::rebase(RadStream s) {
     rebase_ = false;
-    const RadStream t = mover_->transfer_stream();
+    const RadStream t = mover_->stage_stream();
     RAD_TRY(rad_event_record(moved_t_, t));
     RAD_TRY(rad_event_wait(s, moved_t_));
     RAD_TRY(rad_event_record(moved_c_, s));
@@ -233,7 +233,7 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     if (i < 0) return RAD_OK;
     Place& p = place_[i];
     p.li = li;
-    if (gate) RAD_TRY(rad_event_wait(mover_->transfer_stream(), gate));
+    if (gate) RAD_TRY(rad_event_wait(mover_->stage_stream(), gate));
     /* A wrapping place continues at the region's start. */
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },

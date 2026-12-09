@@ -120,6 +120,12 @@ Mover::~Mover() {
                   rad_dev_last_error());
         if (!mover_shared_) rad_stream_destroy(mover_);
     }
+    if (stage_strm_) {
+        if (rad_stream_sync(stage_strm_) < 0)
+            fatal("mover: refusing to free its memory after its stage copies did not drain (%s)",
+                  rad_dev_last_error());
+        rad_stream_destroy(stage_strm_);
+    }
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
@@ -522,7 +528,10 @@ int Mover::bind_compute_stream(RadStream s, int device) {
         if (mover_ != s) {
             if (mover_) {
                 RAD_TRY(rad_stream_sync(mover_));
-                rad_stream_destroy(mover_);
+                /* Prefill staging keeps this stream: its list copies hold their stream until
+                 * they land, so on the compute stream they would serialise with the layers. */
+                if (!stage_strm_) stage_strm_ = mover_;
+                else rad_stream_destroy(mover_);
             }
             mover_ = s;
             mover_shared_ = true;
@@ -837,7 +846,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         ++taken;
     }
     if (taken == 0) return RAD_OK;
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    const RadStream st = stage_stream();
+    if (after) RAD_TRY(rad_event_wait(st, after));
     stage_segs_.clear();
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
@@ -851,8 +861,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
     RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
-                                  mover_));
-    RAD_TRY(rad_event_record(done, mover_));
+                                  st));
+    RAD_TRY(rad_event_record(done, st));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
         const MoveUnit& mu = plan_->units[(size_t)p.u];
@@ -2580,8 +2590,11 @@ int Mover::detach_compute() {
     int rc = dma_wait_on_stream();
     if (mover_)
         if (const int sr = rad_stream_sync(mover_); rc >= 0) rc = sr;
+    if (stage_strm_)
+        if (const int sr = rad_stream_sync(stage_strm_); rc >= 0) rc = sr;
     if (mover_shared_) {
-        mover_ = nullptr;
+        mover_ = stage_strm_;   /* back to the dedicated stream (null if there was none) */
+        stage_strm_ = nullptr;
         mover_shared_ = false;
     }
     mover_dma_ = false;
