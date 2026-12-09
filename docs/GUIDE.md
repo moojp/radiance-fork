@@ -109,7 +109,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `gpu-headroom-mib` | `96` | VRAM left free per card (mutually exclusive with `gpu-memory-mib`) |
 | `gpu-memory-mib` | auto | Fixed VRAM budget per card |
 | `host-mib` / `host-headroom-mib` | auto / `4096` | Pinned host RAM cap or reserve left for OS |
-| `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
+| `disk-tier` | none | Shared directory for disk-backed tiers (parked models, mmap host KV prefix cache, disk checkpoints) |
+| `disk-tier-use` | `models` (when `disk-tier` is set) | Which tiers use `disk-tier`: `none`, `all`, or comma-list of `models`, `kv`, `checkpoints` (models may override `kv`/`checkpoints` per model) |
 | `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
 | `pinned-numa-node` | nearest card | NUMA node preference for pinned host pools |
 
@@ -142,9 +143,9 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
-| `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
-| `disk-tier-use` | inherited | Per-model override of `memory.disk-tier-use` (`none`, `all`, or comma-list of `models`, `checkpoints`) |
-| `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
+| `prefix-cache-mib` | auto | Host budget for evicted prefix-cache blocks & checkpoints |
+| `disk-tier-use` | inherited | Per-model override of `memory.disk-tier-use` (`none`, `all`, or comma-list of `kv`, `checkpoints`, `models`) |
+| `prefix-cache-save` | off | `FILE` writes the host tier and snapshots on SIGTERM/unload and loads once at start; `auto` uses zero-copy in-place persistence (`.kv`/`.ckpt`/`.idx`) for `mmap` KV + disk checkpoints |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `buffered` (`disk-tier-use`) or `direct` (`checkpoint-dir`) | Legacy alias for `disk-tier` + `disk-tier-use: checkpoints`; `checkpoint-io` overrides `buffered` (page cache) vs `direct` (`O_DIRECT`) |
 | `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for disk checkpoints; raise to prevent dropped checkpoints under fast prefill or concurrent requests |

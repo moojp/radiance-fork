@@ -124,9 +124,17 @@ struct Engine::Rank {
 struct TierPump {
     std::vector<TierJob> copy;
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
+    HostArena::WbBatch   wb_batch;   /* mmap mode: active write-back bounce ring slice */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+    /* mmap mode: non-blocking pre-staged restore filled outside sched_.hold() before step(). */
+    std::unordered_map<BlockHash, std::pair<int32_t, int32_t>, BlockHashHash> pre_staged;
+    uint64_t             pre_staged_req_id = 0;
+    bool                 pre_staged_dirty = false;
 };
+
+/* Whether --prefix-cache-save selects zero-copy in-place restart persistence. */
+inline bool is_inplace_save_mode(const std::string& s) { return s == "auto"; }
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step
  * loop dumps after a trunk step, and each drafter after its own passes, since a drafter's buffers

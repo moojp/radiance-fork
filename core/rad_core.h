@@ -1279,11 +1279,11 @@ struct Config {
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
     /* --disk-tier DIR (and fleet memory.disk-tier): shared directory for disk-backed tiers
-     * (parked models in fleet mode, disk linear-state checkpoints). */
+     * (parked models in fleet mode, mmap host KV prefix cache, disk linear-state checkpoints). */
     std::string disk_tier;
-    /* --disk-tier-use none|all|LIST (comma-separated subset of models,checkpoints): selects
+    /* --disk-tier-use none|all|LIST (comma-separated subset of models,kv,checkpoints): selects
      * which tiers use `disk_tier`. Setting `--disk-tier` (CLI) or `memory.disk-tier` (fleet YAML)
-     * without `--disk-tier-use` defaults 1:1 to `models` (parked fleet models only, checkpoints
+     * without `--disk-tier-use` defaults 1:1 to `models` (parked fleet models only, kv/checkpoints
      * off) with a startup warning, preserving v2.7.0 behavior; empty means unset (`none`). */
     std::string disk_tier_use;
 
@@ -1696,10 +1696,16 @@ namespace rad {
 int  config_parse(int argc, char** argv, Config* c);
 void config_usage(const char* argv0);
 /* Parse a --disk-tier-use specification: "none", "all", or a comma-separated list of
- * "models", "checkpoints" (empty string parses as all-false). Returns false and sets `*err` on an
- * invalid token. */
-bool parse_disk_tier_use(const std::string& spec, bool* models = nullptr,
+ * "models", "kv", "checkpoints" (empty string parses as all-false). Returns false and sets
+ * `*err` on an invalid token. */
+bool parse_disk_tier_use(const std::string& spec, bool* models = nullptr, bool* kv = nullptr,
                          bool* checkpoints = nullptr, std::string* err = nullptr);
+/* Resolve whether the prefix-cache host tier uses sparse mmap backing, and if so into which
+ * directory. Honors `--disk-tier` + `--disk-tier-use kv`. Returns true for mmap backing
+ * (setting `*dir`), false for pinned host RAM. On invalid configuration (e.g. `kv` with no
+ * directory), returns false and sets `*err`. */
+bool resolve_prefix_cache_mmap(const Config& c, std::string* dir = nullptr,
+                               std::string* err = nullptr);
 /* Resolve whether linear-state checkpoints are disk-backed, and if so into which directory.
  * Honors `--disk-tier` + `--disk-tier-use checkpoints` and the legacy `--checkpoint-dir` alias.
  * Returns true for disk backing (setting `*dir`), false for pinned host RAM. On invalid
@@ -1707,8 +1713,8 @@ bool parse_disk_tier_use(const std::string& spec, bool* models = nullptr,
 bool resolve_checkpoint_dir(const Config& c, std::string* dir = nullptr,
                             std::string* err = nullptr);
 /* Resolve whether disk checkpoints use buffered (page-cache) I/O. Explicit `--checkpoint-io`
- * always wins; otherwise `--disk-tier-use checkpoints` defaults to buffered (pageable RAM) while
- * legacy `--checkpoint-dir` keeps O_DIRECT for backwards compatibility. */
+ * always wins; otherwise `--disk-tier-use checkpoints` defaults to buffered (pageable RAM,
+ * matching mmap KV) while legacy `--checkpoint-dir` keeps O_DIRECT for backwards compatibility. */
 bool resolve_checkpoint_buffered(const Config& c);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a

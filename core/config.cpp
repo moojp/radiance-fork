@@ -887,30 +887,40 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
-        opt_str("--prefix-cache-save", "FILE",
-                "keep the prefix cache across a graceful restart: on SIGTERM\n"
-                "                                    or an unload, write the host tier and the checkpoint slots\n"
-                "                                    to FILE; at start, load it if the model, build and KV\n"
-                "                                    layout match, then delete it. Nothing is written while\n"
-                "                                    serving. Needs --prefix-cache-mib",
-                &Config::prefix_cache_save, "off"),
+        opt_custom("--prefix-cache-save", "FILE",
+                "keep the prefix cache across a graceful restart: FILE writes\n"
+                "                                    the host tier and snapshots on SIGTERM/unload and loads\n"
+                "                                    once at start; `auto` uses zero-copy in-place persistence\n"
+                "                                    (.kv/.ckpt/.idx) for mmap KV + disk checkpoints; `off`\n"
+                "                                    disables persistence. Needs --prefix-cache-mib",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!v || !*v || !std::strcmp(v, "off")) {
+                        c->prefix_cache_save.clear();
+                    } else {
+                        c->prefix_cache_save = v;
+                    }
+                    return true;
+                },
+                [](const Config& c) { return or_none(c.prefix_cache_save, "off"); }),
         opt_str("--disk-tier", "DIR",
                 "shared directory for disk-backed tiers (parked models in fleet\n"
-                "                                    mode, disk linear-state checkpoints). Select which\n"
-                "                                    tiers use it with --disk-tier-use (in fleet YAML:\n"
-                "                                    memory.disk-tier)",
+                "                                    mode, mmap host KV prefix cache, disk linear-state\n"
+                "                                    checkpoints). Select which tiers use it with\n"
+                "                                    --disk-tier-use (in fleet YAML: memory.disk-tier)",
                 &Config::disk_tier, "(none)"),
         opt_custom("--disk-tier-use", "LIST",
                 "which tiers spill to --disk-tier: models (default when\n"
                 "                                    --disk-tier is set), none (default when unset),\n"
-                "                                    all, or a comma-separated list of models,\n"
-                "                                    checkpoints. `checkpoints` backs linear-state\n"
+                "                                    all, or a comma-separated list of models, kv,\n"
+                "                                    checkpoints. `kv` backs --prefix-cache-mib with a\n"
+                "                                    sparse MAP_SHARED mmap file behind a <=256 MiB pinned\n"
+                "                                    DMA bounce ring; `checkpoints` backs linear-state\n"
                 "                                    checkpoints on disk; `models` enables disk spilling\n"
                 "                                    for parked fleet models",
                 [](const char* a, const char* v, Config* c, ParseCtx*) {
                     std::string err;
                     const std::string s(v ? v : "");
-                    if (!parse_disk_tier_use(s, nullptr, nullptr, &err)) {
+                    if (!parse_disk_tier_use(s, nullptr, nullptr, nullptr, &err)) {
                         RAD_ERR("%s: %s", a, err.c_str());
                         return false;
                     }
@@ -1796,8 +1806,9 @@ bool diagnose_removed_flag(const std::string& a) {
         return true;
     }
     if (a == "--prefix-cache-dir" || a == "--prefix-cache-disk-mib") {
-        RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
-                "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+        RAD_ERR("%s was removed: use --prefix-cache-mib with --disk-tier DIR --disk-tier-use kv "
+                "(or memory.disk-tier in fleet YAML), and --prefix-cache-ttl says how long",
+                a.c_str());
         return true;
     }
     return false;
@@ -2143,7 +2154,18 @@ int config_parse(int argc, char** argv, Config* c) {
         c->disk_tier_use = "models";
         RAD_WARN("--disk-tier is set without --disk-tier-use; defaulting to 'models' "
                  "(parked fleet models only). Pass --disk-tier-use all (or "
-                 "models,checkpoints) to enable disk checkpoints");
+                 "models,kv,checkpoints) to enable disk KV/checkpoints");
+    }
+
+    {
+        bool use_kv = false;
+        if (parse_disk_tier_use(c->disk_tier_use, nullptr, &use_kv, nullptr) && use_kv &&
+            (!c->prefix_cache || c->prefix_cache_mib <= 0)) {
+            RAD_WARN("--disk-tier-use enables 'kv', but %s; the mmap KV tier is inactive until "
+                     "--prefix-cache-mib N is set",
+                     !c->prefix_cache ? "prefix caching is disabled (--no-prefix-cache)"
+                                      : "--prefix-cache-mib is 0");
+        }
     }
 
     if (c->given.count("--checkpoint-dir")) {
@@ -2153,18 +2175,20 @@ int config_parse(int argc, char** argv, Config* c) {
     return RAD_OK;
 }
 
-bool parse_disk_tier_use(const std::string& spec, bool* models,
+bool parse_disk_tier_use(const std::string& spec, bool* models, bool* kv,
                          bool* checkpoints, std::string* err) {
     if (models) *models = false;
+    if (kv) *kv = false;
     if (checkpoints) *checkpoints = false;
     if (err) err->clear();
     if (spec.empty() || spec == "none") return true;
     if (spec == "all") {
         if (models) *models = true;
+        if (kv) *kv = true;
         if (checkpoints) *checkpoints = true;
         return true;
     }
-    bool m = false, ck = false;
+    bool m = false, k = false, ck = false;
     size_t pos = 0;
     while (pos <= spec.size()) {
         const size_t comma = spec.find(',', pos);
@@ -2172,11 +2196,13 @@ bool parse_disk_tier_use(const std::string& spec, bool* models,
                                                            : spec.substr(pos, comma - pos);
         if (tok == "models") {
             m = true;
+        } else if (tok == "kv") {
+            k = true;
         } else if (tok == "checkpoints") {
             ck = true;
         } else {
             if (err) {
-                *err = "expected none, all, or a comma-separated list of models, checkpoints "
+                *err = "expected none, all, or a comma-separated list of models, kv, checkpoints "
                        "(got '" + spec + "')";
             }
             return false;
@@ -2185,7 +2211,27 @@ bool parse_disk_tier_use(const std::string& spec, bool* models,
         pos = comma + 1;
     }
     if (models) *models = m;
+    if (kv) *kv = k;
     if (checkpoints) *checkpoints = ck;
+    return true;
+}
+
+bool resolve_prefix_cache_mmap(const Config& c, std::string* dir, std::string* err) {
+    if (dir) dir->clear();
+    if (err) err->clear();
+    bool use_kv = false;
+    std::string parse_err;
+    if (!parse_disk_tier_use(c.disk_tier_use, nullptr, &use_kv, nullptr, &parse_err)) {
+        if (err) *err = "--disk-tier-use: " + parse_err;
+        return false;
+    }
+    if (!use_kv) return false;
+    if (c.disk_tier.empty()) {
+        if (err)
+            *err = "--disk-tier-use kv requires --disk-tier DIR (or memory.disk-tier in fleet YAML)";
+        return false;
+    }
+    if (dir) *dir = c.disk_tier;
     return true;
 }
 
@@ -2198,7 +2244,7 @@ bool resolve_checkpoint_dir(const Config& c, std::string* dir, std::string* err)
     }
     bool use_ckpt = false;
     std::string parse_err;
-    if (!parse_disk_tier_use(c.disk_tier_use, nullptr, &use_ckpt, &parse_err)) {
+    if (!parse_disk_tier_use(c.disk_tier_use, nullptr, nullptr, &use_ckpt, &parse_err)) {
         if (err) *err = "--disk-tier-use: " + parse_err;
         return false;
     }

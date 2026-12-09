@@ -3624,6 +3624,26 @@ bool Scheduler::encode_due() const {
     return true;
 }
 
+bool Scheduler::peek_waiting_for_restore(uint64_t cached_id, uint64_t* req_id,
+                                         std::vector<int32_t>* prompt, bool* use_cvec) const {
+    if (req_id) *req_id = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!cfg_.prefix_cache || waiting_.empty()) return false;
+    for (int32_t idx : waiting_) {
+        if (idx < 0 || (size_t)idx >= reqs_.size() || !reqs_[(size_t)idx]) continue;
+        const SchedReq& s = *reqs_[(size_t)idx];
+        if (!s.req) continue;
+        const Request& r = *s.req;
+        if (r.n_computed != 0 || r.media || r.parcel_in || r.prompt.empty()) continue;
+        if (req_id) *req_id = r.id;
+        if (cached_id != 0 && r.id == cached_id) return true;
+        if (prompt) *prompt = r.prompt;
+        if (use_cvec) *use_cvec = r.sp.use_control_vector;
+        return true;
+    }
+    return false;
+}
+
 /* A pass of the encoder can run for seconds with no step, so no step publishes while it runs.
  * Its start and end are published here instead, and the observers' copy carries the start
  * (SchedMetrics::encode_started_ns): a reader adds the time since, and the encoder reads busy

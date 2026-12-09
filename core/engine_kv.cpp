@@ -110,8 +110,7 @@ int Engine::configure_kv() {
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
-        const int64_t MiB = (int64_t)1 << 20;
-        int64_t still = cfg_.prefix_cache_mib * MiB;
+        int64_t still = prefix_cache_pinned_bytes();
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
@@ -214,13 +213,84 @@ int Engine::configure_kv() {
         const bool sized_auto = cfg_.checkpoint_slots < 0;
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
-        if (slot > 0 && n > 0 && cfg_.prefix_cache) {
-            std::string ckpt_dir, ckpt_err;
-            const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir, &ckpt_err);
-            if (!ckpt_err.empty()) {
-                RAD_ERR("checkpoint slots: %s", ckpt_err.c_str());
-                return RAD_E_INVAL;
+
+        /* Configure prefix caches first so entry_groups(), block_size(), and slot_layout() are
+         * known before opening coupled persistent .kv / .ckpt / .idx files. */
+        for (auto& r : ranks_) {
+            LogRank lr(r->index);
+            RAD_TRY(r->prefix.configure(cfg_, &r->kv, geo_.checkpoint_interval));
+        }
+
+        std::string ckpt_dir, ckpt_err;
+        const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir, &ckpt_err);
+        if (!ckpt_err.empty()) {
+            RAD_ERR("checkpoint slots: %s", ckpt_err.c_str());
+            return RAD_E_INVAL;
+        }
+
+        /* Prepare zero-copy in-place restart persistence (--prefix-cache-save auto) when mmap KV
+         * is active. Couples .kv and disk .ckpt under a single flocked .idx file. */
+        inplace_cache_.close();
+        if (is_inplace_save_mode(cfg_.prefix_cache_save)) {
+            if (!cfg_.prefix_cache || cfg_.prefix_cache_mib <= 0) {
+                RAD_WARN("prefix cache: --prefix-cache-save %s is disabled because %s",
+                         cfg_.prefix_cache_save.c_str(),
+                         !cfg_.prefix_cache ? "prefix caching is disabled (--no-prefix-cache)"
+                                            : "--prefix-cache-mib is 0");
+            } else {
+                std::string mmap_dir, mmap_err;
+                const bool use_mmap = resolve_prefix_cache_mmap(cfg_, &mmap_dir, &mmap_err);
+                if (!mmap_err.empty()) {
+                    RAD_ERR("kv tiers: %s", mmap_err.c_str());
+                    return RAD_E_INVAL;
+                }
+                RadDeviceProps ip_props{};
+                rad_dev_props(ranks_[0]->device, &ip_props);
+                if (!use_mmap || ip_props.unified) {
+                    RAD_WARN("prefix cache: --prefix-cache-save %s requires mmap-backed KV "
+                             "(--disk-tier DIR --disk-tier-use kv); disabled",
+                             cfg_.prefix_cache_save.c_str());
+                } else {
+                    if (slot > 0 && n > 0 && !disk_ckpt) {
+                        RAD_WARN("prefix cache: --prefix-cache-save %s is active with mmap KV, "
+                                 "but %s checkpoints are in pinned host RAM and will NOT be "
+                                 "persisted across restarts; add 'checkpoints' to --disk-tier-use "
+                                 "for hybrid model restart persistence",
+                                 cfg_.prefix_cache_save.c_str(), what);
+                    }
+                    const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+                    std::vector<const KVManager*> rank_kv;
+                    for (auto& r : ranks_) rank_kv.push_back(&r->kv);
+                    TierExec::SlotLayout ip_layout;
+                    RAD_TRY(TierExec::slot_layout(rank_kv, cg, &ip_layout));
+                    const std::string id = prefix_file_identity();
+                    if (!cg.empty() && ip_layout.slot_bytes > 0 && !id.empty()) {
+                        PrefixCache::InPlace::Spec sp;
+                        sp.kv_dir         = mmap_dir;
+                        sp.ckpt_dir       = disk_ckpt ? ckpt_dir : mmap_dir;
+                        sp.identity       = id;
+                        sp.kv_slot_bytes  = ip_layout.slot_bytes;
+                        sp.kv_cap_slots   = (cfg_.prefix_cache_mib << 20) / ip_layout.slot_bytes;
+                        sp.block_size     = ranks_[0]->prefix.block_size();
+                        sp.want_ckpt       = slot > 0 && n > 0 && disk_ckpt;
+                        sp.ckpt_slot_bytes = sp.want_ckpt ? slot : 0;
+                        sp.ckpt_stride     = sp.want_ckpt ? align_up(slot, DirectFile::alignment()) : 0;
+                        sp.ckpt_cap_slots  = sp.want_ckpt ? n : 0;
+                        const int prc = inplace_cache_.prepare(sp);
+                        if (prc == RAD_E_FULL) {
+                            RAD_WARN("prefix cache: in-place cache in %s is locked by another process; "
+                                     "falling back to ephemeral files", mmap_dir.c_str());
+                        } else if (prc == RAD_OK && !inplace_cache_.preserve_existing()) {
+                            RAD_INFO("prefix cache: in-place cache starting cold (%s) (%s)",
+                                     inplace_cache_.cold_reason().c_str(),
+                                     inplace_cache_.idx_path().c_str());
+                        }
+                    }
+                }
             }
+        }
+
+        if (slot > 0 && n > 0 && cfg_.prefix_cache) {
             if (disk_ckpt) {
                 const int stage_slots = (int)cfg_.checkpoint_staging_slots;
                 const int64_t stride = align_up(slot, DirectFile::alignment());
@@ -243,8 +313,21 @@ int Engine::configure_kv() {
                 if (!lockable_room(stage_bytes, 0, marg, false, &why))
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
                 const bool force_buffered = resolve_checkpoint_buffered(cfg_);
-                const int drc = ck_store_.open_disk(ckpt_dir.c_str(), slot, n, stage_slots,
-                                                    /*allow_buffered=*/true, force_buffered);
+                int drc = RAD_OK;
+                if (inplace_cache_.active() && !inplace_cache_.ckpt_path().empty()) {
+                    drc = ck_store_.open_disk_persistent(
+                        inplace_cache_.ckpt_path().c_str(), inplace_cache_.preserve_existing(),
+                        slot, n, stage_slots, /*allow_buffered=*/true, force_buffered);
+                    if (drc != RAD_OK && inplace_cache_.preserve_existing()) {
+                        inplace_cache_.clear_staged();
+                        drc = ck_store_.open_disk_persistent(
+                            inplace_cache_.ckpt_path().c_str(), /*preserve_existing=*/false,
+                            slot, n, stage_slots, /*allow_buffered=*/true, force_buffered);
+                    }
+                } else {
+                    drc = ck_store_.open_disk(ckpt_dir.c_str(), slot, n, stage_slots,
+                                              /*allow_buffered=*/true, force_buffered);
+                }
                 if (drc != RAD_OK)
                     return refuse_disk(std::string("could not open disk checkpoint store: ") +
                                        rad_strerror(drc), drc);
@@ -298,10 +381,6 @@ int Engine::configure_kv() {
         for (auto& r : ranks_)
             r->kv.set_checkpoint_store(&ck_store_, shard_off[(size_t)(&r - &ranks_[0])]);
     }
-    for (auto& r : ranks_) {
-        LogRank lr(r->index);
-        RAD_TRY(r->prefix.configure(cfg_, &r->kv, geo_.checkpoint_interval));
-    }
 
     /* ---------------- the idle session tiers (spec §7.3) ---------------- */
     /* After the prefix cache, since the tiers are sized in cache entries and only the configured
@@ -345,9 +424,66 @@ int Engine::configure_kv() {
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
 
+            const TierExec::Sizes tz = TierExec::sizes(
+                entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
+                ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
+            const int64_t tier_max_copy = std::min<int64_t>(
+                tz.max_copy, TierExec::kBatchesPerCopy * (int64_t)tz.max_batch);
+
+            if (tc.host_cap_bytes > 0) {
+                std::string mmap_dir, mmap_err;
+                const bool use_mmap = resolve_prefix_cache_mmap(cfg_, &mmap_dir, &mmap_err);
+                if (!mmap_err.empty()) {
+                    RAD_ERR("kv tiers: %s", mmap_err.c_str());
+                    return RAD_E_INVAL;
+                }
+                if (use_mmap) {
+                    struct statvfs stv{};
+                    if (::statvfs(mmap_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
+                        const uint64_t avail =
+                            (uint64_t)stv.f_bavail > UINT64_MAX / (uint64_t)stv.f_frsize
+                                ? UINT64_MAX
+                                : (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
+                        if ((uint64_t)tc.host_cap_bytes > avail) {
+                            RAD_WARN("kv tiers: --prefix-cache-mib %lld (%s) exceeds free disk "
+                                     "space in %s (%s); cold spill may fail if the cache fills",
+                                     (long long)cfg_.prefix_cache_mib,
+                                     humanb(tc.host_cap_bytes).c_str(), mmap_dir.c_str(),
+                                     humanb((int64_t)std::min<uint64_t>(avail, (uint64_t)INT64_MAX)).c_str());
+                        }
+                    }
+                    const int64_t wb_cap_by_bytes = std::max<int64_t>(
+                        tier_max_copy, HostArena::kDefaultMaxWbBounceBytes / std::max<int64_t>(1, slot_bytes));
+                    const int64_t rs_cap_by_bytes = std::max<int64_t>(
+                        1, HostArena::kDefaultMaxRestoreBounceBytes / std::max<int64_t>(1, slot_bytes));
+                    if (inplace_cache_.active()) {
+                        tc.mmap_path     = inplace_cache_.kv_path();
+                        tc.mmap_preserve = inplace_cache_.preserve_existing();
+                    } else {
+                        tc.mmap_dir = mmap_dir;
+                    }
+                    tc.wb_bounce_slots = std::min<int64_t>(4 * tier_max_copy, wb_cap_by_bytes);
+                    tc.restore_bounce_slots = std::min<int64_t>(tier_max_copy, rs_cap_by_bytes);
+                }
+            }
+
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
             RAD_TRY(T.configure(tc));
+            if (!T.host_on() && tc.mmap_preserve && inplace_cache_.active()) {
+                inplace_cache_.clear_staged();
+                tc.mmap_preserve = false;
+                RAD_TRY(T.configure(tc));
+                if (ck_store_.disk_mode() && !inplace_cache_.ckpt_path().empty()) {
+                    const int64_t ck_slot = ck_store_.slot_bytes();
+                    const int64_t ck_n    = ck_store_.capacity();
+                    const int     ck_stg  = ck_store_.staging_slots();
+                    const bool force_buffered = resolve_checkpoint_buffered(cfg_);
+                    RAD_TRY(ck_store_.open_disk_persistent(
+                        inplace_cache_.ckpt_path().c_str(), /*preserve_existing=*/false,
+                        ck_slot, ck_n, ck_stg, /*allow_buffered=*/true, force_buffered));
+                }
+            }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
                 /* A conversation longer than the tier keeps only its start on the host; the rest
@@ -388,9 +524,6 @@ int Engine::configure_kv() {
                  * shares the transfer stream with the expert mover, so promotions wait at most a
                  * few milliseconds behind it. A restore is a whole chain up to the longest
                  * context. TierExec::sizes holds the arithmetic, which the VRAM budget uses. */
-                const TierExec::Sizes tz = TierExec::sizes(
-                    entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
-                    ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
                 const int max_batch = tz.max_batch;
                 const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
                 bool all = true;

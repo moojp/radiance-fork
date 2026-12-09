@@ -141,7 +141,7 @@ struct FleetConfig {
     std::string disk_tier;
     /* memory.disk-tier-use: whether parked-model disk spilling uses `disk_tier`. When unset
      * (`disk_tier_use_set == false`), setting `memory.disk-tier` enables parked-model spilling
-     * for backwards compatibility; an explicit `memory.disk-tier-use` (e.g. `checkpoints` or
+     * for backwards compatibility; an explicit `memory.disk-tier-use` (e.g. `kv,checkpoints` or
      * `none`) overrides it. */
     bool        disk_tier_models = true;
     bool        disk_tier_use_set = false;

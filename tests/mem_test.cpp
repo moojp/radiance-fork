@@ -11186,3 +11186,812 @@ TEST(prefix_cache_hardening_room_no_copy_coming_abort_ckpt_adopt_and_multi_resta
         std::remove(path.c_str());
     }
 }
+
+/* ================================================================== sparse mmap HostArena */
+
+TEST(host_arena_mmap_basic_writeback_and_restore) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-kv-arena-test-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    std::string backing_path;
+    {
+        HostArena a;
+        const int64_t slot_bytes = 8192;
+        const int64_t cap_bytes  = 64 * slot_bytes;
+        CHECK_OK(a.open_mmap(dir.c_str(), slot_bytes, cap_bytes,
+                             /*wb_bounce_slots=*/8, /*restore_bounce_slots=*/4));
+        CHECK(a.enabled());
+        CHECK(a.mmap_backed());
+        CHECK_EQ(a.capacity(), 64ll);
+        CHECK_EQ(a.slot_bytes(), slot_bytes);
+        CHECK_EQ(a.wb_bounce_capacity(), 8ll);
+        CHECK_EQ(a.restore_bounce_capacity(), 4ll);
+        CHECK_EQ(a.pinned_bytes(), (8 + 4) * slot_bytes);
+        CHECK(a.pinned_bytes() < a.cap_bytes());
+        backing_path = a.disk_path();
+        CHECK(!backing_path.empty());
+        CHECK(fs::exists(backing_path));
+
+        int32_t got = 0;
+        const int32_t s0 = a.alloc_run(6, &got);
+        REQUIRE_EQ(got, 6);
+        CHECK_EQ(a.used_slots(), 6ll);
+
+        HostArena::WbBatch wb;
+        REQUIRE(a.wb_try_acquire(6, &wb));
+        CHECK_EQ(a.wb_free_slots(), 2ll);
+        std::vector<int32_t> hslots(6);
+        for (int32_t i = 0; i < 6; ++i) {
+            hslots[(size_t)i] = s0 + i;
+            std::memset(a.wb_bounce_at(wb.slot_at(i)), 0x30 + i, (size_t)slot_bytes);
+        }
+        a.wb_commit(wb, hslots.data(), 6);
+        a.drain_wb();
+        CHECK_EQ(a.wb_writes(), 6ull);
+        CHECK_EQ(a.wb_free_slots(), 8ll);
+
+        /* Verify full read, windowed read, and direct mmap pointer all agree. */
+        a.advise_willneed(hslots.data(), hslots.size());
+        std::vector<uint8_t> buf((size_t)slot_bytes);
+        std::vector<uint8_t> rep(1024), own(2048);
+        for (int32_t i = 0; i < 6; ++i) {
+            a.prefault_slot(hslots[(size_t)i]);
+            CHECK(a.read_slot_full(hslots[(size_t)i], buf.data()));
+            for (int64_t b = 0; b < slot_bytes; ++b) CHECK_EQ(buf[(size_t)b], (uint8_t)(0x30 + i));
+            CHECK(a.read_slot_windows(hslots[(size_t)i], rep.data(), 1024, own.data(), 4096, 2048));
+            CHECK_EQ(rep[0], (uint8_t)(0x30 + i));
+            CHECK_EQ(own[2047], (uint8_t)(0x30 + i));
+            CHECK_EQ(((const uint8_t*)a.at(hslots[(size_t)i]))[0], (uint8_t)(0x30 + i));
+        }
+
+        a.close();
+        CHECK(!a.enabled());
+        CHECK(!fs::exists(backing_path));
+    }
+    fs::remove_all(dir);
+}
+
+TEST(host_arena_mmap_in_flight_overlay_and_doomed_free) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-kv-overlay-test-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    {
+        HostArena a;
+        const int64_t slot_bytes = 4096;
+        CHECK_OK(a.open_mmap(dir.c_str(), slot_bytes, 16 * slot_bytes, 8, 4));
+
+        int32_t got = 0;
+        const int32_t s0 = a.alloc_run(2, &got);
+        REQUIRE_EQ(got, 2);
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool entered = false;
+        bool release = false;
+        a.set_wb_delay_hook([&](int32_t) {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release; });
+        });
+
+        HostArena::WbBatch wb;
+        REQUIRE(a.wb_try_acquire(2, &wb));
+        std::memset(a.wb_bounce_at(wb.slot_at(0)), 0xA1, (size_t)slot_bytes);
+        std::memset(a.wb_bounce_at(wb.slot_at(1)), 0xB2, (size_t)slot_bytes);
+        const int32_t hslots[2] = { s0, s0 + 1 };
+        a.wb_commit(wb, hslots, 2);
+
+        /* Wait until background writer is parked inside the delay hook. */
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return entered; });
+        }
+
+        /* Slot 0 is still in-flight: read_slot_full and read_slot_windows must hit the overlay. */
+        std::vector<uint8_t> buf((size_t)slot_bytes, 0);
+        CHECK(a.read_slot_full(s0, buf.data()));
+        CHECK_EQ(buf[0], (uint8_t)0xA1);
+        CHECK_EQ(buf[slot_bytes - 1], (uint8_t)0xA1);
+        uint8_t r0 = 0, o0 = 0;
+        CHECK(a.read_slot_windows(s0, &r0, 1, &o0, 1024, 1));
+        CHECK_EQ(r0, (uint8_t)0xA1);
+        CHECK_EQ(o0, (uint8_t)0xA1);
+        CHECK(a.wb_overlay_hits() >= 2ull);
+
+        /* Free slot 1 while in-flight: must be marked doomed and deferred until writer finishes. */
+        a.free(s0 + 1);
+        CHECK_EQ(a.doomed_frees(), 1ull);
+        CHECK(!a.in_use(s0 + 1));
+        CHECK_EQ(a.used_slots(), 2ll);   /* still held until writer reaps it */
+
+        /* Release writer and drain. */
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release = true;
+        }
+        gate_cv.notify_all();
+        a.drain_wb();
+
+        /* Slot 1 is now reaped, slot 0 is written to mmap. */
+        CHECK_EQ(a.used_slots(), 1ll);
+        CHECK(a.in_use(s0));
+        CHECK(!a.in_use(s0 + 1));
+        CHECK_EQ(((const uint8_t*)a.at(s0))[0], (uint8_t)0xA1);
+        a.close();
+    }
+    fs::remove_all(dir);
+}
+
+TEST(host_arena_mmap_restore_pin_and_safe_unaligned_hole_punch) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-kv-punch-test-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    {
+        HostArena a;
+        /* Non-4K-multiple slot_bytes to prove interior page alignment never corrupts neighbors. */
+        const int64_t slot_bytes = 6000;
+        CHECK_OK(a.open_mmap(dir.c_str(), slot_bytes, 32 * slot_bytes, 8, 4));
+
+        int32_t got = 0;
+        const int32_t s0 = a.alloc_run(10, &got);
+        REQUIRE_EQ(got, 10);
+        for (int32_t i = 0; i < 10; ++i)
+            std::memset(a.at(s0 + i), 0x40 + i, (size_t)slot_bytes);
+
+        /* Pin slot 0, free it while pinned -> deferred until unpin. */
+        const int32_t pin0 = s0;
+        a.pin_restore_slots(&pin0, 1);
+        a.free(s0);
+        CHECK_EQ(a.doomed_frees(), 1ull);
+        CHECK_EQ(a.used_slots(), 10ll);
+        a.unpin_restore_slots(&pin0, 1);
+        CHECK_EQ(a.used_slots(), 9ll);
+
+        /* Free interior run [s0+2 .. s0+7] and flush_freed() -> async punch interior pages only. */
+        for (int32_t i = 2; i <= 7; ++i) a.free(s0 + i);
+        a.flush_freed();
+        a.drain_wb();
+        CHECK(a.holes_punched() >= 1ull);
+
+        /* Neighboring live slots s0+1 and s0+8 must remain completely intact byte-for-byte. */
+        const auto* p1 = (const uint8_t*)a.at(s0 + 1);
+        const auto* p8 = (const uint8_t*)a.at(s0 + 8);
+        for (int64_t b = 0; b < slot_bytes; ++b) {
+            CHECK_EQ(p1[b], (uint8_t)0x41);
+            CHECK_EQ(p8[b], (uint8_t)0x48);
+        }
+
+        /* Ring wraparound + abort test. */
+        HostArena::WbBatch b1, b2;
+        REQUIRE(a.wb_try_acquire(5, &b1));
+        REQUIRE(a.wb_try_acquire(3, &b2));
+        CHECK_EQ(a.wb_free_slots(), 0ll);
+        a.wb_abort(b2);
+        CHECK_EQ(a.wb_free_slots(), 3ll);
+        a.wb_abort(b1);
+        CHECK_EQ(a.wb_free_slots(), 8ll);
+
+        a.close();
+    }
+    fs::remove_all(dir);
+}
+
+TEST(idle_tiers_mmap_host_slots_and_prefix_file_roundtrip) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-kv-tier-mmap-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+    const std::string save_path = dir + "/saved.bin";
+
+    {
+        Fixture f(/*with_linear=*/false);
+        IdleTiers t;
+        IdleTiers::Config c = tier_config(1 << 20, 4096);
+        c.block_tokens = 16;
+        c.mmap_dir = dir;
+        c.wb_bounce_slots = 16;
+        c.restore_bounce_slots = 8;
+        CHECK_OK(t.configure(c));
+        CHECK(t.host_on());
+        CHECK(t.arena().mmap_backed());
+        CHECK(t.report().find("sparse mmap") != std::string::npos);
+        f.pc.set_tiers(&t);
+
+        const auto prompt = tok_run(8800, 176);
+        publish(f, 1, prompt, 160);
+        f.kv.free_sequence(1);
+
+        /* Simulate mmap writeback: plan -> bounce -> commit -> drain -> report. */
+        std::vector<TierJob> jobs;
+        t.plan_writeback(64, &jobs);
+        REQUIRE_EQ(jobs.size(), 10u);
+        HostArena::WbBatch wb;
+        REQUIRE(t.arena().wb_try_acquire((int32_t)jobs.size(), &wb));
+        std::vector<int32_t> hslots(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            hslots[i] = jobs[i].host_slot;
+            std::memset(t.arena().wb_bounce_at(wb.slot_at((int32_t)i)),
+                        0x70 + (int)i, (size_t)c.entry_bytes);
+        }
+        t.arena().wb_commit(wb, hslots.data(), (int32_t)hslots.size());
+        for (const TierJob& j : jobs) t.report(j, true);
+        CHECK_EQ(f.pc.drop_clean(), 10);
+
+        /* host_slots_of returns all 10 off-device host slots. */
+        const auto want = f.pc.restorable_from(prompt, {});
+        REQUIRE_EQ(want.size(), 10u);
+        std::vector<int32_t> got_slots;
+        t.host_slots_of(want, &got_slots);
+        REQUIRE_EQ(got_slots.size(), 10u);
+        for (size_t i = 0; i < 10; ++i) CHECK_EQ(got_slots[i], hslots[i]);
+
+        /* Drain writebacks and save prefix cache to file. */
+        t.arena().drain_wb();
+        PrefixCache::FileStats st{};
+        CHECK_OK(f.pc.save(save_path, "test-model-id", nullptr, &st));
+        CHECK_EQ(st.entries, 10ll);
+
+        /* Load into a fresh mmap-backed IdleTiers and verify bytes match. */
+        Fixture f2(/*with_linear=*/false);
+        IdleTiers t2;
+        CHECK_OK(t2.configure(c));
+        f2.pc.set_tiers(&t2);
+        PrefixCache::FileStats st2{};
+        CHECK_OK(f2.pc.load(save_path, "test-model-id", nullptr, &st2));
+        CHECK_EQ(st2.entries, 10ll);
+        const auto want2 = f2.pc.restorable_from(prompt, {});
+        REQUIRE_EQ(want2.size(), 10u);
+        std::vector<int32_t> slots2;
+        t2.host_slots_of(want2, &slots2);
+        REQUIRE_EQ(slots2.size(), 10u);
+        for (size_t i = 0; i < 10; ++i) {
+            const auto* p = (const uint8_t*)t2.arena().at(slots2[i]);
+            CHECK_EQ(p[0], (uint8_t)(0x70 + (int)i));
+            CHECK_EQ(p[c.entry_bytes - 1], (uint8_t)(0x70 + (int)i));
+        }
+    }
+    fs::remove_all(dir);
+}
+
+/* ================================================================== in-place restart persistence */
+
+TEST(inplace_restart_clean_save_reload_kv_and_disk_checkpoints) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-inplace-rt-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    const std::string identity = "radiance 2.6.0; model /m/qwen.rad; tp 1; kv bf16; ckpt bf16; arch gfx1201";
+    const int64_t kv_slot_bytes = 4096;
+    const int64_t kv_cap_slots  = 64;
+    const int64_t ck_slot_bytes = 4096;
+    const int64_t ck_cap_slots  = 8;
+    const auto prompt = tok_run(9900, 176);   /* 10 full 16-token blocks */
+    std::string kv_path, ckpt_path, idx_path;
+    int32_t saved_ck_slot = -1;
+
+    /* Run 1: cold start, populate mmap KV + disk CheckpointStore, clean save. */
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/0);
+        PrefixCache::InPlace::Spec sp;
+        sp.kv_dir         = dir;
+        sp.ckpt_dir       = dir;
+        sp.identity       = identity;
+        sp.kv_slot_bytes  = kv_slot_bytes;
+        sp.kv_cap_slots   = kv_cap_slots;
+        sp.block_size     = 16;
+        sp.want_ckpt       = true;
+        sp.ckpt_slot_bytes = ck_slot_bytes;
+        sp.ckpt_stride     = align_up(ck_slot_bytes, DirectFile::alignment());
+        sp.ckpt_cap_slots  = ck_cap_slots;
+
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp));
+        CHECK(ip.active());
+        CHECK(!ip.preserve_existing());   /* first start */
+        kv_path   = ip.kv_path();
+        ckpt_path = ip.ckpt_path();
+        idx_path  = ip.idx_path();
+
+        CheckpointStore ck;
+        CHECK_OK(ck.open_disk_persistent(ckpt_path.c_str(), false, ck_slot_bytes, ck_cap_slots, 2,
+                                         /*allow_buffered=*/true, /*force_buffered=*/true));
+        f.kv.set_checkpoint_store(&ck, 0);
+
+        IdleTiers t;
+        IdleTiers::Config tc = tier_config(kv_cap_slots * kv_slot_bytes, kv_slot_bytes);
+        tc.block_tokens = 16;
+        tc.mmap_path = kv_path;
+        tc.mmap_preserve = false;
+        tc.wb_bounce_slots = 16;
+        tc.restore_bounce_slots = 8;
+        CHECK_OK(t.configure(tc));
+        f.pc.set_tiers(&t);
+
+        publish(f, 1, prompt, 160);
+        const auto keys = chain_of(prompt);
+        saved_ck_slot = ckpt_at(f, 1, keys, 128);
+        REQUIRE(saved_ck_slot >= 0);
+
+        /* Write a known byte pattern into the disk checkpoint slot via staging. */
+        CheckpointStore::SaveHandle sh;
+        CHECK_OK(ck.begin_save(saved_ck_slot, &sh));
+        std::memset(sh.ptr, 0xC5, (size_t)ck_slot_bytes);
+        ck.commit_save(sh);
+        CHECK_OK(ck.sync_disk());
+        f.kv.free_sequence(1);
+
+        /* Writeback all 10 KV blocks through the bounce ring into persistent .kv. */
+        std::vector<TierJob> jobs;
+        t.plan_writeback(64, &jobs);
+        REQUIRE_EQ(jobs.size(), 10u);
+        HostArena::WbBatch wb;
+        REQUIRE(t.arena().wb_try_acquire((int32_t)jobs.size(), &wb));
+        std::vector<int32_t> hslots(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            hslots[i] = jobs[i].host_slot;
+            std::memset(t.arena().wb_bounce_at(wb.slot_at((int32_t)i)),
+                        0x50 + (int)i, (size_t)kv_slot_bytes);
+        }
+        t.arena().wb_commit(wb, hslots.data(), (int32_t)hslots.size());
+        for (const TierJob& j : jobs) t.report(j, true);
+        CHECK_EQ(f.pc.drop_clean(), 10);
+
+        /* Clean shutdown: sync .kv & .ckpt, write .idx with clean=1, keep files on close. */
+        CHECK_OK(t.arena().sync_mmap());
+        CHECK_OK(ck.sync_disk());
+        PrefixCache::FileStats st{};
+        CHECK_OK(f.pc.save_inplace(ip, identity, &ck, &st));
+        CHECK_EQ(st.entries, 10ll);
+        CHECK_EQ(st.snapshots, 1ll);
+        CHECK_EQ(st.sessions, 1ll);
+    }
+
+    /* Files must persist on disk after clean close(). */
+    CHECK(fs::exists(kv_path));
+    CHECK(fs::exists(ckpt_path));
+    CHECK(fs::exists(idx_path));
+
+    /* Run 2: warm restart -> zero-copy in-place reload of both KV and disk checkpoint! */
+    {
+        Fixture f2(/*with_linear=*/true, /*ckpt_slots=*/0);
+        PrefixCache::InPlace::Spec sp;
+        sp.kv_dir         = dir;
+        sp.ckpt_dir       = dir;
+        sp.identity       = identity;
+        sp.kv_slot_bytes  = kv_slot_bytes;
+        sp.kv_cap_slots   = kv_cap_slots;
+        sp.block_size     = 16;
+        sp.want_ckpt       = true;
+        sp.ckpt_slot_bytes = ck_slot_bytes;
+        sp.ckpt_stride     = align_up(ck_slot_bytes, DirectFile::alignment());
+        sp.ckpt_cap_slots  = ck_cap_slots;
+
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp));
+        CHECK(ip.active());
+        CHECK(ip.preserve_existing());   /* clean == 1 validated and flipped to 0 on disk! */
+
+        CheckpointStore ck2;
+        CHECK_OK(ck2.open_disk_persistent(ip.ckpt_path().c_str(), true, ck_slot_bytes, ck_cap_slots, 2,
+                                          /*allow_buffered=*/true, /*force_buffered=*/true));
+        f2.kv.set_checkpoint_store(&ck2, 0);
+
+        IdleTiers t2;
+        IdleTiers::Config tc = tier_config(kv_cap_slots * kv_slot_bytes, kv_slot_bytes);
+        tc.block_tokens = 16;
+        tc.mmap_path = ip.kv_path();
+        tc.mmap_preserve = true;
+        tc.wb_bounce_slots = 16;
+        tc.restore_bounce_slots = 8;
+        CHECK_OK(t2.configure(tc));
+        f2.pc.set_tiers(&t2);
+
+        PrefixCache::FileStats st2{};
+        CHECK_OK(f2.pc.load_inplace(ip, &ck2, &st2));
+        CHECK_EQ(st2.entries, 10ll);
+        CHECK_EQ(st2.snapshots, 1ll);
+        CHECK_EQ(st2.sessions, 1ll);
+        CHECK_EQ(t2.arena().used_slots(), 10ll);
+        CHECK_EQ(ck2.used_slots(), 1ll);
+        CHECK(ck2.in_use(saved_ck_slot));
+
+        /* Verify KV slots are restorable and hold exact bytes without copying. */
+        const auto want = f2.pc.restorable_from(prompt, {});
+        REQUIRE_EQ(want.size(), 10u);
+        std::vector<int32_t> slots;
+        t2.host_slots_of(want, &slots);
+        REQUIRE_EQ(slots.size(), 10u);
+        for (size_t i = 0; i < 10; ++i) {
+            const auto* p = (const uint8_t*)t2.arena().at(slots[i]);
+            CHECK_EQ(p[0], (uint8_t)(0x50 + (int)i));
+            CHECK_EQ(p[kv_slot_bytes - 1], (uint8_t)(0x50 + (int)i));
+        }
+
+        /* Verify disk checkpoint slot holds exact bytes via acquire_restore. */
+        CheckpointStore::RestoreHandle rh;
+        CHECK_OK(ck2.acquire_restore(saved_ck_slot, &rh));
+        CHECK_EQ(((const uint8_t*)rh.ptr)[0], (uint8_t)0xC5);
+        CHECK_EQ(((const uint8_t*)rh.ptr)[ck_slot_bytes - 1], (uint8_t)0xC5);
+        ck2.finish_restore(rh);
+
+        /* Simulate SIGKILL: close WITHOUT save_inplace() (clean remains 0 on disk!). */
+    }
+
+    /* Run 3: after unclean shutdown (clean == 0), prepare() MUST discard and start cold! */
+    {
+        PrefixCache::InPlace::Spec sp;
+        sp.kv_dir         = dir;
+        sp.ckpt_dir       = dir;
+        sp.identity       = identity;
+        sp.kv_slot_bytes  = kv_slot_bytes;
+        sp.kv_cap_slots   = kv_cap_slots;
+        sp.block_size     = 16;
+        sp.want_ckpt       = true;
+        sp.ckpt_slot_bytes = ck_slot_bytes;
+        sp.ckpt_stride     = align_up(ck_slot_bytes, DirectFile::alignment());
+        sp.ckpt_cap_slots  = ck_cap_slots;
+
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp));
+        CHECK(ip.active());
+        CHECK(!ip.preserve_existing());
+        CHECK(ip.cold_reason().find("clean=0") != std::string::npos);
+    }
+
+    fs::remove_all(dir);
+}
+
+TEST(inplace_restart_identity_mismatch_and_flock_contention_fallback) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-inplace-lock-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    const std::string id1 = "radiance 2.6.0; model /m/a.rad; arch gfx1201";
+    const int64_t slot_bytes = 4096;
+    const int64_t cap_slots  = 16;
+
+    PrefixCache::InPlace::Spec sp;
+    sp.kv_dir        = dir;
+    sp.identity      = id1;
+    sp.kv_slot_bytes = slot_bytes;
+    sp.kv_cap_slots  = cap_slots;
+    sp.block_size    = 16;
+
+    /* Save a clean index under sp. */
+    {
+        Fixture f(/*with_linear=*/false);
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp));
+        IdleTiers t;
+        IdleTiers::Config tc = tier_config(cap_slots * slot_bytes, slot_bytes);
+        tc.block_tokens = 16;
+        tc.mmap_path = ip.kv_path();
+        tc.mmap_preserve = false;
+        CHECK_OK(t.configure(tc));
+        f.pc.set_tiers(&t);
+        CHECK_OK(t.arena().sync_mmap());
+        PrefixCache::FileStats st{};
+        CHECK_OK(f.pc.save_inplace(ip, id1, nullptr, &st));
+
+        /* While ip holds flock, a second prepare() for the same identity MUST return RAD_E_FULL
+         * so the second process falls back cleanly to ephemeral PID-named files. */
+        PrefixCache::InPlace ip2;
+        CHECK_EQ(ip2.prepare(sp), RAD_E_FULL);
+        CHECK(!ip2.active());
+
+        HostArena ephemeral;
+        CHECK_OK(ephemeral.open_mmap(dir.c_str(), slot_bytes, cap_slots * slot_bytes, 4, 2));
+        CHECK(ephemeral.enabled());
+        CHECK(!ephemeral.persistent());
+        ephemeral.close();
+    }
+
+    /* Different identity string hashes to a different key -> starts cold on its own files. */
+    {
+        PrefixCache::InPlace::Spec sp_id = sp;
+        sp_id.identity = "radiance 2.6.0; model /m/a.rad; arch gfx1100";
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp_id));
+        CHECK(ip.active());
+        CHECK(!ip.preserve_existing());
+        CHECK(ip.idx_path() != (dir + "/radiance-cache-" + PrefixCache::InPlace::key_for(id1) + ".idx"));
+    }
+
+    /* Layout/capacity mismatch (different kv_cap_slots) must discard and start cold. */
+    {
+        PrefixCache::InPlace::Spec sp_diff = sp;
+        sp_diff.kv_cap_slots = cap_slots * 2;
+        PrefixCache::InPlace ip;
+        CHECK_OK(ip.prepare(sp_diff));
+        CHECK(ip.active());
+        CHECK(!ip.preserve_existing());
+        CHECK(ip.cold_reason().find("changed") != std::string::npos);
+    }
+
+    fs::remove_all(dir);
+}
+
+TEST(ephemeral_stale_sweep_respects_pid_liveness) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-pid-sweep-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    /* Create fake ephemeral files for a guaranteed-dead PID (99999999) and for a live PID (our
+     * parent PID, getppid(), which is alive and != getpid()). */
+    const std::string dead_kv   = dir + "/radiance-kv-99999999-0.bin";
+    const std::string dead_ckpt = dir + "/radiance-ckpt-99999999-0.bin";
+    const long long live_pid    = (long long)::getppid();
+    const std::string live_kv   = dir + "/radiance-kv-" + std::to_string(live_pid) + "-77.bin";
+    const std::string live_ckpt = dir + "/radiance-ckpt-" + std::to_string(live_pid) + "-77.bin";
+    auto touch = [](const std::string& p) {
+        FILE* f = std::fopen(p.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fclose(f);
+    };
+    touch(dead_kv);
+    touch(dead_ckpt);
+    touch(live_kv);
+    touch(live_ckpt);
+
+    {
+        HostArena a;
+        CHECK_OK(a.open_mmap(dir.c_str(), 4096, 16384, 2, 2));
+        CheckpointStore ck;
+        CHECK_OK(ck.open_disk(dir.c_str(), 4096, 4, 2, /*allow_buffered=*/true,
+                              /*force_buffered=*/true));
+        /* Dead-PID files must be swept; live-PID files of another process must remain intact. */
+        CHECK(!fs::exists(dead_kv));
+        CHECK(!fs::exists(dead_ckpt));
+        CHECK(fs::exists(live_kv));
+        CHECK(fs::exists(live_ckpt));
+    }
+
+    fs::remove_all(dir);
+}
+
+TEST(mmap_arena_pin_unpin_and_free_with_active_wb_and_restore_pins) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-mmap-pin-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    constexpr int64_t kSlotBytes = 4096;
+    HostArena a;
+    REQUIRE_EQ(a.open_mmap(dir.c_str(), kSlotBytes, kSlotBytes, 2, 1), RAD_OK);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    a.set_wb_delay_hook([&](int32_t) {
+        std::unique_lock<std::mutex> lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return release; });
+    });
+
+    /* Case 1: free() while pin(), in_flight_wb_, and restore_pins_ are all active. */
+    int32_t got = 0;
+    const int32_t s0 = a.alloc_run(1, &got);
+    REQUIRE_EQ(s0, 0);
+    REQUIRE_EQ(got, 1);
+
+    HostArena::WbBatch wb;
+    REQUIRE(a.wb_try_acquire(1, &wb));
+    std::memset(a.wb_bounce_at(wb.slot_at(0)), 0xAB, (size_t)kSlotBytes);
+    a.wb_commit(wb, &s0, 1);
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return entered; });
+    }
+
+    CHECK(a.pin(s0));
+    CHECK(a.is_pinned(s0));
+    a.pin_restore_slots(&s0, 1);
+
+    /* Free while all three holds are active: invisible immediately, not recycled yet. */
+    a.free(s0);
+    CHECK(!a.in_use(s0));
+    CHECK_EQ(a.used_slots(), 1ll);
+    CHECK_EQ(a.alloc_run(1, &got), -1);
+
+    /* Finish writeback: still held by pin() and restore_pins_. */
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+    }
+    cv.notify_all();
+    a.drain_wb();
+    CHECK_EQ(a.used_slots(), 1ll);
+    CHECK_EQ(a.alloc_run(1, &got), -1);
+
+    /* Release pin(): still held by restore_pins_. */
+    CHECK(!a.unpin(s0));
+    CHECK_EQ(a.used_slots(), 1ll);
+    CHECK_EQ(a.alloc_run(1, &got), -1);
+
+    /* Release restore_pins_: slot is reaped and reusable. */
+    a.unpin_restore_slots(&s0, 1);
+    CHECK_EQ(a.used_slots(), 0ll);
+    CHECK_EQ(a.alloc_run(1, &got), 0);
+    CHECK_EQ(got, 1);
+
+    /* Case 2: unpin() before in_flight_wb_ finishes keeps slot doomed until drain_wb(). */
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        entered = false;
+        release = false;
+    }
+    REQUIRE(a.wb_try_acquire(1, &wb));
+    std::memset(a.wb_bounce_at(wb.slot_at(0)), 0xCD, (size_t)kSlotBytes);
+    a.wb_commit(wb, &s0, 1);
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return entered; });
+    }
+    CHECK(a.pin(s0));
+    a.free(s0);
+    CHECK(!a.unpin(s0));   /* still in flight in wb */
+    CHECK_EQ(a.used_slots(), 1ll);
+    CHECK_EQ(a.alloc_run(1, &got), -1);
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+    }
+    cv.notify_all();
+    a.drain_wb();
+    CHECK_EQ(a.used_slots(), 0ll);
+    CHECK_EQ(a.alloc_run(1, &got), 0);
+
+    a.close();
+    fs::remove_all(dir);
+}
+
+TEST(mmap_arena_alloc_run_waits_while_slots_are_mid_punch) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-mmap-punch-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    constexpr int64_t kSlotBytes = 4096;
+    constexpr int32_t kSlots     = 64;   /* 256 KiB: hits auto-coalesce punch threshold */
+    HostArena a;
+    REQUIRE_EQ(a.open_mmap(dir.c_str(), kSlotBytes, kSlotBytes * kSlots, 8, 4), RAD_OK);
+
+    for (int iter = 0; iter < 16; ++iter) {
+        int32_t got = 0;
+        const int32_t s = a.alloc_run(kSlots, &got);
+        REQUIRE_EQ(s, 0);
+        REQUIRE_EQ(got, kSlots);
+        std::memset(a.at(0), 0x33 + iter, (size_t)(kSlotBytes * kSlots));
+
+        for (int32_t i = 0; i < kSlots; ++i) a.free(i);
+        a.flush_freed();
+
+        /* Immediately allocate again while background thread may be mid-punch on [0, kSlots).
+         * alloc_run() must wait on wb_free_cv_ instead of falsely returning -1. */
+        int32_t got2 = 0;
+        const int32_t s2 = a.alloc_run(kSlots, &got2);
+        REQUIRE(s2 >= 0);
+        REQUIRE(got2 > 0);
+        for (int32_t i = 0; i < got2; ++i) a.free(s2 + i);
+        a.flush_freed();
+        a.drain_wb();
+    }
+
+    a.close();
+    fs::remove_all(dir);
+}
+
+TEST(inplace_prepare_rejects_unsafe_idx_mode_and_symlinked_ckpt) {
+    namespace fs = std::filesystem;
+    const std::string dir =
+        (fs::temp_directory_path() / ("rad-inplace-sec-" + std::to_string(::getpid()))).string();
+    fs::create_directories(dir);
+
+    const std::string identity = "radiance 2.7.0; model /m/sec.rad; tp 1; arch gfx1201";
+    const int64_t kv_slot_bytes = 4096;
+    const int64_t kv_cap_slots  = 8;
+    const int64_t ck_slot_bytes = 4096;
+    const int64_t ck_cap_slots  = 4;
+
+    PrefixCache::InPlace::Spec sp;
+    sp.kv_dir          = dir;
+    sp.ckpt_dir        = dir;
+    sp.identity        = identity;
+    sp.kv_slot_bytes   = kv_slot_bytes;
+    sp.kv_cap_slots    = kv_cap_slots;
+    sp.block_size      = 16;
+    sp.want_ckpt       = true;
+    sp.ckpt_slot_bytes = ck_slot_bytes;
+    sp.ckpt_stride     = align_up(ck_slot_bytes, DirectFile::alignment());
+    sp.ckpt_cap_slots  = ck_cap_slots;
+
+    std::string idx_path, ckpt_path;
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/0);
+        PrefixCache::InPlace ip;
+        REQUIRE_EQ(ip.prepare(sp), RAD_OK);
+        idx_path  = ip.idx_path();
+        ckpt_path = ip.ckpt_path();
+
+        CheckpointStore ck;
+        REQUIRE_EQ(ck.open_disk_persistent(ckpt_path.c_str(), false, ck_slot_bytes, ck_cap_slots, 2,
+                                           /*allow_buffered=*/true, /*force_buffered=*/true),
+                   RAD_OK);
+        f.kv.set_checkpoint_store(&ck, 0);
+
+        IdleTiers t;
+        IdleTiers::Config tc = tier_config(kv_cap_slots * kv_slot_bytes, kv_slot_bytes);
+        tc.block_tokens  = 16;
+        tc.mmap_path     = ip.kv_path();
+        tc.mmap_preserve = false;
+        REQUIRE_EQ(t.configure(tc), RAD_OK);
+        f.pc.set_tiers(&t);
+
+        CHECK_OK(t.arena().sync_mmap());
+        CHECK_OK(ck.sync_disk());
+        PrefixCache::FileStats st{};
+        REQUIRE_EQ(f.pc.save_inplace(ip, identity, &ck, &st), RAD_OK);
+    }
+
+    const auto orig_idx_size = fs::file_size(idx_path);
+    REQUIRE(orig_idx_size > 0);
+
+    /* Case 1: group-writable .idx must fail with RAD_E_IO without truncating or staying active. */
+    REQUIRE_EQ(::chmod(idx_path.c_str(), 0660), 0);
+    {
+        PrefixCache::InPlace ip;
+        CHECK_EQ(ip.prepare(sp), RAD_E_IO);
+        CHECK(!ip.active());
+        CHECK_EQ(fs::file_size(idx_path), orig_idx_size);
+    }
+    REQUIRE_EQ(::chmod(idx_path.c_str(), 0600), 0);
+
+    /* Case 2: symlinked .ckpt must be rejected by lstat in InPlace::prepare() AND by O_NOFOLLOW
+     * in CheckpointStore::open_disk_persistent(), leaving the symlink target untouched. */
+    const std::string target_path = dir + "/victim.bin";
+    const int64_t target_bytes = sp.ckpt_stride * sp.ckpt_cap_slots;
+    {
+        std::vector<char> sentinel((size_t)target_bytes, 'Z');
+        FILE* f = std::fopen(target_path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        REQUIRE_EQ(std::fwrite(sentinel.data(), 1, sentinel.size(), f), sentinel.size());
+        std::fclose(f);
+    }
+    fs::remove(ckpt_path);
+    fs::create_symlink(target_path, ckpt_path);
+
+    {
+        PrefixCache::InPlace ip;
+        CHECK_EQ(ip.prepare(sp), RAD_OK);
+        CHECK(ip.active());
+        CHECK(!ip.preserve_existing());
+        CHECK(ip.cold_reason().find("checkpoint") != std::string::npos);
+
+        CheckpointStore ck;
+        CHECK_EQ(ck.open_disk_persistent(ckpt_path.c_str(), /*preserve_existing=*/false,
+                                         ck_slot_bytes, ck_cap_slots, 2,
+                                         /*allow_buffered=*/true, /*force_buffered=*/true),
+                 RAD_E_IO);
+        /* Victim file must be untouched (first byte still 'Z'). */
+        FILE* f = std::fopen(target_path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        int ch = std::fgetc(f);
+        std::fclose(f);
+        CHECK_EQ(ch, (int)'Z');
+    }
+
+    fs::remove_all(dir);
+}

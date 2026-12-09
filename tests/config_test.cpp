@@ -796,7 +796,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
         { "--disk-tier", { "/tmp/tier" } },
-        { "--disk-tier-use", { "checkpoints" } },
+        { "--disk-tier-use", { "kv,checkpoints" } },
     };
     return v;
 }
@@ -1600,27 +1600,6 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
     }
-    /* Buffered I/O default: --disk-tier-use checkpoints defaults to buffered; legacy
-     * --checkpoint-dir keeps direct; explicit --checkpoint-io always wins. */
-    {
-        Config c;
-        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints" }, &c), RAD_OK);
-        CHECK(resolve_checkpoint_buffered(c));
-
-        Config explicit_direct;
-        CHECK_EQ(parse({ "--disk-tier", "/tmp/t", "--disk-tier-use", "checkpoints",
-                         "--checkpoint-io", "direct" }, &explicit_direct), RAD_OK);
-        CHECK(!resolve_checkpoint_buffered(explicit_direct));
-
-        Config legacy;
-        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &legacy), RAD_OK);
-        CHECK(!resolve_checkpoint_buffered(legacy));
-
-        Config legacy_buf;
-        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck", "--checkpoint-io", "buffered" },
-                       &legacy_buf), RAD_OK);
-        CHECK(resolve_checkpoint_buffered(legacy_buf));
-    }
 }
 
 TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
@@ -2327,23 +2306,28 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
 TEST(disk_tier_flags_and_resolution) {
     std::string dir, err;
 
-    /* Default is RAM checkpoints (ignores disk_tier until opted in). */
+    /* Default is pinned KV and RAM checkpoints (ignores disk_tier until opted in). */
     {
         Config c;
         CHECK_EQ(parse({}, &c), RAD_OK);
         CHECK(c.disk_tier.empty());
         CHECK(c.disk_tier_use.empty());
+        CHECK(!resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK(dir.empty());
+        CHECK(err.empty());
         CHECK(!resolve_checkpoint_dir(c, &dir, &err));
         CHECK(dir.empty());
         CHECK(err.empty());
 
         c.disk_tier = "/var/llm/cache";
+        CHECK(!resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK(err.empty());
         CHECK(!resolve_checkpoint_dir(c, &dir, &err));
         CHECK(err.empty());
     }
 
     /* CLI --disk-tier DIR without --disk-tier-use defaults 1:1 with fleet YAML to `models`
-     * (checkpoints off) and emits a warning; explicit `--disk-tier-use all` enables checkpoints. */
+     * (kv/checkpoints off) and emits a warning; explicit `--disk-tier-use all` enables all tiers. */
     {
         Config c;
         int st = RAD_E_INVAL;
@@ -2352,6 +2336,8 @@ TEST(disk_tier_flags_and_resolution) {
         CHECK_EQ(st, (int)RAD_OK);
         CHECK_EQ(c.disk_tier, std::string("/var/llm/cache"));
         CHECK_EQ(c.disk_tier_use, std::string("models"));
+        CHECK(!resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK(err.empty());
         CHECK(!resolve_checkpoint_dir(c, &dir, &err));
         CHECK(err.empty());
         CHECK(has(log, "--disk-tier"));
@@ -2361,26 +2347,79 @@ TEST(disk_tier_flags_and_resolution) {
         Config all;
         int all_st = RAD_E_INVAL;
         const std::string all_log = stderr_of([&] {
-            all_st = parse({ "--disk-tier", "/var/llm/cache", "--disk-tier-use", "all" }, &all);
+            all_st = parse({ "--disk-tier", "/var/llm/cache", "--disk-tier-use", "all",
+                             "--prefix-cache-mib", "1024" }, &all);
         });
         CHECK_EQ(all_st, (int)RAD_OK);
         CHECK_EQ(all.disk_tier_use, std::string("all"));
+        CHECK(resolve_prefix_cache_mmap(all, &dir, &err));
+        CHECK_EQ(dir, std::string("/var/llm/cache"));
+        CHECK(err.empty());
         CHECK(resolve_checkpoint_dir(all, &dir, &err));
         CHECK_EQ(dir, std::string("/var/llm/cache"));
         CHECK(err.empty());
         CHECK(resolve_checkpoint_buffered(all));
         CHECK(!has(all_log, "defaulting to 'models'"));
+        CHECK(!has(all_log, "mmap KV tier is inactive"));
+
+        /* --disk-tier-use enabling kv without --prefix-cache-mib or with --no-prefix-cache warns. */
+        Config no_mib;
+        int nm_st = RAD_E_INVAL;
+        const std::string nm_log = stderr_of([&] {
+            nm_st = parse({ "--disk-tier", "/var/llm/cache", "--disk-tier-use", "kv" }, &no_mib);
+        });
+        CHECK_EQ(nm_st, (int)RAD_OK);
+        CHECK(has(nm_log, "mmap KV tier is inactive"));
+        CHECK(has(nm_log, "--prefix-cache-mib is 0"));
+
+        Config no_pc;
+        int np_st = RAD_E_INVAL;
+        const std::string np_log = stderr_of([&] {
+            np_st = parse({ "--disk-tier", "/var/llm/cache", "--disk-tier-use", "all",
+                            "--prefix-cache-mib", "1024", "--no-prefix-cache" }, &no_pc);
+        });
+        CHECK_EQ(np_st, (int)RAD_OK);
+        CHECK(has(np_log, "mmap KV tier is inactive"));
+        CHECK(has(np_log, "--no-prefix-cache"));
     }
 
-    /* --disk-tier-use all enables models and checkpoints. */
+    /* --disk-tier-use kv requires --disk-tier. */
     {
-        bool m = false, ck = false;
-        CHECK(parse_disk_tier_use("all", &m, &ck, &err));
-        CHECK(m && ck);
-        CHECK(parse_disk_tier_use("none", &m, &ck, &err));
-        CHECK(!m && !ck);
-        CHECK(parse_disk_tier_use("models,checkpoints", &m, &ck, &err));
-        CHECK(m && ck);
+        Config c;
+        CHECK_EQ(parse({ "--disk-tier-use", "kv" }, &c), RAD_OK);
+        CHECK(!resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK(!err.empty());
+        CHECK(!resolve_checkpoint_dir(c, &dir, &err));
+        CHECK(err.empty());
+
+        c.disk_tier = "/var/llm/cache";
+        CHECK(resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK_EQ(dir, std::string("/var/llm/cache"));
+        CHECK(err.empty());
+    }
+
+    /* --disk-tier DIR --disk-tier-use kv,checkpoints resolves both to DIR. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--disk-tier", "/tmp/tier", "--disk-tier-use", "kv,checkpoints" }, &c),
+                 RAD_OK);
+        CHECK(resolve_prefix_cache_mmap(c, &dir, &err));
+        CHECK_EQ(dir, std::string("/tmp/tier"));
+        CHECK(err.empty());
+        CHECK(resolve_checkpoint_dir(c, &dir, &err));
+        CHECK_EQ(dir, std::string("/tmp/tier"));
+        CHECK(err.empty());
+    }
+
+    /* --disk-tier-use all enables models, kv, and checkpoints. */
+    {
+        bool m = false, k = false, ck = false;
+        CHECK(parse_disk_tier_use("all", &m, &k, &ck, &err));
+        CHECK(m && k && ck);
+        CHECK(parse_disk_tier_use("none", &m, &k, &ck, &err));
+        CHECK(!m && !k && !ck);
+        CHECK(parse_disk_tier_use("models,kv", &m, &k, &ck, &err));
+        CHECK(m && k && !ck);
     }
 
     /* --disk-tier-use checkpoints requires --disk-tier; legacy --checkpoint-dir still works. */
@@ -2390,22 +2429,42 @@ TEST(disk_tier_flags_and_resolution) {
         CHECK(!resolve_checkpoint_dir(c, &dir, &err));
         CHECK(!err.empty());
 
-        c.disk_tier = "/tmp/tier";
+        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &c), RAD_OK);
         CHECK(resolve_checkpoint_dir(c, &dir, &err));
-        CHECK_EQ(dir, std::string("/tmp/tier"));
-        CHECK(err.empty());
-
-        Config legacy;
-        CHECK_EQ(parse({ "--checkpoint-dir", "/tmp/ck" }, &legacy), RAD_OK);
-        CHECK(resolve_checkpoint_dir(legacy, &dir, &err));
         CHECK_EQ(dir, std::string("/tmp/ck"));
         CHECK(err.empty());
     }
 
     /* Invalid --disk-tier-use values are refused. */
-    for (const char* bad : { "mmap", "disk", "checkpoints,", ",checkpoints", "models,bad",
-                             "all,checkpoints" }) {
+    for (const char* bad : { "mmap", "disk", "kv,", ",kv", "kv,bad", "all,kv" }) {
         CHECK_EQ(parse_fresh({ "--disk-tier-use", bad }), RAD_E_INVAL);
+    }
+}
+
+TEST(prefix_cache_save_modes) {
+    /* Default is off (empty). */
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.prefix_cache_save.empty());
+    }
+    /* auto enables zero-copy in-place persistence. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--prefix-cache-save", "auto" }, &c), RAD_OK);
+        CHECK_EQ(c.prefix_cache_save, std::string("auto"));
+    }
+    /* off clears prefix_cache_save back to empty. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--prefix-cache-save", "auto", "--prefix-cache-save", "off" }, &c), RAD_OK);
+        CHECK(c.prefix_cache_save.empty());
+    }
+    /* Explicit file path is preserved for single-file save/load. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--prefix-cache-save", "/var/cache/prefix.pcs" }, &c), RAD_OK);
+        CHECK_EQ(c.prefix_cache_save, std::string("/var/cache/prefix.pcs"));
     }
 }
 

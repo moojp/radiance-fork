@@ -511,7 +511,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (pump_ && !ranks_.empty() && ranks_[0]->tierx.enabled() &&
             rad_dev_set(ranks_[0]->device) >= 0) {
             const auto lk = sched_.hold();
-            while ((!pump_->copy.empty() || ranks_[0]->tiers.writeback_waiting()) && flush_copies()) {}
+            if (!pump_->copy.empty()) (void)flush_copies(/*wait_wb=*/true);
+            while (ranks_[0]->tiers.writeback_waiting() && flush_copies(/*wait_wb=*/true)) {}
         }
         (void)sched_.drop_vram_prefix_cache();
     }
@@ -863,11 +864,18 @@ int Engine::repin_host_spare(std::string* why) {
     const bool force_buffered = resolve_checkpoint_buffered(cfg_);
     std::string ckpt_dir;
     const bool disk_ckpt = resolve_checkpoint_dir(cfg_, &ckpt_dir);
-    const int rc = !disk_ckpt
-                       ? ck_store_.open(ck_slot_, ck_cap_)
-                       : ck_store_.open_disk(ckpt_dir.c_str(), ck_slot_, ck_slots_,
-                                             (int)cfg_.checkpoint_staging_slots,
-                                             /*allow_buffered=*/true, force_buffered);
+    const int stage_slots = (int)cfg_.checkpoint_staging_slots;
+    int rc = RAD_OK;
+    if (!disk_ckpt) {
+        rc = ck_store_.open(ck_slot_, ck_cap_);
+    } else if (inplace_cache_.active() && !inplace_cache_.ckpt_path().empty()) {
+        rc = ck_store_.open_disk_persistent(inplace_cache_.ckpt_path().c_str(),
+                                            /*preserve_existing=*/false, ck_slot_, ck_slots_,
+                                            stage_slots, /*allow_buffered=*/true, force_buffered);
+    } else {
+        rc = ck_store_.open_disk(ckpt_dir.c_str(), ck_slot_, ck_slots_, stage_slots,
+                                 /*allow_buffered=*/true, force_buffered);
+    }
     if (rc != RAD_OK) {
         *why = !disk_ckpt
                    ? "the checkpoint slots' " + humanb(ck_pinned_) +
@@ -1232,6 +1240,7 @@ Engine::~Engine() {
     table_shares_.clear();
     if (reg_) reg_->close();
     if (slot_base_ >= 0) rad_engine_release(plugins_.arch_plugin, slot_base_, cfg_.tp);
+    inplace_cache_.close();
 }
 
 /* ================================================================== 7. serve */
@@ -1822,6 +1831,7 @@ int Engine::step_loop() {
         /* Read before the step looks for work, so a request added after it found none still wakes
          * the idle wait below. */
         const uint64_t woke = issued ? 0 : sched_.wake_seq();
+        if (!issued) pre_stage_restore();
         int step_st = RAD_OK;
         if (issued) sched_.promote_next();
         else        b = sched_.step(&step_st);
@@ -3574,6 +3584,93 @@ int Engine::arena_step(const RadBatch* b) {
     return RAD_OK;
 }
 
+int64_t Engine::prefix_cache_pinned_bytes() const {
+    if (cfg_.prefix_cache_mib <= 0) return 0;
+    const int64_t cap = cfg_.prefix_cache_mib << 20;
+    if (!ranks_.empty() && ranks_[0]->tiers.host_on()) {
+        int64_t bytes = ranks_[0]->tiers.arena().pinned_bytes();
+        if (ranks_[0]->tiers.arena().mmap_backed()) {
+            int64_t rstage = 0;
+            for (const auto& r : ranks_) rstage += r->tierx.rstage_pinned_bytes();
+            if (rstage == 0) rstage = 2ll * (16ll << 20) * (int64_t)ranks_.size();
+            bytes += rstage;
+        }
+        return bytes;
+    }
+    if (resolve_prefix_cache_mmap(cfg_)) {
+        const int64_t n_ranks =
+            !ranks_.empty() ? (int64_t)ranks_.size() : std::max<int64_t>(1, cfg_.tp);
+        const int64_t rstage_est = 2ll * (16ll << 20) * n_ranks;
+        const int64_t bound = HostArena::kDefaultMaxWbBounceBytes +
+                              HostArena::kDefaultMaxRestoreBounceBytes;
+        return std::min(cap, bound) + rstage_est;
+    }
+    return cap;
+}
+
+void Engine::pre_stage_restore() {
+    if (!pump_ || ranks_.empty() || !ranks_[0]->tierx.enabled()) return;
+    HostArena& arena = ranks_[0]->tiers.arena();
+    if (!arena.mmap_backed()) return;
+
+    TierPump& P = *pump_;
+    uint64_t req_id = 0;
+    std::vector<int32_t> prompt;
+    bool use_cvec = false;
+    const uint64_t cached = P.pre_staged_dirty ? 0 : P.pre_staged_req_id;
+    if (!sched_.peek_waiting_for_restore(cached, &req_id, &prompt, &use_cvec)) {
+        P.pre_staged.clear();
+        P.pre_staged_req_id = 0;
+        return;
+    }
+    /* Already pre-staged for this waiting request (e.g. held behind prefill-room-gate): O(1). */
+    if (!P.pre_staged_dirty && req_id != 0 && req_id == P.pre_staged_req_id) return;
+
+    P.pre_staged.clear();
+    P.pre_staged_req_id = 0;
+
+    std::vector<BlockHash> want;
+    std::vector<int32_t>   slots;
+    {
+        const auto lk = sched_.hold();
+        if (cvec_salt_for(use_cvec) != 0) return;
+        want = ranks_[0]->prefix.restorable_from(prompt, {});
+        if (want.empty()) return;
+        ranks_[0]->tiers.host_slots_of(want, &slots);
+        if (slots.empty()) return;
+        arena.pin_restore_slots(slots.data(), slots.size());
+    }
+
+    /* Runs OUTSIDE sched_.hold() so cold major page faults from NVMe never block HTTP / cancel
+     * threads. Drain previous restore events before overwriting the shared restore bounce ring. */
+    if (P.pre_staged_dirty) {
+        if (drain_restore_events() < 0) {
+            arena.unpin_restore_slots(slots.data(), slots.size());
+            return;
+        }
+        P.pre_staged_dirty = false;
+    }
+
+    P.pre_staged_req_id = req_id;
+
+    arena.advise_willneed(slots.data(), slots.size());
+
+    const size_t cap = (size_t)std::max<int64_t>(0, arena.restore_bounce_capacity());
+    const size_t staged_n = std::min(slots.size(), cap);
+    P.pre_staged.reserve(staged_n);
+    for (size_t i = 0; i < staged_n; ++i) {
+        void* dst = arena.restore_bounce_at((int32_t)i);
+        if (!dst || !arena.read_slot_full(slots[i], dst)) break;
+        P.pre_staged[want[i]] = { slots[i], (int32_t)i };
+    }
+    for (size_t i = staged_n; i < slots.size(); ++i)
+        arena.prefault_slot(slots[i]);
+
+    /* Unpin immediately once copied to restore_base_ and prefaulted; restore_fn matches by
+     * (key, host_slot), so slots do not stay pinned across decode steps while waiting. */
+    arena.unpin_restore_slots(slots.data(), slots.size());
+}
+
 /* Starts the planned tier copy on every rank's transfer stream; a rank that fails to start keeps
  * its error in copy_st. */
 void Engine::issue_planned_copy(TierPump& P) {
@@ -3660,6 +3757,18 @@ void Engine::tier_tick() {
                     if (ranks_[i]->tierx.take_replicated_sum(j.key, &sum) && good)
                         (void)lead.tierx.verify_replicated(j, (int)i, sum);
                 }
+        }
+        HostArena& arena = lead.tiers.arena();
+        if (arena.mmap_backed() && P.wb_batch.valid()) {
+            if (good) {
+                std::vector<int32_t> hslots;
+                hslots.reserve(P.copy.size());
+                for (const TierJob& j : P.copy) hslots.push_back(j.host_slot);
+                arena.wb_commit(P.wb_batch, hslots.data(), (int32_t)hslots.size());
+            } else {
+                arena.wb_abort(P.wb_batch);
+            }
+            P.wb_batch = HostArena::WbBatch{};
         }
         const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
         int st = RAD_OK;
@@ -3816,11 +3925,29 @@ void Engine::tier_tick() {
 
         /* ---- the next idle writeback copy -------------------------------------------------- */
         if (P.copy.empty() && lead.tiers.writeback_waiting()) {
-            {
-                const auto lk = sched_.hold();
-                lead.tiers.plan_writeback(P.max_copy, &P.copy);
+            HostArena& arena = lead.tiers.arena();
+            int64_t limit = P.max_copy;
+            if (arena.mmap_backed()) limit = std::min(limit, arena.wb_free_slots());
+            if (limit > 0) {
+                {
+                    const auto lk = sched_.hold();
+                    lead.tiers.plan_writeback(limit, &P.copy);
+                }
+                if (!P.copy.empty()) {
+                    if (arena.mmap_backed()) {
+                        if (arena.wb_try_acquire((int32_t)P.copy.size(), &P.wb_batch)) {
+                            for (size_t k = 0; k < P.copy.size(); ++k)
+                                P.copy[k].bounce_slot = P.wb_batch.slot_at((int32_t)k);
+                        } else {
+                            const std::vector<char> fail(P.copy.size(), 0);
+                            const auto lk = sched_.hold();
+                            (void)report_tier_jobs(P.copy, fail, now);
+                            P.copy.clear();
+                        }
+                    }
+                    if (!P.copy.empty()) issue_planned_copy(P);
+                }
             }
-            if (!P.copy.empty()) issue_planned_copy(P);
         }
     }
 
@@ -3846,8 +3973,13 @@ void Engine::tier_tick() {
         lead.tiers.plan(P.slow_budget, &jobs);
         if (!jobs.empty()) {
             const std::vector<char> ok(jobs.size(), 1);
-            const auto lk = sched_.hold();
-            if (report_tier_jobs(jobs, ok, now) < 0) return;
+            int rst = RAD_OK;
+            {
+                const auto lk = sched_.hold();
+                rst = report_tier_jobs(jobs, ok, now);
+            }
+            if (rst < 0) return;
+            lead.tiers.arena().flush_freed();
         }
     }
 }
@@ -3857,11 +3989,14 @@ void Engine::expire_tick(uint64_t now_ns) {
     expire_last_ns_ = now_ns;
     PrefixCache& pc = ranks_[0]->prefix;
     if (!pc.enabled()) return;
-    const auto lk = sched_.hold();
-    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    {
+        const auto lk = sched_.hold();
+        (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    }
+    ranks_[0]->tiers.arena().flush_freed();
 }
 
-bool Engine::flush_copies() {
+bool Engine::flush_copies(bool wait_wb) {
     if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
     if (export_inflight_.load(std::memory_order_acquire) > 0) return false;
     TierPump& P = *pump_;
@@ -3875,24 +4010,55 @@ bool Engine::flush_copies() {
     } note{lead.tiers, t0};
     /* Bounded: each round lands one batch of P.max_copy entries; a larger shortfall cannot be
      * relieved in one step. */
+    HostArena& arena = lead.tiers.arena();
     for (int round = 0; round < 64; ++round) {
-        if (P.copy.empty()) {
-            if (!lead.tiers.writeback_waiting()) break;
-            lead.tiers.plan_writeback(P.max_copy, &P.copy);
-            if (P.copy.empty()) break;
-            issue_planned_copy(P);
+        if (!P.copy.empty()) {
+            note.worked = true;
+            bool good = true;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (P.copy_st[i] == 0) P.copy_st[i] = ranks_[i]->tierx.wait_copy();
+                if (P.copy_st[i] < 0) good = false;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            if (arena.mmap_backed() && P.wb_batch.valid()) {
+                if (good) {
+                    std::vector<int32_t> hslots;
+                    hslots.reserve(P.copy.size());
+                    for (const TierJob& j : P.copy) hslots.push_back(j.host_slot);
+                    arena.wb_commit(P.wb_batch, hslots.data(), (int32_t)hslots.size());
+                } else {
+                    arena.wb_abort(P.wb_batch);
+                }
+                P.wb_batch = HostArena::WbBatch{};
+            }
+            const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
+            if (report_tier_jobs(P.copy, ok, rad_mono_ns()) < 0) return false;
+            P.copy.clear();
+            landed = landed || good;
         }
-        note.worked = true;
-        bool good = true;
-        for (size_t i = 0; i < ranks_.size(); ++i) {
-            if (P.copy_st[i] == 0) P.copy_st[i] = ranks_[i]->tierx.wait_copy();
-            if (P.copy_st[i] < 0) good = false;
+        if (!lead.tiers.writeback_waiting()) break;
+        int64_t limit = P.max_copy;
+        if (arena.mmap_backed()) {
+            if (arena.wb_free_slots() <= 0) {
+                if (!wait_wb || !arena.wb_wait_free(1)) break;
+            }
+            limit = std::min(limit, arena.wb_free_slots());
+            if (limit <= 0) break;
         }
-        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-        const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
-        if (report_tier_jobs(P.copy, ok, rad_mono_ns()) < 0) return false;
-        P.copy.clear();
-        landed = landed || good;
+        lead.tiers.plan_writeback(limit, &P.copy);
+        if (P.copy.empty()) break;
+        if (arena.mmap_backed()) {
+            if (arena.wb_try_acquire((int32_t)P.copy.size(), &P.wb_batch)) {
+                for (size_t k = 0; k < P.copy.size(); ++k)
+                    P.copy[k].bounce_slot = P.wb_batch.slot_at((int32_t)k);
+            } else {
+                const std::vector<char> fail(P.copy.size(), 0);
+                (void)report_tier_jobs(P.copy, fail, rad_mono_ns());
+                P.copy.clear();
+                break;
+            }
+        }
+        issue_planned_copy(P);
     }
     return landed;
 }
@@ -3918,12 +4084,41 @@ std::string Engine::prefix_file_identity() const {
     } else {
         id += "; sidecar none";
     }
-    id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld; resume %s grid %lld; ck_disk %d",
+    id += fmt("; %s %s; tp %d; kv %s, state %s; ckpt %s draft_win %d; interval %lld; resume %s grid %lld; rope %s",
               meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
               cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
-              cfg_.checkpoint_dtype.c_str(), cfg_.rope_scaling.c_str(),
+              cfg_.checkpoint_dtype.c_str(), cfg_.checkpoint_draft_window ? 1 : 0,
               (long long)geo_.checkpoint_interval, cfg_.prefix_exact ? "exact" : "nearest",
-              (long long)geo_.grid, ck_store_.disk_mode() ? 1 : 0);
+              (long long)geo_.grid,
+              cfg_.rope_scaling.empty() ? "default" : cfg_.rope_scaling.c_str());
+    if (!cfg_.rope_scaling.empty() && cfg_.max_ctx > 0)
+        id += fmt(" max_len %lld", (long long)cfg_.max_ctx);
+    id += "; arch";
+    for (const auto& r : ranks_) {
+        RadDeviceProps p{};
+        rad_dev_props(r->device, &p);
+        id += fmt(" %s", p.arch[0] ? p.arch : (p.name[0] ? p.name : "host"));
+    }
+    int64_t kv_slot_bytes = 0;
+    if (!ranks_.empty()) {
+        const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+        if (!cg.empty()) {
+            std::vector<const KVManager*> rank_kv;
+            rank_kv.reserve(ranks_.size());
+            for (const auto& r : ranks_) rank_kv.push_back(&r->kv);
+            TierExec::SlotLayout lay;
+            if (TierExec::slot_layout(rank_kv, cg, &lay) == RAD_OK)
+                kv_slot_bytes = lay.slot_bytes;
+        }
+    }
+    int64_t ck_slot_bytes = 0;
+    for (const auto& r : ranks_) ck_slot_bytes += r->kv.checkpoint_bytes();
+    const int64_t ck_stride_bytes =
+        (ck_slot_bytes > 0 && resolve_checkpoint_dir(cfg_))
+            ? align_up(ck_slot_bytes, DirectFile::alignment())
+            : ck_slot_bytes;
+    id += fmt("; arena_slot %lld; ckpt_slot %lld stride %lld",
+              (long long)kv_slot_bytes, (long long)ck_slot_bytes, (long long)ck_stride_bytes);
     for (const KVGroupPlan& p : ranks_[0]->kv.plans())
         id += fmt("; %s kind %d dtype %u ck %u block %lld bytes %lld state %lld layers %lld",
                   p.name.c_str(), p.kind, (unsigned)p.dtype, (unsigned)p.ck_dtype,
@@ -3942,6 +4137,21 @@ static void note_prefix_file(const char* did, const std::string& path,
 
 void Engine::prefix_file_load() {
     if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    if (is_inplace_save_mode(cfg_.prefix_cache_save)) {
+        if (!inplace_cache_.active() || !inplace_cache_.preserve_existing()) return;
+        const uint64_t t0 = rad_mono_ns();
+        PrefixCache::FileStats st;
+        const auto lk = sched_.hold();
+        const int rc = ranks_[0]->prefix.load_inplace(inplace_cache_, &ck_store_, &st);
+        if (rc == RAD_OK) {
+            note_prefix_file("reloaded in-place", inplace_cache_.idx_path(), st,
+                             ranks_[0]->prefix.block_size(), t0);
+        } else {
+            RAD_WARN("prefix cache: in-place reload from %s failed (%s), starting cold",
+                     inplace_cache_.idx_path().c_str(), rad_strerror(rc));
+        }
+        return;
+    }
     const std::string id = prefix_file_identity();
     if (id.empty()) {
         RAD_WARN("prefix cache: --prefix-cache-save needs a .rad container to tell a saved cache's "
@@ -3971,10 +4181,36 @@ void Engine::prefix_file_save() {
     std::lock_guard<std::mutex> save_lk(prefix_save_mu_);
     const uint64_t t0 = rad_mono_ns();
     if (rad_dev_set(ranks_[0]->device) < 0) return;
+    if (is_inplace_save_mode(cfg_.prefix_cache_save)) {
+        if (!inplace_cache_.active()) return;
+        const auto lk = sched_.hold();
+        while (((pump_ && !pump_->copy.empty()) || ranks_[0]->tiers.writeback_waiting()) &&
+               flush_copies(/*wait_wb=*/true)) {}
+        const int ks = ranks_[0]->tiers.arena().sync_mmap();
+        const int cs = ck_store_.disk_mode() ? ck_store_.sync_disk() : RAD_OK;
+        if (ks != RAD_OK || cs != RAD_OK) {
+            RAD_WARN("prefix cache: syncing in-place backing files failed (kv=%s, ckpt=%s); "
+                     "leaving clean=0", rad_strerror(ks), rad_strerror(cs));
+            return;
+        }
+        PrefixCache::FileStats st;
+        const int rc = ranks_[0]->prefix.save_inplace(inplace_cache_, id, &ck_store_, &st);
+        if (rc == RAD_OK)
+            note_prefix_file("saved in-place", inplace_cache_.idx_path(), st,
+                             ranks_[0]->prefix.block_size(), t0);
+        return;
+    }
+    if (ck_store_.disk_mode() && ck_store_.capacity() > 0) {
+        RAD_WARN("prefix cache: monolithic --prefix-cache-save %s does not persist disk-backed "
+                 "checkpoints (0 snapshots will be saved); use --prefix-cache-save auto with "
+                 "--disk-tier-use kv,checkpoints, or keep checkpoints in pinned host RAM",
+                 cfg_.prefix_cache_save.c_str());
+    }
     const auto lk = sched_.hold();
     /* flush_copies lands at most 64 batches a call. */
     while (((pump_ && !pump_->copy.empty()) || ranks_[0]->tiers.writeback_waiting()) &&
-           flush_copies()) {}
+           flush_copies(/*wait_wb=*/true)) {}
+    ranks_[0]->tiers.arena().drain_wb();
     PrefixCache::FileStats st;
     const int rc = ranks_[0]->prefix.save(cfg_.prefix_cache_save, id, ck_store_.mem_arena(), &st);
     if (rc == RAD_OK)
@@ -3998,6 +4234,10 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = "--prefix-cache-save is not configured";
         return RAD_E_INVAL;
     }
+    if (is_inplace_save_mode(target)) {
+        if (why) *why = "in-place persistence saves on clean shutdown; configure --prefix-cache-save FILE to snapshot while serving";
+        return RAD_E_INVAL;
+    }
     if (ranks_.empty()) {
         if (why) *why = "engine has no active ranks";
         return RAD_E_UNSUPPORTED;
@@ -4012,13 +4252,23 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = "a prefix cache save is already in progress";
         return RAD_E_STATE;
     }
+    if (ck_store_.disk_mode() && ck_store_.capacity() > 0) {
+        RAD_WARN("prefix cache: monolithic --prefix-cache-save %s does not persist disk-backed "
+                 "checkpoints (0 snapshots will be saved); use --prefix-cache-save auto with "
+                 "--disk-tier-use kv,checkpoints, or keep checkpoints in pinned host RAM",
+                 target.c_str());
+    }
     const uint64_t t0 = rad_mono_ns();
     PrefixCache::SaveSnapshot snap;
     PrefixCache::FileStats st;
     int rc = RAD_OK;
     int64_t block = 0;
+    /* Drain bulk mmap write-backs outside sched_.hold() so inference/HTTP threads are not blocked,
+     * then drain again under the lock to catch any wb_commit() that raced before we acquired it. */
+    ranks_[0]->tiers.arena().drain_wb();
     auto prepare = [&]() -> int {
         const auto lk = sched_.hold();
+        ranks_[0]->tiers.arena().drain_wb();
         block = ranks_[0]->prefix.block_size();
         /* Skip any P2P snapshot whose async D2H copy is still in flight so we never write partial
          * snapshot bytes. */
@@ -4267,6 +4517,21 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             /* A record still in flight ends the chain here, as a short reservation does below. */
             if (jobs.size() < want.size()) res = RestoreResult::Cut;
             if (jobs.empty()) return res;
+            if (pump_ && !pump_->pre_staged.empty()) {
+                bool matched = false;
+                for (TierJob& j : jobs) {
+                    auto it = pump_->pre_staged.find(j.key);
+                    if (it != pump_->pre_staged.end() && it->second.first == j.host_slot) {
+                        j.bounce_slot = it->second.second;
+                        matched = true;
+                    }
+                }
+                if (matched) {
+                    pump_->pre_staged_dirty = true;
+                    pump_->pre_staged_req_id = 0;
+                    pump_->pre_staged.clear();
+                }
+            }
             std::vector<char> ok(jobs.size(), 1);
             {
                 std::lock_guard<std::mutex> tlk(tierx_mu_);

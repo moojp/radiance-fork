@@ -56,6 +56,7 @@
 
 namespace rad {
 
+class CheckpointStore;
 class IdleTiers;
 
 /* ------------------------------------------------------------------ block identity */
@@ -569,6 +570,56 @@ public:
              FileStats* out) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
              FileStats* out);
+
+    /* Zero-copy in-place restart persistence (--prefix-cache-save auto) for coupled sparse mmap
+     * KV (.kv) + disk checkpoints (.ckpt) using a separate .idx file (NO header inside .kv/.ckpt).
+     * Startup acquires flock(LOCK_EX | LOCK_NB) on .idx, validates clean == 1 + identity +
+     * (st_ino, st_size) + checksum, and immediately flips clean = 0 + fdatasync before serving. */
+    struct InPlace {
+        InPlace() = default;
+        ~InPlace() { close(); }
+        InPlace(const InPlace&) = delete;
+        InPlace& operator=(const InPlace&) = delete;
+
+        struct Spec {
+            std::string kv_dir;
+            std::string ckpt_dir;       /* empty => same as kv_dir */
+            std::string identity;
+            int64_t     kv_slot_bytes = 0;
+            int64_t     kv_cap_slots = 0;
+            int64_t     block_size = 0;
+            bool        want_ckpt = false;
+            int64_t     ckpt_slot_bytes = 0;
+            int64_t     ckpt_stride = 0;
+            int64_t     ckpt_cap_slots = 0;
+        };
+
+        static std::string key_for(const std::string& identity);
+
+        /* Returns RAD_E_FULL if another process already holds flock on .idx. */
+        int  prepare(const Spec& s);
+        void close();
+
+        bool active() const            { return idx_fd_ >= 0; }
+        bool preserve_existing() const { return preserve_; }
+        int  idx_fd() const            { return idx_fd_; }
+        const std::string& idx_path() const    { return idx_path_; }
+        const std::string& kv_path() const     { return kv_path_; }
+        const std::string& ckpt_path() const   { return ckpt_path_; }
+        const std::string& cold_reason() const { return cold_reason_; }
+        const std::vector<uint8_t>& staged_payload() const { return staged_; }
+        void clear_staged() { staged_.clear(); staged_.shrink_to_fit(); preserve_ = false; }
+
+    private:
+        int                  idx_fd_ = -1;
+        bool                 preserve_ = false;
+        std::string          idx_path_, kv_path_, ckpt_path_, cold_reason_;
+        std::vector<uint8_t> staged_;
+    };
+
+    int save_inplace(InPlace& ip, const std::string& identity, const CheckpointStore* ck_store,
+                     FileStats* out) const;
+    int load_inplace(InPlace& ip, CheckpointStore* ck_store, FileStats* out);
 
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a

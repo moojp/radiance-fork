@@ -83,6 +83,7 @@ struct TierJob {
      * write-back, or the blocks the engine allocated for a promotion. */
     std::vector<int32_t> blocks;
     int32_t   host_slot = -1;
+    int32_t   bounce_slot = -1;     /* mmap mode: pinned bounce ring slot for DMA */
     int64_t   bytes = 0;
 
     /* Whether a promotion's scatter may have run. A restore reserves every block first and cuts
@@ -108,6 +109,14 @@ public:
         /* Tokens one entry covers (the cache's block size), for the report and the warning when
          * the tier cannot hold a conversation. */
         int64_t block_tokens    = 0;
+        /* Sparse MAP_SHARED mmap backing directory (empty = pinned host RAM). When `mmap_path` is
+         * non-empty, opens a persistent file at that exact path (preserving contents when
+         * `mmap_preserve` is true) instead of an ephemeral PID-named file in `mmap_dir`. */
+        std::string mmap_dir;
+        std::string mmap_path;
+        bool    mmap_preserve = false;
+        int64_t wb_bounce_slots      = 0;
+        int64_t restore_bounce_slots = 0;
     };
 
     int  configure(const Config& c);
@@ -180,6 +189,10 @@ public:
     /* A promotion for a lookup that hit off-device. False when the entry is not in host memory or
      * has a job out. */
     bool plan_promote(const BlockHash& key, TierJob* out);
+
+    /* Non-mutating lookup of the leading contiguous prefix of `keys` currently resident on the
+     * host tier and not pending/doomed. Used by mmap pre-staging outside the scheduler lock. */
+    void host_slots_of(const std::vector<BlockHash>& keys, std::vector<int32_t>* out) const;
 
     /* The engine finished or failed a job. A failure restores the record's previous state with
      * its storage intact, except a started ToDevice, which may have half-scattered and so drops

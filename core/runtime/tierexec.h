@@ -79,6 +79,12 @@ public:
                            const std::vector<int32_t>& groups, SlotLayout* out);
     void close();
     bool enabled() const { return enabled_; }
+    /* Per-rank pinned host staging buffers (rstage_[2]) used for mmap restore H2D copies. */
+    int64_t rstage_pinned_bytes() const {
+        return (enabled_ && tiers_ && tiers_->arena().mmap_backed())
+                   ? 2ll * (int64_t)max_batch_ * entry_bytes_
+                   : 0;
+    }
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
@@ -326,6 +332,13 @@ private:
     RadEvent  ev_compute_ = nullptr;  /* the compute stream, as a copy out found it */
     RadEvent  ev_copy_ = nullptr;     /* the last copy out, landed */
     RadEvent  ev_restore_ = nullptr;  /* the last restore, landed */
+    /* Per-rank double-buffered pinned restore staging, allocated lazily in device_init() ONLY
+     * when the host arena is mmap-backed. Used for overflow/unstaged restore chunks so multi-rank
+     * restores never race on a shared bounce buffer. */
+    char*     rstage_[2] = {};
+    RadEvent  rstage_ev_[2] = {};
+    bool      rstage_used_[2] = {};
+    int       rstage_next_ = 0;
     bool      copy_out_ = false;
     /* Transfer stream. Each stream costs a hardware queue, and a fourth queue costs this card 65% of
      * its decode step, so the tier borrows the expert mover's maintenance stream
@@ -346,7 +359,7 @@ private:
     bool      verify_rep_ = false;    /* a follower gathering the replicated groups to verify */
     std::unordered_map<BlockHash, uint64_t, BlockHashHash> out_sum_;
     std::unordered_map<BlockHash, uint64_t, BlockHashHash> rep_sum_;   /* follower */
-    struct VerifyNote { BlockHash key; int32_t host_slot = -1; int64_t ord = -1; };
+    struct VerifyNote { BlockHash key; int32_t host_slot = -1; int32_t bounce_slot = -1; int64_t ord = -1; };
     std::vector<VerifyNote> verify_pending_;
     char*     vrep_ = nullptr;        /* pinned, max_copy_ * rep_bytes_: a follower's gather */
     void      verify_note(const BlockHash& key, const char* slot);

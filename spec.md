@@ -1210,10 +1210,12 @@ Host memory is the last tier. `prefix-cache-mib` sizes it (default 0, off), and 
 drops its least recently used entries, for a copy worth more than they are. A chain is stamped
 with one clock, and among equals the deeper block is worth less, in VRAM and on the host, so a
 conversation larger than the tier loses its end and keeps its start, the part a lookup reaches.
-A host hit is restored to the device. Nothing is written to
-a drive: a disk tier would be written at the prefill rate to save re-prefills only for what
-outgrows VRAM and host memory together. Restoring a 200K-token prefix over PCIe takes a fraction of
-a second; re-prefilling it takes minutes.
+A host hit is restored to the device. By default, the full capacity is pinned in host RAM. With
+`--disk-tier DIR --disk-tier-use kv` (or `memory.disk-tier` + `disk-tier-use: kv` in fleet YAML),
+the host KV tier is backed by a sparse memory-mapped file in `DIR` behind a bounded pinned DMA
+staging ring, so hot KV stays in the OS page cache and cold KV spills to disk without locking
+large pinned RAM (freed slots reclaim disk space). Restoring a 200K-token prefix over PCIe takes a
+fraction of a second; re-prefilling it takes minutes.
 
 **Every entry expires.** An entry unused for `prefix-cache-ttl` seconds (default 3600, `0` for
 never) leaves whichever tier holds it. A hit or a publish stamps every block of its chain, so a
@@ -1224,11 +1226,17 @@ it. A snapshot expires with the entry it is keyed by.
 loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
 valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The
 next start loads the file before the first step if its identity matches (the container's path,
-size and change time, the build, the KV layout), then deletes it; a mismatch, a short file or a bad
-checksum deletes it and starts cold. Nothing is written while serving and a load writes nothing, so
-the write volume is at most one host tier plus one snapshot store per stop. Rows served under a
-runtime LoRA adapter are not saved, nor their blocks: an adapter's load uid is part of every
-block's key, and the next process loads it under a new uid.
+size and change time, the build, the KV/checkpoint/RoPE layout and GPU target), then deletes it; a
+mismatch, a short file or a bad checksum deletes it and starts cold. Nothing is written while
+serving and a load writes nothing, so the write volume is at most one host tier plus one snapshot
+store per stop. Rows served under a runtime LoRA adapter are not saved, nor their blocks: an
+adapter's load uid is part of every block's key, and the next process loads it under a new uid.
+
+When `prefix-cache-save auto` is set with file-backed KV (and optional disk-backed checkpoints),
+the backing files are reused in place across clean restarts instead of copying on shutdown and
+startup: the server locks the cache entry (falling back to ephemeral files if another process holds
+it), reloads only after a clean shutdown whose identity and geometry match, and starts cold after
+an unclean exit or mismatch.
 
 **The pool is layer-major.** A logical block is `n_layers` fragments of a few hundred bytes, so
 moving blocks one at a time would be all dispatch cost. Within a layer blocks are dense rows, so

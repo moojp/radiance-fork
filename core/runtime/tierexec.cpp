@@ -235,6 +235,12 @@ void TierExec::release_device() {
     if (ev_compute_) { rad_event_destroy(ev_compute_); ev_compute_ = nullptr; }
     if (ev_copy_)    { rad_event_destroy(ev_copy_);    ev_copy_ = nullptr; }
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
+    for (int i = 0; i < 2; ++i) {
+        if (rstage_[i])    { rad_dev_free(rstage_[i], RAD_MEM_HOST_PINNED); rstage_[i] = nullptr; }
+        if (rstage_ev_[i]) { rad_event_destroy(rstage_ev_[i]); rstage_ev_[i] = nullptr; }
+        rstage_used_[i] = false;
+    }
+    rstage_next_ = 0;
 }
 
 /* Builds the device side on first use, never at bringup (same rule as Ctx::lane_init()). Built
@@ -255,6 +261,15 @@ int TierExec::device_init() {
     bool ev = rad_event_create(&ev_compute_) == RAD_OK && rad_event_create(&ev_copy_) == RAD_OK &&
               rad_event_create(&ev_restore_) == RAD_OK;
     for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ring_ev_[i]) == RAD_OK;
+    if (tiers_ && tiers_->arena().mmap_backed()) {
+        for (int i = 0; i < 2 && ev; ++i) {
+            rstage_[i] = (char*)rad_dev_alloc((int64_t)max_batch_ * entry_bytes_,
+                                              RAD_MEM_HOST_PINNED);
+            ev = rstage_[i] != nullptr && rad_event_create(&rstage_ev_[i]) == RAD_OK;
+            rstage_used_[i] = false;
+        }
+        rstage_next_ = 0;
+    }
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
      * the tiers run as they would without RADIANCE_DEBUG_TIER_VERIFY. */
     if (verify_rep_) {
@@ -370,7 +385,10 @@ bool TierExec::take_replicated_sum(const BlockHash& key, uint64_t* sum) {
 
 bool TierExec::verify_replicated(const TierJob& j, int rank, uint64_t follower_sum) {
     if (!verify_ || !leader_ || rep_bytes_ <= 0 || !tiers_ || j.host_slot < 0) return false;
-    const char* slot = (const char*)tiers_->arena().at(j.host_slot);
+    const HostArena& a = tiers_->arena();
+    const char* slot = a.mmap_backed() && j.bounce_slot >= 0
+                           ? (const char*)a.wb_bounce_at(j.bounce_slot)
+                           : (const char*)a.at(j.host_slot);
     if (!slot) return false;
     ++st_.rep_checked;
     const uint64_t mine = tier_fnv(slot, rep_bytes_);
@@ -438,8 +456,16 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
         };
 
         for (int64_t k = 0; k < n; ++k) {
-            const int32_t s0 = order[first + (size_t)k]->host_slot;
-            char* host = arena ? (char*)arena->at(s0) : nullptr;
+            const TierJob* job = order[first + (size_t)k];
+            char* host = nullptr;
+            if (arena) {
+                if (arena->mmap_backed()) {
+                    host = out ? (char*)arena->wb_bounce_at(job->bounce_slot)
+                               : (char*)arena->restore_bounce_at(job->bounce_slot);
+                } else {
+                    host = (char*)arena->at(job->host_slot);
+                }
+            }
             if (!host) return RAD_E_STATE;
             char* dev = (char*)stage_ + k * entry_bytes_;
             if (out) {
@@ -604,7 +630,8 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
         int64_t ord = 0;
         for (const TierJob& j : jobs) {
             const bool moved = !j.blocks.empty();
-            verify_pending_.push_back({j.key, moved ? j.host_slot : -1, moved ? ord : -1});
+            verify_pending_.push_back({j.key, moved ? j.host_slot : -1,
+                                       moved ? j.bounce_slot : -1, moved ? ord : -1});
             if (moved) ++ord;
         }
     }
@@ -618,12 +645,17 @@ int TierExec::copy_state() {
     if (q == 0) return 0;
     copy_out_ = false;
     if (q > 0 && verify_) {
+        const HostArena& a = tiers_->arena();
         for (const VerifyNote& v : verify_pending_) {
             if (v.host_slot < 0) continue;
-            if (leader_)
-                verify_note(v.key, (const char*)tiers_->arena().at(v.host_slot));
-            else if (verify_rep_ && vrep_ && v.ord >= 0)
+            if (leader_) {
+                const char* slot = a.mmap_backed() && v.bounce_slot >= 0
+                                       ? (const char*)a.wb_bounce_at(v.bounce_slot)
+                                       : (const char*)a.at(v.host_slot);
+                verify_note(v.key, slot);
+            } else if (verify_rep_ && vrep_ && v.ord >= 0) {
                 rep_sum_[v.key] = tier_fnv(vrep_ + v.ord * rep_bytes_, rep_bytes_);
+            }
         }
     }
     verify_pending_.clear();
@@ -738,9 +770,22 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 
     order_.clear();
     for (size_t i = 0; i < m; ++i) order_.push_back(&jobs[i]);
-    if (!from && !p2p_in && arena)
-        for (size_t i = 0; i < m; ++i)
-            verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
+    if (!from && !p2p_in && arena && verify_ && leader_) {
+        std::vector<char> vtmp;
+        for (size_t i = 0; i < m; ++i) {
+            if (arena->mmap_backed()) {
+                if (jobs[i].bounce_slot >= 0) {
+                    verify_check(jobs[i].key, (const char*)arena->restore_bounce_at(jobs[i].bounce_slot));
+                } else {
+                    vtmp.resize((size_t)arena->slot_bytes());
+                    if (arena->read_slot_full(jobs[i].host_slot, vtmp.data()))
+                        verify_check(jobs[i].key, vtmp.data());
+                }
+            } else {
+                verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
+            }
+        }
+    }
 
     /* Order restores on `stream_` after prior work on `compute` (e.g. a non-final prefill chunk
      * whose window/cancelled blocks were just recycled) so scatter writes cannot race in-flight
@@ -768,6 +813,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     int32_t* d = idx_dev_  + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
     int st = RAD_OK;
     size_t done = 0;
+    bool mmap_advised = false;
     for (size_t s = 0; s < m && st == RAD_OK; s += (size_t)chain_idx_) {
         const int64_t c = std::min<int64_t>(chain_idx_, (int64_t)(m - s));
         if (ring_used_[ri] && (st = rad_event_sync(ring_ev_[ri])) != RAD_OK) break;
@@ -812,9 +858,53 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                     continue;
                 }
             }
-            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,
-                                nullptr, p2p_in, p2p_rank)) != RAD_OK)
+            bool use_mmap_stream = false;
+            if (!p2p_in && !slice && arena && arena->mmap_backed()) {
+                for (int64_t k = 0; k < cc; ++k) {
+                    if (order_[s + (size_t)(b + k)]->bounce_slot < 0) {
+                        use_mmap_stream = true;
+                        break;
+                    }
+                }
+            }
+            if (use_mmap_stream) {
+                if (!mmap_advised) {
+                    mmap_advised = true;
+                    std::vector<int32_t> rem;
+                    rem.reserve(m - (s + (size_t)b));
+                    for (size_t j = s + (size_t)b; j < m; ++j)
+                        if (order_[j]->bounce_slot < 0) rem.push_back(order_[j]->host_slot);
+                    if (!rem.empty()) arena->advise_willneed(rem.data(), rem.size());
+                }
+                const int half = rstage_next_;
+                rstage_next_ ^= 1;
+                if (!rstage_[half]) { st = RAD_E_STATE; break; }
+                if (rstage_used_[half] && (st = rad_event_sync(rstage_ev_[half])) != RAD_OK) break;
+                for (int64_t k = 0; k < cc; ++k) {
+                    const TierJob* job = order_[s + (size_t)(b + k)];
+                    char* dst = rstage_[half] + k * entry_bytes_;
+                    if (job->bounce_slot >= 0) {
+                        const char* src = (const char*)arena->restore_bounce_at(job->bounce_slot);
+                        if (!src) { st = RAD_E_STATE; break; }
+                        if (rep_bytes_ > 0) std::memcpy(dst, src, (size_t)rep_bytes_);
+                        if (own_bytes_ > 0) std::memcpy(dst + rep_bytes_, src + slot_off_, (size_t)own_bytes_);
+                    } else {
+                        if (!arena->read_slot_windows(job->host_slot, dst, rep_bytes_,
+                                                      dst + rep_bytes_, slot_off_, own_bytes_)) {
+                            st = RAD_E_STATE;
+                            break;
+                        }
+                    }
+                }
+                if (st != RAD_OK) break;
+                if ((st = rad_memcpy_async(stage_, rstage_[half], cc * entry_bytes_, stream_)) != RAD_OK)
+                    break;
+                if ((st = rad_event_record(rstage_ev_[half], stream_)) != RAD_OK) break;
+                rstage_used_[half] = true;
+            } else if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,
+                                       nullptr, p2p_in, p2p_rank)) != RAD_OK) {
                 break;
+            }
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,

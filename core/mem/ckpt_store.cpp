@@ -133,22 +133,62 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         return frc;
     }
 
-    const std::string path_key = ckpt_path_key(path);
-    {
-        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
-        g_open_ckpt_paths.insert(path_key);
-    }
-    auto release_open_path = [&]() {
+    const int rc = finish_open_disk(std::move(path), /*persistent=*/false, slot_bytes, stride,
+                                    n_slots, staging_slots);
+    if (rc != RAD_OK) {
         std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
         g_open_ckpt_paths.erase(path_key);
-    };
+        return rc;
+    }
+    open_path_key_ = std::move(path_key);
+    return RAD_OK;
+}
 
+int CheckpointStore::open_disk_persistent(const char* path, bool preserve_existing,
+                                          int64_t slot_bytes, int64_t n_slots, int staging_slots,
+                                          bool allow_buffered, bool force_buffered) {
+    close();
+    if (!path || !*path || slot_bytes <= 0 || n_slots <= 0 || staging_slots <= 0)
+        return RAD_E_INVAL;
+
+    const int64_t stride = align_up(slot_bytes, DirectFile::alignment());
+    if (staging_slots > INT64_MAX / stride || n_slots > INT64_MAX / stride)
+        return RAD_E_NOMEM;
+    const int64_t total_bytes = n_slots * stride;
+
+    const int dio_flags = RAD_DIO_WRITE |
+                          (preserve_existing ? 0 : (RAD_DIO_CREATE | RAD_DIO_TRUNC)) |
+                          (force_buffered ? RAD_DIO_BUFFERED
+                                          : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
+    const int frc = file_.open(path, dio_flags);
+    if (frc != RAD_OK) return frc;
+
+    if (preserve_existing) {
+        struct stat st{};
+        if (::fstat(file_.fd(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            (int64_t)st.st_size != total_bytes) {
+            file_.close();
+            return RAD_E_FORMAT;
+        }
+    } else {
+        if (::ftruncate(file_.fd(), (off_t)total_bytes) != 0) {
+            RAD_ERR("checkpoint store: ftruncate(%s, %lld) failed: %s", path,
+                    (long long)total_bytes, std::strerror(errno));
+            file_.close();
+            return RAD_E_IO;
+        }
+    }
+    return finish_open_disk(std::string(path), /*persistent=*/true, slot_bytes, stride, n_slots,
+                            staging_slots);
+}
+
+int CheckpointStore::finish_open_disk(std::string path, bool persistent, int64_t slot_bytes,
+                                      int64_t stride, int64_t n_slots, int staging_slots) {
     const int64_t stage_total = stride * (int64_t)staging_slots;
     staging_base_ = rad_dev_alloc(stage_total, RAD_MEM_HOST_PINNED);
     if (!staging_base_) {
         file_.close();
-        ::unlink(path.c_str());
-        release_open_path();
+        if (!persistent) ::unlink(path.c_str());
         return RAD_E_NOMEM;
     }
     if (((uintptr_t)staging_base_ % (uintptr_t)DirectFile::alignment()) != 0) {
@@ -157,15 +197,14 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         rad_dev_free(staging_base_, RAD_MEM_HOST_PINNED);
         staging_base_ = nullptr;
         file_.close();
-        ::unlink(path.c_str());
-        release_open_path();
+        if (!persistent) ::unlink(path.c_str());
         return RAD_E_INVAL;
     }
     std::memset(staging_base_, 0, (size_t)stage_total);
 
     disk_path_     = std::move(path);
-    open_path_key_ = std::move(path_key);
     disk_mode_     = true;
+    persistent_    = persistent;
     slot_bytes_    = slot_bytes;
     stride_bytes_  = stride;
     cap_slots_     = n_slots;
@@ -226,11 +265,11 @@ void CheckpointStore::close() {
     }
     file_.close();
     if (!disk_path_.empty()) {
-        ::unlink(disk_path_.c_str());
+        if (!persistent_) ::unlink(disk_path_.c_str());
         disk_path_.clear();
     }
     if (!open_path_key_.empty()) {
-        {
+        if (!persistent_) {
             std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
             g_open_ckpt_paths.erase(open_path_key_);
         }
@@ -246,6 +285,7 @@ void CheckpointStore::close() {
     write_fail_hook_  = nullptr;
 
     disk_mode_    = false;
+    persistent_   = false;
     slot_bytes_   = 0;
     stride_bytes_ = 0;
     cap_slots_    = 0;
@@ -609,6 +649,33 @@ void CheckpointStore::drain() {
     for (RadEvent ev : to_sync) (void)rad_event_sync(ev);
     lk.lock();
     reap_restores_locked();
+}
+
+int CheckpointStore::sync_disk() {
+    if (!disk_mode_ || !file_.is_open()) return RAD_OK;
+    drain();
+    if (::fdatasync(file_.fd()) != 0) return RAD_E_IO;
+    return RAD_OK;
+}
+
+bool CheckpointStore::stat_backing(uint64_t* ino, int64_t* size) const {
+    if (!disk_mode_ || !file_.is_open()) return false;
+    struct stat st{};
+    if (::fstat(file_.fd(), &st) != 0) return false;
+    if (ino) *ino = (uint64_t)st.st_ino;
+    if (size) *size = (int64_t)st.st_size;
+    return true;
+}
+
+bool CheckpointStore::mark_slot_used(int32_t slot) {
+    if (!disk_mode_) return arena_.mark_slot_used(slot);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!file_.is_open() || slot < 0 || slot >= cap_slots_ || is_used_locked(slot)) return false;
+    bits_[(size_t)(slot >> 6)] |= 1ull << (slot & 63);
+    ++used_;
+    slots_[(size_t)slot] = SlotMeta{};
+    if (slot + 1 > cursor_) cursor_ = slot + 1 >= cap_slots_ ? 0 : slot + 1;
+    return true;
 }
 
 void CheckpointStore::set_write_delay_hook(std::function<void(int32_t)> hook) {

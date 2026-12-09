@@ -907,6 +907,83 @@ TEST(concurrent_open_disk_in_same_dir_preserves_every_live_backing_file) {
     }
 }
 
+TEST(open_disk_persistent_roundtrip_and_size_validation) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    const std::string ck_path = td.path + "/radiance-cache-0123456789abcdef.ckpt";
+    constexpr int64_t kSlotBytes = 4096;
+    constexpr int64_t kSlots = 4;
+    int32_t saved_slot = -1;
+    uint64_t ino1 = 0;
+    int64_t size1 = 0;
+
+    {
+        CheckpointStore store;
+        REQUIRE_EQ(store.open_disk_persistent(ck_path.c_str(), /*preserve_existing=*/false,
+                                              kSlotBytes, kSlots, /*staging_slots=*/2,
+                                              /*allow_buffered=*/true, /*force_buffered=*/true),
+                   RAD_OK);
+        CHECK(store.disk_mode());
+        CHECK(store.persistent());
+        CHECK(store.stat_backing(&ino1, &size1));
+        CHECK_EQ(size1, kSlots * store.stride_bytes());
+
+        saved_slot = store.alloc();
+        REQUIRE(saved_slot >= 0);
+        CheckpointStore::SaveHandle sh;
+        REQUIRE_EQ(store.begin_save(saved_slot, &sh), RAD_OK);
+        fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x7A);
+        store.commit_save(sh);
+        CHECK_EQ(store.sync_disk(), RAD_OK);
+        store.close();
+    }
+
+    /* Persistent file must NOT be unlinked on close(). */
+    struct stat st{};
+    REQUIRE_EQ(::stat(ck_path.c_str(), &st), 0);
+    CHECK_EQ((uint64_t)st.st_ino, ino1);
+
+    /* Reopen with preserve_existing=true and verify slot contents in-place. */
+    {
+        CheckpointStore store;
+        REQUIRE_EQ(store.open_disk_persistent(ck_path.c_str(), /*preserve_existing=*/true,
+                                              kSlotBytes, kSlots, /*staging_slots=*/2,
+                                              /*allow_buffered=*/true, /*force_buffered=*/true),
+                   RAD_OK);
+        CHECK(store.mark_slot_used(saved_slot));
+        CHECK(!store.mark_slot_used(saved_slot));  /* already used */
+        CHECK_EQ(store.used_slots(), 1ll);
+
+        CheckpointStore::RestoreHandle rh;
+        REQUIRE_EQ(store.acquire_restore(saved_slot, &rh), RAD_OK);
+        CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x7A));
+        store.finish_restore(rh);
+        store.close();
+    }
+
+    /* Capacity mismatch under preserve_existing=true must fail with RAD_E_FORMAT. */
+    {
+        CheckpointStore store;
+        CHECK_EQ(store.open_disk_persistent(ck_path.c_str(), /*preserve_existing=*/true,
+                                            kSlotBytes, kSlots * 2, /*staging_slots=*/2,
+                                            /*allow_buffered=*/true, /*force_buffered=*/true),
+                 RAD_E_FORMAT);
+    }
+
+    /* Missing file under preserve_existing=true must fail without creating a 0-byte file. */
+    {
+        const std::string missing = td.path + "/does-not-exist.ckpt";
+        CheckpointStore store;
+        CHECK(store.open_disk_persistent(missing.c_str(), /*preserve_existing=*/true,
+                                         kSlotBytes, kSlots, /*staging_slots=*/2,
+                                         /*allow_buffered=*/true, /*force_buffered=*/true) != RAD_OK);
+        struct stat mst{};
+        CHECK_EQ(::stat(missing.c_str(), &mst), -1);
+        CHECK_EQ(errno, ENOENT);
+    }
+}
+
 TEST(async_hole_punch_on_free_drains_and_handles_reallocated_slot) {
     TempDir td;
     REQUIRE(!td.path.empty());

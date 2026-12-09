@@ -4180,7 +4180,8 @@ int Fleet::run() {
                 long long pid = 0;
                 if ((std::sscanf(n.c_str(), "radiance-park-%lld-", &pid) == 1 ||
                      std::sscanf(n.c_str(), "radiance-vmem-%lld-", &pid) == 1 ||
-                     std::sscanf(n.c_str(), "radiance-ckpt-%lld-", &pid) == 1) && pid > 0 &&
+                     std::sscanf(n.c_str(), "radiance-ckpt-%lld-", &pid) == 1 ||
+                     std::sscanf(n.c_str(), "radiance-kv-%lld-", &pid) == 1) && pid > 0 &&
                     kill((pid_t)pid, 0) != 0 && errno == ESRCH)
                     fs::remove(f.path(), ec);
             }

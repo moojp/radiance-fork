@@ -1215,7 +1215,7 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
 }
 
 TEST(memory_disk_tier_use_propagation_and_override) {
-    /* Backwards compat: memory.disk-tier without disk-tier-use keeps models parking on, ckpt off,
+    /* Backwards compat: memory.disk-tier without disk-tier-use keeps models parking on, kv/ckpt off,
      * and emits a warning once at fleet YAML load. */
     {
         fleet::FleetConfig fc;
@@ -1254,14 +1254,14 @@ TEST(memory_disk_tier_use_propagation_and_override) {
         REQUIRE_EQ(yload(
             "memory:\n"
             "  disk-tier: /var/cache/r\n"
-            "  disk-tier-use: checkpoints\n"
+            "  disk-tier-use: kv,checkpoints\n"
             "models:\n"
             "  a: {model: /m/a.rad}\n"
             "  b: {model: /m/b.rad, disk-tier-use: none}\n",
             &fc), RAD_OK);
         CHECK(fc.disk_tier_use_set);
         CHECK(!fc.disk_tier_models_enabled());
-        CHECK_EQ(fc.models[0].cfg.disk_tier_use, std::string("checkpoints"));
+        CHECK_EQ(fc.models[0].cfg.disk_tier_use, std::string("kv,checkpoints"));
         CHECK_EQ(fc.models[1].cfg.disk_tier_use, std::string("none"));
     }
 

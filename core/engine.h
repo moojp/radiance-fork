@@ -27,6 +27,7 @@
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
 #include "mem/parcel.h"
+#include "mem/prefix.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -133,11 +134,14 @@ public:
     /* For the broker while its grant waits for room: other engines' bring-ups go on meanwhile,
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
+    /* Pinned host bytes needed by the prefix-cache host tier: the full --prefix-cache-mib in
+     * pinned mode, or only the bounded DMA bounce ring in sparse mmap mode. */
+    int64_t prefix_cache_pinned_bytes() const;
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib)) << 20) +
+               prefix_cache_pinned_bytes() + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -329,6 +333,9 @@ private:
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
     struct Rank;
+    /* Declared before ranks_ and ck_store_ so flock on .idx stays held until HostArena and
+     * CheckpointStore have closed their persistent .kv/.ckpt backing files. */
+    PrefixCache::InPlace inplace_cache_;
     std::vector<std::unique_ptr<Rank>> ranks_;
     /* Per rank and KV group, that rank's stream view or null; the batch builder takes these, since it
      * cannot reach each rank's manager. */
@@ -1213,8 +1220,13 @@ private:
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
-     * eviction that would otherwise erase what the copies cover. True when any landed. */
-    bool flush_copies();
+     * eviction that would otherwise erase what the copies cover. True when any landed.
+     * `wait_wb`: in mmap mode, only quiet/shutdown callers (park, prefix_file_save) wait for
+     * write-back bounce ring room; serving callers break immediately without stalling sched_. */
+    bool flush_copies(bool wait_wb = false);
+    /* mmap mode: pre-stage the next waiting request's off-device KV from mmap into the pinned
+     * restore bounce buffer (with MADV_WILLNEED readahead) outside sched_.hold() before step(). */
+    void pre_stage_restore();
     /* --prefix-cache-save: what a saved cache must match to be loaded, the load before the step
      * loop starts, and the save after it stopped (PrefixCache::save). */
     std::string prefix_file_identity() const;

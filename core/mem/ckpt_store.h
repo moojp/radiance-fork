@@ -66,11 +66,24 @@ public:
     int  open_disk(const char* dir, int64_t slot_bytes, int64_t n_slots,
                    int staging_slots = kDefaultStagingSlots, bool allow_buffered = true,
                    bool force_buffered = false);
+    /* Persistent disk mode at an exact `path` (NOT unlinked on close). When `preserve_existing`
+     * is true, validates existing file size == n_slots * stride and keeps its contents intact for
+     * zero-copy in-place restart reload; otherwise truncates and recreates. */
+    int  open_disk_persistent(const char* path, bool preserve_existing, int64_t slot_bytes,
+                              int64_t n_slots, int staging_slots = kDefaultStagingSlots,
+                              bool allow_buffered = true, bool force_buffered = false);
 
     void close();
 
     bool               enabled() const      { return disk_mode_ ? file_.is_open() : arena_.enabled(); }
     bool               disk_mode() const    { return disk_mode_; }
+    bool               persistent() const   { return persistent_; }
+    /* Drain writer thread and fdatasync the disk backing file. */
+    int                sync_disk();
+    /* Stat the open disk backing file (st_ino and st_size). */
+    bool               stat_backing(uint64_t* ino, int64_t* size) const;
+    /* Mark a specific slot used during in-place restart reload. False if invalid or already used. */
+    bool               mark_slot_used(int32_t slot);
     HostArena*         mem_arena()          { return disk_mode_ ? nullptr : &arena_; }
     const HostArena*   mem_arena() const    { return disk_mode_ ? nullptr : &arena_; }
     bool               direct() const       { return disk_mode_ && file_.direct(); }
@@ -203,11 +216,14 @@ private:
     int  record_event(int32_t buf_idx, bool for_restore, size_t rank_idx, RadStream stream);
     void maybe_reap_doomed_slot_locked(int32_t slot);
     void reap_restores_locked();
+    int  finish_open_disk(std::string path, bool persistent, int64_t slot_bytes, int64_t stride,
+                          int64_t n_slots, int staging_slots);
     void writer_loop();
     int  parallel_io(void* buf, int64_t off, int64_t bytes, bool write);
 
     HostArena  arena_;
     bool       disk_mode_ = false;
+    bool       persistent_ = false;
 
     DirectFile  file_;
     std::string disk_path_;

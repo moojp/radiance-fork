@@ -24,9 +24,18 @@ int IdleTiers::configure(const Config& c) {
     cfg_ = c;
 
     if (cfg_.host_cap_bytes > 0 && cfg_.entry_bytes > 0) {
-        const int st = arena_.open(cfg_.entry_bytes, cfg_.host_cap_bytes);
+        const int st = !cfg_.mmap_path.empty()
+            ? arena_.open_mmap_persistent(cfg_.mmap_path.c_str(), cfg_.mmap_preserve,
+                                          cfg_.entry_bytes, cfg_.host_cap_bytes,
+                                          cfg_.wb_bounce_slots, cfg_.restore_bounce_slots)
+            : cfg_.mmap_dir.empty()
+                ? arena_.open(cfg_.entry_bytes, cfg_.host_cap_bytes)
+                : arena_.open_mmap(cfg_.mmap_dir.c_str(), cfg_.entry_bytes, cfg_.host_cap_bytes,
+                                   cfg_.wb_bounce_slots, cfg_.restore_bounce_slots);
         if (st != RAD_OK) {
-            RAD_WARN("kv tiers: no pinned host memory for %s, the host tier is off",
+            RAD_WARN("kv tiers: no %s for %s, the host tier is off",
+                     (cfg_.mmap_dir.empty() && cfg_.mmap_path.empty()) ? "pinned host memory"
+                                                                       : "mmap backing",
                      humanb(cfg_.host_cap_bytes).c_str());
             cfg_.host_cap_bytes = 0;
         }
@@ -34,10 +43,22 @@ int IdleTiers::configure(const Config& c) {
         cfg_.host_cap_bytes = 0;
     }
 
-    char buf[512];
+    char buf[640];
     if (!host_on()) {
         report_ = "kv tiers: off (no --prefix-cache-mib); a finished conversation's KV stays in "
                   "VRAM until the cache evicts it";
+    } else if (arena_.mmap_backed()) {
+        std::snprintf(buf, sizeof buf,
+                      "kv tiers: a finished conversation's KV is copied to sparse mmap %s "
+                      "(%s, %lld entries, %lld tokens of context; %s pinned DMA bounce ring) and "
+                      "its VRAM is given up when the expert loan or a request wants it; hot KV "
+                      "stays in the OS page cache and cold KV spills to disk. One entry is %s",
+                      arena_.disk_path().c_str(), humanb(arena_.cap_bytes()).c_str(),
+                      (long long)arena_.capacity(),
+                      (long long)(arena_.capacity() * cfg_.block_tokens),
+                      humanb(arena_.pinned_bytes()).c_str(),
+                      humanb(cfg_.entry_bytes).c_str());
+        report_ = buf;
     } else {
         std::snprintf(buf, sizeof buf,
                       "kv tiers: a finished conversation's KV is copied to host memory at once "
@@ -49,14 +70,14 @@ int IdleTiers::configure(const Config& c) {
                       (long long)(arena_.capacity() * cfg_.block_tokens),
                       humanb(cfg_.entry_bytes).c_str());
         report_ = buf;
-        if (cfg_.ckpt_bytes > 0) {
-            std::snprintf(buf, sizeof buf,
-                          "\nkv tiers: a session's linear state is saved to host memory -- %lld "
-                          "snapshot slot(s) of %s -- and a full store retires the least recently "
-                          "used",
-                          (long long)cfg_.ckpt_slots, humanb(cfg_.ckpt_bytes).c_str());
-            report_ += buf;
-        }
+    }
+    if (host_on() && cfg_.ckpt_bytes > 0) {
+        std::snprintf(buf, sizeof buf,
+                      "\nkv tiers: a session's linear state is saved to host memory -- %lld "
+                      "snapshot slot(s) of %s -- and a full store retires the least recently "
+                      "used",
+                      (long long)cfg_.ckpt_slots, humanb(cfg_.ckpt_bytes).c_str());
+        report_ += buf;
     }
     return RAD_OK;
 }
@@ -514,6 +535,21 @@ bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
     unlist(r);
     r.pending = true;
     return true;
+}
+
+void IdleTiers::host_slots_of(const std::vector<BlockHash>& keys,
+                              std::vector<int32_t>* out) const {
+    out->clear();
+    if (!host_on() || keys.empty()) return;
+    std::lock_guard lk(mu_);
+    out->reserve(keys.size());
+    for (const BlockHash& k : keys) {
+        auto it = recs_.find(k);
+        if (it == recs_.end()) break;
+        const Rec& r = it->second;
+        if (r.pending || r.doomed || r.tier != KVTier::Host || r.host_slot < 0) break;
+        out->push_back(r.host_slot);
+    }
 }
 
 void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {

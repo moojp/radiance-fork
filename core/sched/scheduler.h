@@ -410,6 +410,11 @@ public:
     bool     encodes_pending() const;
     bool     encode_due() const;
     bool     has_running() const;
+    /* Peek the first waiting request eligible for a prefix-cache restore (n_computed == 0,
+     * no media, no incoming parcel) so the engine can pre-stage mmap-backed KV outside mu_.
+     * When its id matches `cached_id`, returns true in O(1) without copying the prompt. */
+    bool     peek_waiting_for_restore(uint64_t cached_id, uint64_t* req_id,
+                                      std::vector<int32_t>* prompt, bool* use_cvec) const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added

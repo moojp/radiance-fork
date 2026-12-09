@@ -421,7 +421,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             std::string v, err;
             if (int s = scalar_text(it, &v); s < 0) return s;
             bool models = false;
-            if (!parse_disk_tier_use(v, &models, nullptr, &err))
+            if (!parse_disk_tier_use(v, &models, nullptr, nullptr, &err))
                 return fail(it.node, it.path + ": " + err);
             out->disk_tier_models = models;
             out->disk_tier_use_set = true;
@@ -475,7 +475,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
     if (!out->disk_tier.empty() && !out->disk_tier_use_set) {
         RAD_WARN("memory.disk-tier is set without memory.disk-tier-use; defaulting to 'models' "
                  "(parked fleet models only). Pass memory.disk-tier-use: all (or "
-                 "models,checkpoints) to enable disk checkpoints");
+                 "models,kv,checkpoints) to enable disk KV/checkpoints");
     }
     return RAD_OK;
 }
@@ -1219,10 +1219,10 @@ void print_reference(FILE* to) {
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       shared directory for disk-backed tiers (parked models,\n"
-        "                                       disk checkpoints)\n"
+        "                                       mmap host KV prefix cache, disk checkpoints)\n"
         "  disk-tier-use: LIST                  which tiers use disk-tier: none, all, or comma-list of\n"
-        "                                       models, checkpoints (default: models when disk-tier is\n"
-        "                                       set; models may override checkpoints per model)\n"
+        "                                       models, kv, checkpoints (default: models when disk-tier\n"
+        "                                       is set; models may override kv/checkpoints per model)\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
         "                                       (default: the node nearest each card)\n");
     print_keys(to, memory, "  ");
