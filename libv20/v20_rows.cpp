@@ -55,6 +55,9 @@ static const RadConstraint cGemmW8A8[] = {
     C_IN("dtype", "w8a8"), C_EQ("group", 128),
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 128), C_DIV("K", 128),
 };
+static const RadConstraint cGemmBiasBf[] = {
+    C_GE("M", 1), C_LE("M", 65535 * 64), C_GE("N", 1), C_LE("N", 65535 * 64), C_GE("K", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGemmBf16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
 };
@@ -264,6 +267,12 @@ static const RadKernelInfo kKernels[] = {
       "dtype=bf16, any M, N, K", "bf16 a, b -> bf16 y",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmBf16), NOTUNE,
       nullptr, nullptr, v20_rad_gemm_bf16, nullptr, nullptr, nullptr, v20_shape_gemm_bf16 },
+    { "v20_gemm_bias_bf16", "gemm_nt_bias", "gemm",
+      "wave64 bf16 biased GEMM with fused act + residual epilogue (ViT / DiT / encoder)",
+      "dtype=bf16, 1 <= M,N <= 65535*64, any K >= 1; act in {none, gelu, gelu_tanh, lrelu, mish, sigmoid, lrelu001}",
+      "bf16 a, b, opt bf16/f32 bias, opt bf16 res -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmBiasBf), NOTUNE,
+      nullptr, nullptr, v20_rad_gemm_bias_bf16, nullptr, nullptr, nullptr, nullptr },
 
     { "v20_logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
       "gfx906 wave64 multi-class MAD trellis IQR-V4 vocab-weighted logits GEMM",

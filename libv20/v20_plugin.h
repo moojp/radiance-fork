@@ -61,6 +61,7 @@ int v20_rad_gdn_conv_recurrent_update_had_tree(const RadArgs*, RadStream);
 int v20_rad_gemm_w4a8(const RadArgs*, RadStream);
 int v20_rad_gemm_w8a8(const RadArgs*, RadStream);
 int v20_rad_gemm_bf16(const RadArgs*, RadStream);
+int v20_rad_gemm_bias_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int v20_rad_logit_rerank_i8(const RadArgs*, RadStream);
