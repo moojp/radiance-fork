@@ -62,6 +62,9 @@ struct Dflash1 {
          * checkpoint fuses q, k and v into one qkv_proj. */
         int     ctx_layer_norm = 0;
         int     fused_qkv      = 0;
+        /* Shard the drafter's linears over the ranks. The f32 DSpark path keeps them replicated
+         * by default; Laguna's BF16 drafter shards like the trunk. */
+        int     shard_layers   = 0;
         double  escale   = 1.0;     /* input embedding scale (1.0 = unscaled) */
         int64_t kv_rep   = 1;       /* KV head replication factor for gqa-4 attention */
         bool    qrow     = false;   /* use attn_paged_qrow */
@@ -570,7 +573,7 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
     }
 
     /* ---------------------------------------------------------------- per-layer weights */
-    const bool shard_layers = !(is_f32 && !cfg.encoder_prefix);
+    const bool shard_layers = cfg.shard_layers || !(is_f32 && !cfg.encoder_prefix);
     const bool bare_wn      = (is_f32 && !cfg.encoder_prefix);
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -611,16 +614,29 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
             const char* qn  = nm.f("%s.blk.%d.attn_q.weight", pfx, i);
             const char* kn  = nm.f("%s.blk.%d.attn_k.weight", pfx, i);
             const char* vn  = nm.f("%s.blk.%d.attn_v.weight", pfx, i);
-            RAD_ARCH_TRY(map_rows(b, qn, { { qkv, 0, qd } }));
-            RAD_ARCH_TRY(map_rows(b, kn, { { qkv, (int)qd, kvd } }));
-            RAD_ARCH_TRY(map_rows(b, vn, { { qkv, (int)(qd + kvd), kvd } }));
+            /* qkv_proj is [q_all | k_all | v_all]. Map the whole projection, then let the
+             * declared row shard cut this rank's heads; pre-slicing and sharding together would
+             * cut the slice twice. */
+            const int64_t q_all  = g.n_head_all * g.head_dim;
+            const int64_t kv_all = g.n_head_kv_all * g.head_dim;
             const int s_in = shard_layers ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-            RAD_ARCH_TRY(w_q[i].declare(b, nm, qn, qd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
-                                        {}, true, !quant, is_q8, qn));
-            RAD_ARCH_TRY(w_k[i].declare(b, nm, kn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
-                                        {}, true, !quant, is_q8, kn));
-            RAD_ARCH_TRY(w_v[i].declare(b, nm, vn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
-                                        {}, true, !quant, is_q8, vn));
+            RAD_ARCH_TRY(map_rows(b, qn, { { qkv, 0, q_all } }));
+            RAD_ARCH_TRY(map_rows(b, kn, { { qkv, (int)q_all, kv_all } }));
+            RAD_ARCH_TRY(map_rows(b, vn, { { qkv, (int)(q_all + kv_all), kv_all } }));
+            if (!quant && !is_q8) {
+                w_q[i].bf16 = w_k[i].bf16 = w_v[i].bf16 = true;
+                w_q[i].w = decl_w(b, qn, RAD_BF16, { qd, E }, RAD_ACCESS_PER_TOKEN, s_in, gl);
+                w_k[i].w = decl_w(b, kn, RAD_BF16, { kvd, E }, RAD_ACCESS_PER_TOKEN, s_in, gl);
+                w_v[i].w = decl_w(b, vn, RAD_BF16, { kvd, E }, RAD_ACCESS_PER_TOKEN, s_in, gl);
+                if (!w_q[i].w || !w_k[i].w || !w_v[i].w) return RAD_E_INVAL;
+            } else {
+                RAD_ARCH_TRY(w_q[i].declare(b, nm, qn, qd, E, RAD_ACCESS_PER_TOKEN, s_in,
+                                            gl, { qkv }, {}, true, !quant, is_q8, qn));
+                RAD_ARCH_TRY(w_k[i].declare(b, nm, kn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in,
+                                            gl, { qkv }, {}, true, !quant, is_q8, kn));
+                RAD_ARCH_TRY(w_v[i].declare(b, nm, vn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in,
+                                            gl, { qkv }, {}, true, !quant, is_q8, vn));
+            }
             if (is_q8) {
                 RAD_ARCH_TRY(need_quantised(b, qn, w_q[i]));
                 RAD_ARCH_TRY(need_quantised(b, kn, w_k[i]));
@@ -645,7 +661,8 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
             const char* name = nm.f("%s.blk.%d.attn_gate", pfx, i);
             RAD_ARCH_TRY(map_copy(b, name, DF1_SRC("self_attn.g_proj.weight")));
             w_gate[i] = decl_w(b, name, RAD_BF16, {g.n_head, E},
-                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, gl);
+                               RAD_ACCESS_PER_TOKEN, shard_layers ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                               gl);
             if (!w_gate[i]) return RAD_E_INVAL;
         }
 #undef DF1_SRC

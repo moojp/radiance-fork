@@ -563,6 +563,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dc.gate_act     = "softplus";
         dc.ctx_layer_norm = 1;
         dc.fused_qkv    = 1;
+        dc.shard_layers = 1;
         dc.tap_norm     = 1;
         dc.tap_norm_name = "aux_hidden_norms";
         dc.head         = Dflash1::HEAD_F32_LOGITS;
