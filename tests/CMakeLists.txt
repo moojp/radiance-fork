@@ -383,6 +383,15 @@ if(NOT RAD_HIP_FOUND)
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
 list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+# CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
+# HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
+set(_spechub_with_device OFF)
+if(TARGET spechub)
+  get_target_property(_spechub_defs spechub COMPILE_DEFINITIONS)
+  if(_spechub_defs AND "RAD_SPECHUB_WITH_DEVICE=1" IN_LIST _spechub_defs)
+    set(_spechub_with_device ON)
+  endif()
+endif()
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_GROUPED_TESTS)
@@ -520,7 +529,7 @@ foreach(t ${RAD_TESTS})
   if(n IN_LIST RAD_TESTS_GPU_ONLY)
     # GPU-only binaries are registered below under their `*_card` (or `spechub_device_test`) `gpu`
     # entries and never as host-skipping `fast;unit` entries.
-    if(n STREQUAL "spechub_device_test" AND RAD_HIP_FOUND AND TARGET spechub)
+    if(n STREQUAL "spechub_device_test" AND RAD_HIP_FOUND AND _spechub_with_device)
       add_test(NAME ${n} COMMAND ${n})
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
@@ -778,8 +787,7 @@ endif()
 if(TARGET spechub)
   target_compile_definitions(rad_suite_core PRIVATE
     RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
-  get_target_property(_spechub_defs spechub COMPILE_DEFINITIONS)
-  if(_spechub_defs AND "RAD_SPECHUB_WITH_DEVICE=1" IN_LIST _spechub_defs)
+  if(_spechub_with_device)
     target_compile_definitions(rad_suite_core PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
   endif()
   add_dependencies(rad_suite_core spechub)
