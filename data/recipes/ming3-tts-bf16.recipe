@@ -6,7 +6,9 @@
 #
 # The checkpoint ships bf16 and is kept. The norms' gains are widened to f32 (exact), read once a
 # row. The converter's own tables (core/format/checkpoint.cpp, ming3tts_tables) are f32 and stay so,
-# but for the timestep sinusoid, whose values are already bf16 and which a bf16 GEMM reads.
+# but for the timestep sinusoid, whose values are already bf16 and which a bf16 GEMM reads. The
+# vocoder's ISTFT basis (the inverse DFT with the Hann window folded in) and the window, whose
+# squares make the overlap-add's envelope, are f32 as upstream's f32 ISTFT reads them.
 
 lm.*.attn_norm.weight                cast dtype=f32
 lm.*.ffn_norm.weight                 cast dtype=f32
@@ -24,3 +26,9 @@ agg.*.n2.weight                      cast dtype=f32
 agg.final.norm.weight                cast dtype=f32
 agg.*                                cast dtype=bf16
 head.*                               cast dtype=bf16
+voc.*.attn_norm.weight               cast dtype=f32
+voc.*.ffn_norm.weight                cast dtype=f32
+voc.norm.weight                      cast dtype=f32
+voc.window                           cast dtype=f32
+voc.istft                            cast dtype=f32
+voc.*                                cast dtype=bf16
