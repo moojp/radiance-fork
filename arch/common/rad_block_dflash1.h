@@ -49,9 +49,19 @@ struct Dflash1 {
         int64_t rot    = 0;         /* rotary dimensions a head; 0 for all of head_dim */
         int     causal = 0;         /* sliding/single attention causality */
         int     full[MAX_LAYERS] = {};  /* 1: full (non-causal, unwindowed) layer (Gemma 4) */
-        int     tap_norm = 0;       /* `fc_norm`: one RMS gain per tap before concat */
+        int     tap_norm = 0;       /* one RMS gain per tap before concat */
+        /* The tap gains' checkpoint name: "fc_norm" (a stacked [n_taps, E] tensor, Muse /
+         * DSpark) or "aux_hidden_norms" (one tensor a tap, Laguna DFlash). */
+        const char* tap_norm_name = "fc_norm";
         int     qk_norm  = 1;       /* per-head q/k RMS norms */
-        int     gate     = 0;       /* one sigmoid gate per head on attention output */
+        int     gate     = 0;       /* one gate per head on attention output */
+        /* The gate's activation: "sigmoid" (the original path, rounded to bf16 before the
+         * multiply) or "softplus" (scale_rows applies it in one launch). */
+        const char* gate_act = "sigmoid";
+        /* Laguna DFlash: the context K/V reads input_layernorm(c) per draft layer, and the
+         * checkpoint fuses q, k and v into one qkv_proj. */
+        int     ctx_layer_norm = 0;
+        int     fused_qkv      = 0;
         double  escale   = 1.0;     /* input embedding scale (1.0 = unscaled) */
         int64_t kv_rep   = 1;       /* KV head replication factor for gqa-4 attention */
         bool    qrow     = false;   /* use attn_paged_qrow */
@@ -83,7 +93,7 @@ struct Dflash1 {
     struct Wire {
         /* ---- context pass */
         rad_buf src = 0, srcn = 0, srcq = 0, srcs = 0;
-        rad_buf c = 0, cn = 0, cq = 0, cs = 0;
+        rad_buf c = 0, cn = 0, ctxn = 0, cq = 0, cs = 0;
         rad_buf ck = 0, ckn = 0, cv = 0;
         rad_buf ck4 = 0, cv4 = 0;
 
@@ -177,6 +187,7 @@ struct Dflash1 {
     /* ---- context-pass ops */
     rad_op op_tapn[MAX_LAYERS] = {};
     rad_op op_qsrc = 0, op_cfc = 0, op_cnorm = 0, op_qc = 0, op_crope = 0, op_cstore = 0;
+    rad_op op_ctxn[MAX_LAYERS] = {};
     rad_op op_rep_ck = 0, op_rep_cv = 0, op_rep_k = 0, op_rep_v = 0;
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
 
@@ -412,11 +423,6 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
     if (cfg.block < 2 || cfg.n_taps <= 0 || cfg.n_taps > MAX_TAPS) return RAD_E_INVAL;
     if (is_q2 && (cfg.rank <= 0 || cfg.top_k <= 0)) return RAD_E_INVAL;
     if (is_f32 && cfg.rank < 0) return RAD_E_INVAL;
-    if (cfg.qk_norm && cfg.gate) {
-        fprintf(stderr, "radiance: the drafter declares both per-head q/k norms and a per-head "
-                        "output gate; no published drafter ships both\n");
-        return RAD_E_UNSUPPORTED;
-    }
     if (is_f32 && cfg.rank > 0 && g.world > 1) {
         fprintf(stderr, "radiance: the bf16 DSpark drafter reads the target's whole output table "
                         "and cannot draft at tp %d; run it at tp 1\n", g.world);
@@ -481,13 +487,17 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
                 quant ? "quantised (block fp8 / MXFP4)" : "bf16");
 
     if (cfg.tap_norm) {
-        const char* src = nm.ckpt("%s.fc_norm.weight", ck);
+        const char* tn = cfg.tap_norm_name ? cfg.tap_norm_name : "fc_norm";
+        const char* src = nm.ckpt("%s.%s.weight", ck, tn);
         for (int64_t t = 0; t < cfg.n_taps; ++t) {
             const int i = (int)t;
-            RAD_ARCH_TRY(map_rows(b, nm.f("%s.fc_norm.%d.weight", pfx, i),
-                                  { { src, (int)t, 1 } }));
-            w_fcnorm[i] = decl_w(b, nm.f("%s.fc_norm.%d.weight", pfx, i), RAD_BF16, {E},
-                                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+            const char* name = nm.f("%s.%s.%d.weight", pfx, tn, i);
+            if (!std::strcmp(tn, "fc_norm"))
+                RAD_ARCH_TRY(map_rows(b, name, { { src, (int)t, 1 } }));
+            else
+                RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s.%d.weight", ck, tn, i)));
+            w_fcnorm[i] = decl_w(b, name, RAD_BF16, {E}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                 grp_model());
             if (!w_fcnorm[i]) return RAD_E_INVAL;
         }
     }
@@ -522,6 +532,8 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
     if (!wire_in) {
         decl_pair(b, nm, "df_srcq", "df_srcs", g.max_tok, tw, &w.srcq, &w.srcs);
         w.c = decl_b(b, nm.f("df_c"), g.act_dtype, {g.max_tok, E});
+        if (cfg.ctx_layer_norm)
+            w.ctxn = decl_b(b, nm.f("df_ctxn"), g.act_dtype, {g.max_tok, E});
         decl_pair(b, nm, "df_cq", "df_cs", g.max_tok, E, &w.cq, &w.cs);
         w.ck = decl_b(b, nm.f("df_ck"), g.act_dtype, {g.max_tok, kvd});
         w.cv = decl_b(b, nm.f("df_cv"), g.act_dtype, {g.max_tok, kvd});
@@ -592,12 +604,36 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
             RAD_ARCH_TRY(norm_w(&w_kn[i], "attn_k_norm.weight", "self_attn.k_norm.weight",
                                 {g.head_dim}));
         }
-        RAD_ARCH_TRY(lin_w(&w_q[i], "attn_q", { DF1_SRC("self_attn.q_proj.weight") },
-                           qd, E, RAD_SHARD_ROW));
-        RAD_ARCH_TRY(lin_w(&w_k[i], "attn_k", { DF1_SRC("self_attn.k_proj.weight") },
-                           kvd, E, RAD_SHARD_ROW));
-        RAD_ARCH_TRY(lin_w(&w_v[i], "attn_v", { DF1_SRC("self_attn.v_proj.weight") },
-                           kvd, E, RAD_SHARD_ROW));
+        if (cfg.fused_qkv) {
+            /* Laguna's drafter stores q, k and v in one qkv_proj: q rows [0, qd), then k, then
+             * v. Map each logical projection to its row range and declare it mapped. */
+            const char* qkv = DF1_SRC("self_attn.qkv_proj.weight");
+            const char* qn  = nm.f("%s.blk.%d.attn_q.weight", pfx, i);
+            const char* kn  = nm.f("%s.blk.%d.attn_k.weight", pfx, i);
+            const char* vn  = nm.f("%s.blk.%d.attn_v.weight", pfx, i);
+            RAD_ARCH_TRY(map_rows(b, qn, { { qkv, 0, qd } }));
+            RAD_ARCH_TRY(map_rows(b, kn, { { qkv, (int)qd, kvd } }));
+            RAD_ARCH_TRY(map_rows(b, vn, { { qkv, (int)(qd + kvd), kvd } }));
+            const int s_in = shard_layers ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+            RAD_ARCH_TRY(w_q[i].declare(b, nm, qn, qd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
+                                        {}, true, !quant, is_q8, qn));
+            RAD_ARCH_TRY(w_k[i].declare(b, nm, kn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
+                                        {}, true, !quant, is_q8, kn));
+            RAD_ARCH_TRY(w_v[i].declare(b, nm, vn, kvd, E, RAD_ACCESS_PER_TOKEN, s_in, gl, { qkv },
+                                        {}, true, !quant, is_q8, vn));
+            if (is_q8) {
+                RAD_ARCH_TRY(need_quantised(b, qn, w_q[i]));
+                RAD_ARCH_TRY(need_quantised(b, kn, w_k[i]));
+                RAD_ARCH_TRY(need_quantised(b, vn, w_v[i]));
+            }
+        } else {
+            RAD_ARCH_TRY(lin_w(&w_q[i], "attn_q", { DF1_SRC("self_attn.q_proj.weight") },
+                               qd, E, RAD_SHARD_ROW));
+            RAD_ARCH_TRY(lin_w(&w_k[i], "attn_k", { DF1_SRC("self_attn.k_proj.weight") },
+                               kvd, E, RAD_SHARD_ROW));
+            RAD_ARCH_TRY(lin_w(&w_v[i], "attn_v", { DF1_SRC("self_attn.v_proj.weight") },
+                               kvd, E, RAD_SHARD_ROW));
+        }
         RAD_ARCH_TRY(lin_w(&w_o[i], "attn_output", { DF1_SRC("self_attn.o_proj.weight") },
                            E, qd, RAD_SHARD_COL));
         RAD_ARCH_TRY(lin_w(&w_gu[i], "ffn_gate_up",
@@ -695,13 +731,24 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
     op_cnorm = dflash_decl_rmsnorm(b, g, crows, E, wadd_m, adt, w_hnorm, w.c, cn_buf);
     if (quant) op_qc = decl_quant(b, crows, E, cn_buf, w.cq, w.cs);
     if (!op_cfc || !op_cnorm || (quant && (!op_qsrc || !op_qc))) return RAD_E_INVAL;
+    if (cfg.ctx_layer_norm && quant) {
+        fprintf(stderr, "radiance: the context pass's per-layer norm is declared on bf16 "
+                        "linears; a quantised drafter needs its own quantiser\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    const rad_buf ctxn_buf = cfg.ctx_layer_norm ? w.ctxn : cn_buf;
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int j = (int)l;
+        if (cfg.ctx_layer_norm) {
+            op_ctxn[j] = dflash_decl_rmsnorm(b, g, crows, E, wadd_m, adt, w_anorm[j],
+                                             cn_buf, w.ctxn);
+            if (!op_ctxn[j]) return RAD_E_INVAL;
+        }
         op_ck[j] = quant ? w_k[j].gemm(b, crows, kvd, E, adt, {w.cq, w.cs}, {w.ck})
-                         : w_k[j].gemm(b, crows, kvd, E, adt, {cn_buf}, {w.ck});
+                         : w_k[j].gemm(b, crows, kvd, E, adt, {ctxn_buf}, {w.ck});
         op_cv[j] = quant ? w_v[j].gemm(b, crows, kvd, E, adt, {w.cq, w.cs}, {w.cv})
-                         : w_v[j].gemm(b, crows, kvd, E, adt, {cn_buf}, {w.cv});
+                         : w_v[j].gemm(b, crows, kvd, E, adt, {ctxn_buf}, {w.cv});
         if (!op_ck[j] || !op_cv[j]) return RAD_E_INVAL;
         if (rep > 1 && j == 0) {
             op_rep_ck = rep_op(crows, w.ck, w.ck4);
@@ -835,18 +882,23 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
     op_store = dflash_decl_kv_store(b, g, kv, qrows, g.n_head_kv * rep,
                                     rep > 1 ? w.k4 : k_in, rep > 1 ? w.v4 : w.v);
     if (cfg.gate) {
-        op_sig = rw(b, RAD_OP(b, "sigmoid",
-                       RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_head),
-                                  RAD_STR("dtype", "bf16")),
-                       RAD_NOWEIGHTS),
-                    {w.gate}, {w.gaten});
+        const bool soft = cfg.gate_act && !std::strcmp(cfg.gate_act, "softplus");
+        const char* gact = soft ? "softplus" : "none";
+        if (!soft) {
+            op_sig = rw(b, RAD_OP(b, "sigmoid",
+                           RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_head),
+                                      RAD_STR("dtype", "bf16")),
+                           RAD_NOWEIGHTS),
+                        {w.gate}, {w.gaten});
+            if (!op_sig) return RAD_E_INVAL;
+        }
         op_gate_heads = rw(b, RAD_OP(b, "scale_rows",
                               RAD_PARAMS(RAD_RANGE("M", 1, qrows * g.n_head),
-                                         RAD_INT("n", g.head_dim), RAD_STR("act", "none"),
+                                         RAD_INT("n", g.head_dim), RAD_STR("act", gact),
                                          RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
-                           {w.attn.x, w.gaten}, {w.attng});
-        if (!op_sig || !op_gate_heads) return RAD_E_INVAL;
+                           {w.attn.x, soft ? w.gate : w.gaten}, {w.attng});
+        if (!op_gate_heads) return RAD_E_INVAL;
     }
     if (cfg.f32_stream)
         op_act = rw(b, RAD_OP(b, "act_mul",
@@ -1017,14 +1069,18 @@ inline void Dflash1::context(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(cn_buf, T));
     if (quant) quant_issue(c, op_qc, T, cn_buf, w.cq, w.cs);
 
+    const rad_buf ctxn_buf = cfg.ctx_layer_norm ? w.ctxn : cn_buf;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int j = (int)l;
+        if (cfg.ctx_layer_norm)
+            RAD_ISSUE_N(c, op_ctxn[j], T, brows(cn_buf, T), RAD_W(w_anorm[j]),
+                        brows(w.ctxn, T));
         if (quant) {
             w_k[j].issue(c, op_ck[j], T, w.cq, w.cs, w.ck);
             w_v[j].issue(c, op_cv[j], T, w.cq, w.cs, w.cv);
         } else {
-            w_k[j].issue(c, op_ck[j], T, cn_buf, 0, w.ck);
-            w_v[j].issue(c, op_cv[j], T, cn_buf, 0, w.cv);
+            w_k[j].issue(c, op_ck[j], T, ctxn_buf, 0, w.ck);
+            w_v[j].issue(c, op_cv[j], T, ctxn_buf, 0, w.cv);
         }
         if (cfg.qk_norm)
             RAD_ISSUE_N(c, op_cknorm[j], T * g.n_head_kv, brows(w.ck, T), RAD_W(w_kn[j]),
@@ -1105,10 +1161,11 @@ inline void Dflash1::step(RadCtx* c, const RadBatch* batch) const {
 
         if (cfg.gate) {
             RAD_ISSUE_N(c, op_gp[j], T, brows(w.h.x, T), RAD_W(w_gate[j]), brows(w.gate, T));
-            RAD_ISSUE_N(c, op_sig, T, brows(w.gate, T), brows(w.gaten, T));
+            const rad_buf gb = op_sig ? w.gaten : w.gate;
+            if (op_sig) RAD_ISSUE_N(c, op_sig, T, brows(w.gate, T), brows(w.gaten, T));
             const RadOperand heads = RAD_P_T2(rad_buf_ptr(c, w.attn.x), RAD_BF16,
                                               T * g.n_head, g.head_dim);
-            const RadOperand gates = RAD_P_T2(rad_buf_ptr(c, w.gaten), RAD_BF16,
+            const RadOperand gates = RAD_P_T2(rad_buf_ptr(c, gb), RAD_BF16,
                                               T * g.n_head, 1);
             const RadOperand gated = RAD_P_T2(rad_buf_ptr(c, w.attng), RAD_BF16,
                                               T * g.n_head, g.head_dim);

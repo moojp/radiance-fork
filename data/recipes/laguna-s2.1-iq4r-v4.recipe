@@ -1,0 +1,18 @@
+# laguna-s2.1-iq4r-v4.recipe -- Poolside Laguna S 2.1, routed experts as IQR-V4.
+#
+# The trunk (attention, layer 0's dense MLP, the shared expert, embeddings and head) stays at the
+# checkpoint's BF16. The 47 routed layers' gate_up and down projections take the rotated four-bit
+# computed trellis (tcq=16 tcq_code=mad, fwht128, one f32 scale a row).
+#
+# There is no calibration directory in this first recipe: libquant's GPTQ then uses the mean
+# diagonal, so the container is an uncalibrated IQ4R. A calibrated recipe would add calib=$CALIB
+# and a code-heavy corpus run.
+#
+#   CALIB= rad-convert /srv/models/hf/Laguna-S-2.1 -o laguna-s2.1-iq4r.rad \
+#       --recipe data/recipes/laguna-s2.1-iq4r-v4.recipe \
+#       --draft-model /srv/models/hf/Laguna-S-2.1-DFlash --max-spec 7 \
+#       --set quantization_config.quant_method=w8a8 \
+#       --set quantization_config.fmt=fwht128
+
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 cd=3
+blk.*.ffn_down_exps.*.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 cd=3

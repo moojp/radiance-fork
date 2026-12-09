@@ -70,13 +70,22 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 ### Poolside Laguna S 2.1 (`laguna`)
 
-The first cut declares the BF16 checkpoint only. Download `poolside/Laguna-S-2.1` with `scripts/hfget.sh` and pack it without a recipe:
+The plugin declares the BF16 checkpoint and one IQR form: `data/recipes/laguna-s2.1-iq4r-v4.recipe` quantises the 47 routed layers' experts to IQR-V4, leaving the attention trunk, layer 0, the shared expert, embeddings and head at BF16. That is the large win — the experts are most of the 118B — and the first recipe is uncalibrated (no `$CALIB`), so it is a starting point rather than the measured-quality recipe.
 
 ```sh
-build/bin/rad-convert /srv/models/hf/Laguna-S-2.1 -o laguna-s2.1-bf16.rad --max-ctx 262144
+build/bin/rad-convert /srv/models/hf/Laguna-S-2.1 \
+  -o laguna-s2.1-iq4r.rad \
+  --recipe data/recipes/laguna-s2.1-iq4r-v4.recipe \
+  --set quantization_config.quant_method=w8a8 \
+  --set quantization_config.fmt=fwht128 \
+  --max-ctx 262144
 ```
 
-TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router stays replicated. The container's DFlash drafter, an IQR/IQ8R recipe and the calibration taps are not declared yet and are refused at declare. The full 1M context is a large KV commitment — at `kv-cache-dtype: i8` it is about 96 GiB — so 128K–262K is the practical starting point on four cards.
+The checkpoint's `tokenizer.json` uses `(?:\r?\n)+(?!\r?\n)`, a two-codepoint lookahead Radiance's tokenizer regex does not accept. Replace it with `(?:\r?\n)+(?!\r|\n)` and pass the file with `--tokenizer`; copy `tokenizer_config.json`, `special_tokens_map.json` and `chat_template.jinja` beside it so the BOS/EOS ids and chat template are baked.
+
+The DFlash drafter is bundled with `--draft-model /path/to/Laguna-S-2.1-DFlash` and `--max-spec 7` (the trained block is 16, so 1 anchor + up to 15 drafts; a shorter block is valid). It is BF16 and shares the target's embedding and lm_head.
+
+TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router stays replicated. A calibrated IQR recipe and IQ8R trunk linears are not declared yet and are refused at declare. The full 1M context is a large KV commitment — at `kv-cache-dtype: i8` it is about 96 GiB — so 128K–262K is the practical starting point on four cards.
 
 ### Qwen3-VL (`qwen3vl`)
 Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-convert <hf_dir> -o qwen3-vl-32b-w4a8.rad --recipe data/recipes/qwen3vl-32b-w4a8.recipe --max-ctx 262144`). Set `mm-max-patches: 0` in YAML for a text-only deployment; no speculative drafter is paired.

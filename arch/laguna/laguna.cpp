@@ -14,6 +14,7 @@
  * without it. The source checkpoint is poolside/Laguna-S-2.1 (BF16 safetensors + tokenizer).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_dflash1.h>
 #include <arch/rad_block_moe_q.h>
 
 #include <algorithm>
@@ -52,12 +53,17 @@ struct Layer {
 struct Model {
     Names   nm{""};
     Geom    g{};
+    bool    iqr = false;
     rad_kvgroup kv = 0;
-    rad_buf x = 0, h = 0, hout = 0, logits = 0;
+    rad_buf x = 0, h = 0, hq8 = 0, hs8 = 0, hout = 0, logits = 0;
     rad_weight tok = 0, norm = 0, head = 0;
     rad_op  embed = 0, final_norm = 0, gather = 0, logits_op = 0;
     MoeQ::Wire mw{};
     std::vector<Layer> layers;
+    MuseTaps taps{};
+    Dflash1 df{};
+    rad_kvgroup kv_draft = 0;
+    bool have_df = false;
 };
 static Model models[MAX_SLOTS];
 
@@ -141,7 +147,8 @@ static int yarn_nested(Geom& g, const RadModelMeta* meta, const std::string& hom
 }
 
 static int check_meta(const RadModelMeta* m, const Geom& g,
-                      const std::vector<int64_t>& heads, const std::vector<std::string>& types) {
+                      const std::vector<int64_t>& heads, const std::vector<std::string>& types,
+                      bool* iqr) {
     if (m->n_expert != 256 || m->n_expert_used != 10 || m->n_expert_shared != 1 ||
         g.head_dim != 128 || g.n_layer != 48 || g.n_head_kv_all != 8 ||
         std::strcmp(rad_meta_gets(m, "gating", "per-head"), "per-head") ||
@@ -166,15 +173,11 @@ static int check_meta(const RadModelMeta* m, const Geom& g,
         std::fprintf(stderr, "radiance: laguna: this plugin declares only mlp_only_layers [0]\n");
         return RAD_E_UNSUPPORTED;
     }
-    if (m->quant && m->quant[0]) {
-        std::fprintf(stderr, "radiance: laguna: only the BF16 checkpoint is declared so far; "
-                             "container quant descriptor '%s' is not served\n", m->quant);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (rad_meta_geti(m, "draft.num_hidden_layers", 0) > 0 ||
-        rad_meta_gets(m, "draft.architectures", "")[0]) {
-        std::fprintf(stderr, "radiance: laguna: this container carries a drafter; DFlash is not "
-                             "declared yet\n");
+    *iqr = m->quant && !std::strcmp(m->quant, "w8a8_fwht128");
+    if (m->quant && m->quant[0] && !*iqr) {
+        std::fprintf(stderr, "radiance: laguna: only BF16 and the IQR-expert '#w8a8_fwht128' "
+                             "container are declared so far; descriptor '%s' is not served\n",
+                     m->quant);
         return RAD_E_UNSUPPORTED;
     }
     return RAD_OK;
@@ -189,13 +192,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
     Geom& g = m.g;
-    g.w_bf16 = true;   /* MoeQ and the attention blocks take plain bf16 operands, not quantised ones */
-
     std::vector<int64_t> heads;
     std::vector<std::string> types;
     RAD_ARCH_TRY(read_ints(rad_meta_gets(meta, "num_attention_heads_per_layer", nullptr), heads));
     RAD_ARCH_TRY(read_types(rad_meta_gets(meta, "layer_types", nullptr), types));
-    RAD_ARCH_TRY(check_meta(meta, g, heads, types));
+    bool iqr = false;
+    RAD_ARCH_TRY(check_meta(meta, g, heads, types, &iqr));
+    m.iqr = iqr;
+    /* The IQR-expert container keeps the trunk (attention, dense layer 0, shared expert, head) at
+     * BF16; only the routed experts are int8/IQR, and MoeQ is the block that takes those codes. */
+    g.w_bf16 = !iqr;
 
     const int world = g.world > 0 ? g.world : 1;
     if (world > 8 || (world & (world - 1))) {
@@ -231,6 +237,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.hout = decl_b(b, m.nm.f("h_out"), RAD_BF16, {g.max_logit_rows, E});
     m.logits = decl_b(b, m.nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
     if (!m.x || !m.h || !m.hout || !m.logits) return RAD_E_INVAL;
+    if (iqr) {
+        /* The MoE norm's rotated int8 pair, written beside the bf16 plane the attention and the
+         * shared expert read. */
+        m.hq8 = decl_b(b, m.nm.f("h.q8"), RAD_I8, {T, E});
+        m.hs8 = decl_b(b, m.nm.f("h.s8"), RAD_F32, {T, E / RAD_SCALE_GROUP});
+        if (!m.hq8 || !m.hs8) return RAD_E_INVAL;
+    }
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
 
     auto weight = [&](const char* name, const char* src, uint32_t dt,
@@ -284,6 +297,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t ns_rank = 1024 / world;
     m.mw.x = m.x;
     m.mw.h.x = m.h;
+    if (iqr) {
+        m.mw.h.q8 = m.hq8;
+        m.mw.h.s8 = m.hs8;
+        m.mw.h.q8_fed = true;
+        m.mw.h.q8_rot = true;
+        m.mw.h.group = RAD_SCALE_GROUP;
+        m.mw.h.g8 = RAD_SCALE_GROUP;
+    }
     m.mw.logits = decl_b(b, m.nm.f("moe_logits"), RAD_F32, {T, meta->n_expert});
     m.mw.ids = decl_b(b, m.nm.f("moe_ids"), RAD_I32, {T, k});
     m.mw.ew = decl_b(b, m.nm.f("moe_w"), RAD_F32, {T, k});
@@ -292,15 +313,71 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.mw.ecnt = decl_b(b, m.nm.f("moe_ecnt"), RAD_I32, {ne_rank});
     m.mw.egu = decl_b(b, m.nm.f("moe_egu"), RAD_BF16, {T * k, 2 * 1024});
     m.mw.eff.x = decl_b(b, m.nm.f("moe_eff"), RAD_BF16, {T * k, 1024});
+    if (iqr) {
+        m.mw.eff.q8 = decl_b(b, m.nm.f("moe_eff.q8"), RAD_I8, {T * k, 1024});
+        m.mw.eff.s8 = decl_b(b, m.nm.f("moe_eff.s8"), RAD_F32, {T * k, 1024 / RAD_SCALE_GROUP});
+        m.mw.eff.q8_fed = true;
+        m.mw.eff.q8_rot = true;
+        m.mw.eff.group = RAD_SCALE_GROUP;
+        m.mw.eff.g8 = RAD_SCALE_GROUP;
+        if (!m.mw.eff.q8 || !m.mw.eff.s8) return RAD_E_INVAL;
+    }
     m.mw.edn = decl_b(b, m.nm.f("moe_edn"), RAD_BF16, {T * k, E});
     m.mw.moe = decl_b(b, m.nm.f("moe_out"), RAD_BF16, {T, E});
     m.mw.sgu = decl_b(b, m.nm.f("moe_sgu"), RAD_BF16, {T, 2 * ns_rank});
     m.mw.sff.x = decl_b(b, m.nm.f("moe_sff"), RAD_BF16, {T, ns_rank});
+    if (iqr) {
+        m.mw.sff.q8 = decl_b(b, m.nm.f("moe_sff.q8"), RAD_I8, {T, ns_rank});
+        m.mw.sff.s8 = decl_b(b, m.nm.f("moe_sff.s8"), RAD_F32, {T, ns_rank / RAD_SCALE_GROUP});
+        m.mw.sff.q8_fed = true;
+        m.mw.sff.q8_rot = true;
+        m.mw.sff.group = RAD_SCALE_GROUP;
+        m.mw.sff.g8 = RAD_SCALE_GROUP;
+        if (!m.mw.sff.q8 || !m.mw.sff.s8) return RAD_E_INVAL;
+    }
     m.mw.sout = decl_b(b, m.nm.f("moe_sout"), RAD_BF16, {T, E});
     m.mw.sgate = decl_b(b, m.nm.f("moe_sgate"), RAD_BF16, {T, 1});
     if (!m.mw.logits || !m.mw.ids || !m.mw.ew || !m.mw.sorted || !m.mw.eoff || !m.mw.ecnt ||
         !m.mw.egu || !m.mw.eff.x || !m.mw.edn || !m.mw.moe || !m.mw.sgu || !m.mw.sff.x ||
         !m.mw.sout || !m.mw.sgate) return RAD_E_INVAL;
+
+    MoeQ::Config mc{};
+    mc.n_expert = ne_rank;
+    mc.n_expert_all = meta->n_expert;
+    mc.expert_base = g.rank * ne_rank;
+    mc.top_k = k;
+    mc.n_ff_exp = 1024;
+    mc.n_ff_shared = ns_rank;
+    if (world > 1) {
+        mc.shared_lo = g.rank * ns_rank;
+        mc.shared_hi = mc.shared_lo + ns_rank;
+    }
+    mc.norm_topk = 1;
+    mc.sigmoid_router = 1;
+    mc.route_scale = rad_meta_getf(meta, "moe_routed_scaling_factor", 1.0);
+    mc.shared_ungated = 1;
+    mc.shared_fp32_combine = 1;
+    mc.router_fuse = 0;
+    if (iqr) {
+        mc.expert_iqr = 1;
+        mc.expert_rot = 1;
+        MoeQ::Src ps{};
+        ps.cfg = mc;
+        ps.norm = m.nm.ckpt("model.layers.1.post_attention_layernorm.weight");
+        ps.router = m.nm.ckpt("model.layers.1.mlp.gate.weight");
+        ps.router_bias = m.nm.ckpt("model.layers.1.mlp.experts.e_score_correction_bias");
+        ps.experts = m.nm.ckpt("model.layers.1.mlp.experts");
+        ps.shared = m.nm.ckpt("model.layers.1.mlp.shared_expert");
+        RAD_ARCH_TRY(MoeQ::probe(b, m.nm, 1, ps, &mc));
+        if (!mc.expert_iqr) {
+            std::fprintf(stderr, "radiance: laguna: this is an IQR-expert container, but the "
+                                 "recipe left the routed experts at %s\n",
+                         mc.expert_bf16 ? "bf16" : "another format");
+            return RAD_E_DTYPE;
+        }
+    } else {
+        mc.expert_bf16 = 1;
+    }
 
     m.layers.resize((size_t)g.n_layer);
     for (int64_t l = 0; l < g.n_layer; ++l) {
@@ -380,10 +457,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         a.knorm = norm(a.kn, a.kb, a.kb, g.head_dim, T * a.kvh);
         a.rq = rw(b, decl_rope(b, a.lg, T, g.head_dim, a.heads, 0, a.rot, "neox"), {a.qb}, {a.qb});
         a.rk = rw(b, decl_rope(b, a.lg, T, g.head_dim, a.kvh, 0, a.rot, "neox"), {a.kb}, {a.kb});
-        a.store = rw(b, RAD_OP(b, "kv_store", RAD_PARAMS(RAD_RANGE("M", 1, T),
-            RAD_INT("head_dim", g.head_dim), RAD_INT("n_head_kv", a.kvh),
-            RAD_INT("block_size", rad_kv_block_size(b, a.kv)), RAD_STR("kv_dtype", g.kv_dtype)),
-            RAD_NOWEIGHTS), {a.kb, a.vb}, {});
         a.attnop = rw(b, rad_decl_op(b, "attn_paged",
             RAD_PARAMS(RAD_RANGE("q_len", 1, T), RAD_INT("head_dim", g.head_dim),
                 RAD_INT("gqa", a.lg.gqa()), RAD_INT("causal", 1),
@@ -392,6 +465,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                 RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", g.kv_dtype)), RAD_NOWEIGHTS),
             {a.qb}, {a.attn});
+        a.store = rw(b, RAD_OP(b, "kv_store", RAD_PARAMS(RAD_RANGE("M", 1, T),
+            RAD_INT("head_dim", g.head_dim), RAD_INT("n_head_kv", a.kvh),
+            RAD_INT("block_size", rad_kv_block_size(b, a.kv)), RAD_STR("kv_dtype", g.kv_dtype)),
+            RAD_NOWEIGHTS), {a.kb, a.vb}, {});
         a.gatemul = rw(b, RAD_OP(b, "scale_rows", RAD_PARAMS(RAD_RANGE("M", 1, T * a.heads),
             RAD_INT("n", g.head_dim), RAD_STR("act", "softplus"), RAD_STR("dtype", "bf16")),
             RAD_NOWEIGHTS), {a.attn, a.gatebuf}, {a.attn});
@@ -423,24 +500,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             a.add_ffn = add();
             if (world > 1 && !a.reduce_ffn) return RAD_E_UNSUPPORTED;
         } else {
-            MoeQ::Config mc{};
-            mc.n_expert = ne_rank;
-            mc.n_expert_all = meta->n_expert;
-            mc.expert_base = g.rank * ne_rank;
-            mc.top_k = k;
-            mc.n_ff_exp = 1024;
-            mc.n_ff_shared = ns_rank;
-            if (world > 1) {
-                mc.shared_lo = g.rank * ns_rank;
-                mc.shared_hi = mc.shared_lo + ns_rank;
-            }
-            mc.norm_topk = 1;
-            mc.sigmoid_router = 1;
-            mc.route_scale = rad_meta_getf(meta, "moe_routed_scaling_factor", 1.0);
-            mc.shared_ungated = 1;
-            mc.shared_fp32_combine = 1;
-            mc.expert_bf16 = 1;
-            mc.router_fuse = 0;
             MoeQ::Src ms{};
             ms.cfg = mc;
             ms.norm = src("post_attention_layernorm.weight");
@@ -455,11 +514,90 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (long long)l, a.moe ? "MoE" : "dense", (long long)a.heads, (long long)a.kvh,
                  (long long)g.head_dim, (long long)a.rot, a.local ? ", swa 512" : "");
     }
+
+    /* ---- Laguna's DFlash drafter, when the container carries one and this serve speculates. */
+    const char* draft_arch = rad_meta_gets(meta, "draft.architectures", "");
+    if (draft_arch[0] && dflash_kind(meta) != 1) {
+        std::fprintf(stderr, "radiance: laguna: the container carries a '%s' drafter; this plugin "
+                             "serves DFlash v1 only\n", draft_arch);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (dflash_kind(meta) == 1 && rad_ctx_draft_head(ctx)) {
+        const long long trained = dflash_block(meta);
+        if (trained < 2 || trained > 64) {
+            std::fprintf(stderr, "radiance: laguna: the DFlash checkpoint states no usable "
+                                 "block_size (%lld)\n", trained);
+            return RAD_E_FORMAT;
+        }
+        if (ctx->max_spec + 1 > trained) {
+            std::fprintf(stderr, "radiance: laguna: the DFlash drafter was trained at block %lld "
+                                 "and this serve asks for %d drafts; use --max-spec at most %lld\n",
+                         trained, ctx->max_spec, trained - 1);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.taps.read(meta, g.n_layer);
+        if (m.taps.n <= 0) {
+            std::fprintf(stderr, "radiance: laguna: the DFlash drafter names no target layer this "
+                                 "model has\n");
+            return RAD_E_FORMAT;
+        }
+        RAD_ARCH_TRY(m.taps.declare(b, m.nm, g, T, m.x, RAD_BF16, RAD_BF16));
+        Geom dg{};
+        RAD_ARCH_TRY(drafter_geom(dg, g, meta, "Laguna DFlash"));
+        if (dg.n_layer != 6 || dg.n_head_all != 72 || dg.n_head_kv_all != 8 ||
+            dg.head_dim != 128 || dg.n_ff_all != 12288) {
+            std::fprintf(stderr, "radiance: laguna: the drafter is %lld layers, %lld/%lld heads "
+                                 "x %lld, ffn %lld; Laguna S 2.1's DFlash is 6 layers, 72/8 x "
+                                 "128, ffn 12288\n", (long long)dg.n_layer,
+                         (long long)dg.n_head_all, (long long)dg.n_head_kv_all,
+                         (long long)dg.head_dim, (long long)dg.n_ff_all);
+            return RAD_E_UNSUPPORTED;
+        }
+        Dflash1::Config dc{};
+        dc.n_taps       = m.taps.n;
+        dc.block        = ctx->max_spec + 1;
+        dc.window       = rad_meta_geti(meta, "draft.sliding_window", 512);
+        dc.causal       = 1;
+        dc.qk_norm      = 1;
+        dc.gate         = 1;
+        dc.gate_act     = "softplus";
+        dc.ctx_layer_norm = 1;
+        dc.fused_qkv    = 1;
+        dc.tap_norm     = 1;
+        dc.tap_norm_name = "aux_hidden_norms";
+        dc.head         = Dflash1::HEAD_F32_LOGITS;
+        dc.escale       = 1.0;
+        dc.name_prefix  = "draft";
+        for (int64_t i = 0; i < dg.n_layer; ++i) dc.full[i] = 0;
+        RAD_ARCH_TRY(drafter_kv_group(b, m.nm, ctx, dg, dc.window, (int)g.n_layer, &m.kv_draft));
+        RAD_ARCH_TRY(m.df.declare_core(b, m.nm, dg, dc, (int)g.n_layer, m.kv_draft, m.tok,
+                                       "draft", m.head, nullptr, nullptr, nullptr, m.taps.src));
+        RAD_ARCH_TRY(dflash_decl_drafter(b, "draft", ctx->max_spec, dc.block, m.df.w.tokens,
+                                         dc.steps(), 0,
+                                         (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id",
+                                                                rad_meta_geti(meta, "draft.mask_token_id", -1)),
+                                         "radiance: laguna"));
+        m.have_df = true;
+        rad_note(b, "the Laguna DFlash drafter is declared: %lld layers, %lld/%lld heads x %lld, "
+                    "block %lld (%lld drafts), reading %d trunk tap(s)",
+                 (long long)dg.n_layer, (long long)dg.n_head_all, (long long)dg.n_head_kv_all,
+                 (long long)dg.head_dim, (long long)dc.block, (long long)dc.steps(),
+                 m.taps.n);
+    }
     return RAD_OK;
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = models[rad_slot(c)];
+    if (batch->draft_pass != 0) {
+        if (!m.have_df) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no DFlash drafter is declared");
+            return;
+        }
+        if (batch->draft_pass > 0) m.df.step(c, batch);
+        else                       m.df.context(c, batch);
+        return;
+    }
     const int64_t T = batch->n_tok;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     RAD_ISSUE(c, m.embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tok), brows(m.x, T));
@@ -501,6 +639,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         } else {
             a.mlp.step(c, batch);
         }
+        m.taps.step(c, m.x, T, (int64_t)i, m.g.n_embd);
     }
     RAD_ISSUE(c, m.final_norm, brows(m.x, T), RAD_W(m.norm), brows(m.h, T));
     if (batch->n_out > 0) {
@@ -515,6 +654,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;
+    if (dflash_kind(meta) == 1) {
+        const long long bs = dflash_block(meta);
+        if (bs > 1) {
+            out->draft_depth = (int)(bs - 1);
+            out->draft_depth_fixed = 0;   /* a shorter block is valid */
+            out->chain_pays = 1;
+        }
+    }
     return RAD_OK;
 }
 
@@ -523,7 +670,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PROBE(laguna)
-RAD_ARCH_PLUGIN(laguna, "laguna", "", "0.1.0",
-                "Poolside Laguna S 2.1 BF16: hybrid global/SWA attention, per-head softplus gate, "
-                "sigmoid top-10 over 256 experts plus a shared expert")
+/* BF16, and the first IQR form: the routed experts are the rotated four-bit computed trellis
+ * (IQR-V4), while the trunk, shared expert and head stay BF16. */
+RAD_ARCH_PLUGIN_CLAIMS_NAMED(laguna, "laguna", "0.1.0",
+    "Poolside Laguna S 2.1: hybrid global/SWA attention, per-head softplus gate, sigmoid top-10 "
+    "over 256 experts plus a shared expert; BF16 or IQR-V4 routed experts",
+    { "laguna", "",              0, 0 },
+    { "laguna", "w8a8_fwht128",  0, 0 })
 #endif
