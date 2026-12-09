@@ -79,7 +79,7 @@ groups:
 
 An optional `capabilities:` mapping on a model supplies static fields to `/v1/models` and `/v1/models/{id}` before the model has opened. Use the same capability names as a loaded card, for example `capabilities: {video_generation: true, video_fps_num: 24, video_fps_den: 1}`. Omit limits you cannot verify. Once the model opens, the server's capabilities take precedence and stay available after parking or unloading. Reading a card never loads the model.
 
-With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed. Put the file on storage that outlives the process.
+With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the engine's version and the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed, or after an upgrade. Put the file on storage that outlives the process.
 
 A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens.
 
