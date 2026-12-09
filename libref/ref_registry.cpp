@@ -926,6 +926,8 @@ SIMPLE("ref_frame_mix_store", "frame_mix_store", "elem", "a frame's conditioning
        DT_FLOAT, ref_frame_mix_store),
 SIMPLE("ref_end_status", "end_status", "elem", "a frame's status from its first pick", DT_ANY,
        ref_end_status),
+SIMPLE("ref_stop_status", "stop_status", "elem", "a frame's status from a two-way stop head",
+       DT_ANY, ref_stop_status),
 SIMPLE("ref_ras_pick", "ras_pick", "elem", "a repetition-aware choice between two draws a lane",
        DT_ANY, ref_ras_pick),
 SIMPLE("ref_frame_store", "frame_store", "elem", "a frame's codes into its lane's history", DT_ANY,

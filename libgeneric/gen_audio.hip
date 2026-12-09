@@ -776,6 +776,31 @@ __global__ __launch_bounds__(kT) void end_status_kernel(
     status[lane[i]] = v == end ? -1 : v;
 }
 
+// Ming-3.0-tts's stop head (docs/OPS.md stop_status): the stop frame is kept, its lane ends at
+// the next frame. p1 is the head's softmax, f32, rounded to the logits' dtype.
+__global__ __launch_bounds__(kT) void stop_status_kernel(
+    const void* __restrict__ lg, int lg_bf16, int lg_ld, const int* __restrict__ lane,
+    const int* __restrict__ frame, const int* __restrict__ pos, int* __restrict__ ended,
+    int* __restrict__ status, int n, int min_frame, int cap) {
+    const int i = blockIdx.x * kT + threadIdx.x;
+    if (i >= n) return;
+    float l0, l1;
+    if (lg_bf16) {
+        l0 = bf2f(((const uint16_t*)lg)[(size_t)i * lg_ld]);
+        l1 = bf2f(((const uint16_t*)lg)[(size_t)i * lg_ld + 1]);
+    } else {
+        l0 = ((const float*)lg)[(size_t)i * lg_ld];
+        l1 = ((const float*)lg)[(size_t)i * lg_ld + 1];
+    }
+    const float mx = fmaxf(l0, l1);
+    const float e0 = expf(l0 - mx), e1 = expf(l1 - mx);
+    float p1 = e1 / (e0 + e1);
+    if (lg_bf16) p1 = bfr(p1);
+    const int L = lane[i], f = frame[i];
+    status[L] = (f > 0 && ended[L] != 0) ? -1 : f;
+    ended[L] = ((f >= min_frame && p1 > 0.5f) || (cap > 0 && pos[i] + 1 >= cap)) ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------- rows
 __global__ __launch_bounds__(kT) void resample_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y, int n, int in, int out, int x_ld,
@@ -919,7 +944,7 @@ __global__ __launch_bounds__(kT) void iota_kernel(int* __restrict__ y, int n, in
 }
 
 // y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j], the lists by value.
-constexpr int kAffMax = 16;
+constexpr int kAffMax = 48;   /* three lists of it by value: under the backend's 768-byte argument slot */
 struct IntAffine { int src[kAffMax], mul[kAffMax], add[kAffMax]; };
 
 __global__ __launch_bounds__(kAffMax) void int_affine_kernel(const int* __restrict__ x,
@@ -1389,6 +1414,24 @@ extern "C" int gen_rad_end_status(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL(end_status_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
                        (const int*)ids->data, (const int*)lane->data, (int*)st->data, (int)n,
                        (int)rep, (int)end);
+    return st_of(hipGetLastError());
+}
+
+extern "C" int gen_rad_stop_status(const RadArgs* a, RadStream s) {
+    const RadTensor *lg = gen_opt(a, 0), *lane = gen_opt(a, 1), *fr = gen_opt(a, 2);
+    const RadTensor *pos = gen_opt(a, 3), *ended = gen_opt(a, 4), *st = gen_opt(a, 5);
+    if (!lg || !lane || !fr || !pos || !ended || !st) return GEN_NO(RAD_E_INVAL);
+    if ((lg->dtype != RAD_F32 && lg->dtype != RAD_BF16) || !is_i32(lane) || !is_i32(fr) ||
+        !is_i32(pos) || !is_i32(ended) || !is_i32(st))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_numel(lane);
+    const long long ld = gen_row_pitch(lg);
+    if (n <= 0 || gen_numel(fr) < n || gen_numel(pos) < n || ld < 2) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(stop_status_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
+                       lg->data, lg->dtype == RAD_BF16 ? 1 : 0, (int)ld, (const int*)lane->data,
+                       (const int*)fr->data, (const int*)pos->data, (int*)ended->data,
+                       (int*)st->data, (int)n, (int)gen_geti_or(a, "min_frame", 0),
+                       (int)gen_geti_or(a, "cap", 0));
     return st_of(hipGetLastError());
 }
 

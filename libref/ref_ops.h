@@ -306,6 +306,7 @@ REF_OP_DECL(ref_rvq_embed);
 REF_OP_DECL(ref_vq_encode);
 REF_OP_DECL(ref_frame_mix_store);
 REF_OP_DECL(ref_end_status);
+REF_OP_DECL(ref_stop_status);
 REF_OP_DECL(ref_ras_pick);
 REF_OP_DECL(ref_frame_store);
 REF_OP_DECL(ref_resample_nearest);

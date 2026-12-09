@@ -335,6 +335,7 @@ static const RadParamSpec kRadSp_292[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_293[] = { RAD_SP_I("M"), RAD_SP_I("n_gates"), RAD_SP_I("max_slots"), RAD_SP_I("pid_hist"), RAD_SP_IO("eval_mask") };
 static const RadParamSpec kRadSp_294[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("n_gates"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_IO("gate_mask") };
 static const RadParamSpec kRadSp_295[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("n_routes"), RAD_SP_I("n_experts"), RAD_SP_I("max_slots"), RAD_SP_I("n_gates"), RAD_SP_F("scale"), RAD_SP_F("tscale"), RAD_SP_S("dtype"), RAD_SP_IO("gate_mask") };
+static const RadParamSpec kRadSp_296[] = { RAD_SP_I("M"), RAD_SP_I("min_frame"), RAD_SP_I("cap") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -668,6 +669,7 @@ static const RadOperandSpec kRadSo_328[] = { RAD_SO_IN("h"), RAD_SO_IN("gtbl"), 
 static const RadOperandSpec kRadSo_329[] = { RAD_SO_IO("row_gates"), RAD_SO_IN("pid_cfg"), RAD_SO_IN("gcfg"), RAD_SO_IN("on"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("num_accepted"), RAD_SO_IO("pid_state") };
 static const RadOperandSpec kRadSo_330[] = { RAD_SO_IO("h"), RAD_SO_IN("v"), RAD_SO_IN("row_gates"), RAD_SO_INO("gsteer") };
 static const RadOperandSpec kRadSo_331[] = { RAD_SO_IO("h"), RAD_SO_IN("v"), RAD_SO_IN("on"), RAD_SO_IN("seq_route"), RAD_SO_IN("rmap"), RAD_SO_IN("tv"), RAD_SO_IN("row_gates"), RAD_SO_INO("ecfg"), RAD_SO_INO("gsteer") };
+static const RadOperandSpec kRadSo_332[] = { RAD_SO_IN("logits"), RAD_SO_IN("lane"), RAD_SO_IN("frame"), RAD_SO_IN("pos"), RAD_SO_IO("ended"), RAD_SO_IO("status") };
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -1068,6 +1070,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "softmax_pool", RAD_SCH_ARR(kRadSp_214), RAD_SCH_ARR(kRadSo_244), "Channel-wise softmax pooling of `ratio` rows: stage [M*ratio, 2n] f32 holds each entry's values then scores; out[w,c] = sum_i softmax_i(score[i,c]) value[i,c] in f32, rounded once. An entry whose optional page is negative is not written." },
     { "ssd_update", RAD_SCH_ARR(kRadSp_215), RAD_SCH_ARR(kRadSo_245), "Mamba-2 selective state update: dt'=softplus(dt+dt_bias) (identity above 20, no clamp), S*=exp(-exp(A_log)*dt'); S+=dt'*x*B^T; o=S*C+D*x, B and C shared by heads/groups heads. State is f32 [slot,heads,head_dim,d_state]. verify reads state_idx[seq,num_accepted-1] and writes each candidate state_idx[seq,t]; prefill reads/writes column zero, committing only the final state. cu offsets are absolute; has_init=0 starts from zero and a negative initial slot emits zero output. state_form anchor: one committed state (column 0) and a scratch slot (column width/2) of per-token records (decay, dt' x, B) replayed up to num_accepted. No output norm." },
     { "stft_logmel", RAD_SCH_ARR(kRadSp_216), RAD_SCH_ARR(kRadSo_246), "each channel's causal log-mel spectrogram from a windowed DFT basis and a mel filterbank, every stored tensor rounded to y's dtype: frames S / hop, columns h n_mel + m." },
+    { "stop_status", RAD_SCH_ARR(kRadSp_296), RAD_SCH_ARR(kRadSo_332), "a frame's status from a two-way stop head, the stop frame kept: status[lane[i]] = frame[i] > 0 && ended[lane[i]] ? -1 : frame[i], then ended[lane[i]] = (frame[i] >= min_frame && p1 > 0.5) || pos[i] + 1 >= cap, p1 = softmax(logits[i, 0..2))[1] in f32 rounded to the logits' dtype." },
     { "stream_gate_add", RAD_SCH_ARR(kRadSp_217), RAD_SCH_ARR(kRadSo_247), "Per row and stream s: dot = sum h w k * rsqrt(mean h^2 + eps) rsqrt(mean k^2 + eps) / sqrt(n), gate = sigmoid(copysign(sqrt(max(|dot|, gate_eps)), dot)), out = h + gate v; f32, rounded once. v is one [n] row a token shared by the hc streams; w is f32 [hc*n]." },
     { "sub_i32", RAD_SCH_ARR(kRadSp_218), RAD_SCH_ARR(kRadSo_248), "y[i] = x[i] - s[0], int32: a device length less a device offset." },
     { "swiglu_clamped", RAD_SCH_ARR(kRadSp_219), RAD_SCH_ARR(kRadSo_97), "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half." },

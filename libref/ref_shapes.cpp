@@ -3455,6 +3455,17 @@ SHAPE_FN(end_status) {
     return o.finish("end_status", operand, out);
 }
 
+SHAPE_FN(stop_status) {
+    const int64_t M = G("M");
+    if (M <= 0 || M > REF_LANES) return RAD_E_UNSUPPORTED;
+    Opd o;
+    /* Frames over [0, 8) cross min_frame; positions over [0, 2 cap) cross the cap. */
+    const int64_t cap = GD("cap", 0);
+    o.t(act_dt(p, n_p), { M, 2 }).idx_u({ M }, REF_LANES).idx({ M }, 8)
+        .idx({ M }, cap > 0 ? 2 * cap : 8).idx({ REF_LANES }, 2).idx({ REF_LANES }, 8);
+    return o.finish("stop_status", operand, out);
+}
+
 SHAPE_FN(ras_pick) {
     const int64_t M = G("M"), rep = GD("rep", 1), W = G("win"), hi = G("hi");
     if (M <= 0 || rep < 1 || W <= 0 || hi <= 0 || M > REF_LANES) return RAD_E_UNSUPPORTED;

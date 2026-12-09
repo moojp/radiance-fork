@@ -647,6 +647,35 @@ int ref_end_status(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ stop_status */
+/* A frame's status per lane from a two-way stop head whose stop frame is kept (Ming-3.0-tts): a
+ * lane that stopped at its previous frame ends now (-1), else the frame is made; then the lane
+ * stops here when its head's softmax gives index 1 more than half -- computed in f32 and rounded to
+ * the logits' dtype, as torch's softmax over bf16 logits is -- from frame `min_frame` on, or when
+ * the frame's row is the context's last (`cap`). */
+int ref_stop_status(const RadArgs* a, RadStream) {
+    if (!have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *lg = &a->t[0], *lane = &a->t[1], *fr = &a->t[2], *pos = &a->t[3];
+    const RadTensor *ended = &a->t[4], *st = &a->t[5];
+    const int64_t min_frame = p_int(a, "min_frame", 0), cap = p_int(a, "cap", 0);
+    const int64_t n = numel(lane);
+    if (n <= 0 || numel(lg) < 2 * n || numel(fr) < n || numel(pos) < n) return RAD_E_SHAPE;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t ln = ldi(lane, i), f = ldi(fr, i);
+        if (ln < 0 || ln >= numel(st) || ln >= numel(ended)) return RAD_E_SHAPE;
+        const int64_t rb = rowoff(lg, i, 2), cs = laststride(lg);
+        const float l0 = ldt(lg, rb), l1 = ldt(lg, rb + cs);
+        const float mx = std::fmax(l0, l1);
+        const float e0 = std::exp(l0 - mx), e1 = std::exp(l1 - mx);
+        const float p1 = round_dt(lg->dtype, e1 / (e0 + e1));
+        const bool was = f > 0 && ldi(ended, ln) != 0;
+        st_int(st->dtype, st->data, offlin(st, ln), was ? -1 : f);
+        const bool stop = (f >= min_frame && p1 > 0.5f) || (cap > 0 && ldi(pos, i) + 1 >= cap);
+        st_int(ended->dtype, ended->data, offlin(ended, ln), stop ? 1 : 0);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ frame_store */
 /* A frame's codes into its lane's history: dst[(lane[i] n_codes + k) stride + frame[i] - skip] =
  * codes[k, rep i] for every k, when frame[i] >= skip and status[lane[i]] >= 0. codes is code-major

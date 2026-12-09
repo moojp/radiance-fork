@@ -1357,6 +1357,13 @@ ROW_DEV_NOTUNE("frame_mix_store_bf16", "frame_mix_store", "audio",
   nullptr, 0, NOTUNE,
   nullptr, nullptr, gen_rad_end_status },
 
+{ "stop_status", "stop_status", "audio",
+  "a frame's status from a two-way stop head, the stop frame kept", "a thread a lane",
+  "bf16 or f32 logits, i32 lanes, frames, positions and state",
+  RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, gen_rad_stop_status },
+
 { "ras_pick", "ras_pick", "audio",
   "a repetition-aware choice between two draws a lane", "a thread a lane", "i32",
   RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,

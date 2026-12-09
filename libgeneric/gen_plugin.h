@@ -241,6 +241,7 @@ int gen_rad_rvq_embed(const RadArgs* a, RadStream s);
 int gen_rad_vq_encode(const RadArgs* a, RadStream s);
 int gen_rad_frame_mix_store(const RadArgs* a, RadStream s);
 int gen_rad_end_status(const RadArgs* a, RadStream s);
+int gen_rad_stop_status(const RadArgs* a, RadStream s);
 int gen_rad_frame_store(const RadArgs* a, RadStream s);
 int gen_rad_resample_nearest(const RadArgs* a, RadStream s);
 int gen_rad_fourier_embed(const RadArgs* a, RadStream s);

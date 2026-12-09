@@ -411,6 +411,40 @@ TEST(router_scored_topk_names_its_score_function) {
     CHECK_EQ(run("router_scored_topk", d), RAD_E_UNSUPPORTED);
 }
 
+/* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
+ * from min_frame; the context's last row stops the lane whatever the head says; frame 0 starts
+ * afresh; and p1 is rounded to the logits' dtype before the 0.5 test, so bf16 logits a hair apart
+ * do not stop where f32 ones do. */
+TEST(stop_status_keeps_the_stop_frame_and_ends_the_next) {
+    T lg(RAD_F32, {4, 2}); lg.f({0, 1,  0, 1,  1, 0,  0, 1});
+    T lane(RAD_I32, {4}); lane.n({2, 0, 1, 3});
+    T fr(RAD_I32, {4}); fr.n({5, 2, 7, 0});
+    T pos(RAD_I32, {4}); pos.n({100, 50, 511, 40});
+    T ended(RAD_I32, {4}); ended.n({0, 0, 1, 1});
+    T st(RAD_I32, {4}); st.n({9, 9, 9, 9});
+    REQUIRE_EQ(run("stop_status", A().t(lg).t(lane).t(fr).t(pos).t(ended).t(st).i("M", 4)
+                                      .i("min_frame", 4).i("cap", 512)), RAD_OK);
+    /* lane 2 had stopped: it ends, and stops again; lane 0 is before min_frame; lane 1 reached
+     * the cap; lane 3 is at frame 0, so its stale flag is no end. */
+    CHECK_EQ(st.iat(2), -1); CHECK_EQ(ended.iat(2), 1);
+    CHECK_EQ(st.iat(0), 2);  CHECK_EQ(ended.iat(0), 0);
+    CHECK_EQ(st.iat(1), 7);  CHECK_EQ(ended.iat(1), 1);
+    CHECK_EQ(st.iat(3), 0);  CHECK_EQ(ended.iat(3), 0);
+
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T l2(dt, {1, 2}); l2.f({0.5f, 0.50390625f});
+        T ln(RAD_I32, {1}); ln.n({0});
+        T f2(RAD_I32, {1}); f2.n({9});
+        T p2(RAD_I32, {1}); p2.n({10});
+        T e2(RAD_I32, {1}); e2.n({0});
+        T s2(RAD_I32, {1}); s2.n({0});
+        REQUIRE_EQ(run("stop_status", A().t(l2).t(ln).t(f2).t(p2).t(e2).t(s2).i("M", 1)
+                                          .i("min_frame", 4).i("cap", 512)), RAD_OK);
+        CHECK_EQ(s2.iat(0), 9);
+        CHECK_EQ(e2.iat(0), dt == RAD_BF16 ? 0 : 1);
+    }
+}
+
 /* rope_rows over DeepSeek-V4's layout: the last rot columns of each head, adjacent pairs, angles
  * from rope_table with YaRN. The rotation is the complex product, the inverse undoes it, the head's
  * other columns and a row with a negative position are untouched, and neox pairs i with i+rot/2. */
@@ -2540,6 +2574,8 @@ TEST(op_vocabulary) {
         /* Fish Audio drama-3's (arch/fishomni): the repetition-aware choice between two draws,
          * and its codec encoder's residual quantiser step. */
         "ras_pick", "vq_encode", "vq_euclidean", "elu",
+        /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept. */
+        "stop_status",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
@@ -14145,6 +14181,7 @@ std::vector<Geo> geometries() {
         G("frame_mix_store", "M", 2, a.i("M", R).i("n_embd", 8).i("L", 3).i("stride", 4)
                                      .i("rep", 2).s("dtype", "bf16")),
         G("end_status", "M", 2, a.i("M", R).i("end", 5).i("rep", 2)),
+        G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),
