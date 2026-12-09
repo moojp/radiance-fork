@@ -1,0 +1,21 @@
+# laguna-s2.1-iq4r-v4-cal.recipe -- Poolside Laguna S 2.1, routed experts as IQR-V4, calibrated.
+#
+# Same quantisation as laguna-s2.1-iq4r-v4.recipe, but GPTQ fits against per-layer Grams recorded
+# from a calibration corpus run instead of the mean-diagonal fallback. Record the Grams with (the
+# tapped model is the container being replaced; serve it with the tap on, no drafter):
+#
+#   RADIANCE_CALIB_DIR=<grams> RADIANCE_CALIB_TOKENS=<corpus tokens> \
+#       radiance --config radiance-calib.yaml    # calib-corpus + calib-dir, num-speculative-tokens: 0
+#
+# Then convert with CALIB pointing at the gram directory:
+#
+#   CALIB=<grams> rad-convert /home/alex/models/laguna-s-2.1 -o laguna-s2.1-iq4r-cal.rad \
+#       --recipe data/recipes/laguna-s2.1-iq4r-v4-cal.recipe \
+#       --tokenizer <tokenizer.json> \
+#       --draft-model /home/alex/models/laguna-s-2.1-dflash --max-spec 7 \
+#       --set quantization_config.quant_method=w8a8 \
+#       --set quantization_config.fmt=fwht128 \
+#       --max-ctx 1048576 --gpus 0,1
+
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1 cd=3
+blk.*.ffn_down_exps.*.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1 cd=3

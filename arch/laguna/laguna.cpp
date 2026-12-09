@@ -9,9 +9,9 @@
  *   - layer 0 is the checkpoint's one dense MLP (mlp_only_layers [0]); 1..47 are MoE.
  *   - TP splits heads, experts and the dense FFN; the router stays replicated on every rank.
  *
- * Not yet declared: IQR/IQ8R weights, the DFlash drafter, GPTQ calibration taps and any vision
- * projector. A container carrying one of those is refused at declare rather than silently served
- * without it. The source checkpoint is poolside/Laguna-S-2.1 (BF16 safetensors + tokenizer).
+ * Also declared: IQR (w8a8_fwht128) routed experts, the DFlash drafter, and the GPTQ calibration
+ * tap on the routed experts (on when RADIANCE_CALIB_DIR is set). The source checkpoint is
+ * poolside/Laguna-S-2.1 (BF16 safetensors + tokenizer).
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash1.h>
@@ -353,6 +353,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mc.shared_hi = mc.shared_lo + ns_rank;
     }
     mc.norm_topk = 1;
+    /* GPTQ calibration tap (MoeQ::Config::calib), on when the output directory is set. */
+    mc.calib = calib_dir() != nullptr ? 1 : 0;
     mc.sigmoid_router = 1;
     mc.route_scale = rad_meta_getf(meta, "moe_routed_scaling_factor", 1.0);
     mc.shared_ungated = 1;
