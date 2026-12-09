@@ -1,0 +1,28 @@
+# laguna-s2.1-iq4r-v4.recipe -- Poolside Laguna S 2.1, routed experts as IQR-V4, GPTQ calibrated.
+#
+# The trunk (attention, layer 0's dense MLP, the shared expert, embeddings and head) stays at the
+# checkpoint's BF16. The 47 routed layers' gate_up and down projections take the rotated four-bit
+# computed trellis (tcq=16 tcq_code=mad, fwht128, one f32 scale a row), fitted by GPTQ against
+# per-layer Grams recorded from a calibration corpus run (calib=$CALIB) rather than the
+# mean-diagonal fallback of the first uncalibrated container.
+#
+# Record the Grams on a BF16 container with the drafter off (the tap is on when the directory is
+# set; it dumps every layer's Hessians once RADIANCE_CALIB_TOKENS tokens have been prefilled):
+#
+#   RADIANCE_CALIB_DIR=<grams> RADIANCE_CALIB_TOKENS=<corpus tokens> \
+#       radiance --config radiance-calib.yaml    # calib-corpus + calib-dir, num-speculative-tokens: 0
+#
+# Convert with CALIB pointing at the gram directory. The tokenizer path is the local rewrite whose
+# pre-tokenizer pattern differs from the checkpoint's only in the newline lookahead (see the
+# work notes); the container declares the full 1M context and the DFlash drafter:
+#
+#   CALIB=<grams> rad-convert /home/alex/models/laguna-s-2.1 -o laguna-s2.1-iq4r.rad \
+#       --recipe data/recipes/laguna-s2.1-iq4r-v4.recipe \
+#       --tokenizer <tokenizer.json> \
+#       --draft-model /home/alex/models/laguna-s-2.1-dflash --max-spec 7 \
+#       --set quantization_config.quant_method=w8a8 \
+#       --set quantization_config.fmt=fwht128 \
+#       --max-ctx 1048576 --gpus 0,1
+
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down_exps.*.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
