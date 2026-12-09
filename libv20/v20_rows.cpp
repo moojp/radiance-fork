@@ -91,6 +91,19 @@ static const RadConstraint cAgP2p[] = {
 static const RadConstraint cAgHost[] = {
     C_IN("dtype", "f32 u32 i32"), C_EQ("world_size", 2), C_GE("numel", 1),
 };
+static const RadConstraint cQuantActFp8G128[] = {
+    C_GE("n", 1), C_EQ("group", 128), C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1),
+};
+static const RadConstraint cQuantActFp8G32[] = {
+    C_GE("n", 1), C_EQ("group", 32), C_IN("dtype", "bf16 f16 f32"), C_GE("M", 1),
+};
+static const RadConstraint cFusedQuantFp8[] = {
+    C_GE("n", 1), C_EQ("group", 128), C_IN("dtype", "bf16"), C_GE("M", 1),
+};
+static const RadConstraint cGemmFp8[] = {
+    C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", 128),
+    C_GE("M", 1), C_LE("M", 65535 * 64), C_GE("N", 1), C_GE("K", 128), C_DIV("K", 128),
+};
 static const RadConstraint cHadQuantI8g[] = {
     C_DIV("n", 128), C_GE("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"), C_GE("M", 1),
 };
@@ -294,6 +307,49 @@ static const RadKernelInfo kKernels[] = {
       "dtype=bf16, any M, n_vocab, n_embd", "bf16 x, lm_head -> f32 logits",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cLogitsBf), NOTUNE,
       nullptr, nullptr, v20_rad_logits_gemm_bf16, nullptr, nullptr, nullptr, v20_shape_logits_gemm },
+
+    /* --- Block-scaled FP8 (E4M3) GEMM & activation quantisers --- */
+    { "v20_gemm_fp8", "gemm_nt_q", "gemm",
+      "gfx906 v_dot2_f32_f16 block-scaled FP8 (fp8a8 / fp8a8f32) GEMM (decode + single-buffered BK=64 tiled)",
+      "dtype in {fp8a8, fp8a8f32}, group=128, K%128==0, any M >= 1, N >= 1",
+      "fp8_e4m3 a + f32 a_scale, canonical fp8_e4m3 b + bf16/f32 b_scale -> bf16 y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGemmFp8), NOTUNE,
+      nullptr, nullptr, v20_rad_gemm_fp8, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_quant_act_fp8", "quant_act_fp8", "quant",
+      "wave64 per-128-group symmetric E4M3 activation quantiser (optional ue8m0 power-of-2 scales)",
+      "bf16/f16/f32, group=128, any n >= 1, M >= 1, ue8m0 in {0, 1}",
+      "float x -> fp8_e4m3 row-major q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cQuantActFp8G128), NOTUNE,
+      nullptr, nullptr, v20_rad_quant_act_fp8, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_quant_act_fp8_g32", "quant_act_fp8", "quant",
+      "wave64 per-32-group symmetric E4M3 activation quantiser (optional ue8m0 power-of-2 scales)",
+      "bf16/f16/f32, group=32, any n >= 1, M >= 1, ue8m0 in {0, 1}",
+      "float x -> fp8_e4m3 row-major q + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cQuantActFp8G32), NOTUNE,
+      nullptr, nullptr, v20_rad_quant_act_fp8, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", "quant",
+      "wave64 fused [residual add +] RMSNorm + per-128-group E4M3 quant",
+      "bf16, group=128, any n >= 1, M >= 1",
+      "bf16 in -> fp8_e4m3 row-major q + f32 scale + opt out_bf16",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cFusedQuantFp8), NOTUNE,
+      nullptr, nullptr, v20_rad_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_gated_quant_fp8", "gated_quant_fp8", "quant",
+      "wave64 fused silu/sigmoid(gate)*up + per-128-group E4M3 quant",
+      "bf16, group=128, any n >= 1, M >= 1, act in {silu, sigmoid}",
+      "bf16 [M, 2n] gate_up -> fp8_e4m3 q + f32 scale + opt out_bf16",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cFusedQuantFp8), NOTUNE,
+      nullptr, nullptr, v20_rad_gated_quant_fp8, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_gate_quant_fp8", "gate_quant_fp8", "quant",
+      "wave64 fused sigmoid/silu(gate)*x + per-128-group E4M3 quant",
+      "bf16, group=128, any n >= 1, M >= 1, act in {sigmoid, silu}, x_groups=1",
+      "bf16 gate + bf16 x -> fp8_e4m3 q + f32 scale + opt out_bf16",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cFusedQuantFp8), NOTUNE,
+      nullptr, nullptr, v20_rad_gate_quant_fp8, nullptr, nullptr, nullptr, nullptr },
 
     /* --- FWHT-128 rotated i8g quant & fusions --- */
     { "v20_had_quant_act_i8g", "had_quant_act_i8g", "quant",

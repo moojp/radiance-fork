@@ -24,6 +24,13 @@ int v20_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int v20_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
 int v20_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
 
+/* --- FP8 (E4M3) activation quantisers & GEMM (v20_quant_fp8.hip, v20_gemm_fp8.hip) --- */
+int v20_rad_quant_act_fp8(const RadArgs*, RadStream);
+int v20_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
+int v20_rad_gated_quant_fp8(const RadArgs*, RadStream);
+int v20_rad_gate_quant_fp8(const RadArgs*, RadStream);
+int v20_rad_gemm_fp8(const RadArgs*, RadStream);
+
 /* --- IQR-V4 GEMM, vocab-weighted head, MTP U2 --- */
 int v20_rad_gemm_iqr(const RadArgs*, RadStream);
 int64_t v20_rad_gemm_iqr_gated_scratch(const RadArgs*);
