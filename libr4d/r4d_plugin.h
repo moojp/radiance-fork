@@ -62,6 +62,9 @@ enum {
     /* The skinny m64 row has no upper bound on M, so the tiled bf16 row (M > 64 only) must outrank
      * it, and stays below m16, whose band it never enters. */
     R4D_PRIO_GEMM_BF16_TILED = 55,
+    /* gemm_nt_bias at decode heights (M <= 64): the skinny WMMA body with the biased store, above
+     * gemm_bf16_nt_bias_tiled (R4D_PRIO_ONLY), which keeps every other M. */
+    R4D_PRIO_GEMM_BIAS_M64 = 55,
 
     /* Bands already separate these from the skinny kernels (skinny is M<=64, these unbounded), so
      * this pair only decides M>64. `pf` is the newer kernel and its tuned picks fall back to the
@@ -895,6 +898,7 @@ int r4d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*
 /* Muse's vision-tower coordinate ops (r4d_vit_muse.hip). */
 /* The position table resampled to a grid as its own table (r4d_posemb.hip). */
 int r4d_rad_gemm_nt_bias    (const RadArgs*, RadStream);
+int r4d_rad_gemm_bf16_nt_bias_m64(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);

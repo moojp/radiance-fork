@@ -2495,6 +2495,9 @@ static const RadConstraint cPosembResample[] = { C_GE("S_h", 1), C_GE("S_w", 1),
                                                 C_GE("T_w", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32") };
 /* window_order has no dtype of its own: its operands are i32 by schema, `M` the only band. */
 static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
+static const RadConstraint cGemmBiasM64[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_IN("dtype", "bf16"),
+};
 /* The f32 GEMM reads its rows a float at a time: any K. */
 static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
@@ -2835,6 +2838,14 @@ ROW_DEV_NOTUNE("gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
     "any M, N; K a multiple of 8; A rows 16-byte aligned; `res` may be the output itself",
     "bf16 A / W / C / res, bf16 or f32 bias, fp32 accumulate, three RNE roundings in the store",
     R4D_PRIO_ONLY, cGemmBias, r4d_rad_gemm_nt_bias, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_bias),
+
+/* The same op at decode heights, where the tiled kernel's 64 x 64 tiles put a handful of blocks on
+ * the card: gemm_bf16_nt_m64's WMMA body, split and reduction with gemm_nt_bias's store. */
+ROW_DEV("gemm_bf16_nt_bias_m64", "gemm_nt_bias", "gemm",
+    "biased skinny GEMM C = res + act(A @ W^T + bias) with 16x16x16 WMMA, split-K reduced in LDS, the bias, activation and residual in the store",
+    "1 <= M <= 64; K divisible by SK*16; A rows 16-byte aligned, pitch a multiple of 4; N*K <= UINT32_MAX elements; `res` may be the output itself",
+    "bf16 A / W / C / res, bf16 or f32 bias, fp32 accumulate, deterministic reduction, three RNE roundings in the store (gemm_bf16_nt_bias_tiled's)",
+    R4D_PRIO_GEMM_BIAS_M64, cGemmBiasM64, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_bf16_nt_bias_m64, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_bias),
 
 ROW_DEV_NOTUNE("mla_attn_rows_bf16", "mla_attn", "attn",
     "row-tiled WMMA latent attention, one key load for 64 heads",
@@ -5913,6 +5924,8 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
+        /* ...and its biased form (gemm_nt_bias at decode heights) */
+        "gemm_bf16_nt_bias_m64",
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",

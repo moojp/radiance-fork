@@ -15,6 +15,7 @@
 #include "r4d_emit.h"
 #include "r4d_common.h"
 #include "r4d_gdn_wmma.h"
+#include "r4d_bias_epi.h"
 
 #include <cstdint>
 
@@ -22,13 +23,8 @@ namespace {
 
 constexpr int kThr = 256;
 
-__device__ __forceinline__ float gelu_erf(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
-}
-__device__ __forceinline__ float gelu_tanh(float x) {
-    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
-    return 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
-}
+using r4d_bias::gelu_erf;
+using r4d_bias::gelu_tanh;
 
 template <bool F32>
 __device__ __forceinline__ float ldw(const void* p, uint32_t i) {
@@ -204,14 +200,10 @@ constexpr uint32_t kVWC = kVFK / 16;                                   // a lane
 constexpr uint32_t kVGroup = 8;
 static_assert(kVBM * kVCPR % kVThreads == 0, "whole chunks a thread");
 
-// The store's three roundings, libref's order: the biased product, the activation, the residual.
+// The store's three roundings, libref's order (r4d_bias_epi.h).
 template <int ACT, bool RES>
 __device__ __forceinline__ unsigned short vit_finish(float acc, float bv, unsigned short r) {
-    unsigned short t = f32_to_bf16(acc + bv);
-    if constexpr (ACT == 1) t = f32_to_bf16(gelu_erf(bf2f(t)));
-    if constexpr (ACT == 2) t = f32_to_bf16(gelu_tanh(bf2f(t)));
-    if constexpr (RES) t = f32_to_bf16(bf2f(r) + bf2f(t));
-    return t;
+    return r4d_bias::finish<ACT, RES>(acc, bv, r);
 }
 
 /* `vec` (host-checked): C, R and the bias take 16-byte accesses at every eight-column boundary. */

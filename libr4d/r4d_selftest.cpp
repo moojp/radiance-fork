@@ -7731,21 +7731,21 @@ static void mxd_overlap_case(const Plugin& pl) {
 }
 
 /* gemm_nt_bias at bf16 against an f64 product over the bf16 values the kernel reads, rounded as
- * libref rounds: the biased product, the activation, the residual, each to bf16. The shapes reach
- * the 128 x 128 kernel (32 blocks or more) through its edges: a K tail past whole 64-element tiles
+ * libref rounds: the biased product, the activation, the residual, each to bf16. The tiled row's
+ * shapes reach the 128 x 128 kernel (32 blocks or more) through its edges: a K tail past whole 64-element tiles
  * (or K below one tile), N past whole 128-row tiles and not a multiple of 8 (the per-element
  * store), the residual read from the output it overwrites, and a bf16 bias. The tolerance is two
  * bf16 steps of the element or of the product before its residual (the f32 accumulation order is
  * the kernel's own) and a rel_l2 of 4e-3 over the tensor. */
-static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int act,
-                              bool res, bool bias_f32, bool uniform = false) {
-    if (!sel("gemm_bf16_nt_bias_tiled")) return;
+static void bias_gemm_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N, int64_t K,
+                              int act, bool res, bool bias_f32, bool uniform = false) {
+    if (!sel(row)) return;
     char nm[192];
     static const char* acts[] = { "none", "gelu", "gelu_tanh" };
-    std::snprintf(nm, sizeof nm, "gemm_bf16_nt_bias_tiled numeric M=%lld N=%lld K=%lld act=%s%s%s",
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld act=%s%s%s", row,
                   (long long)M, (long long)N, (long long)K, acts[act], res ? " res=out" : "",
                   bias_f32 ? "" : " bias=bf16");
-    const RadKernelInfo* r = require_row(pl, "gemm_bf16_nt_bias_tiled", nm); if (!r) return;
+    const RadKernelInfo* r = require_row(pl, row, nm); if (!r) return;
     std::vector<uint16_t> ha((size_t)(M * K)), hw((size_t)(N * K)), hr((size_t)(M * N));
     for (size_t i = 0; i < ha.size(); ++i) ha[i] = uniform ? h_to_bf16(1.0f) : st_rand_bf16((uint32_t)i);
     for (size_t i = 0; i < hw.size(); ++i) hw[i] = h_to_bf16(0.25f * h_bf16(st_rand_bf16((uint32_t)i + 0x5bd1e995u)));
@@ -38561,7 +38561,18 @@ static void device_phase(const Plugin& pl) {
                  { 1521, 1024, 592, 0, false, false }, { 1521, 1024, 592, 0, false, false, true },
                  { 169, 5120, 9216, 0, false, false },
              })
-            bias_gemm_numeric(pl, s.M, s.N, s.K, s.act, s.bias, s.pitch, s.f32);
+            bias_gemm_numeric(pl, "gemm_bf16_nt_bias_tiled", s.M, s.N, s.K, s.act, s.bias, s.pitch,
+                              s.f32);
+        /* The small-M row: one to four row tiles, a K split of 16 (K 4096 at N 1024), an N tail
+         * past whole 16-column tiles, the residual read from the output it overwrites. */
+        for (const BiasSpec& s : {
+                 BiasSpec{ 1, 896, 896, 0, false, true }, { 4, 130, 896, 0, true, false },
+                 { 24, 1024, 4096, 0, true, true }, { 24, 4096, 1024, 2, false, true },
+                 { 37, 1001, 1024, 1, true, true }, { 64, 3530, 896, 0, false, false },
+                 { 24, 1024, 64, 0, true, true },
+             })
+            bias_gemm_numeric(pl, "gemm_bf16_nt_bias_m64", s.M, s.N, s.K, s.act, s.bias, s.pitch,
+                              s.f32);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
