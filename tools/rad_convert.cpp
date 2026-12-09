@@ -247,11 +247,14 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the max_seqs declare is run at (default 256), as --max-num-seqs\n"
+        "                       is on the engine: a container for a small card served at a few\n"
+        "                       sequences need not cover kernels only wider batches resolve to\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -374,6 +377,7 @@ int main(int argc, char** argv) {
     int64_t  max_tok = 8192;
     bool     max_tok_given = false;
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
+    int64_t  max_seqs = 256;
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
     bool     max_spec_given = false;
@@ -434,6 +438,7 @@ int main(int argc, char** argv) {
             max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT32_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -497,8 +502,10 @@ int main(int argc, char** argv) {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+            else if (v == "i6r")  kv_dtype = RAD_I6R;
+            else if (v == "i4r")  kv_dtype = RAD_I4R;
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
+                                                         "or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -516,7 +523,7 @@ int main(int argc, char** argv) {
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
             report_n != 20) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
@@ -945,7 +952,7 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1056,6 +1063,9 @@ int main(int argc, char** argv) {
     auto dead_ops = [](const Program& p) {
         size_t n = 0;
         for (size_t i = 1; i < p.ops.size(); ++i) {
+            /* Never handed to the plugin, so never issued (core/build/startup.cpp): an optional
+             * probe that did not resolve falls back to the ops declared beside it. */
+            if (p.ops[i].lora_declined || p.ops[i].optional_declined) continue;
             bool any = false;
             for (const Band& bd : p.ops[i].bands)
                 for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
@@ -1069,7 +1079,9 @@ int main(int argc, char** argv) {
     const std::vector<int> widths = kv_dtype != RAD_DT_INVALID
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
-    auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
+    auto width_name = [](int dt) {
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+    };
     Program prog;
     size_t dead = 0;
     for (size_t k = 0; k < widths.size(); ++k) {

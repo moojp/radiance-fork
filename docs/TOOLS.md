@@ -52,7 +52,7 @@ rad-convert <input> -o <model.rad> [options]
 - `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
 - `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
 - `--set K=V` — Set metadata key seen by declare and written into container (repeatable).
-- `--max-ctx N` / `--max-tok N` / `--kv-cache-dtype bf16|i8` — Declare bounds used to verify kernel coverage.
+- `--max-ctx N` / `--max-tok N` / `--max-seqs N` / `--kv-cache-dtype bf16|i8|i6r|i4r` — Declare bounds used to verify kernel coverage. For a small card served at a few sequences, `--max-seqs` keeps the check off kernels only wider batches resolve to (e.g. libr3d's 2-bit MTP draft head, whose skinny and tiled kernels store the weight differently), and `--kv-cache-dtype i6r` checks the rotated-cache attention rows (libr3d's head_dim 256 GQA-4 rows exist only at i4r/i6r).
 - `--gpus 0,1` — GPUs used by HIP-accelerated quantisers (e.g. trellis GPTQ).
 - `--reuse C --in-place [--replace]` — Append or replace weights in an existing container without rewriting untouched planes.
 
