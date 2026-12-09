@@ -302,6 +302,42 @@ TEST(breeze_reference_rows_are_repeated_with_the_guidance_one_prompt) {
         CHECK_EQ(A->ref_frame_h[5], cfg == 1.0f ? 0 : -1);
         for (int64_t i = 0; i < b->n_tok; ++i) CHECK_EQ(A->ref_frame[i], A->ref_frame_h[i]);
         CHECK_EQ(A->ref_samples, (int64_t)4);
+        /* No length given: the clip is all its own. */
+        REQUIRE(A->ref_len_h != nullptr);
+        CHECK_EQ(A->ref_len_h[0], 4);
+        f.answer(b, 0, 0);
+        CHECK_OK(f.drv.done());
+    }
+}
+
+/* A clip's own length goes to the plugin on the host; one longer than its clip, or a count that
+ * is not the clips', is refused. */
+TEST(a_reference_clips_own_length_reaches_the_plugin) {
+    for (int bad = 0; bad < 3; ++bad) {
+        AudioFixture f;
+        f.build();
+        f.prog.audio_gen.ref_max = 1;
+        f.prog.audio_gen.ref_rate = 50;
+        f.prog.audio_gen.ref_hop = 4;
+        f.prog.audio_gen.ref_max_samples = 8;
+        CHECK_OK(f.start());
+        auto r = f.req(1.0f);
+        r->ref_audio.assign(8, 0.25f);
+        r->ref_cu = {0, 8};
+        r->ref_frame = {-1, 0, 1, -1};
+        r->ref_len = bad == 1 ? std::vector<int32_t>{9}
+                   : bad == 2 ? std::vector<int32_t>{3, 3} : std::vector<int32_t>{5};
+        std::string why;
+        if (bad) {
+            CHECK_EQ(f.drv.submit(std::move(r), &why), RAD_E_INVAL);
+            continue;
+        }
+        CHECK_OK(f.drv.submit(std::move(r), &why));
+        const RadBatch* b = f.drv.next(0);
+        REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT && b->agen_b->ref_len_h);
+        CHECK_EQ(b->agen_b->ref_len_h[0], 5);
+        /* A hop of zeros follows the clips. */
+        for (int i = 8; i < 12; ++i) CHECK_EQ(b->agen_b->ref_audio[i], 0.0f);
         f.answer(b, 0, 0);
         CHECK_OK(f.drv.done());
     }

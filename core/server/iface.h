@@ -734,6 +734,7 @@ struct AudioGenInfo {
     std::string tmpl_ref_instruct, neg_tmpl_ref;
     int64_t ref_rate = 0, ref_hop = 0, ref_max_samples = 0;
     int32_t ref_max = 0;
+    bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
 };
 
 class IAudioGen {

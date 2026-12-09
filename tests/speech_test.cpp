@@ -276,6 +276,25 @@ TEST(a_cloning_model_takes_references_as_clips_and_transcripts_in_its_prompt) {
     CHECK_EQ(q.ref_audio[7], 0.0f);
     CHECK(std::fabs(q.ref_audio[8] + 0.5f) < 1e-6f);
     CHECK_EQ(q.ref_audio[11], 0.0f);
+    CHECK(q.ref_len == std::vector<int32_t>({ 5, 2 }));
+    /* A model that pads at the front: the zeros go before each clip, its last sample ending its
+     * last frame. */
+    s.gen.inf.ref_pad_left = true;
+    CHECK_EQ(s.post({ { "input", "hi" }, { "references", refs } }).status, 200);
+    {
+        const gen::AudioRequest& p = s.last();
+        REQUIRE(p.ref_audio.size() == 12);
+        CHECK(p.ref_cu == std::vector<int32_t>({ 0, 8, 12 }));
+        CHECK(p.ref_len == std::vector<int32_t>({ 5, 2 }));
+        CHECK_EQ(p.ref_audio[0], 0.0f);
+        CHECK_EQ(p.ref_audio[2], 0.0f);
+        CHECK(std::fabs(p.ref_audio[3] - 1000.0f / 32768.0f) < 1e-6f);
+        CHECK(std::fabs(p.ref_audio[7] - 5000.0f / 32768.0f) < 1e-6f);
+        CHECK_EQ(p.ref_audio[9], 0.0f);
+        CHECK(std::fabs(p.ref_audio[10] + 0.5f) < 1e-6f);
+        CHECK(std::fabs(p.ref_audio[11] - 0.5f) < 1e-6f);
+    }
+    s.gen.inf.ref_pad_left = false;
     /* Without references the plain prompt, and no clips. */
     CHECK_EQ(s.post({ { "input", "hi" }, { "references", json::array() } }).status, 200);
     CHECK(s.last().ref_cu.empty() && s.last().ref_frame.empty() && s.last().ref_audio.empty());

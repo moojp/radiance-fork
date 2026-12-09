@@ -1537,6 +1537,10 @@ typedef struct RadAudioGenDecl {
      * them while the piece is still being made; the piece's last chunk has as many as remain
      * (voc_right 0 on the very last). 0: none. */
     int64_t     voc_lookahead;
+    /* With `tmpl_ref`, 1: a clip's zeros go before it, not after, so its last sample ends its
+     * last frame (a model that pads its prompt audio at the front). Either way each clip's own
+     * length is RadAudioGenBatch::ref_len_h. */
+    int32_t     ref_pad_left;
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);

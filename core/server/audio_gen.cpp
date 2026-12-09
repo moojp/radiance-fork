@@ -243,7 +243,9 @@ int Server::speech_request(const json& body, const std::string& text,
                                                                           (double)info.ref_rate) +
                                                        " seconds together; this model takes no "
                                                        "more"));
-            pcm.resize((size_t)padded, 0.0f);
+            r->ref_len.push_back((int32_t)pcm.size());
+            if (info.ref_pad_left) pcm.insert(pcm.begin(), (size_t)padded - pcm.size(), 0.0f);
+            else pcm.resize((size_t)padded, 0.0f);
             r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
             r->ref_cu.push_back((int32_t)r->ref_audio.size());
             Ref ref;
@@ -254,7 +256,7 @@ int Server::speech_request(const json& body, const std::string& text,
             ref.frames = padded / hop;
             refs.push_back(std::move(ref));
         }
-        if (refs.empty()) r->ref_cu.clear();
+        if (refs.empty()) r->ref_cu.clear(), r->ref_len.clear();
     }
     const bool ref_direction = !refs.empty() && !inst.empty();
     if (ref_direction && info.tmpl_ref_instruct.empty())

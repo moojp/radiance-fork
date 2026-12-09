@@ -1747,12 +1747,14 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         }
         if (!d->prompt_whole || d->ref_rate <= 0 || d->ref_hop <= 0 ||
             d->ref_max <= 0 || d->ref_max_samples < d->ref_hop ||
+            (d->ref_pad_left != 0 && d->ref_pad_left != 1) ||
             (d->branches != 1 && (!d->neg_tmpl || d->default_cfg != 1.0 ||
                                   std::strstr(d->neg_tmpl, "{references}")))) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': references need whole prompts and "
                              "guidance 1 (two branches need a plain negative template); clips at "
                              "a rate (%lld Hz) in frames of "
-                             "%lld samples, at most %d of them and %lld samples a request", nm,
+                             "%lld samples, at most %d of them and %lld samples a request, "
+                             "ref_pad_left 0 or 1", nm,
                 (long long)d->ref_rate, (long long)d->ref_hop, (int)d->ref_max,
                 (long long)d->ref_max_samples);
             return RAD_E_INVAL;
@@ -1874,6 +1876,7 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     if (!d->tmpl_ref) {
         prog_.audio_gen.ref_rate = prog_.audio_gen.ref_hop = prog_.audio_gen.ref_max_samples = 0;
         prog_.audio_gen.ref_max = 0;
+        prog_.audio_gen.ref_pad_left = 0;
     }
     return RAD_OK;
 }

@@ -182,7 +182,8 @@ private:
     bool                          frame_turn_ = true;   /* FRAME goes first when both are due */
     /* Host arrays a pass's plugin reads on the host (the _h fields), for the life of the pass. */
     std::vector<int32_t>          h_lane_, h_last_, h_frame_, h_wlane_, h_flags_, h_widx_,
-                                  h_wf0_, h_wnf_, h_lcu_, h_rcu_, h_rfrm_;
+                                  h_wf0_, h_wnf_, h_lcu_, h_rcu_, h_rfrm_,
+                                  h_rlen_;
     uint64_t                      next_seq_ = 1;
 };
 

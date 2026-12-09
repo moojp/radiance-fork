@@ -656,7 +656,8 @@ typedef struct RadAudioGenBatch {
     const int32_t*  prev_used;
 
     /* PROMPT of a request with references (RadAudioGenDecl::tmpl_ref; n_ref 0 without): its
-     * clips' samples end to end (`ref_samples` f32 on the device), the clips' bounds in samples
+     * clips' samples end to end (`ref_samples` f32 on the device, then -- ABI 50 -- ref_hop zeros,
+     * so a reader may run up to a hop past the last clip's end), the clips' bounds in samples
      * ([n_ref + 1], each a whole number of RadAudioGenDecl::ref_hop), and for every row of the
      * pass the frame of the clips it is or -1 for a token row ([n_tok]), frames counted over the
      * clips in order, frame f the samples [f ref_hop, (f + 1) ref_hop). A frame's row stages
@@ -671,6 +672,8 @@ typedef struct RadAudioGenBatch {
     /* ABI 40: PROMPT branch boundaries on the host, [n_seq + 1], including unequal
      * reference-direction branches. Same rows as RadBatch::cu_seqlens on device. */
     const int32_t*  prompt_cu_h;
+    /* ABI 50: each clip's own samples, its padding not counted ([n_ref], host). */
+    const int32_t*  ref_len_h;
 } RadAudioGenBatch;
 
 /* A window entry's flags on a WINDOW pass. FIRST is RAD_GEN_F_FIRST's bit and the others are clear
