@@ -133,6 +133,7 @@ int         avx_par_force(int threads);
     X(lora_shrink)          X(lora_expand)          X(lora_expand_mm)                             \
     /* ---- attention */                                                                          \
     X(attn_paged)           X(attn_paged_sink)       X(attn_paged_rel)      X(attn_dense)          \
+    X(attn_dense_rope)                                                                            \
     X(attn_dense_ref)       X(attn_cross)            X(attn_na3d)           X(table_add)           \
     X(mix_rows)             X(chan_stats)            X(kv_store)            X(kv_store_streamed)   \
     X(kv_resolve)           X(rope)                  X(rmsnorm_kv_store)    X(rope_table)          \

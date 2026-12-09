@@ -12682,6 +12682,73 @@ void attn_dense_h80_cases(const Plugin& pl) {
     check("attn_dense_h80_bf16 16 heads over two images", down_bf16(dout, want.size()), want, 2e-2);
 }
 
+/* attn_dense_rope_h64_bf16: a flow head's 16 heads over a fused [q|k|v] row, entries of three
+ * rows (and of two), each mode and a partial rotary, against libref's definition; q and k are
+ * left as they were. */
+void attn_dense_rope_cases(const Plugin& pl) {
+    const char* name = "attn_dense_rope_h64_bf16";
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const RadKernelInfo* oracle = find_libref_row("attn_dense_rope");
+    if (!oracle) { ok(name, false, "libref attn_dense_rope absent"); return; }
+    const int64_t hd = 64, nh = 16, w = nh * hd, P = 10;
+    struct C { int64_t total, seg, rot; const char* mode; };
+    for (const C& c : { C{ 24, 3, 64, "gptj" }, C{ 16, 2, 64, "gptj" }, C{ 24, 3, 32, "neox" },
+                        C{ 9, 3, 16, "gptj" } }) {
+        const int64_t total = c.total;
+        std::vector<float> qkv = randv((size_t)(total * 3 * w), 1.0f);
+        for (float& x : qkv) x = bfr(x);
+        std::vector<float> cs((size_t)(P * c.rot));
+        for (int64_t p = 0; p < P; ++p)
+            for (int64_t i = 0; i < c.rot / 2; ++i) {
+                const double a = (double)p * std::pow(10000.0, -2.0 * (double)i / (double)c.rot);
+                cs[(size_t)(p * c.rot + i)] = (float)std::cos(a);
+                cs[(size_t)(p * c.rot + c.rot / 2 + i)] = (float)std::sin(a);
+            }
+        std::vector<int32_t> pos((size_t)total), cu;
+        for (int64_t m = 0; m < total; ++m) pos[(size_t)m] = (int32_t)((m * 7 + 3) % P);
+        for (int64_t m = 0; m <= total; m += c.seg) cu.push_back((int32_t)m);
+        const int64_t S = (int64_t)cu.size() - 1;
+        const std::vector<RadParam> ps{ PI("M", total), PI("head_dim", hd), PI("n_head", nh),
+                                        PI("rot", c.rot), PS("mode", c.mode), PS("dtype", "bf16"),
+                                        PF("scale", 0.125), PI("max_seqlen", c.seg) };
+        void* d = up_bf16(qkv);
+        auto col = [&](int k) {
+            RadTensor t = T((char*)d + k * w * 2, RAD_BF16, { total, w });
+            t.stride[0] = 3 * w;
+            return t;
+        };
+        void* dout = dalloc((size_t)(total * w) * 2);
+        const int rc = launch(r, { col(0), col(1), col(2), T(up_f32(cs), RAD_F32, { P, c.rot }),
+                                   T(up_i32(pos), RAD_I32, { total }),
+                                   T(up_i32(cu), RAD_I32, { S + 1 }),
+                                   T(dout, RAD_BF16, { total, w }) }, ps);
+        const std::string tag = fmt("%s %lld rows in %llds, rot %lld %s", name, (long long)total,
+                                    (long long)c.seg, (long long)c.rot, c.mode);
+        if (rc != RAD_OK) { ok(tag.c_str(), false, "rc " + std::to_string(rc)); return; }
+        std::vector<uint16_t> hq((size_t)(total * w)), hk(hq.size()), hv(hq.size()), want(hq.size());
+        for (int64_t i = 0; i < total; ++i)
+            for (int64_t t = 0; t < w; ++t) {
+                hq[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + t)]);
+                hk[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + w + t)]);
+                hv[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + 2 * w + t)]);
+            }
+        std::vector<RadTensor> ts{ T(hq.data(), RAD_BF16, { total, w }),
+                                   T(hk.data(), RAD_BF16, { total, w }),
+                                   T(hv.data(), RAD_BF16, { total, w }),
+                                   T(cs.data(), RAD_F32, { P, c.rot }),
+                                   T(pos.data(), RAD_I32, { total }),
+                                   T(cu.data(), RAD_I32, { S + 1 }),
+                                   T(want.data(), RAD_BF16, { total, w }) };
+        RadArgs oa = make_args(ts, ps);
+        oa.world_size = 1;
+        if (oracle->launch(&oa, nullptr) != RAD_OK) { ok(tag.c_str(), false, "libref refused"); return; }
+        std::vector<float> wf(want.size());
+        for (size_t i = 0; i < want.size(); ++i) wf[i] = h_bf16(want[i]);
+        check(tag, down_bf16(dout, wf.size()), wf, 2e-2);
+        ok((tag + " leaves q, k, v").c_str(), down_bf16(d, qkv.size()) == qkv);
+    }
+}
+
 /* One wide head over every pixel, 384 and 512. */
 void attn_wide_cases(const Plugin& pl) {
     for (const int64_t hd : { 384, 512 }) {
@@ -39260,6 +39327,7 @@ static void device_phase(const Plugin& pl) {
         { "attn_dense_gqa", g3::attn_dense_gqa_cases },
         { "attn_dense_ref_h128_bf16", g3::attn_dense_ref_cases },
         { "attn_dense_h80_bf16", g3::attn_dense_h80_cases },
+        { "attn_dense_rope_h64_bf16", g3::attn_dense_rope_cases },
     });
     if (sel("attn_dense_h384_bf16") || sel("attn_dense_h512_bf16")) g3::attn_wide_cases(pl);
     if (sel("rms_mod_bf16")) g3::rms_mod_forms(pl);

@@ -131,7 +131,7 @@ struct LmLayer {
 struct Block {
     rad_weight n1 = 0, n2 = 0, qkv = 0, qkvb = 0, o = 0, ob = 0;
     rad_weight f0 = 0, f0b = 0, f2 = 0, f2b = 0;
-    rad_op op_n1 = 0, op_qkv = 0, op_rope = 0, op_attn = 0, op_o = 0;
+    rad_op op_n1 = 0, op_qkv = 0, op_attn = 0, op_o = 0;   /* attn: the rotary and the attention */
     rad_op op_n2 = 0, op_f0 = 0, op_f2 = 0;
 };
 
@@ -528,11 +528,11 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
             return RAD_E_INVAL;
         B.op_n1 = norm_op(b, rows, D, B.n1, m.b_sx, m.b_sh);
         B.op_qkv = bias_op(b, rows, 3 * D, D, B.qkv, B.qkvb, m.b_sh, m.b_sqkv);
-        B.op_rope = rope_op(b, rows, 2 * kDHeads, "gptj", m.b_sqkv, 0);
-        B.op_attn = rw(b, RAD_OP(b, "attn_dense",
+        /* x_transformers' rotary on q and k, then attention within each entry, one launch. */
+        B.op_attn = rw(b, RAD_OP(b, "attn_dense_rope",
                                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", kHd),
-                                            RAD_INT("gqa", 1), RAD_INT("causal", 0),
-                                            RAD_STR("dtype", "bf16"),
+                                            RAD_INT("n_head", kDHeads), RAD_INT("rot", kHd),
+                                            RAD_STR("mode", "gptj"), RAD_STR("dtype", "bf16"),
                                             RAD_F64("scale", 1.0 / std::sqrt((double)kHd)),
                                             RAD_INT("max_seqlen", seq)),
                                  RAD_NOWEIGHTS),
@@ -543,7 +543,7 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
         B.op_n2 = norm_op(b, rows, D, B.n2, m.b_sx, m.b_sh);
         B.op_f0 = bias_op(b, rows, kDFf, D, B.f0, B.f0b, m.b_sh, m.b_sff, "gelu_tanh");
         B.op_f2 = bias_op(b, rows, D, kDFf, B.f2, B.f2b, m.b_sff, m.b_sx, nullptr, true);
-        if (!B.op_n1 || !B.op_qkv || !B.op_rope || !B.op_attn || !B.op_o || !B.op_n2 ||
+        if (!B.op_n1 || !B.op_qkv || !B.op_attn || !B.op_o || !B.op_n2 ||
             !B.op_f0 || !B.op_f2)
             return RAD_E_INVAL;
     }
@@ -579,8 +579,7 @@ static int declare_stack(RadBuilder* b, Model& m, Stack& s, const char* dn, cons
         return RAD_E_INVAL;
     for (const Block& B : s.blk) {
         const rad_buf rd[] = { s.cu, s.pos };
-        RAD_ARCH_TRY(rad_op_reads(b, B.op_attn, rd, 1));
-        RAD_ARCH_TRY(rad_op_reads(b, B.op_rope, rd + 1, 1));
+        RAD_ARCH_TRY(rad_op_reads(b, B.op_attn, rd, 2));
     }
     return RAD_OK;
 }
@@ -1577,9 +1576,8 @@ static void step_stack(RadCtx* c, const Model& m, const Stack& s, int64_t R) {
         RAD_ISSUE_N(c, B.op_n1, R, brows(m.b_sx, R), RAD_W(B.n1), brows(m.b_sh, R));
         RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_sh, R), RAD_W(B.qkv), RAD_W(B.qkvb), RAD_NONE,
                     brows(m.b_sqkv, R));
-        RAD_ISSUE_N(c, B.op_rope, R, bcol(m.b_sqkv, 0, 2 * D, R), rope, pos);
         RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_sqkv, 0, D, R), bcol(m.b_sqkv, D, D, R),
-                    bcol(m.b_sqkv, 2 * D, D, R), cu, brows(m.b_sa, R));
+                    bcol(m.b_sqkv, 2 * D, D, R), rope, pos, cu, brows(m.b_sa, R));
         RAD_ISSUE_N(c, B.op_o, R, brows(m.b_sa, R), RAD_W(B.o), RAD_W(B.ob), brows(m.b_sx, R),
                     brows(m.b_sx, R));
         RAD_ISSUE_N(c, B.op_n2, R, brows(m.b_sx, R), RAD_W(B.n2), brows(m.b_sh, R));
@@ -1954,6 +1952,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->gen_audio = 1;
     /* The cap's 512 rows, and the row the frame after a stop runs before the piece ends. */
     out->gen_ctx = kCap + 2;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 

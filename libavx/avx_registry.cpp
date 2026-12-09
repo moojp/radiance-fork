@@ -442,6 +442,8 @@ SIMPLE("avx_position_scale", "position_scale", "attn", "Ministral position-depen
        "bf16/f32 inout, i32 positions", L(position_scale)),
 SIMPLE("avx_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT,
        L(rope_table)),
+SIMPLE("avx_attn_dense_rope", "attn_dense_rope", "attn",
+       "rope_rows on copies of q and k, then bidirectional attn_dense", DT_FLOAT, L(attn_dense_rope)),
 SIMPLE("avx_ds41_rope_rows", "ds41_rope_rows", "attn",
        "rope from a cos/sin plane over a window of each head",
        DT_FLOAT, L(rope_rows)),

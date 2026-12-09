@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 using namespace ref;
 
@@ -772,6 +773,60 @@ int ref_attn_dense(const RadArgs* a, RadStream) {
 
 int ref_attn_dense_ref(const RadArgs* a, RadStream) {
     return attn_dense(a, true);
+}
+
+/* ------------------------------------------------------------------ attn_dense_rope */
+/* ds41_rope_rows (off 0, forward) over copies of q and k, then attn_dense bidirectional at gqa 1:
+ * the definition, so the two ops it fuses answer for it. */
+int ref_attn_dense_rope(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor &q = a->t[0], &k = a->t[1];
+    const int64_t nh = p_int(a, "n_head", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t msl = p_int(a, "max_seqlen", 0);
+    if (nh < 1 || hd < 1 || msl < 1 || q.rank != 2 || k.rank != 2 || q.dtype != k.dtype ||
+        q.shape[1] != nh * hd || k.shape[1] != nh * hd || k.shape[0] < q.shape[0] ||
+        q.stride[1] != 1 || k.stride[1] != 1 || q.shape[0] < 1)
+        return RAD_E_SHAPE;
+    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
+    const int64_t M = q.shape[0], w = nh * hd, row = rad_dtype_bytes(q.dtype, w);
+    std::vector<uint8_t> buf((size_t)(2 * M * row));
+    RadTensor qr = q, kr = k;
+    qr.data = buf.data();
+    kr.data = buf.data() + M * row;
+    kr.shape[0] = M;
+    qr.stride[0] = kr.stride[0] = w;
+    for (int64_t m = 0; m < M; ++m) {
+        std::memcpy((uint8_t*)qr.data + m * row,
+                    (const uint8_t*)q.data + rad_dtype_bytes(q.dtype, m * q.stride[0]), (size_t)row);
+        std::memcpy((uint8_t*)kr.data + m * row,
+                    (const uint8_t*)k.data + rad_dtype_bytes(k.dtype, m * k.stride[0]), (size_t)row);
+    }
+    const char* dt = p_str(a, "dtype", "bf16");
+    const RadParam rp[] = { RAD_INT("M", M), RAD_INT("n_head", nh), RAD_INT("head_dim", hd),
+                            RAD_INT("rot", p_int(a, "rot", 0)), RAD_INT("off", 0),
+                            RAD_STR("mode", p_str(a, "mode", "")), RAD_INT("inverse", 0),
+                            RAD_STR("dtype", dt) };
+    for (const RadTensor* x : { &qr, &kr }) {
+        const RadTensor rt[] = { *x, a->t[3], a->t[4] };
+        RadArgs ra{};
+        ra.t = rt;
+        ra.n_t = 3;
+        ra.p = rp;
+        ra.n_p = (int)(sizeof rp / sizeof rp[0]);
+        const int rc = ref_rope_rows(&ra, nullptr);
+        if (rc != RAD_OK) return rc;
+    }
+    const RadParam ap[] = { RAD_INT("M", M), RAD_INT("head_dim", hd), RAD_INT("gqa", 1),
+                            RAD_INT("causal", 0), RAD_STR("dtype", dt),
+                            RAD_F64("scale", p_f32(a, "scale", 1.0f / std::sqrt((float)hd))),
+                            RAD_INT("max_seqlen", msl) };
+    const RadTensor at[] = { qr, kr, a->t[2], a->t[5], a->t[6] };
+    RadArgs aa{};
+    aa.t = at;
+    aa.n_t = 5;
+    aa.p = ap;
+    aa.n_p = (int)(sizeof ap / sizeof ap[0]);
+    return attn_dense(&aa, false);
 }
 
 

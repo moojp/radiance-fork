@@ -559,6 +559,12 @@ std::vector<Case> build_cases() {
         add("attn_dense", { HI("M", 24), HI("head_dim", 256), HI("gqa", 1), HI("causal", 1),
                             HS("dtype", dt), HF("scale", 0.125), HI("max_seqlen", 24),
                             HI("window", 8) });
+        /* A flow head's: entries of three rows, a partial rotary of each mode. */
+        for (const char* mode : { "gptj", "neox" })
+            for (int rot : { 64, 32 })
+                add("attn_dense_rope", { HI("M", 24), HI("head_dim", 64), HI("n_head", 4),
+                                         HI("rot", rot), HS("mode", mode), HS("dtype", dt),
+                                         HF("scale", 0.125), HI("max_seqlen", 3) });
         for (int causal : { 0, 1 })
             add("attn_cross", { HI("M", 24), HI("head_dim", 64), HI("gqa", 2),
                                 HI("causal", causal), HS("dtype", dt), HF("scale", 0.125) });

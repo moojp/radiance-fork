@@ -1,7 +1,7 @@
 /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
  *
  * Every kernel plugin loaded together must declare every shared op with identical parameters and
- * operands (core/plugin/loader.cpp, schema_same). Keeping the 444 op schemas once here in abi/
+ * operands (core/plugin/loader.cpp, schema_same). Keeping the 445 op schemas once here in abi/
  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
  *
@@ -340,6 +340,7 @@ static const RadParamSpec kRadSp_297[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_
 static const RadParamSpec kRadSp_298[] = { RAD_SP_I("M"), RAD_SP_I("n_fft"), RAD_SP_I("hop"), RAD_SP_I("lead") };
 static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD_SP_I("shift"), RAD_SP_I("bins"), RAD_SP_I("n_mel"), RAD_SP_IO("cmn"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -678,6 +679,7 @@ static const RadOperandSpec kRadSo_333[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_334[] = { RAD_SO_IN("frames"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis"), RAD_SO_WGT("mel"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -702,6 +704,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "attn_cross", RAD_SCH_ARR(kRadSp_11), RAD_SCH_ARR(kRadSo_13), "attn_dense with each entry's keys a run of their own: queries rows [cu[s], cu[s+1]), keys and values rows [cu_k[s], cu_k[s+1]); with `causal` a query sees key j of its run when j <= its own index, both counted from their run's start. A query that sees no key is zero." },
     { "attn_dense", RAD_SCH_ARR(kRadSp_12), RAD_SCH_ARR(kRadSo_14), "Dense varlen attention over cu_seqlens segments (rows cu/cu_div). Nothing paged. `window` is attn_paged's rule over a segment's positions: causal, i - j < window; non-causal, |i - j| < window, or i - j < window and j - i < window_right with `window_right`; 0 none. `block` cuts a segment into blocks of that many rows from its start, each attending within itself; 0 none." },
     { "attn_dense_ref", RAD_SCH_ARR(kRadSp_11), RAD_SCH_ARR(kRadSo_15), "Dense attention with a logit bias on target queries to reference keys. mode_cu gives each sequence's text, reference and target starts and the last sequence's end. The natural-log bias is finite in [-16, 16], or negative infinity for internal reference isolation." },
+    { "attn_dense_rope", RAD_SCH_ARR(kRadSp_301), RAD_SCH_ARR(kRadSo_337), "ds41_rope_rows (off 0, forward) over copies of q and k, then attn_dense bidirectional at gqa 1 within each cu_seqlens segment: q, k, v [rows, n_head head_dim] at their own row pitches, rot columns of each head turned (gptj or neox) by row positions[m] of cos_sin [P, rot], the rotated values rounded to the activation dtype as the rope stores them. q and k are read, not written. `max_seqlen` bounds every segment." },
     { "attn_kv_sink", RAD_SCH_ARR(kRadSp_269), RAD_SCH_ARR(kRadSo_305), "Dense causal attention with a key prefix, a window and a sink. Sequence s has m_s query rows and n_s >= m_s key rows (cu_q, cu_k); query i sits at key index p = n_s - m_s + i and sees j <= p with p - j < window (window 0: all). out = sum exp(s_j) v_j / (sum exp(s_j) + exp(sink[h]))." },
     { "attn_local_rel", RAD_SCH_ARR(kRadSp_13), RAD_SCH_ARR(kRadSo_16), "Local attention with a relative-position term (Gemma 4's audio): query i of a segment sees keys j with 0 <= i - j <= left (`right` 0). qf = q * head_dim^-0.5/ln2 * softplus(pds); logit = qf.k * ln(1+e)/ln2 + qf.relk[i-j]; softcap * tanh(logit / softcap); softmax; .v. f32, one rounding." },
     { "attn_na3d", RAD_SCH_ARR(kRadSp_14), RAD_SCH_ARR(kRadSo_17), "3-D neighborhood attention (NATTEN's na3d) over the voxels of geom = (T, H, W): a query sees the kt x kh x kw window centred on it, shifted inward at the border, each extent at most its axis." },

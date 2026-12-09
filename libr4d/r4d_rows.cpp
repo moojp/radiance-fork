@@ -1178,6 +1178,11 @@ static const RadConstraint cCastF32[] = {
 static const RadConstraint cAttnDenseH64[] = {
     C_EQ("head_dim", 64), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* attn_dense_rope at head_dim 64 over segments of at most 8 rows (max_seqlen bounds them: the
+ * kernel holds a segment in LDS). */
+static const RadConstraint cAttnDenseRopeH64[] = {
+    C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
+};
 /* head_dim 80 without GQA: C-RADIO's ViT heads (Nemotron-3.5-Bolt's vision tower), bidirectional. */
 static const RadConstraint cAttnDenseH80[] = {
     C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
@@ -4173,6 +4178,12 @@ ROW_DEV_NOTUNE("attn_dense_h64_bf16", "attn_dense", "attn",
     D_6,
     R4D_PRIO_ONLY, cAttnDenseH64, r4d_rad_attn_dense),
 
+ROW_DEV_NOTUNE("attn_dense_rope_h64_bf16", "attn_dense_rope", "attn",
+    "ds41_rope_rows on q and k, then bidirectional attn_dense within each segment, one block a (segment, head)",
+    "head_dim 64, multi-head, segments of at most 8 rows (max_seqlen <= 8); q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
+    "bf16 query / key / value / out, f32 cos | sin plane, i32 positions; the rotated q and k rounded to bf16, fp32 scores and softmax in libref's order",
+    R4D_PRIO_ONLY, cAttnDenseRopeH64, r4d_rad_attn_dense_rope_h64),
+
 ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     D_9,
     "head_dim 80, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
@@ -5926,6 +5937,9 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
         /* ...and its biased form (gemm_nt_bias at decode heights) */
         "gemm_bf16_nt_bias_m64",
+        /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
+         * decode attention and merge at seven query heads a KV head */
+        "attn_dense_rope_h64_bf16", "attn_window_h64_gqa7_bf16kv",
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",

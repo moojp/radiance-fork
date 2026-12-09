@@ -201,6 +201,7 @@ REF_OP_DECL(ref_attn_paged_tree);
 REF_OP_DECL(ref_attn_paged_sink);
 REF_OP_DECL(ref_attn_paged_rel);
 REF_OP_DECL(ref_attn_dense);
+REF_OP_DECL(ref_attn_dense_rope);
 REF_OP_DECL(ref_attn_cross);
 REF_OP_DECL(ref_table_add);
 REF_OP_DECL(ref_mix_rows);

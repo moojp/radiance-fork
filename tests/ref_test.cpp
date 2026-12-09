@@ -492,6 +492,42 @@ TEST(kaldi_fbank_frames_the_samples_through_the_basis_and_subtracts_the_mean) {
     }
 }
 
+/* attn_dense_rope is its definition: ds41_rope_rows over copies of q and k, then attn_dense
+ * bidirectional, exactly; q and k are left as they were. Two heads of two, two segments, the
+ * second row rotated by (0.6, 0.8), the third at a position past the table (left). */
+TEST(attn_dense_rope_is_the_rotary_on_copies_then_attn_dense) {
+    const std::vector<float> qv{ 1, 2, -1, 0.5f,   0.25f, -2, 3, 1,   -1, 1, 2, -0.5f };
+    const std::vector<float> kv{ 0.5f, 1, 2, -1,   -1, 0.75f, 1, 2,   2, -2, 0.5f, 1 };
+    T q(RAD_F32, {3, 4}); q.f(qv);
+    T k(RAD_F32, {3, 4}); k.f(kv);
+    T v(RAD_F32, {3, 4}); v.f({ 1, 2, 3, 4,   -1, 0, 1, 2,   5, 6, 7, 8 });
+    T cs(RAD_F32, {2, 2}); cs.f({ 1, 0,   0.6f, 0.8f });
+    T pos(RAD_I32, {3}); pos.n({ 0, 1, 2 });
+    T cu(RAD_I32, {3}); cu.n({ 0, 2, 3 });
+    T out(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense_rope", A().t(q).t(k).t(v).t(cs).t(pos).t(cu).t(out).i("M", 3)
+                                          .i("head_dim", 2).i("n_head", 2).i("rot", 2)
+                                          .s("mode", "gptj").s("dtype", "f32").d("scale", 0.5)
+                                          .i("max_seqlen", 2)), RAD_OK);
+    T q2(RAD_F32, {3, 4}); q2.f(qv);
+    T k2(RAD_F32, {3, 4}); k2.f(kv);
+    for (T* x : { &q2, &k2 })
+        REQUIRE_EQ(run("ds41_rope_rows", A().t(*x).t(cs).t(pos).i("M", 3).i("n_head", 2)
+                                             .i("head_dim", 2).i("rot", 2).i("off", 0)
+                                             .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
+                   RAD_OK);
+    CHECK(q2.at(4) != qv[4]);   /* the second row did turn */
+    T want(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense", A().t(q2).t(k2).t(v).t(cu).t(want).i("M", 3).i("head_dim", 2)
+                                     .i("gqa", 1).i("causal", 0).s("dtype", "f32").d("scale", 0.5)
+                                     .i("max_seqlen", 2)), RAD_OK);
+    for (int i = 0; i < 12; ++i) {
+        CHECK_EQ(out.at(i), want.at(i));
+        CHECK_EQ(q.at(i), qv[(size_t)i]);
+        CHECK_EQ(k.at(i), kv[(size_t)i]);
+    }
+}
+
 /* stats_pool: a segment's mean and its unbiased std; a one-row segment's std is 0. */
 TEST(stats_pool_gives_each_segments_mean_and_unbiased_std) {
     T x(RAD_F32, {4, 1}); x.f({1, 2, 4, 5});
@@ -2640,7 +2676,7 @@ TEST(op_vocabulary) {
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
-        "attn_paged", "attn_dense", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "attn_paged", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
         "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
@@ -14059,6 +14095,8 @@ std::vector<Geo> geometries() {
                                          .i("ctx", 9).i("d_rel", 4).i("extent", 8)),
         G("attn_dense", "M", 6, a.i("M", R).i("head_dim", 8).i("gqa", 2).i("causal", 1)
                                 .s("dtype", "f32").i("n_head", 4)),
+        G("attn_dense_rope", "M", 6, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("rot", 4)
+                                     .s("mode", "gptj").s("dtype", "f32").i("max_seqlen", 3)),
         /* One-row segments, so M is also the segment count (n_seq, the description's hint for
          * cu_seqlens). The real grids are op_sam_attn_*'s. */
         G("sam_attn", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("grid_h", 1)

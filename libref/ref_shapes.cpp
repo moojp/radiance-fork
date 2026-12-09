@@ -1591,6 +1591,19 @@ SHAPE_FN(attn_dense) { return attn_dense_shape(p, n_p, operand, out, false); }
 
 SHAPE_FN(attn_dense_ref) { return attn_dense_shape(p, n_p, operand, out, true); }
 
+/* q, k, v [M, n_head head_dim], the cos | sin plane [M, rot] with positions drawn from [0, M),
+ * [0, ..., T] in segments of at most max_seqlen rows, out. */
+SHAPE_FN(attn_dense_rope) {
+    const int64_t M = G("M"), nh = G("n_head"), hd = G("head_dim"), rot = G("rot");
+    const int64_t msl = G("max_seqlen");
+    if (M <= 0 || nh < 1 || hd < 2 || rot < 2 || (rot & 1) || rot > hd || msl < 1)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t S = std::max<int64_t>(n_seq_of(p, n_p), (M + msl - 1) / msl);
+    return Opd().t(D, { M, nh * hd }).t(D, { M, nh * hd }).t(D, { M, nh * hd }).f32({ M, rot })
+        .idx({ M }, M).cu(S).t(D, { M, nh * hd }).finish("attn_dense_rope", operand, out);
+}
+
 SHAPE_FN(attn_cross) {
     const int64_t M   = G("M"), hd  = G("head_dim"), gqa = GD("gqa", 1);
     if (M <= 0 || hd <= 0 || gqa <= 0) return RAD_E_UNSUPPORTED;
