@@ -57,7 +57,7 @@ struct Model {
     rad_kvgroup kv = 0;
     rad_buf x = 0, h = 0, hq8 = 0, hs8 = 0, hout = 0, logits = 0;
     rad_weight tok = 0, norm = 0, head = 0;
-    rad_op  embed = 0, final_norm = 0, gather = 0, logits_op = 0;
+    rad_op  embed = 0, embed_ar = 0, final_norm = 0, gather = 0, logits_op = 0;
     MoeQ::Wire mw{};
     std::vector<Layer> layers;
     MuseTaps taps{};
@@ -283,6 +283,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.embed = rw(b, RAD_OP(b, "embed_lookup", RAD_PARAMS(RAD_RANGE("M", 1, T),
         RAD_INT("n_embd", E), RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
         RAD_INT("vocab_offset", g.vocab_off)), RAD_WEIGHTS(m.tok)), {}, {m.x});
+    /* The embedding table is sharded by vocabulary row: a rank only contributes the rows it
+     * holds (the lookup yields zero for the rest), so the summed embedding needs one all-reduce
+     * or each rank's residual stream starts from a different, half-empty embedding. */
+    m.embed_ar = reduce(m.x);
     m.final_norm = norm(m.norm, m.x, m.h, E, T);
     m.gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
         RAD_INT("n", E), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.h}, {m.hout});
@@ -543,7 +547,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  "model has\n");
             return RAD_E_FORMAT;
         }
-        RAD_ARCH_TRY(m.taps.declare(b, m.nm, g, T, m.x, RAD_BF16, RAD_BF16));
+        /* PERSIST: the tap buffer is written across the trunk pass and read by the draft pass
+         * afterwards; a transient slot is recycled by trunk scratch between tap writes. */
+        RAD_ARCH_TRY(m.taps.declare(b, m.nm, g, T, m.x, RAD_BF16, RAD_BF16, RAD_BUF_PERSIST));
         Geom dg{};
         RAD_ARCH_TRY(drafter_geom(dg, g, meta, "Laguna DFlash"));
         if (dg.n_layer != 6 || dg.n_head_all != 72 || dg.n_head_kv_all != 8 ||
@@ -604,6 +610,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     RAD_ISSUE(c, m.embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tok), brows(m.x, T));
+    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * m.g.n_embd, brows(m.x, T), RAD_NONE);
     for (size_t i = 0; i < m.layers.size(); ++i) {
         Layer& a = m.layers[i];
         const RadKVGroupBatch* kvb = kv_batch(batch, a.kv);

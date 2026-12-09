@@ -1484,9 +1484,10 @@ struct MuseTaps {
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, int64_t rows, rad_buf residual,
-                uint32_t res_dtype, uint32_t dst_dtype = RAD_BF16) {
+                uint32_t res_dtype, uint32_t dst_dtype = RAD_BF16,
+                int kind = RAD_BUF_TRANSIENT) {
         if (n <= 0) return RAD_OK;
-        src = decl_b(b, nm.f("draft_src"), dst_dtype, {rows, (int64_t)n * g.n_embd});
+        src = decl_b(b, nm.f("draft_src"), dst_dtype, {rows, (int64_t)n * g.n_embd}, kind);
         if (!src) return RAD_E_INVAL;
         op = cast_op(b, rows, g.n_embd, rad_dtype_name(res_dtype), rad_dtype_name(dst_dtype),
                      residual, src);
