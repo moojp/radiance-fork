@@ -1,6 +1,7 @@
 /* front.cpp -- the listener in front of every model's server (front.h, docs/MULTIMODEL.md §5). */
 #include "server/front.h"
 #include "lora/library.h"
+#include "server/media_req.h"
 #include "server/server.h"
 #include "text/tokenizer.h"
 #include "rad_internal.h"
@@ -50,6 +51,20 @@ bool precheck_route(const HttpRequest& q, bool cvec_names, ApiError* err) {
     if (ends("/v1/completions")) return check(Endpoint::Completion, false);
     if (ends("/completion") || ends("/completions")) return check(Endpoint::Completion, true);
     return true;
+}
+
+/* A refusal inside an event stream already answered 200, in the shape the endpoint's own stream
+ * ends in: images' and Anthropic's an `error` event, speech's `speech.audio.error`, the rest a bare
+ * data event, as chat's and completions' errors are. */
+std::string stream_refusal(const std::string& path, const std::string& body) {
+    const char* type = path.ends_with("/images/generations") || path.ends_with("/images/edits") ||
+                               path.ends_with("/v1/messages")
+                           ? "error"
+                       : path.ends_with("/audio/speech") ? "speech.audio.error"
+                                                         : nullptr;
+    if (!type) return "data: " + body + "\n\n";
+    json e = json::parse(body, nullptr, false);
+    return sse_named_event(type, json{ { "type", type }, { "error", std::move(e["error"]) } });
 }
 
 /* `r` holds `lease` until the transport has finished with it (on_close), so the model's server
@@ -1166,15 +1181,17 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model) {
             return true;
         }
         if (g == Got::Refused) {
-            chunk = "data: " + refusal.body + "\n\n";
+            chunk = stream_refusal(w->q.path, refusal.body);
             w->done = true;
             return true;
         }
+        const std::string path = w->q.path;
         serve_as(&w->q, w->model, e->name, via_virtual);
         w->inner = e->server->router().dispatch(std::move(w->q));
         if (!w->inner.streaming()) {
             /* The model answered whole (a refusal, most likely): one event carrying it. */
-            chunk = "data: " + w->inner.body + "\n\n";
+            chunk = w->inner.status >= 400 ? stream_refusal(path, w->inner.body)
+                                           : "data: " + w->inner.body + "\n\n";
             w->done = true;
             return true;
         }

@@ -1625,4 +1625,30 @@ TEST(forward_waiting_sse_wakes_immediately_when_client_disconnects) {
     CHECK_EQ(front.activity("cold-sse").waiting, 0);
 }
 
+/* A refusal while a stream waits for its model is the error event the endpoint's own stream ends
+ * in: a typed `error` event for images, a bare data event for completions. */
+TEST(a_refusal_during_a_load_wait_streams_as_the_endpoints_error) {
+    for (const char* path : { "/v1/images/generations", "/v1/completions" }) {
+        Front front(TransportOptions{}, /*keepalive_ms=*/20);
+        front.add("cold-err", {}, 30000, false);
+        front.set_demand([](const std::string&) {});
+        HttpRequest req;
+        req.method = "POST";
+        req.path = path;
+        req.body = R"({"model":"cold-err","prompt":"x","stream":true})";
+        HttpResponse res = front.forward(std::move(req));
+        REQUIRE(res.streaming());
+        std::string chunk, last;
+        REQUIRE(res.next(chunk));
+        CHECK(chunk.starts_with(": loading model "));
+        front.begin_stop();
+        while (res.next(chunk)) last = chunk;
+        if (std::string(path) == "/v1/completions") {
+            CHECK(last.starts_with("data: {\"error\":{"));
+        } else {
+            CHECK(last.starts_with("event: error\ndata: {\"type\":\"error\",\"error\":{"));
+        }
+    }
+}
+
 RAD_TEST_MAIN()

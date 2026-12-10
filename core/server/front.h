@@ -31,7 +31,8 @@
  * A waiting request waits at most its model's load timeout, then gets 503 with Retry-After. A
  * streaming request (`"stream": true`) is answered at once with an event stream that carries an
  * SSE comment every keepalive interval while it waits, so proxies and clients keep the connection;
- * the model's own stream follows on the same connection (§8.2).
+ * the model's own stream follows on the same connection (§8.2), and a refusal comes as the error
+ * event that stream would end in.
  *
  * The Front answers itself for the routes that describe the whole process: /v1/models (every model
  * and alias, with its state), /health, /metrics (every loaded model's series, each family once,
