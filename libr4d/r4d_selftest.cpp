@@ -10130,6 +10130,83 @@ static void w4a8_multi_user_exact(const Plugin& pl) {
     }
 }
 
+static void wa8_tiled_matches_m64(const Plugin& pl) {
+    auto check = [&](const char* tiled, const char* ref, const char* dtype, bool w8) {
+        if (!sel(tiled)) return;
+        const std::string lbl = std::string(tiled) + " matches " + ref;
+        const RadKernelInfo* rt = require_row(pl, tiled, lbl.c_str());
+        const RadKernelInfo* rr = require_row(pl, ref,   lbl.c_str());
+        if (!rt || !rr) return;
+        const int64_t M = 129, N = 256, K = 512;
+        const int64_t wbytes = w8 ? N * K : N * K / 2;
+        const int64_t sbytes = w8 ? N * (K / 128) * 2 : N * (K / 128) * 4;
+        std::vector<uint8_t> hw((size_t)wbytes), ha((size_t)(M * K));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t)st_mix32((uint32_t)i + 0x13579bu);
+        for (size_t i = 0; i < ha.size(); ++i) ha[i] = (uint8_t)st_mix32((uint32_t)i + 0x51ed27u);
+        std::vector<float> has((size_t)M);
+        for (size_t i = 0; i < has.size(); ++i) has[i] = 1e-2f * (float)(1 + i % 5);
+        void* d_w  = dalloc((size_t)wbytes);
+        void* d_s  = dalloc((size_t)sbytes);
+        void* d_a  = dalloc((size_t)(M * K));
+        void* d_as = dalloc((size_t)M * 4);
+        void* d_yt = dalloc((size_t)(M * N * 2));
+        void* d_yr = dalloc((size_t)(M * N * 2));
+        if (!d_w || !d_s || !d_a || !d_as || !d_yt || !d_yr) {
+            ok((lbl + " alloc").c_str(), false, "hipMalloc failed");
+            return;
+        }
+        dput_into(d_w, hw);
+        if (w8) {
+            std::vector<uint16_t> hs((size_t)(sbytes / 2));
+            for (size_t i = 0; i < hs.size(); ++i)
+                hs[i] = (uint16_t)(0x1400u + ((st_mix32((uint32_t)i) & 7u) << 8));
+            dput_into(d_s, hs);
+        } else {
+            std::vector<float> hs((size_t)(sbytes / 4));
+            for (size_t i = 0; i < hs.size(); ++i)
+                hs[i] = 1e-3f * (float)(1 + st_mix32((uint32_t)i) % 7);
+            st_memcpy(d_s, hs.data(), (size_t)sbytes, hipMemcpyHostToDevice);
+        }
+        dput_into(d_a, ha);
+        dput_into(d_as, has);
+        auto run = [&](const RadKernelInfo* r, int64_t m0, int64_t mc, void* y) {
+            std::vector<RadTensor> ts = {
+                T((char*)d_a + (size_t)m0 * (size_t)K, RAD_I8, { mc, K }),
+                T((char*)d_as + (size_t)m0 * 4, RAD_F32, { mc }),
+                T(d_w, RAD_U8, { wbytes }),
+                T(d_s, RAD_U8, { sbytes }),
+                T((char*)y + (size_t)m0 * (size_t)N * 2, RAD_BF16, { mc, N }),
+                T(nullptr, RAD_F32, { 1 }),
+                T(nullptr, RAD_U8, { 1 }) };
+            absent(ts[5]); absent(ts[6]);
+            std::vector<RadParam> ps = { PI("M", mc), PI("N", N), PI("K", K), PI("group", 128),
+                                         PS("dtype", dtype) };
+            return launch_row(r, ts, ps);
+        };
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "%s M=%lld N=%lld K=%lld matches %s",
+                      tiled, (long long)M, (long long)N, (long long)K, ref);
+        const int rct = run(rt, 0, M, d_yt);
+        int rcr = RAD_OK;
+        for (int64_t m0 = 0; m0 < M && rcr == RAD_OK; m0 += 64)
+            rcr = run(rr, m0, std::min<int64_t>(64, M - m0), d_yr);
+        if (rct != RAD_OK || rcr != RAD_OK) {
+            ok(nm, false, "rc " + std::to_string(rct) + "/" + std::to_string(rcr));
+            return;
+        }
+        const std::vector<float> yt = dget_bf16(d_yt, (size_t)(M * N));
+        const std::vector<float> yr = dget_bf16(d_yr, (size_t)(M * N));
+        const double r = st_rel_l2_bf16(yt, yr);
+        int64_t nz = 0;
+        for (float v : yr) nz += (v != 0.0f);
+        ok(nm, r <= 1e-2 && nz > M * N / 2,
+           fmt("rel_l2 %.3g, %lld/%lld nonzero", r, (long long)nz, (long long)(M * N)));
+    };
+    check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true);
+    check("gemm_w4a8_tiled",   "gemm_w4a8_nt_m64", "w4a8", false);
+    check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false);
+}
+
 /* ---- the audio generator's ops and their optional forms, against libref's arithmetic ----------
  *
  * Each case builds its operands on the host, runs the row, and compares with the host port of the
@@ -38821,6 +38898,7 @@ static void device_phase(const Plugin& pl) {
         gemm_case(pl, "gemm_w4a8_prefill",   "w4a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
         for (const int64_t m : { 1, 7, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257 })
             gemm_case(pl, "gemm_w4a8_prefill", "w4a8", m, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
+        wa8_tiled_matches_m64(pl);
     }
 
     /* --- the fp8 activation quantiser and the device sampler --- */

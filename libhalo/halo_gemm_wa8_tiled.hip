@@ -190,10 +190,14 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wa8_tiled_kernel(
         v4i_t af[TM];
 #pragma unroll
         for (int i = 0; i < TM; i++) {
+          /* The A tile is staged row-major in the quantiser's pre-shuffled order (libr4d's
+           * gfx12 fragment order): a k step's four dwords hold K quarters 0, 2, 1, 3. The
+           * gfx11 fragment is the row's sixteen K in order, so read dwords 0, 2, 1, 3
+           * (the same swap the skinny kernel's frag_step makes across the halves). */
           const int row = (wm * TM + i) * 16 + (lane & 15);
 #pragma unroll
           for (int d = 0; d < 4; d++)
-            af[i][d] = (int)lds_a[buf][ASW(row, u * 4 + d)];
+            af[i][d] = (int)lds_a[buf][ASW(row, u * 4 + (((d & 1) << 1) | (d >> 1)))];
         }
 #pragma unroll
         for (int j = 0; j < TN; j++) {
