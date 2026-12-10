@@ -65,6 +65,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
 | `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
 | `arch/minimaxh3` | `/v1/videos` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`) |
+| `arch/kandinsky6sr` | `/v1/images/edits`, `/v1/videos` | Kandinsky 6.0 Video SR 2.0 distilled (BF16 restoration: two baked PiFlow steps, NABLA attention, clips & stills) |
 | `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |
 | `arch/breeze` | `/v1/audio/speech`, WS | Breeze-TTS-2 (BF16, 24 kHz mono, streaming + live `/v1/audio/speech/stream`) |
@@ -109,6 +110,9 @@ Convert with `--set pipeline.krea_reference_encoder=1 --recipe data/recipes/krea
 
 ### Ideogram 4.6 [dev] (`ideogram46`)
 Convert the diffusers pipeline directory with `rad-convert <Ideogram-4.6-dev> --recipe data/recipes/ideogram-4.6-iq8r.recipe -o ideogram-4.6-dev-iq8r.rad` (or `ideogram-4.6-bf16.recipe`); the converter rewrites the pipeline's value orders into the plugin's (`transformer.radiance_layout = 1`), so a container from an older `rad-convert` is refused. It samples 12 Euler steps without guidance on the release's logit-normal schedule (mean `1.25 + 0.25 ln(px / 512^2)`), and references go to `POST /v1/images/edits` (up to 4, each shrunk to 2048x2048 of area and snapped to 32 px). Serves with `tp: 1` or `tp: 2`. The release's magic-prompt LoRA (a prompt rewriter for the text encoder) is not carried.
+
+### Kandinsky 6.0 Video SR (`kandinsky6sr`)
+Convert with `rad-convert <Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers> --recipe data/recipes/kandinsky-6-vsr-bf16.recipe -o kandinsky-6-vsr-2.0-bf16.rad`; the optional latent upscaler is not converted. Serve with `tp: 1`. Pictures are restored in `restoration.tile_side` (512) tiles; a clip's scaled frames must have sides that are multiples of 128 (NABLA's 8x8 latent tiles) and at most that side, and run in windows of up to `restoration.clip_frames` (9) frames. Set either at conversion with `--set`. The K-VAE's temporal `k x 1 x 1` filters run as one GEMM a tap, so they round once a tap where the reference rounds once. NABLA's `vsa_select` and `attn_vsa` rows are in libr4d only, so on other cards startup refuses the model and names those ops.
 
 ### Wan 2.2 TI2V-5B (`wan`)
 Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2.2-ti2v-5b-bf16.recipe -o wan-2.2-ti2v-5b-bf16.rad`. Serve with `tp: 1` and `max-num-batched-tokens: 32768`. Emits 24 fps MP4 (`4 * chunks - 3` frames, up to 31 chunks, max 1280x704, sides divisible by 32); pass `input_reference` for first-frame I2V.
