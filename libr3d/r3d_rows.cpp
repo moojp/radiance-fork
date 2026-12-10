@@ -2110,9 +2110,6 @@ static const RadConstraint cAttnDenseH64[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cAttnDenseH256G1[] = {
-    C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
-};
 static const RadConstraint cAttnDenseH256G2[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 2), C_IN("dtype", "bf16"),
 };
@@ -2906,12 +2903,6 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     "head_dim 96, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
     "bf16 query / key / value / out, f16 operands, fp32 accumulate",
     R3D_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
-
-ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
-    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window or blocks, or causal with an optional window behind (halo_attn_dense_bf16.hip)",
-    "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed), sequences past the small kernel's 32-row LDS bound",
-    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
-    R3D_PRIO_ONLY, cAttnDenseH256G1, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h256_gqa2_bf16", "attn_dense", "attn",
     "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind (halo_attn_dense_bf16.hip)",
