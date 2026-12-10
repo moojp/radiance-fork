@@ -19,9 +19,20 @@ struct RadChainRec {
     unsigned long long  check;
 };
 
+// The scalar data cache emptied in front of a record read, for the reason given in
+// libr4d/r4d_chain.h (r4d_chain_flush_scalar): the record is a scalar read of a slot the ring
+// reuses a lap later, a whole stale record passes the check below, and the acquire behind the
+// wait runs after it. gfx12 only, by that file's convention for an ISA change.
+__device__ __forceinline__ void rad_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
     const RadChainRec* r = (const RadChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
+    rad_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     if (magic != RAD_CHAIN_MAGIC ||
         check != (magic ^ target ^ (unsigned long long)(uintptr_t)r->ctr ^ RAD_CHAIN_CHECK))

@@ -62,9 +62,20 @@ struct HaloChainRec {
 // The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
 // at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
 // split-KV decode attention) would otherwise pay for the pointer.
+// The scalar data cache emptied in front of a record read, for the reason given in
+// libr4d/r4d_chain.h (r4d_chain_flush_scalar), where the ordering was measured on gfx1201: the
+// record is a scalar read of a slot the ring reuses a lap later, a whole stale record passes the
+// check below, and the acquire behind the wait runs after it.
+__device__ __forceinline__ void r3dh_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ const HaloChainRec* r3dh_chain_rec() {
     const HaloChainRec* r = (const HaloChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
+    r3dh_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != RAD_CHAIN_MAGIC ||

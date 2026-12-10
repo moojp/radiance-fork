@@ -36,12 +36,35 @@ struct R4dChainRec {
     unsigned long long  check;
 };
 
+// The scalar data cache emptied in front of a record read.
+//
+// The record sits at byte 992 of this launch's own argument slot, and the ring hands that slot out
+// again a lap later. The CU's scalar cache can still hold the line the launch that had the slot
+// before left in it, and a whole stale record PASSES the check below: every field of it is what the
+// host wrote and validated at the time, so the check catches a torn write and an old one not at
+// all. The acquire behind the wait cannot cover this read -- it runs after it, and the record has
+// to be read to know whether to wait at all. Measured on gfx1201 in the shipped libr4d.so: the
+// record's loads are the kernel's first instructions (s_load_b64 s[2:3], s[0:1], 0x3e0) and the
+// acquire's s_dcache_inv is 99 instructions later, so the engine's premise that a chained form
+// empties this cache for its own reads held for the operands and not for the record.
+//
+// gfx12 only, by this file's own convention for an ISA change (see r4d_chain_acquire): no
+// gfx10/gfx11 card is here to certify one.
+__device__ __forceinline__ void r4d_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 // The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
 // at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
-// split-KV decode attention) would otherwise pay for the pointer.
+// split-KV decode attention) would otherwise pay for the pointer. The flush is inside the reader
+// rather than at its call sites on purpose: every read of the record, at either end and in the
+// vec form too, is a scalar read of that slot, and a new call site cannot forget it.
 __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
     const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
+    r4d_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != RAD_CHAIN_MAGIC ||
