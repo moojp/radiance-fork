@@ -77,6 +77,11 @@ rad_add_tool(rad-kbench    rad_kbench.cpp)
 # The timing pass (--bench): the only part of rad-kbench that needs the device layer's internals.
 target_sources(rad-kbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kbench_timer.cpp)
 rad_add_tool(rad-tune     rad_tune.cpp)
+# rad-moe-probe: the GPU tail's three launches at the tail's own geometry, one axis a flag (the
+# pointer table, the padded row count, the compact expert count, a pinned-host output). It answers
+# "is the gap between the tail and the benchmark the kernel or the presentation" by measurement;
+# docs/GPU-TAIL-LEDGER.md is its report.
+rad_add_tool(rad-moe-probe moe_probe.cpp)
 
 # GBNF mask engine acceptance run: tests/gbnf_test.cpp's differential and latency suite against a
 # real tokenizer.json and chat template. It loads no plugin, and is not installed because it
