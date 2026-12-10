@@ -641,6 +641,13 @@ per (head, query tile), 64 keys of a visible tile packed at a time for broadcast
 online softmax, as `attn_prefix_self`'s f32 form; a prefix query tile sees every tile, so the tasks
 are scheduled dynamically.
 
+FlashVSR+'s block-sparse attention adds two (`avx_block_sparse.cpp`). `attn_block_select`'s mask is
+libref's bit for bit, since one block more or less changes what a whole query block sees: each
+logit's dot runs over the head in libref's order with the vector lanes across key blocks and every
+product rounded before its add, and the softmax and per-head threshold are libref's step for step.
+`attn_block_sparse` is one task per (query block, head): the kept blocks' keys and values are widened
+once, then each query row takes vector dots, a two-pass softmax and P V, held to the tolerance.
+
 Its latent upscaler adds six (`avx_video.cpp`). `conv3d_ndhwc` is GEMMs over bands of patch rows, as
 `conv2d_nhwc`: the weight re-laid once a launch as `[cout][dt][kh][kw][cin]`, an output voxel's
 patch its 27 input voxels' channel runs (zeros outside the volume), each band one `gemm_nt_into`

@@ -66,6 +66,7 @@ set(AVX_KERNEL_SRC
   avx_wan.cpp
   avx_ltx.cpp
   avx_vsa.cpp
+  avx_block_sparse.cpp
   avx_audio.cpp
   avx_lili.cpp
   avx_attn_res.cpp

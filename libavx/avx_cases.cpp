@@ -1323,6 +1323,19 @@ std::vector<Case> build_cases() {
                           HS("dtype", dt) });
     }
 
+    /* FlashVSR's block-sparse attention: the selection over 36 pooled blocks on a 3 x 4 grid of
+     * windows, with a threshold and with every candidate kept, then the attention it masks over
+     * blocks of 64 rows and of 16 at a head the vector width does not divide. */
+    for (int topk : { 60, 1000 })
+        add("attn_block_select", { HI("M", 36), HI("heads", 2), HI("head_dim", 64), HI("grid_h", 3),
+                                   HI("grid_w", 4), HI("radius", 1), HI("topk", topk) });
+    for (const char* dt : { "f32", "bf16" }) {
+        add("attn_block_sparse", { HI("M", 256), HI("heads", 2), HI("head_dim", 128),
+                                   HI("block", 64), HS("dtype", dt) });
+        add("attn_block_sparse", { HI("M", 80), HI("heads", 3), HI("head_dim", 40),
+                                   HI("block", 16), HS("dtype", dt) });
+    }
+
     /* ================================================================== audio generation
      *
      * The vocoder's convolutions over two sequences (a stereo latent's halves as libref describes
