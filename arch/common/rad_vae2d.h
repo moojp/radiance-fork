@@ -247,21 +247,21 @@ struct Vae {
      * norm2, silu, conv2, plus the input or its 1x1 `conv_shortcut`. */
     VImg resblock_gn(const VImg& x, int64_t out, const char* ckpt, int64_t groups, double eps) {
         VImg h = x;
-        if (x.ch != out) h = conv(x, out, 1, 1, 1, "same", nm->f("%s.conv_shortcut", ckpt));
-        VImg t = gnorm(x, true, nm->f("%s.norm1", ckpt), groups, eps);
-        t = conv(t, out, 3, 1, 1, "same", nm->f("%s.conv1", ckpt));
-        t = gnorm(t, true, nm->f("%s.norm2", ckpt), groups, eps);
-        t = conv(t, out, 3, 1, 1, "same", nm->f("%s.conv2", ckpt));
+        if (x.ch != out) h = conv(x, out, 1, 1, 1, "same", nm->ckpt("%s.conv_shortcut", ckpt));
+        VImg t = gnorm(x, true, nm->ckpt("%s.norm1", ckpt), groups, eps);
+        t = conv(t, out, 3, 1, 1, "same", nm->ckpt("%s.conv1", ckpt));
+        t = gnorm(t, true, nm->ckpt("%s.norm2", ckpt), groups, eps);
+        t = conv(t, out, 3, 1, 1, "same", nm->ckpt("%s.conv2", ckpt));
         return add(t, h);
     }
     /* diffusers' single-head VAE attention: GroupNorm, to_q / to_k / to_v linears with biases,
      * attention over every pixel, to_out.0, plus the input. */
     VImg attention_gn(const VImg& x, const char* ckpt, int64_t groups, double eps) {
         const int64_t C = x.ch;
-        VImg t = gnorm(x, false, nm->f("%s.group_norm", ckpt), groups, eps);
-        VImg q = lin(t, C, nm->f("%s.to_q", ckpt));
-        VImg k = lin(t, C, nm->f("%s.to_k", ckpt));
-        VImg v = lin(t, C, nm->f("%s.to_v", ckpt));
+        VImg t = gnorm(x, false, nm->ckpt("%s.group_norm", ckpt), groups, eps);
+        VImg q = lin(t, C, nm->ckpt("%s.to_q", ckpt));
+        VImg k = lin(t, C, nm->ckpt("%s.to_k", ckpt));
+        VImg v = lin(t, C, nm->ckpt("%s.to_v", ckpt));
         VOp o;
         o.kind = VOp::ATTN;
         o.x = q;
@@ -279,7 +279,7 @@ struct Vae {
                   { q.buf, k.buf, v.buf }, { o.y.buf });
         attn_v.push_back({ ops.size(), v });
         ops.push_back(o);
-        VImg p = lin(o.y, C, nm->f("%s.to_out.0", ckpt));
+        VImg p = lin(o.y, C, nm->ckpt("%s.to_out.0", ckpt));
         return add(p, x);
     }
     /* The value image of each separate-projection attention, by op index. */

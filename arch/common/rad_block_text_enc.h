@@ -89,7 +89,7 @@ struct QwenTeLayer {
         const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim(), E = g.n_embd;
         const int sh_row = cfg.shard_tp ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         const int sh_col = cfg.shard_tp ? RAD_SHARD_COL : RAD_SHARD_NONE;
-        const char* lp = nm.f("%s.layers.%d", cfg.ckpt_pre, l);
+        const char* lp = nm.ckpt("%s.layers.%d", cfg.ckpt_pre, l);
 
         w_n1 = wcopy(b, nm.f("te.blk.%d.attn_norm.weight", l),
                      nm.ckpt("%s.input_layernorm.weight", lp), RAD_F32, { E }, cfg.access, l);
@@ -111,7 +111,7 @@ struct QwenTeLayer {
                    { buf.b_tx }, { buf.a_th.x });
         RAD_ARCH_TRY(q_h.declare(b, g, buf.a_th, E));
         qkv.access = cfg.access;
-        RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("te.blk.%d.attn_qkv", l), q_dim + 2 * kv_dim, E,
+        RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.ckpt("te.blk.%d.attn_qkv", l), q_dim + 2 * kv_dim, E,
                                  sh_row, grp_layer(l),
                                  { nm.ckpt("%s.self_attn.q_proj.weight", lp),
                                    nm.ckpt("%s.self_attn.k_proj.weight", lp),
@@ -138,7 +138,7 @@ struct QwenTeLayer {
                                                    RAD_STR("mode", "imrope"),
                                                    RAD_INT("rotary_dim", g.head_dim),
                                                    RAD_STR("sections",
-                                                           nm.f("%s", cfg.mrope_sections))),
+                                                           nm.ckpt("%s", cfg.mrope_sections))),
                                         RAD_WEIGHTS(w_qn, w_kn)),
                               { buf.b_tkv }, { buf.b_tkv });
             }
@@ -150,7 +150,7 @@ struct QwenTeLayer {
                                              RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
                                              RAD_STR("mode", "imrope"),
                                              RAD_INT("rotary_dim", g.head_dim),
-                                             RAD_STR("sections", nm.f("%s", cfg.mrope_sections))),
+                                             RAD_STR("sections", nm.ckpt("%s", cfg.mrope_sections))),
                                   RAD_WEIGHTS(w_qn, w_kn)),
                         { buf.b_tkv }, { buf.b_tkv });
         } else {
@@ -185,7 +185,7 @@ struct QwenTeLayer {
         }
         RAD_ARCH_TRY(q_attn.declare(b, g, buf.a_tattn, q_dim));
         o.access = cfg.access;
-        RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("te.blk.%d.attn_output", l), E, q_dim, sh_col,
+        RAD_ARCH_TRY(o.declare(b, nm, g, nm.ckpt("te.blk.%d.attn_output", l), E, q_dim, sh_col,
                                grp_layer(l), { nm.ckpt("%s.self_attn.o_proj.weight", lp) },
                                buf.a_tattn, buf.b_th2, lt));
         if (cfg.shard_tp) op_ar1 = decl_all_reduce_tp(b, g, buf.b_th2, T);
@@ -201,14 +201,14 @@ struct QwenTeLayer {
                    { buf.b_tx }, { buf.a_th.x });
         RAD_ARCH_TRY(q_h2.declare(b, g, buf.a_th, E));
         gate_up.access = cfg.access;
-        RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", l), 2 * g.n_ff, E,
+        RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.ckpt("te.blk.%d.ffn_gate_up", l), 2 * g.n_ff, E,
                                      sh_row, grp_layer(l),
                                      { nm.ckpt("%s.mlp.gate_proj.weight", lp),
                                        nm.ckpt("%s.mlp.up_proj.weight", lp) },
                                      buf.a_th, buf.b_tgu, lt, { g.n_ff, g.n_ff }));
         RAD_ARCH_TRY(gq.declare(b, g, buf.b_tgu, buf.a_tffn, g.n_ff, "silu", lt, true));
         down.access = cfg.access;
-        RAD_ARCH_TRY(down.declare(b, nm, g, nm.f("te.blk.%d.ffn_down", l), E, g.n_ff, sh_col,
+        RAD_ARCH_TRY(down.declare(b, nm, g, nm.ckpt("te.blk.%d.ffn_down", l), E, g.n_ff, sh_col,
                                   grp_layer(l), { nm.ckpt("%s.mlp.down_proj.weight", lp) },
                                   buf.a_tffn, buf.b_th2, lt));
         if (cfg.shard_tp) op_ar2 = decl_all_reduce_tp(b, g, buf.b_th2, T);
