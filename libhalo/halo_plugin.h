@@ -1037,6 +1037,7 @@ int halo_rad_kv_store_fp8v4  (const RadArgs*, RadStream);
 int halo_rad_kv_store_k6v4   (const RadArgs*, RadStream);
 int halo_rad_logits_gemm     (const RadArgs*, RadStream);
 int halo_rad_logits_gemm_cols(const RadArgs*, RadStream);
+int halo_rad_plane_copy      (const RadArgs*, RadStream);
 
 /* -- the decomposed sampler chain (halo_sample_stages_f32.hip) --
  *
@@ -1104,6 +1105,7 @@ int halo_shape_rope           (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_kv_store       (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_kv_store_streamed (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_logits_gemm    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_plane_copy     (const RadParam*, int, int operand, RadOpdDesc*);
 
 int halo_shape_sample_penalties (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_sample_dry       (const RadParam*, int, int operand, RadOpdDesc*);

@@ -16,7 +16,10 @@
 #include "halo_iqr.h"
 #include "halo_wmma.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -227,17 +230,20 @@ __device__ __forceinline__ u32x8 lg_dec16(const u32x4 q) {
 
 /* Measured on gfx1151 at 248320 x 5120: four waves a block (eight and two lost), one 16-row
  * vocabulary tile a wave (two lost: the decoded tile and the accumulators double), two groups a
- * stage where the LDS allows (one group a stage is ~3% slower at M <= 48). */
+ * stage where the LDS allows (one group a stage is ~3% slower at M <= 48). On gfx1150 (the
+ * 890M) the int8 head's one-tile form (M 4-16) takes two waves a block: at 201024 x 2304 it reads
+ * the head at 74-78 GB/s against four waves' 56-58 (M 8: 6.16 against 8.25 ms; the matvec's
+ * 83 GB/s at M 1 is the part's read rate). The waves a block change no output's arithmetic. */
 #define HALO_LG_W 4
 #define HALO_LG_NT 1
 #define HALO_LG_KG 2
-template <bool I8, int MT, int NT, uint32_t TB = 0>
-__global__ void __launch_bounds__(32 * HALO_LG_W) logits_wmma_kernel(const uint16_t* __restrict__ x,
+template <bool I8, int MT, int NT, uint32_t TB = 0, int WV = HALO_LG_W>
+__global__ void __launch_bounds__(32 * WV) logits_wmma_kernel(const uint16_t* __restrict__ x,
                                                           const uint8_t* __restrict__ w,
                                                           float* __restrict__ y,
                                                           int M, int N, long K, long stride,
                                                           long a_ld, long c_ld) {
-    constexpr int W = HALO_LG_W;    /* waves a block */
+    constexpr int W = WV;           /* waves a block */
     constexpr int KG = MT >= 4 ? 1 : HALO_LG_KG;  /* 128-groups a stage (LDS caps M > 48 at one) */
     constexpr int XP = 136;         /* tile row pitch in bf16: 256 B + 16 B pad */
     constexpr int XI = 8 * MT / W;  /* x staging loads a thread a group */
@@ -375,6 +381,32 @@ __global__ void __launch_bounds__(32 * HALO_LG_W) logits_wmma_kernel(const uint1
     }
 }
 
+/* The waves a block of the int8 head's one-tile form: 0 by the part, 2 or 4 pinned
+ * (halo_logits_pin_waves / HALO_LOGITS_WAVES). By the part: two on gfx1150, four elsewhere,
+ * read once a device. */
+int g_lg_waves = [] {
+    const char* e = std::getenv("HALO_LOGITS_WAVES");
+    if (!e) return 0;
+    const int v = std::atoi(e);
+    return v == 2 || v == 4 ? v : 0;
+}();
+bool lg_two_waves() {
+    if (g_lg_waves) return g_lg_waves == 2;
+    static std::atomic<int> part[32];   /* 0 unread, 1 four waves, 2 two */
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 32) return false;
+    int v = part[dev].load(std::memory_order_relaxed);
+    if (!v) {
+        hipDeviceProp_t pr{};
+        const bool g1150 = hipGetDeviceProperties(&pr, dev) == hipSuccess &&
+                           !std::strncmp(pr.gcnArchName, "gfx1150", 7) &&
+                           (pr.gcnArchName[7] == 0 || pr.gcnArchName[7] == ':');
+        v = g1150 ? 2 : 1;
+        part[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+
 /* The launch both entries share. The matvec keeps the rows it is already at the weight's
  * bandwidth for (one row on the fp8 head, three on the i8 head, measured on the part), and any
  * x or head the WMMA form's 16-byte loads cannot take. Above, one pass of the head covers up to
@@ -395,6 +427,13 @@ void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int 
         return;
     }
     constexpr int NT = HALO_LG_NT;
+    if constexpr (I8 && TB == 0) {
+        if (M <= 16 && lg_two_waves()) {
+            const dim3 g2((unsigned)((N + 16 * 2 * NT - 1) / (16 * 2 * NT)), 1u);
+            logits_wmma_kernel<I8, 1, NT, TB, 2><<<g2, 32 * 2, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            return;
+        }
+    }
     const unsigned gx = (unsigned)((N + 16 * HALO_LG_W * NT - 1) / (16 * HALO_LG_W * NT));
     const int mtiles = (M > 64 && M <= 96) ? 6 : (min(M, 64) + 15) / 16;
     const unsigned gy = (unsigned)((M + 16 * mtiles - 1) / (16 * mtiles));
@@ -435,6 +474,8 @@ int logits_run(const RadArgs* a, RadStream stream, uint32_t wdtype) {
 }
 
 }  /* namespace */
+
+extern "C" void halo_logits_pin_waves(int waves) { g_lg_waves = waves == 2 || waves == 4 ? waves : 0; }
 
 extern "C" int halo_rad_logits_gemm_fp8(const RadArgs* a, RadStream s) {
     return logits_run<false>(a, s, RAD_F8E4M3);

@@ -2244,6 +2244,7 @@ static const RadConstraint cEncoderNorm[] = { C_IN("dtype", "f32"), C_GE("n", 1)
 static const RadConstraint cEncoderAttn[] = { C_IN("dtype", "f32"), C_EQ("head_dim", 64),
     C_EQ("gqa", 1), C_EQ("causal", 1), C_GE("M", 1), C_LE("M", 512) };
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
+static const RadConstraint cPlaneCopy[] = { C_IN("dtype", "bf16") };
 /* Opaque byte rows, four at a time: the vectorised copy's alignment, stated so the selector
  * refuses an unservable row at resolve rather than at launch. */
 static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) };
@@ -2614,6 +2615,12 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_cols", "logits_gemm", "vocab",
     "any M and any vocabulary; n_embd 4096 exactly; the activation's row pitch whole 16 bytes",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. BYTE-IDENTICAL to logits_gemm_bf16",
     HALO_PRIO_LOGITS_COLS, cLogitsGemmCols, halo_rad_logits_gemm_cols, nullptr, nullptr, nullptr, halo_shape_logits_gemm),
+
+ROW_DEV_NOTUNE("plane_copy_bf16", "plane_copy", "elem",
+    "copy ref->shape[0] rows of width n from src to dst across [M, n] and [1, MT, n] planes",
+    "any M and n; 16-byte vectorised when n and pitches are multiples of 8",
+    "bf16 src, ref and dst",
+    HALO_PRIO_ONLY, cPlaneCopy, halo_rad_plane_copy, nullptr, nullptr, nullptr, halo_shape_plane_copy),
 
 ROW_DEV_NOTUNE("logits_gemm_fp8", "logits_gemm", "vocab",
     "the lm_head projection over an fp8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, one wave a vocabulary row, the row's own scales in its tail",
@@ -5032,7 +5039,7 @@ extern "C" int rad_kernel_chain(int i) {
      * libr4d's has none or folds the op elsewhere (the tp1 hc_write, the rotated int8 quantiser's
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
     static const char* const kChainedHalo[] = { "hc_write_bf16", "had_quant_act_i8g",
-                                                "moe_gather_bf16" };
+                                                "moe_gather_bf16", "plane_copy_bf16" };
     for (const char* p : kChainedHalo)
         if (std::strcmp(k->name, p) == 0) return 1;
     static const char* const kChainedHostTwins[] = { "ar_hc_write_host", "ar_gather_hc_write_host" };

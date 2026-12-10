@@ -399,6 +399,48 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
     }
 }
 
+/* plane_copy: the first M = ref->shape[0] rows of `src` into `dst`, where either side is a rank-2
+ * [rows, n] view or a rank-3 [1, rows, n] plane of a larger buffer (libr4d's plane_copy_bf16,
+ * r4d_inkling.hip). The row count comes from `ref`, not from `dst`: Inkling 2 copies the step's
+ * rows into one plane of its [blocks, max_tok, H] buffer, and an elementwise row that takes M from
+ * its output (add, mul) can only fill the whole plane. Every element is moved as it is. */
+template <bool VEC8, class CH = HaloUnchained>
+__global__ __launch_bounds__(kThreads) void plane_copy_kernel(
+    const uint16_t* __restrict__ src, long long s_ld, uint16_t* __restrict__ dst, long long d_ld,
+    long long M, int n) {
+    if constexpr (CH::on) halo_chain_wait();
+    if constexpr (VEC8) {
+        const int c8 = (int)(blockIdx.x * kThreads + threadIdx.x) * 8;
+        if (c8 < n)
+            for (long long m = (long long)blockIdx.y; m < M; m += (long long)gridDim.y)
+                *(uint4*)(dst + m * d_ld + c8) = *(const uint4*)(src + m * s_ld + c8);
+    } else {
+        const int c = (int)(blockIdx.x * kThreads + threadIdx.x);
+        if (c < n)
+            for (long long m = (long long)blockIdx.y; m < M; m += (long long)gridDim.y)
+                dst[m * d_ld + c] = src[m * s_ld + c];
+    }
+    if constexpr (CH::on) halo_chain_done();
+}
+
+/* A plane's rows and pitch: rank 2 [rows, n] or rank 3 [1, rows, n], unit stride along n. */
+static bool plane_view(const RadTensor* t, long long n, long long* rows, long long* ld) {
+    if (!t || !t->data || t->dtype != RAD_BF16) return false;
+    if (t->rank == 2) {
+        if (t->shape[1] != n || t->stride[1] != 1 || t->stride[0] < n) return false;
+        *rows = t->shape[0];
+        *ld = t->stride[0];
+        return true;
+    }
+    if (t->rank == 3) {
+        if (t->shape[0] != 1 || t->shape[2] != n || t->stride[2] != 1 || t->stride[1] < n) return false;
+        *rows = t->shape[1];
+        *ld = t->stride[1];
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
@@ -640,6 +682,34 @@ extern "C" int halo_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     return halo_logits_gemm_bf16_cols(halo_addr(x), halo_addr(w), halo_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, (int)x_ld, (int)y_ld,
                                      (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int halo_rad_plane_copy(const RadArgs* a, RadStream s) {
+    const RadTensor* src = halo_opt(a, 0);
+    const RadTensor* ref = halo_opt(a, 1);
+    const RadTensor* dst = halo_opt(a, 2);
+    if (!src || !ref || !dst || !src->data || !dst->data) return HALO_NO(RAD_E_INVAL);
+    if (src->dtype != RAD_BF16 || dst->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
+    const long long n = halo_geti_or(a, "n", 0);
+    if (n <= 0 || n > 0x7fffffffll || ref->rank < 2 || ref->shape[0] <= 0) return HALO_NO(RAD_E_SHAPE);
+    const long long M = ref->shape[0];
+    long long s_rows = 0, s_ld = 0, d_rows = 0, d_ld = 0;
+    if (!plane_view(src, n, &s_rows, &s_ld) || !plane_view(dst, n, &d_rows, &d_ld))
+        return HALO_NO(RAD_E_STRIDE);
+    if (M > s_rows || M > d_rows) return HALO_NO(RAD_E_SHAPE);
+    const bool vec8 = n % 8 == 0 && s_ld % 8 == 0 && d_ld % 8 == 0 &&
+                      halo_aligned(src->data, 16) && halo_aligned(dst->data, 16);
+    const unsigned gy = (unsigned)std::min<long long>(M, 65535);
+    const unsigned nx = (unsigned)(((vec8 ? n / 8 : n) + kThreads - 1) / kThreads);
+    const bool ch = halo_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const uint16_t* sp = (const uint16_t*)src->data;
+    uint16_t* dp = (uint16_t*)dst->data;
+    if (vec8) {
+        if (ch) return HALO_EMIT(s, (plane_copy_kernel<true, r4dchain>), dim3(nx, gy), dim3(kThreads), 0, sp, s_ld, dp, d_ld, M, (int)n);
+        return HALO_EMIT(s, (plane_copy_kernel<true, HaloUnchained>), dim3(nx, gy), dim3(kThreads), 0, sp, s_ld, dp, d_ld, M, (int)n);
+    }
+    if (ch) return HALO_EMIT(s, (plane_copy_kernel<false, r4dchain>), dim3(nx, gy), dim3(kThreads), 0, sp, s_ld, dp, d_ld, M, (int)n);
+    return HALO_EMIT(s, (plane_copy_kernel<false, HaloUnchained>), dim3(nx, gy), dim3(kThreads), 0, sp, s_ld, dp, d_ld, M, (int)n);
 }
 
 /* `rmsnorm_rows` and `rope_rows`: libr4d's op names for the norm and the rotation whose launches
