@@ -1,0 +1,23 @@
+{
+  "ch": 8,
+  "ch_mult": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    2.0
+  ],
+  "decoder_ch": 8,
+  "decoder_ch_mult": [
+    1.0,
+    1.0,
+    1.0,
+    2.0,
+    2.0
+  ],
+  "num_res_blocks": 1,
+  "scaling_factor": 0.910344004631042,
+  "temporal_compress_start_level": 1,
+  "temporal_compress_times": 4,
+  "z_channels": 64
+}

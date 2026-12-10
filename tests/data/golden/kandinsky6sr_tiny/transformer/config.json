@@ -1,0 +1,39 @@
+{
+  "attention_params": {
+    "512": {
+      "P": 0.8,
+      "add_sta": true,
+      "method": "topcdf",
+      "type": "nabla",
+      "wH": 7,
+      "wT": 11,
+      "wW": 7
+    }
+  },
+  "axes_dims": [
+    16,
+    24,
+    24
+  ],
+  "ff_dim": 128,
+  "in_visual_dim": 64,
+  "model_dim": 128,
+  "num_visual_blocks": 2,
+  "out_visual_dim": 640,
+  "patch_size": [
+    1,
+    1,
+    1
+  ],
+  "sr_params": {
+    "lq_noise_scale": 0.7,
+    "scale_factor": {
+      "512": [
+        1.0,
+        2.0,
+        2.0
+      ]
+    }
+  },
+  "time_dim": 32
+}

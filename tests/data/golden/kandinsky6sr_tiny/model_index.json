@@ -1,0 +1,16 @@
+{
+  "_class_name": "Kandinsky6SRPipeline",
+  "_diffusers_version": "0.41.0.dev0",
+  "scheduler": [
+    "diffusers",
+    "PiflowScheduler"
+  ],
+  "transformer": [
+    "diffusers",
+    "Kandinsky6SRTransformer3DModel"
+  ],
+  "vae": [
+    "diffusers",
+    "Kandinsky6SRVAE"
+  ]
+}
