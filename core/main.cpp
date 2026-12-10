@@ -7,6 +7,7 @@
 #include "hf_model.h"
 #include "util/stallwatch.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -66,7 +67,12 @@ int main(int argc, char** argv) {
     bool offline = false;
     for (const rad::fleet::ModelEntry& m : fleet.models)
         offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
-    if (!offline) return rad::fleet::run(fleet);
+    if (!offline) {
+        const int rc = rad::fleet::run(fleet);
+        /* See the note at the end of main: leave the device runtime no exit to enter. */
+        fflush(nullptr);
+        std::_Exit(rc);
+    }
     if (fleet.models.size() != 1) {
         RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
                 path.c_str(), fleet.models.size());
@@ -78,6 +84,8 @@ int main(int argc, char** argv) {
 
     if (!rad::resolve_hf_model(cfg)) return 1;   /* a repo id: fetched, and `model` points at it */
 
+    int rc = 0;
+    {
     rad::Engine engine(std::move(cfg));
 
     /* A startup that stops logging reports where it waits (util/stallwatch.h). Two minutes
@@ -89,16 +97,33 @@ int main(int argc, char** argv) {
     if (s < 0) {
         /* start() logged the error; the report adds the machine and the decisions made so far. */
         engine.print_startup_report(s);
-        return 1;
+        rc = 1;
+        goto out;
     }
 
-    if (engine.config().debug_graph) return engine.dump();
-    s = engine.serve(std::move(watch));
-    if (s < 0) {
-        /* serve() can also refuse before listening (e.g. a template default the template
-         * rejects, an unholdable thinking budget). */
-        if (!engine.startup_report_printed()) engine.print_startup_report(s);
-        return 1;
+    if (engine.config().debug_graph) {
+        rc = engine.dump();
+    } else {
+        s = engine.serve(std::move(watch));
+        if (s < 0) {
+            /* serve() can also refuse before listening (e.g. a template default the template
+             * rejects, an unholdable thinking budget). */
+            if (!engine.startup_report_printed()) engine.print_startup_report(s);
+            rc = 1;
+        }
     }
-    return 0;
+    out:
+        ;
+    }
+    /* ~Engine() has now run: the device fences drained, the stats files and reports are closed.
+     * The process used to hand back through exit(), which runs the shared libraries' atexit
+     * destructors -- and libamdhip64's take a runtime mutex that its own worker threads, still
+     * parked around their queues after a tiered model's pass, never release (measured 2026-12-10:
+     * a finished --kld run wrote its report, flushed everything, and stood at 0% CPU in
+     * exit()->__cxa_finalize->pthread_mutex_lock forever; thread apply all bt in
+     * scratch/a7/kld-hang-bt.txt of that capture). The engine's own teardown already fenced the
+     * devices, and the kernel reclaims device state at the last fd close -- the established
+     * device-fault policy is a process restart -- so trust process teardown and skip the runtime's. */
+    fflush(nullptr);
+    std::_Exit(rc >= 0 ? 0 : 1);
 }
