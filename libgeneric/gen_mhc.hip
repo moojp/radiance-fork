@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "gen_common.h"
 #include "gen_chain.h"
 #include "gen_fwht.h"
@@ -37,11 +38,18 @@ struct InX {
     uint16_t* x;
     long xp;
     int chunks;
+    /* Spelled out and zeroed: the struct goes to the kernel by value, so its tail padding is part
+     * of the kernel arguments. Left implicit, those four bytes held whatever the stack did, and a
+     * pass-tape audit (core/runtime/ctx.cpp) compared them and stopped the engine ("issued
+     * differently from its recording ... arguments differ at byte 36"). */
+    int pad_ = 0;
     __device__ float* at(long row, int j, int chunk) const {
         return partials(x, row, xp) + j * chunks + chunk;
     }
     __device__ void pad(long, int, int) const {}
 };
+/* Kernel argument structs must not carry padding: a tape audit compares the argument bytes. */
+static_assert(std::has_unique_object_representations_v<InX>, "InX has padding bytes");
 struct Dense {
     float* p;
     long pp;
@@ -53,6 +61,7 @@ struct Dense {
         for (int j = last + 1; j < stride; ++j) *at(row, j, chunk) = 0;
     }
 };
+static_assert(std::has_unique_object_representations_v<Dense>, "Dense has padding bytes");
 template <class Out, class CH = GenUnchained>
 __global__ void mhc_partial_kernel(const uint16_t* h, const float* fn, Out out, int width, int mix,
                                    int chunk0, long hp, long fp) {
