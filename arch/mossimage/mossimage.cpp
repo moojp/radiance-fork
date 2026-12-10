@@ -31,6 +31,16 @@
  * conditioning rows in this plugin's store at every lane and branch, DENOISE runs the joint
  * sequence once a step for each entry (two with guidance), DECODE unpacks and decodes.
  *
+ * ============================== TWO RANKS ==============================
+ *
+ * At two ranks nothing is split across them, unless the model asks for the weights split (the
+ * plugin's `tp-split` option, kOptions below): each rank holds the whole model and, of a guided
+ * pass's two entries, runs one -- rank 0 the prompt's, rank 1 the negative prompt's (step_entry).
+ * The only collective of a denoising step is the gather of the two entries' velocity rows in
+ * front of the Euler step, where a tensor-parallel DiT would all-reduce every row twice a block.
+ * Two ranks then draw the bytes one rank draws. An unguided pass has one entry, which both ranks
+ * run. Any other rank count shards the DiT's and the trunk's feed-forward linears.
+ *
  * ============================== THE SAMPLER ==============================
  *
  * The latents are bf16, unlike the reference's f32: `flow_euler` (the guidance combine and the
@@ -164,6 +174,10 @@ struct Model {
             b_ff = 0, b_mod = 0, b_head = 0, b_tpr = 0, b_te1 = 0, b_te1s = 0, b_temb = 0,
             b_state = 0, b_prev = 0, b_v = 0, b_hi = 0;
     rad_buf b_pos = 0, b_posc = 0;
+    /* One branch a rank (`bp`): every rank's velocity rows, rank r's at r times its own count --
+     * the pass's entry order, the positive entry first. */
+    rad_buf b_vall = 0;
+    rad_op  op_vgather = 0;
     ActQ     a_hm{}, a_attn{}, a_ffn{};
     QuantAct q_hm{}, q_attn{}, q_ffn{};
     /* The DiT's linears are rotated int8 (`i8`, at scale group `g8`), and the trunk's (`i8t`,
@@ -171,6 +185,10 @@ struct Model {
      * bf16 -- the precision runtime LoRA adapters need -- beside an int8 trunk. */
     bool    i8 = false, i8t = false;
     bool    fuse_norm = false;
+    /* Two ranks: one guidance branch a rank. Each rank holds the DiT whole and runs one entry of
+     * a guided pass (rank 0 the positive, rank 1 the negative), and the two exchange only the
+     * velocity rows, once a step -- in place of two all-reduces a block over every row. */
+    bool    bp = false;
     int64_t g8 = RAD_SCALE_GROUP, g8t = RAD_SCALE_GROUP;
     /* Probed in declare() on m.dit[0].qkv and m.te[0].gate_up before declare_te/declare_dit. */
     std::vector<DitLayer> dit;
@@ -185,6 +203,17 @@ struct Model {
 };
 
 static Model g_model[MAX_SLOTS];
+
+/* The plugin's options (rad_abi.h, "plugin options"): `plugin-options: { mossimage: { ... } }` in
+ * radiance.yaml, server-wide or a model's own. */
+static const char* const kTpSplitValues[] = { "auto", "weights", "branches" };
+static const RadOptionSpec kOptions[] = {
+    { "tp-split", RAD_OPT_ENUM, "auto", kTpSplitValues, 3,
+      "what two cards divide: branches, the whole model on each card and one of a guided step's "
+      "two passes each (faster, the one-card picture, more VRAM a card); weights, every linear "
+      "sharded (less VRAM a card, unguided requests gain too); auto is branches at tp 2, weights "
+      "at any other tp" },
+};
 
 /* SiTU over a fused [gate | up] row: y = 4 tanh(g / 4) sigmoid(g) * 25 tanh(u / 25). */
 static rad_op situ(RadBuilder* b, int64_t rows, int64_t n, rad_buf in, rad_buf out) {
@@ -426,8 +455,9 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
          * each half evenly, `row_parts` naming THIS RANK'S rows of each part (the loader walks
          * them at a stride of world: part g's rank-index slice sits at the part's base plus
          * index*rows) -- and the down projection a column shard of the same width, its partial
-         * sums all-reduced into the residual. At one rank both are the whole projection. */
-        const bool tp = g.world > 1;
+         * sums all-reduced into the residual. At one rank both are the whole projection, and with
+         * one branch a rank (Model::bp) too. */
+        const bool tp = g.world > 1 && !m.bp;
         RAD_ARCH_TRY(L.gate_up.declare(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", li), 2 * g.n_ff, E,
                                        tp ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp_layer(li),
                                        { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, li),
@@ -551,6 +581,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int gx = kGrpDit;
     const double eps = rad_meta_getf(meta, "transformer.eps", 1e-6);
     const int64_t fd = rad_meta_geti(meta, "transformer.freq_dim", 256);
+    /* One branch a rank (Model::bp): whole weights and no collective inside a block. */
+    const int sh_row = m.bp ? RAD_SHARD_NONE : RAD_SHARD_ROW;
+    const int sh_col = m.bp ? RAD_SHARD_NONE : RAD_SHARD_COL;
 
     m.b_tpr  = decl_b(b, nm.f("dit.tproj"), RAD_BF16, { S, fd });
     m.b_te1  = decl_b(b, nm.f("dit.te1"), RAD_BF16, { S, D });
@@ -663,7 +696,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                        nm.ckpt("%s.%d.proj.k.weight", pre, li),
                                        nm.ckpt("%s.%d.proj.v.weight", pre, li) }));
         RAD_ARCH_TRY(L.qkv.declare(b, nm, g, nm.f("dit.blk.%d.attn_qkv", li), 3 * qd, D,
-                                   RAD_SHARD_ROW, grp_layer(grp),
+                                   sh_row, grp_layer(grp),
                                    { nm.ckpt("%s.%d.proj.q.weight", pre, li),
                                      nm.ckpt("%s.%d.proj.k.weight", pre, li),
                                      nm.ckpt("%s.%d.proj.v.weight", pre, li) },
@@ -681,9 +714,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         RAD_ARCH_TRY(L.o.probe(b, nm, g, nm.f("dit.blk.%d.attn_output", li),
                                { nm.ckpt("%s.%d.proj.o.weight", pre, li) }));
         RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("dit.blk.%d.attn_output", li), D, qd,
-                                 RAD_SHARD_COL, grp_layer(grp),
+                                 sh_col, grp_layer(grp),
                                  { nm.ckpt("%s.%d.proj.o.weight", pre, li) }, m.a_attn, m.b_ao));
-        L.op_ar1 = decl_all_reduce_tp(b, g, m.b_ao, R);
+        L.op_ar1 = m.bp ? 0 : decl_all_reduce_tp(b, g, m.b_ao, R);
         L.op_n2 = blk_rmod(L.w_n2, 1);
         /* The checkpoint's `ffn_up_gate` is [up | gate] and `situ_mul` reads [gate | up], so the
          * map swaps the halves (as minimaxh3 does for its SwiGLU), under a name of its own
@@ -697,16 +730,16 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                               { { fsrc, (int)ffa, ffa }, { fsrc, 0, ffa } }));
         L.gate_up.mapped = true;
         RAD_ARCH_TRY(L.gate_up.declare(b, nm, g, nm.f("dit.blk.%d.ffn_gateup", li), 2 * g.n_ff,
-                                       D, RAD_SHARD_ROW, grp_layer(grp), { fsrc }, m.a_hm, m.b_gu,
+                                       D, sh_row, grp_layer(grp), { fsrc }, m.a_hm, m.b_gu,
                                        0, { g.n_ff, g.n_ff }));
         L.op_situ = situ(b, R, g.n_ff, m.b_gu, m.b_ff);
         RAD_ARCH_TRY(L.down.probe(b, nm, g, nm.f("dit.blk.%d.ffn_down", li),
                                   { nm.ckpt("%s.%d.proj.ffn_down.weight", pre, li) }));
         RAD_ARCH_TRY(L.down.declare(b, nm, g, nm.f("dit.blk.%d.ffn_down", li), D, g.n_ff,
-                                    RAD_SHARD_COL, grp_layer(grp),
+                                    sh_col, grp_layer(grp),
                                     { nm.ckpt("%s.%d.proj.ffn_down.weight", pre, li) },
                                     m.a_ffn, m.b_ao));
-        L.op_ar2 = decl_all_reduce_tp(b, g, m.b_ao, R);
+        L.op_ar2 = m.bp ? 0 : decl_all_reduce_tp(b, g, m.b_ao, R);
     }
 
     m.w_fn = wcopy(b, nm.f("dit.fn.weight"), nm.ckpt("transformer.final_norm_video.weight"),
@@ -743,7 +776,21 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_posc  = decl_b(b, nm.f("dit.posfc"), RAD_F32, { 4, R }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     m.op_randn   = dit_randn_lanes(b, R, C, m.max_tok, m.b_state);
     m.op_lgather = dit_lane_gather(b, R, C, m.max_tok, m.b_state, m.b_lat);
-    m.op_euler   = dit_flow_euler(b, R, C, m.max_tok, m.b_v, m.b_state, m.b_prev);
+    if (m.bp) {
+        /* The one collective of a denoising step: each rank's velocity rows to the other, so both
+         * take the same Euler step. A rank contributes one entry's image rows of a guided pass, or
+         * the whole (identical) set of an unguided one, whose second copy nothing reads. */
+        m.b_vall = decl_b(b, nm.f("dit.vall"), RAD_BF16, { 2 * R, C });
+        m.op_vgather = rw(b, RAD_OP(b, "all_gather",
+                                    RAD_PARAMS(RAD_INT("world_size", g.world),
+                                               RAD_RANGE("numel", C, R * C),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                          { m.b_v }, { m.b_vall });
+        if (!m.b_vall || !m.op_vgather) return RAD_E_INVAL;
+    }
+    m.op_euler   = dit_flow_euler(b, R, C, m.max_tok, m.bp ? m.b_vall : m.b_v, m.b_state,
+                                  m.b_prev);
     if (!m.op_randn || !m.op_lgather || !m.op_euler) return RAD_E_INVAL;
     return RAD_OK;
 }
@@ -921,10 +968,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "geometry\n", (long long)dim, (long long)nh);
         return RAD_E_UNSUPPORTED;
     }
-    RAD_ARCH_TRY(divide_or_fail(gd.n_head_all, gd.world, "transformer.num_heads", &gd.n_head));
+    /* Two ranks take a guidance branch each unless the model asks for the weights split (the
+     * `tp-split` option), which costs less memory a card and serves an unguided request from
+     * both. No other world has a branch a rank. A caller that resolves no options (the tools)
+     * gets `auto`. */
+    const char* split = rad_param_gets(meta->options, meta->n_options, "tp-split", "auto");
+    if (!split) split = "auto";
+    if (!std::strcmp(split, "branches") && gd.world != 2) {
+        fprintf(stderr, "radiance: mossimage: tp-split: branches gives each of two ranks one of a "
+                        "guided step's two passes, and this is tp %d (auto and weights serve any "
+                        "tp)\n", gd.world);
+        return RAD_E_UNSUPPORTED;
+    }
+    m.bp = gd.world == 2 && std::strcmp(split, "weights") != 0;
+    if (m.bp) {
+        /* The DiT whole on each rank: its linears are declared unsharded at the checkpoint's own
+         * widths (declare_dit), as the trunk's full attention is at every world. */
+        gd.n_head = gd.n_head_all;
+        gd.n_ff   = gd.n_ff_all;
+        /* The trunk's feed-forward whole as well: it runs once a request, and with nothing split
+         * two ranks draw the bytes one rank draws. */
+        m.gt.n_ff = m.gt.n_ff_all;
+    } else {
+        RAD_ARCH_TRY(divide_or_fail(gd.n_head_all, gd.world, "transformer.num_heads", &gd.n_head));
+        RAD_ARCH_TRY(divide_or_fail(gd.n_ff_all, gd.world, "transformer.ffn_dim", &gd.n_ff));
+    }
     gd.n_head_kv = gd.n_head;
     gd.kv_off = 0;
-    RAD_ARCH_TRY(divide_or_fail(gd.n_ff_all, gd.world, "transformer.ffn_dim", &gd.n_ff));
     if (m.gt.n_layer >= kGrpTxt || gd.n_layer >= kGrpVision - kGrpDit) {
         fprintf(stderr, "radiance: mossimage: %lld trunk and %lld DiT layers overrun the weight "
                         "group ranges\n", (long long)m.gt.n_layer, (long long)gd.n_layer);
@@ -1046,12 +1116,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     rad_note(b, "rank %d/%d: MOSS-Image -- trunk %lld layers (%lld heads, %lld KV a rank), a "
                 "%lld-block DiT (%lld heads a rank, ff %lld), %s DiT and %s trunk linears, %lld "
-                "conditioning and %lld image rows",
+                "conditioning and %lld image rows%s",
              m.gt.rank, m.gt.world, (long long)m.gt.n_layer, (long long)m.gt.n_head,
              (long long)m.gt.n_head_kv, (long long)gd.n_layer, (long long)gd.n_head,
              (long long)gd.n_ff, gd.w_bf16 ? "bf16" : m.i8 ? "rotated int8" : "another format",
              m.gt.w_bf16 ? "bf16" : m.i8t ? "rotated int8" : "another format",
-             (long long)m.cond_rows, (long long)m.max_tok);
+             (long long)m.cond_rows, (long long)m.max_tok,
+             m.bp ? "; one guidance branch a rank, nothing split" : "");
     return RAD_OK;
 }
 
@@ -1070,7 +1141,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * tokens -- `latent_scale` 16 makes the driver's `j.tokens` exactly that (`driver.cpp:222`,
  * `:284`). */
 static void write_positions(RadCtx* c, const RadBatch* batch, const Model& m, int64_t rows,
-                            int64_t compact) {
+                            int64_t c0, int64_t compact) {
     const RadGenBatch* G = batch->gen_b;
     float* p = (float*)rad_buf_ptr(c, m.b_pos);
     float* q = compact > 0 ? (float*)rad_buf_ptr(c, m.b_posc) : nullptr;
@@ -1099,13 +1170,15 @@ static void write_positions(RadCtx* c, const RadBatch* batch, const Model& m, in
             p[1 * rows + r] = k < ntext ? (float)k : (float)ntext;
             p[2 * rows + r] = ph;
             p[3 * rows + r] = pw;
-            /* The compact mirror, plane-pitched by its own row count: the skip layer's issue
-             * covers the positive entry's rows only (the reference's uncond_skip_layers). */
-            if (q && r < compact) {
-                q[0 * compact + r] = 0.0f;
-                q[1 * compact + r] = k < ntext ? (float)k : (float)ntext;
-                q[2 * compact + r] = ph;
-                q[3 * compact + r] = pw;
+            /* The compact mirror of rows [c0, c0 + compact), plane-pitched by its own row count:
+             * the skip layer's issue covers the positive entry's rows only (the reference's
+             * uncond_skip_layers), and with one branch a rank a rank's issues cover its entry's. */
+            if (q && r >= c0 && r < c0 + compact) {
+                const int64_t rc = r - c0;
+                q[0 * compact + rc] = 0.0f;
+                q[1 * compact + rc] = k < ntext ? (float)k : (float)ntext;
+                q[2 * compact + rc] = ph;
+                q[3 * compact + rc] = pw;
             }
         }
         a = z;
@@ -1307,6 +1380,46 @@ static void step_blocks(RadCtx* c, const Model& m, int64_t N, const RadOperand& 
     }
 }
 
+/* One entry of a guided pass on the rank that owns it (Model::bp): entry `e`'s rows [r0, r0 + n) of
+ * the pass, through every block, with nothing sent to the other rank. Row-local ops take the
+ * rows as a slice; the norms find the modulation by entry, so they get the entry's own row of the
+ * table (one segment: the bounds are not read); the attention reads its segment's bounds as
+ * absolute rows, so it takes the pass's buffers whole and the entry's own pair of `cu_seqlens`.
+ * `pos` is the entry's compact positions. The negative entry (1) runs without block
+ * `kUncondSkip`, as in step_blocks: its `b_ao` keeps the block before, which the next block's
+ * gated residual reads. */
+static void step_entry(RadCtx* c, const Model& m, int64_t N, int64_t r0, int64_t n, int64_t e,
+                       const int32_t* cu_d, const RadOperand& pos) {
+    const Geom& g = m.gd;
+    const int64_t D = g.n_embd, qd = g.q_dim(), W = 6 * D;
+    const RadOperand ecu = praw(cu_d + e, RAD_I32, 2);
+    const RadOperand s1 = bcol_at(m.b_mod, e, W, 0, 2 * D, 1);
+    const RadOperand ga = bcol_at(m.b_mod, e, W, 2 * D, D, 1);
+    const RadOperand s2 = bcol_at(m.b_mod, e, W, 3 * D, 2 * D, 1);
+    const RadOperand gf = bcol_at(m.b_mod, e, W, 5 * D, D, 1);
+    const auto rs = [&](rad_buf h, int64_t pitch) { return brow_slice(h, r0, n, pitch); };
+    for (size_t l = 0; l < m.dit.size(); ++l) {
+        if (e == 1 && l == (size_t)kUncondSkip) continue;
+        const DitLayer& L = m.dit[l];
+        RAD_ISSUE_N(c, L.op_n1, n, l ? rs(m.b_ao, D) : RAD_NONE, l ? gf : RAD_NONE, s1,
+                    RAD_W(L.w_n1), ecu, rs(m.b_h, D), rs(m.b_hm, D), RAD_NONE);
+        m.q_hm.step(c, N, r0, n);
+        L.qkv.step(c, m.a_hm, m.b_qkv, N, r0, n);
+        RAD_ISSUE_N(c, L.op_qkr, n, rs(m.b_qkv, 3 * qd), pos, RAD_W(L.w_qn), RAD_W(L.w_kn));
+        RAD_ISSUE_N(c, L.op_attn, N, bcol(m.b_qkv, 0, qd, N), bcol(m.b_qkv, qd, qd, N),
+                    bcol(m.b_qkv, 2 * qd, qd, N), ecu, brows(m.b_attn, N));
+        m.q_attn.step(c, N, r0, n);
+        L.o.step(c, m.a_attn, m.b_ao, N, r0, n);
+        RAD_ISSUE_N(c, L.op_n2, n, rs(m.b_ao, D), ga, s2, RAD_W(L.w_n2), ecu, rs(m.b_h, D),
+                    rs(m.b_hm, D), RAD_NONE);
+        m.q_hm.step(c, N, r0, n);
+        L.gate_up.step(c, m.a_hm, m.b_gu, N, r0, n);
+        RAD_ISSUE_N(c, L.op_situ, n, rs(m.b_gu, 2 * g.n_ff), rs(m.b_ff, g.n_ff));
+        m.q_ffn.step(c, N, r0, n);
+        L.down.step(c, m.a_ffn, m.b_ao, N, r0, n);
+    }
+}
+
 /* The denoiser: the timestep's Fourier embedding (in f64 on the host side, cos first), the six-row
  * modulation, the joint sequence `[conditioning | image]` an entry, the blocks, and the head on the
  * image rows. The Euler step is `flow_euler`'s and runs in bf16 (THE SAMPLER above). */
@@ -1346,25 +1459,53 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
                 ((int64_t)G->entry_h[1] / 16) * ((int64_t)G->entry_h[2] / 16);
         if (n_pos <= 0 || n_pos >= N) n_pos = 0;
     }
-    write_positions(c, batch, m, N, n_pos);
+    /* One branch a rank (Model::bp): of a guided pass's two entries this rank runs its own, entry
+     * `e` at rows [r0, r0 + n) with `NIe` image rows -- the two entries are one picture's, so each
+     * holds half of the pass's. An unguided pass has one entry, which every rank runs whole. */
+    const bool split = m.bp && n_pos > 0 && S == 2 && NI % 2 == 0;
+    const int64_t e = split ? (int64_t)m.gt.rank : 0;
+    const int64_t r0 = e ? n_pos : 0, n = split ? (e ? N - n_pos : n_pos) : N;
+    const int64_t NIe = split ? NI / 2 : NI;
+    const int64_t D = m.gd.n_embd;
+    write_positions(c, batch, m, N, r0, split ? n : n_pos);
     RAD_ISSUE(c, m.op_rows, brows(m.b_store, 2 * kMaxLanes * m.cond_rows), brows(m.b_ao, NI),
               praw(G->src, RAD_I32, N), brows(m.b_h, N));
-    step_blocks(c, m, N, cu, RAD_P_T2(rad_buf_ptr(c, m.b_pos), RAD_F32, 4, N), n_pos,
-                praw(batch->cu_seqlens, RAD_I32, 2),
-                RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n_pos > 0 ? n_pos : N));
+    if (split) {
+        step_entry(c, m, N, r0, n, e, batch->cu_seqlens,
+                   RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n));
+        /* ---- the head on this entry's image rows: the last block's feed-forward branch gated
+         * in, the image rows (which `img_rows` names by their place in the pass), the final norm
+         * at the entry's own head modulation, and the projection. */
+        RAD_ISSUE_N(c, m.op_gfin, n, brow_slice(m.b_ao, r0, n, D),
+                    bcol_at(m.b_mod, e, 6 * D, 5 * D, D, 1),
+                    praw(batch->cu_seqlens + e, RAD_I32, 2), brow_slice(m.b_h, r0, n, D));
+        RAD_ISSUE_N(c, m.op_imgrows, NIe, brows(m.b_h, N),
+                    praw(G->img_rows + e * NIe, RAD_I32, NIe), brows(m.b_hi, NIe));
+        RAD_ISSUE_N(c, m.op_fin, NIe, RAD_NONE, RAD_NONE, brow_slice(m.b_head, e, 1, 2 * D),
+                    RAD_W(m.w_fn), praw(G->img_cu, RAD_I32, 2), brows(m.b_hi, NIe),
+                    brows(m.b_hm, NIe), RAD_NONE);
+        RAD_ISSUE_N(c, m.op_pout, NIe, brows(m.b_hm, NIe), RAD_W(m.w_fl), brows(m.b_v, NIe));
+    } else {
+        step_blocks(c, m, N, cu, RAD_P_T2(rad_buf_ptr(c, m.b_pos), RAD_F32, 4, N), n_pos,
+                    praw(batch->cu_seqlens, RAD_I32, 2),
+                    RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n_pos > 0 ? n_pos : N));
 
-    /* ---- the head on the image rows, and the sampler's step */
-    /* The last block's feed-forward branch, gated in before the image rows are gathered (see
-     * op_gfin's declaration: the deferred residual's tail). */
-    RAD_ISSUE_N(c, m.op_gfin, N, brows(m.b_ao, N),
-                bcol(m.b_mod, 5 * m.gd.n_embd, m.gd.n_embd, 2 * kMaxLanes * 2), cu,
-                brows(m.b_h, N));
-    RAD_ISSUE_N(c, m.op_imgrows, NI, brows(m.b_h, N), praw(G->img_rows, RAD_I32, NI),
-                brows(m.b_hi, NI));
-    RAD_ISSUE_N(c, m.op_fin, NI, RAD_NONE, RAD_NONE, brows(m.b_head, S), RAD_W(m.w_fn), icu,
-                brows(m.b_hi, NI), brows(m.b_hm, NI), RAD_NONE);
-    RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_hm, NI), RAD_W(m.w_fl), brows(m.b_v, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
+        /* ---- the head on the image rows, and the sampler's step */
+        /* The last block's feed-forward branch, gated in before the image rows are gathered (see
+         * op_gfin's declaration: the deferred residual's tail). */
+        RAD_ISSUE_N(c, m.op_gfin, N, brows(m.b_ao, N), bcol(m.b_mod, 5 * D, D, 2 * kMaxLanes * 2),
+                    cu, brows(m.b_h, N));
+        RAD_ISSUE_N(c, m.op_imgrows, NI, brows(m.b_h, N), praw(G->img_rows, RAD_I32, NI),
+                    brows(m.b_hi, NI));
+        RAD_ISSUE_N(c, m.op_fin, NI, RAD_NONE, RAD_NONE, brows(m.b_head, S), RAD_W(m.w_fn), icu,
+                    brows(m.b_hi, NI), brows(m.b_hm, NI), RAD_NONE);
+        RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_hm, NI), RAD_W(m.w_fl), brows(m.b_v, NI));
+    }
+    /* The ranks' velocity rows side by side, in entry order (rank r's at r * NIe). */
+    if (m.bp)
+        RAD_ISSUE_N(c, m.op_vgather, NIe * m.C, brows(m.b_v, NIe), brows(m.b_vall, 2 * NIe));
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.bp ? m.b_vall : m.b_v, m.b_state,
+                         m.b_prev, LR);
 }
 
 /* One picture through the decoder: the BatchNorm's denormalisation, the 2x2 unpack and the FLUX.2
@@ -1413,4 +1554,10 @@ RAD_ARCH_PLUGIN(mossimage, "mossimage", "", "0.1.0",
                 "MOSS-Image: Qwen3.5-9B conditioning, a 4.8B joint-stream diffusion transformer "
                 "over [prompt | latent] with a SiTU feed-forward, and FLUX.2's VAE; "
                 "bf16 or rotated int8 linears")
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof(mossimage::kOptions) / sizeof(mossimage::kOptions[0]));
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i >= 0 && i < rad_plugin_option_count() ? &mossimage::kOptions[i] : nullptr;
+}
 #endif
