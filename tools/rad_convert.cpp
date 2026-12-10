@@ -877,23 +877,14 @@ int main(int argc, char** argv) {
         int32_t n_trunk = -1;
         if (xs_profile_load(expert_stats, &prof, &n_trunk) < 0) return 2;   /* names the file */
         if (!rank_rules) RAD_WARN("--expert-stats is given but the recipe has no rank: rules");
-        size_t wide = 0;
-        for (const RadFileProfile& p : prof) wide = std::max(wide, (size_t)p.expert + 1);
-        std::vector<double> heat(wide, 0.0);
-        for (const RadFileProfile& p : prof) heat[(size_t)p.expert] += p.share;
-        std::vector<int32_t> ids(heat.size());
-        for (size_t e = 0; e < ids.size(); ++e) ids[e] = (int32_t)e;
-        std::sort(ids.begin(), ids.end(), [&](int32_t x, int32_t y) {
-            return heat[(size_t)x] != heat[(size_t)y] ? heat[(size_t)x] > heat[(size_t)y]
-                                                      : x < y;
-        });
-        std::vector<int32_t> rank_of(heat.size(), 0);
-        int64_t n_rank = 0;
-        for (int32_t e : ids) if (heat[(size_t)e] > 0.0) rank_of[(size_t)e] = (int32_t)(++n_rank);
-        recipe.set_ranks(rank_of);
-        RAD_INFO("ranks    %lld of %zu expert(s) by %s, busiest first%s", (long long)n_rank,
-                 heat.size(), expert_stats.c_str(),
-                 n_rank > 0 ? fmt(", rank 1 is expert %d", ids[0]).c_str() : "");
+        /* The drafter's layers are not the trunk's traffic, and every expert of the model is
+         * in the order the rules cut: what has no rank takes the fallback, which is the
+         * HIGHER rate when the ranges price down. */
+        int32_t best = -1;
+        const int64_t n_rank =
+            recipe.set_ranks_from_traffic(prof, n_trunk, (size_t)meta.m.n_expert, &best);
+        RAD_INFO("ranks    %lld expert(s) by %s, busiest first%s", (long long)n_rank,
+                 expert_stats.c_str(), best >= 0 ? fmt(", rank 1 is expert %d", best).c_str() : "");
     }
 
     std::map<const RecipeRule*, const CompiledRule*> by_rule;
@@ -1189,7 +1180,6 @@ int main(int argc, char** argv) {
          * "512 gptq". */
         {
             std::map<std::string, std::map<int, std::set<long long>>> per_layer;
-            std::map<std::string, long long> ids;
             for (const auto& [name, L] : logical) {
                 if (!L.declared || L.status != RAD_OK) continue;
                 const long long e = recipe_rank_expert(name);
@@ -1198,9 +1188,9 @@ int main(int argc, char** argv) {
                 if (L.rule)
                     for (const auto& [k, v] : L.rule->rule->options)
                         if (k == "codes") { key += " codes=" + v; break; }
-                int layer = -1;
-                if (std::sscanf(name.c_str(), "blk.%d.", &layer) != 1) layer = -1;
-                per_layer[key][layer].insert(e);
+                /* The layer from the declaration: re-reading it from the name with sscanf would
+                 * collapse any prefix it does not spell (draft.blk.*) into -1. */
+                per_layer[key][L.layer].insert(e);
             }
             std::string line;
             for (const auto& [rate, layers] : per_layer) {

@@ -76,7 +76,8 @@ TEST(a_rank_range_is_read_where_it_is_written) {
     CHECK_EQ(r.rules()[2].quantizer, std::string("rtn"));
     CHECK(r.text().find("rank:-128--1") != std::string::npos);   /* recorded as it was written */
     for (const char* bad : { "rank:", "rank:x", "rank:50-1", "rank:-5-3", "rank:0-9", "rank:1-",
-                             "rank:1-50x", "rank:--" })
+                             "rank:1-50x", "rank:--", "rank:-1--10", "rank:+1-5", "rank:1-+5",
+                             "rank:1-9999999999999999999999" })
         CHECK_EQ(r.add_text(std::string(bad) + " rtn\n", "b", &why), RAD_E_FORMAT);
     REQUIRE_EQ(r.add_flag("rank:1-3=iq2_rv4:codes=i2", &why), RAD_OK);
     CHECK_EQ(r.rules().back().pattern, std::string("rank:1-3"));
@@ -126,6 +127,57 @@ TEST(rank_rules_match_the_place_in_the_order_the_recipe_was_given) {
                            "blk.7.ffn_shared_experts.gate_proj.weight", "output.weight",
                            "blk.7.ffn_gate_up_exps.x.weight" })
         CHECK_EQ(q(n), std::string("rtn"));
+}
+
+/* The order, built from the traffic itself rather than handed in. Two rules the hand-built
+ * order above cannot enforce: the drafter's layers are not the trunk's traffic (their shares
+ * would re-rank the order by what a block draft head routes), and EVERY expert of the model is
+ * in the order when any traffic exists -- what an order left out matches no rank: rule and
+ * silently takes the recipe's fallback, which is the HIGHER rate when the ranges price down.
+ * Zero-traffic experts are the coldest thing a model has, so they sit at the tail. */
+TEST(the_traffic_order_ranks_every_expert_and_skips_the_drafter) {
+    /* Six trunk experts (layers 0..1 = the trunk, n_trunk = 2), one draft layer. */
+    const std::vector<RadFileProfile> traffic = {
+        { 0, 3, 0.4f, 0 }, { 1, 3, 0.3f, 0 },   /* expert 3 is the hottest: summed 0.7 */
+        { 0, 1, 0.2f, 0 }, { 1, 1, 0.1f, 0 },   /* expert 1: 0.3 */
+        { 0, 5, 0.05f, 0 },                     /* expert 5: 0.05 */
+        { 2, 9, 9.0f, 0 },                      /* the drafter's own: no trunk share */
+    };
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("rank:1-2    iq4_rv4\n"
+                          "rank:-3--1  iq2_rv4\n"
+                          "*           rtn codes=i8\n",
+                          "t", &why),
+               RAD_OK);
+    auto q = [&](const std::string& n) {
+        const RecipeRule* m = r.match(n);
+        return m ? m->quantizer : std::string("<none>");
+    };
+    int32_t best = -1;
+    CHECK_EQ(r.set_ranks_from_traffic(traffic, 2, 6, &best), (int64_t)6);   /* all six */
+    CHECK_EQ(best, 3);
+    /* 3, 1, 5 by heat, then the three experts the stats never saw, by id: 0, 2, 4. Those
+     * three are the coldest tail and take the negative range -- NOT the fallback. */
+    for (int e : { 3, 1 }) CHECK_EQ(q("blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight"),
+                                     std::string("iq4_rv4"));
+    for (int e : { 0, 2, 4 }) CHECK_EQ(q("blk.1.ffn_down_exps." + std::to_string(e) + ".weight"),
+                                       std::string("iq2_rv4"));
+    CHECK_EQ(q("blk.1.ffn_down_exps.5.weight"), std::string("rtn"));   /* rank 3, middle */
+    /* The draft head contributed nothing: expert 9 is not in the trunk's order at all, and its
+     * 9.0 share did not dethrone the trunk's hottest. */
+    CHECK_EQ(q("blk.2.ffn_gate_up_exps.9.weight"), std::string("rtn"));
+    /* Without the draft filter its share counts and widens the order to ten. */
+    int32_t b2 = -1;
+    CHECK_EQ(r.set_ranks_from_traffic(traffic, 0, 6, &b2), (int64_t)10);
+    CHECK_EQ(b2, 9);
+    /* Traffic of zero everywhere is no order: an order of nothing must not silently price the
+     * whole model into the ranges. */
+    Recipe z;
+    REQUIRE_EQ(z.add_text("rank:1-2 iq4_rv4\n", "z", &why), RAD_OK);
+    CHECK_EQ(z.set_ranks_from_traffic({}, 0, 6), (int64_t)0);
+    const RecipeRule* zm = z.match("blk.0.ffn_down_exps.0.weight");
+    CHECK(zm == nullptr);
 }
 
 /* One expert's gate_up and down weights share its rank but never their options, so a rank rule

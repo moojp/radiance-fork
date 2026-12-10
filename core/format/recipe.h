@@ -68,6 +68,16 @@ public:
      * read against the highest rank here. */
     void set_ranks(const std::vector<int32_t>& rank_of);
 
+    /* The order, built from traffic: `traffic` entries are (layer, expert, share), and entries
+     * at a layer >= n_trunk (when n_trunk > 0) belong to the draft head and are not the trunk's
+     * traffic. The order spans max(n_expert, the widest entry): when any traffic exists EVERY
+     * expert gets a rank, the coldest last, because an expert the order leaves out matches no
+     * `rank:` rule and silently inherits the recipe's fallback — which is the HIGHER rate when
+     * the ranges price down. Returns the number ranked; `best`, when given, is the busiest
+     * expert, or -1 when the order is empty. */
+    int64_t set_ranks_from_traffic(const std::vector<RadFileProfile>& traffic, int32_t n_trunk,
+                                   size_t n_expert, int32_t* best = nullptr);
+
     const std::vector<RecipeRule>& rules() const { return rules_; }
     bool empty() const { return rules_.empty(); }
     /* Every rule in the file spelling, one per line, options expanded, as the container records. */

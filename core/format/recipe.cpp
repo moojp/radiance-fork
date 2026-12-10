@@ -97,14 +97,28 @@ bool rank_parse(const std::string& p, long long* lo, long long* hi, std::string*
         if (glob->empty()) return false;
     }
     if (s == "*") { *lo = 1; *hi = INT64_MAX; return true; }
-    char* e1 = nullptr;
-    const long long a = std::strtoll(s.c_str(), &e1, 10);
-    if (e1 == s.c_str() || *e1 != '-') return false;
-    char* e2 = nullptr;
-    const long long b = std::strtoll(e1 + 1, &e2, 10);
-    if (e2 == e1 + 1 || *e2) return false;
+    /* A bound is '-'?digits and nothing else: strtoll would otherwise take " 7", "+7" and,
+     * past long long's range, a clamped LLONG_MAX with errno==ERANGE. */
+    auto bound = [](const char* p, long long* out, const char** end) {
+        if (*p != '-' && !std::isdigit((unsigned char)*p)) return false;
+        if (*p == '-' && !std::isdigit((unsigned char)p[1])) return false;
+        errno = 0;
+        char* e = nullptr;
+        const long long v = std::strtoll(p, &e, 10);
+        if (e == p || errno == ERANGE) return false;
+        *out = v;
+        *end = e;
+        return true;
+    };
+    const char* e1 = nullptr;
+    const char* e2 = nullptr;
+    long long a = 0, b = 0;
+    if (!bound(s.c_str(), &a, &e1) || *e1 != '-') return false;
+    if (!bound(e1 + 1, &b, &e2) || *e2) return false;
     if (a == 0 || b == 0) return false;
-    if ((a > 0 && b > 0 && a > b) || (a < 0 && b > 0)) return false;
+    /* Both signs must agree, and the head must not be above the tail -- including inside the
+     * negatives, where -1--10 reads like a range but is an empty one. */
+    if ((a > 0 && b > 0 && a > b) || (a < 0 && b < 0 && a > b) || (a < 0 && b > 0)) return false;
     *lo = a;
     *hi = b;
     return true;
@@ -249,6 +263,38 @@ void Recipe::set_ranks(const std::vector<int32_t>& rank_of) {
     rank_of_ = rank_of;
     max_rank_ = 0;
     for (int32_t r : rank_of) max_rank_ = std::max(max_rank_, (int64_t)r);
+}
+
+int64_t Recipe::set_ranks_from_traffic(const std::vector<RadFileProfile>& traffic,
+                                       int32_t n_trunk, size_t n_expert, int32_t* best) {
+    size_t wide = n_expert;
+    for (const RadFileProfile& p : traffic) {
+        if (n_trunk > 0 && p.layer >= n_trunk) continue;   /* the drafter's traffic, not the trunk's */
+        wide = std::max(wide, (size_t)p.expert + 1);
+    }
+    std::vector<double> heat(wide, 0.0);
+    bool any = false;
+    for (const RadFileProfile& p : traffic) {
+        if (n_trunk > 0 && p.layer >= n_trunk) continue;
+        heat[(size_t)p.expert] += p.share;
+        if (p.share > 0.0f) any = true;
+    }
+    std::vector<int32_t> ids(wide);
+    for (size_t e = 0; e < wide; ++e) ids[e] = (int32_t)e;
+    std::sort(ids.begin(), ids.end(), [&](int32_t x, int32_t y) {
+        return heat[(size_t)x] != heat[(size_t)y] ? heat[(size_t)x] > heat[(size_t)y] : x < y;
+    });
+    rank_of_.assign(wide, 0);
+    max_rank_ = 0;
+    if (best) *best = -1;
+    if (!any) return 0;
+    /* All of them, not only the ones with traffic: a left-out expert is unranked, and an
+     * unranked expert takes the fallback rule. Zero-traffic experts are the coldest thing a
+     * model has, so they belong at the tail of the order, not above the paid rates. */
+    for (size_t i = 0; i < ids.size(); ++i) rank_of_[(size_t)ids[i]] = (int32_t)(i + 1);
+    max_rank_ = (int64_t)ids.size();
+    if (best && !ids.empty()) *best = ids[0];
+    return (int64_t)ids.size();
 }
 
 const RecipeRule* Recipe::match(const std::string& name) const {
