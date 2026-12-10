@@ -29,9 +29,10 @@
 #
 # GPU_TARGETS must be named: a build container has no card to detect, unlike a bare-metal
 # ./build.sh. They are the targets of the shipped kernel libraries, each of which keeps only its own
-# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip) and gfx1151, and
-# libhalo gfx1151 (Strix Halo), where the loader prefers it over libr3d. On any one card the other
-# libraries decline or are left out, so the default image serves all three. The engine's own
+# family: libr4d takes gfx1201 (RDNA4), libr3d gfx11-generic (every RDNA3 chip), gfx1150 and
+# gfx1151, and libhalo gfx1150 (Strix Point) and gfx1151 (Strix Halo), where the loader prefers it
+# over libr3d. On any one card the other libraries decline or are left out, so the default image
+# serves all three. The engine's own
 # kernels carry the generic family targets and run on every AMD GPU family, so a kernel library for
 # another card is added by mounting it on the search path:
 #   docker run ... -v /my/plugins:/plugins -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance
@@ -185,7 +186,7 @@ WORKDIR /src
 COPY . .
 
 # Declared after COPY so changing -t or -j keeps the layers above.
-ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151"
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
 ARG JOBS=
@@ -298,7 +299,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM scratch AS runtime
-ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1150;gfx1151"
 ARG VERSION=dev
 ARG REVISION=unknown
 
