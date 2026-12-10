@@ -8,8 +8,8 @@
  * are something else -- a computed trellis, a codebook -- is dropped today, layer by layer. Some of
  * those forms can be *decoded* into the form the tail serves: the codes are already int8, or can be
  * put on int8's grid once with a bounded error, and the scales have the destination's own shape.
- * docs/GPU-TAIL-CONVERT.md measured that for the two forms this container holds and
- * scripts/gt-convert/ is the proof harness. This unit is the production half of that study: the
+ * scripts/gt-convert/ measured that for the two forms this container holds, and it is the proof
+ * harness. This unit is the production half of that study: the
  * decode, its preconditions, and its error bound, as a table the tail drives.
  *
  * It is deliberately standalone. It includes no engine header, no gputail.h, and it logs nothing:
@@ -82,7 +82,7 @@
  * `rad_memcpy_async` on the tail's stream has not necessarily read the buffer when it returns, so
  * the next expert's decode overwrites bytes the device may still be reading. That is not a
  * correctness bug the card reports: it is a later layer's experts being wrong, at a rate that
- * depends on PCIe timing. Two ways to be right, and the price of each is in docs/GPU-TAIL-CONVERT.md:
+ * depends on PCIe timing. Two ways to be right, and the price of each is measured:
  * synchronise the stream once an expert (a 4.76 MiB copy at the link's rate is ~2% of the decode,
  * so this is the cheap answer), or give the ring K > 1 staging buffers and synchronise every K. Do
  * one of them; there is no third option in which one buffer and no synchronisation is safe.
@@ -145,8 +145,8 @@
  *
  * ---- the measured cost ------------------------------------------------------------------------
  *
- * docs/GPU-TAIL-CONVERT.md carries the numbers this module was built to, and the section it now
- * carries in place of an estimate is this module's own, measured on a real container: the decode's
+ * The numbers this module was built to were estimated, and what it now carries in place of them is
+ * its own, measured on a real container: the decode's
  * rate per form, and what the whole 9 GiB slab's worth (1935 experts at 4.76 MiB) costs to convert.
  * The tail prints the same numbers from `gt_convert_tally_line` on the load it actually performs.
  */

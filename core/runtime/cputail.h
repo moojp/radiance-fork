@@ -70,6 +70,18 @@ constexpr int kCtMaxLayers = 128;
 constexpr int kCtFbEmbd = 2560;
 constexpr int kCtFbFf   = 384;
 
+/* What ct_open takes from the engine, beyond the pools. The mailbox, the pinned plane and the merge
+ * are opened for the GPU tail too, so "the mailbox exists" is not the same decision as "the CPU arm
+ * computes": `cpu_arm` false opens the machinery and claims no expert (cap 0), which is what a model
+ * with `gpu-tail:` set asks for. The two arms are EXCLUSIVE there because they share one per-layer
+ * mailbox cost; paying it twice measured worse than either arm alone (docs/GPU-TAIL-REPORT.md §4.3).
+ * `check` is the mailbox's CHECK mode (either tail's option): nothing is permuted, and whichever arm
+ * serves a row is compared against the card's. */
+struct CtOpen {
+    bool cpu_arm = true;
+    bool check   = false;
+};
+
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */

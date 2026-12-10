@@ -79,8 +79,7 @@ target_sources(rad-kbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kbench_timer.cpp)
 rad_add_tool(rad-tune     rad_tune.cpp)
 # rad-moe-probe: the GPU tail's three launches at the tail's own geometry, one axis a flag (the
 # pointer table, the padded row count, the compact expert count, a pinned-host output). It answers
-# "is the gap between the tail and the benchmark the kernel or the presentation" by measurement;
-# docs/GPU-TAIL-LEDGER.md is its report.
+# "is the gap between the tail and the benchmark the kernel or the presentation" by measurement.
 rad_add_tool(rad-moe-probe moe_probe.cpp)
 
 # GBNF mask engine acceptance run: tests/gbnf_test.cpp's differential and latency suite against a

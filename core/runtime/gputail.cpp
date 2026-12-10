@@ -140,28 +140,6 @@ int env_int(const char* k, int dflt) {
     return v && *v ? std::atoi(v) : dflt;
 }
 
-/* `RADIANCE_GPU_TAIL`'s value for `rank`: a comma-separated list is indexed by rank, a single index
- * applies to every rank (the claim check then refuses the ones that collide). Returns -1 when the
- * rank has no entry, which is "this rank does not arm a tail" rather than "device -1". */
-int gt_env_device(const char* env, int rank) {
-    if (!env || !*env) return -1;
-    int idx[16];
-    int n = 0;
-    const char* p = env;
-    while (*p && n < 16) {
-        char* end = nullptr;
-        const long v = std::strtol(p, &end, 10);
-        if (end == p) break;
-        idx[n++] = (int)v;
-        p = end;
-        if (*p == ',') ++p;
-        else break;
-    }
-    if (n == 0) return -1;
-    if (n == 1) return idx[0];
-    return rank < n ? idx[rank] : -1;
-}
-
 /* The four parts of one expert of width `fc` in a model of width `n_embd`: codes and bf16 1x128
  * scales for each projection, as the container stores them and as ct_bind accepts them. This is the
  * FALLBACK: the declaration is authoritative where it can be read (gt_parts_decl), and every use of
@@ -529,23 +507,91 @@ Registry::RowFilter gt_dest_filter(int64_t rows, int64_t cols) {
     };
 }
 
-/* Which of the two sources a layer's experts come from: the pool's image (the row reads the
- * container's form) or a decode. Decided from ONE host-pinned expert of the layer -- the encodings
- * are the model's, not the instance's -- and before any allocation. */
-int gt_layer_source(const Program& P, const Plan& plan, const std::map<int32_t, int32_t>& unit_of,
-                    int64_t n_embd, int64_t fc0, int64_t fc1, int64_t parts) {
+/* Which of the two sources a layer's experts come from -- see gputail.h's GtSrc for the order. */
+
+/* The layer's declared numbers in the predicate's own shape. One adapter, so the two callers
+ * cannot hand it different fields of the same geometry. */
+GtExpertGeom gt_expert_geom(const GtGeom& g, int64_t fc) {
+    GtExpertGeom e;
+    e.n_embd = g.n_embd;
+    e.fc = fc;
+    e.parts = g.parts;
+    e.n_reg = g.n_reg;
+    e.top_k = g.top_k;
+    e.a_group = g.a_group;
+    e.qgroup = g.qgroup;
+    e.dtype_gu = g.dtype.c_str();
+    e.dtype_dn = g.dtype_dn.c_str();
+    return e;
+}
+
+/* Does a row of `moe_gemm_q` read THIS weight's own planes at THIS geometry? The question
+ * gt_weight_filter asks for an op's whole weight list, asked for one weight: every candidate row
+ * the geometry admits is put through its layout hook, and the weight is native to the tail if any
+ * of them accepts it. That is the tail's own admission test -- the one the launch will run -- so a
+ * form is called readable only when a row that would actually be selected says so. */
+static bool gt_weight_native(const Program& P, Registry* reg, rad_weight h, const Geometry& geom) {
+    if (!reg || !h || (size_t)h >= P.weights.size()) return false;
+    const WeightInfo& w = P.weights[(size_t)h];
+    if (!w.enc_known) return false;
+    RadTensor planes[RAD_ENC_MAX_PLANES];
+    weight_planes(w, planes);
+    const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& gg) {
+        return weight_refusal(r.info, gg, 2, w.enc, w.sel, planes, w.n_sel, w.name);
+    };
+    SelectionTrace trace;
+    const Resolved rr = reg->resolve("moe_gemm_q", geom, RAD_DOMAIN_DEVICE, &trace, &accept);
+    return rr.row != nullptr;
+}
+
+/* The two geometries the dispatch will freeze, built here so the question is asked at the numbers
+ * the launch reads: `M` is the tail's own upper bound, `a_order` is the order the tail gathers in
+ * (not the architecture's -- moe_probe's note), and the classes are the layer's declared widths. */
+static Geometry gt_gu_geometry(const GtExpertGeom& g) {
+    Geometry gg;
+    gg.set_i("M", kCtMaxRows);
+    gg.set_i("N", g.parts * g.fc);
+    gg.set_i("K", g.n_embd);
+    gg.set_i("n_expert", g.n_reg);
+    gg.set_i("top_k", g.top_k);
+    gg.set_i("group", 128);
+    gg.set_s("a_order", "sorted");
+    gg.set_s("dtype", g.dtype_gu);
+    gg.set_i("N_odd", g.parts * g.fc);
+    gg.set_i("K_odd", g.n_embd);
+    gg.set_i("parts", g.parts);
+    gg.set_i("a_group", g.a_group);
+    return gg;
+}
+
+static Geometry gt_dn_geometry(const GtExpertGeom& g) {
+    Geometry gd;
+    gd.set_i("M", kCtMaxRows);
+    gd.set_i("N", g.n_embd);
+    gd.set_i("K", g.fc);
+    gd.set_i("n_expert", g.n_reg);
+    gd.set_i("top_k", g.top_k);
+    gd.set_i("group", 128);
+    gd.set_s("a_order", "sorted");
+    gd.set_s("dtype", g.dtype_dn);
+    gd.set_i("N_odd", g.n_embd);
+    gd.set_i("K_odd", g.fc);
+    gd.set_i("parts", 1);
+    gd.set_i("a_group", g.qgroup);
+    return gd;
+}
+
+
+
+int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
+                    const std::map<int32_t, int32_t>& unit_of, const GtGeom& g) {
     for (auto& [e, ui] : unit_of) {
         const MoveUnit& u = plan.units[(size_t)ui];
         if (u.tier != Tier::HostPinned) continue;
-        const int64_t fc = (e & 1) ? fc1 : fc0;
-        GtProj pgu, pdn;
-        if (!gt_proj_of(P, u, n_embd, fc, parts, &pgu, &pdn)) return 2;
-        const GtCodec* r = nullptr;
-        std::string w;
-        const GtConvVerdict vgu = gt_verdict(P, u, pgu, &r, &w);
-        const GtConvVerdict vdn = gt_verdict(P, u, pdn, &r, &w);
-        if (vgu == GT_CONV_NONE || vdn == GT_CONV_NONE) return 2;
-        return (vgu == GT_CONV_FORM || vdn == GT_CONV_FORM) ? 1 : 0;
+        const int64_t fc = (e & 1) ? g.wq1 : g.wq0;
+        GtExpertSrc s;
+        gt_expert_source(P, reg, u, gt_expert_geom(g, fc), &s);
+        return (int)s.src;
     }
     return 2;
 }
@@ -602,7 +648,7 @@ GtOut gt_dispatch(GtState& x) {
     /* ONE READ OF THE BOX, THEN WALK OUR OWN COPY. `GtBox` lives in pinned host memory that card 0
      * writes, and every field read is a cold line over the PCIe-visible mapping: the row map alone
      * (one offset an expert of the layer, one row an entry) is ~500 scalar reads and measured 344 us
-     * of a 616 us mailbox -- 9x the three kernels it guards (docs/GPU-TAIL-LOSS.md). A bulk copy is
+     * of a 616 us mailbox -- 9x the three kernels it guards. A bulk copy is
      * one streaming pass over those lines; the validation below then runs out of L1. The bounds are
      * checked from the mailbox's own counts BEFORE the copy, so a broken count cannot overrun the
      * locals. */
@@ -679,7 +725,7 @@ GtOut gt_dispatch(GtState& x) {
 
     /* ATTACH is over: the mailbox is read, its row map validated, the plane bounds checked. What
      * follows is the gather and then the copies -- the three costs a 616 us mailbox has to be split
-     * between, since its kernels are ~37 us (docs/GPU-TAIL-GAP.md). */
+     * between, since its kernels are ~37 us. */
     mark(0);
     /* ---- the activation rows, gathered in packed order into the pinned staging -------------- */
     int8_t* const sq = (int8_t*)x.stage;
@@ -905,7 +951,7 @@ GtOut gt_dispatch(GtState& x) {
      * every mode, and the live rows are copied into the pinned plane by ONE bulk move below. The
      * reason is measured, not stylistic: the kernel's stores into pinned host memory are 8-byte,
      * system-scope transactions over PCIe, and they cost 129.0 us of a 138.2 us launch
-     * (docs/GPU-TAIL-GAP.md, M3) -- the same kernel into VRAM is 9.15 us. The bulk copy of the two
+     * -- the same kernel into VRAM is 9.15 us. The bulk copy of the two
      * live rows is 3.70 us. Nothing about the merge changes: it reads the same rows of the same
      * plane, after the same publish, which still follows a stream sync. */
     void* const ydst = (void*)(uintptr_t)x.y_out;
@@ -1147,6 +1193,45 @@ int gt_kern(GtState& x, std::string_view op, const Geometry& g,
 
 }  /* namespace */
 
+void gt_expert_source(const Program& P, Registry* reg, const MoveUnit& u, const GtExpertGeom& g,
+                      GtExpertSrc* out) {
+    *out = GtExpertSrc{};
+    GtProj pgu, pdn;
+    if (!gt_proj_of(P, u, g.n_embd, g.fc, g.parts, &pgu, &pdn)) {
+        out->why = "a routed expert does not declare the two projections";
+        return;
+    }
+    /* 1. the container's own planes, by the row the launch would use. */
+    out->native_gu = gt_weight_native(P, reg, pgu.w, gt_gu_geometry(g));
+    out->native_dn = gt_weight_native(P, reg, pdn.w, gt_dn_geometry(g));
+    if (out->native_gu && out->native_dn) {
+        out->src = GT_SRC_NATIVE;
+        return;
+    }
+    /* 2. a decode, with the error the form table states. A projection that IS native needs no
+     * codec, and asking one for it would report a decode that will not happen. */
+    const GtCodec* rgu = nullptr;
+    const GtCodec* rdn = nullptr;
+    std::string wgu, wdn;
+    const GtConvVerdict vgu = gt_verdict(P, u, pgu, &rgu, &wgu);
+    const GtConvVerdict vdn = gt_verdict(P, u, pdn, &rdn, &wdn);
+    const bool ok_gu = out->native_gu || vgu == GT_CONV_FORM || vgu == GT_CONV_NATIVE;
+    const bool ok_dn = out->native_dn || vdn == GT_CONV_FORM || vdn == GT_CONV_NATIVE;
+    if (!ok_gu || !ok_dn) {
+        /* 3. a named refusal, naming the projection that cannot be served. */
+        out->why = (!ok_gu ? wgu : wdn);
+        if (out->why.empty()) out->why = "no moe_gemm_q row reads this expert's own planes";
+        return;
+    }
+    if (!out->native_gu && vgu == GT_CONV_FORM) out->form_gu = rgu ? rgu->form : "?";
+    if (!out->native_dn && vdn == GT_CONV_FORM) out->form_dn = rdn ? rdn->form : "?";
+    out->src = (out->form_gu || out->form_dn) ? GT_SRC_CONVERT : GT_SRC_NATIVE;
+    if (out->src == GT_SRC_CONVERT) {
+        /* the decode's own sentence, which the ranking logs as why the slab is decoded */
+        out->why = wgu.empty() ? wdn : wgu;
+    }
+}
+
 /* The whole teardown lives here rather than in a Ctx method, so a tail that failed half way through
  * gt_open frees exactly what it took. The worker is stopped and joined first: nothing may still be
  * using the stream when it is destroyed, and nothing may still be inside a kernel when the registry
@@ -1203,26 +1288,26 @@ GtState::~GtState() {
 void Ctx::gt_open(const GtOpen& o) {
     if (gt_ || device_is_host()) return;
     /* One index a rank, and never a card another rank of this process computes on (review finding
-     * 7): RADIANCE_GPU_TAIL is a comma list indexed by rank, a single value applies to all of them,
-     * and every claim below is checked against every other claim in the process. */
-    const char* env = std::getenv("RADIANCE_GPU_TAIL");
-    const int dev = env && *env ? gt_env_device(env, rank_) : o.device;
+     * 7): the model's `gpu-tail:` is a comma list indexed by rank, a single value applies to all of
+     * them, engine_bringup resolved this rank's entry (gt_device_of), and every claim below is
+     * checked against every other claim in the process. */
+    const int dev = o.device;
     {
         GtClaims& c = gt_claims();
         std::lock_guard<std::mutex> lk(c.mu);
         c.home[device_] = rank_;
     }
     if (dev < 0) {
-        RAD_WARN("rank %d: gpu tail off: RADIANCE_GPU_TAIL has no device for this rank", rank_);
+        RAD_WARN("rank %d: gpu tail off: gpu-tail names no device for this rank", rank_);
         return;
     }
     if (dev == device_) {
-        RAD_WARN("rank %d: gpu tail off: RADIANCE_GPU_TAIL names device %d, and a tail is a card of "
-                 "its own (this rank computes on %d)", rank_, dev, device_);
+        RAD_WARN("rank %d: gpu tail off: gpu-tail names device %d, and a tail is a card of its own "
+                 "(this rank computes on %d)", rank_, dev, device_);
         return;
     }
     if (dev >= rad_dev_count()) {
-        RAD_WARN("rank %d: gpu tail off: RADIANCE_GPU_TAIL names device %d of %d", rank_, dev,
+        RAD_WARN("rank %d: gpu tail off: gpu-tail names device %d of %d", rank_, dev,
                  rad_dev_count());
         return;
     }
@@ -1264,12 +1349,13 @@ void Ctx::gt_open(const GtOpen& o) {
         auto it = c.committed.find(dev);
         if (it != c.committed.end()) committed = it->second;
     }
-    const int reserve_mib = std::max(0, env_int("RADIANCE_GPU_TAIL_RESERVE_MIB", 1024));
+    const int64_t reserve_mib = std::max<int64_t>(0, o.reserve_mib);
     const int64_t reserve = (int64_t)reserve_mib * kMiB;
     if (props.vram_free - committed <= reserve) {
         RAD_WARN("rank %d: gpu tail off: card %d (%s) has %s free, %s already committed by another "
-                 "tail in this process, and the reserve is %d MiB", rank_, dev, props.arch,
-                 humanb(props.vram_free).c_str(), humanb(committed).c_str(), reserve_mib);
+                 "tail in this process, and the reserve is %lld MiB", rank_, dev, props.arch,
+                 humanb(props.vram_free).c_str(), humanb(committed).c_str(),
+                 (long long)reserve_mib);
         return;
     }
 
@@ -1281,15 +1367,15 @@ void Ctx::gt_open(const GtOpen& o) {
     x->name = props.name;
     x->arch = props.arch;
     x->wgp = props.n_cu;
-    /* One source of truth for the mode: the mailbox's `check`, which ct_post acts on. ct_open ORs
-     * RADIANCE_GPU_TAIL_CHECK into it (cputail.cpp); if it has not, following the env here would
-     * make the worker map rows the post never moved, so the mailbox wins and the disagreement is
-     * said out loud. */
+    /* One source of truth for the mode: the mailbox's `check`, which ct_post acts on. Bringup
+     * passes --gpu-tail-check to ct_open as well (CtOpen::check); a disagreement would make the
+     * worker map rows the post never moved, so the mailbox wins and the disagreement is said out
+     * loud. */
     x->check = ct_->check != 0;
-    if (!x->check && env_int("RADIANCE_GPU_TAIL_CHECK", 0) != 0)
-        RAD_WARN("rank %d: gpu tail: RADIANCE_GPU_TAIL_CHECK is set, but the CPU arm's mailbox is not "
-                 "in CHECK mode (core/runtime/cputail.cpp's ct_open must read it too); the tail runs "
-                 "unchecked", rank_);
+    if (x->check != o.check)
+        RAD_WARN("rank %d: gpu tail: gpu-tail-check is %s but the mailbox opened %s; the mailbox's "
+                 "mode wins and the tail runs %s", rank_, o.check ? "on" : "off",
+                 x->check ? "in CHECK mode" : "without it", x->check ? "checked" : "unchecked");
     x->verify = std::max(0, env_int("RADIANCE_GPU_TAIL_VERIFY", 0));
     x->split = env_int("RADIANCE_GPU_TAIL_SPLIT", 0) != 0;
     x->ne_test = std::clamp(env_int("RADIANCE_GPU_TAIL_TEST_NE", 0), 0, kCtMaxNe);
@@ -1335,7 +1421,7 @@ void Ctx::gt_open(const GtOpen& o) {
      * Measured on this rig: 30 of 64 mirrored experts never got a row.
      *
      * So the ranking is the previous run's DECODE histogram when one is named
-     * (RADIANCE_GPU_TAIL_PROFILE=<expert-stats.json>, the file `--expert-stats` writes and
+     * (gpu-tail-profile: <expert-stats.json>, the file `--expert-stats` writes and
      * `--expert-profile` consumes -- one parser, xs_profile_load, so the tail and the planner can
      * never disagree about what a count means), and the container's profile when one is not. One log
      * line says which, because a mirror ranked by prefill is a different experiment from one ranked
@@ -1546,17 +1632,17 @@ void Ctx::gt_open(const GtOpen& o) {
     /* The decode ranking, if one was named. Empty on any failure, and the log says why rather than
      * silently ranking by something else. */
     std::map<std::pair<int32_t, int32_t>, float> decode_share;
-    const char* prof_path = std::getenv("RADIANCE_GPU_TAIL_PROFILE");
-    if (prof_path && *prof_path) {
+    const std::string& prof_path = o.profile;
+    if (!prof_path.empty()) {
         std::vector<RadFileProfile> prof;
         int32_t trunk = -1;
         const int pr = xs_profile_load(prof_path, &prof, &trunk);
         int64_t n_layers = 0;
         for (auto& [l, lp] : layers) if (lp.g.ok) ++n_layers;
         if (pr < 0) {
-            RAD_WARN("rank %d: gpu tail: RADIANCE_GPU_TAIL_PROFILE=%s could not be read (%d); the "
-                     "mirror is ranked by the CONTAINER's profile, which is prefill-heavy", rank_,
-                     prof_path, pr);
+            RAD_WARN("rank %d: gpu tail: gpu-tail-profile=%s could not be read (%d); the mirror is "
+                     "ranked by the CONTAINER's profile, which is prefill-heavy", rank_,
+                     prof_path.c_str(), pr);
         } else {
             /* A layer count that differs is not fatal and not silently forgiven: a stats file
              * written by the same model counts its TRUNK layers, which can be one short of the
@@ -1565,8 +1651,8 @@ void Ctx::gt_open(const GtOpen& o) {
              * below, is the evidence. It is the coverage that decides, not the header. */
             if (trunk > 0 && n_layers > 0 && (int64_t)trunk != n_layers)
                 RAD_INFO("rank %d: gpu tail: %s counts %d layers and this model has %lld routed "
-                         "ones; its entries are used where they match", rank_, prof_path, (int)trunk,
-                         (long long)n_layers);
+                         "ones; its entries are used where they match", rank_, prof_path.c_str(),
+                         (int)trunk, (long long)n_layers);
             for (const RadFileProfile& f : prof)
                 decode_share.emplace(std::make_pair(f.layer, f.expert), f.share);
         }
@@ -1618,27 +1704,21 @@ void Ctx::gt_open(const GtOpen& o) {
         if (it == layers[c.layer].unit_of.end()) { kind[ci] = 2; ++n_kind[2]; continue; }
         const MoveUnit& u = o.plan->units[(size_t)it->second];
         const int64_t fc = (c.expert & 1) ? g.wq1 : g.wq0;
-        GtProj pgu, pdn;
-        if (!gt_proj_of(*program_, u, g.n_embd, fc, g.parts, &pgu, &pdn)) {
-            kind[ci] = 2; ++n_kind[2];
-            if (refusal.empty()) refusal = "a routed expert does not declare the two projections";
-            continue;
-        }
-        const GtCodec* rgu = nullptr;
-        const GtCodec* rdn = nullptr;
-        std::string wgu, wdn;
-        const GtConvVerdict vgu = gt_verdict(*program_, u, pgu, &rgu, &wgu);
-        const GtConvVerdict vdn = gt_verdict(*program_, u, pdn, &rdn, &wdn);
-        if (vgu == GT_CONV_NONE || vdn == GT_CONV_NONE) {
+        /* The SAME predicate gt_layer_source consults below, at the same geometry, so this line
+         * and the dispatch cannot disagree: an expert is counted as decodable only when a decode is
+         * what will happen to it. */
+        GtExpertSrc s;
+        gt_expert_source(*program_, x->reg.get(), u, gt_expert_geom(g, fc), &s);
+        if (s.src == GT_SRC_REFUSE) {
             kind[ci] = 2; ++n_kind[2];
             if (refusal.empty()) refusal = "layer " + std::to_string(c.layer) + " expert " +
                                            std::to_string(c.expert) + ": " +
-                                           (vgu == GT_CONV_NONE ? wgu : wdn);
+                                           (s.why.empty() ? "no form resolved" : s.why);
             continue;
         }
-        if (vgu == GT_CONV_FORM) ++by_form[rgu ? rgu->form : "?"];
-        if (vdn == GT_CONV_FORM) ++by_form[rdn ? rdn->form : "?"];
-        kind[ci] = (vgu == GT_CONV_FORM || vdn == GT_CONV_FORM) ? 1 : 0;
+        if (s.form_gu) ++by_form[s.form_gu];
+        if (s.form_dn) ++by_form[s.form_dn];
+        kind[ci] = (s.src == GT_SRC_CONVERT) ? 1 : 0;
         ++n_kind[kind[ci]];
     }
     std::string forms_line;
@@ -1663,7 +1743,7 @@ void Ctx::gt_open(const GtOpen& o) {
     if (!decode_share.empty() && pool_total > 0 && ranked * 2 < pool_total) {
         RAD_WARN("rank %d: gpu tail: %s reached only %lld of %lld pool experts, so it is a profile of "
                  "another model (or of another plan); the mirror is ranked by the CONTAINER's "
-                 "profile", rank_, prof_path, (long long)ranked, (long long)pool_total);
+                 "profile", rank_, prof_path.c_str(), (long long)ranked, (long long)pool_total);
         decode_share.clear();
         for (GtCand& c : cands) {
             auto it = layers[c.layer].unit_of.find((int32_t)c.expert);
@@ -1673,11 +1753,11 @@ void Ctx::gt_open(const GtOpen& o) {
     }
     if (!decode_share.empty())
         RAD_INFO("rank %d: gpu tail: the mirror is ranked by the DECODE counts in %s (%lld of %lld "
-                 "pool experts carried a count, %zu entries)", rank_, prof_path,
+                 "pool experts carried a count, %zu entries)", rank_, prof_path.c_str(),
                  (long long)ranked, (long long)pool_total, decode_share.size());
     else
         RAD_INFO("rank %d: gpu tail: the mirror is ranked by the CONTAINER's activation profile "
-                 "(%lld pool experts) -- it is prefill-heavy; set RADIANCE_GPU_TAIL_PROFILE to a "
+                 "(%lld pool experts) -- it is prefill-heavy; set gpu-tail-profile to an "
                  "--expert-stats file to rank by decode instead", rank_, (long long)pool_total);
     /* Native before decoded, then by share: a native expert costs 1.95x less VRAM for the same
      * rows (its slab entry IS the container's image), so it is worth more a byte. The refusal
@@ -1756,10 +1836,9 @@ void Ctx::gt_open(const GtOpen& o) {
              * it changes the admission test: a decoded layer's rows read the DESTINATION encoding,
              * so asking them about the container's trellis would refuse the only row that can
              * compute the slab. */
-            const int src = gt_layer_source(*program_, *o.plan, lp.unit_of, g.n_embd, g.wq0, g.wq1,
-                                            g.parts);
+            const int src = gt_layer_source(*program_, x->reg.get(), *o.plan, lp.unit_of, g);
             if (src == 2) continue;                 /* nothing of this layer can be served */
-            L.decoded = (src == 1);
+            L.decoded = (src == GT_SRC_CONVERT);
             const Registry::RowFilter fgu_l = L.decoded
                 ? gt_dest_filter(g.parts * L.wmax, g.n_embd)
                 : gt_weight_filter(*program_, *lp.gu);
@@ -1893,12 +1972,12 @@ void Ctx::gt_open(const GtOpen& o) {
     rad_dev_props(dev, &after);
     const int64_t fixed_used = (props.vram_free > after.vram_free) ? props.vram_free - after.vram_free : 0;
     int64_t budget = after.vram_free - reserve - tab_reserve;
-    const int64_t want_mib = (int64_t)std::max(0, env_int("RADIANCE_GPU_TAIL_BUDGET_MIB", 0)) * kMiB;
-    if (want_mib > 0 && want_mib < budget) budget = want_mib;
+    const int64_t want_mib = std::max<int64_t>(0, o.budget_mib);
+    if (want_mib > 0 && want_mib * kMiB < budget) budget = want_mib * kMiB;
     if (budget <= 0) {
         RAD_WARN("rank %d: gpu tail off: card %d (%s) has %s free after the tail's own buffers "
-                 "(%s) and the %d MiB reserve", rank_, dev, props.arch, humanb(after.vram_free).c_str(),
-                 humanb(fixed_used).c_str(), reserve_mib);
+                 "(%s) and the %lld MiB reserve", rank_, dev, props.arch, humanb(after.vram_free).c_str(),
+                 humanb(fixed_used).c_str(), (long long)reserve_mib);
         return;
     }
 
@@ -1906,7 +1985,7 @@ void Ctx::gt_open(const GtOpen& o) {
      * widths are legal, so a wide expert early in the ranking must not starve the narrow ones behind
      * it (review finding 14). One guard slot is reserved before the first pick. */
     int64_t spend = align_up(stride_max, align);
-    const int64_t cap = (int64_t)std::max(0, env_int("RADIANCE_GPU_TAIL_MAX", 0));
+    const int64_t cap = std::max<int64_t>(0, o.max_experts);
     int64_t taken = 0, too_big = 0;
     for (const GtCand& c : cands) {
         if (cap > 0 && taken >= cap) break;
@@ -2386,11 +2465,11 @@ void Ctx::gt_open(const GtOpen& o) {
     RadDeviceProps post{};
     rad_dev_props(dev, &post);
     RAD_INFO("rank %d: gpu tail armed on card %d (%s): %d experts in %d of %d routed layers, slab %s "
-             "in slots of %s, budget %s, %s free after the tail (%d MiB kept for the desktop), "
+             "in slots of %s, budget %s, %s free after the tail (%lld MiB kept for the desktop), "
              "quantiser %s over bf16 %s, three launches a layer%s%s",
              rank_, dev, props.arch, (int)mirrored, n_layers_bound, (int)layers.size(),
              humanb(xs->slab_bytes).c_str(), humanb(xs->stride).c_str(), humanb(budget).c_str(),
-             humanb(post.vram_free).c_str(), reserve_mib, q_act.c_str(), q_dtype.c_str(),
+             humanb(post.vram_free).c_str(), (long long)reserve_mib, q_act.c_str(), q_dtype.c_str(),
              xs->check ? "; CHECK mode (the rank card also computes the tail's rows, by value)" : "",
              xs->verify > 0 ? "; VERIFY mode (the first passes read the plane back)" : "");
     if (dropped || too_big)

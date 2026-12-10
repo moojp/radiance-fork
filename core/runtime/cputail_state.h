@@ -29,6 +29,9 @@ struct CtState {
      * mailbox, the pinned plane and the merge exist for the tail card and the CPU arm takes nothing
      * (ct_open sets `cap = 0`). */
     int      cpu_arm = 1;
+    /* The arm was asked for and this host cannot run it (no AVX-512 F/BW/VNNI): `cpu_arm` is 0 but
+     * not because a tail took the rank, and the close-time line has to say which. */
+    bool     isa_off = false;
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;

@@ -29,8 +29,8 @@
  * ================================================================== the method, and its honesty
  *
  * Device events bracket a batch of `--iters` launches on the stream, the same way
- * tools/kbench_timer.cpp and tools/gt_bench.cpp do, so host submission is outside the interval and
- * nothing is measured on a cold code object (a warm-up batch precedes the timed ones). Three
+ * tools/kbench_timer.cpp does, so host submission is outside the interval and nothing is measured
+ * on a cold code object (a warm-up batch precedes the timed ones). Three
  * regimes, because the live path is not a back-to-back loop and two of its measured stages are
  * inflated by the instrument rather than by the card:
  *

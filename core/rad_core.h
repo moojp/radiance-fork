@@ -1654,6 +1654,36 @@ struct Config {
      * strategy. */
     std::string draft_expert_placement = "auto";
     bool    draft_expert_placement_given = false;
+    /* ---- the GPU tail (core/runtime/gputail.h, docs/GPU-TAIL.md) -------------------------------
+     *
+     * A second card that HOLDS and COMPUTES the routed experts the rank's card could not keep, in
+     * place of streaming them from host memory at every pass. Its own VRAM is the resource a second
+     * card has, so the tail is a rung of the ladder, never a copy engine: an expert's bytes stay in
+     * the tail's slab for as long as it owns that expert.
+     *
+     * --gpu-tail DEV: the card, by HIP index (the numbering the fleet's `cards:` names). Empty is
+     * off. A comma list is indexed by rank; a single index applies to every rank. A tail refuses
+     * its own rank's card, and two ranks may not name the same card. The option is EXCLUSIVE with
+     * the CPU arm: while it is set the arm claims no expert (bringup says so out loud), because a
+     * mailbox has one fixed cost a layer and paying it twice measured worse than either alone
+     * (docs/GPU-TAIL-REPORT.md §4.3). */
+    std::string gpu_tail;
+    /* --gpu-tail-budget-mib N: what the tail's slab may take, in MiB. 0 is what the card has after
+     * --gpu-tail-reserve-mib and what an earlier tail in this process already committed. */
+    int64_t gpu_tail_budget_mib = 0;
+    /* --gpu-tail-reserve-mib N: VRAM the tail leaves on its card for everything else (the card may
+     * also drive a desktop). 1024 MiB by default. */
+    int64_t gpu_tail_reserve_mib = 1024;
+    /* --gpu-tail-max-experts N: the most experts to mirror; 0 fills the slab. */
+    int64_t gpu_tail_max_experts = 0;
+    /* --gpu-tail-check: the rank's card computes the tail's rows too and the merge compares them by
+     * value (the mailbox's CHECK mode). An instrument: it costs throughput, so it is off unless
+     * asked for. */
+    bool gpu_tail_check = false;
+    /* --gpu-tail-profile FILE: a radiance-expert-stats JSON whose `decode` counts rank the mirror,
+     * in place of the container's activation profile, which is prefill-heavy. Empty: the
+     * container's. */
+    std::string gpu_tail_profile;
     /* --live: the live view (spec §16). Off by default like everything else in that section. */
     bool    live_view = false;
 

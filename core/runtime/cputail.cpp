@@ -675,28 +675,34 @@ void ct_worker(CtState& x, int id) {
     }
 }
 
-void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
+void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o) {
     if (ct_ || device_is_host()) return;
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
 #else
-    if (ct_isa() == 0) {
-        RAD_WARN("rank %d: cpu tail off: the host has neither AVX-512 VNNI nor AVX-VNNI", rank_);
-        return;
-    }
-    RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
-             ct_isa() == 2 ? "AVX-512 VNNI" : "AVX-VNNI (256-bit)");
+    /* This arm's arithmetic (the block above) is AVX-512 F/BW/VNNI, or the arm does not run. The
+     * MAILBOX below is not the arm's -- it is the GPU tail's substrate, one pinned plane and one
+     * merge that both producers publish into -- so a host without VNNI still opens it and merely
+     * leaves the CPU claiming no expert (`cap` 0, no worker). Refusing the whole open here, as
+     * upstream does, is right for the arm and wrong for the tail. */
+    const bool vnni = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                      __builtin_cpu_supports("avx512vnni");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
-    /* The arm's own switch: the mailbox, the plane and the merge are opened for the GPU tail too,
-     * and with RADIANCE_CPU_TAIL unset this arm claims no expert (cap 0). */
-    x->cpu_arm = env_int("RADIANCE_CPU_TAIL", 0) > 0;
+    /* The arm's own switch comes from bringup (CtOpen::cpu_arm, which reads the CPU arm's
+     * RADIANCE_CPU_TAIL and turns it off when the model has a gpu-tail:): the mailbox, the plane
+     * and the merge are opened for the GPU tail too, and with the CPU arm off this arm claims no
+     * expert (cap 0). `isa_off` is the third way an arm can be off -- asked for, and this host
+     * cannot run it -- and it is what the close-time line reports. */
+    x->cpu_arm = o.cpu_arm && vnni;
+    x->isa_off = o.cpu_arm && !vnni;
     x->cap = x->cpu_arm ? std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs) : 0;
-    /* Either tail's CHECK variable puts the MAILBOX in check mode: the mode is a property of the
-     * pass (nothing is permuted), not of an arm, and both arms compare against the same rows. */
-    x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0 || env_int("RADIANCE_GPU_TAIL_CHECK", 0) != 0;
+    /* CHECK puts the MAILBOX in check mode, because the mode is a property of the pass (nothing is
+     * permuted), not of an arm; both arms compare against the same rows. RADIANCE_CPU_TAIL_CHECK
+     * stays as the CPU arm's own diagnostic switch. */
+    x->check = o.check || env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
     x->stall_layer = env_int("RADIANCE_CPU_TAIL_TEST_STALL", -1);
     x->stall_after = (uint64_t)std::max(0, env_int("RADIANCE_CPU_TAIL_TEST_STALL_AFTER", 20000));
@@ -747,16 +753,31 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
-    RAD_INFO("rank %d: cpu tail armed (int8 rotated experts): %d workers once a layer binds, at "
-             "most %d experts a layer%s, %d pool range(s), "
-             "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
-             "card recomputes, off after %d timeouts%s",
-             rank_, xs->nthr, xs->cap, xs->check ? ", CHECK mode (the card computes them too)" : "",
-             xs->pools.n, (unsigned long long)(xs->idle_ns / 1000000ull),
-             xs->limit / xs->wall_khz, xs->wall_khz, xs->max_timeouts,
-             xs->stall_layer >= 0 ? fmt(", TEST STALL armed at layer %d after %llu layers",
-                                        xs->stall_layer, (unsigned long long)xs->stall_after).c_str()
-                                  : "");
+    const std::string stall_s =
+        xs->stall_layer >= 0 ? fmt(", TEST STALL armed at layer %d after %llu layers",
+                                   xs->stall_layer, (unsigned long long)xs->stall_after)
+                             : std::string();
+    const char* const stall = stall_s.c_str();
+    if (xs->cpu_arm)
+        RAD_INFO("rank %d: cpu tail armed (int8 rotated experts, AVX-512 VNNI): %d workers once a "
+                 "layer binds, at most %d experts a layer%s, %d pool range(s), "
+                 "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
+                 "card recomputes, off after %d timeouts%s",
+                 rank_, xs->nthr, xs->cap,
+                 xs->check ? ", CHECK mode (the card computes them too)" : "", xs->pools.n,
+                 (unsigned long long)(xs->idle_ns / 1000000ull), xs->limit / xs->wall_khz,
+                 xs->wall_khz, xs->max_timeouts, stall);
+    else if (xs->isa_off)
+        RAD_INFO("rank %d: cpu tail arm off (int8 rotated experts, AVX-512 F/BW/VNNI): this host "
+                 "has no AVX-512 F/BW/VNNI, so the CPU claims no expert and starts no worker; the "
+                 "mailbox is open for the GPU tail only: %d pool range(s), watchdog %llu ms "
+                 "(%llu kHz wall clock)%s",
+                 rank_, xs->pools.n, xs->limit / xs->wall_khz, xs->wall_khz, stall);
+    else
+        RAD_INFO("rank %d: cpu tail mailbox opened (int8 rotated experts) for the GPU tail only: "
+                 "the CPU arm claims no expert (gpu-tail is set, and the two arms are exclusive); "
+                 "%d pool range(s), watchdog %llu ms (%llu kHz wall clock)%s",
+                 rank_, xs->pools.n, xs->limit / xs->wall_khz, xs->wall_khz, stall);
     ct_ = std::move(x);
 #endif
 }
@@ -793,13 +814,30 @@ void Ctx::ct_close() {
                  (unsigned long long)x.hst->gwait_n, (unsigned long long)x.n_layers,
                  (double)x.hst->gwait_ticks * k / (double)x.n_layers,
                  (double)x.hst->cwait_ticks * k / (double)x.n_layers);
-    } else {
+    } else if (x.cpu_arm) {
         /* Armed and never asked: the block calls the tail only for the form ct_bind accepts, and a
          * model with none of it (every routed expert a trellis/IQR codebook, bf16, or anything but
          * plain int8 rotated) never posts. Said at close so "RADIANCE_CPU_TAIL=1 changed nothing"
          * has a reason in the log instead of being read as a measurement. */
         RAD_INFO("rank %d: cpu tail: armed but never engaged: no routed layer of this model was "
                  "the form it serves (plain int8 rotated experts, i8 codes at group 128 with bf16 "
+                 "1x128 scales, two parity classes) -- see docs/CPU-TAIL.md",
+                 x.rank);
+    } else if (x.isa_off) {
+        /* Asked for and never armed: this host has no AVX-512 F/BW/VNNI (said at open). The mailbox
+         * existed for the GPU tail, which may or may not have been asked for too -- either way this
+         * arm ran nothing, and "RADIANCE_CPU_TAIL=1 changed nothing" has its reason in the log. */
+        RAD_INFO("rank %d: cpu tail: arm off, this host has no AVX-512 F/BW/VNNI, so no expert was "
+                 "computed on the CPU and no worker ever started; the mailbox was opened for the "
+                 "GPU tail -- see docs/CPU-TAIL.md",
+                 x.rank);
+    } else {
+        /* Opened for the GPU tail only (CtOpen::cpu_arm false, and the arms are exclusive on this
+         * rank): the mailbox exists so ct_post has a plane to hand the tail's rows to, and the CPU
+         * arm never claimed an expert, so it may not be reported as armed. */
+        RAD_INFO("rank %d: cpu tail: mailbox closed, the CPU arm was never armed: this run opened "
+                 "the mailbox for the GPU tail only, and no routed layer of this model was the "
+                 "form the arm serves (plain int8 rotated experts, i8 codes at group 128 with bf16 "
                  "1x128 scales, two parity classes) -- see docs/CPU-TAIL.md",
                  x.rank);
     }
@@ -910,7 +948,7 @@ int Ctx::ct_refresh_slot(int32_t slot) {
     return rc;
 }
 /* DIAGNOSTIC A/B SWITCHES for where the armed tail's ~7% goes, when every card-side counter says
- * it is not the mailbox (docs/GPU-TAIL-LOSS.md). Each one hides a single body of work from the rank's
+ * it is not the mailbox. Each one hides a single body of work from the rank's
  * kernel while leaving the tail armed, so one run isolates one half:
  *   RADIANCE_GPU_TAIL_NO=post   ct_post does not see the tail's mailbox  (its per-pass expert map)
  *   RADIANCE_GPU_TAIL_NO=merge  ct_merge does not see the tail's done word (its per-pass check)
@@ -973,7 +1011,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
          * expert (`cap = 0`); its workers would then be seven host threads woken by `box->seq` on
          * every layer-pass to find nothing to do -- measured at 8.1 s of CPU inside a 4.2 s decode
          * window on an eight-core box, two cores burnt beside the rank's single-threaded host path,
-         * which is where the ladder's ~10% went (docs/GPU-TAIL-LOSS.md). */
+         * which is where the ladder's ~10% went. */
         if (!x.started && x.cpu_arm) {
             x.started = true;
             CtState* xs = &x;

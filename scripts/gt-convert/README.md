@@ -73,10 +73,9 @@ every layer it is pointed at. That check is `max diff 0.000e+00`, not "close".
   is negligible: 1.04-1.05x the error of a group of 64. The 8-bit grid is 6.1x finer than the
   codebook's own smallest level gap, so the re-quantisation is well inside the noise of the form it
   replaces (that form's own held-out output error is 0.0943, `docs/MOE-W4.md`).
-**For scale, the row being written in parallel does better, and it is worth saying why.**
-`libr2d/r2d_w4nl.h` reads the same table as a *fitted* int8 level set — `6 17 29 42 58 74 95 116`
-times `0.18965`, which reproduces the sixteen levels to within 0.16% of amax — and keeps the
-container's own per-64 E4M3 scale. Its loss is 2.4e-3 on the weight, 2.7x less than this
+**For scale, a native row for this form does better, and it is worth saying why.** The same table
+read as a *fitted* int8 level set — `6 17 29 42 58 74 95 116` times `0.18965`, which reproduces the
+sixteen levels to within 0.16% of amax — keeps the container's own per-64 E4M3 scale. Its loss is 2.4e-3 on the weight, 2.7x less than this
 conversion's 6.6e-3, and it costs no bytes. The conversion cannot do that: `r2d_moe_gemm_q_i8`'s
 `group` is fixed at 128, so two 64-groups have to share one scale, and with one scale a *fitted*
 level set can no longer be exact for both — a free 8-bit grid is what is left.
@@ -97,8 +96,7 @@ byte-identical to this program's own reconstruction on every projection of nine 
 
 so a 9 GiB slab's 1935 converted experts cost **about 20 s on one core, or about 2.5 s across sixteen
 logical threads** (measured 8.1-8.8x), reading 4.60 GiB of container planes and writing 9.00 GiB of
-image. `results-slab.txt` has the commands, the thread scaling and what the numbers do and do not
-include.
+image.
 
 **The price is capacity, and it is 2x.**
 
@@ -126,10 +124,7 @@ staging buffer and four copies of its result.
 | file | what it is |
 |---|---|
 | `gt-convert.cpp` | the program: one expert, both forms, both ways, one product, twice, and the module's own self-check |
-| `results-layer0.txt` | a full run on layer 0 (trellis `gate_up`, codebook `down`), module section included |
-| `results-layer48.txt` | a full run on layer 48 (codebook in both slots — nothing assumes the pairs) |
-| `results-sweep.txt` | the rel L2 of nine layers x three experts, the stability of the numbers |
-| `results-slab.txt` | what the module's pass costs: per form, per expert, the whole 9 GiB slab, and the thread scaling |
 
 The module proper is `core/runtime/gtconvert.h` (the API, the table and the argument for both) and
-`core/runtime/gtconvert.cpp` (the two decodes). `docs/GPU-TAIL-CONVERT.md` section 5 is the record.
+`core/runtime/gtconvert.cpp` (the two decodes); section 5 of a run is the module's own record, printed
+against the numbers above.

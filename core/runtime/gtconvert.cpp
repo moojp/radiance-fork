@@ -366,8 +366,8 @@ int decode_codebook(const GtCodec* row, const GtConvIn* in, const GtConvOut* out
  * bit-identical assertion beside it is what catches a change of any size. Five per cent of headroom
  * keeps that check from turning into a check on which expert of the container was picked: the widest
  * values measured were 2.143e-3 and 2.075e-3 (trellis), 7.179e-3 and 6.748e-3 (codebook).
- * scripts/gt-convert/results-sweep.txt is the same measurement at the study's four draws, which is
- * why its worsts (2.13e-3, 7.16e-3) sit a hair under the eight-draw ones. */
+ * At the study's four draws the same measurement's worsts (2.13e-3, 7.16e-3) sit a hair under the
+ * eight-draw ones. */
 static const GtCodec kGtCodecs[] = {
     {
         /* the computed trellis: tcq_code=mad, 2^L states, a run of `run` rows, one f32 a row times

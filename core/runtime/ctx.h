@@ -40,6 +40,7 @@ namespace rad {
 
 class Registry;
 struct XpState;
+struct CtOpen;
 struct CtState;
 struct GtState;
 struct GtOpen;
@@ -361,9 +362,10 @@ public:
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
-     * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
-     * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
-    void ct_open(const uint64_t* lo, const uint64_t* hi, int n);
+     * bringup, after placement has made its pinned pools; its CtOpen says whether the CPU arm
+     * claims experts at all (off beside a model's gpu-tail:) and whether the mailbox runs in CHECK
+     * mode. ct_post returns 1 when it issued its kernel, and the block must then issue ct_merge. */
+    void ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o);
     void ct_close();
     bool ct_on() const { return ct_ != nullptr; }
     int  ct_post(const RadCpuTail* d);
@@ -375,10 +377,10 @@ public:
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
      * recomputed its experts) and an ERR when the tail switched itself off. */
     void ct_poll();
-    /* The GPU tail (gputail.h): host-pool experts computed on a second card, at decode. gt_open at
-     * bringup under RADIANCE_GPU_TAIL=<device>, after ct_open (it shares the CPU arm's mailbox, its
-     * pinned plane and its merge). gt_close frees its slab, its stream and its worker. Both are
-     * no-ops with the tail off. */
+    /* The GPU tail (gputail.h): host-pool experts held and computed on a second card, at decode.
+     * gt_open at bringup from the model's gpu-tail: keys (GtOpen), after ct_open (it shares the CPU
+     * arm's mailbox, its pinned plane and its merge). gt_close frees its slab, its stream and its
+     * worker. Both are no-ops with the tail off. */
     void gt_open(const GtOpen& o);
     void gt_close();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);

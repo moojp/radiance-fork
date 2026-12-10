@@ -3657,31 +3657,48 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
-    /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
-     * --deterministic, since its sums run in another order than the card's and which experts it
-     * takes follows the residency.
+    /* The tails. Both are off under --deterministic, since their sums run in another order than
+     * the card's and which experts they take follows the residency.
      *
-     * The GPU tail (core/runtime/gputail.h) lives INSIDE that mailbox -- ct_post decides between the
-     * two arms and ct_merge copies both arms' rows out of one pinned plane -- so it is opened after
-     * ct_open and opens the CPU arm's machinery even when RADIANCE_CPU_TAIL is unset. With the CPU
-     * arm off (`cpu_arm == 0`) ct_open sets `cap = 0` and the arm claims no expert. */
-    const char* gt_env = getenv("RADIANCE_GPU_TAIL");
-    const bool gt_on = gt_env && *gt_env && atoi(gt_env) >= 0;
+     * The CPU arm (core/runtime/cputail.h) is its own switch, RADIANCE_CPU_TAIL=1, and is turned
+     * OFF on every rank that arms a tail (`gpu-tail:`'s entry for that rank). The two arms are
+     * EXCLUSIVE: they share one mailbox, one pinned plane and one per-layer fixed cost, and paying
+     * it twice measured worse than either alone (docs/GPU-TAIL-REPORT.md §4.3). A rank the model
+     * gives no tail entry keeps the CPU arm: the entry is the rank's, and so is the arm.
+     *
+     * The GPU tail (core/runtime/gputail.h) lives INSIDE that mailbox -- ct_post decides between
+     * the two arms and ct_merge copies both arms' rows out of one pinned plane -- so it is opened
+     * after ct_open, which opens the machinery with `cpu_arm` false: `cap = 0`, no expert claimed
+     * by the CPU. Every setting of the tail is the model's own (Config::gpu_tail*). */
+    const bool gt_on = !cfg_.gpu_tail.empty();
     const char* ct_env = getenv("RADIANCE_CPU_TAIL");
-    const bool ct_on = ct_env && atoi(ct_env) > 0;
-    if ((ct_on || gt_on) && cfg_.deterministic) {
-        if (ct_on)
+    const bool ct_env_on = ct_env && atoi(ct_env) > 0;
+    if (gt_on && ct_env_on)
+        RAD_INFO("gpu-tail: %s is set beside RADIANCE_CPU_TAIL: the arms are exclusive on every "
+                 "rank that arms a tail, so there the CPU arm computes nothing and the tail card "
+                 "serves every expert the rank's card does not hold; a rank with no entry in that "
+                 "list keeps the CPU arm", cfg_.gpu_tail.c_str());
+    if ((ct_env_on || gt_on) && cfg_.deterministic) {
+        if (ct_env_on)
             RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
                      "not bit-identical to the card's");
         if (gt_on)
-            RAD_WARN("RADIANCE_GPU_TAIL is ignored under --deterministic: the GPU tail's rows are "
-                     "not bit-identical to the card's");
-    } else if (ct_on || gt_on) {
+            RAD_WARN("gpu-tail is ignored under --deterministic: the tail's rows are not "
+                     "bit-identical to the rank card's");
+    } else if (ct_env_on || gt_on) {
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            if (n > 0) r->ctx.ct_open(lo, hi, n);
+            /* This rank's entry, resolved once: -1 is "no entry for this rank", so only the ranks
+             * that DO arm a tail lose the CPU arm -- the exclusivity is per arm, not per model. */
+            const int gt_dev = gt_on ? gt_device_of(cfg_.gpu_tail, r->index) : -1;
+            if (n > 0) {
+                CtOpen co;
+                co.cpu_arm = ct_env_on && gt_dev < 0;
+                co.check   = cfg_.gpu_tail_check;
+                r->ctx.ct_open(lo, hi, n, co);
+            }
             if (gt_on && n > 0) {
                 rad::GtOpen o;
                 o.plan = &r->plan;
@@ -3689,7 +3706,12 @@ int Engine::start() {
                  * tail's row cannot read is decoded from the encoding's own planes at load. */
                 o.file = file_.get();
                 o.radiance_home = cfg_.radiance_home.c_str();
-                o.device = atoi(gt_env);      /* as --device numbers them */
+                o.device = gt_dev;
+                o.budget_mib = cfg_.gpu_tail_budget_mib;
+                o.reserve_mib = cfg_.gpu_tail_reserve_mib;
+                o.max_experts = cfg_.gpu_tail_max_experts;
+                o.check = cfg_.gpu_tail_check;
+                o.profile = cfg_.gpu_tail_profile;
                 o.pool_lo = lo;
                 o.pool_hi = hi;
                 o.n_pools = n;

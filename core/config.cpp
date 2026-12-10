@@ -469,6 +469,16 @@ bool parse_ngram_placement(const char* f, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
+/* --gpu-tail DEV: one HIP index, or a comma list indexed by rank. Validated here rather than at
+ * bringup, so a fleet file refuses "1," or "-1" at load instead of arming nothing later. The list
+ * is kept as given: bringup picks each rank's entry (gt_device_of, engine_bringup.cpp). */
+bool parse_gpu_tail(const char* f, const char* v, Config* c, ParseCtx*) {
+    std::vector<int> devs;
+    if (!parse_int_list(f, v, 0, 63, &devs) || devs.empty()) return false;
+    c->gpu_tail = v;
+    return true;
+}
+
 bool parse_lora_targets(const char*, const char* v, Config* c, ParseCtx*) {
     std::set<std::string> leaves;
     std::string cur;
@@ -1725,6 +1735,36 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    set stays resident while the rest streams. 0 is off",
                 &Config::expert_pin_top, "a fraction",
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
+        opt_custom("--gpu-tail", "DEV",
+                "a second card that holds and computes the routed experts the\n"
+                "                                    rank's card could not keep, instead of streaming them from host\n"
+                "                                    memory at every pass (docs/GPU-TAIL.md). HIP index, as `cards:`\n"
+                "                                    numbers them; a comma list is indexed by rank, one index applies\n"
+                "                                    to every rank. Exclusive with the CPU arm while set. Off\n"
+                "                                    (default): no tail",
+                parse_gpu_tail, [](const Config& c) { return or_none(c.gpu_tail, "off"); }),
+        opt_int_z("--gpu-tail-budget-mib", "N",
+                "VRAM the tail's slab may take; 0 takes what the card has\n"
+                "                                    after --gpu-tail-reserve-mib and what an earlier tail of this\n"
+                "                                    process committed",
+                &Config::gpu_tail_budget_mib, 0, INT64_MAX / ((int64_t)1 << 20), "0 (what fits)"),
+        opt_int("--gpu-tail-reserve-mib", "N",
+                "VRAM the tail leaves on its card for everything else (a\n"
+                "                                    desktop may live there); default 1024",
+                &Config::gpu_tail_reserve_mib, 0, INT64_MAX / ((int64_t)1 << 20)),
+        opt_int_z("--gpu-tail-max-experts", "N",
+                "the most experts to mirror on the tail card; 0 fills the slab",
+                &Config::gpu_tail_max_experts, 0, 1000000, "0 (as many as fit)"),
+        opt_bool("--gpu-tail-check", "MODE",
+                "on: the rank's card computes the tail's rows too and the merge\n"
+                "                                    compares them by value. An instrument: it serialises the\n"
+                "                                    tail's stream and costs throughput",
+                &Config::gpu_tail_check, "on", "off"),
+        opt_str("--gpu-tail-profile", "FILE",
+                "a radiance-expert-stats JSON whose `decode` counts rank the\n"
+                "                                    mirror in place of the container's prefill-heavy profile\n"
+                "                                    (--expert-stats writes one)",
+                &Config::gpu_tail_profile, "off"),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"

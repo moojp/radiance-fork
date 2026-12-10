@@ -1,5 +1,6 @@
 /* gputail.h -- the GPU tail: a second card computing routed experts that do not fit on the rank's
- * own card, beside (or instead of) the CPU tail. Off unless RADIANCE_GPU_TAIL names a device.
+ * own card, in place of the CPU tail. Off unless the model's `gpu-tail:` key names a device
+ * (core/config.cpp; the fleet file carries it like every other option).
  *
  * ---- why a second card is a resident tier and not a copy engine -------------------------------
  *
@@ -66,6 +67,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -82,6 +84,68 @@ class RadFile;
 class Registry;
 struct GtKern;
 struct OpInfo;
+struct MoveUnit;   /* core/place/planner.h */
+
+/* ---- which source a routed expert's projections come from ------------------------------------
+ * ONE predicate and two readers: the load path's ranking (whose "by form" line the design record
+ * cites) and gt_layer_source (which picks the mirror's source per layer), so the log and the
+ * dispatch cannot disagree. The preference order is docs/GPU-TAIL.md's:
+ *
+ *   NATIVE   a row reads the container's own planes for BOTH projections. Preferred: the slab's
+ *            copy is a byte copy of the pool's slot, at most 1.95x smaller than a decoded one, and
+ *            exact where a codebook's decode is not;
+ *   CONVERT  a projection no row reads, that a codec decodes into the destination form at mirror
+ *            time, with the error its form table states;
+ *   REFUSE   neither. `why` carries the sentence to log.
+ *
+ * `native_*` asks THE ROW THE LAUNCH WOULD USE -- the tail's own admission test, weight_refusal
+ * over the op's candidate rows at the geometry the dispatch will freeze -- and not gt_convert_can's
+ * opinion of the same encoding, which its own comment calls advisory for exactly this reason. A
+ * projection needs a decode only when no row reads it. A mixed expert (one native, one decoded) is
+ * CONVERT: GtLayer::decoded is one flag for the layer today, so the mirror decodes both. */
+enum GtSrc { GT_SRC_NATIVE = 0, GT_SRC_CONVERT = 1, GT_SRC_REFUSE = 2 };
+
+/* The layer's declared numbers, as GtGeom carries them (gputail.cpp), spelled out so the predicate
+ * has no input that is not a number and has none that is optional. */
+struct GtExpertGeom {
+    int64_t     n_embd = 0, fc = 0, parts = 1;
+    int64_t     n_reg = 0, top_k = 1;
+    int64_t     a_group = 128, qgroup = 128;
+    const char* dtype_gu = "";
+    const char* dtype_dn = "";
+};
+
+struct GtExpertSrc {
+    GtSrc       src = GT_SRC_REFUSE;
+    bool        native_gu = false, native_dn = false;
+    const char* form_gu = nullptr;   /* the codec's form name, when the gate_up needs a decode */
+    const char* form_dn = nullptr;   /* and the down's */
+    std::string why;                 /* the refusal's sentence, or the decode's stated error */
+};
+
+void gt_expert_source(const Program& P, Registry* reg, const MoveUnit& u, const GtExpertGeom& g,
+                      GtExpertSrc* out);
+
+/* `gpu-tail:`'s entry for `rank`: a comma list is indexed by rank, and a single index applies to
+ * every rank (a two-rank fleet with one tail card must say which rank owns it). -1 means this rank
+ * has no entry, which is "this rank does not arm a tail", not "device -1". The text was validated
+ * by --gpu-tail's parser (core/config.cpp), so a malformed list never reaches here. */
+inline int gt_device_of(const std::string& spec, int rank) {
+    int idx[16], n = 0;
+    const char* p = spec.c_str();
+    while (*p && n < 16) {
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p) break;
+        idx[n++] = (int)v;
+        p = end;
+        if (*p == ',') ++p;
+        else break;
+    }
+    if (n == 0) return -1;
+    if (n == 1) return idx[0];
+    return rank < n ? idx[rank] : -1;
+}
 
 /* ---- the mailbox the GPU arm is handed -------------------------------------------------------
  *
@@ -146,7 +210,7 @@ struct GtBox {
     uint32_t pad[15];
 };
 
-/* The tail arm's half of the by-value check (`RADIANCE_GPU_TAIL_CHECK`).
+/* The tail arm's half of the by-value check (`gpu-tail-check`, core/config.cpp).
  *
  * Its own struct, not two more fields in CtStats, because the two arms must not share a
  * denominator: a tail that is wrong in every row must move ITS number, not be averaged into the CPU
@@ -374,7 +438,13 @@ struct GtState {
 /* What gt_open needs from the engine. The plan carries the host-tier expert units (with the
  * container's popularity profile, which ranks the mirror) and the program carries the declared
  * geometry of every routed op; the pools are the mover's host pool ranges, exactly as ct_open
- * takes them, and `radiance_home` is where the tail card's tuning cache lives. */
+ * takes them, and `radiance_home` is where the tail card's tuning cache lives.
+ *
+ * Every field below `device` is one of the model's `gpu-tail*` keys (core/rad_core.h,
+ * core/config.cpp): the tail is configured like the rest of the engine, in the fleet file, not by
+ * the environment. The environment is left to the instruments — the split marks, the verify
+ * read-back, the pad test, the idle poll and the forced-failure switches — which are diagnostics,
+ * not deployment settings. */
 struct GtOpen {
     const Plan*     plan = nullptr;
     /* The container, so a form the tail's row cannot read can be DECODED at mirror time (the
@@ -383,7 +453,14 @@ struct GtOpen {
      * else's form to decode, so this is the only correct source. */
     const RadFile*  file = nullptr;
     const char*     radiance_home = nullptr;
+    /* The tail's HIP index for THIS rank, already resolved from `gpu-tail:`'s comma list by the
+     * engine (gt_device_of, engine_bringup.cpp). -1: this rank does not arm a tail. */
     int             device = -1;
+    int64_t         budget_mib = 0;     /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
+    int64_t         reserve_mib = 1024; /* gpu-tail-reserve-mib: left on the card for everything else */
+    int64_t         max_experts = 0;    /* gpu-tail-max-experts: 0 fills the slab */
+    bool            check = false;      /* gpu-tail-check: the mailbox's CHECK mode */
+    std::string     profile;            /* gpu-tail-profile: rank the mirror by this file's decode */
     const uint64_t* pool_lo = nullptr;
     const uint64_t* pool_hi = nullptr;
     int             n_pools = 0;

@@ -357,7 +357,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
             /* THE SAME GUARD FOR THE CPU ARM'S WORD, and for the same reason: `done` advances only
              * when a CPU worker claims the box, and an UNARMED CPU arm (`RADIANCE_CPU_TAIL` unset)
              * now starts no workers at all -- they were seven host threads burning two cores to
-             * serve nothing (docs/GPU-TAIL-LOSS.md). Without this guard every mailbox the TAIL
+             * serve nothing. Without this guard every mailbox the TAIL
              * serves waits for a word no one will write: measured as three 2000 ms watchdogs on a
              * 3-mailbox run, after which the CPU arm switched itself off and the check pass never
              * compared a row. `n_list == 0` means no CPU worker was handed this mailbox, so there
