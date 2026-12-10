@@ -1,0 +1,9 @@
+# flashvsr-plus-bf16.recipe -- FlashVSR+ (turbo) at bf16.
+#
+#   rad-convert ~/models/flashvsr-plus --recipe data/recipes/flashvsr-plus-bf16.recipe \
+#       -o flashvsr-plus-bf16.rad
+#
+# The directory holds, side by side, the release's turbo/dit.safetensors and
+# turbo/lq_proj_in.safetensors, its TCDecoder.ckpt and the FlashVSR_plus repository's
+# prompt_tensor/posi_prompt.pth.
+*                                    cast dtype=bf16

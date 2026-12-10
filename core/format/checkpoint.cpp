@@ -2436,6 +2436,100 @@ int Checkpoint::open_seedvr2() {
     return RAD_OK;
 }
 
+/* FlashVSR+ (ruchangyao/FlashVSR_plus, its turbo variant), staged as one directory of four files:
+ *
+ *   dit.safetensors         the Wan 2.1 1.3B transformer, its names as they are
+ *   lq_proj_in.safetensors  the low-quality projection, read under "LQ_proj_in."
+ *   TCDecoder.ckpt          the tiny conditional decoder (a torch.save), under "TCDecoder."
+ *   posi_prompt.pth         the fixed prompt embedding (the repository's prompt_tensor/), "posi_prompt"
+ *
+ * Added, in f32: a zero bias for each of the decoder's bias-free convolutions, and "time_freq",
+ * the sinusoidal embedding of the one timestep (1000) the turbo model runs: [cos | sin] of
+ * 1000 * 10000^(-i / 128). The plugin restores tiles and clips of up to `flashvsr.tile_side`
+ * pixels a side. */
+int Checkpoint::open_flashvsr() {
+    kind_ = SafeT;
+    RAD_TRY(add_shard(dir_ + "/dit.safetensors"));
+    RAD_TRY(add_shard(dir_ + "/lq_proj_in.safetensors", "LQ_proj_in."));
+    auto put = [&](SrcTensor s) {
+        if (index_.count(s.name)) {
+            RAD_ERR("%s: '%s' is read from two tensors", dir_.c_str(), s.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+    for (const auto& [file, prefix] : { std::pair{ "TCDecoder.ckpt", "TCDecoder." },
+                                        std::pair{ "posi_prompt.pth", "" } }) {
+        auto tz = std::make_unique<TorchZipFile>();
+        std::string why;
+        const std::string path = dir_ + "/" + file;
+        if (tz->open(path, &why) < 0) {
+            RAD_ERR("%s: %s", path.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        RAD_TRY(add_torch(std::move(tz), prefix));
+    }
+    const SrcTensor* prompt = find("posi_prompt");
+    if (!find("patch_embedding.weight") || !find("blocks.29.ffn.2.weight") ||
+        !find("LQ_proj_in.conv2.weight") || !find("TCDecoder.decoder.26.weight") || !prompt ||
+        prompt->numel() != 512 * 4096) {
+        RAD_ERR("%s: not FlashVSR+'s turbo release (dit.safetensors, lq_proj_in.safetensors, "
+                "TCDecoder.ckpt and a [512, 4096] posi_prompt.pth)", dir_.c_str());
+        return RAD_E_FORMAT;
+    }
+    std::vector<SrcTensor> add;
+    auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        add.push_back(std::move(v));
+    };
+    for (const SrcTensor& t : tensors_) {
+        if (!t.name.starts_with("TCDecoder.") || !t.name.ends_with(".weight") || t.shape.size() != 4)
+            continue;
+        const std::string bias = t.name.substr(0, t.name.size() - 6) + "bias";
+        if (!find(bias)) owned(bias, { t.shape[0] }, std::vector<float>((size_t)t.shape[0], 0.0f));
+    }
+    {
+        std::vector<float> f(256);
+        for (int i = 0; i < 128; ++i) {
+            const double angle = 1000.0 * std::pow(10000.0, -(double)i / 128);
+            f[(size_t)i] = (float)std::cos(angle);
+            f[(size_t)(128 + i)] = (float)std::sin(angle);
+        }
+        owned("time_freq", { 256 }, std::move(f));
+    }
+    for (SrcTensor& v : add) RAD_TRY(put(std::move(v)));
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+    meta_.arch = "flashvsr";
+    meta_.set("radiance.text", "none");
+    const size_t slash = dir_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? dir_ : dir_.substr(slash + 1);
+    meta_.kv("flashvsr.tile_side", "1024");
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = 30;
+        m.n_embd = 1536;
+        m.head_dim = 128;
+        m.n_head = m.n_head_kv = 12;
+        m.n_ff = 8960;
+        m.n_vocab = 1;
+        m.n_ctx_train = 4 * 64 * 64;
+        m.rms_eps = 1e-6f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: FlashVSR+ turbo, %zu tensors", dir_.c_str(), tensors_.size());
+    return RAD_OK;
+}
+
 int Checkpoint::open_safetensors(const std::string& path) {
     kind_ = SafeT;
     /* One shard, an index, or the directory holding either, as one namespace. */
@@ -2460,6 +2554,9 @@ int Checkpoint::open_safetensors(const std::string& path) {
         if (w != path || is_file)
             if (hy3d_weights(w)) return open_hy3d(w);
     }
+    if (!is_file && !is_index && path_exists(dir_ + "/dit.safetensors") &&
+        path_exists(dir_ + "/TCDecoder.ckpt"))
+        return open_flashvsr();
     if (is_file) {
         shards.push_back(path);
         /* A single-file Stable Diffusion XL checkpoint, as Stability and every SDXL finetune
