@@ -1591,7 +1591,9 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
                          "{image}, where the picture's tokens go", nm);
         return RAD_E_INVAL;
     }
-    if (joint && (d->cond_rows <= 0 || !(d->rope_hw_scale > 0) || d->pad_multiple < 0 ||
+    if (joint && (d->cond_rows <= 0 ||
+                  (d->rope_scheme == RAD_GEN_ROPE_GRID && !(d->rope_hw_scale > 0)) ||
+                  d->pad_multiple < 0 ||
                   (d->pad_multiple > 0 && d->pad_token < 0))) {
         err(RAD_E_INVAL, "declare_generator '%s': the joint layout needs cond_rows, a positive "
                          "rope_hw_scale and, with padding, a pad token (cond_rows %lld, scale %g, "
@@ -1670,6 +1672,32 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     }
     if (!check_descending_01("declare_generator", nm, d->sigmas, d->n_sigmas, "fixed sigma"))
         return RAD_E_INVAL;
+    /* ABI 50: the logit-normal schedule replaces a flow-matching linspace (no table, no fixed
+     * sigmas); Qwen-VL positions place pictures after the text only, never grounded in the
+     * prompt; a reference token's own scale is a whole number of image tokens. */
+    if (d->ln_std < 0 ||
+        (d->ln_std > 0 && (d->train_steps > 0 || d->n_sigmas > 0 || d->sigma_grid > 0 ||
+                           d->ln_base_px <= 0 || !(d->ln_logsnr_min < d->ln_logsnr_max) ||
+                           !std::isfinite(d->ln_mu) || !std::isfinite(d->ln_std) ||
+                           !std::isfinite(d->ln_alpha)))) {
+        err(RAD_E_INVAL, "declare_generator '%s': the logit-normal schedule (std %g, mean %g + "
+                         "%g ln(px / %lld), log-SNR %g..%g) needs a positive base area, a "
+                         "log-SNR range, and no fixed, grid or discrete schedule beside it", nm,
+            d->ln_std, d->ln_mu, d->ln_alpha, (long long)d->ln_base_px, d->ln_logsnr_min,
+            d->ln_logsnr_max);
+        return RAD_E_INVAL;
+    }
+    if ((d->rope_scheme != RAD_GEN_ROPE_GRID && d->rope_scheme != RAD_GEN_ROPE_QWEN) ||
+        (d->rope_scheme == RAD_GEN_ROPE_QWEN &&
+         (!joint || (d->tmpl_image && d->tmpl_image[0]))) ||
+        d->rope_img_offset < 0 || d->ref_latent_scale < 0 ||
+        (d->ref_latent_scale > 0 && d->ref_latent_scale % d->latent_scale != 0)) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope scheme %d (image offset %d) and reference "
+                         "tokens of %lld px: Qwen-VL positions need the joint layout with the "
+                         "pictures outside the prompt, and a reference token whole image tokens",
+            nm, (int)d->rope_scheme, (int)d->rope_img_offset, (long long)d->ref_latent_scale);
+        return RAD_E_INVAL;
+    }
     const int64_t px = d->max_tokens * d->latent_scale * d->latent_scale;
     if (!check_buf("declare_generator", nm, d->image_out, "image_out", RAD_U8,
                    px * d->pixel_channels))

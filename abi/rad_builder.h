@@ -1315,7 +1315,33 @@ typedef struct RadGeneratorDecl {
     int64_t     vit_ref_area;
     /* Optional system turn dropped from edit prompts (`drop_prefix` remains the T2I prefix). */
     const char* drop_prefix_edit;
+
+    /* ---- appended in ABI 50 (Ideogram 4.6) */
+    /* A logit-normal flow-matching schedule, used when `ln_std` > 0 (and no fixed schedule):
+     * s = linspace(0, 1, steps + 1) in f64, t = 1 - expit(mu + ln_std ndtri(s)) clamped to
+     * [1 / (1 + e^(ln_logsnr_max / 2)), 1 / (1 + e^(ln_logsnr_min / 2))], and step i's sigma
+     * 1 - t at s = 1 - i / steps, then f32 -- the first `steps` of (1 - t) reversed, as
+     * Ideogram46Pipeline's _logit_normal_sigmas. mu = ln_mu + ln_alpha ln(pixels / ln_base_px),
+     * the image's pixels its latent tokens times latent_scale^2. No shift follows. */
+    double      ln_mu, ln_std, ln_alpha;
+    int64_t     ln_base_px;
+    double      ln_logsnr_min, ln_logsnr_max;
+    /* The JOINT_STEP layout's rotary positions (RAD_GEN_ROPE_*). GRID (0) is the f32 planes
+     * (0, s h, s w, l) `rope_hw_scale` and `rope_text_l` describe. QWEN (1) is Qwen-VL's three
+     * integer components carried in planes 0..2 (plane 3 0): text row i at (i, i, i); reference k
+     * at (b, b + r, b + c), b the text's rows plus, for each earlier reference, 1 + the longer
+     * side of its grid; the image at (o, o + r, o + c), o = `rope_img_offset`. */
+    int32_t     rope_scheme;
+    int32_t     rope_img_offset;
+    /* The pixels a side of one reference latent token covers, when it differs from
+     * `latent_scale` (a reference read as coarser tokens than the image is made of); 0: the
+     * same. A reference's sides are then multiples of it, and its grid in the layout is its
+     * size over it. */
+    int64_t     ref_latent_scale;
 } RadGeneratorDecl;
+
+/* RadGeneratorDecl::rope_scheme. */
+enum { RAD_GEN_ROPE_GRID = 0, RAD_GEN_ROPE_QWEN = 1 };
 
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
  * "scaled_linear"), or linear in beta. */

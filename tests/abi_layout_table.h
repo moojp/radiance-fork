@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 49 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 50 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -525,7 +525,7 @@
 { "RadGenBatch", "cond_opts", 400, 4 },
 { "RadGenBatch", "ref_log_bias", 408, 8 },
 { "RadGenBatch", "mode_sigma", 416, 8 },
-{ "RadGeneratorDecl", "", 0, 400 },
+{ "RadGeneratorDecl", "", 0, 464 },
 { "RadGeneratorDecl", "name", 0, 8 },
 { "RadGeneratorDecl", "layout", 8, 4 },
 { "RadGeneratorDecl", "tmpl_text", 16, 8 },
@@ -585,6 +585,15 @@
 { "RadGeneratorDecl", "sigma_lower", 376, 8 },
 { "RadGeneratorDecl", "vit_ref_area", 384, 8 },
 { "RadGeneratorDecl", "drop_prefix_edit", 392, 8 },
+{ "RadGeneratorDecl", "ln_mu", 400, 8 },
+{ "RadGeneratorDecl", "ln_std", 408, 8 },
+{ "RadGeneratorDecl", "ln_alpha", 416, 8 },
+{ "RadGeneratorDecl", "ln_base_px", 424, 8 },
+{ "RadGeneratorDecl", "ln_logsnr_min", 432, 8 },
+{ "RadGeneratorDecl", "ln_logsnr_max", 440, 8 },
+{ "RadGeneratorDecl", "rope_scheme", 448, 4 },
+{ "RadGeneratorDecl", "rope_img_offset", 452, 4 },
+{ "RadGeneratorDecl", "ref_latent_scale", 456, 8 },
 { "RadKVGroupBatch", "", 0, 88 },
 { "RadKVGroupBatch", "group", 0, 4 },
 { "RadKVGroupBatch", "slot_mapping", 8, 8 },

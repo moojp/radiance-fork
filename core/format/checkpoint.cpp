@@ -1010,7 +1010,118 @@ int Checkpoint::open_diffusers() {
         return RAD_E_NOTFOUND;
     }
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
+    if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* Ideogram 4.6 (Ideogram46Pipeline): the orders the pipeline lays its values out in, turned into
+ * the ones the engine's kernels write, so the plugin needs no gather to undo them. Each tensor keeps
+ * its name, type and shape; only its values move (and the output's sign):
+ *
+ *   transformer.input_proj.weight's 128 columns, transformer.final_layer.linear's rows and bias,
+ *       and vae.bn.running_mean / running_var: a latent token's value (i 2 + j) 32 + c (the
+ *       pipeline's channel-last 2 x 2 patch) moved to c 4 + 2 i + j, FLUX.2's channel-first one
+ *       that space-to-depth writes and depth-to-space reads. The output layer is also negated:
+ *       the pipeline steps its scheduler on -v.
+ *   transformer.ref_latent_proj.weight's 512 columns: a reference token's (pi 4 + pj) 32 + c
+ *       (a channel-last 4 x 4 patch) moved to ((c 4 + 2 i1 + j1) 4 + 2 i2 + j2), pi = 2 i2 + i1 and
+ *       pj = 2 j2 + j1: two space-to-depth passes, the BatchNorm between them.
+ *   transformer.llm_cond_norm.weight and llm_cond_proj.weight's columns: the text feature e 13 + k
+ *       (the 13 tapped hidden states interleaved, the pipeline's stack(..).permute(1, 2, 3, 0))
+ *       moved to k E + e, each tap's E values side by side.
+ *   transformer.t_embedding.mlp_in.weight's columns: the sinusoid's [sin | cos] halves swapped to
+ *       [cos | sin], the order timestep_embed writes.
+ *
+ * `transformer.radiance_layout` 1 records it; the plugin refuses a container without it. */
+int Checkpoint::finish_ideogram46() {
+    auto find_t = [&](const std::string& n) -> SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    SrcTensor* w_in  = find_t("transformer.input_proj.weight");
+    SrcTensor* w_out = find_t("transformer.final_layer.linear.weight");
+    SrcTensor* b_out = find_t("transformer.final_layer.linear.bias");
+    SrcTensor* bn_m  = find_t("vae.bn.running_mean");
+    SrcTensor* bn_v  = find_t("vae.bn.running_var");
+    SrcTensor* w_ref = find_t("transformer.ref_latent_proj.weight");
+    SrcTensor* w_cn  = find_t("transformer.llm_cond_norm.weight");
+    SrcTensor* w_cp  = find_t("transformer.llm_cond_proj.weight");
+    SrcTensor* w_ti  = find_t("transformer.t_embedding.mlp_in.weight");
+    SrcTensor* emb   = find_t("language_model.embed_tokens.weight");
+    if (!emb) emb = find_t("model.language_model.embed_tokens.weight");
+    const bool have = w_in && w_out && b_out && bn_m && bn_v && w_ref && w_cn && w_cp && w_ti && emb;
+    auto is2 = [](const SrcTensor* t, uint32_t dt) {
+        return t->rad_dtype == dt && t->shape.size() == 2;
+    };
+    if (!have || !is2(w_in, RAD_BF16) || !is2(w_out, RAD_BF16) || !is2(w_ref, RAD_BF16) ||
+        !is2(w_cp, RAD_BF16) || !is2(w_ti, RAD_BF16) || emb->shape.size() != 2 ||
+        b_out->rad_dtype != RAD_BF16 || w_cn->rad_dtype != RAD_BF16) {
+        RAD_ERR("%s: not the Ideogram 4.6 bundle served here (bf16 transformer with input_proj, "
+                "final_layer, ref_latent_proj, llm_cond_norm/proj and t_embedding, a VAE with "
+                "BatchNorm statistics, a language model)", dir_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    const int64_t D = w_in->shape[0], C = w_in->shape[1], zc = C / 4, R = w_ref->shape[1];
+    const int64_t E = emb->shape[1], F = w_cp->shape[1], nt = E > 0 ? F / E : 0;
+    if (C % 4 || R != 4 * C || w_out->shape[0] != C || w_out->shape[1] != D ||
+        b_out->numel() != C || bn_m->numel() != C || bn_v->numel() != C || w_ref->shape[0] != D ||
+        w_cp->shape[0] != D || w_cn->numel() != F || nt <= 0 || nt * E != F ||
+        w_ti->shape[0] != D || w_ti->shape[1] != D || D % 2 ||
+        bn_m->rad_dtype != bn_v->rad_dtype || (bn_m->rad_dtype != RAD_F32 && bn_m->rad_dtype != RAD_BF16)) {
+        RAD_ERR("%s: Ideogram 4.6's tensors do not agree on their widths (hidden %lld, latent %lld, "
+                "reference %lld, text features %lld of a %lld-wide language model)", dir_.c_str(),
+                (long long)D, (long long)C, (long long)R, (long long)F, (long long)E);
+        return RAD_E_FORMAT;
+    }
+    /* new index -> old index, for each permuted axis */
+    std::vector<int64_t> p_lat((size_t)C), p_ref((size_t)R), p_txt((size_t)F), p_t((size_t)D);
+    for (int64_t c = 0; c < zc; ++c)
+        for (int64_t i = 0; i < 2; ++i)
+            for (int64_t j = 0; j < 2; ++j) p_lat[(size_t)(c * 4 + 2 * i + j)] = (2 * i + j) * zc + c;
+    for (int64_t c = 0; c < zc; ++c)
+        for (int64_t i1 = 0; i1 < 2; ++i1)
+            for (int64_t j1 = 0; j1 < 2; ++j1)
+                for (int64_t i2 = 0; i2 < 2; ++i2)
+                    for (int64_t j2 = 0; j2 < 2; ++j2) {
+                        const int64_t pi = 2 * i2 + i1, pj = 2 * j2 + j1;
+                        p_ref[(size_t)(((c * 4 + 2 * i1 + j1) * 4) + 2 * i2 + j2)] =
+                            (pi * 4 + pj) * zc + c;
+                    }
+    for (int64_t k = 0; k < nt; ++k)
+        for (int64_t e = 0; e < E; ++e) p_txt[(size_t)(k * E + e)] = e * nt + k;
+    for (int64_t j = 0; j < D; ++j) p_t[(size_t)j] = (j + D / 2) % D;
+    /* [rows, cols] of `es`-byte values: the columns (cols_axis) or the rows moved by `p`, and with
+     * `neg` every bf16 value's sign flipped. */
+    auto permute = [&](SrcTensor* t, int64_t rows, int64_t cols, bool cols_axis,
+                       const std::vector<int64_t>& p, bool neg) {
+        const int64_t es = t->bytes / (rows * cols);
+        const uint8_t* src = (const uint8_t*)t->data;
+        std::vector<uint8_t> raw((size_t)t->bytes);
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const int64_t sr = cols_axis ? r : p[(size_t)r], sc = cols_axis ? p[(size_t)c] : c;
+                std::memcpy(raw.data() + (r * cols + c) * es, src + (sr * cols + sc) * es,
+                            (size_t)es);
+            }
+        if (neg)
+            for (int64_t i = 0; i < rows * cols; ++i) raw[(size_t)(i * 2 + 1)] ^= 0x80;
+        t->owned_raw = std::move(raw);
+        t->data = t->owned_raw.data();
+    };
+    permute(w_in, D, C, true, p_lat, false);
+    permute(w_out, C, D, false, p_lat, true);
+    permute(b_out, 1, C, true, p_lat, true);
+    permute(bn_m, 1, C, true, p_lat, false);
+    permute(bn_v, 1, C, true, p_lat, false);
+    permute(w_ref, D, R, true, p_ref, false);
+    permute(w_cn, 1, F, true, p_txt, false);
+    permute(w_cp, D, F, true, p_txt, false);
+    permute(w_ti, D, D, true, p_t, false);
+    meta_.set("transformer.radiance_layout", "1");
+    meta_.set("transformer.text_taps", std::to_string(nt).c_str());
+    RAD_INFO("%s: Ideogram 4.6, latent tokens to channel-first order, %lld text taps of %lld "
+             "side by side, the output negated", dir_.c_str(), (long long)nt, (long long)E);
     return RAD_OK;
 }
 

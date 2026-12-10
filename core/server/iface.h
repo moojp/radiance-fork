@@ -647,6 +647,9 @@ struct ImageGenInfo {
                 drop_prefix_edit, tmpl_transparent;
     int64_t latent_scale = 16, size_multiple = 32, pixel_channels = 4, max_tokens = 0;
     int64_t max_refs = 0, ref_area = 0, vit_ref_area = 0, default_width = 0, default_height = 0;
+    /* A reference picture's sides are cut to multiples of this (RadGeneratorDecl::ref_latent_scale
+     * when the model reads references as coarser tokens; size_multiple otherwise). */
+    int64_t ref_multiple = 0;
     int64_t default_steps = 0, max_lanes = 1, max_cond_tokens = 0;
     /* The model samples on a schedule of its own and takes no step count (a distilled model). */
     bool    fixed_schedule = false;

@@ -279,6 +279,7 @@ private:
     int open_safetensors(const std::string& path);
     int open_diffusers();
     int finish_kandinsky_sr();
+    int finish_ideogram46();
     int open_sgm();
     int open_hy3d(const std::string& weights);
     int load_single_file(bool torch);

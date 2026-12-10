@@ -658,10 +658,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             } else {
                 rs = f;
             }
-            const int32_t cw = rs.w / mult * mult, ch = rs.h / mult * mult;
+            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
+            const int32_t cw = rs.w / rm * rm, ch = rs.h / rm * rm;
             if (cw <= 0 || ch <= 0)
                 return error_response(err_bad("image", "a picture must be at least " +
-                                                           std::to_string(mult) + " pixels a side"),
+                                                           std::to_string(rm) + " pixels a side"),
                                       req.peer);
             if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch);
         } else {

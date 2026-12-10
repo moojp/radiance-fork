@@ -95,6 +95,8 @@ namespace llama_dense_fp8 = llama_fp8;
 #include "../arch/raon1mini/raon1mini.cpp"
 /* Qwen-Image-Edit-2511: Qwen2.5-VL-7B + 60L Dual-Stream MMDiT + Wan 2.1 VAE. */
 #include "../arch/qwenimageeditplus/qwenimageeditplus.cpp"
+/* Ideogram 4.6: thirteen tapped layers of Qwen3-VL, a single-stream DiT and FLUX.2's VAE. */
+#include "../arch/ideogram46/ideogram46.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -19394,4 +19396,188 @@ TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
         CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
                  (int)RAD_E_INVAL);
     }
+}
+
+/* ==================================================================== ideogram46 */
+
+namespace {
+
+/* Ideogram 4.6 with every network cut: a 36-layer conditioning language model of 256 (the last
+ * tap is after layer 35), a two-block DiT of two 128-wide heads, FLUX.2's VAE. */
+MetaKV ideo_meta(bool converted = true) {
+    RadModelMeta m{};
+    m.arch_id = "ideogram46"; m.name = "test-ideogram"; m.quant = "";
+    m.n_layers = 36; m.n_embd = 256; m.n_head = 2; m.n_head_kv = 1; m.head_dim = 128;
+    m.n_ff = 512; m.n_vocab = 151936; m.n_ctx_train = 32768;
+    m.rms_eps = 1e-6f; m.rope_theta = 5e6f; m.rope_scale = 1.0f;
+    MetaKV k(m);
+    k.set("pipeline._class_name", "Ideogram46Pipeline")
+     .set("text_config.rope_scaling.mrope_section", "24 20 20")
+     .set("transformer.num_layers", "2")
+     .set("transformer.attention_head_dim", "128")
+     .set("transformer.num_attention_heads", "2")
+     .set("transformer.intermediate_size", "512")
+     .set("transformer.in_channels", "128")
+     .set("transformer.ref_in_channels", "512")
+     .set("transformer.adaln_dim", "512")
+     .set("transformer.llm_features_dim", "3328")
+     .set("transformer.mrope_section", "24 20 20")
+     .set("transformer.text_taps", "13")
+     .set("vae.latent_channels", "32");
+    if (converted) k.set("transformer.radiance_layout", "1");
+    return k;
+}
+
+/* A denoising pass over one entry: 8 text rows, 4 reference rows, a 32 x 32 image (4 rows). */
+struct IdeoDen {
+    int64_t n_mode[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t img_cu[2] = { 0, 4 };
+    std::vector<int32_t> mode_src, mode_rows, img_rows;
+    std::vector<float> rope_f;
+    std::unique_ptr<GenKit> k;
+};
+
+std::unique_ptr<IdeoDen> ideo_denoise(const RadBuilder& b) {
+    auto d = std::make_unique<IdeoDen>();
+    d->k = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    for (int i = 0; i < 12; ++i) d->mode_src.push_back(i);
+    for (int i = 0; i < 16; ++i) d->mode_rows.push_back(i);
+    for (int i = 12; i < 16; ++i) d->img_rows.push_back(i);
+    d->rope_f.assign(4 * 16, 0.0f);
+    RadGenBatch& g = d->k->g;
+    g.n_mode_h = d->n_mode;
+    g.entry_h = d->entry_h;
+    g.mode_src = d->mode_src.data();
+    g.mode_rows = d->mode_rows.data();
+    g.img_rows = d->img_rows.data();
+    g.rope_f = d->rope_f.data();
+    g.n_img = 4;
+    g.img_cu = d->img_cu;
+    return d;
+}
+
+/* The three passes (a prompt with one 64 x 64 reference picture, a denoising step, a 64 x 64
+ * decode) step clean and lint clean. */
+void ideo_run_passes(RadBuilder& b, int rank, int world) {
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 8);
+    int32_t px_h[] = { 0, 64, 64 }, px_cu[] = { 0, 16 };
+    std::vector<uint16_t> px(64 * 64 * 3, 0);
+    cond->g.n_px = 1;
+    cond->g.px = px.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    RadCtx cc{ .b = &b, .batch = &cond->b, .rank = rank, .world = world };
+    ideogram46::step(&cc, &cond->b);
+    CHECK(cc.step_fail.empty());
+    CHECK(!cc.issues.empty());
+    CHECK_LINT(b, &cc);
+    CHECK_EQ(count_issued(issued_ops(b, cc), "lane_store"), 2);
+
+    auto den = ideo_denoise(b);
+    RadCtx cd{ .b = &b, .batch = &den->k->b, .rank = rank, .world = world };
+    ideogram46::step(&cd, &den->k->b);
+    CHECK(cd.step_fail.empty());
+    CHECK_LINT(b, &cd);
+    CHECK_EQ(count_issued(issued_ops(b, cd), "flow_euler"), 1);
+
+    auto dec = gen_pass(b, RAD_GEN_PASS_DECODE, 0);
+    RadCtx ce{ .b = &b, .batch = &dec->b, .rank = rank, .world = world };
+    ideogram46::step(&ce, &dec->b);
+    CHECK(ce.step_fail.empty());
+    CHECK_LINT(b, &ce);
+}
+
+}  /* namespace */
+
+/* A generator on the joint step layout with Qwen-VL positions and the logit-normal schedule; an
+ * unconverted container (the pipeline's own value orders) is refused. */
+TEST(ideogram46_declares_a_joint_step_generator_on_qwen_positions) {
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    REQUIRE_EQ(ideogram46::declare(&b, ideo_meta().meta(), &ctx), RAD_OK);
+    CHECK_EQ(b.logits, (rad_buf)0);
+    CHECK_EQ(b.generator_name, std::string("ideogram-4.6-dev"));
+    CHECK_EQ(b.generator.layout, (int32_t)RAD_GEN_LAYOUT_JOINT_STEP);
+    CHECK_EQ(b.generator.rope_scheme, (int32_t)RAD_GEN_ROPE_QWEN);
+    CHECK_EQ(b.generator.rope_img_offset, (int32_t)65536);
+    CHECK_EQ(b.generator.latent_scale, 16);
+    CHECK_EQ(b.generator.ref_latent_scale, 32);
+    CHECK_EQ(b.generator.latent_channels, 128);
+    CHECK_EQ(b.generator.default_steps, 12);
+    CHECK_EQ(b.generator.default_width, 2048);
+    CHECK(b.generator.ln_std == 2.25);
+    CHECK(b.generator.ln_mu == 1.25);
+    CHECK_EQ(b.generator.n_sigmas, 0);
+    CHECK_EQ(b.generator.max_refs, 4);
+    int rope = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "qk_norm_rope" && pstr(&o, "sections") == "24 20 20") ++rope;
+    CHECK(rope >= 2);
+    CHECK_EQ(count_op(b, "rms_mod") + count_op(b, "rms_mod_quant_fp8"), 2 * 4);
+    CHECK_EQ(count_op(b, "ln_mod"), 1);
+
+    RadBuilder bu;
+    CHECK_EQ(stderr_of_rc([&] { return ideogram46::declare(&bu, ideo_meta(false).meta(), &ctx); }),
+             (int)RAD_E_UNSUPPORTED);
+}
+
+TEST(ideogram46_sizes_its_passes_for_a_pixel_limit) {
+    MetaKV mk = ideo_meta();
+    RadArchProbe probe{};
+    probe.gen_max_pixels = 512 * 512;
+    REQUIRE_EQ(ideogram46::probe(mk.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.gen_rows, 2 * (1024 + 1024 + ideogram46::ref_tokens_max()));
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = probe.gen_max_pixels;
+    ctx.gen_max_refs = 2;
+    REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(b.generator.max_tokens, 1024);
+    CHECK_EQ(b.generator.max_refs, 2);
+    CHECK_EQ(b.generator.default_width, 512);
+    REQUIRE(b.generator.image_out > 0);
+    CHECK_EQ(b.bufs[b.generator.image_out - 1].d.shape[0], 512 * 512 * 3);
+}
+
+/* Conditioning, denoising and decoding lint clean at one and two ranks; at two, each DiT block
+ * all-reduces after its attention and its feed-forward, as each text-encoder layer does. */
+TEST(ideogram46_generator_passes_lint_clean) {
+    MetaKV mk = ideo_meta();
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            RadBuildCtx ctx = qimg_ctx(rank, world);
+            REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+            if (world == 2) CHECK(count_op(b, "all_reduce") >= 2 * 2 + 2 * 36);
+            ideo_run_passes(b, rank, world);
+            const auto tok = kit(b, { 1 }, {});
+            RadCtx c{ .b = &b, .batch = &tok->b, .rank = rank, .world = world };
+            ideogram46::step(&c, &tok->b);
+            CHECK(!c.step_fail.empty());
+        }
+}
+
+/* An IQ8R container: the DiT's linears are i8a8h GEMMs over int8 codes the rotating quantisers
+ * write, and the passes still lint clean. (One rank: the cut model's 128-wide attention split in
+ * two is narrower than IQ8R's 256 group; the release's nine 256-wide heads a rank are not.) */
+TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
+    MetaKV mk = ideo_meta();
+    for (int world : { 1 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            for (const char* t : { "attn_qkv.weight", "attn_output.weight", "ffn_gate_up.weight",
+                                   "ffn_down.weight", "ffn_in.weight", "ffn_out.weight" })
+                b.encs.push_back({ t, iq8r_enc() });
+            RadBuildCtx ctx = qimg_ctx(rank, world);
+            REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int rot = 0;
+            for (const RecOp& o : b.ops)
+                if (o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h") ++rot;
+            CHECK(rot >= 2 * 4);
+            CHECK(count_op(b, "had_quant_act_i8g") > 0);
+            CHECK(count_op(b, "gated_had_quant_i8g") > 0);
+            for (const auto& buf : b.bufs) CHECK(buf.d.dtype != (uint32_t)RAD_F8E4M3);
+            ideo_run_passes(b, rank, world);
+        }
 }
