@@ -135,6 +135,19 @@ void halo_gemm_bf16_nt_m16_kernel(
 // Measured on the 8060S against the kernel above, each at the row's split law: M = 2, N 12288
 // K 2048 447 -> 221 us (228 GB/s), N 1024 K 8192 219 -> 85 us, N 2048 K 2048 102 -> 45 us; M = 16,
 // N 16384 K 1024 280 -> 161 us; M = 32, N 16384 K 1024, 462 us on the WMMA row -> 275 us.
+//
+// At 16 rows on a 1024-VGPR part (gfx1102/1103, gfx115x, and gfx11-generic, which runs on them)
+// the compiler keeps one activation row in flight to win occupancy, so a tile's sixteen loads
+// each pay a round trip alone; there a tile's rows are all loaded before its dots. The sums are
+// the same, in the same order. Measured on the 890M (gfx1150) at the ladder's split, M = 16:
+// N 8192 K 2816 893 -> 718 us, N 2816 K 8192 947 -> 689 us, N 1024 K 2816 159 -> 116 us; Gemma 4
+// 26B-A4B with its drafter (verify at 16 rows) 4-4.5% less time a token. The 1536-VGPR parts
+// (gfx1100/1101/1151) keep the form the 8060S figures above were measured with.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#define HALO_GEMV16_BATCH 0
+#else
+#define HALO_GEMV16_BATCH 1
+#endif
 template <int MT, int CPW, int KT, class CH = HaloUnchained>
 __device__ __forceinline__ void halo_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
@@ -167,6 +180,26 @@ __device__ __forceinline__ void halo_gemv_bf16_body(
     for (int t = 0; t < KT; ++t) {
         const int kk = t * WAVE * VEC + lane * VEC;
         if (kk < Ks) {                                  /* a lane past its slice adds nothing */
+          if constexpr (MT == 16 && HALO_GEMV16_BATCH) {
+            int4v av[MT];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const int ir = i < M ? i : M - 1;
+                av[i] = *(const int4v*)(A + (size_t)ir * K + kb + kk);
+            }
+            __builtin_amdgcn_sched_barrier(0);         /* the tile's loads stay above its dots */
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const bf162* a2 = (const bf162*)&av[i];
+#pragma unroll
+                for (int c = 0; c < CPW; ++c) {
+                    const bf162* w2 = (const bf162*)&wb[t][c];
+#pragma unroll
+                    for (int p = 0; p < VEC / 2; ++p)
+                        acc[i][c] = __builtin_amdgcn_fdot2_f32_bf16(a2[p], w2[p], acc[i][c], false);
+                }
+            }
+          } else {
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
                 const int ir = i < M ? i : M - 1;
@@ -180,6 +213,7 @@ __device__ __forceinline__ void halo_gemv_bf16_body(
                         acc[i][c] = __builtin_amdgcn_fdot2_f32_bf16(a2[p], w2[p], acc[i][c], false);
                 }
             }
+          }
         }
     }
 #pragma unroll

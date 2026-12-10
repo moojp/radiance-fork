@@ -685,6 +685,13 @@ void halo_moe_gemm_pin_down_tile(int pin);
 // (gather_kernel), 2 a wave a token and sixteen bytes a lane (gather_wide_kernel), refused on a
 // shape it cannot take. Bit-identical.
 void halo_moe_gather_pin_form(int form);
+// Test hook: pins the paged prefill attention's form (halo_attn_prefill_h256_gqa6.hip, every
+// geometry). 0 is the launcher's rule (the narrow form where the loaded wide kernel was compiled
+// for a 1024-VGPR file and spills more than the narrow one, and either spills >= 384 B a lane or
+// reads a cache of at most a byte a value), 1 the wide form, 2 the narrow form
+// (the largest warp count <= 16 that keeps a block's query rows whole). Its first value is
+// HALO_PREFILL_FORM's. Bit-identical unsplit; a split launch's bounds follow the block.
+void halo_attn_prefill_pin_form(int form);
 // Test hook: pins the sorted operand's decode kernel. 0 is the launcher's rule
 // (moe_down_dec_kernel on the sorted operand, one part, at most 512 experts, column tiles set by
 // the routed rows -- kMoeDownDecG2Rows), -1 the (tile, run) form, n > 0 moe_down_dec_kernel at n

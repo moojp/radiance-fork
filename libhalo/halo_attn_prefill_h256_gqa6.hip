@@ -74,6 +74,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 #define O_F16     1
 #define O_MSKIP   2
@@ -301,7 +303,10 @@ void halo_attn_prefill_kernel(const HaloArgs a)
     constexpr int VREGS   = (NTR + NWARPS - 1) / NWARPS;        // uint4 of raw V per thread
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = PV8 ? 8.0f : D::GROW;   // e4m3 max is 448 = 2^8.8
-    static_assert(!KWIDE || KPASS == 1, "the wide K fetch is one straight-line pass");
+    // The wide K fetch is one straight-line pass at 24 warps (KITEMS == NTHR). The narrow form
+    // (halo_prefill_narrow_nw) takes two, under the loops' i < KITEMS guard, which also keeps
+    // `key >= TILE` false.
+    static_assert(!KWIDE || KPASS <= 2, "the wide K fetch takes at most two passes");
     static_assert(!K6 || I8 || KWIDE, "k6_v4 K is staged sixteen dims a thread");
 
     __shared__ __align__(16) uint16_t sK[TILE * KSTR];
@@ -959,10 +964,83 @@ void halo_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restric
     for (int i = 0; i < DPL; ++i) dst[i] = f32_to_bf16(o[i] * inv);
 }
 
-// The launch every prefill geometry shares: the attention kernel over q tiles x KV heads x
-// (sequences x splits), then the merge when it split. Returns 0 or -100 - hipError_t.
+// ================================================================== the narrow form
+//
+// At 24 warps a workgroup (six waves a SIMD) a part with a 1024-VGPR file gives a wave 160 VGPRs,
+// and every prefill instance needs more: on gfx1150 the h128 ones spill 42-71 VGPRs and the h256
+// ones 160-386, re-read from scratch every m-tile (q38w8's bf16 h256 prefill ran at 1.1 TFLOP/s on
+// the 890M). The 1536-VGPR parts (gfx1100, gfx1101, gfx1151) give 240. gfx11-generic is compiled
+// for 1024 VGPRs wherever it runs.
+//
+// The narrow form is the same kernel at the largest warp count <= 16 that keeps BLOCK_Q whole: at
+// most four waves a SIMD, so a wave may hold the 256-VGPR maximum. A wave's arithmetic is the wide
+// form's -- it holds the same sixteen rows of the (query, head) order, its lanes walk the same
+// tiles in the same order, and the wider block's extra tiles are fully masked for them -- so the
+// two are bit-identical unsplit. A split launch's tile bounds follow the block, so there the bits
+// may differ; both forms stay within the reference's tolerance (halo_selftest attn_prefill_forms).
+// The split count and its scratch stay the wide form's: per-split bytes do not depend on the
+// block, and each workgroup reruns the split law on its own grid.
+//
+// The rule asks the loaded code object, not the device's name: the narrow form runs when the
+// wide kernel was compiled for a 1024-VGPR file (its VGPRs times its waves a SIMD fit in 1024)
+// and spills more than the narrow one, and either the wide form spills at least
+// HALO_PREFILL_SPILL_MIN bytes a lane or the cache holds at most a byte a value (KVP 0: fp8,
+// fp8_v4, k6_v4, i8). So gfx1151 keeps the wide form, and gfx11-generic takes the narrow one on
+// any part. Measured on the 890M (gfx1150), every paged prefill instance a row launches: the
+// wide forms spill 464-844 B at h256, where narrow is 3-24x faster on a 64K prompt; at
+// h128 they spill 172-264 B, and there the cache decides: narrow is 1.04-1.25x faster over a
+// one-byte cache, 0.70-1.03x over bf16, whose twice the bytes the wide form's six waves a SIMD
+// hide better (halo_selftest --perfpaged, both forms pinned, 11 shapes up to 64K tokens).
+#define HALO_PREFILL_SPILL_MIN 384
+template <int NWARPS, int GQA>
+constexpr int halo_prefill_narrow_nw() {
+    for (int nw = 16; nw > 0; --nw)
+        if ((nw * 16) % GQA == 0) return nw < NWARPS ? nw : 0;
+    return 0;
+}
+
+// The form's pin (halo_attn_prefill_pin_form, defined in halo_attn_paged_h256_gqa6.hip): 0 the
+// rule, 1 the wide form, 2 the narrow form. Its first value is HALO_PREFILL_FORM's.
+extern int g_halo_prefill_pin;
+
+#define HALO_PREFILL_MAX_DEV 64
+
+// Whether this launch takes the narrow form; `memo` is the instance's per-device answer (0
+// unknown, 1 wide, 2 narrow). RAD_HALO_TRACE prints each answer once.
+static inline bool halo_prefill_use_narrow(const void* wide, const void* narrow, int nwarps,
+                                           int narrow_nw, bool one_byte, signed char* memo) {
+    const int pin = g_halo_prefill_pin;
+    if (pin == 1 || pin == 2) return pin == 2;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= HALO_PREFILL_MAX_DEV) {
+        (void)hipGetLastError();
+        return false;
+    }
+    if (memo[dev] == 0) {
+        hipFuncAttributes w{}, n{};
+        bool take = false;
+        if (hipFuncGetAttributes(&w, wide) == hipSuccess &&
+            hipFuncGetAttributes(&n, narrow) == hipSuccess) {
+            take = w.numRegs * ((nwarps + 3) / 4) <= 1024 && w.localSizeBytes > n.localSizeBytes &&
+                   (w.localSizeBytes >= HALO_PREFILL_SPILL_MIN || one_byte);
+        } else {
+            (void)hipGetLastError();   // not the launch's error: the wide form runs
+        }
+        memo[dev] = take ? 2 : 1;
+        const char* e = std::getenv("RAD_HALO_TRACE");
+        if (e && *e && *e != '0')
+            std::fprintf(stderr, "[halo] prefill on device %d: %d warps %d VGPRs %zu B scratch, "
+                         "%d warps %d VGPRs %zu B scratch -> %s\n", dev, nwarps, w.numRegs,
+                         (size_t)w.localSizeBytes, narrow_nw, n.numRegs, (size_t)n.localSizeBytes,
+                         take ? "narrow" : "wide");
+    }
+    return memo[dev] == 2;
+}
+
+// One form's launch: the attention kernel over q tiles x KV heads x (sequences x splits), then
+// the merge when it split. Returns 0 or -100 - hipError_t.
 template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
-static int halo_prefill_launch(const HaloArgs* a, hipStream_t s) {
+static int halo_prefill_launch_nw(const HaloArgs* a, hipStream_t s) {
     constexpr int BQ = (NWARPS * 16) / GQA;
     HaloArgs r = *a;
     if (!(r.splits > 1 && r.scratch)) r.splits = 1;
@@ -980,4 +1058,21 @@ static int halo_prefill_launch(const HaloArgs* a, hipStream_t s) {
         if (e != hipSuccess) return -100 - (int)e;
     }
     return 0;
+}
+
+// The launch every prefill geometry shares: picks the form (the narrow form, above), then
+// launches it.
+template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
+static int halo_prefill_launch(const HaloArgs* a, hipStream_t s) {
+    constexpr int NWN = halo_prefill_narrow_nw<NWARPS, GQA>();
+    if constexpr (NWN > 0) {
+        static signed char memo[HALO_PREFILL_MAX_DEV] = {};
+        const auto wide   = &halo_attn_prefill_kernel<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>;
+        const auto narrow = &halo_attn_prefill_kernel<NWN, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>;
+        if (halo_prefill_use_narrow(reinterpret_cast<const void*>(wide),
+                                    reinterpret_cast<const void*>(narrow), NWARPS, NWN, KVP == 0,
+                                    memo))
+            return halo_prefill_launch_nw<NWN, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, s);
+    }
+    return halo_prefill_launch_nw<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, s);
 }

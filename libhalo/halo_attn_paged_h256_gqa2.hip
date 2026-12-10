@@ -14,8 +14,6 @@
 using std::max;
 #include "halo_attn_prefill_h256_gqa6.hip"
 
-#define CHK4() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
-
 #define B_HEAD_DIM   256
 #define B_GQA          2
 #define B_BLOCK_SIZE  16
@@ -32,13 +30,10 @@ template <int KVP, int XOPT = 0>
 static int prefill_launch_h256_gqa2(const HaloArgs* a, hipStream_t s) {
     if (a->head_dim != B_HEAD_DIM || a->block_size != B_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != B_GQA) return -2;
-    constexpr int BQ = (P_NWARPS * 16) / B_GQA;
-    dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
-    hipLaunchKernelGGL((halo_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
-                                                 B_BLOCK_SIZE, KVP, P_OPT | XOPT, 1>),
-                       grid, dim3(P_NWARPS * 32), 0, s, *a);
-    CHK4();
-    return 0;
+    // The shared launch: the query-tiled grid unsplit (these rows set no split), in the form the
+    // part takes (the narrow form, halo_attn_prefill_h256_gqa6.hip).
+    return halo_prefill_launch<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, KVP,
+                               P_OPT | XOPT, 1>(a, s);
 }
 
 extern "C" int halo_attn_prefill_h256_gqa2_fp8kv(const HaloArgs* a, hipStream_t s) {

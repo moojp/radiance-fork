@@ -28,6 +28,14 @@
 using std::max;
 #include "halo_attn_prefill_h256_gqa6.hip"
 
+/* The prefill form's pin (the narrow form, halo_attn_prefill_h256_gqa6.hip), one for every
+ * geometry's unit: defined here, with halo_attn_dims. HALO_PREFILL_FORM sets its first value. */
+int g_halo_prefill_pin = [] {
+    const char* e = std::getenv("HALO_PREFILL_FORM");
+    return e ? std::atoi(e) : 0;
+}();
+extern "C" void halo_attn_prefill_pin_form(int form) { g_halo_prefill_pin = form; }
+
 #define CHK() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
 
 // The geometry of every kernel in this unit. BLOCK_SIZE is not in the entry-point names because
