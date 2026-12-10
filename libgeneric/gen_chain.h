@@ -27,7 +27,6 @@ __device__ __forceinline__ void gen_chain_flush_scalar() {
 __device__ __forceinline__ const GenChainRec* gen_chain_rec() {
     const GenChainRec* r = (const GenChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
-    gen_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != RAD_CHAIN_MAGIC ||
@@ -71,6 +70,7 @@ __device__ __forceinline__ void gen_chain_acquire(bool scalar = true) {
 
 template <bool Scalar>
 __device__ __forceinline__ void gen_chain_wait_impl() {
+    gen_chain_flush_scalar();   // entry flush; done() is flush-free (see libr4d/r4d_chain.h)
     const GenChainRec* r = gen_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {

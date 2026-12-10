@@ -58,13 +58,17 @@ __device__ __forceinline__ void r4d_chain_flush_scalar() {
 
 // The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
 // at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
-// split-KV decode attention) would otherwise pay for the pointer. The flush is inside the reader
-// rather than at its call sites on purpose: every read of the record, at either end and in the
-// vec form too, is a scalar read of that slot, and a new call site cannot forget it.
+// split-KV decode attention) would otherwise pay for the pointer. The scalar-cache flush is NOT
+// here: it sits at the top of r4d_chain_wait_impl, ahead of the record read that decides whether
+// to wait, and r4d_chain_done's re-read is deliberately flush-free -- nothing writes this slot
+// between the two, and done's add is an L2 atomic, so the entry flush already covers every later
+// read. That a record read is never left unflushed is now the audit's guarantee, not this
+// accessor's: tests/chain_scalar_audit.py rule 1 fails any kernel whose first record-region load
+// has no flush pair ahead of it (aql_blit.hip's probe_ask, the one reader outside the wait,
+// carries its own explicit flush for that reason).
 __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
     const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
-    r4d_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != RAD_CHAIN_MAGIC ||
@@ -122,6 +126,14 @@ __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
 // The wait itself; `Scalar` false leaves the scalar data cache alone (see r4d_chain_wait_vec).
 template <bool Scalar>
 __device__ __forceinline__ void r4d_chain_wait_impl() {
+#ifndef R4D_CHAIN_SURVEY_NO_SCALAR
+    // Entry flush: empty the scalar data cache ahead of the record read that decides whether to
+    // wait. This is the only flush a chained kernel does at the record; done() is flush-free (see
+    // r4d_chain_rec). The wait's own acquire still empties K$ again behind the wait, for operands.
+    // Gated under the survey define so a survey build drops ALL scalar invalidation -- entry flush
+    // included -- and rule 2's dc==0 gate can fire again (see r4d_chain_wait's SURVEY_NO_SCALAR).
+    r4d_chain_flush_scalar();
+#endif
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {

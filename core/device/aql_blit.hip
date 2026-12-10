@@ -408,6 +408,10 @@ __global__ __launch_bounds__(kThreads) void r4dchain_probe_ask(const u32x4* __re
                                                                u32x4* __restrict__ dst, uint64_t n,
                                                                unsigned* __restrict__ seen, unsigned v,
                                                                unsigned long long* __restrict__ ctr) {
+    // This probe reads the record BEFORE the wait (that is what it asks), so it carries its own
+    // entry flush: the trim moved the flush out of rad_chain_rec into rad_chain_wait, and this is
+    // the one record reader in the tree outside the wait (chain_scalar_audit.py rule 1 catches it).
+    rad_chain_flush_scalar();
     const bool found = rad_chain_rec() != nullptr;
     rad_chain_wait();
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;

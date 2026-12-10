@@ -204,6 +204,18 @@ def self_test():
         "global_inv SCOPE_DEV",                   # the fence; no scalar invalidation follows it
         "s_load_dword s[8], s[9], 0x1000",        # operand load -- coherent only because of the entry flush
     ], False))
+    # POST-TRIM (entry flush only): the flush moved out of the reader to the top of the wait, so
+    # done()'s record re-read carries NO flush of its own. Rule 1 still passes -- the FIRST record
+    # load (in the wait) is behind the entry flush; done's re-read is not the first, and the atomic
+    # after it is an L2 op, not a scalar-cache read. This is the layout the trim ships.
+    F.append(("post-trim (entry flush, done re-read unflushed)", [
+        "s_dcache_inv", "s_wait_kmcnt 0x0",       # entry flush: top of the wait
+        "s_load_b64 s[2:3], s[0:1], 0x3e0",       # record, behind the entry flush (first record load)
+        "global_inv SCOPE_DEV",                   # the acquire's fence
+        "s_dcache_inv", "s_wait_kmcnt 0x0",       # the acquire's own invalidate
+        "s_load_dword s[8], s[9], 0x1000",        # operand load, coherent behind the acquire
+        "s_load_b64 s[2:3], s[0:1], 0x3e0",       # done()'s record re-read -- NO flush before it
+    ], False))
     # EXPOSED (a future kernel that skips BOTH the entry flush and the acquire): rule 1 AND rule 2.
     F.append(("exposed (no invalidation anywhere, record + operands behind the fence)", [
         "s_load_b64 s[2:3], s[0:1], 0x3e0",

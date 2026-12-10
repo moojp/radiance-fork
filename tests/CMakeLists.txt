@@ -933,6 +933,15 @@ endif()
 # on a kernel that skips it and has a scalar load, from anything but its argument segment, behind
 # its acquire. No card needed; it recompiles the kernels (minutes), hence `slow`.
 find_package(Python3 QUIET COMPONENTS Interpreter)
+# The classifier's can-fail guarantee -- the fixtures that MUST be flagged BAD -- is what the whole
+# position-based audit rests on, so it runs on every pass that has Python. Not gated on a HIP build:
+# --self-test compiles nothing, it exercises the classifier over recorded orderings. A green --check
+# means nothing if the classifier silently lost the ability to fail.
+if(Python3_FOUND)
+  add_test(NAME chain_scalar_audit_selftest
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py --self-test)
+  set_tests_properties(chain_scalar_audit_selftest PROPERTIES LABELS "fast;unit" TIMEOUT 60)
+endif()
 if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
   add_test(NAME chain_scalar_audit
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py

@@ -75,7 +75,6 @@ __device__ __forceinline__ void halo_chain_flush_scalar() {
 __device__ __forceinline__ const HaloChainRec* halo_chain_rec() {
     const HaloChainRec* r = (const HaloChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
-    halo_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != RAD_CHAIN_MAGIC ||
@@ -113,6 +112,7 @@ __device__ __forceinline__ void halo_chain_acquire() {
 }
 
 __device__ __forceinline__ void halo_chain_wait() {
+    halo_chain_flush_scalar();   // entry flush; done() is flush-free (see libr4d/r4d_chain.h)
     const HaloChainRec* r = halo_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {

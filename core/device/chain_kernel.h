@@ -32,7 +32,6 @@ __device__ __forceinline__ void rad_chain_flush_scalar() {
 __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
     const RadChainRec* r = (const RadChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
-    rad_chain_flush_scalar();
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     if (magic != RAD_CHAIN_MAGIC ||
         check != (magic ^ target ^ (unsigned long long)(uintptr_t)r->ctr ^ RAD_CHAIN_CHECK))
@@ -41,6 +40,7 @@ __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
 }
 
 __device__ __forceinline__ void rad_chain_wait_vec() {
+    rad_chain_flush_scalar();   // entry flush; done() is flush-free (see libr4d/r4d_chain.h)
     const RadChainRec* r = rad_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
@@ -51,6 +51,7 @@ __device__ __forceinline__ void rad_chain_wait_vec() {
 }
 
 __device__ __forceinline__ void rad_chain_wait() {
+    rad_chain_flush_scalar();   // entry flush; done() is flush-free (see libr4d/r4d_chain.h)
     const RadChainRec* r = rad_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
