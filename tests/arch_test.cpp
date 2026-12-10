@@ -15283,6 +15283,77 @@ TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
     CHECK_EQ(idn, 2);
 }
 
+/* Two rates AND two of the thirty-two experts kept plain bf16: the relabel is what protects
+ * them, so the protected tail must survive the relabel. A relabel numbers by place and the
+ * protected experts are the tail of that numbering; one shipped form of declare() started the
+ * tail loop at the tail's own end, so the `protect` parameter and the bf16 GEMM pair vanished
+ * silently and no token routed to a protected expert was ever computed (#1069 review,
+ * 2026-12-10). Both are declared here, `protect` names exactly the tail, and the router reads
+ * the quantised runs first, the protected ones last. */
+TEST(qwen4exp_keeps_the_protected_tail_through_a_relabelled_layer) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);   /* experts 3 and 7 at three bits */
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);   /* experts 10 and 17 kept whole */
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", tq3 }, { "blk.1.ffn_gate_up_exps.7.weight", tq3 },
+               { "blk.1.ffn_down_exps.3.weight", tq3 }, { "blk.1.ffn_down_exps.7.weight", tq3 },
+               { "blk.1.ffn_gate_up_exps.10.weight", plain }, { "blk.1.ffn_down_exps.10.weight", plain },
+               { "blk.1.ffn_gate_up_exps.17.weight", plain }, { "blk.1.ffn_down_exps.17.weight", plain },
+               { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b.encs.push_back({ t, r8 });
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK(noted(b, "serves its experts as 2 grouped GEMMs a projection"));
+    /* The sort names the protected experts by place, which after the relabel is the label: the
+     * thirtieth and thirty-first of a layer that serves thirty quantised. */
+    int prot_sorts = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_scatter" && o.op != "router_topk_scatter") continue;
+        if (pstr(&o, "protect") == std::string("30,31")) ++prot_sorts;
+    }
+    CHECK(prot_sorts >= 1);
+    /* The bf16 pair is declared over the two protected experts, one a projection -- and the
+     * quantised side serves its two cohorts beside them. */
+    int bf = 0;
+    std::vector<int64_t> q_ne;
+    for (const RecOp& o : b.ops) {
+        if (o.w.empty()) continue;
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        if (o.op == "moe_gemm") {
+            ++bf;
+            CHECK_EQ(pint(&o, "n_expert"), (int64_t)2);
+        }
+        if (o.op == "moe_gemm_q") q_ne.push_back(pint(&o, "n_expert"));
+    }
+    CHECK_EQ(bf, 2);   /* gate_up and down */
+    REQUIRE_EQ(q_ne.size(), (size_t)4);
+    for (int64_t n : q_ne) CHECK(n == 28 || n == 2);   /* two cohorts a projection */
+    /* The relabelled router: the twenty-eight four-bit experts first (the cohort that appears
+     * first), the two three-bit ones next, the protected two last -- each run in the
+     * checkpoint's numbering. */
+    int ordered = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.find("ffn_gate_inp.weight") == std::string::npos || w.row_order.empty())
+            continue;
+        ++ordered;
+        std::vector<int> want;
+        for (int id = 0; id < 32; ++id)
+            if (id != 3 && id != 7 && id != 10 && id != 17) want.push_back(id);
+        for (int id : { 3, 7, 10, 17 }) want.push_back(id);
+        REQUIRE_EQ(w.row_order.size(), (size_t)32);
+        for (size_t j = 0; j < want.size(); ++j) CHECK_EQ((int)w.row_order[j], want[j]);
+    }
+    CHECK_EQ(ordered, 1);
+}
+
 /* An ordered layer: the router is the architecture's and the labels come to the block through
  * Config::expert_ids -- ERNIE's shape, where a plugin's split computed the order and the router
  * reads its rows in it. The block relabels nothing there; what it proves is that each rate is one

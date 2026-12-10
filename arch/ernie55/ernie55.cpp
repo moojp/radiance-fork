@@ -634,18 +634,32 @@ static int ep_order(RadBuilder* b, const Model& m, int world, const char* split_
         for (int r = g.attn_world; r < world; ++r)
             while ((int64_t)held[(size_t)r].size() < count[(size_t)r])
                 held[(size_t)r].push_back(hot[next++]);
-        for (; next < hot.size(); ++next) {
+        /* Deal the attention ranks the stream in pairs of one rate whenever the layer has more
+         * than one rate to keep (n_rate == 1 stays the byte-for-byte deal of the shipped
+         * heat order). MoeQ::declare() refuses a parity class whose cohort is odd, and the
+         * one-at-a-time deal lands an even rate total on odd per-rank counts (38 hot at TP2
+         * reads 19,19) -- a pair is the unit a cohort can be cut from, and both ranks' cohort
+         * counts stay even when the rate totals and the rank counts are. */
+        auto pick_rank = [&](int64_t need) {
             int pick = -1;
             for (int r = 0; r < g.attn_world; ++r) {
                 const int64_t have = (int64_t)held[(size_t)r].size();
-                if (have >= count[(size_t)r]) continue;
+                if (have + need > count[(size_t)r]) continue;
                 /* least full for its count: have/count below the pick's, ties to the lower rank */
                 if (pick < 0 || have * count[(size_t)pick] <
                                     (int64_t)held[(size_t)pick].size() * count[(size_t)r])
                     pick = r;
             }
+            return pick;
+        };
+        for (; next < hot.size();) {
+            const bool pair = n_rate >= 2 && next + 1 < hot.size() &&
+                              rate[(size_t)hot[next]] == rate[(size_t)hot[next + 1]];
+            int64_t take = pair ? 2 : 1;
+            int pick = pick_rank(take);
+            if (pick < 0 && take == 2) { take = 1; pick = pick_rank(1); }
             if (pick < 0) return RAD_E_INVAL;
-            held[(size_t)pick].push_back(hot[next]);
+            for (int64_t k = 0; k < take; ++k) held[(size_t)pick].push_back(hot[next++]);
         }
         if (order->empty()) order->assign((size_t)n_layer, {});
         std::vector<int32_t>& o = (*order)[(size_t)l];
@@ -799,10 +813,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           &m.moe_cfg.n_expert));
     RAD_ARCH_TRY(ep_order(b, m, world, ctx->expert_split, &m.ep_order));
     m.moe_cfg.order = m.ep_order.empty() ? nullptr : &m.ep_order;
-    if (!m.ep_order.empty() && ctx->rank == 0 && !ctx->shape_probe)
-        fprintf(stderr, "radiance: ernie55: experts split hot-first by --expert-profile: rank(s) "
-                        "%d..%d hold each layer's hottest, ranks 0..%d share the rest by heat\n",
-                g.attn_world, world - 1, g.attn_world - 1);
+    if (!m.ep_order.empty() && ctx->rank == 0 && !ctx->shape_probe) {
+        if (g.attn_world < world)
+            fprintf(stderr, "radiance: ernie55: experts split hot-first by --expert-profile: rank(s) "
+                            "%d..%d hold each layer's hottest, ranks 0..%d share the rest by heat\n",
+                    g.attn_world, world - 1, g.attn_world - 1);
+        else
+            fprintf(stderr, "radiance: ernie55: experts ordered by rate and heat for the grouped "
+                            "GEMMs by --expert-profile: every rank serves its experts as one "
+                            "cohort a rate\n");
+    }
     const bool span_step = ctx->span_pass_step != 0 && !(ctx->calib_dir && *ctx->calib_dir);
     m.moe_cfg.rows = span_step ? g.max_tok : std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;

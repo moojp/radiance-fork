@@ -14,6 +14,11 @@
 namespace rad {
 namespace aql {
 
+/* Write the buffered RADIANCE_AQL_STAMP rows and close the CSV: what std::atexit registers when
+ * stamping is on, and what rad_dev_flush_stamps() calls for a process that exits by std::_Exit()
+ * and so skips atexit. No-op when nothing was stamped; safe twice. */
+void stamps_at_exit();
+
 /* ------------------------------------------------------------------ code objects */
 
 /* One kernel argument as laid out in the code object's metadata. `hidden` names the implicit

@@ -1084,6 +1084,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         };
         const bool a8f = a8;
         auto family = [a8f](int f) {
+            /* format_of() answers a negative status for an encoding this table does not know;
+             * such a format belongs to no family. */
+            if (f < 0 || f >= (int)(sizeof kMoeFmts / sizeof *kMoeFmts)) return false;
             return a8f ? kMoeFmts[f].fam_i8 != 0 : kMoeFmts[f].fam_fp8 != 0;
         };
         fmt[0] = fmt[1] = want;
@@ -1110,6 +1113,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * codebook down of a trellis gate_up, or the family's exemplar itself when the exemplar is
          * not a family (a layer of one form, where only that form is served). */
         auto serves = [&](int i, int f) {
+            /* A codebook down of a trellis gate_up: W5NL and W6NL serve the same kernel, so
+             * either exemplar admits the other. Checked first, because the exemplar itself is
+             * not a family (fam_i8/fam_fp8 are 0 for both), and the fall-through below would
+             * demand an exact match. */
+            if (a8f && want == 11 && i == 1 && (fmt[1] == 7 || fmt[1] == 12))
+                return f == 7 || f == 12;
             if (!family(fmt[i])) return f == fmt[i];
             if (f == fmt[i] || family(f)) return true;
             return a8f && want == 11 && i == 1 && (f == 7 || f == 12);
@@ -1278,11 +1287,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         int64_t t = 0;
         for (const std::vector<int64_t>& g : groups)
             for (const int64_t e : g) at[(size_t)(t++)] = e;
+        const int64_t prot_base = t;   /* where the protected tail begins in place order */
         for (const int64_t e : prot) at[(size_t)(t++)] = e;
         /* Past here the layer is numbered by place; the experts' names follow through gid(), and
          * `protect` names the protected labels, which are this tail, in this order. */
         prot.clear();
-        for (int64_t p = t; p < ne; ++p) prot.push_back(p);
+        for (int64_t p = prot_base; p < ne; ++p) prot.push_back(p);
         label_ids.resize((size_t)ne);
         for (int64_t p = 0; p < ne; ++p) label_ids[(size_t)p] = (int32_t)gid(at[(size_t)p]);
         c.expert_ids = label_ids.data();
@@ -1353,6 +1363,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (const int32_t id : label_ids)
             if (id < 0 || id >= (int32_t)c.n_expert_all) return RAD_E_INVAL;
         RAD_ARCH_TRY(rad_weight_row_order(b, w_router, label_ids.data(), c.n_expert_all));
+        /* The bias scores the same rows as the router: one per expert, in the checkpoint's
+         * order. Left in place it would credit every logit the neighbour's expert. */
+        if (w_router_bias)
+            RAD_ARCH_TRY(rad_weight_row_order(b, w_router_bias, label_ids.data(),
+                                              c.n_expert_all));
     }
     }
 
@@ -1638,8 +1653,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                           : kMoeFmts[f].served;
     };
     /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
-     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail. */
-    ct_ok = a8 && fmt[0] == 10 && fmt[1] == 10;
+     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail.
+     * The decision is per cohort, not per exemplar: a family (fam_i8) lets one cohort stand for
+     * another, so a layer mixing fmt 10 with a trellis or a W4 form would otherwise bind the
+     * tail to experts it cannot serve. */
+    ct_ok = a8;
+    for (const Cohort& co : cohorts)
+        if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -2273,8 +2293,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     auto decl_exp_bias = [&](const char* ckpt, const char* name, int64_t width, rad_buf buf,
                              rad_weight* out_w, rad_op* out_op) -> int {
         if (!ckpt) return RAD_OK;
-        if (split || !prot.empty()) {
-            fprintf(stderr, "radiance: layer %d: per-expert biases require unsplit, unprotected experts\n", l);
+        if (split || !prot.empty() || !label_ids.empty() || c.expert_ids) {
+            fprintf(stderr, "radiance: layer %d: per-expert biases require unsplit, unprotected, "
+                            "unrelabelled experts\n", l);
             return RAD_E_UNSUPPORTED;
         }
         RAD_ARCH_TRY(map_copy(b, name, ckpt));

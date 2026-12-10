@@ -2,6 +2,7 @@
  * into an exit code. The file's format is fleet/config.h (docs/MULTIMODEL.md §4).
  */
 #include "engine.h"
+#include "device/device.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "hf_model.h"
@@ -120,10 +121,13 @@ int main(int argc, char** argv) {
      * destructors -- and libamdhip64's take a runtime mutex that its own worker threads, still
      * parked around their queues after a tiered model's pass, never release (measured 2026-12-10:
      * a finished --kld run wrote its report, flushed everything, and stood at 0% CPU in
-     * exit()->__cxa_finalize->pthread_mutex_lock forever; thread apply all bt in
-     * scratch/a7/kld-hang-bt.txt of that capture). The engine's own teardown already fenced the
+     * exit()->__cxa_finalize->pthread_mutex_lock forever, parked in that frame on all threads).
+     * The engine's own teardown already fenced the
      * devices, and the kernel reclaims device state at the last fd close -- the established
-     * device-fault policy is a process restart -- so trust process teardown and skip the runtime's. */
+     * device-fault policy is a process restart -- so trust process teardown and skip the runtime's.
+     * Skipping atexit skips the device layer's own handlers too, so anything they flush must be
+     * flushed here: the buffered RADIANCE_AQL_STAMP rows first, then stdio. */
+    rad::rad_dev_flush_stamps();
     fflush(nullptr);
-    std::_Exit(rc >= 0 ? 0 : 1);
+    std::_Exit(rc != 0 ? 1 : 0);
 }

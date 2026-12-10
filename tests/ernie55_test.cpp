@@ -714,6 +714,58 @@ TEST(ernie55_ep_order_puts_each_rate_in_one_run_of_labels) {
     CHECK(u1.empty());
 }
 
+/* The parity the #1069 review found: two rates with even totals and even rank counts still
+ * landed ODD cohorts on the attention ranks when the deal dealt one expert at a time -- 38 hot
+ * experts at TP2 read 19,19, and MoeQ::declare() refuses an odd parity cohort, so the model
+ * refused to boot. The pair of one rate is the deal's unit precisely so that a cohort can only
+ * ever be cut in even pieces. */
+TEST(ernie55_ep_order_deals_even_cohorts_to_even_ranks) {
+    const auto in_hot = [](int e) { return e < 38; };   /* 38 experts at the hot rate */
+    std::map<int, std::vector<float>> prof;
+    for (int l = 1; l < 43; ++l) {
+        std::vector<float> v(512);
+        for (int e = 0; e < 512; ++e) v[(size_t)e] = in_hot(e) ? 2.0f : 0.1f;
+        prof[l] = v;
+    }
+    RadBuilder b;
+    b.expert_profile = prof;
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto u3 = rad_enc_affine(RAD_U3, RAD_BF16, 1, 128);
+    for (int e = 0; e < 38; ++e) {
+        char n[96];
+        std::snprintf(n, sizeof n, "ffn_gate_up_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+        std::snprintf(n, sizeof n, "ffn_down_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+    }
+    b.encs.push_back({ "ffn_gate_up_exps", mx });
+    b.encs.push_back({ "ffn_down_exps", mx });
+    auto mp = std::make_unique<ernie55::Model>();   /* heap: g++-14 ICEs as a local */
+    ernie55::Model& m = *mp;
+    m.g.attn_world = 2;                             /* TP2: both ranks attend, none is free */
+    std::vector<std::vector<int32_t>> order;
+    CHECK_EQ(ernie55::ep_order(&b, m, 2, nullptr, &order), RAD_OK);
+    REQUIRE_EQ(order.size(), (size_t)43);
+    for (int l = 1; l < 43; ++l) {
+        REQUIRE_EQ(order[(size_t)l].size(), (size_t)512);
+        int all = 0;
+        for (int j = 0; j < 512; ++j) all += in_hot(order[(size_t)l][(size_t)j]);
+        CHECK_EQ(all, 38);
+        for (int r = 0; r < 2; ++r) {
+            int first = -1, last = -1, n = 0;
+            for (int j = r * 256; j < (r + 1) * 256; ++j)
+                if (in_hot(order[(size_t)l][(size_t)j])) {
+                    if (first < 0) first = j;
+                    last = j;
+                    ++n;
+                }
+            CHECK_EQ(n % 2, 0);                     /* the parity MoeQ::declare() demands */
+            if (n > 1) CHECK_EQ(last - first + 1, n);
+        }
+    }
+}
+
+
 TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
     /* TP3 is always an attention world of 2: rank 2 is attention-zero. */
     MetaKV mk = ernie55_meta();

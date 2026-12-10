@@ -2745,7 +2745,7 @@ struct Stamps {
     std::unordered_map<uint64_t, std::string> names;
 };
 
-void stamps_at_exit();
+void stamps_close();
 
 Stamps& stamps() {
     static Stamps* st = [] {
@@ -2757,7 +2757,7 @@ Stamps& stamps() {
         if (x->every) {
             RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
                      "into %s", x->every, x->path.c_str());
-            std::atexit(stamps_at_exit);
+            std::atexit(stamps_close);
         }
         return x;
     }();
@@ -2832,7 +2832,7 @@ void stamps_read(Stamps& st, bool wait) {
     if (wrote) std::fflush(st.out);
 }
 
-void stamps_at_exit() {
+void stamps_close() {
     Stamps& st = stamps();
     std::lock_guard<std::mutex> lk(st.mu);
     stamps_read(st, true);
@@ -5307,6 +5307,11 @@ DeviceBackend g_aql;
 }  // namespace
 
 namespace aql {
+/* The aql.h entry the device layer forwards rad_dev_flush_stamps() to: the anonymous
+ * namespace's stamp drain, which std::atexit also holds. (That worker stays anonymous: it
+ * reads the stamp tables no other translation unit names.) */
+void stamps_at_exit() { stamps_close(); }
+
 bool ride_reusable(void* token) {
     Sig* g = static_cast<Sig*>(token);
     if (!g) return false;
@@ -5703,6 +5708,7 @@ namespace aql {
 /* A build without the AQL backend hands out no ride and launches no chain. */
 void set_profiling_enabled(bool) {}
 bool profiling_enabled() { return false; }
+void stamps_at_exit() {}   /* nothing was ever stamped: nothing to drain */
 bool ride_reusable(void*) { return false; }
 int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
