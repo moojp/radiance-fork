@@ -60,6 +60,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_conv_w4_h128_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_video.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_filter.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_block_sparse.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_image.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_audio.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rowtopk_bf16.hip

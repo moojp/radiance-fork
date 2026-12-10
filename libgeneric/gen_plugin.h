@@ -52,6 +52,8 @@ int gen_rad_d2s3d(const RadArgs* a, RadStream stream);
 int gen_rad_s2d3d(const RadArgs* a, RadStream stream);
 int gen_rad_pix_patch(const RadArgs* a, RadStream stream);
 int gen_rad_attn_na3d(const RadArgs* a, RadStream stream);
+int gen_rad_attn_block_select(const RadArgs* a, RadStream stream);
+int gen_rad_attn_block_sparse(const RadArgs* a, RadStream stream);
 int gen_rad_vol_index(const RadArgs* a, RadStream stream);
 int gen_rad_tile_grid(const RadArgs* a, RadStream stream);
 int gen_rad_tile_crop(const RadArgs* a, RadStream stream);

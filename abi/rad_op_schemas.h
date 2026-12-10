@@ -342,6 +342,8 @@ static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
+static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("grid_h"), RAD_SP_I("grid_w"), RAD_SP_I("radius"), RAD_SP_I("topk") };
+static const RadParamSpec kRadSp_304[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -683,6 +685,8 @@ static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis")
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
+static const RadOperandSpec kRadSo_339[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_OUT("p"), RAD_SO_OUT("mask") };
+static const RadOperandSpec kRadSo_340[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_INO("mask"), RAD_SO_OUT("out") };
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -703,6 +707,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "ar_rmsnorm_quant_i8", RAD_SCH_ARR(kRadSp_10), RAD_SCH_ARR(kRadSo_12), "the two- or four-rank exact all-reduce of x and rmsnorm_quant_i8 after it, in one kernel." },
     { "ar_rmsnorm_quant_i8g", RAD_SCH_ARR(kRadSp_9), RAD_SCH_ARR(kRadSo_12), "the two-rank exact all-reduce of x and rmsnorm_quant_i8g after it, in one kernel." },
     { "ar_sandwich_rmsnorm", RAD_SCH_ARR(kRadSp_9), RAD_SCH_ARR(kRadSo_292), "the two-rank exact all-reduce of x with optional post-norm, residual add, scalar multiply, and RMS norm into a bf16 y, in one kernel." },
+    { "attn_block_select", RAD_SCH_ARR(kRadSp_303), RAD_SCH_ARR(kRadSo_339), "FlashVSR's block selection over pooled f32 blocks of one stream chunk (q [M, heads head_dim], k [n_k, heads head_dim]). Block j is a candidate for block i when their windows, (index mod grid_h grid_w) on a grid_h x grid_w grid, are at most `radius` apart in both rows and columns. A candidate's logit is dot / sqrt(head_dim) and its probability its row's softmax over the candidates, exp(s - (max + log(sum exp(s - max)))), into p ([heads M, n_k]; -1 elsewhere). Per head, when the candidates outnumber `topk`, those of probability above the (topk + 1)-th largest are kept, else all; a row left empty keeps its first candidate. mask [heads M, n_k] u8, 1 kept." },
+    { "attn_block_sparse", RAD_SCH_ARR(kRadSp_304), RAD_SCH_ARR(kRadSo_340), "Attention over blocks of `block` rows: query row r of head h sees the keys of block j when mask[h (M / block) + r / block, j] is set (every key without a mask). f32 logits dot / sqrt(head_dim), softmax with the max subtracted, each weight e / sum, rounded once to out." },
     { "attn_combine", RAD_SCH_ARR(kRadSp_244), RAD_SCH_ARR(kRadSo_274), "The decompressed chain's final normalise: the running f32 O/m/l table to the bf16 attention out, O / l rounded once." },
     { "attn_cross", RAD_SCH_ARR(kRadSp_11), RAD_SCH_ARR(kRadSo_13), "attn_dense with each entry's keys a run of their own: queries rows [cu[s], cu[s+1]), keys and values rows [cu_k[s], cu_k[s+1]); with `causal` a query sees key j of its run when j <= its own index, both counted from their run's start. A query that sees no key is zero." },
     { "attn_dense", RAD_SCH_ARR(kRadSp_12), RAD_SCH_ARR(kRadSo_14), "Dense varlen attention over cu_seqlens segments (rows cu/cu_div). Nothing paged. `window` is attn_paged's rule over a segment's positions: causal, i - j < window; non-causal, |i - j| < window, or i - j < window and j - i < window_right with `window_right`; 0 none. `block` cuts a segment into blocks of that many rows from its start, each attending within itself; 0 none." },

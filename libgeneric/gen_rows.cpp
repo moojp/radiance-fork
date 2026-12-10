@@ -121,6 +121,8 @@ static const RadConstraint cAttnLocalRel[] = {
 };
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
+static const RadConstraint cBlockSparse[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
 static const RadConstraint cMoeBiasAdd[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
@@ -889,6 +891,16 @@ ROW_DEV_NOTUNE("attn_na3d_h64", "attn_na3d", "attn",
     "head_dim 64, any window, row pitches honoured",
     "bf16 or f32 q / k / v / out, fp32 accumulate",
     GEN_PRIO_ONLY, cAttnNa3d, gen_rad_attn_na3d),
+ROW_DEV_NOTUNE("attn_block_select_f32", "attn_block_select", "attn",
+    "FlashVSR's block selection: a workgroup a (query block, head) for the probabilities, then a radix select and the mask a workgroup a head",
+    "head_dim <= 256, row pitches honoured",
+    "f32 pooled blocks and probabilities, u8 mask",
+    GEN_PRIO_ONLY, cBlockSelect, gen_rad_attn_block_select),
+ROW_DEV_NOTUNE("attn_block_sparse_h128_bf16", "attn_block_sparse", "attn",
+    "block-sparse flash attention: a workgroup a (64 query rows, head), the kept keys staged through LDS 32 at a time",
+    "head_dim 128, block a multiple of 64 with a mask, row pitches a multiple of 8",
+    "bf16 q / k / v / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cBlockSparse, gen_rad_attn_block_sparse),
 ROW_DEV_NOTUNE("rope_split", "rope_split", "elem",
     "LTX-2's rotary: a workgroup a (head, 64 rows), the head's ladder in LDS, sincosf a pair",
     "any M, row pitches honoured; head_dim / 2 dividing 256; up to four axes",

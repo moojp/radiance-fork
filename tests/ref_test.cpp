@@ -2781,6 +2781,8 @@ TEST(op_vocabulary) {
         /* LTX-2.5's diffusion decoder: its rotary's voxel coordinates and its neighborhood
          * attention. */
         "vol_index", "attn_na3d",
+        /* FlashVSR's block-sparse attention: the selection and the attention it masks. */
+        "attn_block_select", "attn_block_sparse",
         /* Unlimited-OCR's SAM tower: windowed attention with decomposed relative position. */
         "sam_attn",
         /* A pipelined prefill's first-piece KV length, a device length less a device offset. */
@@ -13201,6 +13203,69 @@ TEST(attn_na3d_attends_the_inward_shifted_window) {
     }
 }
 
+/* attn_block_select: windows on a 2 x 2 grid, radius 0, so query block i's candidates are key
+ * blocks i % 4 (keys 0) and i % 4 + 4 (keys 1) with probabilities 1 - sigmoid(c_i) and sigmoid(c_i).
+ * With topk 7 the threshold is the eighth largest of the sixteen, row 0's larger: rows 1-7 keep
+ * their second candidate and row 0, left empty, its first. */
+TEST(attn_block_select_keeps_one_threshold_a_head) {
+    T q(RAD_F32, {8, 1});
+    q.f({0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f});
+    T k(RAD_F32, {8, 1});
+    k.f({0, 0, 0, 0, 1, 1, 1, 1});
+    for (const int topk : {7, 16}) {
+        T p(RAD_F32, {8, 8}), m(RAD_U8, {8, 8});
+        A a; a.t(q).t(k).t(p).t(m).i("M", 8).i("heads", 1).i("head_dim", 1).i("grid_h", 2)
+            .i("grid_w", 2).i("radius", 0).i("topk", topk);
+        CHECK_OK(run("attn_block_select", a));
+        for (int i = 0; i < 8; ++i) {
+            const double hi = 1.0 / (1.0 + std::exp(-0.25 * (i + 1)));
+            for (int j = 0; j < 8; ++j) {
+                const bool first = j == i % 4, second = j == i % 4 + 4;
+                CHECK_NEAR(p.at(i * 8 + j), first ? 1.0 - hi : second ? hi : -1.0, 1e-6);
+                const bool kept = topk == 16 ? first || second : i ? second : first;
+                CHECK_EQ(m.iat(i * 8 + j), kept ? 1 : 0);
+            }
+        }
+    }
+}
+
+/* attn_block_sparse: blocks of two rows; query block 0 sees key block 1 only, block 1 both. Without
+ * a mask every row sees every key. */
+TEST(attn_block_sparse_attends_the_kept_blocks) {
+    const int64_t M = 4, hd = 2;
+    auto val = [](int64_t i) { return (float)((i * 29) % 23 - 11) / 8.0f; };
+    std::vector<float> qv(M * hd), kv(M * hd), vv(M * hd);
+    for (int64_t i = 0; i < M * hd; ++i) { qv[i] = val(i); kv[i] = val(i + 7); vv[i] = val(i + 13); }
+    T q(RAD_F32, {M, hd}); q.f(qv);
+    T k(RAD_F32, {M, hd}); k.f(kv);
+    T v(RAD_F32, {M, hd}); v.f(vv);
+    T mask(RAD_U8, {2, 2}); mask.n({0, 1, 1, 1});
+    for (const bool masked : {true, false}) {
+        T o(RAD_F32, {M, hd});
+        A a; a.t(q).t(k).t(v);
+        if (masked) a.t(mask); else a.tnull();
+        a.t(o).i("M", M).i("heads", 1).i("head_dim", hd).i("block", 2).s("dtype", "f32");
+        CHECK_OK(run("attn_block_sparse", a));
+        for (int64_t r = 0; r < M; ++r) {
+            const int64_t first = masked && r < 2 ? 2 : 0;
+            std::vector<double> sc;
+            double mx = -1e30, sum = 0;
+            for (int64_t j = first; j < M; ++j) {
+                double d = 0;
+                for (int64_t e = 0; e < hd; ++e) d += (double)qv[r * hd + e] * kv[j * hd + e];
+                sc.push_back(d / std::sqrt(2.0));
+                mx = std::max(mx, sc.back());
+            }
+            for (double& x : sc) { x = std::exp(x - mx); sum += x; }
+            for (int64_t e = 0; e < hd; ++e) {
+                double want = 0;
+                for (int64_t j = first; j < M; ++j) want += sc[j - first] / sum * vv[j * hd + e];
+                CHECK_NEAR(o.at(r * hd + e), want, 1e-5);
+            }
+        }
+    }
+}
+
 /* vol_index: a 2 x 2 x 3 volume's coordinates, component-major; voxel 7 is (1, 0, 1). */
 TEST(vol_index_writes_each_voxels_coordinates) {
     T g(RAD_I32, {3}); g.n({2, 2, 3});
@@ -14471,6 +14536,10 @@ std::vector<Geo> geometries() {
         G("vol_index", "M", 7, a.i("M", R)),
         G("attn_na3d", "M", 7, a.i("M", R).i("head_dim", 8).i("kt", 3).i("kh", 3).i("kw", 3)
                                .s("dtype", "f32")),
+        G("attn_block_select", "M", 8, a.i("M", R).i("heads", 2).i("head_dim", 8).i("grid_h", 2)
+                                       .i("grid_w", 2).i("radius", 1).i("topk", 5)),
+        G("attn_block_sparse", "M", 8, a.i("M", R).i("heads", 2).i("head_dim", 8).i("block", 4)
+                                       .s("dtype", "f32")),
         G("tile_crop", "M", 7, a.i("M", R).i("C", 3).s("dtype", "f32")),
         G("tile_stitch", "M", 100, a.i("M", R).i("tile", 4).i("stride", 3).i("scale", 2).i("p", 2)
                                    .i("C", 3).s("dtype", "f32")),

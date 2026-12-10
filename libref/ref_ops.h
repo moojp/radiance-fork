@@ -283,6 +283,8 @@ REF_OP_DECL(ref_s2d3d);
 REF_OP_DECL(ref_pix_patch);
 REF_OP_DECL(ref_vol_index);
 REF_OP_DECL(ref_attn_na3d);
+REF_OP_DECL(ref_attn_block_select);
+REF_OP_DECL(ref_attn_block_sparse);
 REF_OP_DECL(ref_tile_grid);
 REF_OP_DECL(ref_tile_crop);
 REF_OP_DECL(ref_tile_stitch);

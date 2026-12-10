@@ -3739,6 +3739,24 @@ SHAPE_FN(attn_na3d) {
         .t(D, { V, 2 * hd }).finish("attn_na3d", operand, out);
 }
 
+/* FlashVSR's selection of M pooled query blocks against as many key blocks. */
+SHAPE_FN(attn_block_select) {
+    const int64_t M = G("M"), H = G("heads"), hd = G("head_dim");
+    return Opd().f32({ M, H * hd }).f32({ M, H * hd }).f32({ H * M, M }).u8({ H * M, M })
+        .finish("attn_block_select", operand, out);
+}
+
+/* attn_block_sparse over M rows of queries and keys, the mask drawn per block. */
+SHAPE_FN(attn_block_sparse) {
+    const int64_t M = G("M"), H = G("heads"), hd = G("head_dim"), blk = G("block");
+    if (blk <= 0 || M % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t n = M / blk;
+    return Opd().t(D, { M, H * hd }).t(D, { M, H * hd }).t(D, { M, H * hd })
+        .t_idx_dt((uint32_t)RAD_U8, { H * n, n }, 2, -1, 0).t(D, { M, H * hd })
+        .finish("attn_block_sparse", operand, out);
+}
+
 SHAPE_FN(vol_index) {
     const int64_t M = G("M"), c = cube_side(M);
     if (c <= 0) return RAD_E_UNSUPPORTED;
