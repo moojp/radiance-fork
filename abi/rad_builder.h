@@ -104,7 +104,10 @@ static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
 enum {
     RAD_CHAIN_NONE   = 0,
     RAD_CHAIN_SPEC   = 1,   /* with a drafter decoding speculatively */
-    RAD_CHAIN_ALWAYS = 2    /* with or without one */
+    RAD_CHAIN_ALWAYS = 2,   /* with or without one */
+    RAD_CHAIN_UNLESS_SPEC = 3   /* without one: no gain measured with a drafter active and its
+                                 * graph substitute can only cost (ernie55 + DSpark 2026-12-02:
+                                 * 41-45 tps both ways at the drafter, +20% without one) */
 };
 
 typedef struct RadBuildCtx {

@@ -574,13 +574,23 @@ static int drafter(RadBuilder* b, Model& m) {
  * window ep_split gives it. ErnieMoe loads the router rows, bias and scale in label order, so every
  * label scores exactly as its expert does; the routing differs from the model's numbering only in
  * an exact tie of two scores, which the selection breaks to the lower label. Each layer with no
- * profile entries keeps its numbering. Returns with `order` empty when nothing is relabelled. */
+ * profile entries keeps its numbering. Returns with `order` empty when nothing is relabelled.
+ *
+ * A layer whose experts are stored at two rates (IQ3R-V4 beside IQ4R-V4) needs each rate in one
+ * run of labels -- the MoeQ block serves one rate per grouped GEMM and proves the runs contiguous
+ * (rad_block_moe_q.h). So the dealt stream is rate-first, the hottest rate group (by summed share)
+ * first: every rank holds its experts of one rate before its experts of the next, and the
+ * attention-free ranks -- which take the head of the stream -- get the hot rate's experts. A layer
+ * at one rate, every model shipped, deals exactly as the heat order alone describes it. On a world
+ * where no rank is free of attention (TP1, or one that attends everywhere) a two-rate layer is
+ * still dealt rate-first -- the runs belong to the grouped GEMMs, not to the split -- while its
+ * one-rate layers keep the checkpoint's numbering, exactly as they always did. */
 static int ep_split(int rank, int world, const char* spec, int64_t* base, int64_t* count);
 static int ep_order(RadBuilder* b, const Model& m, int world, const char* split_spec,
                     std::vector<std::vector<int32_t>>* order) {
     order->clear();
     const Geom& g = m.g;
-    if (world < 2 || g.attn_world >= world) return RAD_OK;
+    Names nm = m.nm;   /* rate_groups formats names through it; the copy shares no state */
     std::vector<int64_t> base((size_t)world), count((size_t)world);
     for (int r = 0; r < world; ++r)
         RAD_ARCH_TRY(ep_split(r, world, split_spec, &base[(size_t)r], &count[(size_t)r]));
@@ -588,14 +598,37 @@ static int ep_order(RadBuilder* b, const Model& m, int world, const char* split_
     std::vector<float> share((size_t)kExperts);
     bool any = false;
     for (int l = 1; l < n_layer; ++l) {
+        std::vector<int> rate((size_t)kExperts, 0);
+        RAD_ARCH_TRY(MoeQ::rate_groups(b, nm, l, (int64_t)kExperts, &rate));
+        size_t n_rate = 0;
+        for (int t : rate) n_rate = std::max(n_rate, (size_t)t + 1);
+        /* One rate and no attention-free ranks to feed: today's identity numbering, exactly as
+         * every shipped model deals it. Two rates need the runs wherever they are served -- the
+         * grouped GEMMs read them -- so those layers are ordered at any world. */
+        if (n_rate < 2 && (world < 2 || g.attn_world >= world)) continue;
         const int st = rad_expert_profile(b, l, share.data(), kExperts);
-        if (st == RAD_E_NOTFOUND) continue;
-        if (st < 0) return st;
-        std::vector<int32_t> hot((size_t)kExperts);
-        for (int32_t e = 0; e < (int32_t)kExperts; ++e) hot[(size_t)e] = e;
-        std::stable_sort(hot.begin(), hot.end(), [&](int32_t a, int32_t c) {
-            return share[(size_t)a] > share[(size_t)c];
-        });
+        if (st == RAD_E_NOTFOUND && n_rate < 2) continue;   /* nothing to relabel, as before */
+        if (st < 0 && st != RAD_E_NOTFOUND) return st;
+        if (st == RAD_E_NOTFOUND) std::fill(share.begin(), share.end(), 0.0f);
+        /* The stream: rate groups by summed share, hottest first -- the attention-free ranks take
+         * the head, and the hot rate's experts belong to them -- and within a group, heat. One
+         * group is the old `hot` list, byte for byte. */
+        std::vector<double> tsum(n_rate, 0.0);
+        for (int32_t e = 0; e < (int32_t)kExperts; ++e) tsum[(size_t)rate[(size_t)e]] += share[(size_t)e];
+        std::vector<size_t> tord(n_rate);
+        for (size_t t = 0; t < n_rate; ++t) tord[t] = t;
+        std::stable_sort(tord.begin(), tord.end(),
+                         [&](size_t x, size_t y) { return tsum[x] > tsum[y]; });
+        std::vector<int32_t> hot;
+        hot.reserve((size_t)kExperts);
+        for (size_t t : tord) {
+            size_t begin = hot.size();
+            for (int32_t e = 0; e < (int32_t)kExperts; ++e)
+                if ((size_t)rate[(size_t)e] == t) hot.push_back(e);
+            std::stable_sort(hot.begin() + (long)begin, hot.end(), [&](int32_t a, int32_t c) {
+                return share[(size_t)a] > share[(size_t)c];
+            });
+        }
         std::vector<std::vector<int32_t>> held((size_t)world);
         size_t next = 0;
         for (int r = g.attn_world; r < world; ++r)

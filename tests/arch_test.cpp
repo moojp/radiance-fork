@@ -8849,7 +8849,9 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
 
     /* One layer's trellis experts take one code width -- expert 1 read at u5 would declare
      * views the shared GEMM's tables cannot hold -- and one encoding, so a rotated-int8
-     * expert among the trellis ones is refused too. */
+     * expert among the trellis ones is refused too. (This family declares its experts itself,
+     * one table a projection; the `MoeQ` block serves a layer of two widths, see
+     * qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm.) */
     {
         RadEncoding tq5 = tq;
         tq5.plane[0].dtype = RAD_U5;
@@ -15106,6 +15108,23 @@ TEST(qwen4exp_feeds_its_routed_arm_int8_under_an_int8_trunk) {
  * takes its own experts' encoding: here layer 1's experts are rotated int8 and layer 2's down
  * projection alone, beside four-bit everywhere else. Each grouped GEMM is declared at its own
  * dtype, and an int8 expert's codes view is int8 beside the four-bit ones'. */
+/* The labels a layer at two rates gets: every cohort in the checkpoint's numbering by order of
+ * first appearance, `tail` -- the cohort that appeared last, and where protected experts live --
+ * after the others. Both uses here have exactly 32 experts and the tail {3, 7}. */
+static void check_rate_tail(const RecWeight& w, std::initializer_list<int> tail) {
+    REQUIRE_EQ(w.row_order.size(), (size_t)32);
+    const auto in_tail = [&tail](int id) {
+        for (int t : tail)
+            if (t == id) return true;
+        return false;
+    };
+    int k = 0;
+    for (int32_t id = 0; id < 32; ++id)
+        if (!in_tail(id)) CHECK_EQ(w.row_order[(size_t)(k++)], id);
+    size_t t = 32 - tail.size();
+    for (int id : tail) CHECK_EQ(w.row_order[t++], id);
+}
+
 TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -15132,13 +15151,257 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     }
     CHECK_EQ(n8, 3);
     CHECK_EQ(n4, 2 * 9 - 3);
-    /* An expert whose encoding is not its layer's is still refused. */
+    /* An expert whose encoding is not its layer's is served beside the others: two grouped GEMMs a
+     * projection, each at its own dtype over its own window of the routing counts, and the router read
+     * in the order that puts the two int8 experts in one run of labels. */
     RadBuilder b2;
-    b2.encs = { { "blk.1.ffn_gate_up_exps.3.", e8 }, { "ffn_gate_up_exps", w4 },
-                { "ffn_down_exps", w4 } };
+    b2.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "blk.1.ffn_gate_up_exps.7.weight", e8 },
+                { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
     add_q4_trunk_encs(b2, i8);
     RadBuildCtx ctx2 = q4_ctx(0, 1);
-    CHECK_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_E_DTYPE);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_OK);
+    int gu2 = 0, dn2 = 0, ordered = 0;
+    for (const RecOp& o : b2.ops) {
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b2.weights[(size_t)o.w[0] - 1];
+        /* Only the layer whose experts differ; the others keep one GEMM a projection. */
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        const bool token = pstr(&o, "a_order") == "token";
+        (token ? gu2 : dn2) += 1;
+        if (pint(&o, "n_expert") != 2) continue;
+        /* The int8 cohort: two experts, int8 codes, its own GEMM. Its down projection is the layer's
+         * four-bit one, which is why a cohort is keyed per projection. */
+        CHECK_EQ(pstr(&o, "dtype"), std::string(token ? "i8a8h" : "w4a8i8h"));
+        CHECK_EQ(w0.d.dtype, (uint32_t)(token ? RAD_I8 : RAD_I4));
+    }
+    for (const RecWeight& w : b2.weights)
+        if (w.name.find("ffn_gate_inp.weight") != std::string::npos && !w.row_order.empty()) {
+            ++ordered;
+            /* The first expert is four-bit, so the four-bit run is labels 0..29 and the two
+             * int8 ones are the tail. */
+            check_rate_tail(w, { 3, 7 });
+        }
+    CHECK_EQ(gu2, 2);   /* the two int8 experts, and the rest */
+    CHECK_EQ(dn2, 2);   /* both read four-bit weights, in two windows of the counts */
+    CHECK_EQ(ordered, 1);
+    /* A cohort of one is an odd count: the two tables a GEMM takes by parity are equal, so it is
+     * refused by name, with `ff_lo4` named as the way out. */
+    RadBuilder b3;
+    b3.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "ffn_gate_up_exps", w4 },
+                { "ffn_down_exps", w4 } };
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b3.encs.push_back({ t, i8 });
+    RadBuildCtx ctx3 = q4_ctx(0, 1);
+    CHECK_EQ(qwen4exp_fp8::declare(&b3, &meta, &ctx3), RAD_E_INVAL);
+}
+
+/* The mixed-rate container as the keeper ships it: two of a layer's thirty-two experts keep their
+ * trellis codes at three bits (IQ3R-V4) while the rest are four (IQ4R-V4). That is two grouped
+ * GEMMs a projection over two windows of the routing counts, each cohort's views at the width its
+ * own codes are stored at, and the router read in the order that puts each width in one run of
+ * labels -- the sort, the scatter and the gated quantiser are untouched, because a cohort is a run
+ * of labels and the intermediates are as wide as the widest class. A decode step issues both
+ * windows. */
+/* An IQ*R-V4 encoding: rotated trellis codes at `width`, f32 row and column scales, the shared
+ * codebook. The same spelling several cases in this file build by hand. */
+static RadEncoding iqr_v4(uint32_t width) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", width, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    return tq;
+}
+
+TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);   /* IQ3R-V4 beside the layer's IQ4R-V4 */
+    REQUIRE(rad_enc_valid(&tq));
+    REQUIRE(rad_enc_valid(&tq3));
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", tq3 }, { "blk.1.ffn_gate_up_exps.7.weight", tq3 },
+               { "blk.1.ffn_down_exps.3.weight", tq3 }, { "blk.1.ffn_down_exps.7.weight", tq3 },
+               { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b.encs.push_back({ t, r8 });
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK(noted(b, "serves its experts as 2 grouped GEMMs a projection"));
+    CHECK(qwen4exp_fp8::g_model[0].arm8);
+    /* Both widths read the same rotated int8 pair (`i8a8h`), so one quantiser serves the layer;
+     * what differs is the table, its count and the width its codes view carries. */
+    int gu = 0, dn = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        const int64_t ne = pint(&o, "n_expert");
+        CHECK(ne == 2 || ne == 30);
+        CHECK_EQ(w0.d.dtype, (uint32_t)(ne == 2 ? RAD_U3 : RAD_U4));
+        (pstr(&o, "a_order") == "token" ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 2);
+    CHECK_EQ(dn, 2);
+    /* The labels are the cohorts, and only that layer's router is read in another order: the thirty
+     * four-bit experts first, the two three-bit ones last, each run in the checkpoint's numbering. */
+    int ordered = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.find("ffn_gate_inp.weight") == std::string::npos || w.row_order.empty()) continue;
+        ++ordered;
+        check_rate_tail(w, { 3, 7 });
+    }
+    CHECK_EQ(ordered, 1);
+    /* And the step issues both windows, in ascending label order over the one counts array. */
+    auto k = kit(b, { 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    REQUIRE_EQ(v.size(), (size_t)1);
+    int igu = 0, idn = 0;
+    for (const auto& ig : v[0]->issues) {
+        const RecOp* o = b.op_of(ig.op);
+        if (!o || o->op != "moe_gemm_q" || o->w.empty()) continue;
+        if (b.weights[(size_t)o->w[0] - 1].name.rfind("blk.1.", 0) != 0) continue;
+        (pstr(o, "a_order") == "token" ? igu : idn) += 1;
+    }
+    CHECK_EQ(igu, 2);
+    CHECK_EQ(idn, 2);
+}
+
+/* An ordered layer: the router is the architecture's and the labels come to the block through
+ * Config::expert_ids -- ERNIE's shape, where a plugin's split computed the order and the router
+ * reads its rows in it. The block relabels nothing there; what it proves is that each rate is one
+ * run of the order it was handed, and what it then declares is one GEMM pair a cohort over the
+ * labels as given. */
+namespace {
+using namespace rad::arch;
+struct OrderedRig {
+    /* 128-aligned: an expert's projection must be whole scale blocks (rad_block_moe_q.h). */
+    static constexpr int64_t kN = 8, kTop = 2, kEmb = 128, kFf = 128;
+    Geom g{};
+    Names nm{};
+    int declare(RadBuilder* b, Names& nm, const int32_t* ids) {
+        g = Geom{};
+        g.n_layer = 2; g.n_embd = kEmb; g.n_ff = g.n_ff_all = kFf;
+        g.max_tok = 8; g.max_seqs = 2; g.max_ctx = 1024; g.eps = 1e-5;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.wire_exact = 1;
+        const int64_t T = g.max_tok, ER = T * kTop;
+        rad_buf x  = decl_b(b, nm.f("x"),  RAD_BF16, { T, kEmb });
+        ActQ h{};  h.x = decl_b(b, nm.f("h"), RAD_BF16, { T, kEmb });
+        RAD_ARCH_TRY(h.declare_qs(b, nm, g, "h", kEmb));
+        ActQ hr{};   /* the rotated int8 pair the int8-family experts read (no rotated trunk) */
+        RAD_ARCH_TRY(hr.declare_qs(b, nm, g, "moe_hr", kEmb, 0, true, false, RAD_SCALE_GROUP));
+        hr.q8_fed = hr.q8_rot = true;
+        ActQ eff{}; eff.x = decl_b(b, nm.f("moe_eff"), RAD_BF16, { ER, kFf });
+        RAD_ARCH_TRY(eff.declare_qs(b, nm, g, "moe_eff", kFf, ER, true, false, RAD_SCALE_GROUP));
+        eff.q8_fed = eff.q8_rot = true;
+        MoeQ::Wire mw{};
+        mw.x = x; mw.h = h; mw.hr = hr;
+        mw.ids   = decl_b(b, nm.f("moe.ids"),   RAD_I32, { T, kTop });
+        mw.ew    = decl_b(b, nm.f("moe.ew"),    RAD_BF16, { T, kTop });
+        mw.eoff  = decl_b(b, nm.f("moe.eoff"),  RAD_I32, { kN + 1 });
+        mw.ecnt  = decl_b(b, nm.f("moe.ecnt"),  RAD_I32, { kN }, RAD_BUF_PERSIST);
+        mw.sorted = decl_b(b, nm.f("moe.sorted"), RAD_I32, { ER });
+        mw.egu   = decl_b(b, nm.f("moe.egu"),   RAD_BF16, { ER, 2 * kFf });
+        mw.eff   = eff;
+        mw.edn   = decl_b(b, nm.f("moe.edn"),   RAD_BF16, { ER, kEmb });
+        mw.moe   = decl_b(b, nm.f("moe.out"),   RAD_BF16, { T, kEmb });
+        if (!mw.ids || !mw.ew || !mw.eoff || !mw.ecnt || !mw.sorted || !mw.egu || !mw.edn || !mw.moe)
+            return RAD_E_INVAL;
+        MoeQ::Src ms{};
+        ms.experts = "model.layers.1.experts";
+        ms.norm    = "model.layers.1.norm.weight";
+        ms.cfg.n_expert = kN; ms.cfg.n_expert_all = kN; ms.cfg.top_k = kTop;
+        ms.cfg.n_ff_exp = kFf; ms.cfg.ext_router = 1;
+        ms.cfg.expert_ids = ids;
+        ms.cfg.probed_expert = ids[0];   /* what the caller's order puts at the head */
+        MoeQ moe{};
+        RAD_ARCH_TRY(MoeQ::probe(b, nm, 1, ms, &ms.cfg));
+        return moe.declare(b, nm, g, 1, mw, ms);
+    }
+};
+}  // namespace
+
+TEST(moe_serves_a_layer_of_two_rates_under_the_order_its_caller_gave) {
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);
+    const int32_t rate_first[8] = { 0, 1, 3, 4, 6, 7, 2, 5 };   /* u4s first, the u3 pair last */
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.2.weight", tq3 }, { "blk.1.ffn_gate_up_exps.5.weight", tq3 },
+               { "blk.1.ffn_down_exps.2.weight", tq3 }, { "blk.1.ffn_down_exps.5.weight", tq3 },
+               { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig r;
+    CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, r.nm, rate_first); }), RAD_OK);
+    CHECK(noted(b, "over the order its architecture gives them"));
+    int gu = 0, dn = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        const int64_t ne = pint(&o, "n_expert");
+        CHECK(ne == 6 || ne == 2);
+        /* Each cohort serves in its own format's shape: the affine int4 codes stay four-bit
+         * against the int8 activations ("w4a8i8h", rad_block_moe_q.h's kServed8), while the
+         * trellis codes are int8-quantised at load and read as "i8a8h". */
+        CHECK_EQ(pstr(&o, "dtype"), ne == 2 ? std::string("i8a8h") : std::string("w4a8i8h"));
+        /* The labels are the caller's: a cohort's first entry is the checkpoint's expert the
+         * order puts at its head -- u4's are 0..6, the u3 pair is 2 and 5. */
+        CHECK_EQ(w0.d.dtype, (uint32_t)(ne == 2 ? RAD_U3 : RAD_I4));
+        (pstr(&o, "a_order") == "token" ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 2);
+    CHECK_EQ(dn, 2);
+    /* And the block touched no order: the router is not its own, so no weight carries a row
+     * order it added. */
+    for (const RecWeight& w : b.weights) CHECK(w.row_order.empty());
+    /* A layer at one rate under an arbitrary order is the shipped path: one GEMM a projection,
+     * names through the order, no cohort notice. */
+    const int32_t scramble[8] = { 7, 0, 6, 1, 5, 2, 4, 3 };
+    RadBuilder u;
+    u.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig ur;
+    CHECK_EQ(stderr_of_rc([&] { return ur.declare(&u, ur.nm, scramble); }), RAD_OK);
+    CHECK(!noted(u, "grouped GEMMs a projection"));
+    CHECK_EQ(count_op(u, "moe_gemm_q"), 2);
+    for (int32_t place = 0; place < 8; ++place) {
+        const std::string want = "blk.1.ffn_gate_up_exps." + std::to_string(scramble[place]) +
+                                 ".weight";
+        bool found = false;
+        for (const RecWeight& w : u.weights) found = found || w.name == want;
+        CHECK(found);   /* the label's expert is the order's, and it is named by it */
+    }
+}
+
+/* An order that leaves one rate in two runs of labels is refused: the block serves a rate over
+ * one window of the routing counts, and no slicing of the counts fixes an interleaved order. */
+TEST(moe_refuses_a_ordered_layer_that_does_not_keep_each_rate_in_one_run) {
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const int32_t interleaved[8] = { 0, 2, 1, 5, 3, 4, 6, 7 };   /* the u4 pair sits between */
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.2.weight", tq }, { "blk.1.ffn_gate_up_exps.5.weight", tq },
+               { "blk.1.ffn_down_exps.2.weight", tq }, { "blk.1.ffn_down_exps.5.weight", tq },
+               { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig r;
+    CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, r.nm, interleaved); }), RAD_E_UNSUPPORTED);
 }
 
 /* --calib-dir over an int8 trunk records two inputs a layer from the codes its GEMMs read (the

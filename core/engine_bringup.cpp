@@ -909,8 +909,8 @@ int Engine::open_weight_sidecar() {
             return RAD_E_SHAPE;
         }
         if (s.expert >= 0 || m->expert >= 0) {
-            RAD_ERR("--weight-sidecar %s: '%s' is a routed expert's weight, which the container's expert "
-                    "directory addresses at a fixed stride; a sidecar replaces only other weights", path,
+            RAD_ERR("--weight-sidecar %s: '%s' is a routed expert's weight, which belongs to the "
+                    "container's own expert directory; a sidecar replaces only other weights", path,
                     name.c_str());
             return RAD_E_INVAL;
         }
@@ -1626,12 +1626,15 @@ int Engine::declare() {
      * 26B-A4B with DFlash gained 1%; the routed Qwen3.6-35B-A3B, whose grouped GEMMs have no
      * chained form, lost 1 to 2%. So they are on only where the model's plugin measured a gain
      * (RadArchProbe::chain_pays): while its drafter decodes speculatively (RAD_CHAIN_SPEC), or
-     * with and without one (RAD_CHAIN_ALWAYS). */
+     * with and without one (RAD_CHAIN_ALWAYS), and never while its drafter decodes but otherwise
+     * yes (RAD_CHAIN_UNLESS_SPEC, where a block drafter's own passes measured slower chained). */
     {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const bool always = pb.chain_pays == RAD_CHAIN_ALWAYS;
-        const bool pays = always || (cfg_.n_spec > 0 && pb.chain_pays != RAD_CHAIN_NONE);
+        const bool pays = always
+                          || (cfg_.n_spec > 0 && pb.chain_pays == RAD_CHAIN_SPEC)
+                          || (cfg_.n_spec == 0 && pb.chain_pays == RAD_CHAIN_UNLESS_SPEC);
         /* Their packets go without the packet processor's acquire where every row that can chain
          * acquires in the kernel for all it reads (RadKernelChainFn saying 2): one row that does
          * not, from any library this engine loaded, keeps the acquire on all of them, since a
@@ -1643,11 +1646,15 @@ int Engine::declare() {
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0;
         const char* why = on     ? (always ? "the model's plugin measured a gain with them"
-                                           : "the model's plugin measured a gain with its "
-                                             "speculative drafter")
+                                           : pb.chain_pays == RAD_CHAIN_UNLESS_SPEC
+                                               ? "the model's plugin measured a gain with them, without a drafter"
+                                               : "the model's plugin measured a gain with its "
+                                                 "speculative drafter")
                           : pays ? "the device backend does not chain"
-                                 : "no drafter whose plugin measured a gain with them decodes "
-                                   "speculatively";
+                                 : pb.chain_pays == RAD_CHAIN_UNLESS_SPEC
+                                     ? "this drafter's passes measured no gain under them"
+                                     : "no drafter whose plugin measured a gain with them decodes "
+                                       "speculatively";
         RAD_INFO("chained launches: %s -- %s%s", on ? "on" : "off", why,
                  !on ? ""
                  : rad_dev_chain_unfenced() ? "; their packets take no acquire from the packet processor"
