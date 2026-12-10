@@ -1399,6 +1399,10 @@ static const RadConstraint cAttnVitH72[] = {
 static const RadConstraint cAttnDenseH80[] = {
     C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* Sequences of 32 rows or fewer stay on libgeneric's small kernel. */
+static const RadConstraint cAttnDenseH256G1[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1798,6 +1802,12 @@ ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     "head_dim 80, multi-head (no GQA), q/k/v/o at their own token pitches",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH80, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH256G1, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h384_bf16", "attn_dense", "attn",
     "one 384-wide head over every row of a segment: an image encoder's mid-block attention",
