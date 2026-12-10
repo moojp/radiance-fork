@@ -239,6 +239,36 @@ inline int gt_pad_rows(int n, int top_k) {
     return r ? n + (top_k - r) : n;
 }
 
+/* One pass's staged prefix, laid out identically in the pinned staging and on the tail card: the
+ * gathered codes, their scales, the compact expert offsets and the sorted rows, back to back. The
+ * bases move with the pass's own counts -- they are what THIS pass needs, not what the buffers could
+ * hold -- and every region starts on a sixteen-byte boundary because both ends of the one copy this
+ * exists for want it: aql_blit_copy takes its vector path only when both addresses and the byte
+ * count are multiples of 16 (core/device/aql_blit.hip, `aligned16`), and moe_gemm_q takes its own
+ * only when the activation's base is (libr2d/r2d_moe_i8.hip, `aligned16`).
+ *
+ * FOUR COPIES BECAME ONE. A rad_memcpy_async on this card is a launch on the stream and a round trip
+ * over the link: one more copy of these sizes measured ~6-9 us in isolation (12 a copy on HIP's blit
+ * path), and the tail's four came to 47 us of a mailbox's attach -- more than the three launches of
+ * the pass. One copy of the packed prefix has one round trip. `total` is what the dispatch enqueues:
+ * it ends at the sorted rows and its tail is padded to sixteen so the copy stays on the vector
+ * path. */
+struct GtPack {
+    int64_t codes = 0, scales = 0, offs = 0, sorted = 0, total = 0;
+};
+
+inline int64_t gt_pack16(int64_t at) { return (at + 15) & ~(int64_t)15; }
+
+inline GtPack gt_pack(int64_t rows, int64_t T, int64_t n_embd, int64_t nas, int64_t ne) {
+    GtPack p;
+    p.codes  = 0;
+    p.scales = gt_pack16(p.codes + rows * n_embd);
+    p.offs   = gt_pack16(p.scales + rows * nas * 4);
+    p.sorted = gt_pack16(p.offs + (ne + 1) * 4);
+    p.total  = gt_pack16(p.sorted + T * 4);
+    return p;
+}
+
 /* One mirrored expert, by the four parts' addresses in the tail card's slab. */
 struct GtSlot {
     uint64_t gu = 0, gus = 0, dn = 0, dns = 0;
@@ -385,15 +415,17 @@ struct GtState {
      * each is sized at open from the widest geometry the model declared. */
     int64_t  tmax = 0;               /* rows the buffers hold: kCtMaxSlots + top_k */
     int64_t  plane_rows = 0;         /* rows the merge's pinned plane holds at the widest pitch */
-    uint64_t act_q = 0;              /* [tmax][n_embd]  i8   the gathered activation codes */
-    uint64_t act_s = 0;              /* [tmax][n_embd/128] f32 */
+    /* The pass's staged prefix (GtPack, above): the codes, their scales, the compact offsets and
+     * the sorted rows, packed back to back on the card exactly as they are in the pinned staging, so
+     * a pass moves the whole thing in ONE copy. The bases inside it move with the pass's counts, so
+     * they are recomputed per pass and never held here. Its capacity is the staging's `tab_off`. */
+    uint64_t act   = 0;
     uint64_t egu   = 0;              /* [tmax][2*wmax] bf16  gate_up's output */
     uint64_t q_q   = 0;              /* [tmax][wmax]   i8    the gated quantiser's codes */
     uint64_t q_s   = 0;              /* [tmax][wmax/128] f32 */
     uint64_t y_out = 0;              /* [tmax][n_embd] bf16  down's output (CHECK / VERIFY mode) */
-    uint64_t aux   = 0;              /* [n_reg+1] expert offsets, then [tmax] sorted_tok */
 
-    /* Pinned host staging: the gathered activation and the offsets/sorted pair, one copy each. */
+    /* Pinned host staging: the same packed prefix, then the pointer tables (verify's room after). */
     void*    stage = nullptr;
     int64_t  stage_bytes = 0;
     uint16_t* plane = nullptr;       /* the CPU arm's plane, shared: the merge copies one buffer */

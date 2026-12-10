@@ -728,10 +728,6 @@ GtOut gt_dispatch(GtState& x) {
      * between, since its kernels are ~37 us. */
     mark(0);
     /* ---- the activation rows, gathered in packed order into the pinned staging -------------- */
-    int8_t* const sq = (int8_t*)x.stage;
-    float* const ss = (float*)(sq + (size_t)x.tmax * n_embd);
-    int32_t* const soff = (int32_t*)(ss + (size_t)x.tmax * nas);
-    int32_t* const sst = soff + (size_t)n_reg + 1;
     const CtBox* cb = x.ctbox;
     if (!cb) return gt_fail(RAD_E_STATE, "the CPU arm's mailbox vanished under the tail");
     RadStream s = x.stream;
@@ -782,6 +778,18 @@ GtOut gt_dispatch(GtState& x) {
     coff[ne_eff] = (int32_t)ng;
     const int64_t ccnt0 = (ne_eff + 1) / 2, ccnt1 = ne_eff / 2;
     (void)cbase;
+    /* The pass's staged prefix (GtPack, gputail.h): the four regions packed back to back, at the
+     * same bases in the pinned staging and on the tail card, so ONE copy moves them. The gather
+     * below writes through these pointers, so they are bound from the pass's own counts here. */
+    const GtPack pk = gt_pack(ng, T, n_embd, nas, ne_eff);
+    /* `tab_off` is the prefix's ceiling on both sides of the link (gt_open's pack_cap); the guard is
+     * what makes that a checked property rather than an arithmetic one. */
+    if (pk.total > x.tab_off)
+        return gt_fail(RAD_E_SHAPE, "the pass's packed prefix does not fit the staging");
+    int8_t* const sq = (int8_t*)x.stage + pk.codes;
+    float* const ss = (float*)((int8_t*)x.stage + pk.scales);
+    int32_t* const soff = (int32_t*)((int8_t*)x.stage + pk.offs);
+    int32_t* const sst = (int32_t*)((int8_t*)x.stage + pk.sorted);
     std::memcpy(soff, coff, sizeof(int32_t) * ((size_t)ne_eff + 1));
 
     /* The kernels. At the full expert count they were resolved at open; a compact space needs its
@@ -886,35 +894,30 @@ GtOut gt_dispatch(GtState& x) {
         sst[i] = slot;
     }
     /* The pad rows are dead: moe_i8_seg_kernel stages a row whose sorted entry is -1 as zeros and
-     * never reads its activation, so this only keeps the buffer deterministic. */
+     * never reads its activation (r2d_moe_i8.hip, `s_tok` and the group loop's `t >= 0`), so they are
+     * written here as -1 and no activation is written for them at all -- the codes region of the
+     * pack ends at `ng` rows and what follows it is the scales' own first row. */
     for (int64_t i = ng; i < T; ++i) sst[i] = -1;
-    std::memset(sq + (size_t)ng * n_embd, 0, (size_t)(T - ng) * n_embd);
 
     const int64_t cnt0 = ccnt0, cnt1 = ccnt1;
-    void* const actq = (void*)(uintptr_t)x.act_q;
-    void* const acts = (void*)(uintptr_t)x.act_s;
+    void* const actq = (void*)((int8_t*)(uintptr_t)x.act + pk.codes);
+    void* const acts = (void*)((int8_t*)(uintptr_t)x.act + pk.scales);
     void* const egu = (void*)(uintptr_t)x.egu;
     void* const qq = (void*)(uintptr_t)x.q_q;
     void* const qs = (void*)(uintptr_t)x.q_s;
-    void* const aux = (void*)(uintptr_t)x.aux;
-    void* const off_dev = aux;
-    void* const st_dev = (void*)((int32_t*)(uintptr_t)x.aux + n_reg + 1);
+    void* const off_dev = (void*)((int8_t*)(uintptr_t)x.act + pk.offs);
+    void* const st_dev = (void*)((int8_t*)(uintptr_t)x.act + pk.sorted);
     const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
 
     mark(1);   /* the host gather is over: the rows are in the pinned staging */
-    if (rad_memcpy_async(actq, sq, (int64_t)ng * n_embd, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the activation codes did not reach the tail card");
-    if (rad_memcpy_async(acts, ss, (int64_t)ng * nas * 4, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the activation scales did not reach the tail card");
-    /* Two copies, not one run: the device's sorted_tok area begins at aux + n_reg + 1 (the offsets
-     * region is sized for the FULL expert table, because the mailbox's own offsets are), while the
-     * host staging keeps sst right after the compact offsets. One memcpy of ne_eff+1+tmax ints would
-     * put the sorted rows at aux + ne_eff + 1 and leave the kernel reading the previous pass's. */
-    if (rad_memcpy_async(aux, soff, (int64_t)((size_t)ne_eff + 1) * 4, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the compact expert offsets did not reach the tail card");
-    if (rad_memcpy_async((void*)(uintptr_t)st_dev, sst, (int64_t)x.tmax * 4, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the sorted rows did not reach the tail card");
-    mark(2);   /* the copies are enqueued; the mark's sync is theirs */
+    /* ONE copy for what used to be four. The codes, their scales, the compact offsets and the sorted
+     * rows are contiguous on both sides and in the same order (GtPack), so the pass enqueues its
+     * whole prefix in one rad_memcpy_async. The four it used to enqueue did not overlap and did not
+     * pipeline: each is a launch and a round trip over the link, and the tail's four measured 47 us
+     * of a mailbox's attach -- more than the three launches of the pass itself. */
+    if (rad_memcpy_async((void*)(uintptr_t)x.act, x.stage, pk.total, s) < 0)
+        return gt_fail(RAD_E_DEVICE, "the pass's packed prefix did not reach the tail card");
+    mark(2);   /* the copy is enqueued; the mark's sync is its */
 
     /* ---- gate_up ------------------------------------------------------------------------- */
     {
@@ -1249,13 +1252,11 @@ GtState::~GtState() {
         if (p) { rad_dev_free((void*)(uintptr_t)p, kind); p = 0; }
     };
     for (auto& k : kerns) dfree(k->scratch, RAD_MEM_DEVICE);
-    dfree(act_q, RAD_MEM_DEVICE);
-    dfree(act_s, RAD_MEM_DEVICE);
+    dfree(act, RAD_MEM_DEVICE);
     dfree(egu, RAD_MEM_DEVICE);
     dfree(q_q, RAD_MEM_DEVICE);
     dfree(q_s, RAD_MEM_DEVICE);
     dfree(y_out, RAD_MEM_DEVICE);
-    dfree(aux, RAD_MEM_DEVICE);
     dfree(slab, RAD_MEM_DEVICE);
     for (GtLayer& L : layers) {
         dfree(L.gu_tab, RAD_MEM_DEVICE);
@@ -1910,12 +1911,11 @@ void Ctx::gt_open(const GtOpen& o) {
         int home;
         ~DevRestore() { if (home >= 0) rad_dev_set(home); }
     } restore{ device_ };
-    int64_t nmax = 0, wmax_all = 0, nreg_max = 0, topk_max = 1;
+    int64_t nmax = 0, wmax_all = 0, topk_max = 1;
     for (auto& [l, lp] : layers) {
         if (!lp.g.ok) continue;
         nmax = std::max(nmax, lp.g.n_embd);
         wmax_all = std::max(wmax_all, lp.g.wmax);
-        nreg_max = std::max(nreg_max, lp.g.n_reg);
         topk_max = std::max(topk_max, lp.g.top_k);
     }
     x->tmax = (int64_t)kCtMaxSlots + topk_max;
@@ -1925,28 +1925,28 @@ void Ctx::gt_open(const GtOpen& o) {
     /* The compact space is rebuilt per pass, so the four pointer tables live in the same staging
      * buffer: 4 tables x (kCtMaxNe + 2) entries, worst case every expert of the layer live. */
     const int64_t tab_stage = 4 * ((int64_t)kCtMaxNe + 2) * 8;
-    const int64_t fixed_stage = x->tmax * nmax + x->tmax * nas_all * 4 +
-                                ((int64_t)kCtMaxNe + 1) * 4 + x->tmax * 4 + tab_stage +
-                                (verify_room ? 2 * x->tmax * nmax * 2 : 0);
+    /* The staged prefix's ceiling (GtPack): the widest pass's four regions at the widest geometry,
+     * plus one sixteen-byte round a region -- the rounding each region's base takes, and the copy's
+     * own tail. The staging's tables begin here and the card's copy of it is this size, so a pass's
+     * copy can never reach either. */
+    const int64_t pack_cap = x->tmax * nmax + x->tmax * nas_all * 4 +
+                             ((int64_t)kCtMaxNe + 1) * 4 + x->tmax * 4 + 64;
+    const int64_t fixed_stage = pack_cap + tab_stage + (verify_room ? 2 * x->tmax * nmax * 2 : 0);
     {
         EngineScope plain(0, nullptr);
-        x->act_q = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nmax, align), RAD_MEM_DEVICE);
-        x->act_s = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nas_all * 4, align), RAD_MEM_DEVICE);
+        x->act   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(pack_cap, align), RAD_MEM_DEVICE);
         x->egu   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * 2 * wmax_all * 2, align), RAD_MEM_DEVICE);
         x->q_q   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * wmax_all, align), RAD_MEM_DEVICE);
         x->q_s   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nqs_all * 4, align), RAD_MEM_DEVICE);
         x->y_out = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nmax * 2, align), RAD_MEM_DEVICE);
-        x->aux   = (uint64_t)(uintptr_t)rad_dev_alloc(
-            align_up((nreg_max + 1 + x->tmax) * 4, align), RAD_MEM_DEVICE);
         x->stage_bytes = align_up(fixed_stage, (int64_t)RAD_ALIGN_UNIT);
         x->stage = rad_dev_alloc(x->stage_bytes, RAD_MEM_HOST_PINNED);
-        x->tab_off = x->tmax * nmax + x->tmax * nas_all * 4 + ((int64_t)kCtMaxNe + 1) * 4 +
-                     x->tmax * 4;
+        x->tab_off = pack_cap;
     }
     x->box = (GtBox*)rad_dev_alloc((int64_t)sizeof(GtBox), RAD_MEM_HOST_PINNED);
     x->gdone = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->gchk = (GtCheck*)rad_dev_alloc(sizeof(GtCheck), RAD_MEM_HOST_PINNED);
-    if (!x->act_q || !x->act_s || !x->egu || !x->q_q || !x->q_s || !x->y_out || !x->aux ||
+    if (!x->act || !x->egu || !x->q_q || !x->q_s || !x->y_out ||
         !x->stage || !x->box || !x->gdone || !x->gchk) {
         RAD_WARN("rank %d: gpu tail off: card %d or the host refused the tail's buffers", rank_, dev);
         return;
