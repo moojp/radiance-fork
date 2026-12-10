@@ -1173,9 +1173,12 @@ static const RadConstraint cGemmQMxfp4a8Tiled[] = { C_IN("dtype", "mxfp4a8"),
                                                     C_GE("M", 17),
                                                     C_DIV("K", 128) };
 /* libhalo's mxfp4a8 gemv pair (r3dh_gemm_mxfp4a8_gemv.hip): the decode-height rows over the
- * skinny chain. They outrank the m16/tiled pair wherever their bands overlap, as halo's
- * MXGEMV ranks above its skinny and tiled rows; the +1 is the smallest step that does it, r3d's
- * pair sharing one priority. The rows carry no layout hooks, as r3d's mxfp4 rows do not. */
+ * skinny chain. They read the relaid weight libhalo's layout hooks produce -- fragment-order
+ * codes, [K/32][N] E8M0 exponents, a per-row reference exponent -- and carry no hooks of their own
+ * (kernelcommon's prefix-branch relayout is not instantiated from r3d), so the engine hands them
+ * the container's row-major planes and their decode is garbage. Ranked below the native m16/tiled
+ * rows (which read the container's native form), the pair serves only the K % 64-not-% 128
+ * remainder no native row takes; r3d's pair shares one priority. */
 extern "C" int r3dh_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_gemm_mxfp4a8_m64_scratch(const RadArgs*);
 static const RadConstraint cGemmMxfp4A8Gemv[] = {
@@ -1188,9 +1191,10 @@ static const RadConstraint cGemmMxfp4A8GemvWide[] = {
  * r3dh_gemm_mxfp4a8_tiled.hip -- the decode entry falls through to the tiled entry past 64 rows and
  * to the tiled file's split helper past one row tile at one split, both cross-file calls). Bands
  * verbatim from halo_rows.cpp:1978/:2000. Priorities: libhalo ranks shortk (59) above gemv (58)
- * above decode (55); r3d's gemv pair sits at R3D_PRIO_GEMM_FP8 + 1 (61, batch 5), so shortk takes
- * +2 (62, preserving 59 > 58) and decode takes -1 (59, preserving 55 < 58). The -1 also puts
- * decode below wave-1's NATIVE m16/tiled mxfp4a8 rows (60), inverting libhalo's decode (55) >
+ * above decode (55); r3d's gemv pair and shortk sit at R3D_PRIO_GEMM_FP8 - 2 (58, demoted below
+ * the native rows -- they read the relaid weight form r3d cannot produce, per the gemv pair's
+ * disclosure) and decode takes -1 (59). The -1 also puts decode below wave-1's NATIVE m16/tiled
+ * mxfp4a8 rows (60), inverting libhalo's decode (55) >
  * tiled (30): libhalo's tiled row was its own low-priority catch-all, while r3d's is the r4d-
  * lineaged kernel at FP8 priority -- the native row keeps serving the M 17+ / K % 128 overlap it
  * already serves today, and the decode row serves the K % 64-not-% 128 remainder and the short-K
@@ -3727,13 +3731,13 @@ ROW_DEV_NOTUNE("gemm_mxfp4a8_gemv", "gemm_nt_q", "gemm",
     "the OCP-MXFP4 GEMM for ONE TO EIGHT rows: the weight streamed straight to registers and folded to e4m3 there, no LDS staging; WMMA when K is a multiple of 128, v_dot4 otherwise, chosen from K alone so a row's bits do not depend on M",
     "M <= 8; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, [K/32][N] E8M0 exponents and per-row reference exponent",
     "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded into the element against a per-row reference, bf16 C, fp32 accumulate",
-    R3D_PRIO_GEMM_FP8 + 1, cGemmMxfp4A8Gemv, r3dh_rad_gemm_mxfp4a8_gemv, r3dh_rad_gemm_mxfp4a8_m64_scratch, nullptr, nullptr),
+    R3D_PRIO_GEMM_FP8 - 2, cGemmMxfp4A8Gemv, r3dh_rad_gemm_mxfp4a8_gemv, r3dh_rad_gemm_mxfp4a8_m64_scratch, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("gemm_mxfp4a8_gemv_wide", "gemm_nt_q", "gemm",
     "the gemv row's WMMA form at 9 to 64 rows: up to four 16-row tiles a wave over each weight word, so the weight streams once from DRAM to registers whatever the row count; no LDS staging",
     "9 <= M <= 64; K a multiple of 128; N a multiple of 16; the skinny kernel's fragment-order weight, [K/32][N] E8M0 exponents and per-row reference exponent",
     "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded into the element against a per-row reference, bf16 C, fp32 accumulate",
-    R3D_PRIO_GEMM_FP8 + 1, cGemmMxfp4A8GemvWide, r3dh_rad_gemm_mxfp4a8_gemv, r3dh_rad_gemm_mxfp4a8_m64_scratch, nullptr, nullptr),
+    R3D_PRIO_GEMM_FP8 - 2, cGemmMxfp4A8GemvWide, r3dh_rad_gemm_mxfp4a8_gemv, r3dh_rad_gemm_mxfp4a8_m64_scratch, nullptr, nullptr),
 
 /* libhalo's MXFP4 decode pair (r3dh_gemm_mxfp4a8_decode.hip). Prose, bands and dtype text verbatim
  * from halo_rows.cpp:4056/:4066; the layout/relayout hooks are NOT ported (halo's mxfp4 layout hooks
@@ -3751,7 +3755,7 @@ ROW_DEV("gemm_mxfp4a8_decode_shortk", "gemm_nt_q", "gemm",
     "the decode row's kernel at 33 to 64 rows of a wide, short weight (N >= 8192, K <= 2560), where its split-K beats gemv_wide, whose blocks there spend more on the cross-wave reduction than on the WMMAs",
     "33 <= M <= 64; 8192 <= N <= 36864, a multiple of 16; K <= 2560, a multiple of 64; the skinny kernel's fragment-order weight, [K/32][N] E8M0 exponents and per-row reference exponent; the split partial in the op's scratch",
     "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded into the element against a per-row reference, bf16 C, fp32 accumulate",
-    R3D_PRIO_GEMM_FP8 + 2, cGemmMxfp4A8DecodeShortK, ROW(tGemmMxfp4Decode), nullptr, nullptr, nullptr, r3dh_rad_gemm_mxfp4a8_decode, r3dh_rad_gemm_mxfp4a8_decode_scratch, nullptr, nullptr, nullptr),
+    R3D_PRIO_GEMM_FP8 - 2, cGemmMxfp4A8DecodeShortK, ROW(tGemmMxfp4Decode), nullptr, nullptr, nullptr, r3dh_rad_gemm_mxfp4a8_decode, r3dh_rad_gemm_mxfp4a8_decode_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
