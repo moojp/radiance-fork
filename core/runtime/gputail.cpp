@@ -577,6 +577,16 @@ GtOut gt_fail(int code, const char* why) { return GtOut{ GtRc::Fail, code, why }
  * resident in the tail card's VRAM except the rank's activation rows, which the host gathers into
  * the pinned staging and copies once. */
 GtOut gt_dispatch(GtState& x) {
+    /* The stage clock, started before the mailbox is even read: ATTACH is part of what a mailbox
+     * costs, and it is the part that has to shrink for the rung to win (GtStats::split_us). */
+    uint64_t split_t = x.split ? rad_mono_ns() : 0;
+    auto mark = [&](int stage) {
+        if (!x.split) return;
+        rad_stream_sync(x.stream);
+        const uint64_t now = rad_mono_ns();
+        x.st.split_us[stage] += (double)(now - split_t) * 1e-3;
+        split_t = now;
+    };
     GtBox& b = *x.box;
     const int layer = b.layer;
     if (layer < 0 || layer >= kCtMaxLayers)
@@ -812,16 +822,6 @@ GtOut gt_dispatch(GtState& x) {
     for (int64_t i = ng; i < T; ++i) sst[i] = -1;
     std::memset(sq + (size_t)ng * n_embd, 0, (size_t)(T - ng) * n_embd);
 
-    /* The stage marker: with RADIANCE_GPU_TAIL_SPLIT, a stage is enqueued, drained and timed, so the
-     * figure is execution plus the drain. Off, it is a no-op and the pass stays pipelined. */
-    uint64_t split_t = x.split ? rad_mono_ns() : 0;
-    auto mark = [&](int stage) {
-        if (!x.split) return;
-        rad_stream_sync(s);
-        const uint64_t now = rad_mono_ns();
-        x.st.split_us[stage] += (double)(now - split_t) * 1e-3;
-        split_t = now;
-    };
     const int64_t cnt0 = ccnt0, cnt1 = ccnt1;
     void* const actq = (void*)(uintptr_t)x.act_q;
     void* const acts = (void*)(uintptr_t)x.act_s;
@@ -833,9 +833,9 @@ GtOut gt_dispatch(GtState& x) {
     void* const st_dev = (void*)((int32_t*)(uintptr_t)x.aux + n_reg + 1);
     const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
 
-    /* The host gather is over: the rows are in the pinned staging. Marked apart from the copies and
-     * their sync, because a pass's first ~300 us had to be attributed to one of the two. */
-    mark(0);
+    /* ATTACH is over: the mailbox is read, its row map checked, the staging pointers set. Then the
+     * gather, then the copies -- three costs that a 383 us mailbox has to be split between. */
+    mark(1);   /* the host gather is over: the rows are in the pinned staging */
     if (rad_memcpy_async(actq, sq, (int64_t)ng * n_embd, s) < 0)
         return gt_fail(RAD_E_DEVICE, "the activation codes did not reach the tail card");
     if (rad_memcpy_async(acts, ss, (int64_t)ng * nas * 4, s) < 0)
@@ -867,7 +867,7 @@ GtOut gt_dispatch(GtState& x) {
         t[8] = gt_t2(egu, RAD_BF16, T, N);
         const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 9, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the gate_up moe_gemm_q refused to launch");
-        mark(2);
+        mark(3);
     }
     /* ---- the gated quantiser ------------------------------------------------------------- */
     {
@@ -878,7 +878,7 @@ GtOut gt_dispatch(GtState& x) {
         t[3] = RadTensor{};   /* out_bf16: absent, the tail reads the codes alone */
         const int rc = gt_launch(kgq, t, 4, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the gated quantiser refused to launch");
-        mark(3);
+        mark(4);
     }
     /* ---- down ---------------------------------------------------------------------------- */
     void* const ydst = x.check ? (void*)(uintptr_t)x.y_out
@@ -952,7 +952,7 @@ GtOut gt_dispatch(GtState& x) {
         return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
     if (x.split) {
         const uint64_t now = rad_mono_ns();
-        x.st.split_us[4] += (double)(now - split_t) * 1e-3;
+        x.st.split_us[5] += (double)(now - split_t) * 1e-3;
         split_t = now;
     }
 
@@ -1045,8 +1045,10 @@ void gt_worker(GtState& x) {
         x.fails_in_row = 0;
         /* The worker has consumed the mailbox and the card has finished with it: publish, so the
          * merge may copy the rows and ct_post may claim the box again. */
+        const uint64_t p0 = rad_mono_ns();
         _mm_sfence();
         __atomic_store_n(x.gdone, seq, __ATOMIC_RELEASE);
+        if (x.split) x.st.split_us[6] += (double)(rad_mono_ns() - p0) * 1e-3;
         pub_ns = t1;
         if (t1 - x.last_log_ns > 10000000000ull) {
             x.last_log_ns = t1;
@@ -2418,14 +2420,16 @@ void Ctx::gt_close() {
                      (unsigned long long)x.st.max_T, (long long)x.tmax,
                      (unsigned long long)x.st.max_plane_row, (long long)x.plane_rows);
             if (x.split && x.st.layers)
-                RAD_INFO("rank %d: gpu tail: a pass, stage by stage (sync after each): host gather "
-                         "%.1f us, copies+sync %.1f us, gate_up %.1f us, quantiser %.1f us, "
-                         "down+sync %.1f us",
+                RAD_INFO("rank %d: gpu tail: a pass, stage by stage (sync after each): attach "
+                         "%.1f us, host gather %.1f us, copies+sync %.1f us, gate_up %.1f us, "
+                         "quantiser %.1f us, down+sync %.1f us, detach %.1f us",
                          rank_, x.st.split_us[0] / (double)x.st.layers,
                          x.st.split_us[1] / (double)x.st.layers,
                          x.st.split_us[2] / (double)x.st.layers,
                          x.st.split_us[3] / (double)x.st.layers,
-                         x.st.split_us[4] / (double)x.st.layers);
+                         x.st.split_us[4] / (double)x.st.layers,
+                         x.st.split_us[5] / (double)x.st.layers,
+                         x.st.split_us[6] / (double)x.st.layers);
             /* What the post saw: a tail that armed and was never asked is either a pool that
              * drained (the mover promoted the mirrored experts into VRAM) or this tail's gate. */
             if (x.box)

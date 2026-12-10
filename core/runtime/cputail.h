@@ -101,6 +101,12 @@ struct CtStats {
     uint32_t fallback_jobs;         /* the jobs the card recomputed at the last timeout */
     uint32_t pad;
     unsigned long long wait_ticks;  /* how long the last timed-out merge waited (wall clock) */
+    /* HOW LONG THE MERGE WAITED, summed over every mailbox (wall clock ticks). `gwait` is the wait
+     * for the TAIL card's done word -- the time by which the tail extended a layer -- `cwait` the
+     * wait for the CPU arm's, and `gwait_n` counts the mailboxes that had a tail job at all. Without
+     * these a slow layer cannot be attributed: the tail's own pass time says nothing about how much
+     * of it the rank card was blocked for. */
+    unsigned long long cwait_ticks, gwait_ticks, gwait_n;
 };
 /* Device control words: the mailbox counter, the rows the merge copies, and the merge's counts. */
 struct CtCtl {

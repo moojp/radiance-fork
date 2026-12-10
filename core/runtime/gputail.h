@@ -257,10 +257,13 @@ struct GtStats {
     uint64_t tab_rebuilds = 0;      /* passes whose compact table had to be rewritten */
     /* Where a pass's time goes, with a sync after each stage (RADIANCE_GPU_TAIL_SPLIT=1): the
      * microbenchmark on this card measured a 3.25 us launch floor, so a pass that costs
-     * milliseconds is one stage paying something the launches do not. Index: 0 the host gather, 1 the
-     * copies and their sync, 2 gate_up, 3 the quantiser, 4 down, 5 the closing sync -- 0 and 1 apart
-     * because a pass's first 300 us were in one of them and the copies of two rows cannot be it. */
-    double   split_us[6] = { 0, 0, 0, 0, 0, 0 };
+     * milliseconds is one stage paying something the launches do not. Index: 0 ATTACH (the mailbox
+     * read, the row map's checks and the staging pointers -- the protocol's own cost), 1 the host
+     * gather, 2 the copies and their sync, 3 gate_up, 4 the quantiser, 5 down and its sync, 6
+     * DETACH (the publish, measured in the worker). 0 and 6 are the fixed part the ladder is
+     * priced on: a mailbox must fit inside one layer (~150 us here) to be free, so every
+     * microsecond of attach/detach is a microsecond the rung loses. */
+    double   split_us[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     uint64_t max_T = 0;             /* the widest padded row count seen */
     uint64_t max_plane_row = 0;     /* the highest plane row the down GEMM stored into */
     uint64_t check_rows = 0;        /* rows the tail served while CHECK mode was on */

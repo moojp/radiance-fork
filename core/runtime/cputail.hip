@@ -348,13 +348,28 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
                 if (t1 - t0 > limit) { ok = 0; break; }
                 __builtin_amdgcn_s_sleep(8);
             }
-            if (ok && gdone) {
+            __hip_atomic_fetch_add(&host_st->cwait_ticks, (unsigned long long)(t1 - t0),
+                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            /* THE GUARD: a layer with no tail jobs must not enter a wait at all. `gdone` is a
+             * publish-per-mailbox word, so waiting on it for a mailbox the tail card was never
+             * handed spins until the watchdog: the word only advances when the worker serves a
+             * mailbox, and with `n_glist == 0` there is nothing for it to serve. Every layer-pass
+             * then pays a wait for work that does not exist -- a per-layer constant that has
+             * nothing to do with the tail's own cost. */
+            if (ok && gdone && ctl->n_glist > 0) {
                 which = 1;
+                const uint64_t g0 = wall_clock64();
+                uint64_t g1 = g0;
                 while (__hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
-                    t1 = wall_clock64();
-                    if (t1 - t0 > limit) { ok = 0; break; }
+                    g1 = wall_clock64();
+                    if (g1 - t0 > limit) { ok = 0; break; }
                     __builtin_amdgcn_s_sleep(8);
                 }
+                __hip_atomic_fetch_add(&host_st->gwait_ticks, (unsigned long long)(g1 - g0),
+                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_fetch_add(&host_st->gwait_n, 1ull, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                t1 = g1;
             }
             if (ok) {
                 __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

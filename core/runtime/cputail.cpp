@@ -781,6 +781,27 @@ void Ctx::ct_close() {
                  (unsigned long long)x.n_layers, (double)x.n_jobs_tot / (double)x.n_layers,
                  x.busy_us / (double)x.n_layers, (unsigned long long)x.hst->timeouts,
                  (unsigned long long)x.hst->checked_rows, rel, x.hst->max_abs);
+        /* What the MERGE waited, which is what the ladder actually costs: the tail's own pass time
+         * says nothing about how long the rank card was blocked on it. `gwait_n` counts the
+         * mailboxes that had a tail job at all, so the first figure is per tailed mailbox and the
+         * second is per layer of the run. */
+        const double k = 1.0 / ((double)x.wall_khz * 1e3);
+        RAD_INFO("rank %d: the merge waited %.1f us a tailed mailbox (%llu of %llu mailboxes) and "
+                 "%.1f us a layer all told; the CPU arm's done word %.1f us a layer",
+                 x.rank,
+                 x.hst->gwait_n ? (double)x.hst->gwait_ticks * k / (double)x.hst->gwait_n : 0.0,
+                 (unsigned long long)x.hst->gwait_n, (unsigned long long)x.n_layers,
+                 (double)x.hst->gwait_ticks * k / (double)x.n_layers,
+                 (double)x.hst->cwait_ticks * k / (double)x.n_layers);
+    } else {
+        /* Armed and never asked: the block calls the tail only for the form ct_bind accepts, and a
+         * model with none of it (every routed expert a trellis/IQR codebook, bf16, or anything but
+         * plain int8 rotated) never posts. Said at close so "RADIANCE_CPU_TAIL=1 changed nothing"
+         * has a reason in the log instead of being read as a measurement. */
+        RAD_INFO("rank %d: cpu tail: armed but never engaged: no routed layer of this model was "
+                 "the form it serves (plain int8 rotated experts, i8 codes at group 128 with bf16 "
+                 "1x128 scales, two parity classes) -- see docs/CPU-TAIL.md",
+                 x.rank);
     }
     ct_group_dead_release(x.group_key, x.group_dead);
     ct_free(x);
