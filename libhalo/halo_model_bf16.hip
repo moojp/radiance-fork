@@ -399,6 +399,122 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
     }
 }
 
+// The column form at an n_embd that is not a multiple of 2048, such as Gemma 4's 2816 (libr4d's
+// logits_gemm_cols_k_kernel, r4d_model_bf16.hip, with libhalo's butterfly). There a thread of
+// logits_gemm_kernel holds KLO + 1 chunks while 32q + l < QB * 32, else KLO (KLO = K / 2048,
+// QB = (K % 2048) / 256): at 2816 waves 0-2 of its block sum two chunks and waves 3-7 one.
+//
+// BYTE-IDENTICAL to logits_gemm_kernel, as logits_gemm_cols_kernel is: lane l runs thread 32q + l
+// in turn for q = 0..7, with that thread's own chunk count, so every (row, column) keeps the block
+// kernel's order -- each chunk an eight-term sum from 0, the thread's chunks added from 0 in k
+// order, the lane butterfly per q, the wave sums added from 0 in q order. A q step works XH
+// columns by RH rows at a time; which (row, column) pair is visited first changes nothing in any
+// pair's sum.
+constexpr uint32_t kLgSpan = kThreads * kLgVec;   // 2048: the k stride of one thread's chunks
+
+template <uint32_t KI, uint32_t K, uint32_t C, uint32_t R, uint32_t XH, uint32_t RH>
+__device__ __forceinline__ void logits_cols_q(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, uint32_t q, uint32_t lane,
+    uint32_t j0, uint32_t N, uint32_t r0, uint32_t nr, uint32_t a_ld, float (&v)[C][R]) {
+    constexpr uint32_t V = KI * kLgVec;
+    const uint32_t k0 = (q * kWave + lane) * kLgVec;
+#pragma unroll
+    for (uint32_t xb = 0; xb < C; xb += XH) {
+        uint4 wv[XH][KI];
+#pragma unroll
+        for (uint32_t x = 0; x < XH; ++x) {
+            const uint16_t* wr = w + (size_t)(j0 + xb + x < N ? j0 + xb + x : N - 1) * K + k0;
+#pragma unroll
+            for (uint32_t t = 0; t < KI; ++t) wv[x][t] = *(const uint4*)(wr + t * kLgSpan);
+        }
+        float wf[XH][V];
+#pragma unroll
+        for (uint32_t x = 0; x < XH; ++x)
+#pragma unroll
+            for (uint32_t t = 0; t < KI; ++t) {
+                const uint32_t ww[4] = { wv[x][t].x, wv[x][t].y, wv[x][t].z, wv[x][t].w };
+#pragma unroll
+                for (uint32_t p = 0; p < kLgVec; ++p)
+                    wf[x][t * kLgVec + p] = bf16_to_f32((uint16_t)(ww[p / 2] >> (16 * (p & 1))));
+            }
+#pragma unroll
+        for (uint32_t rb = 0; rb < R; rb += RH) {
+            if (rb >= nr) break;
+            uint4 av[RH][KI];
+#pragma unroll
+            for (uint32_t i = 0; i < RH; ++i) {
+                if (rb + i >= nr) break;
+                const uint16_t* ar = a + (size_t)(r0 + rb + i) * a_ld + k0;
+#pragma unroll
+                for (uint32_t t = 0; t < KI; ++t) av[i][t] = *(const uint4*)(ar + t * kLgSpan);
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < RH; ++i) {
+                if (rb + i >= nr) break;
+                float af[V];
+#pragma unroll
+                for (uint32_t t = 0; t < KI; ++t) {
+                    const uint32_t aw[4] = { av[i][t].x, av[i][t].y, av[i][t].z, av[i][t].w };
+#pragma unroll
+                    for (uint32_t p = 0; p < kLgVec; ++p)
+                        af[t * kLgVec + p] = bf16_to_f32((uint16_t)(aw[p / 2] >> (16 * (p & 1))));
+                }
+#pragma unroll
+                for (uint32_t x = 0; x < XH; ++x) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (uint32_t t = 0; t < KI; ++t) {
+                        float s = 0.0f;
+#pragma unroll
+                        for (uint32_t p = 0; p < kLgVec; ++p)
+                            s += af[t * kLgVec + p] * wf[x][t * kLgVec + p];
+                        acc += s;
+                    }
+                    v[xb + x][rb + i] += halo_wave_sum(acc);
+                }
+            }
+        }
+    }
+}
+
+// C columns a wave, R rows a pass over the weight (R <= 32: lane i writes row i); the steps whose
+// threads hold KLO + 1 chunks work XH_HI columns x RH_HI rows at a time, the others XH_LO x RH_LO.
+template <uint32_t K, uint32_t C, uint32_t R, uint32_t XH_HI, uint32_t RH_HI, uint32_t XH_LO,
+          uint32_t RH_LO>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_k_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    static_assert(K % (kWave * kLgVec) == 0, "a wave's 32 lanes must hold the same chunk count");
+    static_assert(C % XH_HI == 0 && C % XH_LO == 0 && R % RH_HI == 0 && R % RH_LO == 0 && R <= kWave,
+                  "a step's columns and rows must divide the wave's");
+    constexpr uint32_t KLO = K / kLgSpan, QB = (K % kLgSpan) / (kWave * kLgVec);
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
+    if (j0 >= N) return;
+    for (uint32_t r0 = 0; r0 < M; r0 += R) {
+        const uint32_t nr = (M - r0) < R ? (M - r0) : R;
+        float v[C][R];
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x)
+#pragma unroll
+            for (uint32_t i = 0; i < R; ++i) v[x][i] = 0.0f;
+#pragma unroll 1
+        for (uint32_t q = 0; q < QB; ++q)
+            logits_cols_q<KLO + 1, K, C, R, XH_HI, RH_HI>(a, w, q, lane, j0, N, r0, nr, a_ld, v);
+#pragma unroll 1
+        for (uint32_t q = QB; q < kWaves; ++q)
+            logits_cols_q<KLO, K, C, R, XH_LO, RH_LO>(a, w, q, lane, j0, N, r0, nr, a_ld, v);
+#pragma unroll
+        for (uint32_t x = 0; x < C; ++x) {
+            float out = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0; i < R; ++i)
+                if (i == lane) out = v[x][i];
+            if (lane < nr && j0 + x < N) c[(size_t)(r0 + lane) * c_ld + j0 + x] = out;
+        }
+    }
+}
+
 }  // namespace
 
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
@@ -417,18 +533,35 @@ extern "C" int halo_logits_gemm_bf16(long a, long w, long c, int M, int K, int N
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-// The column form; n_embd must be 4096 and an activation row whole 16 bytes.
+// The column form; n_embd must be 4096 or 2816 and an activation row whole 16 bytes.
 extern "C" int halo_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld,
                                          int c_ld, long stream) {
     if (!a || !w || !c) return -1;
     if (M <= 0 || N <= 0) return -2;
     if (!a_ld) a_ld = K;
     if (!c_ld) c_ld = N;
-    if (K != (int)(kLgKi * kThreads * kLgVec) || a_ld % (int)kLgVec) return -3;
+    if (a_ld % (int)kLgVec) return -3;
     const uint32_t per = kWaves * kLgCols;
-    hipLaunchKernelGGL(logits_gemm_cols_kernel, dim3(((uint32_t)N + per - 1) / per), dim3(kThreads),
-                       0, (hipStream_t)stream, (const uint16_t*)a, (const uint16_t*)w, (float*)c,
-                       (uint32_t)M, (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+    const dim3 grid(((uint32_t)N + per - 1) / per);
+    const hipStream_t st = (hipStream_t)stream;
+    const uint16_t* ap = (const uint16_t*)a;
+    const uint16_t* wp = (const uint16_t*)w;
+    float* cp = (float*)c;
+    if (K == (int)(kLgKi * kThreads * kLgVec)) {
+        hipLaunchKernelGGL(logits_gemm_cols_kernel, grid, dim3(kThreads), 0, st, ap, wp, cp,
+                           (uint32_t)M, (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == 2816) {
+        // Two columns a wave and sixteen rows a pass, so a verify step's rows (M <= 16) read the
+        // weight once; four columns by eight rows reads it twice past eight rows (the second
+        // pass misses the cache).
+        constexpr uint32_t C = 2;
+        hipLaunchKernelGGL((logits_gemm_cols_k_kernel<2816, C, 16, 2, 8, 2, 8>),
+                           dim3(((uint32_t)N + kWaves * C - 1) / (kWaves * C)), dim3(kThreads), 0,
+                           st, ap, wp, cp, (uint32_t)M, (uint32_t)N, (uint32_t)a_ld,
+                           (uint32_t)c_ld);
+    } else {
+        return -3;
+    }
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -627,7 +760,7 @@ extern "C" int halo_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!halo_contig(w)) return HALO_NO(RAD_E_STRIDE);
     const long long n_vocab = halo_geti_or(a, "n_vocab", halo_dim(w, 0));
     const long long n_embd  = halo_geti_or(a, "n_embd", halo_dim(w, 1));
-    if (n_vocab <= 0 || n_embd != 4096) return HALO_NO(RAD_E_SHAPE);
+    if (n_vocab <= 0 || (n_embd != 4096 && n_embd != 2816)) return HALO_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return HALO_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;
