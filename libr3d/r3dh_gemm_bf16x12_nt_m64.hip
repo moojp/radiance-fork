@@ -37,7 +37,7 @@
 // at the same WV, SK and MB. One constraint more: K % (SK * 32) == 0, so a split holds whole blocks.
 //
 // The prefill row, gemm_bf16x12_nt_tiled, rebuilds the weight in its scratch as the [N][K] bf16
-// matrix and runs r3dh_gemm_bf16_nt_tiled over it, at the split this file's rows take. So its C is
+// matrix and runs halo_gemm_bf16_nt_tiled over it, at the split this file's rows take. So its C is
 // gemm_nt_bf16_tiled_halo's over the decoded weight at that split, and gemm_bf16x12_nt_m64's at
 // any K.
 #include "r3dh.h"
@@ -52,10 +52,11 @@
 #define WAVE32 32
 #define R3DH_X12_MAX_M 65536
 
-// The tiled row's fall-through helpers (r3dh_gemm_bf16_nt_tiled.hip; no plugin header to include).
-int r3dh_gemm_bf16_nt_tiled_arm(int M, int N);
-int r3dh_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
-                            long stream);
+// The tiled row's fall-through helpers live in libhalo now (halo_gemm_bf16_nt_tiled.hip, declared
+// C-linkage in halo.h), compiled into libr3d directly; the extern "C" spellings match.
+extern "C" int halo_gemm_bf16_nt_tiled_arm(int M, int N);
+extern "C" int halo_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
+                                       long stream);
 
 // Global-address-space pointers, as r3dh_gemm_bf16_nt_m64.hip holds them (a generic pointer makes
 // the loads flat_load, which on RDNA also increments dscnt). The 16-byte element is a clang vector,
@@ -426,13 +427,13 @@ extern "C" int r3dh_rad_gemm_bf16x12_tiled(const RadArgs* a, RadStream s) {
   rc = cfg_for(a, g.K, g.M, R3DH_X12_BLOCK, BR_FLAT, &c, (g.N + 15) / 16);
   if (rc != RAD_OK) return rc;
   int tile = (int)r3dh_geti_or(a, "tile", 0);
-  if (tile == 0) tile = r3dh_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
+  if (tile == 0) tile = halo_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
   if (tile != 1 && tile != 2) return R3DH_NO(RAD_E_SHAPE);
   const R3dhX12Regions rg = r3dh_x12_regions(g.N, g.K, 0);
   const long w = r3dh_addr(g.b), wb = (long)(uintptr_t)a->scratch, st = (long)(uintptr_t)s;
   if (x12_unpack(w + rg.sm, w + rg.d, w + rg.e, w + rg.esc, wb, g.N * (g.K / R3DH_X12_BLOCK), st))
     return R3DH_NO(RAD_E_DEVICE);
-  const int e = r3dh_gemm_bf16_nt_tiled(r3dh_addr(g.a), wb, r3dh_addr(g.y), (int)g.M, (int)g.K,
+  const int e = halo_gemm_bf16_nt_tiled(r3dh_addr(g.a), wb, r3dh_addr(g.y), (int)g.M, (int)g.K,
                                         (int)g.N, c.sk, tile, st);
   return e == 0 ? RAD_OK : R3DH_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }
