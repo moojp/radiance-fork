@@ -201,7 +201,11 @@ TEST(flashvsr_declarations_use_the_real_kernel_vocabulary) {
 /* ================================================================== parity with the release
  * The plugin's passes for one window, run on libref over the release's weights, against the
  * upstream reference's trace of the same window (tests/data/flashvsr/reference.py on the research
- * branch): the LQ grids, the patched input, every block, the latent, and the decoded frames.
+ * branch): the LQ grids, the patched input, each block, the latent and the decoded frames.
+ *
+ * Each block and the decoder start from the reference's own input. Run freely, a drift of 2% by
+ * block 20, the size upstream shows between two of its attention backends, flips a near-tied
+ * window selection (block 21 here, block 25 between upstream's backends) and the rest follows it.
  *
  *   RAD_TEST_FLASHVSR          the release: dit.safetensors, lq_proj_in.safetensors, TCDecoder.ckpt
  *   RAD_TEST_FLASHVSR_FIXTURE  input.rgb (9 x 128 x 128 RGB24), noise.bf16 (c, t, y, x), prompt.bf16
@@ -490,10 +494,15 @@ TEST(flashvsr_one_window_matches_the_reference_on_libref) {
     batch.gen = RAD_GEN_PASS_VSTEP;
     const fvsr::Size s = fvsr::size_of(kSideFx, kSideFx, false);
     const fvsr::Tables t = fvsr::tables_of(s);
+    /* Window order's token n is raster token perm[n]. */
     std::vector<int32_t> perm(m.host + t.perm, m.host + t.perm + kTok);
+    auto trace = [&](const std::string& file) {
+        std::vector<uint8_t> v = slurp(fx + "/" + file);
+        need(v.size() == (size_t)(kTok * kD * 2), file);
+        return v;
+    };
     auto against_raster = [&](const char* what, const std::string& file) {
-        const std::vector<uint8_t> want = slurp(fx + "/" + file);
-        need(want.size() == (size_t)(kTok * kD * 2), file);
+        const std::vector<uint8_t> want = trace(file);
         const uint8_t* got = x.at(m.b_x);
         const Diff d = diff(kTok * kD, [&](int64_t i) { return bf(got, (i / kD) * kD + i % kD); },
                             [&](int64_t i) { return bf(want.data(), perm[(size_t)(i / kD)] * kD + i % kD); });
@@ -505,12 +514,16 @@ TEST(flashvsr_one_window_matches_the_reference_on_libref) {
     auto den = record(f, batch);
     x.run(*den, [&](const RecIssue& is) {
         if (is.op == m.op_order) CHECK(against_raster("conditioned", "conditioned.bf16").rel < 0.005);
+        if (layer < fvsr::kLayers && is.op == m.layer[layer].op_mod) {
+            const std::vector<uint8_t> in = trace(layer ? "blocks." + std::to_string(layer - 1) + ".bf16"
+                                                        : std::string("conditioned.bf16"));
+            for (int64_t n = 0; n < kTok; ++n)
+                std::memcpy(x.at(m.b_x) + 2 * n * kD, in.data() + 2 * perm[(size_t)n] * kD, 2 * kD);
+        }
         if (layer < fvsr::kLayers && is.op == m.layer[layer].op_g2) {
-            char name[32];
-            std::snprintf(name, sizeof name, "blocks.%d", layer);
-            last = against_raster(name, std::string(name) + ".bf16");
-            /* Rounding drift alone through block 20; from 21 the window selection parts. */
-            if (layer <= 20) CHECK(last.rel < 0.03);
+            const std::string name = "blocks." + std::to_string(layer);
+            last = against_raster(name.c_str(), name + ".bf16");
+            CHECK(last.rel < 0.005);
             ++layer;
         }
     });
@@ -525,7 +538,11 @@ TEST(flashvsr_one_window_matches_the_reference_on_libref) {
     const Diff dl = diff(16 * 1024, [&](int64_t i) { return bf((const uint8_t*)lat, (i % 1024) * 16 + i / 1024); },
                          [&](int64_t i) { return bf(want_lat.data(), i); });
     report("latent", dl);
+    CHECK(dl.rel < 0.02);
 
+    /* The reference's latent, (c, t, y, x), into the decoder. */
+    for (int64_t c = 0; c < 16; ++c)
+        for (int64_t r = 0; r < 4 * 16 * 16; ++r) std::memcpy(&lat[r * 16 + c], &want_lat[(size_t)(2 * (c * 1024 + r))], 2);
     batch.gen = RAD_GEN_PASS_VDECODE;
     x.run(*record(f, batch), [](const RecIssue&) {});
     /* Output frame j is clip frame j - 3. */
@@ -534,9 +551,7 @@ TEST(flashvsr_one_window_matches_the_reference_on_libref) {
     const Diff dr = diff(kClip * kPx * 3, [&](int64_t i) { return (double)got_rgb[i]; },
                          [&](int64_t i) { return (double)want_rgb[(size_t)i]; });
     report("frames", dr);
-    CHECK(last.rel < 0.25);
-    CHECK(dl.rel < 0.25);
-    CHECK(dr.mae < 12.0);
+    CHECK(dr.mae < 1.0);
 }
 
 RAD_TEST_MAIN()
