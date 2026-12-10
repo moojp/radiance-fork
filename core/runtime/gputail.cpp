@@ -833,9 +833,12 @@ GtOut gt_dispatch(GtState& x) {
     void* const st_dev = (void*)((int32_t*)(uintptr_t)x.aux + n_reg + 1);
     const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
 
-    /* ATTACH is over: the mailbox is read, its row map checked, the staging pointers set. Then the
-     * gather, then the copies -- three costs that a 383 us mailbox has to be split between. */
-    mark(1);   /* the host gather is over: the rows are in the pinned staging */
+    /* ATTACH and the host gather are over: the mailbox is read, its row map checked, the staging
+     * pointers set and the rows gathered. Then the copies, then the launches. The first run summed
+     * this interval and the copies' into one slot (a mark index collision) and measured them
+     * together at 576 us of a 943 us pass: the cost is here, before the first launch, not at
+     * either end of the handshake. */
+    mark(0);
     if (rad_memcpy_async(actq, sq, (int64_t)ng * n_embd, s) < 0)
         return gt_fail(RAD_E_DEVICE, "the activation codes did not reach the tail card");
     if (rad_memcpy_async(acts, ss, (int64_t)ng * nas * 4, s) < 0)
@@ -848,7 +851,7 @@ GtOut gt_dispatch(GtState& x) {
         return gt_fail(RAD_E_DEVICE, "the compact expert offsets did not reach the tail card");
     if (rad_memcpy_async((void*)(uintptr_t)st_dev, sst, (int64_t)x.tmax * 4, s) < 0)
         return gt_fail(RAD_E_DEVICE, "the sorted rows did not reach the tail card");
-    mark(1);
+    mark(2);   /* the copies are enqueued; the mark's sync is theirs */
 
     /* ---- gate_up ------------------------------------------------------------------------- */
     {
