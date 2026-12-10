@@ -32,7 +32,8 @@
  * streaming request (`"stream": true`) is answered at once with an event stream that carries an
  * SSE comment every keepalive interval while it waits, so proxies and clients keep the connection;
  * the model's own stream follows on the same connection (§8.2), and a refusal comes as the error
- * event that stream would end in.
+ * event that stream would end in. A stream that waits inside its model (queued, or in line for an
+ * adapter slot) gets a comment each interval it sends nothing, too.
  *
  * The Front answers itself for the routes that describe the whole process: /v1/models (every model
  * and alias, with its state), /health, /metrics (every loaded model's series, each family once,

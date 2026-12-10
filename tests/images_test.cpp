@@ -648,6 +648,46 @@ TEST(an_admitted_image_waits_for_the_previous_adapter_slot) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+/* A streamed request in line for an adapter slot waits inside its event stream, which carries the
+ * Front's keepalive comment until the slot frees and the picture follows. */
+TEST(a_streamed_image_waits_for_its_adapter_slot_with_keepalives) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    FakeImageGen image;
+    std::atomic<int> attempts{0};
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.model_id = "image";
+        o.gen_lora_acquire = [&](const auto&, int32_t* slot, std::shared_ptr<void>* hold,
+                                 std::string*, std::string*) {
+            if (++attempts < 3) return RAD_E_FULL;
+            *slot = 0;
+            *hold = std::make_shared<int>(0);
+            return RAD_OK;
+        };
+    }});
+    Front front(TransportOptions{}, /*keepalive_ms=*/20);
+    front.add("image", {}, 5000, false);
+    front.attach("image", {}, f.srv.get());
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/images/generations";
+        q.body = R"({"model":"image","prompt":"a cup","size":"64x64","loras":["busy"],"stream":true})";
+        HttpResponse r = front.forward(std::move(q));
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(attempts.load(), 1);
+        const std::string body = drain(r);
+        CHECK(body.starts_with(": waiting\n\n"));
+        const std::vector<json> ev = sse_events(body);
+        REQUIRE(!ev.empty());
+        CHECK_EQ(ev.back().value("type", ""), std::string("image_generation.completed"));
+        CHECK_EQ(attempts.load(), 3);
+    }
+    front.detach("image", 1000);
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
 TEST(disconnecting_the_head_image_waiter_releases_its_turn_and_admission) {
     if (!mm::decoder_available()) SKIP("image codec unavailable");
     FakeImageGen image;

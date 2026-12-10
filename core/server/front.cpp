@@ -67,6 +67,24 @@ std::string stream_refusal(const std::string& path, const std::string& body) {
     return sse_named_event(type, json{ { "type", type }, { "error", std::move(e["error"]) } });
 }
 
+/* A stream that has sent nothing for `ms` (its request queued, or in line for an adapter slot)
+ * sends an SSE comment, as a load wait does. */
+void keep_alive(HttpResponse& r, int64_t ms) {
+    if (!r.streaming()) return;
+    r.next = [next = std::move(r.next), ms,
+              last = std::chrono::steady_clock::now()](std::string& chunk) mutable {
+        const bool more = next(chunk);
+        const auto now = std::chrono::steady_clock::now();
+        if (!chunk.empty()) {
+            last = now;
+        } else if (more && now - last >= std::chrono::milliseconds(ms)) {
+            chunk = ": waiting\n\n";
+            last = now;
+        }
+        return more;
+    };
+}
+
 /* `r` holds `lease` until the transport has finished with it (on_close), so the model's server
  * outlives the response and its stream. */
 void hold_until_close(HttpResponse& r, std::shared_ptr<void> lease) {
@@ -1134,13 +1152,15 @@ HttpResponse Front::forward(HttpRequest q) {
         if (!precheck_route(q, cvec_names, &err)) return HttpResponse::json_body(err.status, err.dump());
     }
     /* A streaming request for a model that is not open gets its event stream at once. */
-    if (keepalive_ms_ > 0 && wants_stream(q) && !open) return forward_waiting(std::move(q), model);
+    const bool stream = keepalive_ms_ > 0 && wants_stream(q);
+    if (stream && !open) return forward_waiting(std::move(q), model);
     bool via_virtual = false;
     const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
                         &via_virtual, q.closed);
     if (g != Got::Leased) return refusal;
     serve_as(&q, model, e->name, via_virtual);
     HttpResponse r = e->server->router().dispatch(std::move(q));
+    if (stream) keep_alive(r, keepalive_ms_);
     hold_until_close(r, l);
     return r;
 }
@@ -1195,6 +1215,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model) {
             w->done = true;
             return true;
         }
+        keep_alive(w->inner, keepalive_ms_);
         w->relaying = true;
         return true;
     };
