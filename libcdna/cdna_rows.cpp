@@ -174,6 +174,10 @@ static const RadConstraint cGemmQW4a8i8[] = {
     C_IN("dtype", "w4a8i8_asym"), C_EQ("group", 128),
     C_GE("M", 1), C_DIV("K", 128), C_GE("N", 1)
 };
+static const RadConstraint cGemmQW4a8[] = {
+    C_IN("dtype", "w4a8"), C_EQ("group", 128),
+    C_GE("M", 1), C_DIV("K", 128), C_GE("N", 1)
+};
 static const RadConstraint cGemmQW2a8[] = {
     C_IN("dtype", "w2a8"), C_EQ("group", 128),
     C_GE("M", 1), C_DIV("K", 128), C_GE("N", 1)
@@ -647,6 +651,17 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_gemm_nt_q_w4a16_m64, nullptr,
       cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
       cdna_unrelayout_gemm_nt_q_w4 },
+
+    { "gemm_nt_q_w4a8_tiled", "gemm_nt_q", "gemm",
+      "CDNA1 w4a8: signed 4-bit weight against quant_act_i8's codes (step order, a scale a row); "
+      "a GEMV at M = 1, a K-split 16-row MFMA 16x16x16i8 stream to M 64 (256 at narrow N), 128x128 tiles above",
+      "M >= 1, group 128, K a multiple of 128",
+      "i8 a with f32 a_scale [M, 1], i4 b, f16 b_scale (laid out as szj, zero 8), bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_TILED,
+      ROW(cGemmQW4a8), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_w4a8, nullptr,
+      cdna_layout_gemm_nt_q_w4s, cdna_relayout_gemm_nt_q_w4s, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4s },
 
     { "gemm_nt_q_w4a8i8_tiled", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 64x64 tiled GEMM for asymmetric 4-bit weight against per-group i8 activation",

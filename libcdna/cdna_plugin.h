@@ -122,6 +122,7 @@ int cdna_rad_gemm_nt_q_i8a8_m16   (const RadArgs*, RadStream);
 int cdna_rad_gemm_nt_q_i8a8_tiled (const RadArgs*, RadStream);
 int cdna_rad_gemm_nt_q_w4a16_m64  (const RadArgs*, RadStream);
 int cdna_rad_gemm_nt_q_w4a8i8     (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_w4a8       (const RadArgs*, RadStream);
 int cdna_rad_gemm_nt_q_w2a8       (const RadArgs*, RadStream);
 int cdna_rad_gemm_nt_q_mxfp4a8   (const RadArgs*, RadStream);
 int cdna_layout_gemm_nt_q_mxfp4  (const RadParam*, int, int, const RadEncoding*, const int*,
@@ -138,6 +139,12 @@ int cdna_layout_gemm_nt_q_w4            (const RadParam*, int, int, const RadEnc
 int cdna_relayout_gemm_nt_q_w4          (const RadParam*, int, int, const RadEncoding*, const int*,
                                          const RadTensor*, int, void*, int64_t);
 int cdna_unrelayout_gemm_nt_q_w4        (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const void*, int64_t, const RadTensor*, int);
+int cdna_layout_gemm_nt_q_w4s           (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
+int cdna_relayout_gemm_nt_q_w4s         (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_gemm_nt_q_w4s       (const RadParam*, int, int, const RadEncoding*, const int*,
                                          const void*, int64_t, const RadTensor*, int);
 
 /* cdna_vae2d.hip */
