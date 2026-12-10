@@ -138,6 +138,10 @@
  *   A10 the tail's own semantics -- `parts` stacked gate_up rows, the parity classes, the expert's
  *       four parts in gu/gus/dn/dns order -- are the caller's, and this module only sizes and fills
  *       them. `gt_convert_expert_layout` takes `parts` rather than assuming 2.
+ *   A11 nothing in either decode is an `a * b + c`, so no compiler can contract one: the bits do not
+ *       depend on -ffp-contract, which matters because the tree's C++ build leaves it at GCC's
+ *       default `fast` while the harness's documented line turns it off. Verified, not assumed:
+ *       both builds produce the same bytes and the same numbers.
  *
  * ---- the measured cost ------------------------------------------------------------------------
  *
