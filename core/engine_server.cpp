@@ -1040,6 +1040,7 @@ int Engine::run_server() {
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
         in.pad_token = gd.pad_token;
+        in.max_text_tokens = gd.max_text_tokens;
         in.aux_tokens = gd.aux_tokens != 0;
         in.aux_max_tokens = gd.aux_max_tokens;
         if (in.aux_tokens) {

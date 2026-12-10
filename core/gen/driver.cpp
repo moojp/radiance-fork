@@ -230,6 +230,12 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                         (int64_t)r->outfill.x + r->outfill.w > r->width ||
                         (int64_t)r->outfill.y + r->outfill.h > r->height))
         return no("the outfill reference does not fit its destination");
+    /* The reference's tokenizer truncates a long prompt; every limit below reads what is left. */
+    if (decl_.max_text_tokens > 0)
+        for (Branch* b : { &r->pos, &r->neg }) {
+            const size_t most = (size_t)std::max(b->n_drop, 0) + (size_t)decl_.max_text_tokens;
+            if (b->tokens.size() > most) b->tokens.resize(most);
+        }
     int64_t ref_tok_sum = 0;
     int64_t px = 0;
     const int64_t max_ref_tok = ref_tokens_max(d);
@@ -334,11 +340,19 @@ int Driver::admit_locked() {
             int64_t step_rows = 0;
             for (int b = 0; b < j.n_branch; ++b) {
                 std::string why;
+                const JointLayoutOpts jopt{
+                    .pad_multiple = decl_.pad_multiple,
+                    .hw_scale     = decl_.rope_hw_scale,
+                    .text_l       = decl_.rope_text_l != 0,
+                    .grounded     = grounded_joint_,
+                    .target_h     = j.h_lat,
+                    .target_w     = j.w_lat,
+                    .outfill      = r.outfill,
+                    .rope_scheme  = decl_.rope_scheme,
+                    .ref_t_stride = decl_.rope_ref_t_stride,
+                };
                 const int s = joint()
-                    ? build_joint_layout(b ? r.neg : r.pos, decl_.pad_multiple,
-                                         decl_.rope_hw_scale, decl_.rope_text_l != 0, j.ref_hw,
-                                         &j.cond[b].lay, &why, grounded_joint_, j.h_lat, j.w_lat,
-                                         r.outfill, decl_.rope_scheme)
+                    ? build_joint_layout(b ? r.neg : r.pos, jopt, j.ref_hw, &j.cond[b].lay, &why)
                     : build_layout(b ? r.neg : r.pos, decl_.slot_rows, j.ref_hw, &j.cond[b].lay,
                                    &why);
                 if (s < 0) { fail_locked(j, s, why); break; }
@@ -415,6 +429,7 @@ int Driver::admit_locked() {
             sampling.sigma_grid = 10000;
             sampling.dyn_shift = 1;
             sampling.shift_exp = 1;
+            sampling.shift_empirical_mu = 0;
             sampling.base_shift = sampling.max_shift = 1.15;
             sampling.base_seq = 256;
             sampling.max_seq = 4096;
@@ -603,8 +618,9 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
     const Request& r = *j.req;
     const Branch& br = branch ? r.neg : r.pos;
     const Cond& c = j.cond[branch];
-    /* The joint layout's padding tokens follow the prompt's; each sits at position 1 and sees
-     * only the prompt (`valid_cu`), as a masked padding token does in the reference. */
+    /* The joint layout's padding tokens follow the prompt's; each sits at position 1 (or, with
+     * `pad_positions`, at its own index) and sees only the prompt (`valid_cu`), as a masked
+     * padding token does in the reference. */
     const int64_t T_valid = (int64_t)br.tokens.size();
     const int64_t T = T_valid + (joint() ? c.lay.n_pad : 0), P = c.lay.rows;
 
@@ -613,7 +629,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
     int32_t* rope = hptr<int32_t>(R_ROPE);
     std::memcpy(tok, br.tokens.data(), (size_t)T_valid * 4);
     for (int64_t i = T_valid; i < T; ++i) tok[i] = decl_.pad_token;
-    for (int64_t i = 0; i < T; ++i) pos[i] = i < T_valid ? (int32_t)i : 1;
+    for (int64_t i = 0; i < T; ++i)
+        pos[i] = i < T_valid || decl_.pad_positions ? (int32_t)i : 1;
     for (int64_t i = 0; i < T; ++i) {
         int32_t p3[3] = { pos[i], pos[i], pos[i] };
         if (br.media) br.media->rope.at(i, p3);

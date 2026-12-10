@@ -278,7 +278,16 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)464);
+}
+
+/* FLUX.2's reference axis, its schedule's mu, and its text encoder's padding positions
+ * and truncation, appended past the declaration's ABI 50 end. */
+TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
+    CHECK_EQ(offsetof(RadGeneratorDecl, rope_ref_t_stride), (size_t)464);
+    CHECK_EQ(offsetof(RadGeneratorDecl, shift_empirical_mu), (size_t)472);
+    CHECK_EQ(offsetof(RadGeneratorDecl, pad_positions), (size_t)476);
+    CHECK_EQ(offsetof(RadGeneratorDecl, max_text_tokens), (size_t)480);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)488);
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

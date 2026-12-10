@@ -676,6 +676,9 @@ struct ImageGenInfo {
      * (RadGeneratorDecl::min_tokens); 0: no minimum. */
     int64_t min_tokens = 0;
     int32_t pad_token = 0;
+    /* A prompt of more tokens after the drop prefix is cut to this many, as the reference
+     * tokenizer's truncation does (RadGeneratorDecl::max_text_tokens); 0: no cut. */
+    int64_t max_text_tokens = 0;
     /* The prompt is also read through the model's second tokenizer (IImageGen::encode_aux), at
      * most `aux_max_tokens` ids of it. */
     bool    aux_tokens = false;

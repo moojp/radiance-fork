@@ -1630,6 +1630,11 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             d->rope_hw_scale, (int)d->pad_token, (int)d->pad_multiple);
         return RAD_E_INVAL;
     }
+    if (!(d->rope_ref_t_stride >= 0) || d->max_text_tokens < 0) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope_ref_t_stride %g and max_text_tokens %d "
+                         "must not be negative", nm, d->rope_ref_t_stride, (int)d->max_text_tokens);
+        return RAD_E_INVAL;
+    }
     if (d->latent_channels <= 0 || d->latent_scale <= 0 || d->size_multiple <= 0 ||
         d->size_multiple % d->latent_scale != 0 || d->pixel_channels <= 0 ||
         d->pixel_channels > 4 || d->slot_rows <= 0 || d->max_tokens <= 0 || d->max_refs < 0 ||

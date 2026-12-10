@@ -1186,7 +1186,8 @@ enum { RAD_GEN_PASS_COND = 1, RAD_GEN_PASS_DENOISE = 2, RAD_GEN_PASS_DECODE = 3 
  *                positions are four f32 components (t, h, w, l): a text or padding row is (0, 0,
  *                0, l), l its index with `rope_text_l` and 0 without; a picture's token at row h,
  *                column w (from 0) is (0, s h, s w, l) with s `rope_hw_scale`, l -(1 + k) for
- *                the k-th reference picture and 0 for the image being made. */
+ *                the k-th reference picture and 0 for the image being made (with
+ *                `rope_ref_t_stride` the pictures are told apart on t instead). */
 enum { RAD_GEN_LAYOUT_JOINT_GRID = 1, RAD_GEN_LAYOUT_JOINT_STEP = 2 };
 
 typedef struct RadGeneratorDecl {
@@ -1355,6 +1356,22 @@ typedef struct RadGeneratorDecl {
      * same. A reference's sides are then multiples of it, and its grid in the layout is its
      * size over it. */
     int64_t     ref_latent_scale;
+
+    /* ---- appended for FLUX.2 [klein] (the release assigns the ABI version) */
+    /* JOINT_STEP: when > 0, the k-th reference picture (from 0) sits on the rotary's t axis, its
+     * tokens at (t (1 + k), s h, s w, 0) with t `rope_ref_t_stride`, in place of l = -(1 + k). */
+    double      rope_ref_t_stride;
+    /* With `dyn_shift`: 1 takes mu from the image's token count AND the request's step count, as
+     * diffusers' FLUX.2 pipelines do (compute_empirical_mu), instead of the linear fit through
+     * base_shift and max_shift. */
+    int32_t     shift_empirical_mu;
+    /* JOINT_STEP: 1 puts each padding token at its own index in the rotary (a transformers model
+     * run over right-padded input with no position ids), 0 at position 1. Either way it attends
+     * to the prompt alone. */
+    int32_t     pad_positions;
+    /* The most tokens of prompt after `drop_prefix` the conditioning reads; the rest are cut off,
+     * as a reference tokenizer's truncation does. 0: no limit of its own. */
+    int32_t     max_text_tokens;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */

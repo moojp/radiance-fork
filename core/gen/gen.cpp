@@ -45,6 +45,20 @@ double ndtri(double p) {
     return x - u / (1.0 + 0.5 * x * u);
 }
 
+/* diffusers' FLUX.2 compute_empirical_mu: two fits of mu against the image's token count, at 10
+ * and at 200 steps, interpolated linearly in the step count; past 4300 tokens the 200-step fit
+ * alone. */
+double empirical_mu(int64_t tokens, int32_t steps) {
+    const double a1 = 8.73809524e-05, b1 = 1.89833333;
+    const double a2 = 0.00016927, b2 = 0.45666666;
+    const double m200 = a2 * (double)tokens + b2;
+    if (tokens > 4300) return m200;
+    const double m10 = a1 * (double)tokens + b1;
+    const double a = (m200 - m10) / 190.0;
+    const double b = m200 - 200.0 * a;
+    return a * (double)steps + b;
+}
+
 /* diffusers' FlowMatchEulerDiscreteScheduler.set_timesteps with explicit sigmas, as the pipeline
  * calls it and at its precision: the sigmas are f32 and every shift is numpy f32 arithmetic, with
  * the Python scalars (exp(mu), the shift, the terminal) taking the array's type. */
@@ -96,7 +110,8 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
         if (d.dyn_shift) {
             const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
             const double b = d.base_shift - m * (double)d.base_seq;
-            const double mu = (double)tokens * m + b;
+            const double mu = d.shift_empirical_mu ? empirical_mu(tokens, (int32_t)s.size())
+                                                   : (double)tokens * m + b;
             const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
             for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
         } else {
@@ -268,10 +283,18 @@ void qwen_grid_rope_f(float base, int32_t h, int32_t w, float* planes, int64_t n
         }
 }
 
-int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
+int build_joint_layout(const Branch& b, const JointLayoutOpts& opt,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
-                       std::string* why, bool grounded, int32_t target_h, int32_t target_w,
-                       const Request::Outfill& outfill, int32_t rope_scheme) {
+                       std::string* why) {
+    const int32_t pad_multiple = opt.pad_multiple;
+    const double hw_scale = opt.hw_scale;
+    const bool text_l = opt.text_l;
+    const bool grounded = opt.grounded;
+    const int32_t target_h = opt.target_h;
+    const int32_t target_w = opt.target_w;
+    const Request::Outfill& outfill = opt.outfill;
+    const int32_t rope_scheme = opt.rope_scheme;
+    const double ref_t_stride = opt.ref_t_stride;
     *out = Layout{};
     const int64_t T = (int64_t)b.tokens.size();
     if (b.n_drop < 0 || b.n_drop >= T) {
@@ -319,11 +342,16 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
         const int32_t h = ref_hw[k].first, w = ref_hw[k].second;
         const int64_t n = (int64_t)h * w;
         std::vector<float> pl((size_t)(4 * n));
+        const bool on_t = !qwen && !grounded && ref_t_stride > 0.0;
         if (qwen) {
             qwen_grid_rope_f((float)qbase, h, w, pl.data(), n);
             qbase += 1 + std::max(h, w);
         } else {
-            grid_rope_f(hw_scale, grounded ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+            grid_rope_f(hw_scale, grounded || on_t ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+            if (on_t) {
+                const float t = (float)(ref_t_stride * (double)(1 + k));
+                for (int64_t i = 0; i < n; ++i) pl[(size_t)i] = t;
+            }
         }
         if (grounded) {
             const float dy = (float)(hw_scale * (target_h - h) / 2.0);

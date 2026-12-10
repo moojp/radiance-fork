@@ -278,6 +278,25 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
     CHECK_EQ(str_at(badk["error"], "param"), std::string("scheduler"));
 }
 
+/* A model that cuts its prompt (RadGeneratorDecl::max_text_tokens) has it cut after the fixed
+ * prefix before the deployment's length check reads it, so a prompt longer than that limit is
+ * truncated as the reference tokenizer does, not refused. */
+TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
+    Images s;
+    s.img.inf.max_cond_tokens = 6;
+    const json longp = s.gen({ { "prompt", "abcdefghij" } }, 400);
+    CHECK_EQ(str_at(longp["error"], "param"), std::string("prompt"));
+    CHECK(s.img.got.empty());
+    s.img.inf.max_text_tokens = 2;
+    s.gen({ { "prompt", "abcdefghij" } });
+    REQUIRE(!s.img.got.empty());
+    CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a', 'b' }));
+    CHECK_EQ(s.last().pos.n_drop, (int32_t)3);
+    /* A prompt within the limit is left whole. */
+    s.gen({ { "prompt", "a" } });
+    CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a' }));
+}
+
 /* `rebalance` is a boolean, JSON or form ("true", "1", "false", "0"). `true` reaches the generator
  * as RAD_GEN_COND_REBALANCE only on a model that declares it, and is a 400 naming the field on
  * one that does not; `false` is accepted by every model. */

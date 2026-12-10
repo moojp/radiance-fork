@@ -89,6 +89,60 @@ TEST(the_schedule_is_diffusers_flow_match_euler) {
     CHECK_EQ(gen::schedule(d, {}, 0, 64).size(), (size_t)d.default_steps + 1);
 }
 
+/* FLUX.2's mu comes from the token count and the step count together (diffusers'
+ * compute_empirical_mu); the values are that function's, and its pipeline's sigmas. */
+TEST(the_empirical_mu_schedule_is_diffusers_flux2) {
+    CHECK_NEAR(gen::empirical_mu(4096, 4), 2.2911798941, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(4096, 50), 2.0233511571, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(1024, 28), 1.8591765772, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(4300, 10), 2.2740714253, 1e-9);
+    /* Past 4300 tokens the step count drops out. */
+    CHECK_NEAR(gen::empirical_mu(4301, 10), 1.1846969300, 1e-9);
+    CHECK_NEAR(gen::empirical_mu(8192, 4), 1.8433265000, 1e-9);
+    RadGeneratorDecl d = decl_base();
+    d.dyn_shift = 1; d.shift_exp = 1; d.shift_terminal = 0; d.sigma_lower = 0;
+    d.base_shift = 0.5; d.max_shift = 1.15; d.base_seq = 256; d.max_seq = 4096;
+    d.shift_empirical_mu = 1;
+    CHECK(close_to(gen::schedule(d, {}, 4, 4096),
+                   { 1.0, 0.96738399, 0.90814392, 0.76719996, 0.0 }, 2e-6));
+    const std::vector<float> s = gen::schedule(d, {}, 50, 4096);
+    REQUIRE_EQ(s.size(), (size_t)51);
+    CHECK_NEAR(s[1], 0.99730906, 2e-6);
+    CHECK_NEAR(s[3], 0.99163158, 2e-6);
+    CHECK_NEAR(s[49], 0.13371896, 2e-6);
+}
+
+/* With a t stride the k-th reference sits at t = stride (1 + k) and l = 0, and every text row,
+ * padding included, carries its own index on l: FLUX.2's position ids. */
+TEST(references_on_the_t_axis_are_flux2_position_ids) {
+    gen::Branch b;
+    b.tokens.assign(5, 7);
+    gen::Layout lay;
+    std::string why;
+    REQUIRE_EQ(gen::build_joint_layout(
+                   b, { .pad_multiple = 8, .hw_scale = 1.0, .text_l = true, .ref_t_stride = 10.0 },
+                   { { 2, 3 }, { 1, 2 } }, &lay, &why),
+               (int)RAD_OK);
+    REQUIRE_EQ(lay.rows, (int64_t)16);
+    CHECK_EQ(lay.n_pad, (int32_t)3);
+    auto at = [&](int plane, int64_t row) { return lay.rope_f[(size_t)(plane * lay.rows + row)]; };
+    for (int64_t i = 0; i < 8; ++i) {
+        CHECK_EQ(at(0, i), 0.0f);
+        CHECK_EQ(at(3, i), (float)i);
+    }
+    for (int64_t i = 0; i < 6; ++i) {
+        CHECK_EQ(at(0, 8 + i), 10.0f);
+        CHECK_EQ(at(1, 8 + i), (float)(i / 3));
+        CHECK_EQ(at(2, 8 + i), (float)(i % 3));
+        CHECK_EQ(at(3, 8 + i), 0.0f);
+    }
+    for (int64_t i = 0; i < 2; ++i) {
+        CHECK_EQ(at(0, 14 + i), 20.0f);
+        CHECK_EQ(at(2, 14 + i), (float)i);
+        CHECK_EQ(at(3, 14 + i), 0.0f);
+    }
+}
+
 /* A declared lower bound replaces 1/n as the end of the unshifted linspace. MOSSImageScheduler's
  * table is linspace(1, shift / (train_steps + shift - 1), n) through the static shift, so its last
  * sigma before the closing 0 is the same at every step count (25/1024 at shift 5 over 1000
@@ -596,6 +650,48 @@ TEST(the_generator_admits_a_higher_priority_ahead_of_the_waiting_ones) {
     CHECK(f.drv.next(1) != nullptr);
     CHECK_EQ(f.drv.running(), (int64_t)2);            /* A and C */
     CHECK_EQ(f.drv.queued(), (int64_t)1);             /* B */
+}
+
+/* `max_text_tokens` cuts the prompt after the dropped prefix, as a tokenizer's truncation does,
+ * and `pad_positions` gives each padding token its own index in place of position 1. */
+TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
+    for (int own : { 0, 1 }) {
+        Program prog;
+        prog.generator = decl_base();
+        RadGeneratorDecl& d = prog.generator;
+        d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        d.cond_rows = 64;
+        d.pad_multiple = 8;
+        d.pad_token = 99;
+        d.rope_hw_scale = 1.0;
+        d.rope_text_l = 1;
+        d.max_text_tokens = 4;
+        d.pad_positions = own;
+        prog.ctx.max_tok = 2048;
+        prog.ctx.max_seqs = 8;
+        prog.kv_groups.emplace_back();
+        gen::Driver drv;
+        REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 32;
+        r->n = 1;
+        r->pos.tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        r->pos.n_drop = 1;
+        r->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
+        const RadBatch* b = drv.next(0);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
+        CHECK_EQ(b->gen_b->valid_cu[1], (int32_t)5);      /* the dropped token and four more */
+        REQUIRE_EQ(b->n_tok, (int64_t)9);                 /* and four padding */
+        CHECK_EQ(b->token_ids[4], (int32_t)5);
+        CHECK_EQ(b->token_ids[5], (int32_t)99);
+        CHECK_EQ(b->positions[4], (int32_t)4);
+        for (int i = 5; i < 9; ++i) CHECK_EQ(b->positions[i], (int32_t)(own ? i : 1));
+        CHECK_OK(drv.done());
+    }
 }
 
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to

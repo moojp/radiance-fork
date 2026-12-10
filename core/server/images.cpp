@@ -821,6 +821,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         /* The reference tokenizer's minimum length: an empty prompt is padding the model reads. */
         while ((int64_t)out->tokens.size() - out->n_drop < info.min_tokens)
             out->tokens.push_back(info.pad_token);
+        /* The reference tokenizer's truncation, before any length check reads the prompt (the
+         * generator cuts again at submit, for a request that does not come through here). */
+        if (info.max_text_tokens > 0 &&
+            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens)
+            out->tokens.resize((size_t)out->n_drop + (size_t)info.max_text_tokens);
         if (info.aux_tokens) {
             if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
                 *err = err_internal("the prompt could not be read by the model's second "
