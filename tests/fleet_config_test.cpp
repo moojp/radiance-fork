@@ -1214,4 +1214,69 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     CHECK(meta.at("big").is_number_float());
 }
 
+TEST(memory_keep_sweep_buffers) {
+    /* Unset (default): false for a 1-model fleet, true for a multi-model fleet. */
+    {
+        fleet::FleetConfig one;
+        REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &one), RAD_OK);
+        CHECK(!one.keep_sweep_buffers.has_value());
+        CHECK(!one.keep_sweep_buffers_enabled());
+
+        fleet::FleetConfig two;
+        REQUIRE_EQ(yload(
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &two), RAD_OK);
+        CHECK(!two.keep_sweep_buffers.has_value());
+        CHECK(two.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit false disables keeping sweep buffers even in a multi-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: false\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(!*fc.keep_sweep_buffers);
+        CHECK(!fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit true enables keeping sweep buffers even in a 1-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: true\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(*fc.keep_sweep_buffers);
+        CHECK(fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Non-boolean value and misplaced key outside memory: are refused. */
+    CHECK(refused("memory:\n  keep-sweep-buffers: yes\nmodels:\n  a: {model: /m/a.rad}\n"));
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("models:\n  a: {model: /m/a.rad, keep-sweep-buffers: false}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("server:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    CHECK(refused("scheduler:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n"));
+}
+
 RAD_TEST_MAIN()

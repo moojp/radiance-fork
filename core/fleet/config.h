@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -142,6 +143,14 @@ struct FleetConfig {
     /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
      * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;
+    /* memory.keep-sweep-buffers: whether to retain the ~1.5 GiB pinned weight-loader sweep
+     * staging pool (`g_sweep_kept`) between model loads for faster hot-swapping. Unset
+     * (`std::nullopt`, default): enabled when the fleet declares more than one model, disabled
+     * for a single-model fleet. */
+    std::optional<bool> keep_sweep_buffers;
+    bool keep_sweep_buffers_enabled() const {
+        return keep_sweep_buffers.value_or(models.size() > 1);
+    }
     /* memory.queue-reserve: the hardware queues each card keeps ready for its next stream. 0 is
      * the default (fleet.cpp kReserveQueues). Each one costs about 41 MiB of its card. */
     int64_t     queue_reserve = 0;

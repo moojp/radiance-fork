@@ -745,6 +745,7 @@ Fleet::Fleet(FleetConfig fc)
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     if (fc_.pinned_numa_node >= 0)
         RAD_INFO("memory: pinned host memory prefers NUMA node %d (memory.pinned-numa-node), "
                  "not the node nearest each card", fc_.pinned_numa_node);
@@ -3428,6 +3429,7 @@ std::string Fleet::reload() {
     }
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     for (const ModelEntry& e : fc_.models)
         if (e.pin || e.preload == ModelEntry::Preload::Yes) demand(e.name);
     RAD_INFO("reload: %s applied, %zu model(s)", fc_.path.c_str(), fc_.models.size());
@@ -4238,7 +4240,7 @@ int Fleet::run() {
         std::lock_guard<std::recursive_mutex> room(room_mu_);
         reopen_queues(qcards);
     }
-    sweep_buffers_keep(fc_.models.size() > 1);
+    sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
 
     size_t up = 0;
     for (const std::string& n : preload) {
