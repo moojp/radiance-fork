@@ -79,6 +79,15 @@ struct WeightFootprint;   /* place/planner.h */
 
 struct EngineMemoryTestAccess;
 
+/* How far start() has come: preparing until the weights are read, reading them, then starting
+ * (the cache, the contexts, the vocabulary) until it serves. `total` is what the read takes from
+ * the container, or hands its workers from a checkpoint, and is 0 until that is known. */
+struct LoadProgress {
+    enum Phase { kPreparing = 0, kReading, kStarting };
+    std::atomic<int>     phase{ kPreparing };
+    std::atomic<int64_t> read{ 0 }, total{ 0 };
+};
+
 class Engine {
 public:
     friend struct EngineMemoryTestAccess;
@@ -204,6 +213,7 @@ public:
     int64_t expert_flex_wanted() const { return xflex_want_.load(std::memory_order_acquire); }
     /* True once serve() has attached to its front (or listens): the model takes requests. */
     bool serving() const { return serving_.load(std::memory_order_acquire); }
+    const LoadProgress& load_progress() const { return load_progress_; }
 
     /* --debug-graph and friends: print everything declare and plan learned, without serving. A
      * first-class mode rather than a verbose-flag side effect, so what runs is always visible. */
@@ -438,6 +448,7 @@ private:
     /* rad_mono_ns at the top of start(), so serve() can report how long bringup took. The same
      * span the startup watch covers (main.cpp creates it here and ends it at the listen). */
     uint64_t              startup_begin_ns_ = 0;
+    LoadProgress          load_progress_;
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;

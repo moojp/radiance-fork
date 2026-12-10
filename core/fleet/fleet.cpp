@@ -3345,6 +3345,18 @@ std::string Fleet::describe(const std::string& name) {
             }
             if (!by.empty()) j["vram_bytes_by_card"] = by;
         }
+        /* An engine neither serving nor parked is loading: how far its start has come. */
+        if (m.engine && !m.resident && !m.parked) {
+            static const char* const kPhases[] = { "preparing", "reading", "starting" };
+            const LoadProgress& p = m.engine->load_progress();
+            json lp = { { "phase", kPhases[p.phase.load()] } };
+            /* The total before the count: a count read after it is never past it. */
+            if (const int64_t total = p.total.load(); total > 0) {
+                lp["read_bytes"] = p.read.load();
+                lp["total_bytes"] = total;
+            }
+            j["load_progress"] = lp;
+        }
         j["parks"] = m.parks;
         j["restores"] = m.restores;
         if (m.park_s > 0) j["park_seconds"] = m.park_s;
