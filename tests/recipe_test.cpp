@@ -1106,4 +1106,35 @@ TEST(set_ranks_from_traffic_skips_negative_expert_indices) {
     CHECK_EQ(m0->quantizer, std::string("iq3_rv4"));
 }
 
+TEST(the_flux2_klein_recipes_decide_the_text_encoder_dit_and_vae) {
+    Recipe bf16, iq8r;
+    REQUIRE(load_shipped("flux2-klein-bf16.recipe", &bf16));
+    REQUIRE(load_shipped("flux2-klein-iq8r.recipe", &iq8r));
+
+    check_rules(bf16, { "dit.single.0.attn_output.weight", "dit.single.0.ffn_out.weight",
+                        "vae.decoder.conv_in.weight" },
+                "cast", { { "dtype", "bf16" } });
+    check_kept(bf16, { "te.blk.0.attn_qkv.weight", "dit.double.0.img.attn_qkv.weight",
+                       "dit.single.0.attn_qkv.weight", "dit.proj_out.weight" });
+
+    const std::initializer_list<OptPair> want_iq8r = {
+        { "codes", "i8" }, { "group", "256" }, { "scale", "u8" }, { "scale2", "bf16" },
+        { "block2", "1x*" }, { "transform", "fwht128" }, { "clamp", "sym" }, { "rule", "search" }
+    };
+    check_rules(iq8r, { "te.blk.0.attn_qkv.weight", "te.blk.0.attn_output.weight",
+                        "te.blk.0.ffn_gate_up.weight", "te.blk.0.ffn_down.weight",
+                        "dit.double.0.txt.attn_qkv.weight", "dit.double.0.img.attn_qkv.weight",
+                        "dit.double.0.txt.attn_output.weight", "dit.double.0.img.attn_output.weight",
+                        "dit.double.0.txt.ffn_in.weight", "dit.double.0.img.ffn_in.weight",
+                        "dit.double.0.txt.ffn_out.weight", "dit.double.0.img.ffn_out.weight",
+                        "dit.single.0.attn_qkv.weight", "dit.single.0.attn_output.weight",
+                        "dit.single.0.ffn_in.weight", "dit.single.0.ffn_out.weight" },
+                "rtn", want_iq8r);
+    check_rule(iq8r, "vae.decoder.conv_in.weight", "cast", { { "dtype", "bf16" } });
+    check_kept(iq8r, { "dit.double.0.img.q_norm.weight", "dit.single.0.k_norm.weight",
+                       "te.token_embd.weight", "ctx.weight", "dit.x_embed.weight",
+                       "dit.t1.weight", "dit.mod_img.weight", "dit.norm_out.weight",
+                       "dit.proj_out.weight" });
+}
+
 RAD_TEST_MAIN()

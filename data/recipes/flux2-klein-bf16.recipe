@@ -1,0 +1,14 @@
+# flux2-klein-bf16.recipe -- FLUX.2 [klein] 4B or 9B (distilled, base or a finetune) as the release
+# holds it, bf16.
+#
+#   rad-convert <FLUX.2-klein pipeline directory> --recipe data/recipes/flux2-klein-bf16.recipe \
+#       -o flux2-klein-bf16.rad
+#
+# A single-file finetune in Black Forest Labs' layout is staged as such a directory first:
+# scripts/convert_bfl_flux2_klein.py. Every linear stays the checkpoint's bf16. A single block's
+# output matrix is stored as its two column ranges, which only a rule writes out; the last rule
+# casts the VAE, which the release stores f32 and the decoder's kernels read bf16.
+
+dit.single.*.attn_output.weight      cast dtype=bf16
+dit.single.*.ffn_out.weight          cast dtype=bf16
+vae.*                                cast dtype=bf16

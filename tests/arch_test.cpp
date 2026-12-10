@@ -97,6 +97,8 @@ namespace llama_dense_fp8 = llama_fp8;
 #include "../arch/qwenimageeditplus/qwenimageeditplus.cpp"
 /* Ideogram 4.6: thirteen tapped layers of Qwen3-VL, a single-stream DiT and FLUX.2's VAE. */
 #include "../arch/ideogram46/ideogram46.cpp"
+/* FLUX.2 [klein]: Qwen3 taps + double/single-stream DiT + FLUX.2 32-ch VAE. */
+#include "../arch/flux2/flux2.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -20189,4 +20191,276 @@ TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
             for (const auto& buf : b.bufs) CHECK(buf.d.dtype != (uint32_t)RAD_F8E4M3);
             ideo_run_passes(b, rank, world);
         }
+}
+
+namespace {
+
+MetaKV flux2_meta(bool distilled = true, int heads = 2, int ff = 512) {
+    RadModelMeta m{};
+    m.arch_id = "flux2klein";
+    m.name = "test-flux2-klein";
+    m.quant = "";
+    m.n_layers = 27;
+    m.n_head = heads;
+    m.n_head_kv = heads;
+    m.head_dim = 128;
+    m.n_embd = heads * 128;
+    m.n_ff = ff;
+    m.n_vocab = 151936;
+    m.n_ctx_train = 32768;
+    m.rms_eps = 1e-6f;
+    m.rope_theta = 1e6f;
+    m.rope_scale = 1.0f;
+    MetaKV k(m);
+    k.set("pipeline._class_name", "Flux2KleinPipeline")
+     .set("pipeline.is_distilled", distilled ? "1" : "0")
+     .set("transformer.num_layers", "2")
+     .set("transformer.num_single_layers", "2")
+     .set("transformer.attention_head_dim", "128")
+     .set("transformer.num_attention_heads", std::to_string(heads).c_str())
+     .set("transformer.mlp_ratio", "2.0")
+     .set("transformer.joint_attention_dim", std::to_string(3 * heads * 128).c_str())
+     .set("transformer.in_channels", "128")
+     .set("transformer.rope_theta", "2000.0")
+     .set("transformer.axes_dims_rope", "32 32 32 32")
+     .set("vae.latent_channels", "32")
+     .set("vae.block_out_channels", "32 32")
+     .set("vae.layers_per_block", "1")
+     .set("vae.norm_num_groups", "8");
+    return k;
+}
+
+}  /* namespace */
+
+TEST(flux2_probe_and_declare_wire_qwen3_taps_double_and_single_dit_and_flux2_vae) {
+    MetaKV mk = flux2_meta(true);
+    /* probe() honours both gen_max_pixels and gen_max_refs (clamped to kMaxRefs). */
+    {
+        RadArchProbe pb{};
+        REQUIRE_EQ(flux2::probe(mk.meta(), &pb), RAD_OK);
+        CHECK_EQ(pb.gen_rows,
+                 2 * (flux2::kMaxImageTokens + flux2::cond_rows(flux2::kDefaultRefs)));
+        for (int64_t r : { int64_t(1), int64_t(2), int64_t(10), int64_t(12) }) {
+            RadArchProbe pr{};
+            pr.gen_max_pixels = 512 * 512;
+            pr.gen_max_refs = r;
+            REQUIRE_EQ(flux2::probe(mk.meta(), &pr), RAD_OK);
+            const int64_t want_refs = std::min<int64_t>(r, flux2::kMaxRefs);
+            CHECK_EQ(pr.gen_rows, 2 * (1024 + flux2::cond_rows(want_refs)));
+        }
+    }
+
+    for (bool distilled : { true, false }) {
+        MetaKV mki = flux2_meta(distilled);
+        for (int world : { 1, 2 }) {
+            RadArchProbe pb{};
+            pb.gen_max_pixels = 512 * 512;
+            pb.gen_max_refs = 2;
+            REQUIRE_EQ(flux2::probe(mki.meta(), &pb), RAD_OK);
+
+            RadBuilder b;
+            RadBuildCtx ctx = qimg_ctx(0, world);
+            ctx.gen_max_pixels = pb.gen_max_pixels;
+            ctx.gen_max_refs = pb.gen_max_refs;
+            ctx.max_tok = pb.gen_rows;
+            REQUIRE_EQ(flux2::declare(&b, mki.meta(), &ctx), RAD_OK);
+
+            CHECK_EQ(b.generator_name,
+                     std::string(distilled ? "flux-2-klein" : "flux-2-klein-base"));
+            CHECK_EQ(b.generator.default_steps, (int64_t)(distilled ? 4 : 50));
+            CHECK_NEAR(b.generator.default_cfg, distilled ? 1.0 : 4.0, 1e-6);
+            CHECK_NEAR(b.generator.rope_ref_t_stride, 10.0, 1e-9);
+            CHECK_EQ(b.generator.shift_empirical_mu, 1);
+            CHECK_EQ(b.generator.pad_positions, 1);
+            CHECK_EQ(b.generator.max_text_tokens, (int32_t)flux2::kMaxText);
+            CHECK_EQ(b.generator.pad_multiple, (int32_t)flux2::kMaxText);
+            CHECK_EQ(b.generator.max_refs, (int64_t)2);
+            CHECK_EQ(b.generator.cond_rows, flux2::cond_rows(2));
+
+            const RecMap* sqkv = find_map(b, "dit.single.0.attn_qkv.weight");
+            const RecMap* sffn = find_map(b, "dit.single.0.ffn_in.weight");
+            const RecMap* so   = find_map(b, "dit.single.0.attn_output.weight");
+            const RecMap* sfo  = find_map(b, "dit.single.0.ffn_out.weight");
+            const RecMap* nout = find_map(b, "dit.norm_out.weight");
+            REQUIRE(sqkv && sffn && so && sfo && nout);
+            CHECK_EQ(sqkv->mode, (int)RAD_MAP_ROWS);
+            CHECK_EQ(sffn->mode, (int)RAD_MAP_ROWS);
+            CHECK_EQ(so->mode, (int)RAD_MAP_COLS);
+            CHECK_EQ(sfo->mode, (int)RAD_MAP_COLS);
+            CHECK_EQ(so->src_index[0], 0);
+            CHECK_EQ(sfo->src_index[0], 256);
+            CHECK_EQ(nout->mode, (int)RAD_MAP_ROWS);
+            CHECK_EQ(nout->src_index[0], 256);
+            CHECK_EQ(nout->src_index[1], 0);
+
+            if (world > 1) CHECK(count_op(b, "all_reduce") > 0);
+            else           CHECK_EQ(count_op(b, "all_reduce"), 0);
+
+            if (!distilled) continue;
+
+            /* COND: prompt + 1 reference + 1 inpaint image. */
+            auto cond = gen_pass(b, RAD_GEN_PASS_COND, 12);
+            int32_t valid_cu[] = { 0, 8 };
+            int32_t px_h[] = { 0, 32, 32, 32 * 32, 32, 32 };
+            int32_t px_cu[] = { 0, 4, 0, 4 };
+            std::vector<uint16_t> px_buf(2 * 32 * 32 * 3, 0);
+            std::vector<float> inp_mask(4, 1.0f);
+            cond->g.valid_cu = valid_cu;
+            cond->g.n_px = 2;
+            cond->g.inpaint = 1;
+            cond->g.px = px_buf.data();
+            cond->g.px_h = px_h;
+            cond->g.px_cu = px_cu;
+            cond->g.inp_mask = inp_mask.data();
+            RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = world };
+            flux2::step(&c_cond, &cond->b);
+            CHECK(c_cond.step_fail.empty());
+            CHECK_LINT(b, &c_cond);
+
+            /* DENOISE: 8 text + 4 ref + 4 target = 16 tokens. */
+            auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+            int64_t n_mode_h[3] = { 8, 4, 4 };
+            int32_t mode_ccu[6] = { 0, 8, 0, 4, 0, 4 };
+            std::vector<float> rope_f(4 * 16, 0.0f);
+            std::vector<int32_t> mode_rows(16), mode_src(12, 0), img_rows(4);
+            for (int i = 0; i < 16; ++i) mode_rows[(size_t)i] = i;
+            for (int i = 0; i < 4; ++i) img_rows[(size_t)i] = 12 + i;
+            int32_t img_cu[] = { 0, 4 };
+            den->g.n_mode_h = n_mode_h;
+            den->g.mode_ccu = mode_ccu;
+            den->g.mode_rope_f = rope_f.data();
+            den->g.rope_f = rope_f.data();
+            den->g.mode_rows = mode_rows.data();
+            den->g.mode_src = mode_src.data();
+            den->g.n_img = 4;
+            den->g.img_cu = img_cu;
+            den->g.img_rows = img_rows.data();
+            RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = world };
+            flux2::step(&c_den, &den->b);
+            CHECK(c_den.step_fail.empty());
+            CHECK_LINT(b, &c_den);
+
+            /* DECODE */
+            auto dec = gen_pass(b, RAD_GEN_PASS_DECODE, 0);
+            dec->g.dec_height = 64;
+            dec->g.dec_width = 64;
+            RadCtx c_dec{ .b = &b, .batch = &dec->b, .rank = 0, .world = world };
+            flux2::step(&c_dec, &dec->b);
+            CHECK(c_dec.step_fail.empty());
+            CHECK_LINT(b, &c_dec);
+        }
+    }
+}
+
+TEST(flux2_target_buffers_cover_multiple_bounded_images) {
+    MetaKV mk = flux2_meta(true);
+    RadArchProbe probe{};
+    probe.gen_max_pixels = 256 * 256;
+    probe.gen_max_refs = 1;
+    REQUIRE_EQ(flux2::probe(mk.meta(), &probe), RAD_OK);
+    for (const int entries : { 1, 2, 4 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = qimg_ctx(0, 1);
+        ctx.max_seqs = entries;
+        ctx.max_tok = probe.gen_rows;
+        ctx.gen_max_pixels = probe.gen_max_pixels;
+        ctx.gen_max_refs = probe.gen_max_refs;
+        REQUIRE_EQ(flux2::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const char* name : { "dit.lat", "dit.h_img", "dit.fz", "dit.v" }) {
+            const auto* buf = find_b(b, name);
+            REQUIRE(buf != nullptr);
+            CHECK_EQ(buf->d.shape[0], entries * 256);
+        }
+    }
+}
+
+TEST(flux2_on_iq8r_takes_the_rotating_norm_and_gate_where_served) {
+    MetaKV mk = flux2_meta(true, /*heads=*/4, /*ff=*/512);
+    for (bool fused : { true, false }) {
+        RadBuilder b;
+        if (!fused) b.undeclared.insert("rms_mod_had_quant_i8g");
+        for (const char* t : { "attn_qkv.weight", "attn_output.weight", "ffn_gate_up.weight",
+                               "ffn_down.weight", "ffn_in.weight", "ffn_out.weight" })
+            b.encs.push_back({ t, iq8r_enc() });
+        RadBuildCtx ctx = qimg_ctx(0, 1);
+        ctx.gen_max_pixels = 512 * 512;
+        ctx.gen_max_refs = 1;
+        ctx.max_tok = 16384;
+        REQUIRE_EQ(flux2::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        for (const char* op : { "quant_act_fp8", "rms_mod_quant_fp8", "gate_quant_fp8",
+                                "gated_quant_fp8" })
+            CHECK_EQ(count_op(b, op), 0);
+        CHECK_EQ(count_op(b, "rms_mod_had_quant_i8g"), fused ? 10 : 0);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 33);
+        for (const auto& buf : b.bufs) CHECK(buf.d.dtype != (uint32_t)RAD_F8E4M3);
+
+        auto cond = gen_pass(b, RAD_GEN_PASS_COND, 12);
+        int32_t valid_cu[] = { 0, 8 };
+        cond->g.valid_cu = valid_cu;
+        RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = 1 };
+        flux2::step(&c_cond, &cond->b);
+        CHECK(c_cond.step_fail.empty());
+        CHECK_LINT(b, &c_cond);
+
+        auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+        int64_t n_mode_h[3] = { 8, 4, 4 };
+        int32_t mode_ccu[6] = { 0, 8, 0, 4, 0, 4 };
+        std::vector<float> rope_f(4 * 16, 0.0f);
+        std::vector<int32_t> mode_rows(16), mode_src(12, 0), img_rows(4);
+        for (int i = 0; i < 16; ++i) mode_rows[(size_t)i] = i;
+        for (int i = 0; i < 4; ++i) img_rows[(size_t)i] = 12 + i;
+        int32_t img_cu[] = { 0, 4 };
+        den->g.n_mode_h = n_mode_h;
+        den->g.mode_ccu = mode_ccu;
+        den->g.mode_rope_f = rope_f.data();
+        den->g.rope_f = rope_f.data();
+        den->g.mode_rows = mode_rows.data();
+        den->g.mode_src = mode_src.data();
+        den->g.n_img = 4;
+        den->g.img_cu = img_cu;
+        den->g.img_rows = img_rows.data();
+        RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = 1 };
+        flux2::step(&c_den, &den->b);
+        CHECK(c_den.step_fail.empty());
+        CHECK_LINT(b, &c_den);
+        CHECK_EQ(count_issued(issued_ops(b, c_den), "rms_mod_had_quant_i8g"), fused ? 14 : 0);
+    }
+}
+
+TEST(a_scoped_flux2_declaration_keeps_checkpoint_sources_and_sections_unscoped) {
+    MetaKV mk = flux2_meta(true);
+    for (bool use_i8 : { false, true }) {
+        RadBuilder b;
+        b.encs = { { "", use_i8 ? iq8r_enc() : rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = qimg_ctx(0, 1);
+        ctx.scope = "engine";
+        ctx.gen_max_pixels = 256 * 256;
+        ctx.gen_max_refs = 1;
+        ctx.max_tok = 4096;
+        REQUIRE_EQ(flux2::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        std::set<std::string> mapped;
+        for (const RecMap& m : b.maps) {
+            CHECK(m.declared.rfind("engine.", 0) == 0);
+            CHECK(m.declared.rfind("engine.engine.", 0) != 0);
+            mapped.insert(m.declared);
+            for (const std::string& src : m.src)
+                CHECK(src.rfind("engine.", 0) != 0);
+        }
+        CHECK(!b.weights.empty());
+        for (const RecWeight& w : b.weights) {
+            CHECK(w.name.rfind("engine.", 0) == 0);
+            CHECK(w.name.rfind("engine.engine.", 0) != 0);
+            const std::string logical = (w.d.source && *w.d.source) ? w.d.source : w.name;
+            CHECK_EQ(mapped.count(logical), (size_t)1);
+        }
+        int rope_ops = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "qk_norm_rope") continue;
+            ++rope_ops;
+            CHECK(pstr(&o, "sections").rfind("engine.", 0) != 0);
+        }
+        CHECK(rope_ops > 0);
+    }
 }

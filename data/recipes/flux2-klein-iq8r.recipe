@@ -1,0 +1,33 @@
+# flux2-klein-iq8r.recipe -- FLUX.2 [klein] 4B or 9B (distilled, base or a finetune) with IQ8R
+# linears.
+#
+#   rad-convert <FLUX.2-klein pipeline directory> --recipe data/recipes/flux2-klein-iq8r.recipe \
+#       -o flux2-klein-iq8r.rad
+#
+# A single-file finetune in Black Forest Labs' layout is staged as such a directory first:
+# scripts/convert_bfl_flux2_klein.py.
+#
+# Every linear of the text encoder and of the DiT's double and single blocks becomes rotated int8:
+# codes in -127..127 in the 128-wide Hadamard domain with a u8 scale per [1 x 256] of K under a
+# bf16 scale a row, read at i8a8h against int8 activations quantised under the same rotation with
+# one scale per (token, 256). Round to nearest with a scale search; no calibration data is read.
+# What stays bf16 is read once a pass or less: the embedding table, the embedders, the timestep
+# MLP, the modulations, the output layer and the VAE. The text encoder's layers past its last tap
+# (27 of 36) are not carried.
+#
+# The 4B model's text encoder does not split four ways at one scale per 256: serve it on one or two
+# cards.
+
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.double.*.attn_qkv.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.double.*.attn_output.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.double.*.ffn_in.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.double.*.ffn_out.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.single.*.attn_qkv.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.single.*.attn_output.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.single.*.ffn_in.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.single.*.ffn_out.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+vae.*                                cast dtype=bf16

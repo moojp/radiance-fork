@@ -628,3 +628,78 @@ TEST(the_shipped_quantisers_load) {
     CHECK(r.load_errors().empty());
     CHECK(!r.plugins().empty());
 }
+
+TEST(flux2_plugin_declares_cleanly_at_tp1_and_tp2_against_host_kernels) {
+    Registry r;
+    const int kst = r.load_dir(dir_of("kernels"), { "libavx", "libref" });
+    if (kst == RAD_E_IO && r.plugins().empty())
+        ARTIFACT_MISSING("the kernel libraries under " + dir_of("kernels"));
+    REQUIRE_OK(kst);
+    const int ast = r.load_dir(dir_of("architectures"), {});
+    if (ast == RAD_E_IO) ARTIFACT_MISSING("the architecture plugins under " + dir_of("architectures"));
+    REQUIRE_OK(ast);
+    const Plugin* p = r.plugin("flux2");
+    REQUIRE(p != nullptr);
+    REQUIRE(p->arch_declare != nullptr);
+
+    const char* keys[] = {
+        "pipeline._class_name", "pipeline.is_distilled",
+        "transformer.num_layers", "transformer.num_single_layers",
+        "transformer.attention_head_dim", "transformer.num_attention_heads",
+        "transformer.mlp_ratio", "transformer.joint_attention_dim",
+        "transformer.in_channels", "transformer.rope_theta", "transformer.axes_dims_rope",
+        "vae.latent_channels", "vae.block_out_channels",
+        "vae.layers_per_block", "vae.norm_num_groups",
+    };
+    const char* vals[] = {
+        "Flux2KleinPipeline", "1",
+        "1", "1",
+        "128", "4",
+        "2.0", "1536",
+        "128", "2000.0", "32 32 32 32",
+        "32", "32 32",
+        "1", "8",
+    };
+    RadModelMeta meta{};
+    meta.arch_id = "flux2klein";
+    meta.name = "test-flux2";
+    meta.quant = "";
+    meta.n_layers = 27;
+    meta.n_head = 4;
+    meta.n_head_kv = 4;
+    meta.head_dim = 128;
+    meta.n_embd = 512;
+    meta.n_ff = 1024;
+    meta.n_vocab = 1024;
+    meta.n_ctx_train = 32768;
+    meta.rms_eps = 1e-6f;
+    meta.rope_theta = 1e6f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key = keys;
+    meta.kv_val = vals;
+
+    for (int world : { 1, 2 }) {
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = world;
+        ctx.max_tok = 2048;
+        ctx.max_seqs = 2;
+        ctx.max_ctx = 2048;
+        ctx.gen_max_pixels = 512 * 512;
+        ctx.gen_max_refs = 2;
+        Builder b(r, meta, ctx);
+        b.set_instances(false);
+        b.set_sources([](const std::string& name, const Program&, WeightSource* out) -> int {
+            if (name != "dit.double.0.img.attn_qkv.weight") return RAD_E_NOTFOUND;
+            out->enc = rad_enc_plain(RAD_BF16);
+            out->rank = 2;
+            out->shape[0] = 3 * 512;
+            out->shape[1] = 512;
+            return RAD_OK;
+        });
+        REQUIRE_EQ(p->arch_declare((RadBuilder*)&b, &meta, &ctx), RAD_OK);
+        CHECK(b.errors().empty());
+        CHECK_OK(b.finish());
+    }
+}
