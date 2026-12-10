@@ -927,9 +927,14 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_i8a8_kernel(
  * the WMMA tile -> this: 2560 x 6144 95.9 -> 75.4 us, 1280 x 2560 20.1 -> 17.1, 2560 x 640 12.8
  * -> 9.9, 512 x 2560 12.1 -> 8.9, 10240 x 2560 135 -> 124, 2560 x 2560 38.5 -> 31.0; M 1 and 8
  * ahead at every shape too, M 16 level (the tile keeps it). A deeper ring (3, 4 groups) and more
- * waves (finer splits) both measured slower. */
+ * waves (finer splits) both measured slower.
+ *
+ * K is bounded by what the block stages, not by a constant: the activation's M x K bytes (plus
+ * the split partials) in I8V_MAX_LDS, its loads in 16 waves (i8v_launch). Unsplit, every M fits
+ * to K 8192; past it the fewer rows a launch has the longer K may be (K 17408: M 1-3). */
 #define I8V_MAX_M 8
-#define I8V_MAX_K 8192
+#define I8V_MAX_LDS 65536     /* a workgroup's LDS on gfx11 */
+#define I8V_PIN_OLD_K 8192    /* pin 1's K cap: the GEMV's bound before the LDS rule */
 #define I8V_D 2               /* groups the weight is issued ahead */
 #define I8V_WAVES 320         /* the split law's target: tiles x splits */
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
@@ -1074,10 +1079,19 @@ __global__ __launch_bounds__(512) void halo_gemm_i8v_kernel(
     if constexpr (CH::on) halo_chain_done();
 }
 
-/* Whether the GEMV serves a launch: a few rows, the activation small enough to stage (eight waves
- * of STG loads cover it), 16-byte rows. */
+/* The GEMV's pin (halo.h, halo_gemm_i8v_pin_form): 0 the rule, 1 K <= I8V_PIN_OLD_K as well (the
+ * GEMV's reach before the LDS rule), 2 never the GEMV. HALO_I8V_FORM sets its first value. */
+static int g_i8v_pin = [] {
+    const char* e = std::getenv("HALO_I8V_FORM");
+    return e ? std::atoi(e) : 0;
+}();
+extern "C" void halo_gemm_i8v_pin_form(int form) { g_i8v_pin = form; }
+
+/* Whether the GEMV may serve a launch: a few rows, 16-byte rows. Whether the activation can be
+ * staged (LDS, waves) is i8v_launch's to say: it returns -1 and the tile serves. */
 static bool i8v_takes(int M, int K, int a_ld, const void* A) {
-    return M <= I8V_MAX_M && K <= I8V_MAX_K && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
+    if (g_i8v_pin == 2 || (g_i8v_pin == 1 && K > I8V_PIN_OLD_K)) return false;
+    return M <= I8V_MAX_M && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
 }
 
 template <int SB>
@@ -1086,14 +1100,15 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
                       int SK, hipStream_t stream, bool chain, int rotf = 1) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
     const int MR = M <= 4 ? M : 8, stg = MR > 4 ? 16 : 8;
-    /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
-     * eight waves' worth by i8v_takes, so the block stays within 16 waves). */
+    /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K; a block
+     * past 16 waves, or an activation and partials past the LDS, is the tile's. */
     const int need = (M * (K / 16) + WAVE * stg - 1) / (WAVE * stg);
     const int want = need > I8V_BLOCK_WAVES ? need : I8V_BLOCK_WAVES;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
+    if (smem > I8V_MAX_LDS) return -1;
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((halo_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)

@@ -661,6 +661,12 @@ int  halo_gemm_fp8a8_nt_m16_max_m(void);
 // output element, not the order of the K tiles it accumulates, and the split derives from
 // `gx * mw`, which the rule keeps invariant. halo_selftest compares bytes at every legal count.
 void halo_gemm_fp8a8_pin_mw(int mw);
+// Test hook: pins whether the int8 GEMV (gemm_i8a8_nt_m16 / gemm_iq8r_nt_m16 at M <= 8) serves.
+// 0 is the launcher's rule (the GEMV wherever its block can stage the activation: M x K bytes and
+// the split partials in a workgroup's LDS, the loads in 16 waves), 1 the rule and K <= 8192 (the
+// GEMV's reach before that rule), 2 never the GEMV (the narrow tile). Its first value is
+// HALO_I8V_FORM's. Bit-identical where both run unsplit; a split GEMV folds its groups rotated.
+void halo_gemm_i8v_pin_form(int form);
 // Test hook: pins the QSA score's form. 0 is the launcher's rule, 1 the scalar decode form, 2 the
 // matrix form (which refuses a shape it is not built for). The two sum in different orders, so
 // halo_selftest --perfqsa compares them to a tolerance.
