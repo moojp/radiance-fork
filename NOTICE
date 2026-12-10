@@ -401,14 +401,22 @@ fallback codebook and the answer spellings, unchanged, in code rewritten in C++.
 AI, Inc.'s, under the LFM Open License v1.0, whose terms -- including its limit on commercial use --
 apply to it; the license is in core/server/adapters/LICENSE.lfm.
 
-data/vectors/qwen4exp-control-vector.gguf and data/vectors/qwen4exp-control-vector.json are the
-published refusal-direction vector for Qwen3.8-Flash-Next, by Cudecnik
-(huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection), copied unchanged. The directions
+data/vectors/qwen3.8-flash-next-qwen4exp-2560-48-control-vector.{gguf,json} is the published
+refusal-direction vector for Qwen3.8-Flash-Next, by Cudecnik
+(huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection). Its directions and tensor bytes
+are unchanged; a general.name tag naming the model was appended to the container and a model/
+model_repo pair to the JSON, metadata the loader does not read. The directions
 were measured out of Qwen3.8-Flash-Next's own residual stream, so they are Qwen's, under the Qwen
 Community License 1.0 -- data/vectors/LICENSE.qwen-community-1.0.txt -- which carries the file and
 every copy of it, including its condition that a Model-as-a-Service or AI-work-assistant business
 needs a separate license from Qwen to use it commercially. radiance's Apache-2.0 grant covers the
 code that loads and applies the file; it does not cover the file or its directions.
+
+data/vectors/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.{gguf,json} are refusal directions
+measured by this project against Qwen4-35B-A3B itself, from that container's own activations on
+50 harmful / 50 harmless prompts. They are derived from Qwen/Qwen4-35B-A3B's weights and carry the
+same Qwen Community License 1.0 as the paragraph above; its JSON names the measurement and its
+results.
 
 core/server/adapters/clef.cpp carries clef's system prompt, and it and arch/common/rad_block_clef.h follow
 clef's released joint head (Cloudflare's clef and clef-flash, Hugging Face, Apache-2.0).
