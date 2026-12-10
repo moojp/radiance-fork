@@ -22,8 +22,14 @@ int64_t tile_bytes(const RadRestorationDecl& d) {
 }
 
 // Windows of `size` frames spread evenly over the clip, overlapping by at least a quarter as
-// RestorationTiles' tiles do.
-std::vector<int> window_starts(int frames, int size) {
+// RestorationTiles' tiles do; a streaming model's are consecutive and start `history` frames early.
+std::vector<int> window_starts(int frames, const RadRestorationDecl& d) {
+    const int size = std::min(frames, d.clip_frames);
+    if (d.clip_history) {
+        std::vector<int> starts((frames + d.clip_delay + d.clip_frames - 1) / d.clip_frames);
+        for (size_t w = 0; w < starts.size(); ++w) starts[w] = int(w) * d.clip_frames - d.clip_history;
+        return starts;
+    }
     if (frames <= size) return {0};
     const int span = frames - size, stride = std::max(1, 3 * size / 4);
     const int count = (span + stride - 1) / stride + 1;
@@ -155,7 +161,7 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
         return no(RAD_E_SHAPE, "all restoration frames must have the same supported RGB geometry");
     const int width = first.w * request.factor, height = first.h * request.factor;
     const int frames = static_cast<int>(request.frames.size());
-    const int count = std::min(frames, decl_.clip_frames);
+    const int count = decl_.clip_history ? decl_.clip_frames : std::min(frames, decl_.clip_frames);
     const int64_t shape[] = {count, height, width, channels};
     decltype(clip_dims_) dims{};
     if (clip_geometry_(RAD_GEN_PASS_VENCODE, shape, dims.data(), dims.size()) != dims.size() ||
@@ -168,7 +174,7 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
         return no(closed_ ? RAD_E_STATE : RAD_E_FULL,
                   closed_ ? "the restoration engine stopped" : "the restoration engine is busy");
     clip_dims_ = dims;
-    clip_starts_ = window_starts(frames, count);
+    clip_starts_ = window_starts(frames, decl_);
     clip_window_ = 0;
     request.ticket->frames = frames;
     request.ticket->width = width;
@@ -186,7 +192,8 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
     video_.geom.lat_w = dims[2];
     video_.geom.n_text = dims[3];
     video_.geom.lat_frames = dims[24];
-    video_.n_steps = video_.n_chunks = 1;
+    video_.n_steps = 1;
+    video_.n_chunks = int32_t(clip_starts_.size());
     clip_batch_ = {};
     clip_batch_.n_seq = 1;
     clip_batch_.phase = RAD_PHASE_PREFILL;
@@ -206,19 +213,22 @@ const RadBatch* RestorationDriver::next_clip(int step) {
         }
         clip_rgb_.resize(plane * clip_->frames.size());
         auto* pixels = reinterpret_cast<float*>(input_);
-        const auto first = clip_->frames.begin() + clip_starts_[clip_window_];
-        for (const auto& frame : std::span(first, video_.geom.frames)) {
+        const int last = int(clip_->frames.size()) - 1, start = clip_starts_[clip_window_];
+        const int staged = decl_.clip_history ? video_.enc_frames : video_.geom.frames;
+        for (int i = 0; i < staged; ++i) {
+            const auto& frame = clip_->frames[std::clamp(start + i, 0, last)];
             mm::Frame resized;
             if (frame.w != w || frame.h != h) mm::resize_lanczos_rgb(frame, w, h, &resized);
             const auto& rgb = resized.rgb.empty() ? frame.rgb : resized.rgb;
             pixels = std::copy(rgb.begin(), rgb.end(), pixels);
         }
-        for (int i = video_.geom.frames; i < video_.enc_frames; ++i)
+        for (int i = staged; i < video_.enc_frames; ++i)
             pixels = std::copy_n(pixels - plane, plane, pixels);
         const auto samples = plane * video_.enc_frames;
+        const uint64_t noise = clip_->seed + (decl_.clip_history ? clip_window_ : 0);
         auto* seed = reinterpret_cast<uint32_t*>(pixels);
-        seed[0] = uint32_t(clip_->seed);
-        seed[1] = uint32_t(clip_->seed >> 32);
+        seed[0] = uint32_t(noise);
+        seed[1] = uint32_t(noise >> 32);
         seed[2] = seed[0];
         seed[3] = seed[1] ^ 0x80000000u;
         // As in VideoDriver, host-side encoder ops also read this pinned table.
@@ -231,6 +241,7 @@ const RadBatch* RestorationDriver::next_clip(int step) {
         if (fatal_ < 0) return nullptr;
         input_in_flight_ = true;
     }
+    video_.chunk = int32_t(clip_window_);
     clip_batch_.n_tok = 0;
     if (pass_ == RAD_GEN_PASS_VSTEP)
         clip_batch_.n_tok = int64_t(video_.geom.lat_frames) * (h / decl_.latent_scale) *
@@ -256,6 +267,14 @@ int RestorationDriver::done_clip() {
         pass_ = RAD_GEN_PASS_VSTEP;
     } else if (pass_ == RAD_GEN_PASS_VSTEP) {
         pass_ = RAD_GEN_PASS_VDECODE;
+    } else if (decl_.clip_history) {
+        const int64_t plane = channels * video_.enc_width * video_.enc_height;
+        const int first = int(clip_window_) * decl_.clip_frames - decl_.clip_delay;
+        const auto* rgb = reinterpret_cast<const uint8_t*>(input_);
+        for (int i = 0; i < video_.n_frames_out; ++i)
+            if (first + i >= 0 && first + i < clip_->ticket->frames)
+                std::copy_n(rgb + i * plane, plane, clip_rgb_.data() + (first + i) * plane);
+        next_window();
     } else {
         // Each window cross-fades from the one before over the frames they share.
         const int64_t plane = channels * video_.enc_width * video_.enc_height;
@@ -269,23 +288,28 @@ int RestorationDriver::done_clip() {
                 *out = static_cast<uint8_t>(std::lround(*out + a * (*rgb - *out)));
         }
         std::copy(rgb, rgb + (video_.n_frames_out - shared) * plane, out);
-        readbacks_.clear();
-        if (++clip_window_ < clip_starts_.size()) {
-            pass_ = RAD_GEN_PASS_VENCODE;
-            return RAD_OK;
-        }
-        try {
-            VideoEvent frames;
-            frames.kind = VideoEvent::FRAMES;
-            frames.n = clip_->ticket->frames;
-            frames.rgb = std::move(clip_rgb_);
-            clip_->ticket->push(std::move(frames));
-            finish(RAD_OK);
-        } catch (const std::bad_alloc&) {
-            finish(RAD_E_NOMEM, "could not return restored frames");
-        }
+        next_window();
     }
     return RAD_OK;
+}
+
+/* Moves to the next window, or publishes the clip after the last. */
+void RestorationDriver::next_window() {
+    readbacks_.clear();
+    if (++clip_window_ < clip_starts_.size()) {
+        pass_ = RAD_GEN_PASS_VENCODE;
+        return;
+    }
+    try {
+        VideoEvent frames;
+        frames.kind = VideoEvent::FRAMES;
+        frames.n = clip_->ticket->frames;
+        frames.rgb = std::move(clip_rgb_);
+        clip_->ticket->push(std::move(frames));
+        finish(RAD_OK);
+    } catch (const std::bad_alloc&) {
+        finish(RAD_E_NOMEM, "could not return restored frames");
+    }
 }
 
 int64_t RestorationDriver::queued() const {

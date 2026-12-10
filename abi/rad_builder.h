@@ -1395,13 +1395,23 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
  * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
  * writes those frames to; 0 for both restores stills only. A window of the clip runs through the video
  * passes, staged by rad_arch_encode_geom (below); a longer clip is cut into windows that overlap by
- * at least a quarter and cross-fade. */
+ * at least a quarter and cross-fade.
+ *
+ * A model that streams declares `clip_history` > 0 and keeps its state from one window to the
+ * next. Window w (RadVideoGenBatch::chunk, from 0 of n_chunks) then stages the encode geometry's
+ * entry 23 frames from clip frame w clip_frames - clip_history, a frame before the first or past
+ * the last standing in for it; its decoder writes the clip_frames frames from
+ * w clip_frames - clip_delay, those outside the clip dropped. The windows are consecutive,
+ * ceil((frames + clip_delay) / clip_frames) of them, and window w draws its noise from the
+ * request's seed plus w. */
 typedef struct RadRestorationDecl {
     int32_t tile_side;
     int32_t latent_scale;
     rad_buf output;
     int32_t clip_frames;
     rad_buf clip_output;
+    int32_t clip_history;
+    int32_t clip_delay;
 } RadRestorationDecl;
 
 int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);

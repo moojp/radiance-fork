@@ -191,4 +191,68 @@ TEST(restoration_clip_runs_in_overlapping_windows_that_cross_fade) {
     CHECK_EQ(driver.running(), 0);
 }
 
+int64_t stream_geometry(int32_t, const int64_t* in, int32_t* out, int64_t cap) {
+    if (out) {
+        std::fill_n(out, cap, 0);
+        out[0] = in[0];
+        out[1] = in[1] / 8;
+        out[2] = in[2] / 8;
+        out[23] = in[0] + 3;
+        out[24] = in[0] / 4;
+    }
+    return 25;
+}
+
+TEST(restoration_clip_streams_in_consecutive_windows) {
+    rad::Program program;
+    program.restoration = {16, 8, 1, 4, 2, 2, 1};
+    Stream stream;
+    REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
+    RestorationDriver driver;
+    REQUIRE_EQ(driver.init(program, 0, stream.value, stream_geometry), RAD_OK);
+    ClipRestorationRequest request;
+    for (int f = 0; f < 6; ++f) request.frames.push_back({16, 16, std::vector<uint8_t>(16 * 16 * 3, f * 10)});
+    request.factor = 1;
+    request.fps = 24;
+    request.seed = 5;
+    request.ticket = std::make_shared<VideoTicket>();
+    auto ticket = request.ticket;
+    std::string why;
+    REQUIRE_EQ(driver.submit(std::move(request), &why), RAD_OK);
+    // Six frames and a delay of one in windows of four: two windows, each staging seven frames
+    // from two before its first.
+    CHECK_EQ(ticket->steps.load(), 6);
+    const std::array<std::array<int, 7>, 2> staged{{{0, 0, 0, 1, 2, 3, 4}, {2, 3, 4, 5, 5, 5, 5}}};
+    for (int window = 0; window < 2; ++window) {
+        const std::array passes{RAD_GEN_PASS_VENCODE, RAD_GEN_PASS_VSTEP, RAD_GEN_PASS_VDECODE};
+        for (const int pass : passes) {
+            const RadBatch* batch = driver.next(0);
+            REQUIRE(batch);
+            CHECK_EQ(batch->gen, pass);
+            CHECK_EQ(batch->vgen_b->chunk, window);
+            CHECK_EQ(batch->vgen_b->n_chunks, 2);
+            CHECK_EQ(batch->vgen_b->n_frames_out, 4);
+            if (pass == RAD_GEN_PASS_VENCODE) {
+                REQUIRE_EQ(rad_stream_sync(stream.value), RAD_OK);
+                const float* pixels = batch->vgen_b->enc_pixels;
+                for (int i = 0; i < 7; ++i) CHECK_EQ(pixels[i * 16 * 16 * 3], staged[window][i] * 10.0f);
+                CHECK_EQ(batch->vgen_b->seed[0], uint32_t(5 + window));
+            }
+            if (pass == RAD_GEN_PASS_VDECODE) {
+                REQUIRE_EQ(driver.readbacks().size(), 1u);
+                auto* out = static_cast<uint8_t*>(driver.readbacks().front().host);
+                for (int i = 0; i < 4; ++i) std::fill_n(out + i * 16 * 16 * 3, 16 * 16 * 3, 100 * window + i);
+            }
+            REQUIRE_EQ(driver.done(), RAD_OK);
+        }
+    }
+    VideoEvent event;
+    while (ticket->next(&event, 0, nullptr) && event.kind == VideoEvent::STEP) {}
+    CHECK_EQ(event.kind, VideoEvent::FRAMES);
+    REQUIRE_EQ(event.rgb.size(), size_t(6 * 16 * 16 * 3));
+    const std::array expected{1, 2, 3, 100, 101, 102};
+    for (int f = 0; f < 6; ++f) CHECK_EQ(int(event.rgb[f * 16 * 16 * 3]), expected[f]);
+    CHECK_EQ(ticket->status(), RAD_OK);
+}
+
 RAD_TEST_MAIN()
