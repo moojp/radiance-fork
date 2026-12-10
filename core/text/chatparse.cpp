@@ -129,7 +129,9 @@ private:
  * format's grammar accepts as a JSON-typed argument, quirks included, because the answer decides
  * whether the argument is typed or text:
  *
- *   * no whitespace before the value, any whitespace after and inside it;
+ *   * no whitespace before the value (St::ValJson strips at most one format-punctuation leading
+ *     newline when lead_newline() is true before feeding JsonScan), any whitespace after and
+ *     inside it;
  *   * a number may not be followed by a character that could have continued it (`01`, `1.`, `1-`
  *     are not numbers), while `true` and `null` may be followed by anything;
  *   * a raw control character or a non-JSON escape fails a string, as the schema's string rule
@@ -145,7 +147,10 @@ class JsonScan {
 public:
     enum Res : uint8_t { More, Fail, Done };
 
-    void reset() { st_ = Value; stack_.clear(); lit_ = nullptr; lpos_ = 0; need_ = 0; }
+    void reset(uint8_t root_types = COMMON_SCHEMA_TYPE_ALL) {
+        st_ = Value; stack_.clear(); lit_ = nullptr; lpos_ = 0; need_ = 0;
+        root_types_ = root_types;
+    }
 
     Res push(unsigned char c) {
         for (;;) {
@@ -186,15 +191,27 @@ public:
                 if (c >= '1' && c <= '9') { st_ = NumInt; return More; }
                 return Fail;
             case NumZero:
-                if (c == '.') { st_ = NumDot; return More; }
-                if (c == 'e' || c == 'E') { st_ = NumE; return More; }
+                if (c == '.') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumDot; return More;
+                }
+                if (c == 'e' || c == 'E') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumE; return More;
+                }
                 if (num_continues(c)) return Fail;
                 st_ = After;
                 continue;
             case NumInt:
                 if (c >= '0' && c <= '9') return More;
-                if (c == '.') { st_ = NumDot; return More; }
-                if (c == 'e' || c == 'E') { st_ = NumE; return More; }
+                if (c == '.') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumDot; return More;
+                }
+                if (c == 'e' || c == 'E') {
+                    if (stack_.empty() && !(root_types_ & COMMON_SCHEMA_TYPE_NUMBER)) return Fail;
+                    st_ = NumE; return More;
+                }
                 if (num_continues(c)) return Fail;
                 st_ = After;
                 continue;
@@ -271,26 +288,44 @@ private:
     }
 
     Res start_value(unsigned char c) {
+        const uint8_t allowed = stack_.empty() ? root_types_ : uint8_t(COMMON_SCHEMA_TYPE_ALL);
         switch (c) {
         case '{':
-            if (stack_.size() >= kMaxDepth) return Fail;
+            if (!(allowed & COMMON_SCHEMA_TYPE_OBJECT) || stack_.size() >= kMaxDepth) return Fail;
             stack_.push_back('{'); st_ = ObjOpen; return More;
         case '[':
-            if (stack_.size() >= kMaxDepth) return Fail;
+            if (!(allowed & COMMON_SCHEMA_TYPE_ARRAY) || stack_.size() >= kMaxDepth) return Fail;
             stack_.push_back('['); st_ = ArrOpen; return More;
-        case '"': st_ = Str; key_ = false; need_ = 0; return More;
-        case '-': st_ = NumMinus; return More;
-        case '0': st_ = NumZero; return More;
-        case 't': st_ = Lit; lit_ = "true";  lpos_ = 1; return More;
-        case 'f': st_ = Lit; lit_ = "false"; lpos_ = 1; return More;
-        case 'n': st_ = Lit; lit_ = "null";  lpos_ = 1; return More;
+        case '"':
+            if (!(allowed & COMMON_SCHEMA_TYPE_STRING)) return Fail;
+            st_ = Str; key_ = false; need_ = 0; return More;
+        case '-':
+            if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER))) return Fail;
+            st_ = NumMinus; return More;
+        case '0':
+            if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER))) return Fail;
+            st_ = NumZero; return More;
+        case 't':
+            if (!(allowed & COMMON_SCHEMA_TYPE_BOOLEAN)) return Fail;
+            st_ = Lit; lit_ = "true";  lpos_ = 1; return More;
+        case 'f':
+            if (!(allowed & COMMON_SCHEMA_TYPE_BOOLEAN)) return Fail;
+            st_ = Lit; lit_ = "false"; lpos_ = 1; return More;
+        case 'n':
+            if (!(allowed & COMMON_SCHEMA_TYPE_NULL)) return Fail;
+            st_ = Lit; lit_ = "null";  lpos_ = 1; return More;
         default:
-            if (c >= '1' && c <= '9') { st_ = NumInt; return More; }
+            if (c >= '1' && c <= '9') {
+                if (!(allowed & (COMMON_SCHEMA_TYPE_INTEGER | COMMON_SCHEMA_TYPE_NUMBER)))
+                    return Fail;
+                st_ = NumInt; return More;
+            }
             return Fail;
         }
     }
 
     St                st_ = Value;
+    uint8_t           root_types_ = COMMON_SCHEMA_TYPE_ALL;
     std::vector<char> stack_;
     const char*       lit_ = nullptr;
     size_t            lpos_ = 0;
@@ -925,7 +960,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
 
 namespace {
 struct Param {
-    bool typed = false;       /* read as JSON when it parses as JSON */
+    enum Mode : uint8_t { String, Json, Mixed };
+    Mode    mode = String;    /* String: always text; Json: JSON/Python; Mixed: allowed JSON or text */
+    uint8_t json_types = 0;   /* Mixed: bitmask of allowed non-string common_schema_type */
 };
 struct Tool {
     std::string name;
@@ -1187,7 +1224,18 @@ static int bind_tools(const ReplyFormat::Impl& F, const ojson& tools, ReplyParse
                  * undeclared arm as text (chatfmt.cpp); the parser does the same. */
                 if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
                 Param p;
-                p.typed = F.f.other_value == ChatValue::Json && !info.resolves_to_string(pschema);
+                if (F.f.other_value == ChatValue::Json) {
+                    const uint8_t types = info.allowed_types(pschema);
+                    const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+                    /* Unconstrained schemas (`{}`, `{"description": "..."}` -> ALL) keep the pure
+                     * JSON path (preserving quoted strings and Python coercion). */
+                    if (!(types & COMMON_SCHEMA_TYPE_STRING) || types == COMMON_SCHEMA_TYPE_ALL) {
+                        p.mode = Param::Json;
+                    } else if (non_string != COMMON_SCHEMA_TYPE_NONE) {
+                        p.mode = Param::Mixed;
+                        p.json_types = non_string;
+                    }
+                }
                 t.has_props = true;
                 if (required.count(pname)) {
                     t.has_required = true;
@@ -1440,6 +1488,8 @@ struct ReplyStream::Impl {
     /* a value */
     ValueOut    val;
     ValueOut::Mode vmode = ValueOut::String;
+    uint8_t     val_mixed_types = 0;    /* Mixed union: allowed non-string JSON types */
+    bool        val_lead_done = false;  /* St::ValJson: optional leading newline already read */
     JsonScan    js;
     std::string vheld;
     size_t      vs_pos = 0;
@@ -2357,11 +2407,16 @@ struct ReplyStream::Impl {
         name.clear();
         /* With typed tags the reply's own tag says JSON or string, for any name; else the
          * declared schema does. */
-        if (F.f.typed_tags() ? json_tag : (param && param->typed)) {
-            js.reset();
+        if (F.f.typed_tags() ? json_tag : (param && param->mode != Param::String)) {
+            val_mixed_types = F.f.typed_tags()
+                                  ? 0
+                                  : (param->mode == Param::Mixed ? param->json_types : 0);
+            js.reset(val_mixed_types ? val_mixed_types : uint8_t(COMMON_SCHEMA_TYPE_ALL));
             vheld.clear();
+            val_lead_done = !lead_newline();
             st = St::ValJson;
         } else {
+            val_mixed_types = 0;
             start_text_value(ValueOut::String);
         }
     }
@@ -2525,13 +2580,38 @@ struct ReplyStream::Impl {
         read_again(again);
     }
 
+    /* In St::ValJson, when lead_newline() is true, at most one leading '\n' or '\r\n' is format
+     * punctuation and skipped before JsonScan sees the value. Returns: 1 consumed (keep going),
+     * 0 not a leading newline (feed c to JsonScan), -1 lone '\r' followed by non-'\n' (fail JSON). */
+    int consume_json_lead(unsigned char c) {
+        if (vheld.empty()) {
+            if (c == '\n') { vheld.push_back('\n'); val_lead_done = true; return 1; }
+            if (c == '\r') { vheld.push_back('\r'); return 1; }
+            val_lead_done = true;
+            return 0;
+        }
+        /* vheld holds a lone '\r' waiting to see if '\n' follows. */
+        val_lead_done = true;
+        if (c == '\n') { vheld.push_back('\n'); return 1; }
+        return -1;
+    }
+
     /* A JSON-typed value that parsed and then met its suffix: the JSON text and the whitespace
      * after it. A client's JSON parser is slightly stricter than JsonScan's reading of the
      * grammar's JSON (a number past a double's range such as `1e400`, an unpaired UTF-16
      * surrogate escape, a vertical tab or form feed after the value). Such a value is read by the
      * grammar's other arm, as text, so the arguments stay JSON. */
     void json_value_done(std::string_view text) {
-        begin_value_out(ValueOut::Raw, /*json=*/Json::accept(text));
+        const bool ok = Json::accept(text);
+        if (val_mixed_types && !ok) {
+            begin_value_out(ValueOut::String);
+            val.add(text.data(), text.size(), scratch);
+            val.finish(false, scratch);
+            scratch += '"';
+            flush_scratch();
+            return;
+        }
+        begin_value_out(ValueOut::Raw, /*json=*/ok);
         val.add(text.data(), text.size(), scratch);
         val.finish(false, scratch);
         flush_scratch();
@@ -2888,12 +2968,25 @@ struct ReplyStream::Impl {
         case St::ValJson: {
             for (; p < e; ++p) {
                 const unsigned char c = (unsigned char)*p;
+                /* Skip at most one punctuation leading \n or \r\n before feeding JsonScan. */
+                if (!val_lead_done) {
+                    const int lead = consume_json_lead(c);
+                    if (lead > 0) continue;
+                    if (lead < 0) {
+                        vheld.push_back((char)c);
+                        start_text_value(val_mixed_types ? ValueOut::String : ValueOut::Raw);
+                        read_again(vheld);
+                        vheld.clear();
+                        return p + 1;
+                    }
+                }
                 const JsonScan::Res r = js.push(c);
                 if (r == JsonScan::More) { vheld.push_back((char)c); continue; }
                 if (r == JsonScan::Fail) {
-                    /* Not JSON: the argument is its text, read again from its first byte. */
+                    /* Not JSON (or not an allowed non-string type in a mixed union): the argument
+                     * is its text, read again from its first byte. */
                     vheld.push_back((char)c);
-                    start_text_value(ValueOut::Raw);
+                    start_text_value(val_mixed_types ? ValueOut::String : ValueOut::Raw);
                     read_again(vheld);
                     vheld.clear();
                     return p + 1;

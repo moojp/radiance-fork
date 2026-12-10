@@ -1682,6 +1682,181 @@ bool common_schema_info::unsatisfiable(const rad::Json & schema) const {
     return common_schema_converter::is_unsatisfiable(schema);
 }
 
+// RADIANCE: determine the set of JSON value types a schema permits, so tagged tool-call formats
+// can distinguish pure string parameters, pure non-string JSON parameters, and mixed unions
+// (such as anyOf: [string, array] or type: ["string", "null"]).
+uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
+    auto type_of_name = [](const std::string & name) -> uint8_t {
+        if (name == "string")  return COMMON_SCHEMA_TYPE_STRING;
+        if (name == "integer") return COMMON_SCHEMA_TYPE_INTEGER;
+        if (name == "number")  return COMMON_SCHEMA_TYPE_NUMBER | COMMON_SCHEMA_TYPE_INTEGER;
+        if (name == "boolean") return COMMON_SCHEMA_TYPE_BOOLEAN;
+        if (name == "null")    return COMMON_SCHEMA_TYPE_NULL;
+        if (name == "array")   return COMMON_SCHEMA_TYPE_ARRAY;
+        if (name == "object")  return COMMON_SCHEMA_TYPE_OBJECT;
+        return COMMON_SCHEMA_TYPE_NONE;
+    };
+    auto type_of_value = [](const json & val) -> uint8_t {
+        if (val.is_string())         return COMMON_SCHEMA_TYPE_STRING;
+        if (val.is_boolean())        return COMMON_SCHEMA_TYPE_BOOLEAN;
+        if (val.is_null())           return COMMON_SCHEMA_TYPE_NULL;
+        if (val.is_number_integer()) return COMMON_SCHEMA_TYPE_INTEGER;
+        if (val.is_number_float())   return COMMON_SCHEMA_TYPE_NUMBER | COMMON_SCHEMA_TYPE_INTEGER;
+        if (val.is_array())          return COMMON_SCHEMA_TYPE_ARRAY;
+        if (val.is_object())         return COMMON_SCHEMA_TYPE_OBJECT;
+        return COMMON_SCHEMA_TYPE_NONE;
+    };
+    auto has_string_format = [](const json & s) -> bool {
+        if (!s.contains("format") || !s["format"].is_string()) {
+            return false;
+        }
+        const std::string & fmt = s["format"].get_ref<const std::string &>();
+        return fmt == "date" || fmt == "time" || fmt == "date-time" ||
+               fmt == "uri" || fmt == "email" || fmt == "hostname" ||
+               fmt == "ipv4" || fmt == "ipv6" || fmt.find("uuid") == 0;
+    };
+
+    struct type_res {
+        uint8_t mask;
+        uint8_t hint;
+        bool    explicit_type;
+    };
+    auto resolve = [](type_res r) -> uint8_t {
+        if (!r.explicit_type && r.hint != COMMON_SCHEMA_TYPE_NONE) {
+            return r.mask & r.hint;
+        }
+        return r.mask;
+    };
+
+    std::unordered_set<std::string> visited_refs;
+    size_t visits = 0;
+    constexpr size_t kMaxTypeVisits = 4096;
+    std::function<type_res(const json &)> check = [&](const json & s) -> type_res {
+        if (++visits > kMaxTypeVisits) {
+            return { COMMON_SCHEMA_TYPE_ALL, COMMON_SCHEMA_TYPE_NONE, true };
+        }
+        if (s.is_boolean()) {
+            return s.get<bool>()
+                       ? type_res{ COMMON_SCHEMA_TYPE_ALL, COMMON_SCHEMA_TYPE_NONE, false }
+                       : type_res{ COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+        }
+        if (!s.is_object() || common_schema_converter::is_unsatisfiable(s)) {
+            return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+        }
+
+        uint8_t mask = COMMON_SCHEMA_TYPE_ALL;
+        uint8_t hint = COMMON_SCHEMA_TYPE_NONE;
+        bool explicit_type = false;
+
+        if (s.contains("$ref") && s["$ref"].is_string()) {
+            const std::string & ref = s["$ref"].get_ref<const std::string &>();
+            if (visited_refs.find(ref) != visited_refs.end()) {
+                return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+            }
+            auto it = impl_->_refs.find(ref);
+            if (it == impl_->_refs.end()) {
+                return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+            }
+            visited_refs.insert(ref);
+            const type_res r = check(it->second);
+            visited_refs.erase(ref);
+            mask &= r.mask;
+            hint |= r.hint;
+            explicit_type |= r.explicit_type;
+        }
+
+        if (s.contains("type")) {
+            const json & schema_type = s["type"];
+            if (schema_type.is_string()) {
+                mask &= type_of_name(schema_type.get_ref<const std::string &>());
+                explicit_type = true;
+            } else if (schema_type.is_array()) {
+                uint8_t tm = COMMON_SCHEMA_TYPE_NONE;
+                for (const auto & t : schema_type) {
+                    if (t.is_string()) {
+                        tm |= type_of_name(t.get_ref<const std::string &>());
+                    }
+                }
+                mask &= tm;
+                explicit_type = true;
+            }
+        }
+
+        if (s.contains("oneOf") && s["oneOf"].is_array()) {
+            uint8_t um = COMMON_SCHEMA_TYPE_NONE;
+            for (const auto & alt : s["oneOf"]) {
+                um |= resolve(check(alt));
+            }
+            mask &= um;
+            explicit_type = true;
+        }
+
+        if (s.contains("anyOf") && s["anyOf"].is_array()) {
+            uint8_t um = COMMON_SCHEMA_TYPE_NONE;
+            for (const auto & alt : s["anyOf"]) {
+                um |= resolve(check(alt));
+            }
+            mask &= um;
+            explicit_type = true;
+        }
+
+        // Propagate explicit type constraints and structural hints separately across allOf so a
+        // standalone constraint subschema (e.g. `{"minLength": 1}` alongside `{"type": ["string",
+        // "null"]}`) does not drop non-string types, while hint-only allOf schemas still infer a
+        // type when nothing sets an explicit one.
+        if (s.contains("allOf") && s["allOf"].is_array()) {
+            for (const auto & comp : s["allOf"]) {
+                const type_res r = check(comp);
+                mask &= r.mask;
+                hint |= r.hint;
+                explicit_type |= r.explicit_type;
+            }
+        }
+
+        if (s.contains("const")) {
+            mask &= type_of_value(s["const"]);
+            explicit_type = true;
+        }
+
+        if (s.contains("enum") && s["enum"].is_array()) {
+            uint8_t em = COMMON_SCHEMA_TYPE_NONE;
+            for (const auto & val : s["enum"]) {
+                em |= type_of_value(val);
+            }
+            mask &= em;
+            explicit_type = true;
+        }
+
+        if (!explicit_type) {
+            if (s.contains("pattern") || s.contains("minLength") || s.contains("maxLength") ||
+                has_string_format(s)) {
+                hint |= COMMON_SCHEMA_TYPE_STRING;
+            }
+            if (s.contains("properties") || s.contains("patternProperties") ||
+                s.contains("minProperties") || s.contains("maxProperties") ||
+                s.contains("required") ||
+                (s.contains("additionalProperties") && s["additionalProperties"] != true)) {
+                hint |= COMMON_SCHEMA_TYPE_OBJECT;
+            }
+            if (s.contains("items") || s.contains("prefixItems") ||
+                s.contains("minItems") || s.contains("maxItems") ||
+                s.contains("contains") || s.contains("uniqueItems")) {
+                hint |= COMMON_SCHEMA_TYPE_ARRAY;
+            }
+            if (s.contains("minimum") || s.contains("maximum") ||
+                s.contains("exclusiveMinimum") || s.contains("exclusiveMaximum") ||
+                s.contains("multipleOf")) {
+                hint |= COMMON_SCHEMA_TYPE_NUMBER | COMMON_SCHEMA_TYPE_INTEGER;
+            }
+        }
+
+        return { mask, hint, explicit_type };
+    };
+
+    return resolve(check(schema));
+}
+
+// RADIANCE: unused, kept for upstream ports -- use allowed_types() instead.
 // Determines if a JSON schema can resolve to a string type through any path.
 // Some models emit raw string values rather than JSON-encoded strings for string parameters.
 // If any branch of the schema (via oneOf, anyOf, $ref, etc.) permits a string, this returns

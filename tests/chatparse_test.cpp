@@ -3408,4 +3408,407 @@ TEST(loose_dsml_stays_within_single_tag_and_preserves_prose) {
     CHECK(bparsed.calls.empty());
 }
 
+/* Mixed-union parameters (anyOf / oneOf / type-array / $ref / enum / allOf combining "string"
+ * with one or more non-string JSON types) parse valid JSON values of the allowed non-string
+ * types while keeping raw strings, disallowed JSON types, and trailing-text values as strings. */
+TEST(mixed_union_parameters_parse_allowed_json_types_and_keep_strings) {
+    const json tools = json::parse(R"([
+      {"type":"function","function":{
+        "name":"homeassistant__GetLiveContext",
+        "description":"Get current state of devices.",
+        "parameters":{
+          "type":"object",
+          "$defs":{
+            "Domain":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
+            "AllTypes":{"type":["string","number","boolean","null","array","object"]}
+          },
+          "properties":{
+            "name":{"type":"string"},
+            "domain":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
+            "label":{"type":["string","null"]},
+            "count":{"oneOf":[{"type":"string"},{"type":"integer"}]},
+            "ratio":{"anyOf":[{"type":"string"},{"type":"number"}]},
+            "flag":{"type":["string","boolean"]},
+            "meta":{"anyOf":[{"type":"string"},{"type":"object"}]},
+            "ref_domain":{"$ref":"#/$defs/Domain"},
+            "ref_narrow":{"$ref":"#/$defs/Domain","type":"string"},
+            "ref_min":{"$ref":"#/$defs/Domain","minLength":1},
+            "ref_all_min":{"$ref":"#/$defs/AllTypes","minLength":1},
+            "never_union":{"anyOf":[{"type":"string"},{"not":{}}]},
+            "nullable_min":{"type":["string","null"],"minLength":1},
+            "allof_min":{"allOf":[{"type":["string","null"]},{"minLength":1}]},
+            "allof_ref_min":{"allOf":[{"$ref":"#/$defs/Domain"},{"minLength":1}]},
+            "mixed_enum":{"enum":["auto",1,true,null]},
+            "allof_union":{"allOf":[{"anyOf":[{"type":"string"},{"type":"array"}]},{"description":"doc"}]}
+          }
+        }
+      }}
+    ])");
+
+    struct Case {
+        const char* param;
+        const char* xml_value;
+        const char* expected_args;
+    };
+    const std::vector<Case> cases = {
+        /* Exact reproduction table from issue */
+        { "domain", "[\"light\"]", "{\"domain\":[\"light\"]}" },
+        { "domain", "[\"light\", \"switch\"]", "{\"domain\":[\"light\", \"switch\"]}" },
+        { "domain", "light", "{\"domain\":\"light\"}" },
+        { "domain", "123", "{\"domain\":\"123\"}" },
+        { "label",  "null", "{\"label\":null}" },
+        { "label",  "office", "{\"label\":\"office\"}" },
+        { "name",   "[\"literal\"]", "{\"name\":\"[\\\"literal\\\"]\"}" },
+        { "name",   "null", "{\"name\":\"null\"}" },
+        /* Disallowed JSON types, quoted strings, prefixes, trailing text, empty, Python literals */
+        { "domain", "null", "{\"domain\":\"null\"}" },
+        { "domain", "true", "{\"domain\":\"true\"}" },
+        { "domain", "{\"a\":1}", "{\"domain\":\"{\\\"a\\\":1}\"}" },
+        { "domain", "\"light\"", "{\"domain\":\"\\\"light\\\"\"}" },
+        { "domain", "[\"light\"] extra", "{\"domain\":\"[\\\"light\\\"] extra\"}" },
+        { "domain", "", "{\"domain\":\"\"}" },
+        { "label",  "nullify", "{\"label\":\"nullify\"}" },
+        { "label",  "None", "{\"label\":\"None\"}" },
+        { "label",  "True", "{\"label\":\"True\"}" },
+        { "label",  "123", "{\"label\":\"123\"}" },
+        { "label",  "", "{\"label\":\"\"}" },
+        /* Integer vs number discrimination */
+        { "count",  "42", "{\"count\":42}" },
+        { "count",  "-7", "{\"count\":-7}" },
+        { "count",  "0", "{\"count\":0}" },
+        { "count",  "1.5", "{\"count\":\"1.5\"}" },
+        { "count",  "1e2", "{\"count\":\"1e2\"}" },
+        { "count",  "01", "{\"count\":\"01\"}" },
+        { "count",  "42px", "{\"count\":\"42px\"}" },
+        { "ratio",  "1.5", "{\"ratio\":1.5}" },
+        { "ratio",  "42", "{\"ratio\":42}" },
+        { "ratio",  "1e400", "{\"ratio\":\"1e400\"}" },
+        /* Boolean, object, $ref, unsatisfiable union branch, sibling constraints, enum, allOf */
+        { "flag",   "true", "{\"flag\":true}" },
+        { "flag",   "false", "{\"flag\":false}" },
+        { "flag",   "trueish", "{\"flag\":\"trueish\"}" },
+        { "meta",   "{\"k\":[1,true]}", "{\"meta\":{\"k\":[1,true]}}" },
+        { "meta",   "[1,2]", "{\"meta\":\"[1,2]\"}" },
+        { "ref_domain", "[\"light\"]", "{\"ref_domain\":[\"light\"]}" },
+        { "ref_domain", "123", "{\"ref_domain\":\"123\"}" },
+        { "ref_narrow", "[\"light\"]", "{\"ref_narrow\":\"[\\\"light\\\"]\"}" },
+        { "ref_min", "[\"light\"]", "{\"ref_min\":[\"light\"]}" },
+        { "ref_all_min", "[\"light\"]", "{\"ref_all_min\":[\"light\"]}" },
+        { "ref_all_min", "null", "{\"ref_all_min\":null}" },
+        { "never_union", "[\"light\"]", "{\"never_union\":\"[\\\"light\\\"]\"}" },
+        { "nullable_min", "null", "{\"nullable_min\":null}" },
+        { "nullable_min", "abc", "{\"nullable_min\":\"abc\"}" },
+        { "allof_min", "null", "{\"allof_min\":null}" },
+        { "allof_min", "abc", "{\"allof_min\":\"abc\"}" },
+        { "allof_min", "123", "{\"allof_min\":\"123\"}" },
+        { "allof_ref_min", "[\"light\"]", "{\"allof_ref_min\":[\"light\"]}" },
+        { "allof_ref_min", "123", "{\"allof_ref_min\":\"123\"}" },
+        { "mixed_enum", "1", "{\"mixed_enum\":1}" },
+        { "mixed_enum", "true", "{\"mixed_enum\":true}" },
+        { "mixed_enum", "null", "{\"mixed_enum\":null}" },
+        { "mixed_enum", "auto", "{\"mixed_enum\":\"auto\"}" },
+        { "mixed_enum", "[1]", "{\"mixed_enum\":\"[1]\"}" },
+        { "allof_union", "[\"a\"]", "{\"allof_union\":[\"a\"]}" },
+        { "allof_union", "123", "{\"allof_union\":\"123\"}" },
+    };
+
+    const Model qwen4{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    std::vector<Model> all_models = models();
+    all_models.push_back(qwen4);
+
+    for (const Model& m : all_models) {
+        Bench* b = bench(m, ChatRequest{}, tools);
+        REQUIRE(b != nullptr);
+        const std::string T = "Thinking.\n</think>\n\n";
+        for (const Case& k : cases) {
+            const std::string reply = T + C(m, "homeassistant__GetLiveContext",
+                                            { { k.param, k.xml_value } });
+            bool strict = false;
+            const ReplyMessage parsed = b->new_parse(reply, &strict);
+            CHECK(strict);
+            REQUIRE_EQ(parsed.calls.size(), size_t(1));
+            CHECK_EQ(parsed.calls[0].name, std::string("homeassistant__GetLiveContext"));
+            CHECK_EQ(parsed.calls[0].arguments, std::string(k.expected_args));
+            CHECK(parsed.calls[0].closed);
+
+            /* Differential check against legacy PEG oracle (except 1e400 where client JSON
+             * rejects double overflow and the streaming parser quotes it as a string). */
+            if (std::string(k.xml_value) != "1e400") {
+                const Verdict v = compare(*b, reply);
+                const std::string why = judge(v);
+                if (!why.empty())
+                    ::radtest::fail(__FILE__, __LINE__,
+                                    m.name + " " + k.param + "=" + k.xml_value + ": " + why +
+                                        "\n" + v.detail);
+            }
+
+            /* Streaming contract across whole, 2-way, byte-by-byte, and random cuts. */
+            const std::string err = stream_all(b->parser(), reply);
+            if (!err.empty())
+                ::radtest::fail(__FILE__, __LINE__,
+                                m.name + " stream " + k.param + "=" + k.xml_value + ": " + err);
+        }
+
+        /* Truncation at every byte on a multi-argument mixed-union call. */
+        const std::string multi = T + C(m, "homeassistant__GetLiveContext",
+                                        { { "domain", "[\"light\"]" },
+                                          { "label", "null" },
+                                          { "count", "42" },
+                                          { "name", "[\"literal\"]" } });
+        for (size_t n = 0; n <= multi.size(); ++n) {
+            const std::string err = stream_all(b->parser(), multi.substr(0, n), 0);
+            if (!err.empty()) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                m.name + " truncated at " + std::to_string(n) + ": " + err);
+                break;
+            }
+        }
+
+        /* Grammar admits both structured JSON and raw string values, and matches vendored. */
+        if (!b->prompt().grammar.empty()) {
+            const ChatGrammar g = make_grammar(b->format(), tools, b->prompt().generation_prompt);
+            CHECK_EQ(gbnf_admits(g.text, C(m, "homeassistant__GetLiveContext",
+                                           { { "domain", "[\"light\"]" },
+                                             { "label", "null" } })), 1);
+            CHECK_EQ(gbnf_admits(g.text, C(m, "homeassistant__GetLiveContext",
+                                           { { "domain", "light" },
+                                             { "label", "office" } })), 1);
+            ChatFormat raw = b->format();
+            raw.string_value = ChatValue::Raw;
+            const ChatGrammar graw = make_grammar(raw, tools, b->prompt().generation_prompt);
+            CHECK_EQ(graw.text, widened(raw, b->prompt().grammar, true));
+        }
+    }
+
+    /* Declared Qwen format matches derived Qwen4 format on grammar and loose calls. */
+    const RadChatFormat c = qwen_abi();
+    const ChatFormat declared = abi_format(&c);
+    Bench* qb = bench(qwen4, ChatRequest{}, tools);
+    REQUIRE(qb != nullptr);
+    CHECK_EQ(make_grammar(declared, tools, qb->prompt().generation_prompt).text,
+             make_grammar(qb->format(), tools, qb->prompt().generation_prompt).text);
+
+    /* Loose Qwen call without <tool_call> wrapper still parses allowed non-string JSON types. */
+    const std::string loose_reply =
+        "Thinking.\n</think>\n\n"
+        "<function=homeassistant__GetLiveContext>\n"
+        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
+        "<parameter=label>\nnull\n</parameter>\n"
+        "<parameter=name>\n[\"literal\"]\n</parameter>\n"
+        "</function>";
+    const ReplyMessage loose_parsed = qb->new_parse(loose_reply);
+    REQUIRE_EQ(loose_parsed.calls.size(), size_t(1));
+    CHECK_EQ(loose_parsed.calls[0].arguments,
+             std::string("{\"domain\":[\"light\"],\"label\":null,\"name\":\"[\\\"literal\\\"]\"}"));
+    check_stream_ok(qb->parser(), loose_reply);
+
+    /* Leading-whitespace value_suffix (e.g. "\n</parameter>\n") also preserves mixed unions. */
+    RadChatFormat ws_abi = qwen_abi();
+    ws_abi.arg_value_suffix = "\n</parameter>\n";
+    ReplyOptions ws_opt;
+    ws_opt.tools = &tools;
+    const auto ws_parser = parser_of(abi_format(&ws_abi), ws_opt);
+    REQUIRE(ws_parser != nullptr);
+    const std::string ws_reply =
+        "<tool_call>\n<function=homeassistant__GetLiveContext>\n"
+        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
+        "<parameter=label>\nnull\n</parameter>\n"
+        "<parameter=count>\n1.5\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const ReplyMessage ws_parsed = reply_parse(*ws_parser, ws_reply);
+    REQUIRE_EQ(ws_parsed.calls.size(), size_t(1));
+    CHECK_EQ(ws_parsed.calls[0].arguments,
+             std::string("{\"domain\":[\"light\"],\"label\":null,\"count\":\"1.5\"}"));
+    check_stream_ok(*ws_parser, ws_reply);
+}
+
+/* A tool set whose only typed arguments are scalar mixed unions (no object/array rules) still
+ * builds the exact same GBNF grammar as the vendored generator. */
+TEST(mixed_union_grammar_matches_vendored_for_scalar_only_union) {
+    const std::vector<json> scalar_sets = {
+        json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+          "properties":{"label":{"type":["string","null"]}}}}}])"),
+        json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+          "properties":{"count":{"oneOf":[{"type":"string"},{"type":"integer"}]}}}}}])"),
+        json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+          "properties":{"flag":{"type":["string","boolean"]},"ratio":{"type":["string","number"]}}}}}])"),
+    };
+    for (const json& tools : scalar_sets) {
+        Bench* b = bench(models()[0], ChatRequest{}, tools);
+        REQUIRE(b != nullptr);
+        REQUIRE(!b->prompt().grammar.empty());
+        ChatFormat raw = b->format();
+        raw.string_value = ChatValue::Raw;
+        const ChatGrammar g = make_grammar(raw, tools, b->prompt().generation_prompt);
+        CHECK_EQ(g.text, widened(raw, b->prompt().grammar, true));
+    }
+}
+
+/* Under typed argument tags, a mixed union parameter allows either the text tag (read as raw
+ * string) or the JSON tag (read as JSON), while pure string and pure non-string keep their
+ * single schema-mandated tag. */
+TEST(typed_argument_tags_allow_either_tag_for_mixed_unions) {
+    const ChatFormat f = typed_tags_format();
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"query",
+      "parameters":{"type":"object","properties":{
+        "name":{"type":"string"},
+        "limit":{"type":"integer"},
+        "domain":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}
+      },"required":["domain"]}}}])");
+    std::string why;
+    ChatGrammarRequest gq;
+    gq.tools = &tools;
+    ChatGrammar g;
+    CHECK_OK(chat_format_grammar(f, gq, &g, &why));
+
+    const std::string as_text = "<calls>\n<invoke name=\"query\">\n"
+                                "<arg name=\"domain\" type=\"text\">light</arg>\n"
+                                "</invoke>\n</calls>";
+    const std::string as_json = "<calls>\n<invoke name=\"query\">\n"
+                                "<arg name=\"domain\" type=\"json\">[\"light\"]</arg>\n"
+                                "</invoke>\n</calls>";
+    CHECK_EQ(object_admits(g.text, as_text), 1);
+    CHECK_EQ(object_admits(g.text, as_json), 1);
+    auto rule_line = [&](const std::string& rule) -> std::string {
+        const size_t at = g.text.find(rule + " ::=");
+        if (at == std::string::npos) return {};
+        return g.text.substr(at, g.text.find('\n', at) - at);
+    };
+    const std::string name_line = rule_line("tool-query-arg-name");
+    const std::string limit_line = rule_line("tool-query-arg-limit");
+    const std::string domain_line = rule_line("tool-query-arg-domain");
+    REQUIRE(!name_line.empty() && !limit_line.empty() && !domain_line.empty());
+    CHECK(name_line.find("type=\\\"text\\\">") != std::string::npos);
+    CHECK(name_line.find("type=\\\"json\\\">") == std::string::npos);
+    CHECK(limit_line.find("type=\\\"json\\\">") != std::string::npos);
+    CHECK(limit_line.find("type=\\\"text\\\">") == std::string::npos);
+    CHECK(domain_line.find("type=\\\"text\\\">") != std::string::npos);
+    CHECK(domain_line.find("type=\\\"json\\\">") != std::string::npos);
+
+    ReplyOptions ro;
+    ro.tools = &tools;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    const ReplyMessage m1 = reply_parse(*p, as_text);
+    const ReplyMessage m2 = reply_parse(*p, as_json);
+    REQUIRE_EQ(m1.calls.size(), size_t(1));
+    REQUIRE_EQ(m2.calls.size(), size_t(1));
+    CHECK_EQ(m1.calls[0].arguments, std::string("{\"domain\":\"light\"}"));
+    CHECK_EQ(m2.calls[0].arguments, std::string("{\"domain\":[\"light\"]}"));
+}
+
+/* Parameters with no type constraint (`{}` or `{"description": "..."}`) keep the pure-JSON path:
+ * quoted JSON strings unquote, Python literals/containers coerce, and declared/derived grammars
+ * agree. Structural keywords without `type` (e.g. `required`, `uniqueItems`) also stay pure JSON. */
+TEST(unconstrained_parameters_preserve_pure_json_behavior) {
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"set_val",
+      "description":"Set an arbitrary value.",
+      "parameters":{"type":"object","properties":{
+        "any_empty":{},
+        "any_desc":{"description":"any JSON value"},
+        "obj_req":{"required":["a"]},
+        "arr_uniq":{"uniqueItems":true}
+      }}}}])");
+
+    struct Case {
+        const char* param;
+        const char* xml_value;
+        const char* expected_args;
+    };
+    const std::vector<Case> cases = {
+        { "any_empty", "\"foo\"", "{\"any_empty\":\"foo\"}" },
+        { "any_empty", "[\"a\"]", "{\"any_empty\":[\"a\"]}" },
+        { "any_empty", "{\"k\":1}", "{\"any_empty\":{\"k\":1}}" },
+        { "any_empty", "42", "{\"any_empty\":42}" },
+        { "any_empty", "True", "{\"any_empty\":true}" },
+        { "any_empty", "None", "{\"any_empty\":null}" },
+        { "any_empty", "['a']", "{\"any_empty\":[\"a\"]}" },
+        { "any_empty", "hello", "{\"any_empty\":\"hello\"}" },
+        { "any_desc",  "\"bar\"", "{\"any_desc\":\"bar\"}" },
+        { "any_desc",  "True", "{\"any_desc\":true}" },
+        { "any_desc",  "['x']", "{\"any_desc\":[\"x\"]}" },
+        { "obj_req",   "{'a': 1}", "{\"obj_req\":{\"a\": 1}}" },
+        { "arr_uniq",  "['a', 'b']", "{\"arr_uniq\":[\"a\", \"b\"]}" },
+    };
+
+    const Model qwen4{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    Bench* b = bench(qwen4, ChatRequest{}, tools);
+    REQUIRE(b != nullptr);
+    const std::string T = "Thinking.\n</think>\n\n";
+    for (const Case& k : cases) {
+        const std::string reply = T + C(qwen4, "set_val", { { k.param, k.xml_value } });
+        bool strict = false;
+        const ReplyMessage m = b->new_parse(reply, &strict);
+        CHECK(strict);
+        REQUIRE_EQ(m.calls.size(), size_t(1));
+        CHECK_EQ(m.calls[0].arguments, std::string(k.expected_args));
+        check_stream_ok(b->parser(), reply);
+    }
+
+    /* Grammar matches the vendored generator byte for byte. */
+    Bench* b38 = bench(models()[0], ChatRequest{}, tools);
+    REQUIRE(b38 != nullptr);
+    REQUIRE(!b38->prompt().grammar.empty());
+    ChatFormat raw = b38->format();
+    raw.string_value = ChatValue::Raw;
+    CHECK_EQ(make_grammar(raw, tools, b38->prompt().generation_prompt).text,
+             widened(raw, b38->prompt().grammar, true));
+}
+
+/* On a format where `lead_newline()` is true (`value_newlines` set and `arg_name_suffix` does
+ * not end with '\n'), St::ValJson skips at most one leading '\n' or '\r\n' before JsonScan,
+ * streaming cleanly byte-by-byte and at every truncation. */
+TEST(leading_newline_json_values_stream_byte_by_byte) {
+    RadChatFormat c = qwen_abi();
+    c.arg_name_suffix = ">";
+    c.arg_value_suffix = "</parameter>";
+    const ChatFormat f = abi_format(&c);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
+      "parameters":{"type":"object","properties":{
+        "domain":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
+        "tags":{"type":"array","items":{"type":"string"}}
+      }}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    struct Case {
+        const char* param;
+        std::string raw_val;
+        std::string expected;
+    };
+    const std::vector<Case> cases = {
+        { "domain", "\n[\"light\"]\n",      "{\"domain\":[\"light\"]}" },
+        { "domain", "\r\n[\"light\"]\r\n",  "{\"domain\":[\"light\"]}" },
+        { "domain", "[\"light\"]",          "{\"domain\":[\"light\"]}" },
+        { "domain", "\n\n[\"light\"]\n",    "{\"domain\":\"\\n[\\\"light\\\"]\"}" },
+        { "domain", "\r[\"light\"]\n",      "{\"domain\":\"\\r[\\\"light\\\"]\"}" },
+        { "tags",   "\n[\"a\"]\n",          "{\"tags\":[\"a\"]}" },
+        { "tags",   "\r\n[\"a\"]\r\n",      "{\"tags\":[\"a\"]}" },
+        { "tags",   "\n['a']\n",            "{\"tags\":[\"a\"]}" },
+        { "tags",   "\n\n[\"a\"]\n",        "{\"tags\":[\"a\"]}" },
+    };
+    for (const Case& k : cases) {
+        const std::string reply = std::string("<tool_call>\n<function=f>\n<parameter=") +
+                                  k.param + ">" + k.raw_val +
+                                  "</parameter>\n</function>\n</tool_call>";
+        bool strict = false;
+        const ReplyMessage m = reply_parse(*p, reply, &strict);
+        CHECK(strict);
+        REQUIRE_EQ(m.calls.size(), size_t(1));
+        CHECK_EQ(m.calls[0].arguments, k.expected);
+        const std::string err = stream_all(*p, reply);
+        if (!err.empty()) ::radtest::fail(__FILE__, __LINE__, err);
+        for (size_t n = 0; n <= reply.size(); ++n) {
+            const std::string terr = stream_all(*p, reply.substr(0, n), 0);
+            if (!terr.empty()) {
+                ::radtest::fail(__FILE__, __LINE__,
+                                "truncated at " + std::to_string(n) + ": " + terr);
+                break;
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()
