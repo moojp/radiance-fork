@@ -78,6 +78,7 @@ namespace rad {
 
 class Plan;
 class Program;
+class RadFile;
 class Registry;
 struct GtKern;
 struct OpInfo;
@@ -202,6 +203,9 @@ struct GtLayer {
     int     n_slots = 0;
     uint64_t gu_tab = 0, gus_tab = 0, dn_tab = 0, dns_tab = 0;   /* card 1 */
     int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices, at the FULL expert count */
+    /* The slab holds a DECODED copy of this layer's experts (gtconvert), not the container's form,
+     * so the rows are admitted against the destination encoding instead of the container's. */
+    bool    decoded = false;
     /* The compact expert space's own rows: the launcher reads `n_expert` from the frozen geometry, so
      * a compact launch needs a row resolved AT THAT COUNT, and a selection inside the pass would be
      * host work on the critical path. A layer's live count alternates between a handful of values
@@ -260,6 +264,11 @@ struct GtStats {
     uint64_t max_T = 0;             /* the widest padded row count seen */
     uint64_t max_plane_row = 0;     /* the highest plane row the down GEMM stored into */
     uint64_t check_rows = 0;        /* rows the tail served while CHECK mode was on */
+    /* The mirror's two sources (docs/GPU-TAIL.md, "the load line says which"): experts copied as
+     * they are, and experts decoded into the row's form from the container. */
+    uint64_t native_experts = 0;
+    uint64_t conv_experts = 0;
+    uint64_t conv_refused = 0;      /* candidates a form refused, by name, at load */
 };
 
 struct GtState {
@@ -332,6 +341,10 @@ struct GtState {
     /* The declared program (the weight forms the refusal filter reads) and where the per-pass
      * pointer tables live inside the pinned staging. */
     const Program* prog = nullptr;
+    /* The container, for the ONE reader that cannot use the pool's copy: a form the tail's row
+     * cannot read is decoded from the container's own planes at load (core/runtime/gtconvert.h),
+     * because the pool holds the rank card's kernel's relaid image of it, not the encoding's. */
+    const RadFile* file = nullptr;
     int64_t        tab_off = 0;
 
     /* The worker. */
@@ -354,6 +367,11 @@ struct GtState {
  * takes them, and `radiance_home` is where the tail card's tuning cache lives. */
 struct GtOpen {
     const Plan*     plan = nullptr;
+    /* The container, so a form the tail's row cannot read can be DECODED at mirror time (the
+     * preference order is: a native row, then a decode with a stated error, then a named refusal).
+     * The pool's copy of such a weight is the rank card's kernel's relaid image, which is nobody
+     * else's form to decode, so this is the only correct source. */
+    const RadFile*  file = nullptr;
     const char*     radiance_home = nullptr;
     int             device = -1;
     const uint64_t* pool_lo = nullptr;

@@ -3685,6 +3685,9 @@ int Engine::start() {
             if (gt_on && n > 0) {
                 rad::GtOpen o;
                 o.plan = &r->plan;
+                /* The container, for the one reader that cannot use the pool's copy: a form the
+                 * tail's row cannot read is decoded from the encoding's own planes at load. */
+                o.file = file_.get();
                 o.radiance_home = cfg_.radiance_home.c_str();
                 o.device = atoi(gt_env);      /* as --device numbers them */
                 o.pool_lo = lo;

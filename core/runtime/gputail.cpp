@@ -69,10 +69,12 @@
  */
 #include "ctx.h"
 #include "cputail_state.h"
+#include "gtconvert.h"
 #include "gputail.h"
 #include "rad_internal.h"
 
 #include "device/device.h"
+#include "format/radfile.h"
 #include "format/tunecache.h"
 #include "place/planner.h"
 #include "place/xstats.h"
@@ -418,6 +420,136 @@ bool gt_row_reads(const GtKern& k, const WeightInfo& w, int operand, std::string
 int gt_kern(GtState& x, std::string_view op, const Geometry& g,
             const Registry::RowFilter* accept, int32_t* out);
 
+/* ------------------------------------------------------------------ the mirror's source
+
+ * An expert is mirrored from one of two places, and which one is not a preference:
+ *
+ *   the POOL   the weight is stored as the container has it (its row reads it unaltered), so the
+ *              slab's copy is a byte copy of the pool's slot;
+ *   the CONTAINER  the weight's row RELAID it at load into a private form (a trellis's states, a
+ *              codebook's codes), and that image is nobody else's form to read. Such an expert is
+ *              decoded from the encoding's own planes -- once, at load, host-side -- into the int8
+ *              form the tail's row computes (core/runtime/gtconvert.h).
+ *
+ * The order is the one docs/GPU-TAIL.md states: a native row, then a decode with a stated error,
+ * then a named refusal. Never a guess. */
+
+/* Which of a unit's declared weights is which projection, by the layer's own geometry: gate_up is
+ * [parts * fc, n_embd], down is [n_embd, fc]. Shape, not name and not dtype, because a form's
+ * dtype is exactly what the tail cannot trust (an IQR trellis declares the same `i8a8h` string an
+ * int8 expert does). */
+struct GtProj {
+    rad_weight   w = 0;
+    int64_t      rows = 0, cols = 0;
+};
+
+bool gt_proj_of(const Program& P, const MoveUnit& u, int64_t n_embd, int64_t fc, int64_t parts,
+                GtProj* gu, GtProj* dn) {
+    *gu = GtProj{};
+    *dn = GtProj{};
+    for (rad_weight w : u.weights) {
+        if (!w || (size_t)w >= P.weights.size()) continue;
+        const WeightInfo& wi = P.weights[(size_t)w];
+        if (wi.decl.rank != 2) continue;
+        const int64_t r = wi.decl.shape[0], c = wi.decl.shape[1];
+        if (r == parts * fc && c == n_embd && !gu->w) { gu->w = w; gu->rows = r; gu->cols = c; }
+        else if (r == n_embd && c == fc && !dn->w)    { dn->w = w; dn->rows = r; dn->cols = c; }
+    }
+    return gu->w && dn->w;
+}
+
+/* The encoding's planes, as the container holds them: the decode's only correct source for a
+ * weight whose pool image is a relaid form. Null planes are legal here -- `gt_convert_can` already
+ * proved which planes the row reads -- but a plane the decode does read and this cannot find is a
+ * refusal, not a null dereference. */
+bool gt_conv_planes(const RadFile* file, const WeightInfo& wi, const void** plane, int n,
+                    std::string* why) {
+    const RadFileEntry* fe = file ? file->find(wi.source) : nullptr;
+    if (!fe) { *why = "the weight is not in the container any more"; return false; }
+    const RadEncoding& enc = file->encoding(*fe);
+    if (enc.n_planes != n || n > RAD_ENC_MAX_PLANES) {
+        *why = "the container's entry declares " + std::to_string(enc.n_planes) +
+               " planes and the declaration carries " + std::to_string(n);
+        return false;
+    }
+    for (int i = 0; i < n; ++i) plane[i] = file->data(file->plane(*fe, i));
+    return true;
+}
+
+/* One projection's verdict, with the row when it decodes. A weight whose pool image is the
+ * container's bytes AND already the row's form is GT_CONV_NATIVE; everything else is asked. */
+GtConvVerdict gt_verdict(const Program& P, const MoveUnit& u, const GtProj& p, const GtCodec** row,
+                         std::string* why) {
+    if (!p.w || (size_t)p.w >= P.weights.size()) { *why = "no projection of that shape"; return GT_CONV_NONE; }
+    const WeightInfo& wi = P.weights[(size_t)p.w];
+    return gt_convert_can(&wi.enc, p.rows, p.cols, row, why);
+}
+
+/* The destination form's dtype word: int8 codes, an `a8` activation with one f32 scale a `a_group`,
+ * and the 128-wide rotation (`h`) the tail's own gated quantiser applies. A layer whose slab is a
+ * DECODED copy is asked for a row at THIS string, not at the container's ('w4nl64a8i8h' is a
+ * codebook's, and no int8 row answers it). */
+constexpr const char* kGtDestDtype = "i8a8h";
+
+/* The DESTINATION's admission test: a row that will read the slab's DECODED bytes is asked about
+ * the destination encoding (int8 codes, bf16 scales one a 128 columns), NOT about the container's
+ * form. The distinction is the whole point: `weight_refusal` judges the planes a weight SELECTS,
+ * and after a decode the card reads plain int8 and bf16 -- asking about the container's trellis
+ * refuses the only row that can compute the slab (measured: "no moe_gemm_q row that can read this
+ * model's routed gate_up experts", on a model whose every expert was decodable).
+ *
+ * FOUR admissions, not two, because the slab is four WEIGHTS, not two (the tail copies the codes
+ * and the scales of each projection apart, exactly as the declaration has them): each is a
+ * single-plane selection, which is what a row with no layout hook may read. `rows`/`cols` are the
+ * projection's own geometry, and the scale plane is rows x cols/128 -- one bf16 a 128 columns of K,
+ * r2d_moe_gemm_q_i8's `group`. */
+Registry::RowFilter gt_dest_filter(int64_t rows, int64_t cols) {
+    return [rows, cols](const KernelRow& r, const Geometry& g) -> std::string {
+        const RadKernelInfo* ki = r.info;
+        if (!ki) return std::string();
+        const int64_t nsc = cols / 128;
+        struct One { uint32_t dt; int64_t r, c; const char* what; };
+        const One parts[2] = { { (uint32_t)RAD_I8, rows, cols, "the decoded codes" },
+                               { (uint32_t)RAD_BF16, rows, nsc, "the decoded scales" } };
+        for (int k = 0; k < 2; ++k) {
+            RadEncoding enc = rad_enc_plain(parts[k].dt);
+            RadTensor t[1];
+            t[0] = RadTensor{};
+            t[0].dtype = parts[k].dt;
+            t[0].rank = 2;
+            t[0].shape[0] = parts[k].r;
+            t[0].shape[1] = parts[k].c;
+            t[0].stride[0] = parts[k].c;
+            t[0].stride[1] = 1;
+            const int32_t sel[1] = { 0 };
+            std::string why = weight_refusal(ki, g, k, enc, sel, t, 1, parts[k].what);
+            if (!why.empty()) return why;
+        }
+        return std::string();
+    };
+}
+
+/* Which of the two sources a layer's experts come from: the pool's image (the row reads the
+ * container's form) or a decode. Decided from ONE host-pinned expert of the layer -- the encodings
+ * are the model's, not the instance's -- and before any allocation. */
+int gt_layer_source(const Program& P, const Plan& plan, const std::map<int32_t, int32_t>& unit_of,
+                    int64_t n_embd, int64_t fc0, int64_t fc1, int64_t parts) {
+    for (auto& [e, ui] : unit_of) {
+        const MoveUnit& u = plan.units[(size_t)ui];
+        if (u.tier != Tier::HostPinned) continue;
+        const int64_t fc = (e & 1) ? fc1 : fc0;
+        GtProj pgu, pdn;
+        if (!gt_proj_of(P, u, n_embd, fc, parts, &pgu, &pdn)) return 2;
+        const GtCodec* r = nullptr;
+        std::string w;
+        const GtConvVerdict vgu = gt_verdict(P, u, pgu, &r, &w);
+        const GtConvVerdict vdn = gt_verdict(P, u, pdn, &r, &w);
+        if (vgu == GT_CONV_NONE || vdn == GT_CONV_NONE) return 2;
+        return (vgu == GT_CONV_FORM || vdn == GT_CONV_FORM) ? 1 : 0;
+    }
+    return 2;
+}
+
 /* ------------------------------------------------------------------ the dispatch */
 
 /* What one mailbox came to. Three outcomes, and the worker publishes the done word for two of them:
@@ -582,8 +714,10 @@ GtOut gt_dispatch(GtState& x) {
     for (size_t i = 0; i < L.ck.size(); ++i)
         if (L.ck[i].ne == (int32_t)ne_eff) { ck_hit = (int32_t)i; break; }
     if (ne_eff != L.n_reg && ck_hit < 0) {
-        const Registry::RowFilter fgu = gt_weight_filter(*x.prog, *L.gu_op);
-        const Registry::RowFilter fdn = gt_weight_filter(*x.prog, *L.dn_op);
+        const Registry::RowFilter fgu = L.decoded ? gt_dest_filter(L.parts * L.wmax, L.n_embd)
+                                                  : gt_weight_filter(*x.prog, *L.gu_op);
+        const Registry::RowFilter fdn = L.decoded ? gt_dest_filter(L.n_embd, L.wmax)
+                                                  : gt_weight_filter(*x.prog, *L.dn_op);
         Geometry gg;
         gg.set_i("M", kCtMaxRows);
         gg.set_i("N", L.gu_N0);
@@ -1377,11 +1511,16 @@ void Ctx::gt_open(const GtOpen& o) {
             RAD_WARN("rank %d: gpu tail: RADIANCE_GPU_TAIL_PROFILE=%s could not be read (%d); the "
                      "mirror is ranked by the CONTAINER's profile, which is prefill-heavy", rank_,
                      prof_path, pr);
-        } else if (trunk > 0 && n_layers > 0 && (int64_t)trunk != n_layers) {
-            RAD_WARN("rank %d: gpu tail: %s counts %d layers and this model has %lld routed ones; "
-                     "the mirror is ranked by the CONTAINER's profile", rank_, prof_path,
-                     (int)trunk, (long long)n_layers);
         } else {
+            /* A layer count that differs is not fatal and not silently forgiven: a stats file
+             * written by the same model counts its TRUNK layers, which can be one short of the
+             * routed layers a drafter adds. The entries are keyed by (layer, expert) and looked up
+             * exactly, so a profile from another model simply misses -- and `ranked`, printed
+             * below, is the evidence. It is the coverage that decides, not the header. */
+            if (trunk > 0 && n_layers > 0 && (int64_t)trunk != n_layers)
+                RAD_INFO("rank %d: gpu tail: %s counts %d layers and this model has %lld routed "
+                         "ones; its entries are used where they match", rank_, prof_path, (int)trunk,
+                         (long long)n_layers);
             for (const RadFileProfile& f : prof)
                 decode_share.emplace(std::make_pair(f.layer, f.expert), f.share);
         }
@@ -1414,6 +1553,78 @@ void Ctx::gt_open(const GtOpen& o) {
                  "pool, so there is nothing the tail card could take", rank_);
         return;
     }
+
+    /* ---- the forms: a native row, a decodable conversion, or a named refusal -----------------
+     *
+     * Decided BEFORE any allocation, from the encodings and the shapes alone
+     * (gt_convert_can: it reads no plane pointer), so a model whose routed experts the tail cannot
+     * read is refused with one sentence rather than after a 9 GiB allocation and a half-filled
+     * slab. The preference order is the design's: a native row first (exact, and 1.95x more
+     * experts fit), then a decode with a stated error, then a refusal. */
+    std::vector<uint8_t> kind(cands.size(), 0);        /* 0 native, 1 decode, 2 refuse */
+    int64_t n_kind[3] = { 0, 0, 0 };
+    std::map<std::string, int64_t> by_form;
+    std::string refusal;                               /* the first, verbatim */
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        const GtCand& c = cands[ci];
+        const GtGeom& g = layers[c.layer].g;
+        auto it = layers[c.layer].unit_of.find((int32_t)c.expert);
+        if (it == layers[c.layer].unit_of.end()) { kind[ci] = 2; ++n_kind[2]; continue; }
+        const MoveUnit& u = o.plan->units[(size_t)it->second];
+        const int64_t fc = (c.expert & 1) ? g.wq1 : g.wq0;
+        GtProj pgu, pdn;
+        if (!gt_proj_of(*program_, u, g.n_embd, fc, g.parts, &pgu, &pdn)) {
+            kind[ci] = 2; ++n_kind[2];
+            if (refusal.empty()) refusal = "a routed expert does not declare the two projections";
+            continue;
+        }
+        const GtCodec* rgu = nullptr;
+        const GtCodec* rdn = nullptr;
+        std::string wgu, wdn;
+        const GtConvVerdict vgu = gt_verdict(*program_, u, pgu, &rgu, &wgu);
+        const GtConvVerdict vdn = gt_verdict(*program_, u, pdn, &rdn, &wdn);
+        if (vgu == GT_CONV_NONE || vdn == GT_CONV_NONE) {
+            kind[ci] = 2; ++n_kind[2];
+            if (refusal.empty()) refusal = "layer " + std::to_string(c.layer) + " expert " +
+                                           std::to_string(c.expert) + ": " +
+                                           (vgu == GT_CONV_NONE ? wgu : wdn);
+            continue;
+        }
+        if (vgu == GT_CONV_FORM) ++by_form[rgu ? rgu->form : "?"];
+        if (vdn == GT_CONV_FORM) ++by_form[rdn ? rdn->form : "?"];
+        kind[ci] = (vgu == GT_CONV_FORM || vdn == GT_CONV_FORM) ? 1 : 0;
+        ++n_kind[kind[ci]];
+    }
+    std::string forms_line;
+    for (auto& [f, n] : by_form) {
+        if (!forms_line.empty()) forms_line += ", ";
+        forms_line += f + " " + std::to_string(n) + " proj";
+    }
+    RAD_INFO("rank %d: gpu tail: the pool's routed experts by form: %lld already the row's, "
+             "%lld decodable into it at mirror time%s%s, %lld refused", rank_, (long long)n_kind[0],
+             (long long)n_kind[1], forms_line.empty() ? "" : " (", 
+             forms_line.empty() ? "" : (forms_line + ")").c_str(), (long long)n_kind[2]);
+    if (n_kind[0] + n_kind[1] == 0) {
+        RAD_WARN("rank %d: gpu tail off: not one routed expert of this model can be served -- %s. "
+                 "No VRAM is taken and nothing is launched", rank_,
+                 refusal.empty() ? "no form resolved" : refusal.c_str());
+        return;
+    }
+    if (n_kind[2] > 0 && !refusal.empty())
+        RAD_INFO("rank %d: gpu tail: %lld of %lld candidates are refused (first: %s); the slab will "
+                 "hold only the ones a row or a decode can read", rank_, (long long)n_kind[2],
+                 (long long)cands.size(), refusal.c_str());
+    if (!decode_share.empty() && pool_total > 0 && ranked * 2 < pool_total) {
+        RAD_WARN("rank %d: gpu tail: %s reached only %lld of %lld pool experts, so it is a profile of "
+                 "another model (or of another plan); the mirror is ranked by the CONTAINER's "
+                 "profile", rank_, prof_path, (long long)ranked, (long long)pool_total);
+        decode_share.clear();
+        for (GtCand& c : cands) {
+            auto it = layers[c.layer].unit_of.find((int32_t)c.expert);
+            if (it != layers[c.layer].unit_of.end())
+                c.share = o.plan->units[(size_t)it->second].profile_share;
+        }
+    }
     if (!decode_share.empty())
         RAD_INFO("rank %d: gpu tail: the mirror is ranked by the DECODE counts in %s (%lld of %lld "
                  "pool experts carried a count, %zu entries)", rank_, prof_path,
@@ -1422,11 +1633,25 @@ void Ctx::gt_open(const GtOpen& o) {
         RAD_INFO("rank %d: gpu tail: the mirror is ranked by the CONTAINER's activation profile "
                  "(%lld pool experts) -- it is prefill-heavy; set RADIANCE_GPU_TAIL_PROFILE to a "
                  "--expert-stats file to rank by decode instead", rank_, (long long)pool_total);
-    std::sort(cands.begin(), cands.end(), [](const GtCand& a, const GtCand& b) {
-        if (a.share != b.share) return a.share > b.share;
-        if (a.layer != b.layer) return a.layer < b.layer;
-        return a.expert < b.expert;
-    });
+    /* Native before decoded, then by share: a native expert costs 1.95x less VRAM for the same
+     * rows (its slab entry IS the container's image), so it is worth more a byte. The refusal
+     * count above already said what was dropped. */
+    {
+        std::vector<size_t> order(cands.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+            const GtCand& a = cands[ia];
+            const GtCand& b = cands[ib];
+            if (kind[ia] != kind[ib]) return kind[ia] < kind[ib];
+            if (a.share != b.share) return a.share > b.share;
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.expert < b.expert;
+        });
+        std::vector<GtCand> sorted;
+        sorted.reserve(cands.size());
+        for (size_t i : order) sorted.push_back(cands[i]);
+        cands.swap(sorted);
+    }
 
     /* A slot's stride is the wider parity class's footprint, aligned; every layer's slots are that
      * layer's stride, so a table entry that points at slot 0 can never read past its slot whatever
@@ -1481,8 +1706,20 @@ void Ctx::gt_open(const GtOpen& o) {
             L.tab_n1 = g.n_reg / 2;
             L.gu_N0 = g.N0; L.gu_N1 = g.N1;
             L.DK0 = g.DK0; L.DK1 = g.DK1;
-            const Registry::RowFilter fgu_l = gt_weight_filter(*program_, *lp.gu);
-            const Registry::RowFilter fdn_l = gt_weight_filter(*program_, *lp.dn);
+            /* WHICH SOURCE this layer's experts come from, decided once from the encodings, and
+             * it changes the admission test: a decoded layer's rows read the DESTINATION encoding,
+             * so asking them about the container's trellis would refuse the only row that can
+             * compute the slab. */
+            const int src = gt_layer_source(*program_, *o.plan, lp.unit_of, g.n_embd, g.wq0, g.wq1,
+                                            g.parts);
+            if (src == 2) continue;                 /* nothing of this layer can be served */
+            L.decoded = (src == 1);
+            const Registry::RowFilter fgu_l = L.decoded
+                ? gt_dest_filter(g.parts * L.wmax, g.n_embd)
+                : gt_weight_filter(*program_, *lp.gu);
+            const Registry::RowFilter fdn_l = L.decoded
+                ? gt_dest_filter(g.n_embd, L.wmax)
+                : gt_weight_filter(*program_, *lp.dn);
             Geometry gg;
             gg.set_i("M", kCtMaxRows);
             gg.set_i("N", L.gu_N0);
@@ -1491,7 +1728,7 @@ void Ctx::gt_open(const GtOpen& o) {
             gg.set_i("top_k", L.top_k);
             gg.set_i("group", 128);
             gg.set_s("a_order", "sorted");
-            gg.set_s("dtype", g.dtype);
+            gg.set_s("dtype", L.decoded ? kGtDestDtype : g.dtype);
             gg.set_i("N_odd", L.gu_N1);
             gg.set_i("K_odd", L.n_embd);
             gg.set_i("parts", g.parts);
@@ -1511,7 +1748,7 @@ void Ctx::gt_open(const GtOpen& o) {
             gd.set_i("top_k", L.top_k);
             gd.set_i("group", 128);
             gd.set_s("a_order", "sorted");
-            gd.set_s("dtype", g.dtype_dn);
+            gd.set_s("dtype", L.decoded ? kGtDestDtype : g.dtype_dn);
             gd.set_i("N_odd", L.n_embd);
             gd.set_i("K_odd", L.DK1);
             gd.set_i("parts", 1);
@@ -1653,8 +1890,59 @@ void Ctx::gt_open(const GtOpen& o) {
     }
     x->stride = stride_max;
 
+    /* ---- the decode's workspace: one staging buffer and one scratch, allocated ONCE -----------
+     *
+     * gt_convert_run allocates nothing (property 3), so the tail converts 1935 experts with one
+     * allocation: `conv_stage` is the expert's four parts as the decode writes them (packed, the
+     * slot's 256-byte alignment is the CALLER's business, so the four parts are copied separately),
+     * `conv_scratch` is the worst working set over the table's rows. The buffer is reusable only
+     * because every expert that decodes is followed by a stream sync before the next decode writes
+     * a byte of it: the four copies that read it are ASYNC, and a decode that reused it under them
+     * would put a later layer's expert into an earlier slot, silently, at a rate set by PCIe. */
+    void* conv_stage = nullptr;
+    void* conv_scratch = nullptr;
+    int64_t conv_stage_bytes = 0, conv_scratch_bytes = 0;
     int64_t at = 0, mirrored = 0, dropped = 0, by_decl = 0;
     const char* drop_why = "";
+    if (n_kind[1] > 0) {
+        for (auto& [l, lp] : layers) {
+            if (!lp.g.ok) continue;
+            for (int cls = 0; cls < 2; ++cls) {
+                const int64_t fc = cls ? lp.g.wq1 : lp.g.wq0;
+                const GtConvExpertLayout lay =
+                    gt_convert_expert_layout(lp.g.n_embd, fc, lp.g.parts);
+                conv_stage_bytes = std::max(conv_stage_bytes, lay.total);
+                conv_scratch_bytes = std::max(conv_scratch_bytes, lay.scratch);
+                for (int p = 0; p < 2; ++p) {
+                    const int64_t rows = p ? lp.g.n_embd : lp.g.parts * fc;
+                    const int64_t cols = p ? fc : lp.g.n_embd;
+                    int n_live = 0;
+                    const GtCodec* const* tab = gt_convert_codecs(&n_live);
+                    for (int i = 0; i < n_live; ++i)
+                        conv_scratch_bytes =
+                            std::max(conv_scratch_bytes, gt_convert_scratch(tab[i], rows, cols));
+                }
+            }
+        }
+        if (conv_stage_bytes <= 0) {
+            RAD_WARN("rank %d: gpu tail off: a decodable expert has no layout at this geometry",
+                     rank_);
+            return;
+        }
+        conv_stage = std::malloc((size_t)align_up(conv_stage_bytes, 4096));
+        if (conv_scratch_bytes > 0) conv_scratch = std::malloc((size_t)align_up(conv_scratch_bytes, 4096));
+        if (!conv_stage || (conv_scratch_bytes > 0 && !conv_scratch)) {
+            std::free(conv_stage);
+            std::free(conv_scratch);
+            RAD_WARN("rank %d: gpu tail off: no host memory for the decode's staging (%s + %s)",
+                     rank_, humanb(conv_stage_bytes).c_str(),
+                     humanb(conv_scratch_bytes).c_str());
+            return;
+        }
+        RAD_INFO("rank %d: gpu tail: %s of staging and %s of scratch for the decode, allocated once",
+                 rank_, humanb(conv_stage_bytes).c_str(), humanb(conv_scratch_bytes).c_str());
+    }
+    GtConvertTally tally;
     for (auto& [l, lp] : layers) {
         GtLayer& L = x->layers[(size_t)l];
         if (!lp.g.ok) continue;
@@ -1671,8 +1959,8 @@ void Ctx::gt_open(const GtOpen& o) {
         L.gu_op = lp.gu;
         L.dn_op = lp.dn;
         L.parts = g.parts;
-        L.dtype_gu = g.dtype;
-        L.dtype_dn = g.dtype_dn;
+        L.dtype_gu = L.decoded ? kGtDestDtype : g.dtype;
+        L.dtype_dn = L.decoded ? kGtDestDtype : g.dtype_dn;
 
         /* The two classes' pointer arrays: one allocation a part, class 0's entries then class 1's.
          * Entries of experts the tail does not hold point at slot 0 (see decision 3). */
@@ -1757,27 +2045,134 @@ void Ctx::gt_open(const GtOpen& o) {
                     break;
                 }
             }
-            if (!usable) {
+            /* ---- or DECODE it, when the pool's image is a form the tail's row cannot read -----
+             *
+             * The slab is a cache of a form the card can compute, not a copy of the container's
+             * bytes: an expert whose two projections are a decodable form is read from the
+             * CONTAINER's planes (the pool holds the rank card's kernel's relaid image of it,
+             * which is nobody else's form), decoded into the int8 shape the tail's row reads, and
+             * copied into the slot part by part. A projection that is already the row's form is
+             * still copied from the pool -- the two are decided apart, because a layer may take one
+             * of each. */
+            const GtConvExpertLayout lay = gt_convert_expert_layout(g.n_embd, fc, g.parts);
+            bool converted = false;
+            void* csrc[4] = { nullptr, nullptr, nullptr, nullptr };
+            int64_t clen[4] = { 0, 0, 0, 0 };
+            const GtCodec* crow[2] = { nullptr, nullptr };
+            std::string cwy;
+            if (!usable && conv_stage) {
+                GtProj pgu, pdn;
+                if (gt_proj_of(*program_, u, g.n_embd, fc, g.parts, &pgu, &pdn)) {
+                    const GtProj proj[2] = { pgu, pdn };
+                    bool ok = lay.total > 0;
+                    for (int p = 0; p < 2 && ok; ++p) {
+                        const WeightInfo& wi = program_->weights[(size_t)proj[p].w];
+                        const GtConvVerdict v =
+                            gt_convert_can(&wi.enc, proj[p].rows, proj[p].cols, &crow[p], &cwy);
+                        if (v == GT_CONV_NONE) { ok = false; break; }
+                        if (lay.bytes[2 * p] != region_sz[2 * p] ||
+                            lay.bytes[2 * p + 1] != region_sz[2 * p + 1]) {
+                            cwy = "the decoded parts are not the slot's regions";
+                            ok = false;
+                            break;
+                        }
+                        if (v == GT_CONV_NATIVE) {
+                            /* its own two parts come from the pool, as on the native path */
+                            if (!src[2 * p] || !src[2 * p + 1] ||
+                                want[2 * p] != lay.bytes[2 * p] ||
+                                want[2 * p + 1] != lay.bytes[2 * p + 1]) {
+                                cwy = "a native projection of a mixed expert is not in the pool";
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        for (int p = 0; p < 2 && ok; ++p) {
+                            const WeightInfo& wi = program_->weights[(size_t)proj[p].w];
+                            const GtConvVerdict v =
+                                gt_convert_can(&wi.enc, proj[p].rows, proj[p].cols, &crow[p], &cwy);
+                            if (v == GT_CONV_NATIVE) {
+                                csrc[2 * p]     = src[2 * p];
+                                csrc[2 * p + 1] = src[2 * p + 1];
+                                clen[2 * p]     = want[2 * p];
+                                clen[2 * p + 1] = want[2 * p + 1];
+                                continue;
+                            }
+                            const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
+                            if (!gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &cwy)) {
+                                ok = false;
+                                break;
+                            }
+                            GtConvIn in;
+                            in.enc = &wi.enc;
+                            in.rows = proj[p].rows;
+                            in.cols = proj[p].cols;
+                            in.plane = plane;
+                            GtConvOut out;
+                            out.codes = (int8_t*)conv_stage + lay.off[2 * p];
+                            out.scales = (uint16_t*)((int8_t*)conv_stage + lay.off[2 * p + 1]);
+                            out.scratch = conv_scratch;
+                            GtConvStat st;
+                            if (gt_convert_run(crow[p], &in, &out, false, &st, &cwy) != RAD_OK) {
+                                ok = false;
+                                break;
+                            }
+                            gt_convert_tally_add(&tally, crow[p], st);
+                            csrc[2 * p]     = out.codes;
+                            csrc[2 * p + 1] = out.scales;
+                            clen[2 * p]     = lay.bytes[2 * p];
+                            clen[2 * p + 1] = lay.bytes[2 * p + 1];
+                        }
+                        converted = ok;
+                    }
+                }
+                if (converted) gt_convert_tally_expert(&tally);
+            }
+            if (!usable && !converted) {
                 L.slot[(size_t)e] = -1; ++dropped;
-                drop_why = rw.empty() ? "its four parts do not resolve in the pool at their declared sizes"
-                                      : "the row cannot read its stored form";
-                if (!rw.empty() && dropped == 1)
+                if (!cwy.empty()) ++x->st.conv_refused;
+                drop_why = !cwy.empty()
+                               ? "the decode refused it"
+                               : rw.empty() ? "its four parts do not resolve in the pool at their declared sizes"
+                                            : "the row cannot read its stored form";
+                if (dropped == 1)
                     RAD_WARN("rank %d: gpu tail: layer %d expert %lld is refused, not mirrored: %s",
-                             rank_, l, (long long)e, rw.c_str());
+                             rank_, l, (long long)e,
+                             !cwy.empty() ? cwy.c_str() : (rw.empty() ? drop_why : rw.c_str()));
                 continue;
             }
             const int64_t slot = next++;
             L.slot[(size_t)e] = (int32_t)slot;
             const uint64_t slot_base = L.base + (uint64_t)(slot * s);
+            /* FOUR copies, never one flat blob: the slot's parts are 256-byte aligned and the
+             * decode's output is packed, so a single copy of `lay.total` would put every part after
+             * the first at the wrong offset (and the scale plane is bf16 BIT PATTERNS, which must
+             * travel as it was written). */
             for (int k = 0; k < 4; ++k) {
-                if (rad_memcpy_async((void*)(uintptr_t)(slot_base + (uint64_t)off4[k]), src[k],
-                                     want[k], x->stream) < 0) {
+                void* const s_k = converted ? csrc[k] : src[k];
+                const int64_t n_k = converted ? clen[k] : want[k];
+                if (rad_memcpy_async((void*)(uintptr_t)(slot_base + (uint64_t)off4[k]), s_k, n_k,
+                                     x->stream) < 0) {
                     RAD_WARN("rank %d: gpu tail off: copying expert %lld of layer %d failed", rank_,
                              (long long)e, l);
                     return;
                 }
             }
-            if (own_ok) ++by_decl;
+            if (converted) {
+                /* THE hazard gtconvert.h's contract names: the four copies above are ASYNC and
+                 * read the staging buffer, which the next expert's decode writes. 0.19 ms once an
+                 * expert is the price; without it a later layer's expert lands in an earlier slot
+                 * at a rate set by PCIe timing, with no error anywhere. */
+                if (rad_stream_sync(x->stream) < 0) {
+                    RAD_WARN("rank %d: gpu tail off: the decode's copies did not complete", rank_);
+                    return;
+                }
+                ++x->st.conv_experts;
+            } else {
+                if (own_ok) ++by_decl;
+                ++x->st.native_experts;
+            }
             ++mirrored;
         }
         L.n_slots = next;
@@ -1912,6 +2307,8 @@ void Ctx::gt_open(const GtOpen& o) {
     int n_layers_bound = 0;
     for (const GtLayer& L : x->layers)
         if (L.bound) ++n_layers_bound;
+    std::free(conv_stage);
+    std::free(conv_scratch);
     x->slots = (int)mirrored;
     x->last_log_ns = rad_mono_ns();
     GtState* xs = x.get();
@@ -1945,6 +2342,18 @@ void Ctx::gt_open(const GtOpen& o) {
                  "(last reason: %s); %lld more did not fit the budget; parts read from the "
                  "declarations: %lld", rank_, (long long)dropped, drop_why, (long long)too_big,
                  (long long)by_decl);
+    /* WHICH SOURCE EACH EXPERT CAME FROM, and what the decode cost. A mirror that says only
+     * "1935 experts" hides the price of the conversion: 1.95x the bytes an expert, and the decode's
+     * own wall time. Both are reported, because both are the reason to prefer a native row. */
+    if (xs->st.conv_experts)
+        RAD_INFO("rank %d: gpu tail: %llu expert(s) copied as the pool holds them, %llu decoded into "
+                 "the row's int8 form at mirror time -- %s", rank_,
+                 (unsigned long long)xs->st.native_experts,
+                 (unsigned long long)xs->st.conv_experts,
+                 gt_convert_tally_line(&tally).c_str());
+    else
+        RAD_INFO("rank %d: gpu tail: all %llu mirrored expert(s) copied as the pool holds them; no "
+                 "decode was needed", rank_, (unsigned long long)xs->st.native_experts);
     rad_dev_set(device_);
 }
 
