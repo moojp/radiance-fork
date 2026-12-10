@@ -1079,7 +1079,8 @@ TEST(a_name_map_carries_its_sub_tensor_index) {
 /* A concat map may be declared in pieces (how a 128-shard tensor exceeds `src[8]`), but two other
  * repeats are errors. A converter lookup built with `std::map::emplace` keeps the first entry, so
  * a weight declared twice would silently convert from the first spelling; since concat pieces are
- * joined, repeats that must not be joined are refused at declare. */TEST(a_concat_name_map_may_be_declared_in_pieces) {
+ * joined, repeats that must not be joined are refused at declare. */
+TEST(a_concat_name_map_may_be_declared_in_pieces) {
     RadBuildCtx ctx = make_ctx();
 
     auto piece = [](const char* declared, std::initializer_list<const char*> src, int mode,

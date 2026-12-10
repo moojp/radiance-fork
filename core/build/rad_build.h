@@ -273,11 +273,6 @@ private:
     std::unordered_map<std::string, std::pair<int, WeightSource>> source_cache_;
     int lookup_source(const std::string& name, WeightSource* out);
 
-    /* A name map in the program's own shape: the declared name scoped and interned, the sources
-     * interned, and `src_index` filled with the ABI default -1 ("whole tensor") past the ones the
-     * caller set. */
-    RadNameMap interned_map(const RadNameMap* m);
-
     BufPlanReport bufrep_;
 };
 

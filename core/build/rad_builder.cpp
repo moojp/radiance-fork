@@ -1220,26 +1220,6 @@ int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_
 }
 
 /* ================================================================== name map */
-/* A name map in the program's own shape; see rad_build.h. The null-source check stays with the
- * callers, which say it in their own error. */
-RadNameMap Builder::interned_map(const RadNameMap* m) {
-    RadNameMap c{};
-    c.declared   = intern(scoped(m->declared));
-    c.mode       = m->mode;
-    c.n_src      = m->n_src;
-    c.concat_dim = m->concat_dim;
-    for (int i = 0; i < m->n_src; ++i) {
-        c.src[i] = intern(m->src[i]);
-        c.src_index[i] = m->src_index[i];
-    }
-    /* This copy is field by field: a field added to RadNameMap must be added here too. A missed
-     * src_index would stay 0 ("sub-tensor 0") instead of the ABI default -1 ("whole tensor",
-     * also map_base() in arch/common/rad_arch.h), so every map would ask for slice 0. */
-    for (int i = m->n_src; i < 8; ++i) c.src_index[i] = -1;
-    for (int i = 0; i < 8; ++i) c.src_rows[i] = i < m->n_src ? m->src_rows[i] : 0;
-    return c;
-}
-
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
     if (!m || !m->declared) { err(RAD_E_INVAL, "decl_name_map: null map"); return RAD_E_INVAL; }
@@ -1279,15 +1259,24 @@ int Builder::decl_name_map(const RadNameMap* m) {
         return RAD_E_INVAL;
     }
 
+    RadNameMap c{};
+    c.declared   = intern(scoped(m->declared));
+    c.mode       = m->mode;
+    c.n_src      = m->n_src;
+    c.concat_dim = m->concat_dim;
     for (int i = 0; i < m->n_src; ++i) {
         if (!m->src[i]) {
             err(RAD_E_INVAL, "name map for '%s': source %d is null", m->declared, i);
             return RAD_E_INVAL;
         }
+        c.src[i] = intern(m->src[i]);
     }
-    /* The field-by-field copy lives in interned_map(); a field added to RadNameMap must be
-     * added there too -- see rad_build.h. */
-    const RadNameMap c = interned_map(m);
+    /* This copy is field by field: a field added to RadNameMap must be added here too. A missed
+     * src_index would stay 0 ("sub-tensor 0") instead of the ABI default -1 ("whole tensor",
+     * also map_base() in arch/common/rad_arch.h), so every map would ask for slice 0. */
+    for (int i = 0; i < m->n_src; ++i) c.src_index[i] = m->src_index[i];
+    for (int i = m->n_src; i < 8; ++i) c.src_index[i] = -1;
+    for (int i = 0; i < 8; ++i) c.src_rows[i] = i < m->n_src ? m->src_rows[i] : 0;
     if (m->mode == RAD_MAP_ROWS)
         for (int i = 0; i < m->n_src; ++i)
             if (m->src_index[i] < 0 || m->src_rows[i] <= 0) {
