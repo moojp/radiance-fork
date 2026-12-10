@@ -909,10 +909,45 @@ int Ctx::ct_refresh_slot(int32_t slot) {
     if (rec_) tape_pause(false);
     return rc;
 }
+/* DIAGNOSTIC A/B SWITCHES for where the armed tail's ~7% goes, when every card-side counter says
+ * it is not the mailbox (docs/GPU-TAIL-LOSS.md). Each one hides a single body of work from the rank's
+ * kernel while leaving the tail armed, so one run isolates one half:
+ *   RADIANCE_GPU_TAIL_NO=post   ct_post does not see the tail's mailbox  (its per-pass expert map)
+ *   RADIANCE_GPU_TAIL_NO=merge  ct_merge does not see the tail's done word (its per-pass check)
+ * Both default to off; neither changes what the tail computes, so they are safe to run and must be
+ * removed once the loss is attributed. */
+int gt_no_mask() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_GPU_TAIL_NO");
+        if (!e || !*e) return 0;
+        return (std::strstr(e, "post") ? 1 : 0) | (std::strstr(e, "merge") ? 2 : 0);
+    }();
+    return v;
+}
+
 
 int Ctx::ct_post(const RadCpuTail* d) {
+    /* THE HOST SKIP: a pass that NEITHER arm can serve must not launch the pair at all.
+     *
+     * Measured on this rig: with the machinery armed and both arms claiming nothing
+     * (RADIANCE_CPU_TAIL=1 RADIANCE_CPU_TAIL_MAX=0), decode runs 157.3/160.2 tok/s against
+     * 166.7/170.7 for the same binary with no tail armed at all -- the whole armed-arm loss, with
+     * zero mailboxes, zero worker, zero merge wait. The two kernel boundaries ct_post and ct_merge
+     * add to every layer-pass cost 31.6 us of a 147 us layer. A tail-off engine never creates this
+     * machinery (ct_open is not called), so a rung that pays it unconditionally starts 7-9% down
+     * before it computes anything.
+     *
+     * The decision needs no card read: the CPU arm's share is `cap`, and the tail's share of THIS
+     * layer is the mirror's own plan (`L.bound`: at least one of the layer's experts is resident,
+     * gputail.cpp). Returning 0 is the engine's existing "this layer stays on the card" answer, and
+     * rad_block_moe_q.h:2312 skips the merge with it, so one answer removes both launches. */
     if (!ct_ || !d) return 0;
     CtState& x = *ct_;
+    if (x.cap <= 0 && !(gt_ && d->layer >= 0 && d->layer < kCtMaxLayers &&
+                        gt_->layers[(size_t)d->layer].bound)) {
+        if (gt_) ++gt_->st.host_skip;
+        return 0;
+    }
     if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
         d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
         d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
@@ -934,7 +969,12 @@ int Ctx::ct_post(const RadCpuTail* d) {
             ct_unready_ = true;
             return 0;
         }
-        if (!x.started) {
+        /* THE POOL EXISTS ONLY IF THE ARM DOES. `RADIANCE_CPU_TAIL` unset means this arm claims no
+         * expert (`cap = 0`); its workers would then be seven host threads woken by `box->seq` on
+         * every layer-pass to find nothing to do -- measured at 8.1 s of CPU inside a 4.2 s decode
+         * window on an eight-core box, two cores burnt beside the rank's single-threaded host path,
+         * which is where the ladder's ~10% went (docs/GPU-TAIL-LOSS.md). */
+        if (!x.started && x.cpu_arm) {
             x.started = true;
             CtState* xs = &x;
             for (int i = 0; i < xs->nthr; ++i) xs->thr.emplace_back([xs, i] { ct_worker(*xs, i); });
@@ -959,7 +999,8 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax,
-                           gt_ ? gt_->box : nullptr, gt_ ? gt_->gdone : nullptr,
+                           (gt_ && !(gt_no_mask() & 1)) ? gt_->box : nullptr,
+                           (gt_ && !(gt_no_mask() & 1)) ? gt_->gdone : nullptr,
                            (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
@@ -970,7 +1011,9 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
     CtState& x = *ct_;
     uint16_t* y = (uint16_t*)buf_ptr(edn);
     if (!y) return RAD_E_INVAL;
-    if (rad_ct_merge_launch(x.ctl, x.done, gt_ ? gt_->gdone : nullptr, x.plane, y, (int)n_embd,
+    const int no_mask = gt_no_mask();
+    if (rad_ct_merge_launch(x.ctl, x.done, (gt_ && !(no_mask & 2)) ? gt_->gdone : nullptr, x.plane, y,
+                            (int)n_embd,
                             x.check, x.hst, x.box, x.fb, gt_ ? gt_->gchk : nullptr, x.limit,
                             x.max_timeouts, (void*)cur_stream()))
         return RAD_E_DEVICE;

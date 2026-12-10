@@ -193,7 +193,12 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
         __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        /* The CPU arm's mailbox, published only when this pass has rows FOR the CPU arm. An armed
+         * arm with `cap = 0` claims no expert, and publishing to it costs a wake of its whole pool
+         * (17,880 times in one run) for nothing. `ct_ctl_try_claim_box` no longer waits for `done`
+         * when `n_list == 0`, so a quiet CPU arm blocks nothing. */
+        if (nj > 0)
+            __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         /* The tail card's mailbox, published after the same fence -- AND ONLY WHEN IT HAS ROWS.
          * `gbox->seq` is what wakes the worker, and the worker is a host thread sharing the rank's
          * single-threaded step loop: publishing a pass with no tail rows costs a wake (through the
@@ -349,10 +354,20 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
             const uint64_t t0 = wall_clock64();
             uint64_t t1 = t0;
             int which = 0;
-            while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
-                t1 = wall_clock64();
-                if (t1 - t0 > limit) { ok = 0; break; }
-                __builtin_amdgcn_s_sleep(8);
+            /* THE SAME GUARD FOR THE CPU ARM'S WORD, and for the same reason: `done` advances only
+             * when a CPU worker claims the box, and an UNARMED CPU arm (`RADIANCE_CPU_TAIL` unset)
+             * now starts no workers at all -- they were seven host threads burning two cores to
+             * serve nothing (docs/GPU-TAIL-LOSS.md). Without this guard every mailbox the TAIL
+             * serves waits for a word no one will write: measured as three 2000 ms watchdogs on a
+             * 3-mailbox run, after which the CPU arm switched itself off and the check pass never
+             * compared a row. `n_list == 0` means no CPU worker was handed this mailbox, so there
+             * is nothing to wait for. */
+            if (ctl->n_list > 0) {
+                while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    t1 = wall_clock64();
+                    if (t1 - t0 > limit) { ok = 0; break; }
+                    __builtin_amdgcn_s_sleep(8);
+                }
             }
             __hip_atomic_fetch_add(&host_st->cwait_ticks, (unsigned long long)(t1 - t0),
                                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);

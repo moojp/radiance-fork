@@ -599,7 +599,25 @@ GtOut gt_dispatch(GtState& x) {
     if (n_reg > kCtMaxNe)
         return gt_fail(RAD_E_STATE, "the mailbox's expert count exceeds kCtMaxNe");
     const int64_t ng = b.n_rows;
-    if (ng != (int64_t)b.off[(size_t)n_reg])
+    /* ONE READ OF THE BOX, THEN WALK OUR OWN COPY. `GtBox` lives in pinned host memory that card 0
+     * writes, and every field read is a cold line over the PCIe-visible mapping: the row map alone
+     * (one offset an expert of the layer, one row an entry) is ~500 scalar reads and measured 344 us
+     * of a 616 us mailbox -- 9x the three kernels it guards (docs/GPU-TAIL-LOSS.md). A bulk copy is
+     * one streaming pass over those lines; the validation below then runs out of L1. The bounds are
+     * checked from the mailbox's own counts BEFORE the copy, so a broken count cannot overrun the
+     * locals. */
+    if (ng > (int64_t)kCtMaxSlots)
+        return gt_fail(RAD_E_SHAPE, "the mailbox's row count exceeds kCtMaxSlots");
+    int32_t off_l[kCtMaxNe + 1];
+    int32_t row_l[kCtMaxSlots];
+    int32_t slot_l[kCtMaxSlots];
+    std::memcpy(off_l, b.off, sizeof(int32_t) * (size_t)(n_reg + 1));
+    std::memcpy(row_l, b.row, sizeof(int32_t) * (size_t)ng);
+    std::memcpy(slot_l, b.slot, sizeof(int32_t) * (size_t)ng);
+    const int32_t* const boff = off_l;
+    const int32_t* const brow = row_l;
+    const int32_t* const bslot = slot_l;
+    if (ng != (int64_t)boff[(size_t)n_reg])
         return gt_fail(RAD_E_STATE, "the mailbox's row count and its offset table disagree");
     GtLayer& L = x.layers[(size_t)layer];
     if (ng <= 0) { ++x.st.empty; return gt_ok(GtRc::Nop); }
@@ -640,22 +658,22 @@ GtOut gt_dispatch(GtState& x) {
     const int64_t plane_rows = (int64_t)kCtMaxSlots * (int64_t)kCtMaxEmbd / n_embd;
     if (plane_rows <= 0)
         return gt_fail(RAD_E_SHAPE, "the merge's plane holds no row at this width");
-    const int64_t row_off = x.check ? 0 : (int64_t)b.row[0];
+    const int64_t row_off = x.check ? 0 : (int64_t)brow[0];
     if (!x.check) {
         if (row_off < 0 || row_off + T > plane_rows)
             return gt_fail(RAD_E_SHAPE,
                            "the padded block would be stored past the merge's plane");
         for (int64_t i = 0; i < ng; ++i)
-            if (b.row[i] != row_off + i)
+            if (brow[i] != row_off + i)
                 return gt_fail(RAD_E_STATE, "the tail's plane rows are not one contiguous block");
     }
     for (int64_t e = 0; e < n_reg; ++e) {
-        const int64_t lo = b.off[e], hi = b.off[e + 1];
+        const int64_t lo = boff[e], hi = boff[e + 1];
         if (hi <= lo) continue;
-        if (b.row[lo] < 0 || b.row[hi - 1] >= plane_rows)
+        if (brow[lo] < 0 || brow[hi - 1] >= plane_rows)
             return gt_fail(RAD_E_SHAPE, "a run's rows leave the merge's plane");
         for (int64_t i = lo; i < hi; ++i)
-            if (b.row[i] != b.row[lo] + (i - lo))
+            if (brow[i] != brow[lo] + (i - lo))
                 return gt_fail(RAD_E_STATE, "a run's plane rows are not contiguous");
     }
 
@@ -696,7 +714,7 @@ GtOut gt_dispatch(GtState& x) {
     const int64_t cbase = 0;                     /* compact ids start at 0 */
     int64_t nl = 0;
     for (int64_t e = 0; e < n_reg; ++e) {
-        const int64_t lo = b.off[e], hi = b.off[e + 1];
+        const int64_t lo = boff[e], hi = boff[e + 1];
         if (hi <= lo) continue;
         live[nl] = (int32_t)e;
         coff[nl] = (int32_t)lo;
@@ -812,7 +830,7 @@ GtOut gt_dispatch(GtState& x) {
         }
     }
     for (int64_t i = 0; i < ng; ++i) {
-        const int32_t slot = b.slot[i];
+        const int32_t slot = bslot[i];
         const int64_t tok = (int64_t)(slot / top_k);
         if (slot < 0 || tok < 0 || tok >= cb->rows)
             return gt_fail(RAD_E_STATE,
@@ -955,10 +973,10 @@ GtOut gt_dispatch(GtState& x) {
     if (x.check) {
         /* One copy a run: an expert's packed rows are contiguous and so are their plane rows. */
         for (int64_t e = 0; e < n_reg; ++e) {
-            const int64_t lo = b.off[e], hi = b.off[e + 1];
+            const int64_t lo = boff[e], hi = boff[e + 1];
             if (hi <= lo) continue;
             const uint16_t* src = (const uint16_t*)(uintptr_t)x.y_out + (size_t)lo * (size_t)n_embd;
-            uint16_t* dst = x.plane + (size_t)b.row[lo] * (size_t)n_embd;
+            uint16_t* dst = x.plane + (size_t)brow[lo] * (size_t)n_embd;
             if (rad_memcpy_async(dst, src, (int64_t)(hi - lo) * n_embd * 2, s) < 0)
                 return gt_fail(RAD_E_DEVICE, "a checked run did not reach the pinned plane");
         }
@@ -982,7 +1000,7 @@ GtOut gt_dispatch(GtState& x) {
     uint64_t read_bytes = 0;
     int64_t n_live = 0;
     for (int64_t e = 0; e < n_reg; ++e) {
-        const int64_t lo = b.off[e], hi = b.off[e + 1];
+        const int64_t lo = boff[e], hi = boff[e + 1];
         if (hi <= lo) continue;
         ++n_live;
         const int64_t fc = (e & 1) ? L.wq1 : L.wq0;
@@ -999,7 +1017,7 @@ GtOut gt_dispatch(GtState& x) {
     x.st.act_bytes += (uint64_t)act_bytes;
     x.st.max_T = std::max<uint64_t>(x.st.max_T, (uint64_t)T);
     x.st.max_plane_row = std::max<uint64_t>(
-        x.st.max_plane_row, (uint64_t)(x.check ? b.row[ng - 1] : row_off + ng - 1));
+        x.st.max_plane_row, (uint64_t)(x.check ? brow[ng - 1] : row_off + ng - 1));
     if (x.check) x.st.check_rows += (uint64_t)ng;
     if (x.layer_pass.size()) ++x.layer_pass[(size_t)layer];
     (void)n_live;
@@ -1009,6 +1027,18 @@ GtOut gt_dispatch(GtState& x) {
 /* The worker: one per rank, its own stream on the tail card. It waits on the mailbox's sequence
  * word, serves one mailbox at a time, and publishes its done word only once the card has finished
  * the layer AND the pass succeeded, because the merge reads what the down GEMM wrote. */
+/* THE WORKER'S IDLE POLL, as a knob because it is the whole of the armed-arm cost and it has to be
+ * measurable: with 17,640 layer-passes a four-request run and a mailbox every ~213 passes, a worker
+ * that polls every 200 us wakes ~7,000 times a second (measured: 141,020 scheduler slices in 20 s,
+ * 330 ms of CPU) and that wake storm -- not the 44 ms of mailbox work, which measured 0.7% -- is the
+ * candidate for the residual loss. 200 us stays the default: a mailbox arrives on the layer-pass
+ * the merge of THAT pass waits for, so a longer sleep trades wake rate for merge wait directly.
+ * RADIANCE_GPU_TAIL_IDLE_US=0 spins (diagnostics only). */
+long gt_idle_us() {
+    static const long v = env_int("RADIANCE_GPU_TAIL_IDLE_US", 200);
+    return v < 0 ? 0 : v;
+}
+
 void gt_worker(GtState& x) {
     /* The thread's own device, first statement: rad_dev_alloc/rad_dev_props key off the CURRENT
      * device while a launch keys off the stream, so a thread that inherits "card 0" and one day
@@ -1033,7 +1063,7 @@ void gt_worker(GtState& x) {
                 std::this_thread::yield();
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(
-                    idle < 20000 ? 20 : 200));
+                    idle < 20000 ? 20 : gt_idle_us()));
             }
             continue;
         }
@@ -1362,7 +1392,6 @@ void Ctx::gt_open(const GtOpen& o) {
     long long q_n = 0, q_group = 0;
     bool q_found = false, q_agree = true;
     int q_ops = 0;
-    const OpInfo* q_dn_op = nullptr;
     std::map<int32_t, std::vector<const OpInfo*>> routed;
     for (const OpInfo& op : program_->ops) {
         if (op.op == "gated_had_quant_i8g") {
@@ -2331,8 +2360,18 @@ void Ctx::gt_open(const GtOpen& o) {
     GtState* xs = x.get();
     gt_ = std::move(x);
     try {
-        xs->thr = std::thread([xs] { gt_worker(*xs); });
-        xs->started = true;
+        /* DIAGNOSTIC: RADIANCE_GPU_TAIL_NO=worker leaves the tail armed (slab, stream, registry) with
+         * no worker thread, so one run says whether the residual loss is the thread's existence at
+         * all -- it survives a 100x drop in its wake rate, so it is not the wake storm. */
+        const char* noworker = std::getenv("RADIANCE_GPU_TAIL_NO");
+        if (noworker && std::strstr(noworker, "worker")) {
+            RAD_INFO("rank %d: gpu tail: DIAGNOSTIC: no worker thread (RADIANCE_GPU_TAIL_NO=worker)",
+                     rank_);
+            xs->started = false;
+        } else {
+            xs->thr = std::thread([xs] { gt_worker(*xs); });
+            xs->started = true;
+        }
     } catch (...) {
         RAD_WARN("rank %d: gpu tail off: no thread for its worker", rank_);
         gt_close();
@@ -2457,6 +2496,16 @@ void Ctx::gt_close() {
             RAD_INFO("rank %d: gpu tail: %u of those layer-passes were QUIET (no tail expert: nothing "
                      "was published and the worker was not woken), so %u mailboxes were served",
                      rank_, x.box->seen_quiet, x.box->seen_pass - x.box->seen_quiet);
+            /* THE MACHINERY'S EXPOSURE, and the number that decides whether a denser tail is worth
+             * it: a pass the host refuses to post costs nothing at all; a pass it posts costs the
+             * two kernel boundaries (~31.6 us, cputail.cpp) whether or not the tail ends up with a
+             * row. `host_skip` is the first number, `seen_pass` the second, and their ratio is how
+             * much of a decode the mailbox machinery is exposed to at this coverage. */
+            RAD_INFO("rank %d: gpu tail: %llu layer-passes were never posted at all (no expert of the "
+                     "layer is in the tail and no CPU arm claims one), so the mailbox pair cost this "
+                     "run %llu passes of two kernel boundaries",
+                     rank_, (unsigned long long)x.st.host_skip,
+                     (unsigned long long)x.box->seen_pass);
             /* Which layers and which experts earned their VRAM: the mirror's ranking is the
              * container's static profile, and this is the measured answer to compare it against. */
             if (x.layer_pass.size()) {

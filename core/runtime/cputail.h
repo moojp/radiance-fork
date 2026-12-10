@@ -156,7 +156,8 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done,
          * the CPU workers and, when the GPU tail is on AND was handed rows for this mailbox, the tail
          * card's worker. A quiet pass publishes nothing to the tail (cputail.hip), so its word is
          * never advanced and must not be waited for. */
-        if (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
+        if (ctl->n_list > 0 &&
+            __hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
             return false;
         if (gdone && __hip_atomic_load(&ctl->n_glist, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > 0 &&
             __hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
@@ -169,7 +170,8 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done,
         return false;
     if (__atomic_load_n(&ctl->in_flight, __ATOMIC_RELAXED) != 0) {
         const uint32_t cur = ctl->ctr;
-        if (__atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
+        if (__atomic_load_n(&ctl->n_list, __ATOMIC_RELAXED) > 0 &&
+            __atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
             return false;
         if (gdone && __atomic_load_n(&ctl->n_glist, __ATOMIC_RELAXED) > 0 &&
             __atomic_load_n(gdone, __ATOMIC_ACQUIRE) != cur)

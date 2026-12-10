@@ -253,6 +253,10 @@ struct GtStats {
     double   wait_us = 0;
     uint64_t failed = 0;
     uint64_t empty = 0;
+    uint64_t host_skip = 0;     /* passes the HOST refused to post (no expert of that layer is in
+                                 * the tail and the CPU arm claims nothing): the two kernel
+                                 * boundaries of the mailbox pair are the whole armed-arm cost, so
+                                 * a pass neither arm can serve must not launch them */
     uint64_t verify_bad = 0;
     double   max_pass_us = 0;       /* the slowest single mailbox (a first pass pays the module
                                      * load; if the max is also the mean, every pass is slow) */
