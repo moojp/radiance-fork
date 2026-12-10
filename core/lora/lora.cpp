@@ -322,8 +322,8 @@ bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightIn
 
 bool same_layout(const Site& a, const Site& b) {
     if (a.weight != b.weight || a.shard != b.shard || a.K_r != b.K_r || a.k_lo != b.k_lo ||
-        a.K_full != b.K_full || a.N_r != b.N_r || a.R != b.R || a.n_modules != b.n_modules ||
-        a.fwht128_input != b.fwht128_input ||
+        a.K_full != b.K_full || a.col_slice != b.col_slice || a.col0 != b.col0 || a.N_r != b.N_r ||
+        a.R != b.R || a.n_modules != b.n_modules || a.fwht128_input != b.fwht128_input ||
         a.parts_resolved != b.parts_resolved || a.part_total != b.part_total ||
         a.part_lo != b.part_lo || a.part_hi != b.part_hi || a.part_y != b.part_y ||
         a.parts.size() != b.parts.size() || a.sources.size() != b.sources.size())
@@ -494,7 +494,10 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     for (const RadNameMap* m : *maps)
         for (int k = 0; k < m->n_src && k < 8; ++k) {
             const bool rows = m->mode == RAD_MAP_ROWS;
-            if (!rows && m->src_index[k] >= 0)
+            if (m->mode == RAD_MAP_COLS) {
+                s.col_slice = true;
+                s.col0 = m->src_index[k];
+            } else if (!rows && m->src_index[k] >= 0)
                 return fail(err, RAD_E_UNSUPPORTED,
                             fmt("weight '%s' is slice %d of the stacked checkpoint tensor %s; a "
                                 "LoRA on a stacked (expert) tensor is not supported",
@@ -502,6 +505,10 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
             srcs.push_back(m->src[k] ? m->src[k] : "");
             piece.push_back(rows ? fmt("@%d+%lld", m->src_index[k], (long long)m->src_rows[k]) : "");
         }
+    if (s.fwht128_input && s.col0 % kLoraTransformWidth)
+        return fail(err, RAD_E_SHAPE, fmt("weight '%s': its first checkpoint column, %lld, does "
+                                          "not align to the 128-column Hadamard blocks",
+                                          W.name.c_str(), (long long)s.col0));
     if (alternatives) {
         /* COPY with alternatives: the first one the container holds is the weight, and which one
          * that is is not recorded. Usable only when exactly one alternative is targeted. */
@@ -708,13 +715,15 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
         if (!targeted_idx(prog, mi, b, targets)) continue;
         if (other_reader.count(prog.weights[b].source)) continue;
         if (gen_scope(prog)) {
-            /* Checkpoint tensors copied, joined, transposed or cut into row pieces carry a
-             * generator's adapter; a folded or derived one (weight norm, EMA) stays the base. */
+            /* Checkpoint tensors copied, joined, transposed or cut into row pieces or a column
+             * range carry a generator's adapter; a folded or derived one (weight norm, EMA)
+             * stays the base. */
             bool whole = true;
             if (const auto* maps = mi.find(prog.weights[b].source))
                 for (const RadNameMap* m : *maps)
                     whole = whole && (m->mode == RAD_MAP_COPY || m->mode == RAD_MAP_CONCAT ||
-                                      m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_ROWS);
+                                      m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_ROWS ||
+                                      m->mode == RAD_MAP_COLS);
             if (!whole) continue;
         }
         Site s;
@@ -1179,12 +1188,14 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             if (!am[i]) continue;
             const StTensor& A = *am[i]->A;
             const int64_t kc = A.shape[1];
-            if (s.K_full > 0 ? kc != s.K_full : kc < s.k_lo + s.K_r)
+            /* A column slice's A is the whole tensor's: at least as wide as the slice's end. */
+            const bool    exact = s.K_full > 0 && !s.col_slice;
+            const int64_t need = s.col0 + (s.K_full > 0 ? s.K_full : s.k_lo + s.K_r);
+            if (exact ? kc != need : kc < need)
                 return fail(perr, RAD_E_SHAPE,
                             fmt("module %s: lora_A is %s; site '%s' expects [%lld, %s%lld]",
                                 am[i]->name.c_str(), shape_str(A.shape).c_str(), s.weight.c_str(),
-                                (long long)am[i]->rank, s.K_full > 0 ? "" : ">= ",
-                                (long long)(s.K_full > 0 ? s.K_full : s.k_lo + s.K_r)));
+                                (long long)am[i]->rank, exact ? "" : ">= ", (long long)need));
         }
 
         /* The parts: fixed at build, or decided now by the B rows. */
@@ -1325,7 +1336,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             const int64_t t0 = off[i];
             for (int64_t j = 0; j < r; ++j) {
                 uint16_t* dst = out.a.data() + (t0 + j) * s.K_r;
-                const int64_t src = j * kc + s.k_lo;
+                const int64_t src = j * kc + s.col0 + s.k_lo;
                 if (s.fwht128_input) pack_fwht128_row(dst, A, src, s.K_r);
                 else
                     for (int64_t k = 0; k < s.K_r; ++k) dst[k] = elem_bf16(A, src + k);

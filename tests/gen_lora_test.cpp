@@ -976,6 +976,106 @@ TEST(rotated_generators_pack_lora_in_the_activation_basis) {
     }
 }
 
+/* One checkpoint matrix cut by columns into two weights (FLUX.2's single-block to_out, whose
+ * columns are [attention | MLP]): an adapter on it, as wide as the whole matrix, packs each
+ * weight's own columns, split further by the rank of a column-sharded weight. */
+TEST(a_column_slice_of_a_checkpoint_matrix_reads_its_columns_of_the_adapter) {
+    const std::string path = new_dir("genlora-cols") + "/one.safetensors";
+    const std::string mod = "transformer.single_transformer_blocks.0.attn.to_out";
+    const TW a = tensor(mod + ".lora_A.weight", "BF16", { 1, kQ + kF }, 81);
+    const TW up = tensor(mod + ".lora_B.weight", "BF16", { kD, 1 }, 82);
+    write_st(path, { a, up });
+    auto adapter = std::make_shared<lora::AdapterFile>();
+    std::string err;
+    REQUIRE_EQ(adapter->open(path, &err), RAD_OK);
+    for (int rank : { 0, 1 }) {
+        const RadModelMeta meta = gen_meta();
+        const RadBuildCtx ctx = ctx_for(rank, 2);
+        AR::Geom g{};
+        REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
+        Builder b(empty_registry(), meta, ctx);
+        b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings, {}),
+                   RAD_OK);
+        AR::Names nm("");
+        const char* src = nm.ckpt("%s.weight", mod.c_str());
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.o.weight", src, 0, kQ), RAD_OK);
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.ff.weight", src, (int)kQ, kF), RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.o", kD, kQ / 2, RAD_SHARD_COL, 0, { src }, {}, true),
+                   RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.ff", kD, kF / 2, RAD_SHARD_COL, 0, { src }, {}, true),
+                   RAD_OK);
+        Program program = std::move(b.program());
+        std::vector<lora::Site> sites;
+        REQUIRE_EQ(lora::build_sites(program, { "*" }, 16, &sites, &err), RAD_OK);
+        REQUIRE_EQ(sites.size(), (size_t)2);
+        const lora::KeyMap keys(program, sites);
+        std::map<std::string, lora::Composite> modules;
+        lora::ComposeReport report;
+        REQUIRE_EQ(lora::compose(keys, { { "one", adapter, 1.0 } }, 16, &modules, &report, &err),
+                   RAD_OK);
+        CHECK_EQ(report.exact, 1);
+        CHECK(report.unplaced.empty());
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        REQUIRE_EQ(lora::pack_modules(sites, 16, lora::as_modules(modules, keys), &info, &packed,
+                                      &err, /*compact=*/true),
+                   RAD_OK);
+        for (const lora::Site& s : sites) {
+            const bool ff = s.weight == "dit.ff.weight";
+            CHECK(s.col_slice);
+            CHECK_EQ(s.col0, ff ? kQ : (int64_t)0);
+            const int64_t first = (ff ? kQ : 0) + rank * s.K_r;
+            const std::vector<double> got = slot_delta(s, packed[(size_t)s.pool]);
+            for (int64_t y = 0; y < kD; y += 17)
+                for (int64_t k = 0; k < s.K_r; ++k)
+                    CHECK_NEAR(got[(size_t)(y * s.K_r + k)],
+                               (double)up.v[(size_t)y] * a.v[(size_t)(first + k)], 0.01);
+        }
+    }
+}
+
+/* A rotated input's adapter is transformed in 128-column blocks counted from the slice's first
+ * column, so a column slice that starts inside a block of the checkpoint matrix gets no adapter. */
+TEST(a_rotated_column_slice_off_the_hadamard_blocks_carries_no_adapter) {
+    for (int64_t first : { (int64_t)128, (int64_t)64 }) {
+        const RadModelMeta meta = gen_meta();
+        const RadBuildCtx ctx = ctx_for(0, 1);
+        AR::Geom g{};
+        REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
+        Builder b(empty_registry(), meta, ctx);
+        b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings, {}),
+                   RAD_OK);
+        AR::Names nm("");
+        const char* src = nm.ckpt("transformer.single_transformer_blocks.0.attn.to_out.weight");
+        REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "dit.ff.weight", src, (int)first, kF), RAD_OK);
+        REQUIRE_EQ(linear(b, nm, g, "dit.ff", kD, kF, RAD_SHARD_COL, 0, { src }, {}, true), RAD_OK);
+        Program program = std::move(b.program());
+        for (OpInfo& op : program.ops) {
+            if (op.op != "gemm_nt_q") continue;
+            WeightInfo& w = program.weights[op.weights[0]];
+            w.enc_known = true;
+            rad_enc_clear(&w.enc);
+            rad_enc_copy_str(w.enc.scheme, "affine");
+            rad_enc_copy_str(w.enc.transform, "fwht128");
+            rad_enc_add_plane(&w.enc, "codes", RAD_I8, 1, 1);
+            op.base.set_s("dtype", "i8a8h");
+            op.base.set_i("group", 128);
+        }
+        std::vector<lora::Site> sites;
+        std::string err;
+        REQUIRE_EQ(lora::build_sites(program, { "*" }, 16, &sites, &err), (int)RAD_OK);
+        if (first % 128 == 0) {
+            REQUIRE_EQ(sites.size(), (size_t)1);
+            CHECK(sites[0].fwht128_input);
+            CHECK_EQ(sites[0].col0, first);
+        } else {
+            CHECK_EQ(sites.size(), (size_t)0);
+        }
+    }
+}
+
 TEST(validation_detects_a_small_discarded_rank_even_when_retained_energy_rounds_to_exact) {
     const auto path = new_dir("genlora_rank") + "/two.safetensors";
     const std::string module = "transformer.transformer_blocks.0.attn.to_out.0";

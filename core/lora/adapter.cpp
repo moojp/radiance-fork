@@ -719,7 +719,7 @@ KeyMap::KeyMap(const Program& prog, const std::vector<Site>& sites) : prog_(&pro
                 bool dup = false;
                 for (const Piece& q : ps) dup = dup || q.name == p.name;
                 if (!dup) ps.push_back(p);
-                adaptable_[real] = { -1, s.K_full > 0 ? s.K_full : -1 };
+                adaptable_[real] = { -1, s.K_full > 0 && !s.col_slice ? s.K_full : -1 };
                 continue;
             }
             whole_.insert(src.module);
@@ -734,7 +734,8 @@ KeyMap::KeyMap(const Program& prog, const std::vector<Site>& sites) : prog_(&pro
             } else if (s.sources.size() == 1 && s.part_total.size() == 1 && s.part_total[0] > 0) {
                 rows = s.part_total[0];
             }
-            adaptable_[src.module] = { rows, s.K_full > 0 ? s.K_full : -1 };
+            /* A column slice says nothing about how wide the module's whole A is. */
+            adaptable_[src.module] = { rows, s.K_full > 0 && !s.col_slice ? s.K_full : -1 };
         }
     for (const auto& [weight, replacement] : prog.lora_replacements)
         if (replacement.row_mixer) adaptable_[replacement.module] = {1, replacement.rows};

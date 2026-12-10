@@ -62,6 +62,11 @@ struct Site {
     int64_t K_r = 0, k_lo = 0, K_full = 0;      /* x columns on this rank; COL: A columns
                                                  * [k_lo, k_lo + K_r). K_full 0 = not recorded on
                                                  * the weight (a COL span): taken from lora_A. */
+    /* The weight is a column range of its checkpoint tensor (RAD_MAP_COLS), starting at column
+     * `col0`: the adapter's A, as wide as the whole tensor, is read from there. K_full and k_lo
+     * count within the range. */
+    bool    col_slice = false;
+    int64_t col0 = 0;
     int64_t N_r = 0;                            /* per-rank y width the gemm writes */
     int64_t R = 0;                              /* capacity: n_modules * max_rank */
     std::vector<SitePart> parts;                /* empty while !parts_resolved */

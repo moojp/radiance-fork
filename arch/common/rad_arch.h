@@ -532,6 +532,16 @@ inline RadNameMap map_base(const char* declared, int mode) {
     return m;
 }
 
+/* Columns [first, first + cols) of one checkpoint matrix (RAD_MAP_COLS). */
+inline int map_cols(RadBuilder* b, const char* declared, const char* src, int first, int64_t cols) {
+    RadNameMap m = map_base(declared, RAD_MAP_COLS);
+    m.n_src = 1;
+    m.src[0] = src;
+    m.src_index[0] = first;
+    m.src_rows[0] = cols;
+    return rad_decl_name_map(b, &m);
+}
+
 /* Row ranges of checkpoint tensors joined along dim 0 (RAD_MAP_ROWS): each piece is (source,
  * first row, rows). */
 struct RowPiece { const char* src; int first; int64_t rows; };
