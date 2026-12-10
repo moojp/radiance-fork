@@ -884,8 +884,14 @@ GtOut gt_dispatch(GtState& x) {
         mark(4);
     }
     /* ---- down ---------------------------------------------------------------------------- */
-    void* const ydst = x.check ? (void*)(uintptr_t)x.y_out
-                               : (void*)(x.plane + (size_t)row_off * (size_t)n_embd);
+    /* THE DOWN GEMM NEVER WRITES TO THE MERGE'S PLANE ANY MORE. `y` is the tail card's own VRAM in
+     * every mode, and the live rows are copied into the pinned plane by ONE bulk move below. The
+     * reason is measured, not stylistic: the kernel's stores into pinned host memory are 8-byte,
+     * system-scope transactions over PCIe, and they cost 129.0 us of a 138.2 us launch
+     * (docs/GPU-TAIL-GAP.md, M3) -- the same kernel into VRAM is 9.15 us. The bulk copy of the two
+     * live rows is 3.70 us. Nothing about the merge changes: it reads the same rows of the same
+     * plane, after the same publish, which still follows a stream sync. */
+    void* const ydst = (void*)(uintptr_t)x.y_out;
     {
         /* Steady state the down GEMM writes straight into the merge's pinned plane at the tail's
          * block of rows, so there is no copy between the two cards at all; in CHECK mode nothing was
@@ -905,21 +911,28 @@ GtOut gt_dispatch(GtState& x) {
         t[8] = gt_t2(ydst, RAD_BF16, T, n_embd);
         const int rc = gt_launch(*x.kerns[(size_t)k_dn], t, 9, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the down moe_gemm_q refused to launch");
+        /* ONE bulk move of exactly the rows the merge will read: in steady state the tail's rows
+         * are one contiguous block at `row_off` and the packed order is the plane's order, so the
+         * copy is `ng` rows with no per-run bookkeeping. Ordered by the stream (the launch above is
+         * enqueued first) and covered by the sync that precedes the publish, so the merge can never
+         * see a half-copied block. CHECK mode scatters per run below instead -- nothing was moved
+         * there, so the rows are at their own positions. */
+        if (!x.check) {
+            if (rad_memcpy_async(x.plane + (size_t)row_off * (size_t)n_embd,
+                                 (void*)(uintptr_t)x.y_out, (int64_t)ng * n_embd * 2, s) < 0)
+                return gt_fail(RAD_E_DEVICE, "the live rows did not reach the merge's plane");
+        }
 
-        /* VERIFY (RADIANCE_GPU_TAIL_VERIFY=n, steady state only): the same launch once more into the
-         * tail card's own buffer, then both are read back and compared. That is the one thing the
-         * check path cannot test -- whether a kernel's stores into PINNED HOST memory land where the
-         * merge later reads them (review section B item 4) -- and it costs one extra launch on the
-         * first n mailboxes of a run, nothing after. */
+        /* VERIFY (RADIANCE_GPU_TAIL_VERIFY=n, steady state only): the rows the merge will read are
+         * read back from the pinned plane and compared, byte for byte, against the device buffer the
+         * kernel wrote. That is now the only place a row can go missing -- one bulk copy instead of
+         * the kernel's own stores -- and it costs two readbacks on the first n mailboxes of a run,
+         * nothing after. Only the LIVE rows: the pad rows past `ng` are never copied and never read.
+         */
         if (x.verify > 0 && !x.check) {
-            RadTensor v[10];
-            for (int i = 0; i < 9; ++i) v[i] = t[i];
-            v[8] = gt_t2((void*)(uintptr_t)x.y_out, RAD_BF16, T, n_embd);
-            const int rc2 = gt_launch(*x.kerns[(size_t)k_dn], v, 9, s, x.rank, x.world, x.wgp);
-            if (rc2 < 0) return gt_fail(rc2, "the verifying down moe_gemm_q refused to launch");
             if (rad_stream_sync(s) < 0)
                 return gt_fail(RAD_E_DEVICE, "the verifying pass did not complete on the tail card");
-            const int64_t bytes = (int64_t)T * n_embd * 2;
+            const int64_t bytes = (int64_t)ng * n_embd * 2;
             uint16_t* ra = (uint16_t*)((int8_t*)x.stage + x.tab_off +
                                        4 * ((int64_t)kCtMaxNe + 2) * 8);
             uint16_t* rb = ra + (size_t)x.tmax * n_embd;
@@ -929,13 +942,13 @@ GtOut gt_dispatch(GtState& x) {
             if (rad_stream_sync(s) < 0)
                 return gt_fail(RAD_E_DEVICE, "the verifying readback did not complete");
             int64_t bad = 0;
-            for (int64_t i = 0; i < T * n_embd; ++i)
+            for (int64_t i = 0; i < bytes / 2; ++i)
                 if (ra[i] != rb[i]) ++bad;
             if (bad) {
                 ++x.st.verify_bad;
                 return gt_fail(RAD_E_DEVICE,
-                               "the down GEMM's stores into the pinned plane do not match its own "
-                               "device-resident result");
+                               "the live rows in the merge's plane do not match the device buffer "
+                               "they were copied from");
             }
             --x.verify;
         }
@@ -987,7 +1000,7 @@ GtOut gt_dispatch(GtState& x) {
     x.st.act_bytes += (uint64_t)act_bytes;
     x.st.max_T = std::max<uint64_t>(x.st.max_T, (uint64_t)T);
     x.st.max_plane_row = std::max<uint64_t>(
-        x.st.max_plane_row, (uint64_t)(x.check ? b.row[ng - 1] : row_off + T - 1));
+        x.st.max_plane_row, (uint64_t)(x.check ? b.row[ng - 1] : row_off + ng - 1));
     if (x.check) x.st.check_rows += (uint64_t)ng;
     if (x.layer_pass.size()) ++x.layer_pass[(size_t)layer];
     (void)n_live;
@@ -2441,6 +2454,9 @@ void Ctx::gt_close() {
                          "held %u of those, carrying %u rows",
                          rank_, x.box->seen_pass, 0u, x.box->seen_host, x.box->seen_tail,
                          x.box->seen_rows);
+            RAD_INFO("rank %d: gpu tail: %u of those layer-passes were QUIET (no tail expert: nothing "
+                     "was published and the worker was not woken), so %u mailboxes were served",
+                     rank_, x.box->seen_quiet, x.box->seen_pass - x.box->seen_quiet);
             /* Which layers and which experts earned their VRAM: the mirror's ranking is the
              * container's static profile, and this is the measured answer to compare it against. */
             if (x.layer_pass.size()) {

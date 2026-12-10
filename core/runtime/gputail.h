@@ -136,6 +136,9 @@ struct GtBox {
      * run: a pool that drains to zero is the mover promoting the experts the tail mirrors, and a
      * pool that stays full with `tail_rows` zero is this tail's own gate. */
     uint32_t seen_pass, seen_host, seen_tail, seen_rows;
+    /* Layer-passes ct_post looked at and found NO tail expert for: a quiet pass publishes nothing
+     * (no wake, no mailbox), so this is the number that says how dense a mailbox is. */
+    uint32_t seen_quiet;
 
     /* ct_post's release store; the worker's acquire load. Same counter as CtBox::seq (CtCtl::ctr),
      * so the two arms of one layer look at one number. */

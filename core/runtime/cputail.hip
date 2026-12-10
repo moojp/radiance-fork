@@ -151,7 +151,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
      * carry its predecessor's count (that zero-length run is what keeps it out of the launch), and a
      * pass with no tail rows at all must say so with a zero row count rather than leave the previous
      * mailbox's geometry in place. */
-    if (gbox) {
+    if (gbox && gt_tot > 0) {
         if (tid < ne) gbox->off[tid] = gpre;
         if (tid == 0) gbox->off[ne] = gt_tot;
     }
@@ -164,6 +164,9 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
             gbox->seen_host += (uint32_t)n_host;
             gbox->seen_tail += (uint32_t)ng_tot;
             gbox->seen_rows += (uint32_t)gt_tot;
+            /* A QUIET PASS: no expert of this layer-pass resolved to the tail card. Counted, because
+             * that is the number that says whether a mailbox is dense. */
+            if (gt_tot == 0) ++gbox->seen_quiet;
         }
     }
     if (n_all > 0) {
@@ -191,11 +194,14 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         ctl->ctr = s;
         __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        /* The tail card's mailbox, published after the same fence: its worker reads everything
-         * above with acquire ordering on this word. Every field is written for every publishing
-         * sequence, rows or not -- the worker must be able to say "nothing to do" without reading a
-         * stale layer, and ct_post must be able to claim the box back. */
-        if (gbox)
+        /* The tail card's mailbox, published after the same fence -- AND ONLY WHEN IT HAS ROWS.
+         * `gbox->seq` is what wakes the worker, and the worker is a host thread sharing the rank's
+         * single-threaded step loop: publishing a pass with no tail rows costs a wake (through the
+         * worker's 20-200 us backoff) and a dispatch that returns "nothing to do", ~4.4 times a
+         * token at this model's routing (17,960 publications in one four-request run). A pass with no
+         * tail rows is not a mailbox: ct_merge_k does not wait for one (it requires n_glist > 0) and
+         * ct_ctl_try_claim_box accepts the box back without the tail's word. */
+        if (gbox && gt_tot > 0)
             __hip_atomic_store(&gbox->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
