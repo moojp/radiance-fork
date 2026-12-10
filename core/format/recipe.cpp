@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 
 namespace rad {
@@ -79,6 +80,91 @@ bool add_option(RecipeRule* r, const std::string& kv, std::string* why) {
     return true;
 }
 
+/* Read `rank:LO-HI` / `rank:*`, with an optional third field, `rank:LO-HI:GLOB`. The bounds are
+ * places in an order: 1-based, negative counted from its end; `*` is all of them. With a GLOB the
+ * rule wants both: the place in range and the name matched -- what a projection needs, since a
+ * gate_up and a down expert of the same expert share a rank but not a rule. Only the shape is
+ * checked here -- a negative bound resolves against the order's length at match time -- so what
+ * can be known without the order is refused where the rule is read: a bound of 0 (no rank is
+ * zero), and a head bound above a tail one. */
+bool rank_parse(const std::string& p, long long* lo, long long* hi, std::string* glob) {
+    std::string s = p.substr(5);
+    glob->clear();
+    const size_t colon = s.find(':');
+    if (colon != std::string::npos) {
+        *glob = s.substr(colon + 1);
+        s.resize(colon);
+        if (glob->empty()) return false;
+    }
+    if (s == "*") { *lo = 1; *hi = INT64_MAX; return true; }
+    char* e1 = nullptr;
+    const long long a = std::strtoll(s.c_str(), &e1, 10);
+    if (e1 == s.c_str() || *e1 != '-') return false;
+    char* e2 = nullptr;
+    const long long b = std::strtoll(e1 + 1, &e2, 10);
+    if (e2 == e1 + 1 || *e2) return false;
+    if (a == 0 || b == 0) return false;
+    if ((a > 0 && b > 0 && a > b) || (a < 0 && b > 0)) return false;
+    *lo = a;
+    *hi = b;
+    return true;
+}
+
+/* Which model expert's weight this is, by the name every MoE block gives one --
+ * `blk.7.ffn_gate_up_exps.123.weight`, `ffn_down_exps.5.weight`: the digits after `_exps.`,
+ * which no other weight in the tree's naming has. -1 for any other name. */
+long long rank_expert_of(const std::string& name) {
+    for (size_t at = 0;;) {
+        at = name.find("_exps.", at);
+        if (at == std::string::npos) return -1;
+        at += 6;
+        size_t e = at;
+        while (e < name.size() && std::isdigit((unsigned char)name[e])) ++e;
+        if (e > at && e < name.size() && name[e] == '.') {
+            const std::string id = name.substr(at, e - at);
+            return (long long)std::strtoll(id.c_str(), nullptr, 10);
+        }
+    }
+}
+
+}  /* namespace */
+
+long long recipe_rank_expert(const std::string& name) { return rank_expert_of(name); }
+
+bool is_rank_pattern(const std::string& p) {
+    return p.size() >= 5 && p.compare(0, 5, "rank:") == 0;
+}
+
+/* One shape check for a rank: pattern, wherever the rule was read. A rank rule's text is refused
+ * at load: a bound of 0 (no rank is zero), a head above its tail. */
+bool rank_rule_ok(const std::string& pattern, const std::string& origin, std::string* why) {
+    long long lo = 0, hi = 0;
+    std::string glob;
+    if (rank_parse(pattern, &lo, &hi, &glob)) return true;
+    if (why)
+        *why = origin + ": '" + pattern + "' is not rank:LO-HI[:GLOB] (ranks from 1, negatives"
+               " from the end), rank:*[:GLOB], or rank:LO-HI:GLOB";
+    return false;
+}
+
+namespace {
+
+bool rank_match(const std::string& pattern, const std::string& name,
+                const std::vector<int32_t>& rank_of, int64_t max_rank) {
+    long long lo = 0, hi = 0;
+    std::string glob;
+    if (!rank_parse(pattern, &lo, &hi, &glob)) return false;
+    if (!glob.empty() && !recipe_glob(glob.c_str(), name.c_str())) return false;
+    if (rank_of.empty() || max_rank <= 0) return false;   /* no order: no rank rule matches */
+    const long long e = rank_expert_of(name);
+    if (e < 0 || (size_t)e >= rank_of.size()) return false;
+    const long long r = rank_of[(size_t)e];
+    if (r <= 0) return false;                             /* the order leaves this expert out */
+    const long long a = lo < 0 ? (long long)max_rank + lo + 1 : lo;
+    const long long b = hi < 0 ? (long long)max_rank + hi + 1 : hi;
+    return a <= r && r <= b;
+}
+
 }  /* namespace */
 
 int Recipe::add_text(const std::string& text, const std::string& origin, std::string* why) {
@@ -110,6 +196,7 @@ int Recipe::add_text(const std::string& text, const std::string& origin, std::st
         r.pattern = words[0];
         r.quantizer = words[1];
         r.origin = where;
+        if (is_rank_pattern(r.pattern) && !rank_rule_ok(r.pattern, where, why)) return RAD_E_FORMAT;
         for (size_t k = 2; k < words.size(); ++k) {
             std::string w;
             if (!add_option(&r, words[k], &w)) {
@@ -131,6 +218,8 @@ int Recipe::add_flag(const std::string& spec, std::string* why) {
     RecipeRule r;
     r.pattern = spec.substr(0, eq);
     r.origin = "--quant";
+    if (is_rank_pattern(r.pattern) && !rank_rule_ok(r.pattern, "--quant '" + spec + "'", why))
+        return RAD_E_FORMAT;
     const std::string rest = spec.substr(eq + 1);
     const size_t colon = rest.find(':');
     r.quantizer = rest.substr(0, colon);
@@ -156,9 +245,20 @@ int Recipe::add_flag(const std::string& spec, std::string* why) {
     return RAD_OK;
 }
 
+void Recipe::set_ranks(const std::vector<int32_t>& rank_of) {
+    rank_of_ = rank_of;
+    max_rank_ = 0;
+    for (int32_t r : rank_of) max_rank_ = std::max(max_rank_, (int64_t)r);
+}
+
 const RecipeRule* Recipe::match(const std::string& name) const {
-    for (const RecipeRule& r : rules_)
+    for (const RecipeRule& r : rules_) {
+        if (is_rank_pattern(r.pattern)) {
+            if (rank_match(r.pattern, name, rank_of_, max_rank_)) return &r;
+            continue;
+        }
         if (recipe_glob(r.pattern.c_str(), name.c_str())) return &r;
+    }
     return nullptr;
 }
 
