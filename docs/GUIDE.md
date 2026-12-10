@@ -159,7 +159,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
-| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as statements printed from web pages often do; in `stream` order a charge's amount and its card member can land lines apart |
+| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as pages printed from the web often do; in `stream` order the cells of one row can land lines apart |
 | `document-max-pages` / `document-max-mib` | `100` / `50` | Pages a request's files may have together, and the largest decoded file |
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
