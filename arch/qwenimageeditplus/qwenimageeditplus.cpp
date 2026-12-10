@@ -117,18 +117,6 @@ static rad_op gather_op(RadBuilder* b, int64_t rows, int64_t n,
               rds, { out });
 }
 
-static rad_op all_reduce_op(RadBuilder* b, const Geom& g, rad_buf x, int64_t rows, int64_t n) {
-    if (g.world <= 1) return 0;
-    return rw(b, RAD_OP(b, "all_reduce",
-                        RAD_PARAMS(RAD_INT("world_size", g.world),
-                                   RAD_RANGE("numel", n, rows * n),
-                                   RAD_STR("dtype", "bf16"),
-                                   RAD_INT("exact", g.wire_exact),
-                                   RAD_INT("row", n)),
-                        RAD_NOWEIGHTS),
-              { x }, { x });
-}
-
 static int add_calib_site(CalibFull& cf, RadBuilder* b, const Geom& gc, int64_t layer,
                           bool i8, int64_t g8, const std::string& site, const std::string& wt,
                           const ActQ& a, int64_t k_local, int64_t k_full, int* out_idx) {
@@ -354,7 +342,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m, const R
                                  RAD_SHARD_COL, grp_layer(grp),
                                  { nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, li) },
                                  m.a_tattn, m.b_th2, T));
-        L.op_ar1  = all_reduce_op(b, g, m.b_th2, T, D);
+        L.op_ar1  = decl_all_reduce_tp(b, g, m.b_th2, T);
         L.op_add1 = rw(b, RAD_OP(b, "add",
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
                                             RAD_STR("dtype", "bf16")),
@@ -374,7 +362,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m, const R
                                     RAD_SHARD_COL, grp_layer(grp),
                                     { nm.ckpt("%s.%d.mlp.down_proj.weight", pre, li) },
                                     m.a_tffn, m.b_th2, T));
-        L.op_ar2  = all_reduce_op(b, g, m.b_th2, T, D);
+        L.op_ar2  = decl_all_reduce_tp(b, g, m.b_th2, T);
         L.op_add2 = rw(b, RAD_OP(b, "add",
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
                                             RAD_STR("dtype", "bf16")),
@@ -749,7 +737,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
             RAD_ARCH_TRY(st.out.declare(b, nm, gs, nm.f("%s.%s", dn, sn.out_dn), D, qd, RAD_SHARD_COL,
                                         grp_layer(grp), { nm.ckpt("%s.%s.weight", pre, sn.out_ck) },
                                         st.a_attn, m.b_stream_ao[si], Ts));
-            st.op_ar_o  = all_reduce_op(b, gs, m.b_stream_ao[si], Ts, D);
+            st.op_ar_o  = decl_all_reduce_tp(b, gs, m.b_stream_ao[si], Ts);
             st.b_out    = wcopy(b, nm.f("%s.%s.bias", dn, sn.out_dn),
                                 nm.ckpt("%s.%s.bias", pre, sn.out_ck), RAD_BF16, { D }, acc_tok, grp);
             st.op_out_b = add_bias_op(b, Ts, D, st.b_out, m.b_stream_ao[si]);
@@ -776,7 +764,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
                                             RAD_SHARD_COL, grp_layer(grp),
                                             { nm.ckpt("%s.%s_mlp.net.2.weight", pre, sn.tag) },
                                             st.a_ffn, m.b_stream_ao[si], Ts));
-            st.op_ar_ff    = all_reduce_op(b, gs, m.b_stream_ao[si], Ts, D);
+            st.op_ar_ff    = decl_all_reduce_tp(b, gs, m.b_stream_ao[si], Ts);
             st.b_ff_out    = wcopy(b, nm.f("%s.%s_mlp_out.bias", dn, sn.tag),
                                    nm.ckpt("%s.%s_mlp.net.2.bias", pre, sn.tag), RAD_BF16, { D }, acc_tok, grp);
             st.op_ff_out_b = add_bias_op(b, Ts, D, st.b_ff_out, m.b_stream_ao[si]);

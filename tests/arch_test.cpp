@@ -18339,6 +18339,86 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
     restore_env();
 }
 
+TEST(qwenimageeditplus_tp2_declares_valid_all_reduce_ops_and_lints) {
+    MetaKV mk = qwenimageeditplus_meta();
+    mk.m.n_head = 14;
+    mk.m.n_head_kv = 2;
+    mk.m.n_embd = 1792;
+    mk.m.n_ff = 512;
+    mk.set("vision_config.out_hidden_size", "1792");
+
+    for (int lossy : { 0, 1 }) {
+        for (int rank : { 0, 1 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = qimg_ctx(rank, 2);
+            ctx.tp_wire_lossy = lossy;
+            ctx.tp_wire_min_bytes = 64 * 1024;
+            ctx.gen_max_pixels = 512 * 512;
+            ctx.gen_max_refs = 1;
+            ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+            ctx.max_tok = 2048;
+            REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+            CHECK_EQ(count_op(b, "all_reduce"), 12);
+            for (const RecOp& o : b.ops) {
+                if (o.op != "all_reduce") continue;
+                CHECK(param(&o, "row") == nullptr);
+                CHECK_EQ(pint(&o, "world_size"), 2LL);
+                CHECK_EQ(pint(&o, "exact"), lossy ? 0LL : 1LL);
+                CHECK_EQ(pint(&o, "min_bytes"), 64LL * 1024);
+            }
+
+            /* COND step with 1 reference image */
+            auto cond = gen_pass(b, RAD_GEN_PASS_COND, 10);
+            int32_t cond_seg[] = { 0, 8, 12 };
+            int32_t px_h[] = { 0, 32, 32 }, px_cu[] = { 0, 4 };
+            std::vector<uint16_t> px_buf(32 * 32 * 3, 0);
+            cond->g.rows = 12;
+            cond->g.seg_h = cond_seg;
+            cond->g.lane_h = cond->lane.data();
+            cond->g.n_px = 1;
+            cond->g.px = px_buf.data();
+            cond->g.px_h = px_h;
+            cond->g.px_cu = px_cu;
+            std::vector<uint16_t> patches(4 * b.encoder.patch_dim, 0);
+            int32_t coords[8]{}, enc_cu[] = { 0, 4 }, enc_sh[] = { 2 }, enc_sw[] = { 2 },
+                    mm_rows[] = { 2 };
+            cond->b.enc_n_patch = 4;
+            cond->b.enc_pixels = patches.data();
+            cond->b.enc_coord = coords;
+            cond->b.enc_n_seg = 1;
+            cond->b.enc_cu = enc_cu;
+            cond->b.enc_seg_h = enc_sh;
+            cond->b.enc_seg_w = enc_sw;
+            cond->b.n_mm_rows = 1;
+            cond->b.mm_rows = mm_rows;
+            RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = rank, .world = 2 };
+            qwenimageeditplus::step(&c_cond, &cond->b);
+            CHECK(c_cond.step_fail.empty());
+            CHECK_LINT(b, &c_cond);
+            CHECK_EQ(count_issued(issued_ops(b, c_cond), "all_reduce"), 4);
+
+            /* DENOISE step (8 text + 4 ref + 4 target = 16 tokens) */
+            auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+            int64_t n_mode_h[3] = { 8, 4, 4 };
+            int32_t entry_h[4] = { 12, 32, 32, 0 };
+            int32_t mode_src[12]{};
+            int32_t img_cu[] = { 0, 4 };
+            den->g.n_mode_h = n_mode_h;
+            den->g.entry_h = entry_h;
+            den->g.mode_src = mode_src;
+            den->g.n_img = 4;
+            den->g.img_cu = img_cu;
+            RadCtx c_den{ .b = &b, .batch = &den->b, .rank = rank, .world = 2 };
+            c_den.capture_copies = true;
+            qwenimageeditplus::step(&c_den, &den->b);
+            CHECK(c_den.step_fail.empty());
+            CHECK_LINT(b, &c_den);
+            CHECK_EQ(count_issued(issued_ops(b, c_den), "all_reduce"), 8);
+        }
+    }
+}
+
 /* DFlash2 guards gated_had_quant_i8g and qkv_norm_rope_kv_store preconditions and probes both
  * through RAD_OP_OPT so unsupported shapes or missing device kernels leave zero mandatory misses
  * (zero Program::device_holes). */

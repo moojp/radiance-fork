@@ -628,3 +628,105 @@ TEST(the_shipped_quantisers_load) {
     CHECK(r.load_errors().empty());
     CHECK(!r.plugins().empty());
 }
+
+TEST(qwenimageeditplus_plugin_declares_at_tp2_against_host_kernels) {
+    Registry r;
+    const int kst = r.load_dir(dir_of("kernels"), { "libavx", "libref" });
+    if (kst == RAD_E_IO && r.plugins().empty())
+        ARTIFACT_MISSING("the kernel plugins under " + dir_of("kernels"));
+    REQUIRE_OK(kst);
+    const int ast = r.load_dir(dir_of("architectures"), { "qwenimageeditplus" });
+    if (ast == RAD_E_IO && r.plugin("qwenimageeditplus") == nullptr)
+        ARTIFACT_MISSING("qwenimageeditplus under " + dir_of("architectures"));
+    REQUIRE_OK(ast);
+    const Plugin* p = r.plugin("qwenimageeditplus");
+    REQUIRE(p != nullptr);
+    REQUIRE(p->arch_declare != nullptr);
+
+    std::string mean, sd;
+    for (int i = 0; i < 16; ++i) {
+        mean += (i ? " " : "") + std::to_string(0.01 * i);
+        sd += (i ? " " : "") + std::to_string(1.0 + 0.01 * i);
+    }
+    const char* keys[] = {
+        "text_config.rope_scaling.mrope_section",
+        "vision_config.depth", "vision_config.hidden_size", "vision_config.intermediate_size",
+        "vision_config.num_heads", "vision_config.patch_size", "vision_config.temporal_patch_size",
+        "vision_config.spatial_merge_size", "vision_config.window_size",
+        "vision_config.out_hidden_size",
+        "transformer.num_layers", "transformer.attention_head_dim",
+        "transformer.num_attention_heads", "transformer.intermediate_size",
+        "transformer.in_channels", "transformer.axes_dims_rope",
+        "pipeline.default_steps", "pipeline.default_cfg",
+        "scheduler.shift", "scheduler.use_dynamic_shifting", "scheduler.time_shift_type",
+        "scheduler.base_shift", "scheduler.max_shift",
+        "scheduler.base_image_seq_len", "scheduler.max_image_seq_len", "scheduler.shift_terminal",
+        "vae.latents_mean", "vae.latents_std",
+    };
+    const char* vals[] = {
+        "16 24 24",
+        "2", "256", "512",
+        "4", "14", "2",
+        "2", "112",
+        "1792",
+        "2", "128",
+        "2", "512",
+        "64", "16 56 56",
+        "40", "4.0",
+        "1.0", "1", "exponential",
+        "0.5", "0.9",
+        "256", "8192", "0.02",
+        mean.c_str(), sd.c_str(),
+    };
+    RadModelMeta meta{};
+    meta.arch_id = "qwenimageeditplus";
+    meta.name = "test-qwen-image-edit-plus";
+    meta.quant = "";
+    meta.n_layers = 2;
+    meta.n_head = 14;
+    meta.n_head_kv = 2;
+    meta.head_dim = 128;
+    meta.n_embd = 1792;
+    meta.n_ff = 512;
+    meta.n_vocab = 152064;
+    meta.n_ctx_train = 128000;
+    meta.rms_eps = 1e-6f;
+    meta.rope_theta = 1e6f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key = keys;
+    meta.kv_val = vals;
+
+    RadBuildCtx ctx{};
+    ctx.rank = 0;
+    ctx.world_size = 2;
+    ctx.max_tok = 16384;
+    ctx.max_seqs = 2;
+    ctx.max_ctx = 2048;
+    /* The real Builder checks the generator's default size (1024x1024) against its token cap. */
+    ctx.gen_max_pixels = 1024 * 1024;
+    ctx.gen_max_refs = 1;
+    ctx.max_enc_patches = 1024; /* qwenimageeditplus::kVitPatchesMax */
+    Builder b(r, meta, ctx);
+    b.set_instances(false);
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name == "te.blk.0.attn_qkv.weight") {
+            out->enc = rad_enc_plain(RAD_BF16);
+            out->rank = 2;
+            out->shape[0] = 2304;
+            out->shape[1] = 1792;
+            return RAD_OK;
+        }
+        if (name == "dit.blk.0.img_qkv.weight") {
+            out->enc = rad_enc_plain(RAD_BF16);
+            out->rank = 2;
+            out->shape[0] = 768;
+            out->shape[1] = 256;
+            return RAD_OK;
+        }
+        return RAD_E_NOTFOUND;
+    });
+    REQUIRE_EQ(p->arch_declare((RadBuilder*)&b, &meta, &ctx), RAD_OK);
+    CHECK(b.errors().empty());
+    CHECK_OK(b.finish());
+}
