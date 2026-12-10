@@ -75,6 +75,7 @@
 #include "device/device.h"
 #include "format/tunecache.h"
 #include "place/planner.h"
+#include "place/xstats.h"
 #include "plugin/registry.h"
 #include "wtab.h"
 
@@ -412,6 +413,11 @@ bool gt_row_reads(const GtKern& k, const WeightInfo& w, int operand, std::string
     return why->empty();
 }
 
+/* Defined below gt_dispatch (it holds the registry's selection path), declared here because the
+ * compact expert space resolves a row of its own mid-pass, from the cached kernel set. */
+int gt_kern(GtState& x, std::string_view op, const Geometry& g,
+            const Registry::RowFilter* accept, int32_t* out);
+
 /* ------------------------------------------------------------------ the dispatch */
 
 /* What one mailbox came to. Three outcomes, and the worker publishes the done word for two of them:
@@ -479,9 +485,7 @@ GtOut gt_dispatch(GtState& x) {
     if (nas <= 0 || nqs <= 0) return gt_fail(RAD_E_SHAPE, "a scale plane has no columns");
     if (L.k_gu < 0 || L.k_dn < 0 || L.k_gq < 0)
         return gt_fail(RAD_E_STATE, "a kernel is unresolved");
-    GtKern& kgu = *x.kerns[(size_t)L.k_gu];
     GtKern& kgq = *x.kerns[(size_t)L.k_gq];
-    GtKern& kdn = *x.kerns[(size_t)L.k_dn];
 
     /* ---- the row map, checked before anything is launched --------------------------------------
      *
@@ -520,7 +524,145 @@ GtOut gt_dispatch(GtState& x) {
     int32_t* const sst = soff + (size_t)n_reg + 1;
     const CtBox* cb = x.ctbox;
     if (!cb) return gt_fail(RAD_E_STATE, "the CPU arm's mailbox vanished under the tail");
-    std::memcpy(soff, b.off, sizeof(int32_t) * ((size_t)n_reg + 1));
+    RadStream s = x.stream;
+    /* ---- the compact expert space -----------------------------------------------------------
+     *
+     * The row's launcher sizes its grid as (N / kSlots) x (ceil(T/mt) + n_expert)
+     * (libr2d/r2d_moe_i8.hip, "The segment height" and `const dim3 grid`), so a layer's launch
+     * carries ONE BLOCK PER EXPERT of the table whatever the runs hold, and every block scans that
+     * whole table (moe_tile_of: "every block pays the scan over the experts"). A 256-expert table
+     * with three live runs therefore launches 264 x 16 blocks to do three rows of work: measured at
+     * 2915 us for the gate_up and 5734 us for the down, a ratio of exactly the two projections'
+     * N (1024:2048), which is what a per-column-block, per-expert cost looks like.
+     *
+     * The tail owns a subset, so it renumbers it: compact expert k is the k-th expert WITH A
+     * NON-EMPTY RUN, n_expert = n_live, and the offsets are the same values with the empty runs
+     * removed. Nothing else changes -- `sorted`, T, the packed row order, the plane rows and the
+     * merge's list are all untouched, because the runs are already consecutive in the packed order,
+     * so compacting only drops the zero-length ones. The three-expert mailbox becomes a
+     * 3-expert-table launch.
+     *
+     * The tables are per-pass: compact expert k must be reachable as class (k & 1), entry (k / 2),
+     * so each live expert's pointer goes there and the holes point at slot 0. They are rewritten
+     * only when the live set changes (it usually does not). */
+    int32_t live[kCtMaxNe];
+    int32_t coff[kCtMaxNe + 1];
+    const int64_t cbase = 0;                     /* compact ids start at 0 */
+    int64_t nl = 0;
+    for (int64_t e = 0; e < n_reg; ++e) {
+        const int64_t lo = b.off[e], hi = b.off[e + 1];
+        if (hi <= lo) continue;
+        live[nl] = (int32_t)e;
+        coff[nl] = (int32_t)lo;
+        ++nl;
+    }
+    coff[nl] = (int32_t)ng;
+    /* The compact count is a POWER OF TWO at least as wide as the live set: each distinct count
+     * costs one selection (host work with the registry's mutex), and a count that changed with every
+     * mailbox would pay that inside the pass. The ladder bounds it to log2(kCtMaxNe) selections a
+     * layer shape for the whole run, and doubling a space of four tables is not what a mailbox costs
+     * -- the block count it saves is 85x. RADIANCE_GPU_TAIL_TEST_NE pads it further, which is the
+     * experiment that separates "cost per live expert" from "cost per table entry". */
+    int64_t ne_eff = 1;
+    while (ne_eff < nl && ne_eff < (int64_t)kCtMaxNe) ne_eff <<= 1;
+    if (x.ne_test > ne_eff) ne_eff = std::min<int64_t>(x.ne_test, (int64_t)kCtMaxNe);
+    if (ne_eff < nl || ne_eff > (int64_t)kCtMaxNe)
+        return gt_fail(RAD_E_SHAPE, "the compact expert space is too wide");
+    for (int64_t k = nl; k < ne_eff; ++k) coff[k] = (int32_t)ng;
+    coff[ne_eff] = (int32_t)ng;
+    const int64_t ccnt0 = (ne_eff + 1) / 2, ccnt1 = ne_eff / 2;
+    (void)cbase;
+    std::memcpy(soff, coff, sizeof(int32_t) * ((size_t)ne_eff + 1));
+
+    /* The kernels. At the full expert count they were resolved at open; a compact space needs its
+     * own row (the launcher reads `n_expert` from the FROZEN GEOMETRY, not from the operands'
+     * shapes), so it is resolved through the same weight filter, once per distinct count. */
+    int32_t k_gu = L.k_gu, k_dn = L.k_dn;
+    int32_t ck_hit = -1;
+    for (size_t i = 0; i < L.ck.size(); ++i)
+        if (L.ck[i].ne == (int32_t)ne_eff) { ck_hit = (int32_t)i; break; }
+    if (ne_eff != L.n_reg && ck_hit < 0) {
+        const Registry::RowFilter fgu = gt_weight_filter(*x.prog, *L.gu_op);
+        const Registry::RowFilter fdn = gt_weight_filter(*x.prog, *L.dn_op);
+        Geometry gg;
+        gg.set_i("M", kCtMaxRows);
+        gg.set_i("N", L.gu_N0);
+        gg.set_i("K", L.n_embd);
+        gg.set_i("n_expert", ne_eff);
+        gg.set_i("top_k", L.top_k);
+        gg.set_i("group", 128);
+        gg.set_s("a_order", "sorted");
+        gg.set_s("dtype", L.dtype_gu);
+        gg.set_i("N_odd", L.gu_N1);
+        gg.set_i("K_odd", L.n_embd);
+        gg.set_i("parts", L.parts);
+        gg.set_i("a_group", b.a_group);
+        if (gt_kern(x, "moe_gemm_q", gg, &fgu, &k_gu) < 0)
+            return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the gate_up at the compact expert count");
+        Geometry gd;
+        gd.set_i("M", kCtMaxRows);
+        gd.set_i("N", L.n_embd);
+        gd.set_i("K", L.DK0);
+        gd.set_i("n_expert", ne_eff);
+        gd.set_i("top_k", L.top_k);
+        gd.set_i("group", 128);
+        gd.set_s("a_order", "sorted");
+        gd.set_s("dtype", L.dtype_dn);
+        gd.set_i("N_odd", L.n_embd);
+        gd.set_i("K_odd", L.DK1);
+        gd.set_i("parts", 1);
+        gd.set_i("a_group", L.qgroup);
+        if (gt_kern(x, "moe_gemm_q", gd, &fdn, &k_dn) < 0)
+            return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the down projection at the compact expert count");
+        GtLayer::Ck c;
+        c.ne = (int32_t)ne_eff;
+        c.kgu = k_gu;
+        c.kdn = k_dn;
+        L.ck.push_back(c);
+        x.live_geom[(size_t)layer] = (int32_t)ne_eff;
+        RAD_INFO("rank %d: gpu tail: layer %d resolved a compact row set at n_expert %lld (its own "
+                 "row, one per distinct count, never in the steady state again)",
+                 x.rank, layer, (long long)ne_eff);
+    }
+    if (ne_eff != L.n_reg) {
+        for (size_t i = 0; i < L.ck.size(); ++i)
+            if (L.ck[i].ne == (int32_t)ne_eff) { k_gu = L.ck[i].kgu; k_dn = L.ck[i].kdn; break; }
+        if (k_gu < 0 || k_dn < 0)
+            return gt_fail(RAD_E_STATE, "the compact expert space has no row for its count");
+    }
+
+    /* The compact pointer tables: compact expert k is reachable as class (k & 1), entry (k / 2), and
+     * its entry is that expert's own plane -- or slot 0 for the holes a padded space leaves. */
+    {
+        const bool same = x.live_ne[(size_t)layer] == (int32_t)ne_eff &&
+                          x.live_of[(size_t)layer].size() == (size_t)nl &&
+                          (nl == 0 || std::memcmp(x.live_of[(size_t)layer].data(), live,
+                                                  sizeof(int32_t) * (size_t)nl) == 0);
+        if (!same) {
+            const int64_t per = (int64_t)kCtMaxNe + 2;
+            void** tp[4];
+            for (int p = 0; p < 4; ++p)
+                tp[p] = (void**)((int8_t*)x.stage + x.tab_off + p * per * 8);
+            for (int64_t k = 0; k < ne_eff; ++k) {
+                uint64_t base = L.base;                 /* a hole reads slot 0's plane */
+                if (k < nl && live[k] >= 0 && live[k] < (int32_t)L.n_reg) {
+                    const int32_t sl = L.slot[(size_t)live[k]];
+                    if (sl >= 0) base = L.base + (uint64_t)((int64_t)sl * L.stride);
+                }
+                const int64_t idx = (k & 1) ? (ccnt0 + k / 2) : (k / 2);
+                for (int p = 0; p < 4; ++p)
+                    tp[p][idx] = (void*)(uintptr_t)(base + (uint64_t)L.poff[p]);
+            }
+            const uint64_t dev[4] = { L.gu_tab, L.gus_tab, L.dn_tab, L.dns_tab };
+            for (int p = 0; p < 4; ++p)
+                if (rad_memcpy_async((void*)(uintptr_t)dev[p], tp[p],
+                                     (ccnt0 + ccnt1) * 8, s) < 0)
+                    return gt_fail(RAD_E_DEVICE, "a compact weight table did not reach the tail card");
+            x.live_of[(size_t)layer].assign(live, live + nl);
+            x.live_ne[(size_t)layer] = (int32_t)ne_eff;
+            ++x.st.tab_rebuilds;
+        }
+    }
     for (int64_t i = 0; i < ng; ++i) {
         const int32_t slot = b.slot[i];
         const int64_t tok = (int64_t)(slot / top_k);
@@ -536,7 +678,6 @@ GtOut gt_dispatch(GtState& x) {
     for (int64_t i = ng; i < T; ++i) sst[i] = -1;
     std::memset(sq + (size_t)ng * n_embd, 0, (size_t)(T - ng) * n_embd);
 
-    RadStream s = x.stream;
     /* The stage marker: with RADIANCE_GPU_TAIL_SPLIT, a stage is enqueued, drained and timed, so the
      * figure is execution plus the drain. Off, it is a no-op and the pass stays pipelined. */
     uint64_t split_t = x.split ? rad_mono_ns() : 0;
@@ -547,7 +688,7 @@ GtOut gt_dispatch(GtState& x) {
         x.st.split_us[stage] += (double)(now - split_t) * 1e-3;
         split_t = now;
     };
-    const int64_t cnt0 = L.tab_n0, cnt1 = L.tab_n1;
+    const int64_t cnt0 = ccnt0, cnt1 = ccnt1;
     void* const actq = (void*)(uintptr_t)x.act_q;
     void* const acts = (void*)(uintptr_t)x.act_s;
     void* const egu = (void*)(uintptr_t)x.egu;
@@ -558,13 +699,22 @@ GtOut gt_dispatch(GtState& x) {
     void* const st_dev = (void*)((int32_t*)(uintptr_t)x.aux + n_reg + 1);
     const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
 
+    /* The host gather is over: the rows are in the pinned staging. Marked apart from the copies and
+     * their sync, because a pass's first ~300 us had to be attributed to one of the two. */
+    mark(0);
     if (rad_memcpy_async(actq, sq, (int64_t)ng * n_embd, s) < 0)
         return gt_fail(RAD_E_DEVICE, "the activation codes did not reach the tail card");
     if (rad_memcpy_async(acts, ss, (int64_t)ng * nas * 4, s) < 0)
         return gt_fail(RAD_E_DEVICE, "the activation scales did not reach the tail card");
-    if (rad_memcpy_async(aux, soff, (int64_t)((size_t)n_reg + 1 + (size_t)x.tmax) * 4, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the offsets and slots did not reach the tail card");
-    mark(0);
+    /* Two copies, not one run: the device's sorted_tok area begins at aux + n_reg + 1 (the offsets
+     * region is sized for the FULL expert table, because the mailbox's own offsets are), while the
+     * host staging keeps sst right after the compact offsets. One memcpy of ne_eff+1+tmax ints would
+     * put the sorted rows at aux + ne_eff + 1 and leave the kernel reading the previous pass's. */
+    if (rad_memcpy_async(aux, soff, (int64_t)((size_t)ne_eff + 1) * 4, s) < 0)
+        return gt_fail(RAD_E_DEVICE, "the compact expert offsets did not reach the tail card");
+    if (rad_memcpy_async((void*)(uintptr_t)st_dev, sst, (int64_t)x.tmax * 4, s) < 0)
+        return gt_fail(RAD_E_DEVICE, "the sorted rows did not reach the tail card");
+    mark(1);
 
     /* ---- gate_up ------------------------------------------------------------------------- */
     {
@@ -575,15 +725,15 @@ GtOut gt_dispatch(GtState& x) {
         t[2] = gt_wtab((void*)(uintptr_t)L.gu_tab, RAD_I8, cnt0, L.gu_N0, n_embd);
         t[3] = gt_wtab((void*)(uintptr_t)L.gus_tab, RAD_BF16, cnt0, L.gu_N0, n_embd / 128);
         t[4] = gt_t1(st_dev, RAD_I32, T);
-        t[5] = gt_t1(off_dev, RAD_I32, n_reg + 1);
+        t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
         t[6] = gt_wtab((void*)(uintptr_t)(L.gu_tab + (uint64_t)cnt0 * 8), RAD_I8, cnt1, L.gu_N1,
                        n_embd);
         t[7] = gt_wtab((void*)(uintptr_t)(L.gus_tab + (uint64_t)cnt0 * 8), RAD_BF16, cnt1, L.gu_N1,
                        n_embd / 128);
         t[8] = gt_t2(egu, RAD_BF16, T, N);
-        const int rc = gt_launch(kgu, t, 9, s, x.rank, x.world, x.wgp);
+        const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 9, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the gate_up moe_gemm_q refused to launch");
-        mark(1);
+        mark(2);
     }
     /* ---- the gated quantiser ------------------------------------------------------------- */
     {
@@ -594,7 +744,7 @@ GtOut gt_dispatch(GtState& x) {
         t[3] = RadTensor{};   /* out_bf16: absent, the tail reads the codes alone */
         const int rc = gt_launch(kgq, t, 4, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the gated quantiser refused to launch");
-        mark(2);
+        mark(3);
     }
     /* ---- down ---------------------------------------------------------------------------- */
     void* const ydst = x.check ? (void*)(uintptr_t)x.y_out
@@ -610,13 +760,13 @@ GtOut gt_dispatch(GtState& x) {
         t[2] = gt_wtab((void*)(uintptr_t)L.dn_tab, RAD_I8, cnt0, n_embd, L.DK0);
         t[3] = gt_wtab((void*)(uintptr_t)L.dns_tab, RAD_BF16, cnt0, n_embd, L.DK0 / 128);
         t[4] = gt_t1(st_dev, RAD_I32, T);
-        t[5] = gt_t1(off_dev, RAD_I32, n_reg + 1);
+        t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
         t[6] = gt_wtab((void*)(uintptr_t)(L.dn_tab + (uint64_t)cnt0 * 8), RAD_I8, cnt1, n_embd,
                        L.DK1);
         t[7] = gt_wtab((void*)(uintptr_t)(L.dns_tab + (uint64_t)cnt0 * 8), RAD_BF16, cnt1, n_embd,
                        L.DK1 / 128);
         t[8] = gt_t2(ydst, RAD_BF16, T, n_embd);
-        const int rc = gt_launch(kdn, t, 9, s, x.rank, x.world, x.wgp);
+        const int rc = gt_launch(*x.kerns[(size_t)k_dn], t, 9, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the down moe_gemm_q refused to launch");
 
         /* VERIFY (RADIANCE_GPU_TAIL_VERIFY=n, steady state only): the same launch once more into the
@@ -628,12 +778,13 @@ GtOut gt_dispatch(GtState& x) {
             RadTensor v[10];
             for (int i = 0; i < 9; ++i) v[i] = t[i];
             v[8] = gt_t2((void*)(uintptr_t)x.y_out, RAD_BF16, T, n_embd);
-            const int rc2 = gt_launch(kdn, v, 9, s, x.rank, x.world, x.wgp);
+            const int rc2 = gt_launch(*x.kerns[(size_t)k_dn], v, 9, s, x.rank, x.world, x.wgp);
             if (rc2 < 0) return gt_fail(rc2, "the verifying down moe_gemm_q refused to launch");
             if (rad_stream_sync(s) < 0)
                 return gt_fail(RAD_E_DEVICE, "the verifying pass did not complete on the tail card");
             const int64_t bytes = (int64_t)T * n_embd * 2;
-            uint16_t* ra = (uint16_t*)((int8_t*)x.stage + (size_t)x.tmax * n_embd);
+            uint16_t* ra = (uint16_t*)((int8_t*)x.stage + x.tab_off +
+                                       4 * ((int64_t)kCtMaxNe + 2) * 8);
             uint16_t* rb = ra + (size_t)x.tmax * n_embd;
             if (rad_memcpy_async(ra, (void*)(x.plane + (size_t)row_off * (size_t)n_embd), bytes, s) < 0 ||
                 rad_memcpy_async(rb, (void*)(uintptr_t)x.y_out, bytes, s) < 0)
@@ -667,7 +818,7 @@ GtOut gt_dispatch(GtState& x) {
         return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
     if (x.split) {
         const uint64_t now = rad_mono_ns();
-        x.st.split_us[3] += (double)(now - split_t) * 1e-3;
+        x.st.split_us[4] += (double)(now - split_t) * 1e-3;
         split_t = now;
     }
 
@@ -723,13 +874,17 @@ void gt_worker(GtState& x) {
     while (!__atomic_load_n(&x.stop, __ATOMIC_ACQUIRE)) {
         const uint32_t seq = __atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE);
         if (seq == last) {
-            /* Spin for a decode step's inter-layer gap, then back off to short sleeps. A mailbox
-             * arrives every layer, ~350 us apart, so the spin almost always wins. */
-            if (++idle < 4096) {
+            /* Back off HARD, because the alternative is measured: a spinning worker competes with
+             * the engine's own single-threaded host path on eight cores, and the tail's busy time
+             * (59 ms over a decode) could not explain an 11% loss, while a core burnt on
+             * `yield()` between mailboxes can. The wait between mailboxes is measured at 2.5 ms a
+             * mailbox, so a 20 us sleep costs nothing and a 200 us one costs 7% of a pass that
+             * takes 555 us. Spin only for the length of one pass's tail. */
+            if (++idle < 256) {
                 std::this_thread::yield();
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(
-                    idle < 20000 ? 50 : 1000));
+                    idle < 20000 ? 20 : 200));
             }
             continue;
         }
@@ -956,11 +1111,16 @@ void Ctx::gt_open(const GtOpen& o) {
                  "unchecked", rank_);
     x->verify = std::max(0, env_int("RADIANCE_GPU_TAIL_VERIFY", 0));
     x->split = env_int("RADIANCE_GPU_TAIL_SPLIT", 0) != 0;
+    x->ne_test = std::clamp(env_int("RADIANCE_GPU_TAIL_TEST_NE", 0), 0, kCtMaxNe);
+    x->live_of.assign(kCtMaxLayers, {});
+    x->live_ne.assign(kCtMaxLayers, -1);
+    x->live_geom.assign(kCtMaxLayers, -1);
     x->layers.resize(kCtMaxLayers);
     x->layer_pass.assign(kCtMaxLayers, 0);
     x->expert_hits.assign((size_t)kCtMaxLayers * kCtMaxNe, 0);
     x->plane = ct_->plane;
     x->ctbox = ct_->box;
+    x->prog = program_;
 
     /* The tail card's own registry: a new object over the same loaded set, filtered to that card's
      * architecture, with that card's tuning cache. Never a second load (see the header comment). */
@@ -987,11 +1147,23 @@ void Ctx::gt_open(const GtOpen& o) {
 
     /* ---- the mirror: rank the host pool's routed experts, take the hottest that fit ----------
      *
-     * The ranking is the container's own popularity profile (MoveUnit::profile_share), which is the
-     * static evidence the planner already carries; ties break on (layer, expert) so the resident set
-     * is a function of the plan alone, never of timing. An expert is a candidate only if all four of
-     * its parts currently resolve inside the mover's host pool -- the same test ct_post applies a
-     * pass -- because that is the only copy source the tail card can read at its host address.
+     * WHAT "HOTTEST" MEANS IS THE WHOLE MIRROR. The container's own profile (MoveUnit::profile_share)
+     * is measured on a CALIBRATION set, mostly prefill, and prefill routes differently from decode;
+     * worse, the experts it calls hot are exactly the ones the heat engine promotes into the rank
+     * card's VRAM within a step, so a mirror ranked by it holds experts the tail is never asked for.
+     * Measured on this rig: 30 of 64 mirrored experts never got a row.
+     *
+     * So the ranking is the previous run's DECODE histogram when one is named
+     * (RADIANCE_GPU_TAIL_PROFILE=<expert-stats.json>, the file `--expert-stats` writes and
+     * `--expert-profile` consumes -- one parser, xs_profile_load, so the tail and the planner can
+     * never disagree about what a count means), and the container's profile when one is not. One log
+     * line says which, because a mirror ranked by prefill is a different experiment from one ranked
+     * by decode and the numbers must say which was run.
+     *
+     * An expert is a candidate only if all four of its parts currently resolve inside the mover's
+     * host pool -- the same test ct_post applies a pass -- because that is the only copy source the
+     * tail card can read at its host address. Ties break on (layer, expert) so the resident set is a
+     * function of the input alone, never of timing.
      */
     uint64_t lo[kGtMaxPools], hi[kGtMaxPools];
     int n_pool = 0;
@@ -1191,16 +1363,48 @@ void Ctx::gt_open(const GtOpen& o) {
             if (!g.cls_decl[cls]) g.cls[cls] = gt_parts(g.n_embd, cls ? g.wq1 : g.wq0);
     }
 
+    /* The decode ranking, if one was named. Empty on any failure, and the log says why rather than
+     * silently ranking by something else. */
+    std::map<std::pair<int32_t, int32_t>, float> decode_share;
+    const char* prof_path = std::getenv("RADIANCE_GPU_TAIL_PROFILE");
+    if (prof_path && *prof_path) {
+        std::vector<RadFileProfile> prof;
+        int32_t trunk = -1;
+        const int pr = xs_profile_load(prof_path, &prof, &trunk);
+        int64_t n_layers = 0;
+        for (auto& [l, lp] : layers) if (lp.g.ok) ++n_layers;
+        if (pr < 0) {
+            RAD_WARN("rank %d: gpu tail: RADIANCE_GPU_TAIL_PROFILE=%s could not be read (%d); the "
+                     "mirror is ranked by the CONTAINER's profile, which is prefill-heavy", rank_,
+                     prof_path, pr);
+        } else if (trunk > 0 && n_layers > 0 && (int64_t)trunk != n_layers) {
+            RAD_WARN("rank %d: gpu tail: %s counts %d layers and this model has %lld routed ones; "
+                     "the mirror is ranked by the CONTAINER's profile", rank_, prof_path,
+                     (int)trunk, (long long)n_layers);
+        } else {
+            for (const RadFileProfile& f : prof)
+                decode_share.emplace(std::make_pair(f.layer, f.expert), f.share);
+        }
+    }
+    /* How many candidates the ranking actually reached: a profile that misses most of the pool is a
+     * profile from another model, and a mirror ranked by a stale one is a silent no-op. */
+    int64_t ranked = 0, pool_total = 0;
     std::vector<GtCand> cands;
     for (auto& [l, lp] : layers) {
         if (!lp.g.ok) continue;
         for (auto& [e, ui] : lp.unit_of) {
             const MoveUnit& u = o.plan->units[(size_t)ui];
             if (u.tier != Tier::HostPinned) continue;
+            ++pool_total;
             GtCand c;
             c.layer = l;
             c.expert = e;
             c.share = u.profile_share;
+            auto it = decode_share.find(std::make_pair((int32_t)l, (int32_t)e));
+            if (it != decode_share.end()) {
+                c.share = it->second;
+                ++ranked;
+            }
             c.bytes = u.bytes;
             cands.push_back(c);
         }
@@ -1210,6 +1414,14 @@ void Ctx::gt_open(const GtOpen& o) {
                  "pool, so there is nothing the tail card could take", rank_);
         return;
     }
+    if (!decode_share.empty())
+        RAD_INFO("rank %d: gpu tail: the mirror is ranked by the DECODE counts in %s (%lld of %lld "
+                 "pool experts carried a count, %zu entries)", rank_, prof_path,
+                 (long long)ranked, (long long)pool_total, decode_share.size());
+    else
+        RAD_INFO("rank %d: gpu tail: the mirror is ranked by the CONTAINER's activation profile "
+                 "(%lld pool experts) -- it is prefill-heavy; set RADIANCE_GPU_TAIL_PROFILE to a "
+                 "--expert-stats file to rank by decode instead", rank_, (long long)pool_total);
     std::sort(cands.begin(), cands.end(), [](const GtCand& a, const GtCand& b) {
         if (a.share != b.share) return a.share > b.share;
         if (a.layer != b.layer) return a.layer < b.layer;
@@ -1348,8 +1560,12 @@ void Ctx::gt_open(const GtOpen& o) {
     const int64_t nas_all = nmax / 128;
     const int64_t nqs_all = wmax_all / 128;
     const bool verify_room = x->verify > 0 && !x->check;
-    const int64_t fixed_stage = x->tmax * nmax + x->tmax * nas_all * 4 + (nreg_max + 1) * 4 +
-                                x->tmax * 4 + (verify_room ? 2 * x->tmax * nmax * 2 : 0);
+    /* The compact space is rebuilt per pass, so the four pointer tables live in the same staging
+     * buffer: 4 tables x (kCtMaxNe + 2) entries, worst case every expert of the layer live. */
+    const int64_t tab_stage = 4 * ((int64_t)kCtMaxNe + 2) * 8;
+    const int64_t fixed_stage = x->tmax * nmax + x->tmax * nas_all * 4 +
+                                ((int64_t)kCtMaxNe + 1) * 4 + x->tmax * 4 + tab_stage +
+                                (verify_room ? 2 * x->tmax * nmax * 2 : 0);
     {
         EngineScope plain(0, nullptr);
         x->act_q = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nmax, align), RAD_MEM_DEVICE);
@@ -1362,6 +1578,8 @@ void Ctx::gt_open(const GtOpen& o) {
             align_up((nreg_max + 1 + x->tmax) * 4, align), RAD_MEM_DEVICE);
         x->stage_bytes = align_up(fixed_stage, (int64_t)RAD_ALIGN_UNIT);
         x->stage = rad_dev_alloc(x->stage_bytes, RAD_MEM_HOST_PINNED);
+        x->tab_off = x->tmax * nmax + x->tmax * nas_all * 4 + ((int64_t)kCtMaxNe + 1) * 4 +
+                     x->tmax * 4;
     }
     x->box = (GtBox*)rad_dev_alloc((int64_t)sizeof(GtBox), RAD_MEM_HOST_PINNED);
     x->gdone = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
@@ -1449,6 +1667,12 @@ void Ctx::gt_open(const GtOpen& o) {
         const int64_t s = slot_of(g, off4);
         L.stride = s;
         L.base = x->slab + (uint64_t)at;
+        for (int k = 0; k < 4; ++k) L.poff[k] = off4[k];
+        L.gu_op = lp.gu;
+        L.dn_op = lp.dn;
+        L.parts = g.parts;
+        L.dtype_gu = g.dtype;
+        L.dtype_dn = g.dtype_dn;
 
         /* The two classes' pointer arrays: one allocation a part, class 0's entries then class 1's.
          * Entries of experts the tail does not hold point at slot 0 (see decision 3). */
@@ -1785,12 +2009,14 @@ void Ctx::gt_close() {
                      (unsigned long long)x.st.max_T, (long long)x.tmax,
                      (unsigned long long)x.st.max_plane_row, (long long)x.plane_rows);
             if (x.split && x.st.layers)
-                RAD_INFO("rank %d: gpu tail: a pass, stage by stage (sync after each): gathered rows "
-                         "%.1f us, gate_up %.1f us, quantiser %.1f us, down %.1f us",
+                RAD_INFO("rank %d: gpu tail: a pass, stage by stage (sync after each): host gather "
+                         "%.1f us, copies+sync %.1f us, gate_up %.1f us, quantiser %.1f us, "
+                         "down+sync %.1f us",
                          rank_, x.st.split_us[0] / (double)x.st.layers,
                          x.st.split_us[1] / (double)x.st.layers,
                          x.st.split_us[2] / (double)x.st.layers,
-                         x.st.split_us[3] / (double)x.st.layers);
+                         x.st.split_us[3] / (double)x.st.layers,
+                         x.st.split_us[4] / (double)x.st.layers);
             /* What the post saw: a tail that armed and was never asked is either a pool that
              * drained (the mover promoted the mirrored experts into VRAM) or this tail's gate. */
             if (x.box)

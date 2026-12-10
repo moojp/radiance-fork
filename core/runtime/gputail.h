@@ -77,8 +77,10 @@
 namespace rad {
 
 class Plan;
+class Program;
 class Registry;
 struct GtKern;
+struct OpInfo;
 
 /* ---- the mailbox the GPU arm is handed -------------------------------------------------------
  *
@@ -199,7 +201,23 @@ struct GtLayer {
     std::vector<int32_t> slot;      /* [n_reg], the slot index inside the layer, -1 if not mirrored */
     int     n_slots = 0;
     uint64_t gu_tab = 0, gus_tab = 0, dn_tab = 0, dns_tab = 0;   /* card 1 */
-    int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices (GtState::kerns) */
+    int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices, at the FULL expert count */
+    /* The compact expert space's own rows: the launcher reads `n_expert` from the frozen geometry, so
+     * a compact launch needs a row resolved AT THAT COUNT, and a selection inside the pass would be
+     * host work on the critical path. A layer's live count alternates between a handful of values
+     * (one and two, mostly), so every count it has ever used keeps its own entry. */
+    struct Ck { int32_t ne = -1, kgu = -1, kdn = -1; };
+    std::vector<Ck> ck;
+    /* The four parts' byte offsets inside one slot, and the two ops the kernels are resolved with
+     * (their declared weights are what the weight-refusal filter reads when a compact geometry needs
+     * a row of its own). */
+    int64_t poff[4] = { 0, 0, 0, 0 };
+    const OpInfo* gu_op = nullptr;
+    const OpInfo* dn_op = nullptr;
+    /* What a compact geometry has to restate: the gate_up's stacked parts and the two declared
+     * dtype strings. */
+    int64_t     parts = 2;
+    std::string dtype_gu, dtype_dn;
 };
 
 /* What the tail is and what it has done. Every number here exists to answer one question the first
@@ -232,11 +250,13 @@ struct GtStats {
     double   max_pass_us = 0;       /* the slowest single mailbox (a first pass pays the module
                                      * load; if the max is also the mean, every pass is slow) */
     uint64_t slow_passes = 0;       /* mailboxes that took more than 1 ms */
+    uint64_t tab_rebuilds = 0;      /* passes whose compact table had to be rewritten */
     /* Where a pass's time goes, with a sync after each stage (RADIANCE_GPU_TAIL_SPLIT=1): the
      * microbenchmark on this card measured a 3.25 us launch floor, so a pass that costs
-     * milliseconds is one stage paying something the launches do not. Index: 0 the gathered rows,
-     * 1 gate_up, 2 the quantiser, 3 down. */
-    double   split_us[4] = { 0, 0, 0, 0 };
+     * milliseconds is one stage paying something the launches do not. Index: 0 the host gather, 1 the
+     * copies and their sync, 2 gate_up, 3 the quantiser, 4 down, 5 the closing sync -- 0 and 1 apart
+     * because a pass's first 300 us were in one of them and the copies of two rows cannot be it. */
+    double   split_us[6] = { 0, 0, 0, 0, 0, 0 };
     uint64_t max_T = 0;             /* the widest padded row count seen */
     uint64_t max_plane_row = 0;     /* the highest plane row the down GEMM stored into */
     uint64_t check_rows = 0;        /* rows the tail served while CHECK mode was on */
@@ -252,6 +272,15 @@ struct GtState {
     std::unique_ptr<Registry> reg;   /* share()d from the engine's, bound to `dev` */
     bool     check = false;
     bool     split = false;          /* RADIANCE_GPU_TAIL_SPLIT: sync and time every stage */
+    int      ne_test = 0;            /* RADIANCE_GPU_TAIL_TEST_NE: pad the compact expert space to
+                                      * this many entries (diagnostics: the row's launcher sizes its
+                                      * grid as ceil(T/mt) + n_expert, so this measures that term) */
+    /* The compact expert space, per layer, cached: the live experts in packed order and the padded
+     * count the resident kernel was resolved at. The tables are rewritten only when it changes. */
+    std::vector<std::vector<int32_t>> live_of;      /* [kCtMaxLayers] */
+    std::vector<int32_t>              live_ne;      /* [kCtMaxLayers] */
+    std::vector<int32_t>              live_geom;    /* [kCtMaxLayers] the padded expert count the
+                                                    * resident compact row was resolved at, or -1 */
     int      verify = 0;             /* mailboxes left to read back (RADIANCE_GPU_TAIL_VERIFY) */
 
     /* The slab: one allocation, a uniform stride a slot (the wider class's footprint), one guard
@@ -299,6 +328,11 @@ struct GtState {
      * (0 for a mirrored expert the post never sent a row: a demoted one, or a wrong pick). */
     std::vector<uint32_t> layer_pass, expert_hits;
     std::vector<double>   layer_us;
+
+    /* The declared program (the weight forms the refusal filter reads) and where the per-pass
+     * pointer tables live inside the pinned staging. */
+    const Program* prog = nullptr;
+    int64_t        tab_off = 0;
 
     /* The worker. */
     std::thread thr;
