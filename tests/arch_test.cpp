@@ -13142,6 +13142,96 @@ TEST(llama_i8_cache_is_an_int8_group_at_the_models_head_dim) {
     }
 }
 
+/* LLaMA with a DFlash2 drafter (ProCreations/Nanbeige4.3-33B-DFlash2's layout): probe reports
+ * block_size - 1 fixed drafts, both FP8 and IQ8R drafters declare and lint clean at one and two
+ * ranks over verify, context and query passes, and a mismatched draft.hidden_size is refused. */
+TEST(llama_fp8_steps_lint_clean_with_a_dflash2_drafter) {
+    auto with_df2 = [](MetaKV k) {
+        k.set("draft.architectures", "DFlash2DraftModel")
+         .set("draft.num_hidden_layers", "2")
+         .set("draft.hidden_size", "1024")
+         .set("draft.head_dim", "128")
+         .set("draft.num_attention_heads", "8")
+         .set("draft.num_key_value_heads", "2")
+         .set("draft.intermediate_size", "2048")
+         .set("draft.rms_norm_eps", "1e-05")
+         .set("draft.rope_parameters.rope_theta", "120000000")
+         .set("draft.vocab_size", "32000")
+         .set("draft.is_causal", "0")
+         .set("draft.dflash_config.block_size", "8")
+         .set("draft.dflash_config.conv_group_size", "16")
+         .set("draft.dflash_config.conv_kernel_size", "2")
+         .set("draft.dflash_config.mask_token_id", "0")
+         .set("draft.dflash_config.selector_rank", "128")
+         .set("draft.dflash_config.selector_top_k", "32")
+         .set("draft.dflash_config.target_layer_ids", "0 2 3");
+        return k;
+    };
+    auto df2_iq8r_encs = [](RadBuilder* b) {
+        RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+        b->encs = { { "dflash.draft_head", u2 } };
+        for (const char* t : { "dflash.fc.weight", "attn_qkv.weight", "attn_q.weight",
+                               "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                               "ffn_gate_up.weight", "ffn_down.weight" })
+            b->encs.push_back({ t, iq8r_enc() });
+        b->encs.push_back({ "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+    };
+
+    MetaKV fp8 = with_df2(llama_meta());
+    RadArchProbe p{};
+    CHECK_OK(llama_fp8::probe(fp8.meta(), &p));
+    CHECK_EQ(p.draft_depth, 7);
+    CHECK_EQ(p.draft_depth_fixed, 1);
+
+    for (bool iq8r : { false, true }) {
+        MetaKV mk = with_df2(llama_meta(iq8r ? "" : "fp8_e4m3"));
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                if (iq8r) df2_iq8r_encs(&b);
+                RadBuildCtx ctx = dspark_ctx(rank, world);
+                REQUIRE_EQ(llama_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+                CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+                CHECK_EQ(b.drafter.depth, 7);
+                CHECK_EQ(b.drafter.block, 8);
+                CHECK_EQ(b.drafter.mask_token, 0);
+                CHECK_EQ(b.drafter_short, 4);
+                CHECK_EQ(llama_fp8::g_model[rank].n_taps, 3);
+                for (int64_t n_seq : { 1, 4 }) {
+                    const auto ver = kit(b, std::vector<int>((size_t)n_seq, 8), {});
+                    const auto ctxp = context_pass(b, *ver);
+                    const auto qry = query_pass(b, n_seq, 8, 7);
+                    const auto qsh = query_pass(b, n_seq, b.drafter_short, b.drafter_short - 1);
+                    const auto v = run_passes(b, llama_fp8::step,
+                                              { ver.get(), ctxp.get(), qry.get(), qsh.get() },
+                                              rank, world);
+                    CHECK_PASSES(b, v);
+                }
+            }
+    }
+
+    /* --kv-cache-dtype i8 with an IQ8R DFlash2 drafter keeps both caches on i8 at head_dim 128. */
+    {
+        MetaKV mk = with_df2(llama_meta(""));
+        RadBuilder b;
+        df2_iq8r_encs(&b);
+        RadBuildCtx ctx = dspark_ctx(0, 1);
+        ctx.kv_dtype = RAD_I8;
+        REQUIRE_EQ(llama_dense_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(b.kv_groups.back().d.dtype, (uint32_t)RAD_I8);
+        check_all_kv_dtype(b, "i8");
+    }
+
+    /* Mismatched drafter hidden_size is refused by check_embd. */
+    MetaKV bad = with_df2(llama_meta()).set("draft.hidden_size", "512");
+    RadBuilder b;
+    RadBuildCtx ctx = dspark_ctx(0, 1);
+    CHECK_EQ(stderr_of_rc([&] { return llama_fp8::declare(&b, bad.meta(), &ctx); }),
+             RAD_E_UNSUPPORTED);
+}
+
 /* ==================================================================== qwen4exp_fp8 stepped */
 
 namespace {
