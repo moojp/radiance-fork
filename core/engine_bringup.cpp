@@ -1859,7 +1859,11 @@ int Engine::declare() {
         if (!cfg_.control_vector_file.empty()) {
             proj_path = cfg_.control_vector_file;
         } else {
-            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+            /* Keyed by the model's structural identity — the very fields the engine read from
+             * the container header and validates any vector against. No name to stamp, parse
+             * or trust: the same knowledge the run itself is built on. */
+            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path,
+                                           &tried, meta_.n_embd, meta_.n_layers);
         }
         std::string why;
         if (cfg_.control_vector_slots > 0) {

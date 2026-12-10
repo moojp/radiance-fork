@@ -10,8 +10,9 @@
  * the package's JSON beside the file; without one, every direction the file carries steers at
  * scale 1.
  *
- * The vector shipped in data/vectors/ is a refusal-direction projection for Qwen3.8-Flash-Next:
- * with it on, the model declines far fewer requests. It is loaded only with --control-vector, and
+ * The vectors shipped in data/vectors/ are refusal-direction projections — Qwen3.8-Flash-Next's,
+ * Qwen4-35B-A3B's and Inkling-2-Mini's, each named and keyed by its model's fingerprint — that
+ * make the models decline far fewer requests. They are loaded only with --control-vector, and
  * each request can name its own choice.
  *
  * With --control-vector-slots N the deployment holds N directions tables on each card instead of
@@ -274,12 +275,22 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
  * already knows the generation-config convention knows this one. */
 std::string control_vector_sidecar_path(const std::string& model_path);
 
-/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does. *tried receives the candidates, for the log line that says why the feature is
- * unavailable on this deployment. Discovery is a filesystem test only; whether the file is
- * compatible is control_vector_load's answer. */
+/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does.
+ * `n_embd`/`n_layers` complete the model's structural identity (`arch` alone names a family,
+ * and one family can hold models of different widths — qwen4exp ships 2560 and 2048 wide);
+ * the shipped home is searched for regular files ending
+ * `<arch>-<n_embd>-<n_layers>-control-vector.gguf` — optionally with the model's name in front
+ * of that key, which is only for the person browsing vectors/. All matches are offered as
+ * candidates in name order. A dimension of 0 or less (a container that never recorded one)
+ * simply produces no home candidate. The key is exactly what the engine READS from the
+ * container itself, and nothing here knows or parses model names or filenames, so a renamed
+ * `puppy.rad` that is a Qwen4-35B-A3B asks for what it IS.
+ * *tried receives the candidates, for the log line that says why the feature is unavailable on
+ * this deployment. Discovery is a filesystem test only; whether the file is compatible is
+ * control_vector_load's answer. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried);
+                            std::string* tried, int64_t n_embd, int64_t n_layers);
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy. */
 RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device);

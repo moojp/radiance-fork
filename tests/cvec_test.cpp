@@ -235,11 +235,11 @@ TEST(discovery_finds_the_sidecar_then_the_directory_then_the_home) {
     const std::string dir   = radtest::tmpdir();
     const std::string model = dir + "/model.gguf";
     const std::string home  = dir + "/home";
-    const std::string hvec  = home + "/vectors/qwen4exp-control-vector.gguf";
+    const std::string hvec  = home + "/vectors/qwen4exp-2560-48-control-vector.gguf";
     std::string found, tried;
 
     /* Nothing anywhere: no answer, and the candidates are named for the log line. */
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
     CHECK(tried.find(dir + "/model.control-vector.gguf") != std::string::npos);
 
@@ -247,27 +247,106 @@ TEST(discovery_finds_the_sidecar_then_the_directory_then_the_home) {
      * loader would refuse it), so discovery keeps looking rather than reporting it. */
     std::filesystem::create_directories(home + "/vectors");
     std::ofstream(hvec, std::ios::binary).close();
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
-    make_vector(2560, 47).write(hvec);
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(hvec);
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, hvec);
 
     /* The container's directory beats every home; the sidecar beats the directory. */
-    make_vector(2560, 47).write(dir + "/control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(dir + "/control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/control-vector.gguf");
-    make_vector(2560, 47).write(dir + "/model.control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(dir + "/model.control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/model.control-vector.gguf");
 
     /* Homes separated by `:` are searched in order: one without a vector defers to the next. */
     const std::string dir2 = dir + "/two";
     std::filesystem::create_directories(dir2 + "/vectors");
-    make_vector(2560, 47).write(dir2 + "/vectors/qwen4exp-control-vector.gguf");
+    make_vector(2560, 48).write(dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
     CHECK_OK(rad::control_vector_discover(dir2 + "/m.gguf", "qwen4exp", dir + "/none:" + dir2,
-                                          &found, &tried));
-    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-control-vector.gguf");
+                                          &found, &tried, 2560, 48));
+    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
+}
+
+/* The shipped home is keyed by the model's structural identity — architecture, width, depth —
+ * exactly as the engine read them from the container header. The architecture ALONE could not
+ * key it: qwen4exp ships models 2560 and 2048 wide, and one arch-named file can only be one
+ * of theirs — which is how a 2560-wide Flash-Next projection came to be offered to a
+ * 2048-wide model and refuse its boot. A filename appears nowhere in this: a `puppy.rad`
+ * that is a Qwen4-35B-A3B asks for what it IS, not for what it is called. */
+TEST(the_home_key_is_the_models_fingerprint_not_its_architecture_or_name) {
+    const std::string dir = radtest::tmpdir() + "/fp";
+    const std::string home = dir + "/home";
+    std::filesystem::create_directories(home + "/vectors");
+    const std::string own = home + "/vectors/qwen4exp-2048-40-control-vector.gguf";
+    const std::string sib = home + "/vectors/qwen4exp-2560-48-control-vector.gguf";
+    std::string found, tried;
+
+    /* The sibling's file — same architecture, different model — does not answer. */
+    make_vector(2560, 48).write(sib);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+    CHECK(tried.find(sib) == std::string::npos);
+
+    /* The file for its OWN fingerprint does, under whatever filename the download landed with. */
+    make_vector(2048, 40).write(own);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+
+    /* And the same file answers under a totally different path — the key is the model, not
+     * where it sits. A model whose header recorded no dimensions gets no home candidate. */
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 0, 0));
+    CHECK(found.empty());
+
+    /* The shipped files lead with the model's name — qwen4-35b-a3b-qwen4exp-2048-40-… — for
+     * the person browsing vectors/. The engine searches the fingerprint ending it knows, so a
+     * name in front is found WITH its name and never checked against anything: even a wrong
+     * name before a right fingerprint answers (the name is decoration; the header is the
+     * authority). */
+    const std::string named = home + "/vectors/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    std::filesystem::remove(own);
+    make_vector(2048, 40).write(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, named);
+
+    /* The '-' anchoring the key is what keeps 40 from matching 400. */
+    make_vector(2048, 64).write(home + "/vectors/some-model-qwen4exp-2048-400-control-vector.gguf");
+    std::filesystem::remove(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+
+    /* Where two files share one fingerprint the first in name order wins among those that
+     * exist and are non-empty — deterministic, and the chosen path is the one the boot log
+     * prints. An empty a-model (a partial download) must not mask the good b-model: every
+     * match is a candidate, and discovery takes the first real one. */
+    make_vector(2048, 40).write(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    make_vector(2048, 40).write(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    std::ofstream(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf",
+                  std::ios::binary).close();
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+
+    /* A DIRECTORY wearing the ending is not a vector: it is skipped, not "found". */
+    std::filesystem::remove(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    std::filesystem::create_directory(
+        home + "/vectors/stray-dir-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
 }
 
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a
