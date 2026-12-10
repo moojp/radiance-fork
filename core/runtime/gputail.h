@@ -3,10 +3,10 @@
  *
  * ---- why a second card is a resident tier and not a copy engine -------------------------------
  *
- * The CPU tail wins because the CPU reads the same bytes from its own DRAM while the card's
- * zero-copy reads of scattered expert slices run below what the CPU gets (docs/CPU-TAIL.md). A
- * second GPU reading that same host pool over PCIe would gain nothing: it would use the same kind
- * of link the rank's card already reads through. What a second card has is its own VRAM.
+ * The CPU tail wins or loses on whether the CPU reads an expert faster than the rank's card can
+ * stream it over the link. A second GPU reading that same host pool over PCIe would gain nothing:
+ * it would use the same kind of link the rank's card already reads through. What a second card has
+ * is its own VRAM.
  *
  * So the tail card holds a *copy* of the hottest experts the rank's card could not keep, and
  * computes them there. Nothing is copied at decode: an expert's bytes stay in the tail card's slab
@@ -22,12 +22,11 @@
  *
  * ---- ONE LAUNCH A PROJECTION A LAYER, NOT ONE AN EXPERT --------------------------------------
  *
- * The routed GEMM is `moe_gemm_q` (libr2d's r2d_moe_gemm_q_i8 on gfx103x), not `gemm_nt_q`: it
- * takes the expert weight tables, the expert-sorted row order and the runs' offsets and computes
- * every expert of the layer's set in one launch. Measured on this rig, a launch on the tail card
- * costs 3.25 us back to back, so a per-expert chain (3 launches an expert) would spend most of an
- * expert's 25.5 us in launch overhead. The tail therefore runs the layer's *whole* expert set at
- * once, three launches a layer:
+ * The routed GEMM is `moe_gemm_q` (libr2d's r2d_moe_gemm_q_i8), not `gemm_nt_q`: it takes the
+ * expert weight tables, the expert-sorted row order and the runs' offsets and computes every expert
+ * of the layer's set in one launch. A per-expert chain would be three launches an expert, and on
+ * this rig a launch costs ~3.25 us back to back. The tail therefore runs the layer's *whole* expert
+ * set at once, three launches a layer:
  *
  *     moe_gemm_q             gate_up over every expert the tail holds  -> [T, 2 * ff] bf16
  *     gated_had_quant_i8g    silu(gate) * up, FWHT128, int8 per 128    -> [T, ff] i8 + scales
@@ -44,16 +43,26 @@
  * ---- the mailbox ------------------------------------------------------------------------------
  *
  * ct_post (card 0, cputail.hip) decides per expert: the rank's card keeps it, the CPU arm computes
- * it, or the tail card does. A tail expert's run is emptied out of the card's GEMMs exactly as a CPU
- * expert's is, and its rows are packed after the CPU arm's. GtBox is that decision's mailbox: pinned
- * host memory written by ct_post and read by the tail's worker thread, the same discipline as CtBox
- * (`seq` released last, acquired first). The worker maps the mailbox onto the slab's tables, runs
- * the three launches on the tail card's own stream, and publishes `gdone`; ct_merge waits for both
- * done words and copies both arms' rows out of the one pinned plane.
+ * it, or the tail card does. A tail expert's run is emptied out of the card's GEMMs exactly as a
+ * CPU expert's is, and its rows are packed after the CPU arm's. GtBox is that decision's mailbox:
+ * pinned host memory written by ct_post and read by the tail's worker thread, the same discipline
+ * as CtBox (`seq` released last, acquired first). The worker maps the mailbox onto the slab's
+ * tables, runs the three launches on the tail card's own stream, and publishes `gdone`; ct_merge
+ * waits for both done words and copies both arms' rows out of the one pinned plane.
  *
  * Because a tail expert's mailbox entry also carries the expert's *host* addresses (not the slab's),
  * the merge's on-card fallback recomputes a late tail expert with exactly the arithmetic the CPU arm
  * would have used. A late tail never yields wrong rows.
+ *
+ * ---- what a failure does ----------------------------------------------------------------------
+ *
+ * NOTHING is published. `gdone` is written on exactly two outcomes -- the pass completed, or the
+ * mailbox carried no rows -- and never on an error (gputail.cpp, gt_dispatch's GtRc). A failed pass
+ * therefore looks to ct_merge exactly like a tail card that stopped answering: the watchdog fires,
+ * the card recomputes that layer's tail jobs itself from `box->jobs` (which carry the host
+ * addresses), the layer is correct and slow, `ctl->in_flight` stays 1 and the next ct_post declines
+ * to claim the mailbox, so no further layer is handed to a broken tail. That is the CPU arm's own
+ * stall contract (cputail.h:144-160), reused rather than invented.
  */
 #pragma once
 #include <cstdint>
@@ -83,8 +92,15 @@ struct GtKern;
  *   off[n_reg + 1]   the expert offsets of the tail's packed rows: off[e] counts the rows of the
  *                    experts below e that the tail holds, so an expert it does not hold gets a
  *                    zero-length run and off[n_reg] is the tail's row count.
+ *   n_rows           that same count, stated rather than derived. The worker cross-checks it
+ *                    against off[n_reg]; a disagreement fails the pass instead of guessing.
  *   slot[i]          packed row i's (token * top_k + j) slot, i.e. which activation row it reads.
  *   row[i]           packed row i's row in the merge's plane, i.e. where its result belongs.
+ *
+ * Every geometry field is written by ct_post for EVERY mailbox that publishes a sequence, whether or
+ * not the tail has a row in it: a pass with no tail rows must still be readable (it is compared
+ * against `n_reg`/`layer` to decide "nothing to do"), and a stale `n_reg` from an older mailbox
+ * would otherwise make the worker recompute an arbitrary layer.
  */
 struct GtBox {
     int32_t  layer;                  /* the routed layer this mailbox is for */
@@ -95,6 +111,8 @@ struct GtBox {
     int32_t  a_group;                /* the gate_up activation's scale group (128 or 256) */
     int32_t  wq0, wq1;               /* the two parity classes' expert widths */
     int32_t  wmax;                   /* the wider class: the quantiser's and the down GEMM's K */
+    int32_t  n_rows;                 /* the tail's row count: off[n_reg], stated */
+    int32_t  pad0;
     int32_t  off[kCtMaxNe + 1];
     int32_t  slot[kCtMaxSlots];
     int32_t  row[kCtMaxSlots];
@@ -104,10 +122,38 @@ struct GtBox {
      * ((const int32_t*)(uintptr_t)slot_dev)[layer * kCtMaxNe + e]. Zero with the tail off. */
     uint64_t slot_dev;
 
+    /* GtCheck, pinned host memory, written by the merge (one block, check mode) and read by the
+     * host: the tail arm's own residual against the rank card's rows. Zero with the tail off. */
+    uint64_t check;
+
+    /* ct_post's own view of what it had to hand out, accumulated on the card (ct_post_k is launched
+     * for every routed layer, whether or not the tail gets a row): how many layer-passes it looked
+     * at, how many of their host-tier experts resolved inside the pool, and how many of those the
+     * tail holds. These three answer "the tail armed and then stopped being asked" without another
+     * run: a pool that drains to zero is the mover promoting the experts the tail mirrors, and a
+     * pool that stays full with `tail_rows` zero is this tail's own gate. */
+    uint32_t seen_pass, seen_host, seen_tail, seen_rows;
+
     /* ct_post's release store; the worker's acquire load. Same counter as CtBox::seq (CtCtl::ctr),
      * so the two arms of one layer look at one number. */
     alignas(64) uint32_t seq;
     uint32_t pad[15];
+};
+
+/* The tail arm's half of the by-value check (`RADIANCE_GPU_TAIL_CHECK`).
+ *
+ * Its own struct, not two more fields in CtStats, because the two arms must not share a
+ * denominator: a tail that is wrong in every row must move ITS number, not be averaged into the CPU
+ * arm's. The merge accumulates here for the rows of `ctl->glist` only; CtStats keeps the CPU arm's.
+ * Pinned host memory, written with system-scope stores by the merge's single check block and read
+ * by gt_close, which is where the threshold is applied (gputail.cpp, gt_check_report) -- the same
+ * division the CPU arm makes between the kernel that measures and the host that judges. */
+struct GtCheck {
+    unsigned long long rows;         /* tail rows compared */
+    double   sum_d2, sum_r2;         /* against the rank card's own result for the same rows */
+    float    max_abs;
+    uint32_t seq;                    /* the mailbox the merge last accumulated for */
+    uint32_t pad;
 };
 
 /* Rows the tail's y plane must hold for `n` live rows. moe_gemm_q refuses a row count that is not a
@@ -128,6 +174,11 @@ struct GtSlot {
     uint64_t gu = 0, gus = 0, dn = 0, dns = 0;
 };
 
+/* The four byte sizes of one expert's parts. Read from the declarations where they can be
+ * (gputail.cpp's gt_parts_decl), from the 128-group formula where they cannot, and counted either
+ * way, so "the mirror took nothing" always has a reason in the log. */
+struct GtParts { int64_t gu = 0, gus = 0, dn = 0, dns = 0; };
+
 /* A routed layer as the tail knows it: the geometry it dispatches at, the slab slots it owns by the
  * rank's own expert index, and the four weight tables (RAD_WTAB: device arrays of pointers in the
  * tail card's VRAM, one entry a class, stride 0 -- the marker that the axis is indexed through the
@@ -142,7 +193,7 @@ struct GtLayer {
     int64_t base   = 0;             /* this layer's first slot, as the tail card addresses it */
     int64_t stride = 0;             /* bytes a slot takes here (>= both classes' footprint) */
     /* The two projections' declared geometry, kept so each launch's operands are built from the
-     * numbers the engines' own ops were declared with. */
+     * numbers the engine's own ops were declared with. */
     int64_t gu_N0 = 0, gu_N1 = 0;   /* gate_up's two classes' output widths (parts * fc) */
     int64_t DK0 = 0, DK1 = 0;       /* down's two classes' K (the expert widths) */
     std::vector<int32_t> slot;      /* [n_reg], the slot index inside the layer, -1 if not mirrored */
@@ -151,15 +202,44 @@ struct GtLayer {
     int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices (GtState::kerns) */
 };
 
-/* What the tail is and what it has done, for the load line, the periodic line and the close line. */
+/* What the tail is and what it has done. Every number here exists to answer one question the first
+ * run has to settle, and the load/periodic/close lines print them (docs/GPU-TAIL.md, "What the
+ * counters mean"):
+ *
+ *   jobs / rows / pads / layers   the tail's per-pass shape, against the plan's expert count
+ *   bytes                         expert bytes the three launches READ (live experts' planes
+ *                                 only, each its own class's width), never the tables' size
+ *   act_bytes                     the link side: the gathered activation rows, reported apart
+ *   busy_us / wait_us             the mailbox's wall time, and the time the next mailbox kept it
+ *                                 waiting. wait_us small means the tail is the critical path
+ *   failed                        mailboxes that published nothing (the watchdog took them)
+ *   empty                         mailboxes with no tail row (n_rows == 0)
+ *   verify_bad                    VERIFY-mode readbacks that did not match the kernel's own result
+ */
 struct GtStats {
-    uint64_t jobs = 0;              /* expert jobs computed */
-    uint64_t rows = 0;              /* (token, slot) rows computed */
-    uint64_t pads = 0;              /* dead rows the pad rule added */
-    uint64_t layers = 0;            /* layer-passes served */
-    uint64_t skipped = 0;           /* jobs offered for an expert the slab does not hold */
-    uint64_t bytes = 0;             /* expert bytes the three launches read */
-    double   busy_us = 0;           /* worker time spent inside a mailbox */
+    uint64_t jobs = 0;
+    uint64_t rows = 0;
+    uint64_t pads = 0;
+    uint64_t layers = 0;
+    uint64_t skipped = 0;           /* experts offered that the slab does not hold */
+    uint64_t bytes = 0;
+    uint64_t act_bytes = 0;
+    double   busy_us = 0;
+    double   wait_us = 0;
+    uint64_t failed = 0;
+    uint64_t empty = 0;
+    uint64_t verify_bad = 0;
+    double   max_pass_us = 0;       /* the slowest single mailbox (a first pass pays the module
+                                     * load; if the max is also the mean, every pass is slow) */
+    uint64_t slow_passes = 0;       /* mailboxes that took more than 1 ms */
+    /* Where a pass's time goes, with a sync after each stage (RADIANCE_GPU_TAIL_SPLIT=1): the
+     * microbenchmark on this card measured a 3.25 us launch floor, so a pass that costs
+     * milliseconds is one stage paying something the launches do not. Index: 0 the gathered rows,
+     * 1 gate_up, 2 the quantiser, 3 down. */
+    double   split_us[4] = { 0, 0, 0, 0 };
+    uint64_t max_T = 0;             /* the widest padded row count seen */
+    uint64_t max_plane_row = 0;     /* the highest plane row the down GEMM stored into */
+    uint64_t check_rows = 0;        /* rows the tail served while CHECK mode was on */
 };
 
 struct GtState {
@@ -171,6 +251,8 @@ struct GtState {
     RadStream stream = nullptr;
     std::unique_ptr<Registry> reg;   /* share()d from the engine's, bound to `dev` */
     bool     check = false;
+    bool     split = false;          /* RADIANCE_GPU_TAIL_SPLIT: sync and time every stage */
+    int      verify = 0;             /* mailboxes left to read back (RADIANCE_GPU_TAIL_VERIFY) */
 
     /* The slab: one allocation, a uniform stride a slot (the wider class's footprint), one guard
      * slot after the last expert so a table entry that points at slot 0 can never read past the
@@ -185,16 +267,18 @@ struct GtState {
     uint64_t  slot_map = 0;
     GtBox*    box = nullptr;
     uint32_t* gdone = nullptr;       /* its own 64-byte line, published by the worker */
+    GtCheck*  gchk = nullptr;        /* the merge's tail-arm check, read by gt_close */
 
     /* The tail card's per-pass buffers. One set, because the worker serves one mailbox at a time;
      * each is sized at open from the widest geometry the model declared. */
     int64_t  tmax = 0;               /* rows the buffers hold: kCtMaxSlots + top_k */
+    int64_t  plane_rows = 0;         /* rows the merge's pinned plane holds at the widest pitch */
     uint64_t act_q = 0;              /* [tmax][n_embd]  i8   the gathered activation codes */
     uint64_t act_s = 0;              /* [tmax][n_embd/128] f32 */
     uint64_t egu   = 0;              /* [tmax][2*wmax] bf16  gate_up's output */
     uint64_t q_q   = 0;              /* [tmax][wmax]   i8    the gated quantiser's codes */
     uint64_t q_s   = 0;              /* [tmax][wmax/128] f32 */
-    uint64_t y_out = 0;              /* [tmax][n_embd] bf16  down's output, in CHECK mode only */
+    uint64_t y_out = 0;              /* [tmax][n_embd] bf16  down's output (CHECK / VERIFY mode) */
     uint64_t aux   = 0;              /* [n_reg+1] expert offsets, then [tmax] sorted_tok */
 
     /* Pinned host staging: the gathered activation and the offsets/sorted pair, one copy each. */
@@ -209,12 +293,20 @@ struct GtState {
      * includes this header). */
     std::vector<std::unique_ptr<GtKern>> kerns;
 
+    /* Where the tail's time went, by layer, and which experts were worth holding. `layer_pass` and
+     * `layer_us` answer "which layers was the tail worth it for"; `expert_hits[layer * kCtMaxNe +
+     * e]` counts the rows an expert ever had, which is the ranking the mirror would use next time
+     * (0 for a mirrored expert the post never sent a row: a demoted one, or a wrong pick). */
+    std::vector<uint32_t> layer_pass, expert_hits;
+    std::vector<double>   layer_us;
+
     /* The worker. */
     std::thread thr;
     bool        started = false;
     bool        stop = false;
     uint32_t    last_seq = 0;
     uint64_t    last_log_ns = 0;
+    uint32_t    fails_in_row = 0;    /* consecutive mailboxes that published nothing */
     GtStats     st;
 
     /* Out of line (gputail.cpp): it destroys the unique_ptrs above, whose types this header does not

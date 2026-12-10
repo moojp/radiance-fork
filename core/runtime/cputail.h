@@ -48,6 +48,15 @@
 
 namespace rad {
 
+/* The GPU arm's mailbox and its check accumulator (gputail.h): the CPU tail owns the mailbox and the
+ * second card is a second producer on it. Declared, not included: gputail.h includes THIS file for
+ * the kCtMax* bounds below, so including it back would leave these two names undeclared at the
+ * point the launchers below need them. The .hip unit, which dereferences them, includes gputail.h
+ * after this one. */
+
+struct GtBox;
+struct GtCheck;
+
 constexpr int kCtMaxRows  = 16;      /* tokens a pass */
 constexpr int kCtMaxSlots = 256;     /* rows * top_k */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
@@ -64,6 +73,11 @@ constexpr int kCtFbFf   = 384;
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
+    int32_t  kind;                  /* 0 = the CPU arm computes it, 1 = the tail card does. Either
+                                     * way the merge's on-card fallback recomputes it from these
+                                     * host addresses, so a late either-arm still yields the right
+                                     * rows. */
+    int32_t  pad2[1];
 };
 /* The mailbox, pinned host memory; ct_post writes everything, then `seq`. */
 struct CtBox {
@@ -93,11 +107,16 @@ struct CtCtl {
     uint32_t ctr;
     int32_t  n_list;
     int32_t  list[kCtMaxSlots];
+    int32_t  n_glist;                       /* the GPU arm's rows in `edn`, as `n_list` is the CPU's */
+    int32_t  glist[kCtMaxSlots];
     CtStats  st;
     uint32_t dead;                  /* sticky, read by ct_post */
     int32_t  layer;                 /* the layer ct_post last ran for */
     uint32_t verdict_seq, verdict_ok;   /* the merge's block 0 tells the others */
-    uint32_t in_flight;             /* 1 while mailbox `ctr` may still be in use by CPU workers */
+    uint32_t in_flight;             /* 1 while mailbox `ctr` may still be in use by EITHER arm's
+                                     * producer (the CPU workers or the tail card's worker) */
+    uint32_t late_g;                /* the last timed-out merge was waiting on the tail card (1)
+                                     * rather than the CPU (0) */
     uint32_t pad_ctl;
 };
 struct CtPools {
@@ -120,13 +139,18 @@ RAD_CT_HD inline uint32_t ct_ctl_next_seq(uint32_t ctr) {
  * touches only `ctl` with zero host-memory reads. After a merge timeout (`in_flight == 1`), it
  * checks `*done == ctl->ctr` with acquire ordering so `ct_post` never overwrites `CtBox` while
  * late CPU workers may still be reading it. */
-RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
+RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done,
+                                          const uint32_t* gdone = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
     if (__hip_atomic_load(&ctl->dead, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0)
         return false;
     if (__hip_atomic_load(&ctl->in_flight, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) {
         const uint32_t cur = ctl->ctr;
+        /* BOTH producers of mailbox `cur` must have published before this box may be rewritten:
+         * the CPU workers and, when the GPU tail is on, the tail card's worker. */
         if (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
+            return false;
+        if (gdone && __hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
             return false;
         __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -137,6 +161,8 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
     if (__atomic_load_n(&ctl->in_flight, __ATOMIC_RELAXED) != 0) {
         const uint32_t cur = ctl->ctr;
         if (__atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
+            return false;
+        if (gdone && __atomic_load_n(gdone, __ATOMIC_ACQUIRE) != cur)
             return false;
         __atomic_store_n(&ctl->in_flight, 0u, __ATOMIC_RELAXED);
     }
@@ -154,8 +180,9 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
-                                  void* stream);
-extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
-                                   uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
-                                   const rad::CtBox* box, float* fb, unsigned long long limit,
-                                   int max_timeouts, void* stream);
+                                  rad::GtBox* gbox, const uint32_t* gdone, void* stream);
+extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
+                                   const uint16_t* plane, uint16_t* edn, int n_embd, int check,
+                                   rad::CtStats* host_st, const rad::CtBox* box, float* fb,
+                                   rad::GtCheck* gchk, unsigned long long limit, int max_timeouts,
+                                   void* stream);

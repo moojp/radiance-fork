@@ -1,6 +1,7 @@
 /* cputail.cpp -- the CPU tail's host half: Ctx::ct_* and the worker pool. See cputail.h. */
 #include "ctx.h"
 #include "cputail_state.h"
+#include "gputail.h"     /* Ctx::gt_ : the tail's mailbox and its check accumulator, passed below */
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "wtab.h"
@@ -30,12 +31,12 @@ extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  void*) {
+                                  rad::GtBox*, const uint32_t*, void*) {
     return -1;
 }
-extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
-                                   int, rad::CtStats*, const rad::CtBox*, float*,
-                                   unsigned long long, int, void*) {
+extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint32_t*, const uint16_t*,
+                                   uint16_t*, int, int, rad::CtStats*, const rad::CtBox*, float*,
+                                   rad::GtCheck*, unsigned long long, int, void*) {
     return -1;
 }
 #endif
@@ -471,28 +472,37 @@ void ct_worker(CtState& x, int id) {
             x.a_group = b->a_group == 256 ? 256 : 128;
             const CtLayer& L = x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)];
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
-            int ti = 0, ia = 0, ic = 0;
+            int ti = 0, ia = 0, ic = 0, n_cpu = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
-                x.jobs[j] = b->jobs[j];
-                const CtJob& jb = x.jobs[j];
-                x.job_ti[j] = ti;
-                x.item0[0][j] = ia;
-                x.item0[2][j] = ic;
+                /* `kind == 1` is the tail card's: the job is in the box only so that the merge's
+                 * on-card fallback can recompute it from the expert's host addresses. */
+                if (b->jobs[j].kind != 0) continue;
+                CtJob& jslot = x.jobs[n_cpu];
+                jslot = b->jobs[j];
+                const CtJob& jb = jslot;
+                const int jj = n_cpu;
+                ++n_cpu;
+                x.job_ti[jj] = ti;
+                x.item0[0][jj] = ia;
+                x.item0[2][jj] = ic;
                 ia += (int)((2 * x.wq[jb.cls & 1] + kGuChunk - 1) / kGuChunk);
                 ic += (x.n_embd + kDnChunk - 1) / kDnChunk;
                 for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
                     const int row = jb.row0 + i;
                     if (row < 0 || row >= kCtMaxSlots) continue;
                     x.ti_row[ti] = row;
-                    x.ti_job[ti] = j;
+                    x.ti_job[ti] = jj;
                     x.ti_tok[ti] = std::clamp(b->slot[row] / std::max(1, x.top_k), 0,
                                               std::max(0, x.rows - 1));
                     ++ti;
                 }
             }
-            x.job_ti[x.n_jobs] = ti;
-            x.item0[0][x.n_jobs] = ia;
-            x.item0[2][x.n_jobs] = ic;
+            /* The tail card's jobs are left in the box for the merge's fallback and are not this
+             * arm's work, so the per-phase prefixes end at the CPU arm's own count. */
+            x.n_jobs = n_cpu;
+            x.job_ti[n_cpu] = ti;
+            x.item0[0][n_cpu] = ia;
+            x.item0[2][n_cpu] = ic;
             x.n_tail = ti;
             /* The activation rows, once: signed codes, per-lane bias, and scales. */
             const int nas = x.n_embd / x.a_group;
@@ -680,8 +690,13 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
-    x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
-    x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
+    /* The arm's own switch: the mailbox, the plane and the merge are opened for the GPU tail too,
+     * and with RADIANCE_CPU_TAIL unset this arm claims no expert (cap 0). */
+    x->cpu_arm = env_int("RADIANCE_CPU_TAIL", 0) > 0;
+    x->cap = x->cpu_arm ? std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs) : 0;
+    /* Either tail's CHECK variable puts the MAILBOX in check mode: the mode is a property of the
+     * pass (nothing is permuted), not of an arm, and both arms compare against the same rows. */
+    x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0 || env_int("RADIANCE_GPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
     x->stall_layer = env_int("RADIANCE_CPU_TAIL_TEST_STALL", -1);
     x->stall_after = (uint64_t)std::max(0, env_int("RADIANCE_CPU_TAIL_TEST_STALL_AFTER", 20000));
@@ -922,7 +937,9 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
-                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax, (void*)cur_stream()))
+                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax,
+                           gt_ ? gt_->box : nullptr, gt_ ? gt_->gdone : nullptr,
+                           (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
 }
@@ -932,8 +949,9 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
     CtState& x = *ct_;
     uint16_t* y = (uint16_t*)buf_ptr(edn);
     if (!y) return RAD_E_INVAL;
-    if (rad_ct_merge_launch(x.ctl, x.done, x.plane, y, (int)n_embd, x.check, x.hst, x.box, x.fb,
-                            x.limit, x.max_timeouts, (void*)cur_stream()))
+    if (rad_ct_merge_launch(x.ctl, x.done, gt_ ? gt_->gdone : nullptr, x.plane, y, (int)n_embd,
+                            x.check, x.hst, x.box, x.fb, gt_ ? gt_->gchk : nullptr, x.limit,
+                            x.max_timeouts, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return RAD_OK;
 }

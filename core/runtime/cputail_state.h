@@ -25,6 +25,10 @@ struct CtState {
     int      nthr = 0;
     int      cap = kCtMaxJobs;
     int      check = 0;
+    /* The CPU arm's own switch. With the GPU tail on and RADIANCE_CPU_TAIL unset, the state, the
+     * mailbox, the pinned plane and the merge exist for the tail card and the CPU arm takes nothing
+     * (ct_open sets `cap = 0`). */
+    int      cpu_arm = 1;
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;

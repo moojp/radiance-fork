@@ -34,6 +34,7 @@
 #include "kvstream/plan.h"
 #include "mm/media.h"
 #include "runtime/arena.h"
+#include "runtime/gputail.h"
 #include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
@@ -3658,18 +3659,40 @@ int Engine::start() {
         }
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
-     * takes follows the residency. */
-    if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
-        if (cfg_.deterministic)
+     * takes follows the residency.
+     *
+     * The GPU tail (core/runtime/gputail.h) lives INSIDE that mailbox -- ct_post decides between the
+     * two arms and ct_merge copies both arms' rows out of one pinned plane -- so it is opened after
+     * ct_open and opens the CPU arm's machinery even when RADIANCE_CPU_TAIL is unset. With the CPU
+     * arm off (`cpu_arm == 0`) ct_open sets `cap = 0` and the arm claims no expert. */
+    const char* gt_env = getenv("RADIANCE_GPU_TAIL");
+    const bool gt_on = gt_env && *gt_env && atoi(gt_env) >= 0;
+    const char* ct_env = getenv("RADIANCE_CPU_TAIL");
+    const bool ct_on = ct_env && atoi(ct_env) > 0;
+    if ((ct_on || gt_on) && cfg_.deterministic) {
+        if (ct_on)
             RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
                      "not bit-identical to the card's");
-        else
-            for (auto& r : ranks_) {
-                RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-                if (n > 0) r->ctx.ct_open(lo, hi, n);
+        if (gt_on)
+            RAD_WARN("RADIANCE_GPU_TAIL is ignored under --deterministic: the GPU tail's rows are "
+                     "not bit-identical to the card's");
+    } else if (ct_on || gt_on) {
+        for (auto& r : ranks_) {
+            RAD_TRY(rad_dev_set(r->device));
+            uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+            const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+            if (n > 0) r->ctx.ct_open(lo, hi, n);
+            if (gt_on && n > 0) {
+                rad::GtOpen o;
+                o.plan = &r->plan;
+                o.radiance_home = cfg_.radiance_home.c_str();
+                o.device = atoi(gt_env);      /* as --device numbers them */
+                o.pool_lo = lo;
+                o.pool_hi = hi;
+                o.n_pools = n;
+                r->ctx.gt_open(o);            /* never throws; off is a logged line */
             }
+        }
     }
     (void)rad_dev_set(ranks_[0]->device);
 

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "cputail.h"
+#include "gputail.h"   /* GtBox/GtCheck: dereferenced below, so the definitions must follow cputail.h */
 
 namespace {
 
@@ -44,24 +45,30 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
-    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
+    const uint32_t* gdone) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
     __shared__ int s_ok, s_skip;
     const int tid = threadIdx.x;
-    /* Skip offloading if the tail is dead or a prior timed-out mailbox is still in flight on the
-     * CPU workers; never overwrite `box` until `*done == ctl->ctr` is observed with acquire. */
+    /* Skip offloading if either tail is dead, or if a prior timed-out mailbox is still in flight on
+     * either arm's producer; never overwrite `box` until both done words are observed with acquire
+     * at the current sequence. */
     if (tid == 0) {
         ctl->layer = layer;
-        const int skip = !rad::ct_ctl_try_claim_box(ctl, done);
+        const int skip = !rad::ct_ctl_try_claim_box(ctl, done, gdone);
         s_skip = skip;
-        if (skip) ctl->n_list = 0;
+        if (skip) { ctl->n_list = 0; ctl->n_glist = 0; }
     }
     __syncthreads();
     if (s_skip) return;
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
-    int c0 = 0, cnt = 0, host = 0;
+    /* The tail's slot map, from the rank card's copy: -1 for an expert the tail does not hold. */
+    const int32_t* gmap = (gbox && gbox->slot_dev)
+                              ? (const int32_t*)(uintptr_t)gbox->slot_dev
+                              : nullptr;
+    int c0 = 0, cnt = 0, host = 0, gts = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {
         c0 = eoff[tid];
@@ -76,58 +83,120 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                 if (!ct_in_pool(p[k], pools)) { host = 0; break; }
             }
         }
+        /* The tail card's, if it holds this expert's slab slot. `gmap` is null with the tail off,
+         * so this arm is unreachable then. */
+        if (host && gmap)
+            gts = gmap[(size_t)layer * rad::kCtMaxNe + tid] >= 0;
     }
     __syncthreads();
-    if (!s_ok) host = 0;
+    if (!s_ok) { host = 0; gts = 0; }
+    /* `cap` is the CPU arm's own share (RADIANCE_CPU_TAIL_MAX, and 0 with the CPU arm off): the
+     * first `cap` host experts in expert order are its candidates, exactly as before the tail
+     * existed, so a tail-only configuration (`cap == 0`) leaves the CPU arm nothing. */
     int n_host = 0;
     const int hpos = ct_scan(host, s_w, &n_host);
-    const int eff = host && hpos < cap && hpos < rad::kCtMaxJobs;
-    int nj = 0, nl = 0, row0 = c0, lpos = 0;
-    const int j = ct_scan(eff, s_w, &nj);
+    const int cpu = host && !gts && hpos < cap && hpos < rad::kCtMaxJobs;
+    /* `box->jobs` is read by the merge's fallback, and both arms need an entry there: if together
+     * they want more than it holds, NOTHING is offloaded this pass. No list, no job, no sequence:
+     * the card computes every row, which is the same contract as a skipped claim, and neither arm
+     * is ever left holding a mailbox it cannot service. */
+    int nj_tot = 0, ng_tot = 0;
+    ct_scan(cpu, s_w, &nj_tot);
+    ct_scan(gts, s_w, &ng_tot);
+    if (tid == 0 && nj_tot + ng_tot > rad::kCtMaxJobs) s_skip = 1;
+    __syncthreads();
+    if (s_skip) { if (tid == 0) { ctl->n_list = 0; ctl->n_glist = 0; } return; }
+    /* Three prefixes over one block: the rows that stay on the card, the CPU arm's, the tail's. The
+     * tail's block follows the CPU arm's, so a tail expert's rows are contiguous in the plane and
+     * the down GEMM's stores are the merge's rows (gputail.cpp checks that at every mailbox). */
+    int vt = 0, ct_tot = 0, gt_tot = 0;
+    const int vpre = ct_scan(host ? 0 : cnt, s_w, &vt);
+    const int cpre = ct_scan(cpu ? cnt : 0, s_w, &ct_tot);
+    const int gpre = ct_scan(gts ? cnt : 0, s_w, &gt_tot);
+    int nj = 0, ng = 0;
+    const int jc = ct_scan(cpu ? 1 : 0, s_w, &nj);
+    const int jg = ct_scan(gts ? 1 : 0, s_w, &ng);
+    const int n_all = nj + ng;
     if (check) {
-        /* Nothing moves: the jobs name the rows where the card writes them too. */
-        lpos = ct_scan(eff ? cnt : 0, s_w, &nl);
-    } else {
-        int vt = 0, ht = 0;
-        const int vpre = ct_scan(eff ? 0 : cnt, s_w, &vt);
-        lpos = ct_scan(eff ? cnt : 0, s_w, &ht);
-        nl = ht;
-        if (nj > 0) {
-            if (tid < ne) eoff[tid] = vpre;
-            if (tid == 0) eoff[ne] = vt;
-            if (cnt > 0 && !eff)
-                for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
-            row0 = vt + lpos;
-        }
+        /* Nothing moves: both arms name the rows where the card writes them too. */
+    } else if (host && n_all > 0) {
+        if (tid < ne) eoff[tid] = vpre;
+        if (tid == 0) eoff[ne] = vt;
+        if (cnt > 0 && !host)
+            for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
     }
-    if (eff) {
-        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
+    const int row0 = check ? c0 : vt + cpre;
+    const int grow0 = check ? c0 : vt + ct_tot + gpre;
+    if (cpu) {
+        box->jobs[jc] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0, 0, { 0 } };
         for (int i = 0; i < cnt; ++i) {
             if (!check) sorted[row0 + i] = s_sorted[c0 + i];
             box->slot[row0 + i] = s_sorted[c0 + i];
-            ctl->list[lpos + i] = row0 + i;
+            ctl->list[cpre + i] = row0 + i;
         }
     }
-    if (tid == 0) ctl->n_list = nj > 0 ? nl : 0;
-    if (nj > 0) {
-        /* The pass's activation rows: n_embd int8 codes and n_as f32 scales each. */
+    if (gts) {
+        /* The same job with the host addresses, marked as the tail's: the CPU workers skip it by
+         * `kind`, and the merge's fallback recomputes it from exactly these addresses if the tail
+         * card does not answer. */
+        box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0, 1, { 0 } };
+        for (int i = 0; i < cnt; ++i) {
+            if (!check) sorted[grow0 + i] = s_sorted[c0 + i];
+            ctl->glist[gpre + i] = grow0 + i;
+            gbox->slot[gpre + i] = s_sorted[c0 + i];
+            gbox->row[gpre + i] = grow0 + i;
+        }
+    }
+    /* The tail's offsets, for EVERY expert of the layer: an expert the tail does not hold must
+     * carry its predecessor's count (that zero-length run is what keeps it out of the launch), and a
+     * pass with no tail rows at all must say so with a zero row count rather than leave the previous
+     * mailbox's geometry in place. */
+    if (gbox) {
+        if (tid < ne) gbox->off[tid] = gpre;
+        if (tid == 0) gbox->off[ne] = gt_tot;
+    }
+    if (tid == 0) {
+        ctl->n_list = nj > 0 ? ct_tot : 0;
+        ctl->n_glist = ng > 0 ? gt_tot : 0;
+        /* The tail's diagnosis, from inside the pass that decides (see GtBox). */
+        if (gbox) {
+            ++gbox->seen_pass;
+            gbox->seen_host += (uint32_t)n_host;
+            gbox->seen_tail += (uint32_t)ng_tot;
+            gbox->seen_rows += (uint32_t)gt_tot;
+        }
+    }
+    if (n_all > 0) {
+        /* The pass's activation rows: n_embd int8 codes and n_as f32 scales each. Both arms gather
+         * from these, so the copy happens for either. */
         const int nq = rows * n_embd / 16;
         for (int i = tid; i < nq; i += blockDim.x)
             ((uint4*)box->aq)[i] = ((const uint4*)aq)[i];
         for (int i = tid; i < rows * n_as; i += blockDim.x) box->as[i] = as[i];
         if (tid == 0) {
-            box->n_jobs = nj; box->rows = rows; box->top_k = top_k; box->layer = layer;
+            box->n_jobs = n_all; box->rows = rows; box->top_k = top_k; box->layer = layer;
             box->n_embd = n_embd; box->a_group = n_embd / n_as; box->check = check;
             box->wq0 = wq0; box->wq1 = wq1; box->wmax = wmax;
+            if (gbox) {
+                gbox->layer = layer; gbox->n_reg = ne; gbox->top_k = top_k; gbox->rows = rows;
+                gbox->n_embd = n_embd; gbox->a_group = n_embd / n_as;
+                gbox->wq0 = wq0; gbox->wq1 = wq1; gbox->wmax = wmax; gbox->n_rows = gt_tot;
+            }
         }
     }
     __threadfence_system();
     __syncthreads();
-    if (tid == 0 && nj > 0) {
+    if (tid == 0 && n_all > 0) {
         const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
         __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        /* The tail card's mailbox, published after the same fence: its worker reads everything
+         * above with acquire ordering on this word. Every field is written for every publishing
+         * sequence, rows or not -- the worker must be able to say "nothing to do" without reading a
+         * stale layer, and ct_post must be able to claim the box back. */
+        if (gbox)
+            __hip_atomic_store(&gbox->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -250,14 +319,17 @@ constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad:
                        4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + 3);
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
+                                                          const uint32_t* gdone,
                                                           const uint16_t* plane, uint16_t* edn,
                                                           int n_embd, int check,
                                                           rad::CtStats* host_st,
                                                           const rad::CtBox* box, float* fb,
+                                                          rad::GtCheck* gchk,
                                                           unsigned long long limit,
                                                           int max_timeouts) {
     const int n = ctl->n_list;
-    if (n <= 0) return;
+    const int n_g = ctl->n_glist;
+    if (n <= 0 && n_g <= 0) return;
     const uint32_t want = ctl->ctr;
     __shared__ int s_ok;
     __shared__ double s_d2[kMergeThreads / 32], s_r2[kMergeThreads / 32], s_mx[kMergeThreads / 32];
@@ -265,19 +337,32 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     if (threadIdx.x == 0) {
         int ok = 1;
         if (blockIdx.x == 0) {
-            /* Block 0 waits for the CPU and tells the others, so every block takes the same path. */
+            /* Block 0 waits for both arms of this mailbox and tells the others, so every block
+             * takes the same path. The CPU word first (it is the older producer); the tail card's
+             * only exists when the GPU tail is on. */
             const uint64_t t0 = wall_clock64();
             uint64_t t1 = t0;
+            int which = 0;
             while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
                 t1 = wall_clock64();
                 if (t1 - t0 > limit) { ok = 0; break; }
                 __builtin_amdgcn_s_sleep(8);
             }
+            if (ok && gdone) {
+                which = 1;
+                while (__hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    t1 = wall_clock64();
+                    if (t1 - t0 > limit) { ok = 0; break; }
+                    __builtin_amdgcn_s_sleep(8);
+                }
+            }
             if (ok) {
                 __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             } else {
                 /* Leave `ctl->in_flight = 1` so subsequent `ct_post_k` calls skip offloading until
-                 * late CPU workers finish this mailbox and publish `*done == want`. */
+                 * the late arm finishes this mailbox and publishes its done word. */
+                __hip_atomic_store(&ctl->late_g, (uint32_t)which, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
                 const unsigned long long t = ++ctl->st.timeouts;
                 __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 __hip_atomic_store(&host_st->fallback_jobs, (uint32_t)box->n_jobs, __ATOMIC_RELAXED,
@@ -303,7 +388,9 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     __threadfence_system();
     const int w64 = n_embd / 4;
     if (!s_ok) {
-        /* Late CPU: in check mode the card already computed these rows; otherwise compute them. */
+        /* Late: in check mode the card already computed every row; otherwise recompute the jobs the
+         * mailbox carries -- BOTH arms' jobs, since each carries the expert's host addresses, which
+         * is what makes a late tail yield the CPU arm's arithmetic instead of the tail's rows. */
         if (check) return;
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
@@ -313,8 +400,8 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         return;
     }
     if (!check) {
-        for (int r = blockIdx.x; r < n; r += gridDim.x) {
-            const int row = ctl->list[r];
+        for (int r = blockIdx.x; r < n + n_g; r += gridDim.x) {
+            const int row = r < n ? ctl->list[r] : ctl->glist[r - n];
             const uint64_t* src = (const uint64_t*)(plane + (size_t)row * n_embd);
             uint64_t* dst = (uint64_t*)(edn + (size_t)row * n_embd);
             for (int w = threadIdx.x; w < w64; w += blockDim.x)
@@ -322,44 +409,68 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         }
         return;
     }
-    /* Check: one block (the launcher's grid), compare the CPU's rows with the card's. */
-    double d2 = 0, r2 = 0, mx = 0;
-    for (int r = 0; r < n; ++r) {
-        const int row = ctl->list[r];
-        const uint16_t* src = plane + (size_t)row * n_embd;
-        const uint16_t* ref = edn + (size_t)row * n_embd;
-        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            const float fa = __uint_as_float((uint32_t)a << 16);
-            const float fb2 = __uint_as_float((uint32_t)ref[i] << 16);
-            const double d = (double)fa - (double)fb2;
-            d2 += d * d;
-            r2 += (double)fb2 * fb2;
-            if (fabs(d) > mx) mx = fabs(d);
+    /* Check: one block (the launcher's grid), the two arms against the card's own rows, each into
+     * its OWN accumulator: the CPU arm's residual stays in CtStats and the tail's goes to GtCheck,
+     * so a wrong tail cannot be averaged into the CPU arm's number (gputail.cpp applies the
+     * threshold, and it is the tail's number it judges). */
+    for (int pass = 0; pass < 2; ++pass) {
+        const int cnt = pass ? n_g : n;
+        const int32_t* lst = pass ? ctl->glist : ctl->list;
+        if (cnt > 0) {
+            double d2 = 0, r2 = 0, mx = 0;
+            for (int r = 0; r < cnt; ++r) {
+                const int row = lst[r];
+                const uint16_t* src = plane + (size_t)row * n_embd;
+                const uint16_t* ref = edn + (size_t)row * n_embd;
+                for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+                    const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    const float fa = __uint_as_float((uint32_t)a << 16);
+                    const float fb2 = __uint_as_float((uint32_t)ref[i] << 16);
+                    const double d = (double)fa - (double)fb2;
+                    d2 += d * d;
+                    r2 += (double)fb2 * fb2;
+                    if (fabs(d) > mx) mx = fabs(d);
+                }
+            }
+            for (int o = warpSize / 2; o > 0; o >>= 1) {
+                d2 += __shfl_down(d2, o, warpSize);
+                r2 += __shfl_down(r2, o, warpSize);
+                mx = fmax(mx, __shfl_down(mx, o, warpSize));
+            }
+            const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+            if (lane == 0) { s_d2[wave] = d2; s_r2[wave] = r2; s_mx[wave] = mx; }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
+                    d2 += s_d2[w]; r2 += s_r2[w]; mx = fmax(mx, s_mx[w]);
+                }
+                if (pass == 0) {
+                    rad::CtStats& st = ctl->st;
+                    st.sum_d2 += d2;
+                    st.sum_r2 += r2;
+                    if (mx > st.max_abs) st.max_abs = mx;
+                    st.checked_rows += (unsigned long long)cnt;
+                    __hip_atomic_store(&host_st->sum_d2, st.sum_d2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->sum_r2, st.sum_r2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->max_abs, st.max_abs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->checked_rows, st.checked_rows, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                } else if (gchk) {
+                    /* Pinned host memory, read by the host at the close: system-scope stores, the
+                     * same discipline the CPU arm's counters already use. */
+                    __hip_atomic_store(&gchk->sum_d2, gchk->sum_d2 + d2, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->sum_r2, gchk->sum_r2 + r2, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->max_abs, fmaxf(gchk->max_abs, (float)mx), __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->rows, gchk->rows + (unsigned long long)cnt, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+            }
         }
-    }
-    for (int o = warpSize / 2; o > 0; o >>= 1) {
-        d2 += __shfl_down(d2, o, warpSize);
-        r2 += __shfl_down(r2, o, warpSize);
-        mx = fmax(mx, __shfl_down(mx, o, warpSize));
-    }
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
-    if (lane == 0) { s_d2[wave] = d2; s_r2[wave] = r2; s_mx[wave] = mx; }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
-            d2 += s_d2[w]; r2 += s_r2[w]; mx = fmax(mx, s_mx[w]);
-        }
-        rad::CtStats& st = ctl->st;
-        st.sum_d2 += d2;
-        st.sum_r2 += r2;
-        if (mx > st.max_abs) st.max_abs = mx;
-        st.checked_rows += (unsigned long long)n;
-        __hip_atomic_store(&host_st->sum_d2, st.sum_d2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->sum_r2, st.sum_r2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->max_abs, st.max_abs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->checked_rows, st.checked_rows, __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
+        __syncthreads();
     }
 }
 
@@ -377,23 +488,25 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
-                                  int wq0, int wq1, int wmax, void* stream) {
+                                  int wq0, int wq1, int wmax, rad::GtBox* gbox,
+                                  const uint32_t* gdone, void* stream) {
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax);
+                       layer, wq0, wq1, wmax, gbox, gdone);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
-                                   uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
-                                   const rad::CtBox* box, float* fb, unsigned long long limit,
-                                   int max_timeouts, void* stream) {
+extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
+                                   const uint16_t* plane, uint16_t* edn, int n_embd, int check,
+                                   rad::CtStats* host_st, const rad::CtBox* box, float* fb,
+                                   rad::GtCheck* gchk, unsigned long long limit, int max_timeouts,
+                                   void* stream) {
     if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
     hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
-                       (hipStream_t)stream, ctl, done, plane, edn, n_embd, check, host_st, box, fb,
-                       limit, max_timeouts);
+                       (hipStream_t)stream, ctl, done, gdone, plane, edn, n_embd, check, host_st,
+                       box, fb, gchk, limit, max_timeouts);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
