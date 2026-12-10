@@ -5,86 +5,237 @@
  *
  * The CPU tail wins because the CPU reads the same bytes from its own DRAM while the card's
  * zero-copy reads of scattered expert slices run below what the CPU gets (docs/CPU-TAIL.md). A
- * second GPU reading the same host pool over PCIe would gain nothing: its link is the same PCIe
- * the rank's card already reads through. What a second card has that the link does not is its own
- * VRAM -- 12 GB at ~380 GB/s on gfx1031 against ~25 GB/s over a PCIe 4.0 x16 link.
+ * second GPU reading that same host pool over PCIe would gain nothing: it would use the same kind
+ * of link the rank's card already reads through. What a second card has is its own VRAM.
  *
- * So the tail card holds a *copy* of the hottest experts that the rank's card could not keep, and
- * computes them there. Nothing is copied at decode: the expert's bytes stay in the tail card's
- * slab for as long as it owns that expert.
+ * So the tail card holds a *copy* of the hottest experts the rank's card could not keep, and
+ * computes them there. Nothing is copied at decode: an expert's bytes stay in the tail card's slab
+ * for as long as it owns that expert. docs/GPU-TAIL.md has the measurements and the design.
  *
  * ---- what it serves ---------------------------------------------------------------------------
  *
- * A host-pool-resident routed expert unit whose four parts are plain row-major int8 codes with
- * bf16 1x128 scales -- exactly the form ct_bind accepts for the CPU tail (arch/common/
- * rad_block_moe_q.h: `ncls == 2`, no relayout, no trellis). Those bytes are copied into the slab
- * at the layer's first bind, straight from the host pool, so no container parsing and no relayout
- * happens here: the slab is the host pool's image on the tail card.
+ * A routed MoE layer of MoeQ's form (arch/common/rad_block_moe_q.h): int8 rotated experts read at
+ * `i8a8h` for both projections, two parity classes by expert number, no relayout, no trellis
+ * gate_up. The four parts of an expert are plain row-major int8 codes with bf16 1x128 scales --
+ * the same form ct_bind accepts -- so the slab is filled by copying the host pool's own bytes, with
+ * no container parsing and no relayout. Every other layer form is untouched.
  *
- * At decode, ct_post decides per expert whether it is a tail job (the tail card owns it), a CPU
- * job, or stays on the rank's card. The tail's worker thread sees the mailbox in pinned memory,
- * maps each job's host address to its slab slot, dispatches the expert on the tail card's own
- * stream, and publishes the done word the merge waits for.
+ * ---- ONE LAUNCH A PROJECTION A LAYER, NOT ONE AN EXPERT --------------------------------------
  *
- * ---- the arithmetic --------------------------------------------------------------------------
+ * The routed GEMM is `moe_gemm_q` (libr2d's r2d_moe_gemm_q_i8 on gfx103x), not `gemm_nt_q`: it
+ * takes the expert weight tables, the expert-sorted row order and the runs' offsets and computes
+ * every expert of the layer's set in one launch. Measured on this rig, a launch on the tail card
+ * costs 3.25 us back to back, so a per-expert chain (3 launches an expert) would spend most of an
+ * expert's 25.5 us in launch overhead. The tail therefore runs the layer's *whole* expert set at
+ * once, three launches a layer:
  *
- * Two launches an expert, the same two the rank's card runs for the experts it keeps:
- *   gemm_nt_q       a[rows, n_embd] x gu[2*fc, n_embd]^T -> [rows, 2*fc] bf16   (i8a8h, g128)
- *   gated_had_quant_i8g  silu(gate)*up, FWHT128, int8 per 128 -> q[rows, fc], scale[rows, fc/128]
- *   gemm_nt_q       q[rows, fc] x dn[n_embd, fc]^T -> [rows, n_embd] bf16, into the merge's plane
- * The fallback on a timeout is the rank's card recomputing from the mailbox (ct_fallback_job),
- * which is why the tail is only offered layers within that fallback's tile.
+ *     moe_gemm_q             gate_up over every expert the tail holds  -> [T, 2 * ff] bf16
+ *     gated_had_quant_i8g    silu(gate) * up, FWHT128, int8 per 128    -> [T, ff] i8 + scales
+ *     moe_gemm_q             down over the same set                    -> the merge's plane
+ *
+ * T is the tail's own row count: the (token, slot) rows whose expert it holds, packed from zero by
+ * expert. `moe_gemm_q` reads `expert_offset` as a partition of [0, T) and gives an expert with an
+ * empty range no tiles at all (libr2d/r2d_moe.h: moe_tile_of), so the tail's subset is expressed by
+ * zero counts for the experts it does not hold, and the kernel computes only its own rows. The one
+ * wrinkle is that moe_tile_of forces the LAST expert's run to end at T, so T must be a multiple of
+ * `top_k` (the row must round up, see gt_pad_rows) -- the pad rows are dead (a -1 in `sorted`), cost
+ * one padded row of work each and write zeros we never read.
+ *
+ * ---- the mailbox ------------------------------------------------------------------------------
+ *
+ * ct_post (card 0, cputail.hip) decides per expert: the rank's card keeps it, the CPU arm computes
+ * it, or the tail card does. A tail expert's run is emptied out of the card's GEMMs exactly as a CPU
+ * expert's is, and its rows are packed after the CPU arm's. GtBox is that decision's mailbox: pinned
+ * host memory written by ct_post and read by the tail's worker thread, the same discipline as CtBox
+ * (`seq` released last, acquired first). The worker maps the mailbox onto the slab's tables, runs
+ * the three launches on the tail card's own stream, and publishes `gdone`; ct_merge waits for both
+ * done words and copies both arms' rows out of the one pinned plane.
+ *
+ * Because a tail expert's mailbox entry also carries the expert's *host* addresses (not the slab's),
+ * the merge's on-card fallback recomputes a late tail expert with exactly the arithmetic the CPU arm
+ * would have used. A late tail never yields wrong rows.
  */
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include "cputail.h"    /* kCtMaxRows .. kCtMaxLayers: the mailbox's bounds, shared with the CPU arm */
+#include "rad_abi.h"    /* RadStream, RadTensor: the tail builds RadArgs by hand (see gputail.cpp) */
 
 namespace rad {
 
+class Plan;
 class Registry;
+struct GtKern;
 
-/* One mirrored expert, by the four parts the CPU tail names in CtJob: device addresses in the
- * tail card's slab. */
+/* ---- the mailbox the GPU arm is handed -------------------------------------------------------
+ *
+ * Pinned host memory, so the rank's card writes it and the host reads it without a synchronisation,
+ * exactly as CtBox is used. ct_post writes every field below and then `seq` with a release store;
+ * the tail's worker reads `seq` with an acquire load. Nothing here is bigger than a few kilobytes,
+ * because the mailbox carries *decisions*, never expert bytes (those are resident in the slab).
+ *
+ * off/slot/row are the tail's own sub-problem, expressed in the terms moe_gemm_q reads:
+ *
+ *   off[n_reg + 1]   the expert offsets of the tail's packed rows: off[e] counts the rows of the
+ *                    experts below e that the tail holds, so an expert it does not hold gets a
+ *                    zero-length run and off[n_reg] is the tail's row count.
+ *   slot[i]          packed row i's (token * top_k + j) slot, i.e. which activation row it reads.
+ *   row[i]           packed row i's row in the merge's plane, i.e. where its result belongs.
+ */
+struct GtBox {
+    int32_t  layer;                  /* the routed layer this mailbox is for */
+    int32_t  n_reg;                  /* the layer's experts on this rank */
+    int32_t  top_k;                  /* the router's fan-out (the pad rule reads it) */
+    int32_t  rows;                   /* the pass's tokens */
+    int32_t  n_embd;                 /* the activation's width */
+    int32_t  a_group;                /* the gate_up activation's scale group (128 or 256) */
+    int32_t  wq0, wq1;               /* the two parity classes' expert widths */
+    int32_t  wmax;                   /* the wider class: the quantiser's and the down GEMM's K */
+    int32_t  off[kCtMaxNe + 1];
+    int32_t  slot[kCtMaxSlots];
+    int32_t  row[kCtMaxSlots];
+
+    /* Set once by gt_open, before any pass: the rank's card's own copy of the tail's slot map --
+     * an int32 per (layer, expert), -1 for an expert the tail does not hold. ct_post reads it as
+     * ((const int32_t*)(uintptr_t)slot_dev)[layer * kCtMaxNe + e]. Zero with the tail off. */
+    uint64_t slot_dev;
+
+    /* ct_post's release store; the worker's acquire load. Same counter as CtBox::seq (CtCtl::ctr),
+     * so the two arms of one layer look at one number. */
+    alignas(64) uint32_t seq;
+    uint32_t pad[15];
+};
+
+/* Rows the tail's y plane must hold for `n` live rows. moe_gemm_q refuses a row count that is not a
+ * multiple of `top_k`, and the tail's rows are a compacted set (their count is a sum of expert runs,
+ * which no routing makes divisible), so the tail pads. The pad rows are dead rows: ct_post leaves
+ * `sorted` at -1 past the live count, which moe_i8_seg_kernel stages as zeros and stores as +0, and
+ * the last expert's run is forced to end at T by moe_tile_of, so the pad lands on it rather than on
+ * a block of its own. Each pad row does cost one row of work: see docs/GPU-TAIL.md. */
+inline int gt_pad_rows(int n, int top_k) {
+    if (n <= 0) return 0;
+    if (top_k <= 1) return n;
+    const int r = n % top_k;
+    return r ? n + (top_k - r) : n;
+}
+
+/* One mirrored expert, by the four parts' addresses in the tail card's slab. */
 struct GtSlot {
     uint64_t gu = 0, gus = 0, dn = 0, dns = 0;
 };
 
-/* What the tail is and what it has done, for the startup line and the close line. */
-struct GtStats {
-    int      slots = 0;            /* experts mirrored */
-    int      layers = 0;           /* layers that mirrored at least one expert */
-    uint64_t jobs = 0;             /* expert jobs computed */
-    uint64_t rows = 0;
-    uint64_t skipped = 0;          /* jobs offered that the slab does not hold */
-    double   busy_us = 0;          /* worker time spent inside a mailbox */
+/* A routed layer as the tail knows it: the geometry it dispatches at, the slab slots it owns by the
+ * rank's own expert index, and the four weight tables (RAD_WTAB: device arrays of pointers in the
+ * tail card's VRAM, one entry a class, stride 0 -- the marker that the axis is indexed through the
+ * table). */
+struct GtLayer {
+    bool    bound  = false;
+    int64_t n_reg  = 0;
+    int64_t n_embd = 0, wq0 = 0, wq1 = 0, wmax = 0;
+    int64_t tab_n0 = 0, tab_n1 = 0; /* entries a class's tables hold: ceil/floor(n_reg / 2) */
+    int64_t top_k  = 0;
+    int64_t qgroup = 128;           /* the down input's scale group: the quantiser's own */
+    int64_t base   = 0;             /* this layer's first slot, as the tail card addresses it */
+    int64_t stride = 0;             /* bytes a slot takes here (>= both classes' footprint) */
+    /* The two projections' declared geometry, kept so each launch's operands are built from the
+     * numbers the engines' own ops were declared with. */
+    int64_t gu_N0 = 0, gu_N1 = 0;   /* gate_up's two classes' output widths (parts * fc) */
+    int64_t DK0 = 0, DK1 = 0;       /* down's two classes' K (the expert widths) */
+    std::vector<int32_t> slot;      /* [n_reg], the slot index inside the layer, -1 if not mirrored */
+    int     n_slots = 0;
+    uint64_t gu_tab = 0, gus_tab = 0, dn_tab = 0, dns_tab = 0;   /* card 1 */
+    int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices (GtState::kerns) */
 };
 
-/* A layer as the tail knows it: the slab slots it owns, by the rank's own expert index. */
-struct GtLayer {
-    std::vector<int32_t> slot;      /* [n_reg], -1 for an expert the rank's card keeps */
-    bool    mirrored = false;
-    bool    seen = false;
+/* What the tail is and what it has done, for the load line, the periodic line and the close line. */
+struct GtStats {
+    uint64_t jobs = 0;              /* expert jobs computed */
+    uint64_t rows = 0;              /* (token, slot) rows computed */
+    uint64_t pads = 0;              /* dead rows the pad rule added */
+    uint64_t layers = 0;            /* layer-passes served */
+    uint64_t skipped = 0;           /* jobs offered for an expert the slab does not hold */
+    uint64_t bytes = 0;             /* expert bytes the three launches read */
+    double   busy_us = 0;           /* worker time spent inside a mailbox */
 };
 
 struct GtState {
-    bool     on = false;
-    int      rank = 0;
-    int      dev = -1;              /* the tail card's device index */
-    std::string arch;               /* its arch, for the log */
-    int64_t  slab_bytes = 0;        /* VRAM taken on the tail card */
-    int      slots = 0;             /* how many experts it can hold */
-    int      stride = 0;            /* bytes an expert takes in the slab */
-    uint64_t slab = 0;              /* its base, as the tail card addresses it */
-    int      n_embd = 0, wmax = 0, a_group = 128;
+    /* The card. `dev` is the tail's device index, as --device numbers them; `home` is the rank's
+     * own card, which the teardown rebinds the calling thread to. */
+    int      rank = 0, dev = -1, home = -1;
+    int      world = 1, wgp = 0;
+    std::string name, arch;
+    RadStream stream = nullptr;
+    std::unique_ptr<Registry> reg;   /* share()d from the engine's, bound to `dev` */
+    bool     check = false;
 
-    /* The map from a job's host address (its gate_up codes) to its slot. */
-    std::vector<GtSlot>  parts;     /* [slots] */
-    std::vector<GtLayer> layers;    /* [kCtMaxLayers] */
+    /* The slab: one allocation, a uniform stride a slot (the wider class's footprint), one guard
+     * slot after the last expert so a table entry that points at slot 0 can never read past the
+     * allocation however the class shapes differ. */
+    uint64_t slab = 0;
+    int64_t  slab_bytes = 0;
+    int      slots = 0;              /* experts mirrored */
+    int64_t  stride = 0;             /* the widest layer's stride */
+    std::vector<GtLayer> layers;     /* [kCtMaxLayers] */
 
-    Registry* reg = nullptr;        /* kernel registry bound to the tail card */
-    void*     stream = nullptr;     /* its own stream */
-    GtStats   st;
+    /* The rank's card's copy of the slot map (int32 per (layer, expert)), and the pinned mailbox. */
+    uint64_t  slot_map = 0;
+    GtBox*    box = nullptr;
+    uint32_t* gdone = nullptr;       /* its own 64-byte line, published by the worker */
+
+    /* The tail card's per-pass buffers. One set, because the worker serves one mailbox at a time;
+     * each is sized at open from the widest geometry the model declared. */
+    int64_t  tmax = 0;               /* rows the buffers hold: kCtMaxSlots + top_k */
+    uint64_t act_q = 0;              /* [tmax][n_embd]  i8   the gathered activation codes */
+    uint64_t act_s = 0;              /* [tmax][n_embd/128] f32 */
+    uint64_t egu   = 0;              /* [tmax][2*wmax] bf16  gate_up's output */
+    uint64_t q_q   = 0;              /* [tmax][wmax]   i8    the gated quantiser's codes */
+    uint64_t q_s   = 0;              /* [tmax][wmax/128] f32 */
+    uint64_t y_out = 0;              /* [tmax][n_embd] bf16  down's output, in CHECK mode only */
+    uint64_t aux   = 0;              /* [n_reg+1] expert offsets, then [tmax] sorted_tok */
+
+    /* Pinned host staging: the gathered activation and the offsets/sorted pair, one copy each. */
+    void*    stage = nullptr;
+    int64_t  stage_bytes = 0;
+    uint16_t* plane = nullptr;       /* the CPU arm's plane, shared: the merge copies one buffer */
+    const CtBox* ctbox = nullptr;    /* the CPU arm's mailbox: the pass's activation rows live there */
+
+    /* The kernel cache: one resolved row a distinct geometry (gate_up and down, and any layer whose
+     * widths differ), so a model pays two selections rather than two a layer. GtKern is defined in
+     * gputail.cpp because it holds a rad::Resolved, which this header does not drag in (cputail.hip
+     * includes this header). */
+    std::vector<std::unique_ptr<GtKern>> kerns;
+
+    /* The worker. */
+    std::thread thr;
+    bool        started = false;
+    bool        stop = false;
+    uint32_t    last_seq = 0;
+    uint64_t    last_log_ns = 0;
+    GtStats     st;
+
+    /* Out of line (gputail.cpp): it destroys the unique_ptrs above, whose types this header does not
+     * complete. */
+    ~GtState();
 };
+
+/* What gt_open needs from the engine. The plan carries the host-tier expert units (with the
+ * container's popularity profile, which ranks the mirror) and the program carries the declared
+ * geometry of every routed op; the pools are the mover's host pool ranges, exactly as ct_open
+ * takes them, and `radiance_home` is where the tail card's tuning cache lives. */
+struct GtOpen {
+    const Plan*     plan = nullptr;
+    const char*     radiance_home = nullptr;
+    int             device = -1;
+    const uint64_t* pool_lo = nullptr;
+    const uint64_t* pool_hi = nullptr;
+    int             n_pools = 0;
+};
+
+/* The state's destructor is out of line (gputail.cpp): it owns unique_ptrs whose types the header
+ * does not complete, so every user of GtState must not need them. */
 
 }  /* namespace rad */

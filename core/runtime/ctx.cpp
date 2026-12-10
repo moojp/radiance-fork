@@ -7,6 +7,7 @@
 #include "kvstream/stage.h"
 #include "xp_state.h"
 #include "cputail_state.h"
+#include "gputail.h"
 #include "../device/device.h"
 #include "../device/aql.h"
 
@@ -76,6 +77,7 @@ void Ctx::shutdown() {
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
+    gt_close();      /* the GPU tail shares the CPU arm's mailbox and plane: close it first */
     ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */

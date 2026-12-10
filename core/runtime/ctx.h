@@ -41,6 +41,8 @@ namespace rad {
 class Registry;
 struct XpState;
 struct CtState;
+struct GtState;
+struct GtOpen;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -373,6 +375,12 @@ public:
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
      * recomputed its experts) and an ERR when the tail switched itself off. */
     void ct_poll();
+    /* The GPU tail (gputail.h): host-pool experts computed on a second card, at decode. gt_open at
+     * bringup under RADIANCE_GPU_TAIL=<device>, after ct_open (it shares the CPU arm's mailbox, its
+     * pinned plane and its merge). gt_close frees its slab, its stream and its worker. Both are
+     * no-ops with the tail off. */
+    void gt_open(const GtOpen& o);
+    void gt_close();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -825,6 +833,9 @@ private:
     void xp_free(XpState& x);
     /* The CPU tail's state (cputail_state.h), null while it is off. */
     std::unique_ptr<CtState> ct_;
+    /* The GPU tail's state; its destructor (gputail.cpp) tears down the slab, the stream and the
+     * worker, so a partially opened tail leaks nothing. */
+    std::unique_ptr<GtState> gt_;
     /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
      * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
