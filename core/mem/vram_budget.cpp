@@ -110,10 +110,16 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.kv_ceiling = std::max(b.kv_ceiling, f.kv_ceiling);
         b.kv_fixed   = std::max(b.kv_fixed, f.kv_fixed);
         b.statics    = std::max(b.statics, f.statics);
-        b.expert_ceiling = std::max(b.expert_ceiling, f.experts);
+        /* A GPU tail holds part of the plane on a card of its own (VramFacts::expert_tail): the
+         * rank card neither bounds it nor has to carry it. One term, both sides, so the split below
+         * is the plane less what another card already holds. */
+        b.expert_tail    = std::max(b.expert_tail, f.expert_tail);
+        b.expert_ceiling = std::max(b.expert_ceiling,
+                                    std::max<int64_t>(f.experts - f.expert_tail, 0));
         layer_max        = std::max(layer_max, f.expert_layer_max);
         /* The rank that needs most on the card sets the floor. */
-        b.expert_floor = std::max(b.expert_floor, f.expert_floor);
+        b.expert_floor = std::max(b.expert_floor,
+                                  std::max<int64_t>(f.expert_floor - f.expert_tail, 0));
         kv_one = std::max(kv_one, f.kv_one);
     }
     b.lends = true;
@@ -125,6 +131,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         const VramFacts& g = per_rank[0];
         uneven = uneven || f.experts != g.experts || f.expert_layer_max != g.expert_layer_max ||
                  f.expert_floor != g.expert_floor || f.statics != g.statics ||
+                 f.expert_tail != g.expert_tail ||
                  f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
     }
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
@@ -436,6 +443,23 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
               humanb(b.capacity).c_str(), humanb(phys_cap).c_str())
         : fmt("  card total         %10s\n", humanb(b.capacity).c_str());
+    /* What bounds the expert share. A GPU tail takes part of the plane off this card's books, so
+     * the reason it stops short is the other card, not a model that has no more experts. */
+    std::string experts_note;
+    if (b.expert_tail > 0)
+        experts_note = fmt(" -- a GPU tail holds %s of the plane on another card, so this card\n"
+                           "                                  bounds the other %s of it",
+                           humanb(b.expert_tail).c_str(), humanb(b.expert_ceiling).c_str());
+    else if (b.expert_ceiling == 0)
+        experts_note = " -- a dense model, so there is no expert plane for this share to fill and the\n"
+                       "                                  cache took everything it could address";
+    else if (b.experts >= b.expert_ceiling)
+        experts_note = " -- the whole expert plane is resident, so more would do nothing";
+    const char* unclaimed_why =
+        b.expert_tail > 0
+            ? "the headroom, and the elastic room no expert of this card is left to fill"
+            : "the headroom, the unusable above, and what MiB rounding\n"
+              "                                  could not place";
     b.report = fmt(
         "VRAM budget, per card:\n"
         "%s"
@@ -459,8 +483,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "  ==============================\n"
         "  vram_weights       %10s   %s\n"
         "  vram_kv            %10s   %s\n"
-        "  unclaimed          %10s   the headroom, the unusable above, and what MiB rounding\n"
-        "                                  could not place\n",
+        "  unclaimed          %10s   %s\n",
         cap_line.c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
         humanb(b.arena).c_str(), humanb(b.staging).c_str(),
         humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(), humanb(b.prefetch).c_str(),
@@ -477,11 +500,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                   "expert slab"
                 : "no lender: the experts first, the cache at least one full-length sequence",
         humanb(b.experts).c_str(), 100.0 * (double)b.experts / ela,
-        b.expert_ceiling == 0
-            ? " -- a dense model, so there is no expert plane for this share to fill and the\n"
-              "                                  cache took everything it could address"
-        : (b.experts >= b.expert_ceiling)
-            ? " -- the whole expert plane is resident, so more would do nothing" : "",
+        experts_note.c_str(),
         humanb(b.kv).c_str(), 100.0 * (double)b.kv / ela,
         (b.kv_ceiling > 0 && b.kv >= b.kv_ceiling)
             ? fmt(" -- backs %s at once, which is the worst case and\n"
@@ -519,7 +538,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
-        humanb(unclaimed).c_str());
+        humanb(unclaimed).c_str(), unclaimed_why);
     if (b.unified)
         b.report += fmt("  unified memory: the pinned host pools (%s) are charged above, in "
                         "\"claimable\", against this same ledger\n",

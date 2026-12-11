@@ -515,10 +515,29 @@ struct GtReserveCfg {
     int64_t max_experts = 0;        /* gpu-tail-max-experts: 0 = as many as fit */
 };
 
-/* Which experts the tail takes, from the plan's units and the card's free VRAM. Allocation-free and
- * free of any device state but that one reading; `claims` comes back ranked (hottest first) and
- * `slab_bytes` is the VRAM they will cost, guard slot included. An empty `claims` with a `why` is the
- * tail having nothing to take on this rank -- not an error. */
+/* WHAT THE TAIL CARD CAN HOLD, and the only place that arithmetic lives. Allocation-free: the
+ * card's free VRAM, less what this process already committed to another tail of the same card,
+ * less `gpu-tail-reserve-mib` (the desktop), less the mailbox's fixed buffers, capped by
+ * `gpu-tail-budget-mib`. `bytes` is 0 with a `why` when the card gives nothing.
+ *
+ * THE PLAN ASKS THIS BEFORE IT PLACES A UNIT, so the expert plane's ceiling on the rank card is
+ * net of what the tail holds (VramFacts::expert_tail, core/mem/vram_budget.cpp) -- the card's own
+ * number, not a share of a pool. gt_reserve claims inside it and gt_open reads it again and
+ * refuses a slab the plan made but the card no longer backs. */
+struct GtCapacity {
+    int     dev = -1;
+    int64_t free = 0;        /* the card's free VRAM when it was read */
+    int64_t committed = 0;   /* another tail's slab on this card */
+    int64_t kept = 0;        /* gpu-tail-reserve-mib + the mailbox's fixed buffers */
+    int64_t bytes = 0;       /* what is left for the slab; 0 = nothing */
+    std::string why;         /* why `bytes` is 0; empty when it is not */
+};
+GtCapacity gt_capacity(const GtReserveCfg& cfg);
+
+/* Which experts the tail takes, from the plan's units and the card's free VRAM (gt_capacity).
+ * Allocation-free and free of any device state but that one reading; `claims` comes back ranked
+ * (hottest first) and `slab_bytes` is the VRAM they will cost, guard slot included. An empty
+ * `claims` with a `why` is the tail having nothing to take on this rank -- not an error. */
 int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
                std::vector<TailClaim>* claims, int64_t* slab_bytes, std::string* why);
 
@@ -554,6 +573,12 @@ struct GtOpen {
     /* THE SET TO MIRROR, from gt_reserve: the experts this rank's host pool no longer holds. Empty
      * means the plan reserved nothing for the tail, and the tail mirrors nothing. */
     const std::vector<TailClaim>* claim = nullptr;
+    /* WHAT THE RESERVE SET ASIDE (gt_reserve's `slab_bytes`, kept by the engine): the bytes the
+     * plan took out of the host pool for the claimed slots. Read again here as a ceiling the card
+     * must still give (gt_capacity). A card that no longer backs it leaves every claimed expert
+     * with no home at all, so the tail refuses to open rather than opening smaller than the plan
+     * promised. 0 skips the check (a caller that only mirrors). */
+    int64_t         slab_bytes = 0;
     const uint64_t* pool_lo = nullptr;
     const uint64_t* pool_hi = nullptr;
     int             n_pools = 0;

@@ -78,6 +78,11 @@ struct VramFacts {
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;
+    /* What this rank's GPU TAIL card holds of the expert plane (gt_capacity's bytes). Those experts
+     * are computed and addressed on the other card, so they are neither a ceiling this card has to
+     * provide nor a floor it has to keep: both the plane's bound and its floor are net of them
+     * below. 0 when this rank arms no tail, and the split is exactly as before. */
+    int64_t expert_tail = 0;
     int64_t kv_one     = 0;   /* all configured fixed state plus pages for one full-length context */
     /* The cache lends idle blocks to the expert slab: a placement that moves units (expert_tiered
      * or auto), not --deterministic, on a device with virtual memory management. A lending cache
@@ -115,6 +120,7 @@ struct VramBudget {
     int64_t expert_floor = 0;         /* the experts the host pool cannot hold */
     bool    lends = false;            /* every rank's cache lends its idle blocks */
     int64_t kv_ceiling = 0, expert_ceiling = 0;
+    int64_t expert_tail = 0;          /* the plane a GPU tail holds off every card */
     int64_t kv_fixed = 0;             /* the state part of kv_ceiling, which no context uses */
     int64_t experts = 0, kv = 0;      /* the two shares, each capped at its ceiling */
     int64_t unusable = 0;             /* elastic neither side could take -- both were full */

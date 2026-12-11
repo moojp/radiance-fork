@@ -1342,43 +1342,69 @@ GtState::~GtState() {
 
 /* ---- the reserve (gputail.h): what the tail takes, before the pool is an allocation -----------
  *
+ * The capacity is `gt_capacity`'s: the card's own free VRAM, less the desktop's reserve and the
+ * mailbox's fixed buffers, capped by `gpu-tail-budget-mib`. Nothing here is a share of the host
+ * pool, which is why the slab is no longer bounded by `--host-pool-mib`.
+ *
  * The unit's `slot_bytes` is what the pool charges it; the tail's own slot is the same expert cut
  * into four 256-byte-aligned parts, so it is that number plus at most three alignments. The estimate
- * below pads it generously and the exact sum is charged in gt_open, which drops (and says so) any
- * claim the card turns out not to hold: over-reserving by a few hundred bytes an expert costs a
- * claim the slab could have just fit, never a slot the card cannot back. */
+ * below pads it generously and the exact sum is charged in gt_open, which refuses to open (and says
+ * which claim and why) if the card cannot back a claim the plan already took the RAM for: the plan's
+ * promise and the slab cannot drift. */
+/* The mailbox's fixed buffers, reserved before the first claim: measured at 6-8 MiB for these
+ * geometries; 64 MiB is the ceiling with room for a wider model, and a claim it costs is one the
+ * slab would not have held anyway. */
+constexpr int64_t kGtFixedBytes = 64 * kMiB;
+
+GtCapacity gt_capacity(const GtReserveCfg& cfg) {
+    GtCapacity c;
+    c.dev = cfg.dev;
+    if (cfg.dev < 0) {
+        c.why = "gpu-tail names no device for this rank";
+        return c;
+    }
+    RadDeviceProps props{};
+    if (rad_dev_props(cfg.dev, &props) < 0 || props.is_host_backend) {
+        c.why = fmt("device %d has no accelerator behind it", cfg.dev);
+        return c;
+    }
+    c.free = props.vram_free;
+    {
+        GtClaims& k = gt_claims();
+        std::lock_guard<std::mutex> lk(k.mu);
+        auto it = k.committed.find(cfg.dev);
+        if (it != k.committed.end()) c.committed = it->second;
+    }
+    /* What the tail card has for a slab: its free VRAM, less the desktop's reserve, less what this
+     * process already put there, less the mailbox's fixed buffers. */
+    c.kept = std::max<int64_t>(0, cfg.reserve_mib) * kMiB + kGtFixedBytes;
+    c.bytes = c.free - c.committed - c.kept;
+    if (cfg.budget_mib > 0) c.bytes = std::min(c.bytes, cfg.budget_mib * kMiB);
+    if (c.bytes <= 0) {
+        c.bytes = 0;
+        c.why = fmt("card %d (%s) has %s free, %s committed by another tail and %s reserved for "
+                    "the desktop", cfg.dev, props.arch, humanb(props.vram_free).c_str(),
+                    humanb(c.committed).c_str(), humanb(std::max<int64_t>(0, cfg.reserve_mib) * kMiB)
+                                                     .c_str());
+    }
+    return c;
+}
+
 int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
                std::vector<TailClaim>* claims, int64_t* slab_bytes, std::string* why) {
     if (claims) claims->clear();
     if (slab_bytes) *slab_bytes = 0;
     if (why) why->clear();
     if (!claims || !slab_bytes) return RAD_E_INVAL;
-    if (cfg.dev < 0) { if (why) *why = "gpu-tail names no device for this rank"; return RAD_OK; }
-    RadDeviceProps props{};
-    if (rad_dev_props(cfg.dev, &props) < 0 || props.is_host_backend) {
-        if (why) *why = fmt("device %d has no accelerator behind it", cfg.dev);
+    /* THE ONE NUMBER: the card's capacity, from the one function that computes it. The plan asks
+     * the same function before it places a unit (Engine::plan), so the expert ceiling it planned
+     * against and the slab claimed here are the same reading of the same card. */
+    const GtCapacity avail = gt_capacity(cfg);
+    if (avail.bytes <= 0) {
+        if (why) *why = avail.why;
         return RAD_OK;
     }
-    int64_t committed = 0;
-    {
-        GtClaims& c = gt_claims();
-        std::lock_guard<std::mutex> lk(c.mu);
-        auto it = c.committed.find(cfg.dev);
-        if (it != c.committed.end()) committed = it->second;
-    }
-    const int64_t reserve = std::max<int64_t>(0, cfg.reserve_mib) * kMiB;
-    /* What the tail card has for a slab: its free VRAM, less the desktop's reserve, less what this
-     * process already put there, less the fixed buffers a mailbox needs (measured at 6-8 MiB for
-     * these geometries; 64 MiB is the ceiling with room for a wider model, and a claim it costs is
-     * one the slab would not have held anyway). */
-    int64_t budget = props.vram_free - committed - reserve - (64 * kMiB);
-    if (cfg.budget_mib > 0) budget = std::min(budget, cfg.budget_mib * kMiB);
-    if (budget <= 0) {
-        if (why) *why = fmt("card %d (%s) has %s free, %s committed by another tail and %s reserved "
-                            "for the desktop", cfg.dev, props.arch, humanb(props.vram_free).c_str(),
-                            humanb(committed).c_str(), humanb(reserve).c_str());
-        return RAD_OK;
-    }
+    const int64_t budget = avail.bytes;
     /* The candidates, hottest first: the routed experts of this plan that a strategy could move.
      * The ranking is the plan's own profile -- the same one that decided which experts the card
      * keeps -- so the tail takes the experts the pool would have held, in the order the pool would
@@ -1494,6 +1520,30 @@ void Ctx::gt_open(const GtOpen& o) {
                  humanb(props.vram_free).c_str(), humanb(committed).c_str(),
                  (long long)reserve_mib);
         return;
+    }
+    /* THE PLAN'S RESERVE, READ AGAIN (docs/TAIL-ENGINE.md M3). The plan took these bytes out of the
+     * host pool and marked those experts `rung > 0`: they have no pool slot, so the slab is their
+     * only address. A card that no longer gives them -- a tuning cache written against another
+     * card, another process taking VRAM between the plan and here -- would leave every one of them
+     * unserved, so the tail names the disagreement and does not open rather than opening smaller
+     * than the plan promised. One function owns the arithmetic (gt_capacity); this is it, twice. */
+    if (o.slab_bytes > 0) {
+        GtReserveCfg cc;
+        cc.dev          = dev;
+        cc.budget_mib   = o.budget_mib;
+        cc.reserve_mib  = o.reserve_mib;
+        cc.max_experts  = o.max_experts;
+        const GtCapacity now = gt_capacity(cc);
+        if (now.bytes < o.slab_bytes) {
+            RAD_ERR("rank %d: gpu tail: the plan reserved %s of slab on card %d and the card gives "
+                    "%s now (%s free, %s committed by another tail, %s kept for the desktop); the "
+                    "plan already took those experts out of the host pool and they have no other "
+                    "address, so this run cannot serve them",
+                    rank_, humanb(o.slab_bytes).c_str(), dev, humanb(now.bytes).c_str(),
+                    humanb(now.free).c_str(), humanb(now.committed).c_str(),
+                    humanb(now.kept).c_str());
+            return;
+        }
     }
 
     auto x = std::make_unique<GtState>();
@@ -2089,6 +2139,20 @@ void Ctx::gt_open(const GtOpen& o) {
     if (taken == 0) {
         RAD_WARN("rank %d: gpu tail off: the %s budget does not hold one expert of %s", rank_,
                  humanb(budget).c_str(), humanb(stride_max).c_str());
+        return;
+    }
+    /* THE PLAN DOES NOT LIE: every claimed expert mirrors, or the tail does not open. A claim the
+     * slab cannot back is an expert the plan took out of the host pool (`rung > 0`, no pool slot,
+     * no slab slot either): nothing holds it, so it would be read from the container for the life
+     * of the process while the plan says it is on this card. The reserve pads its estimate by
+     * 4 KiB a slot, so a claim that does not fit here is a disagreement between the plan's card
+     * and this one, not a rounding. */
+    if (too_big > 0) {
+        RAD_ERR("rank %d: gpu tail: %lld of the plan's %zu claimed experts do not fit card %d's %s "
+                "(%s was reserved for the slab), so the plan and the card disagree; lower "
+                "gpu-tail-budget-mib or gpu-tail-reserve-mib", rank_, (long long)too_big,
+                o.claim->size(), dev, humanb(budget).c_str(),
+                humanb(o.slab_bytes > 0 ? o.slab_bytes : budget).c_str());
         return;
     }
     {

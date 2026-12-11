@@ -1412,12 +1412,21 @@ int Planner::plan(Plan* out) {
         const int64_t need = file_stage_reserve(widest, routed);
         if (need > 0) {
             if (need >= out->host_budget) {
+                /* A model that arms a tail needs this tier for the tail's experts, so the pool's
+                 * floor is the tier's own staging: say which of the two the operator has to raise
+                 * (the reserve nets the pool down to this number, never through it). */
                 RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of %s%s) "
-                        "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.",
+                        "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.%s",
                         humanb(need).c_str(), RAD_PLACE_FILE_STAGE_SLOTS, humanb(widest).c_str(),
                         windows ? fmt(", and %d read windows of %s", RAD_PLACE_FILE_WINDOWS,
                                       humanb(RAD_PLACE_FILE_WINDOW_BYTES).c_str()).c_str() : "",
-                        humanb(out->host_budget).c_str());
+                        humanb(out->host_budget).c_str(),
+                        out->tail_experts_total() > 0
+                            ? fmt(" The GPU tail's %d experts are read from this tier, so it is on "
+                                  "because of them: %s is the least pool that can carry its reads, "
+                                  "which is also the floor the tail's reserve stops at.",
+                                  (int)out->tail_experts_total(), humanb(need).c_str()).c_str()
+                            : "");
                 return RAD_E_NOMEM;
             }
             out->host_budget -= need;
