@@ -1469,6 +1469,8 @@ int Checkpoint::finish_kandinsky6_sr() {
         m.n_head = m.n_head_kv = D / 64;
         m.n_ff = geti("transformer.ff_dim");
         m.n_vocab = 1;
+        /* The default window's latent tokens: 9 frames of 512-pixel tiles. */
+        m.n_ctx_train = 3 * 32 * 32;
         m.rms_eps = 1e-5f;
         m.rope_theta = 10000.0f;
         m.rope_scale = 1.0f;
