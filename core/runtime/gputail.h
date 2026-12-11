@@ -372,6 +372,14 @@ struct GtStats {
      * priced on: a mailbox must fit inside one layer (~150 us here) to be free, so every
      * microsecond of attach/detach is a microsecond the rung loses. */
     double   split_us[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    /* THE WORKER'S HOST HALF, a pass (RADIANCE_GPU_TAIL_SPLIT=2, no extra syncs): 0 the mailbox
+     * read and the row map's checks, 1 the compact expert space's resolution, 2 the host gather,
+     * 3 the three launches and the bulk copy, 4 the one sync that waits for the tail card. The stage
+     * table above measures the same pass with a sync after every stage and so pays the launch floor
+     * (3.25 us) at each mark; this one pays nothing, and its five figures add up to the pass the
+     * token feels -- `busy_us / layers`. They say which side a pass is spent on: the host enqueuing,
+     * or the card computing what the host then waits for. */
+    double   host_us[5] = { 0, 0, 0, 0, 0 };
     uint64_t max_T = 0;             /* the widest padded row count seen */
     uint64_t max_plane_row = 0;     /* the highest plane row the down GEMM stored into */
     uint64_t check_rows = 0;        /* rows the tail served while CHECK mode was on */
@@ -391,7 +399,11 @@ struct GtState {
     RadStream stream = nullptr;
     std::unique_ptr<Registry> reg;   /* share()d from the engine's, bound to `dev` */
     bool     check = false;
-    bool     split = false;          /* RADIANCE_GPU_TAIL_SPLIT: sync and time every stage */
+    bool     split = false;          /* RADIANCE_GPU_TAIL_SPLIT=1: sync and time every stage */
+    bool     hostm = false;          /* RADIANCE_GPU_TAIL_SPLIT>=1: time the host half too. 1 pays a
+                                      * sync at every stage mark, so its host figures are read for
+                                      * SHAPE; 2 keeps the host marks and drops the stage table,
+                                      * and its figures are the pass as the token pays it */
     int      ne_test = 0;            /* RADIANCE_GPU_TAIL_TEST_NE: pad the compact expert space to
                                       * this many entries (diagnostics: the row's launcher sizes its
                                       * grid as ceil(T/mt) + n_expert, so this measures that term) */

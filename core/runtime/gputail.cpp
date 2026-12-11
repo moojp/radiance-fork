@@ -646,6 +646,17 @@ GtOut gt_dispatch(GtState& x) {
         x.st.split_us[stage] += (double)(now - split_t) * 1e-3;
         split_t = now;
     };
+    /* The host half, on the same clock and with no sync of its own (GtStats::host_us). A span may
+     * still contain one of the stage marks above -- their syncs are inside it -- which is why the
+     * five figures are read as "where the host's own time went", and why the last one, the sync that
+     * actually waits for the card, is the one with no stage mark in it. */
+    uint64_t host_t = x.hostm ? rad_mono_ns() : 0;
+    auto hmark = [&](int stage) {
+        if (!x.hostm) return;
+        const uint64_t now = rad_mono_ns();
+        x.st.host_us[stage] += (double)(now - host_t) * 1e-3;
+        host_t = now;
+    };
     GtBox& b = *x.box;
     const int layer = b.layer;
     if (layer < 0 || layer >= kCtMaxLayers)
@@ -752,6 +763,7 @@ GtOut gt_dispatch(GtState& x) {
     /* ATTACH is over: the mailbox is read, its row map validated, the plane bounds checked. What
      * follows is the gather and then the copies -- the three costs a 616 us mailbox has to be split
      * between, since its kernels are ~37 us. */
+    hmark(0);   /* the mailbox read and the row map's checks: host work alone */
     mark(0);
     /* ---- the activation rows, gathered in packed order into the pinned staging -------------- */
     const CtBox* cb = x.ctbox;
@@ -909,6 +921,8 @@ GtOut gt_dispatch(GtState& x) {
             ++x.st.tab_rebuilds;
         }
     }
+    hmark(1);   /* the compact expert space: its count, the kernel resolution it needs, and the
+                 * four pointer tables (the only part of it that can be a copy) */
     for (int64_t i = 0; i < ng; ++i) {
         const int32_t slot = bslot[i];
         const int64_t tok = (int64_t)(slot / top_k);
@@ -935,6 +949,7 @@ GtOut gt_dispatch(GtState& x) {
     void* const st_dev = (void*)((int8_t*)(uintptr_t)x.act + pk.sorted);
     const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
 
+    hmark(2);  /* the host gather: ng rows of codes and scales into the pinned staging */
     mark(1);   /* the host gather is over: the rows are in the pinned staging */
     /* ONE copy for what used to be four. The codes, their scales, the compact offsets and the sorted
      * rows are contiguous on both sides and in the same order (GtPack), so the pass enqueues its
@@ -1056,8 +1071,10 @@ GtOut gt_dispatch(GtState& x) {
                 return gt_fail(RAD_E_DEVICE, "a checked run did not reach the pinned plane");
         }
     }
+    hmark(3);  /* the enqueuing: the one bulk copy of the rows and the three launches, all queued */
     if (rad_stream_sync(s) < 0)
         return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
+    hmark(4);  /* THE WAIT: the pass's one sync, i.e. how long the card took to finish it */
     if (x.split) {
         const uint64_t now = rad_mono_ns();
         x.st.split_us[5] += (double)(now - split_t) * 1e-3;
@@ -1486,7 +1503,11 @@ void Ctx::gt_open(const GtOpen& o) {
                  "mode wins and the tail runs %s", rank_, o.check ? "on" : "off",
                  x->check ? "in CHECK mode" : "without it", x->check ? "checked" : "unchecked");
     x->verify = std::max(0, env_int("RADIANCE_GPU_TAIL_VERIFY", 0));
-    x->split = env_int("RADIANCE_GPU_TAIL_SPLIT", 0) != 0;
+    {
+        const int splitv = env_int("RADIANCE_GPU_TAIL_SPLIT", 0);
+        x->split = splitv == 1;      /* the stage table: one rad_stream_sync a stage */
+        x->hostm = splitv >= 1;      /* the host half: no syncs of its own, so 2 is the honest run */
+    }
     x->ne_test = std::clamp(env_int("RADIANCE_GPU_TAIL_TEST_NE", 0), 0, kCtMaxNe);
     x->live_of.assign(kCtMaxLayers, {});
     x->live_ne.assign(kCtMaxLayers, -1);
@@ -2792,6 +2813,19 @@ void Ctx::gt_close() {
                          x.st.split_us[4] / (double)x.st.layers,
                          x.st.split_us[5] / (double)x.st.layers,
                          x.st.split_us[6] / (double)x.st.layers);
+            if (x.hostm && x.st.layers)
+                RAD_INFO("rank %d: gpu tail: the worker's host half, a pass: mailbox+rowmap %.1f us, "
+                         "compact expert space %.1f us, gather %.1f us, enqueue (one copy and three "
+                         "launches) %.1f us, and the one sync that waits for the card %.1f us -- "
+                         "against %.1f us a pass, so the card is what a pass is spent on%s",
+                         rank_, x.st.host_us[0] / (double)x.st.layers,
+                         x.st.host_us[1] / (double)x.st.layers,
+                         x.st.host_us[2] / (double)x.st.layers,
+                         x.st.host_us[3] / (double)x.st.layers,
+                         x.st.host_us[4] / (double)x.st.layers,
+                         x.st.busy_us / (double)x.st.layers,
+                         x.split ? " (with the stage table's syncs inside the enqueue span: read "
+                                   "this at RADIANCE_GPU_TAIL_SPLIT=2)" : "");
             /* What the post saw: a tail that armed and was never asked is either a pool that
              * drained (the mover promoted the mirrored experts into VRAM) or this tail's gate. */
             if (x.box)

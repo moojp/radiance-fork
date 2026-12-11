@@ -120,12 +120,12 @@ struct CtStats {
                                      * the cause is different: not a late tail, a mailbox that could
                                      * not be claimed. */
     unsigned long long wait_ticks;  /* how long the last timed-out merge waited (wall clock) */
-    /* HOW LONG THE MERGE WAITED, summed over every mailbox (wall clock ticks). `gwait` is the wait
-     * for the TAIL card's done word -- the time by which the tail extended a layer -- `cwait` the
-     * wait for the CPU arm's, and `gwait_n` counts the mailboxes that had a tail job at all. Without
-     * these a slow layer cannot be attributed: the tail's own pass time says nothing about how much
-     * of it the rank card was blocked for. */
-    unsigned long long cwait_ticks, gwait_ticks, gwait_n;
+    /* HOW LONG THE MERGE WAITED ON THE CPU ARM, summed over every mailbox (wall clock ticks): the
+     * time by which the arm extended a layer. Without it a slow layer cannot be attributed: the
+     * arm's own pass time says nothing about how much of it the rank card was blocked for. The
+     * GPU tail's wait is not here -- it is counted in CtCtl (see the note there on why a wait
+     * measured inside the merge kernel is not a measurement). */
+    unsigned long long cwait_ticks;
 };
 /* Device control words: the mailbox counter, the rows the merge copies, and the merge's counts. */
 struct CtCtl {
@@ -143,6 +143,26 @@ struct CtCtl {
     uint32_t late_g;                /* the last timed-out merge was waiting on the tail card (1)
                                      * rather than the CPU (0) */
     uint32_t pad_ctl;
+    /* THE TAIL'S TWO STAMPS, TAKEN IN DIFFERENT KERNELS. The compiler treats the card's clock read
+     * as a pure value, so two reads inside one kernel fold into one and their difference is zero:
+     * that is how the merge's wait on the tail card came to be reported as 0.0-1.2 us for a wait of
+     * ~210 us, 5,744 layer-passes running, and why the tail read as free. So every figure here is a
+     * difference ACROSS kernels, and the poll is counted rather than clocked:
+     *
+     *   gpub / gpass_ticks / gpass_last / gpass_n   the post kernel's publish, the gap from the
+     *       pass before it (the LAYER-PASS, i.e. the window a mailbox has to fit inside), and how
+     *       many passes it was measured over;
+     *   gwindow_ticks                               the publish-to-merge gap, summed: how much of
+     *       that window had gone by when the rank card came to collect;
+     *   gmerge_spins / gmerge_n                     the merge's polls of the tail's done word,
+     *       summed and over how many tailed mailboxes -- one is ~0.17 us (5,000 extra polls cost
+     *       33.6 ms a step, measured), so a wait is read as iterations, not as a clock.
+     *
+     * They live in device memory and are read back ONCE at close: the counters they replace were
+     * system-scope atomics into pinned host memory, a coherent round trip a pass for numbers only the
+     * close reads. */
+    unsigned long long gpub, gpass_ticks, gpass_last, gwindow_ticks, gmerge_spins;
+    unsigned int gpass_n, gmerge_n;
 };
 struct CtPools {
     uint64_t lo[kCtMaxPools], hi[kCtMaxPools];

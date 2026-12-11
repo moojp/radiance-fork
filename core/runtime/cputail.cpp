@@ -805,18 +805,37 @@ void Ctx::ct_close() {
                  (unsigned long long)x.n_layers, (double)x.n_jobs_tot / (double)x.n_layers,
                  x.busy_us / (double)x.n_layers, (unsigned long long)x.hst->timeouts,
                  (unsigned long long)x.hst->checked_rows, rel, x.hst->max_abs);
-        /* What the MERGE waited, which is what the ladder actually costs: the tail's own pass time
-         * says nothing about how long the rank card was blocked on it. `gwait_n` counts the
-         * mailboxes that had a tail job at all, so the first figure is per tailed mailbox and the
-         * second is per layer of the run. */
-        const double k = 1.0 / ((double)x.wall_khz * 1e3);
-        RAD_INFO("rank %d: the merge waited %.1f us a tailed mailbox (%llu of %llu mailboxes) and "
-                 "%.1f us a layer all told; the CPU arm's done word %.1f us a layer",
-                 x.rank,
-                 x.hst->gwait_n ? (double)x.hst->gwait_ticks * k / (double)x.hst->gwait_n : 0.0,
-                 (unsigned long long)x.hst->gwait_n, (unsigned long long)x.n_layers,
-                 (double)x.hst->gwait_ticks * k / (double)x.n_layers,
+        /* What the MERGE waited for the arm's done word, which is what the ladder actually costs:
+         * the arm's own pass time says nothing about how long the rank card was blocked on it. */
+        const double k = 1000.0 / (double)x.wall_khz;   /* ticks -> us (CtCtl's clock) */
+        RAD_INFO("rank %d: the CPU arm's done word held a layer %.1f us", x.rank,
                  (double)x.hst->cwait_ticks * k / (double)x.n_layers);
+    } else if (x.post_launched) {
+        /* THE TAIL'S OWN FIGURES, all of them differences between stamps taken in different kernels
+         * on the card's clock -- which is the only way they survive the compiler (CtCtl). Read back
+         * once, here, from the counters the post and merge kernels keep in device memory.
+         *   a layer-pass: publish to publish, the window a mailbox has to fit inside;
+         *   window: how much of it had gone by when this rank's card came to collect;
+         *   polls: the merge's iterations of the tail's done word -- polls, not the clock, because
+         *     a clock read inside the loop folds against itself and reports nothing. One poll of a
+         *     word that is not there costs ~0.9 us (a system-scope load), and an EXTRA poll of one
+         *     that is there costs 0.168 us (5,000 of them cost 33.6 ms a step), which is how the
+         *     loop is shown to be on the token's critical path rather than beside it. */
+        CtCtl c;
+        std::memset(&c, 0, sizeof(c));
+        if (rad_memcpy_async(&c, x.ctl, sizeof(CtCtl), stream_) >= 0 &&
+            rad_stream_sync(stream_) >= 0) {
+            const double k = 1000.0 / (double)x.wall_khz;   /* ticks -> us (CtCtl's clock) */
+            RAD_INFO("rank %d: gpu tail: a layer-pass is %.1f us on the card's clock, publish to "
+                     "publish, over %u pass(es); a mailbox reached this card's merge %.1f us after "
+                     "its publish and polled the tail's done word %.0f times (%u of %u layer-passes "
+                     "a mailbox was launched for)",
+                     x.rank,
+                     c.gpass_n ? (double)c.gpass_ticks * k / (double)c.gpass_n : 0.0, c.gpass_n,
+                     c.gmerge_n ? (double)c.gwindow_ticks * k / (double)c.gmerge_n : 0.0,
+                     c.gmerge_n ? (double)c.gmerge_spins / (double)c.gmerge_n : 0.0,
+                     c.gmerge_n, x.post_launched);
+        }
     } else if (x.cpu_arm) {
         /* Armed and never asked: the block calls the tail only for the form ct_bind accepts, and a
          * model with none of it (every routed expert a trellis/IQR codebook, bf16, or anything but

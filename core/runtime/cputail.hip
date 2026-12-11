@@ -232,6 +232,14 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     __threadfence_system();
     __syncthreads();
     if (tid == 0 && n_all > 0) {
+        /* THE LAYER-PASS, ON THE CARD'S CLOCK, from two kernels' stamps: this pass's publish and the
+         * one before it. It is the window a mailbox has to fit inside (CtCtl, and the note there on
+         * why nothing here is timed inside a single kernel). */
+        const uint64_t now_pub = wall_clock64();
+        if (ctl->gpass_last) ctl->gpass_ticks += now_pub - ctl->gpass_last;
+        ctl->gpass_last = now_pub;
+        ctl->gpub = now_pub;
+        ++ctl->gpass_n;
         const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
         __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -421,17 +429,25 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
              * nothing to do with the tail's own cost. */
             if (ok && gdone && ctl->n_glist > 0) {
                 which = 1;
+                /* THE POLL IS COUNTED, AND THE ONLY CLOCK HERE IS SUBTRACTED AGAINST THE POST'S
+                 * STAMP. Clocking the loop with two reads of its own was wrong twice over: the read
+                 * before it and the read after it are one value to the compiler (a pure intrinsic),
+                 * so the wait measured 0.0 us however long it was -- and the fetch_add that carried
+                 * it was a system-scope RMW into pinned host memory, a coherent round trip a pass for
+                 * a counter only the close reads. See CtCtl's note. */
+                const uint64_t tpub = ctl->gpub;
                 const uint64_t g0 = wall_clock64();
                 uint64_t g1 = g0;
+                unsigned int spins = 0;
                 while (__hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    ++spins;
                     g1 = wall_clock64();
                     if (g1 - t0 > limit) { ok = 0; break; }
                     __builtin_amdgcn_s_sleep(8);
                 }
-                __hip_atomic_fetch_add(&host_st->gwait_ticks, (unsigned long long)(g1 - g0),
-                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                __hip_atomic_fetch_add(&host_st->gwait_n, 1ull, __ATOMIC_RELAXED,
-                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                ctl->gwindow_ticks += g0 - tpub;
+                ctl->gmerge_spins += (unsigned long long)spins;
+                ++ctl->gmerge_n;
                 t1 = g1;
             }
             if (ok) {
