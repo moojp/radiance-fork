@@ -84,6 +84,7 @@ set(R4D_UNITS
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
   "r4d_attn_vit_h72_bf16|"
+  "r4d_attn_embed_h64_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
   "r4d_attn_dense_bf16|"

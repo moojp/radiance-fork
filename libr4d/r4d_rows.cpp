@@ -2817,7 +2817,7 @@ ROW_DEV_NOTUNE("attn_dense_ref_h128_bf16", "attn_dense_ref", "attn",
 #undef R4D_DS41_ROWS
 
 ROW_DEV_NOTUNE("embed_attn_h64_bf16", "embed_attn", "attn",
-    "Three-pass BF16 eager whole-segment attention",
+    "1-pass BF16/F16 WMMA FlashAttention (three-pass scalar fallback for unaligned pitches)",
     "head_dim 64, pitched active rows",
     "bf16",
     50, cNemotronAttn64, r4d_rad_embed_attn, r4d_nemotron_scratch),
