@@ -1959,30 +1959,41 @@ int Engine::load_weights() {
                 continue;
             }
 
+            /* THE UNIT A COMPUTE DEVICE OF THE LADDER HOLDS HAS NO HOME ON THIS RANK, and the
+             * test for that is the PLAN's (MoveUnit::rung), never the residency table's: the mover
+             * publishes the zero region for such a unit at init (Mover::republish), so its entry
+             * is NOT null and this loader used to fall through to the copy below -- writing the
+             * expert's container bytes ON TOP OF the zero region, one expert per unit offset,
+             * while the pool was sized net of them and the tail mirrored the copy that already
+             * existed. The entry names the zero region because it may not be null (the ranked
+             * GEMM forms the pointer before it knows which blocks have a run); naming it is not
+             * holding a copy, and nothing here may write through it. */
+            if (w.tier == Tier::SSD && w.tail_rung >= 0) {
+                const WeightSlot* had = r->mover.residency()->lookup((rad_weight)i);
+                if (had && had->ptr && had->ptr != r->mover.zero_region())
+                    RAD_WARN("rank %d: gpu tail: '%s' is held by a compute device of the ladder and "
+                             "the mover still has an address for it (%p): a netted unit is never "
+                             "deposited, promoted or cached. Publishing the zero region over it",
+                             r->index, w.name.c_str(), had->ptr);
+                if (++n_tail_dummy == 1)
+                    RAD_INFO("rank %d: gpu tail: the weights a compute device of the ladder holds "
+                             "name the mover's zero region in this rank's table and are read from "
+                             "that card, not copied here (first: '%s', rung %d)", r->index,
+                             w.name.c_str(), (int)w.tail_rung);
+                w.ptr = r->mover.zero_region();
+                if (!w.ptr) {
+                    RAD_ERR("rank %d: '%s' is held by a GPU tail and the mover has no zero region "
+                            "for its table entry, which may not be null", r->index, w.name.c_str());
+                    return RAD_E_NOMEM;
+                }
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+                continue;
+            }
+
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             if (!slot || !slot->ptr) {
-                /* A file-tier unit has no address until the mover stages it (spec §5.4). A GPU
-                 * tail's expert never will: its bytes are in that card's slab, so this rank has
-                 * no address of its own for it EVER -- but the entry may not be null either, since
-                 * the ranked GEMM forms the pointer before it knows which blocks have a run. It
-                 * names the mover's zero region, and the mailbox is what keeps any row from
-                 * reading through it (cputail.hip, ct_post_k). */
-                if (w.tier == Tier::SSD) {
-                    if (w.tail_rung >= 0) {
-                        if (++n_tail_dummy == 1)
-                            RAD_INFO("rank %d: gpu tail: the weights a compute device of the ladder "
-                                     "holds name the mover's zero region in this rank's table (first: "
-                                     "'%s', rung %d)", r->index, w.name.c_str(), (int)w.tail_rung);
-                        w.ptr = r->mover.zero_region();
-                        if (!w.ptr) {
-                            RAD_ERR("rank %d: '%s' is held by a GPU tail and the mover has no zero "
-                                    "region for its table entry, which may not be null", r->index,
-                                    w.name.c_str());
-                            return RAD_E_NOMEM;
-                        }
-                    }
-                    continue;
-                }
+                /* A file-tier unit has no address until the mover stages it (spec §5.4). */
+                if (w.tier == Tier::SSD) continue;
                 RAD_ERR("rank %d: '%s' has no address after mover init", r->index, w.name.c_str());
                 return RAD_E_STATE;
             }
@@ -2181,6 +2192,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             const WeightInfo& w = r->program.weights[i];
             if (w.tier == Tier::Mapped || w.alias_of > 0) continue;
+            /* The same rule as the load's own copy (the `w.tail_rung` branch of load_weights, above):
+             * a unit a compute device of the ladder holds has no home here, and its entry names the
+             * zero region -- which this refill must not treat as a destination. It also keeps such a
+             * weight from being counted as refilled: nothing here holds its bytes to fill. */
+            if (w.tier == Tier::SSD && w.tail_rung >= 0) continue;
             /* Where the weight is now: its residency, which follows the expert slab's moves (the
              * load gave every weight one). Never WeightInfo::ptr, which keeps the load's address:
              * a unit the park dropped from the slab no longer owns that slot. */

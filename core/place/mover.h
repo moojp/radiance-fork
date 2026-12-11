@@ -651,8 +651,20 @@ public:
         return n;
     }
 
+    /* THE ONE PREDICATE FOR A NETTED UNIT: a compute device of the ladder holds its bytes
+     * (MoveUnit::rung, gputail.cpp gt_reserve), so this rank has exactly one home for it -- that
+     * device's slot -- and the container as its cold backup. Every site that could give it a second
+     * home (a pool slot, a hot-cache slab slot, a published address) asks this, and only this: the
+     * mover must not read WeightInfo::tail_rung (the load phase's copy of the mark), and it must not
+     * use MoveUnit::movable as a substitute -- the heat engine's admit_hot never consults movability,
+     * so `movable` stops proposals, not admissions. */
+    bool netted(int32_t unit) const {
+        return plan_ && unit >= 0 && (size_t)unit < plan_->units.size() &&
+               plan_->units[(size_t)unit].rung >= 0;
+    }
+
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
-     * unit that has not been staged. */
+     * unit that has not been staged, and for every unit a compute device of the ladder holds. */
     void* unit_base(int32_t unit) const;
 
     /* ---- staging within a pass: the prefill stager (core/place/stager.h) ----------------------
@@ -704,6 +716,11 @@ public:
      * to `rd->skipped`, its weights are published at the zero region (valid memory a no-run
      * expert never reads through), and the caller nulls it again with the staged units. Null
      * `ecnt` reads every file-tier unit given.
+     *
+     * A unit a compute device of the ladder holds (MoveUnit::rung >= 1) is never deposited into
+     * the pool and never admitted into the hot VRAM cache: that card's slot is its one home and
+     * the container its cold backup, so the only destination it can reach is the layer buffer,
+     * which is one pass's staging and not a copy that outlives the pass.
      *
      * A read that finds the pool full relabels its coldest unit back to the file tier (see the
      * definition). Units of the `protect` layers (plan layer numbers; the one being read and any
