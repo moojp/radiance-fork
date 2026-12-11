@@ -248,7 +248,7 @@ option reads no plugin.
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
-*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout); the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
+*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout, decider); the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates); roudone Decider-4B with `--arch decider --set decision.type=decider` ([ARCHITECTURES.md](ARCHITECTURES.md#decider-jev-pointer-head)).*
 
 ### Quick Examples
 

@@ -35,6 +35,33 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/unlimitedocr_bf16` | `unlimitedocr` | Baidu Unlimited-OCR with DeepEncoder vision tower |
 | `arch/clef`, `arch/laya` | `clef`, `laya` | Decision / SystemOne models (`/v1/systemone`, `/v1/decisions`); hs-decide-1-flash too, served by the `qwen35` plugins with `--set decision.type=hsdecide` |
 | `arch/readout_bf16`, `readout_w8a8` | `readout` | 255-code readout decision models on the Qwen3.5 / 3.8 trunk (BF16 / IQ8R, TP1 or TP2): full attention over the whole prompt, recurrent depth, one prompt a question on the pooled path (templates below) |
+| `arch/decider` | `decider` | roudone Decider-4B (JEV pointer head on the Qwen3.5 text trunk, BF16 / IQ8R, TP1): one causal row a question, the head's q/k projections read off the logits row (see below) |
+
+### Decider (JEV pointer head)
+
+[roudone/Decider-4B](https://huggingface.co/roudone/Decider-4B) ships a bare `Qwen3_5TextModel` backbone and a
+`pointer_head.safetensors` (q/k Linear 2560 to 256, with bias). Re-key the backbone to `model.language_model.*` with
+`model_type qwen3_5`, rename the head to `decider_head.{q,k}.weight` (bf16), and pass its biases and the manifest's
+temperature as metadata:
+
+```sh
+rad-convert backbone-hf -o decider-iq8r.rad --arch decider --add decider_head.safetensors \
+  --set decision.type=decider --set decision.decider.temperature=1.0 \
+  --set "decision.decider.q_bias=<256 floats>" --set "decision.decider.k_bias=<256 floats>" \
+  --recipe decider-iq8r.recipe \
+  --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128
+```
+
+`decider-iq8r.recipe` is the `blk.*` lines of `data/recipes/qwen35-readout-iq8r.recipe`.
+`/v1/systemone` takes the release's own request and answer form (`core/server/adapters/decider.cpp` ports its
+`schema.py` / `model.py` / `server.py`: render, the `<|name|>` escape, limits, 422s); `/healthz` is served for its
+clients. Each question is one row (`<|fim_prefix|>` state `<|fim_middle|>` instructions, then
+`<|box_start|>` option `<|box_end|>` each, `<|fim_suffix|>`); the first runs alone so the rest reuse the state from the
+prefix cache. The plugin keeps final-norm rows in its own paged group and writes `Wq h[decide]` and `Wk h[option_j]`
+(f32, 256 columns each) into the logits row as scored candidates (hence the 65536 cap); the server adds the biases and
+takes the dot products and softmax in double. Measured on one R9700 against the release's vLLM server, same requests:
+4.4x to 7.7x the throughput; against HF transformers, IQ8R flips 23 of 735 verdicts (bf16 18, vLLM 15).
+A converted container: [NeuralNotwerk/Decider-4B-Radiance-IQ8R](https://huggingface.co/NeuralNotwerk/Decider-4B-Radiance-IQ8R).
 
 ### Decision readout templates
 
