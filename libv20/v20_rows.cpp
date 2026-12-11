@@ -28,6 +28,17 @@ static const RadConstraint cAttnPaged[] = {
     C_LE("head_dim", 512), C_DIV("head_dim", 64),
     C_GE("gqa", 1),
 };
+/* The same kernels at the 4-token pages a QSA attention group pins (`block_size` = the indexer's
+ * ratio, arch/qwen4exp_fp8/rad_qsa.h): the kernel walks pages by the call's block size, so only the
+ * constraint differs. Declared after the 16-token rows, which a query that leaves the block size
+ * to the kernel still derives. */
+static const RadConstraint cAttnPagedBs4[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_EQ("block_size", 4), C_GE("causal", 0),
+    C_GE("q_len", 1), C_GE("head_dim", 64),
+    C_LE("head_dim", 512), C_DIV("head_dim", 64),
+    C_GE("gqa", 1),
+};
 static const RadConstraint cAttnPagedTree[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
     C_EQ("block_size", 16), C_EQ("causal", 1),
@@ -38,6 +49,12 @@ static const RadConstraint cAttnPagedTree[] = {
 static const RadConstraint cAttnPagedGq[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
     C_EQ("block_size", 16), C_GE("causal", 0), C_GE("q_len", 1),
+    C_GE("head_dim", 128), C_LE("head_dim", 256), C_DIV("head_dim", 128),
+    C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnPagedGqBs4[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
+    C_EQ("block_size", 4), C_GE("causal", 0), C_GE("q_len", 1),
     C_GE("head_dim", 128), C_LE("head_dim", 256), C_DIV("head_dim", 128),
     C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
@@ -164,6 +181,13 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnPaged), NOTUNE,
       nullptr, nullptr, v20_rad_attn_paged, v20_attn_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
+    { "v20_attn_paged_bs4", "attn_paged", "attn",
+      "v20_attn_paged at 4-token pages (a QSA attention group's)",
+      "block_size=4, causal in {0,1}, hd in {64..512}, any gqa, window >= 0",
+      "bf16 q/out, bf16 or i8 KV cache (libr4d-compatible)",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnPagedBs4), NOTUNE,
+      nullptr, nullptr, v20_rad_attn_paged, v20_attn_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+
     { "v20_attn_paged_qrow", "attn_paged_qrow", "attn",
       "wave64 FlashDecoding/FlashAttention paged attention with pitched q (hd=64..512, bf16/i8 KV)",
       "block_size=16, causal in {0,1}, hd in {64..512}, any gqa, window >= 0",
@@ -176,6 +200,13 @@ static const RadKernelInfo kKernels[] = {
       "block_size=16, hd in {128,256}, any gqa, group=128, act=sigmoid, bf16/i8 KV",
       "bf16 q/gate -> bf16 out + row-major i8 q8 + f32 scale",
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnPagedGq), NOTUNE,
+      nullptr, nullptr, v20_attn_paged_gate_had_quant, v20_attn_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+
+    { "v20_attn_paged_gate_had_quant_bs4", "attn_paged_gate_had_quant", "attn",
+      "v20_attn_paged_gate_had_quant at 4-token pages (a QSA attention group's sparse decode)",
+      "block_size=4, hd in {128,256}, any gqa, group=128, act=sigmoid, bf16/i8 KV",
+      "bf16 q/gate -> bf16 out + row-major i8 q8 + f32 scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAttnPagedGqBs4), NOTUNE,
       nullptr, nullptr, v20_attn_paged_gate_had_quant, v20_attn_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 
     { "v20_attn_paged_quant_i8", "attn_paged_quant_i8", "attn",
