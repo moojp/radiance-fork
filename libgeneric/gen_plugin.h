@@ -260,6 +260,8 @@ int gen_rad_win_finish(const RadArgs* a, RadStream s);
 int gen_rad_chan_split(const RadArgs* a, RadStream s);
 int gen_rad_interleave2(const RadArgs* a, RadStream s);
 int gen_rad_attn_dense_small_h256(const RadArgs* a, RadStream s);
+int gen_rad_attn_cross(const RadArgs* a, RadStream s);
+int gen_rad_lora_expand(const RadArgs* a, RadStream s);
 int gen_rad_iota(const RadArgs* a, RadStream s);
 int gen_rad_int_affine(const RadArgs* a, RadStream s);
 int gen_rad_sub_i32(const RadArgs* a, RadStream s);

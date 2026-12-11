@@ -27,6 +27,13 @@ static const RadConstraint cVqEncode[]       = { C_IN("dtype", "bf16 f32"), C_LE
 static const RadConstraint cAttnDenseSmallH256[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_IN("dtype", "bf16"), C_LE("max_seqlen", 32),
 };
+static const RadConstraint cAttnCrossBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("head_dim", 32), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
+};
+static const RadConstraint cLoraExpand[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32"),
+};
 static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0), C_LE("max_seqs", 64) };
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
@@ -1511,6 +1518,20 @@ ROW_DEV_NOTUNE("attn_dense_small_h256_bf16", "attn_dense", "attn",
     "max_seqlen <= 32, head_dim 256, gqa 1",
     "bf16 query / key / value / out, fp32 scores and accumulate",
     GEN_PRIO_ONLY, cAttnDenseSmallH256, gen_rad_attn_dense_small_h256),
+
+/* The two ops libv20 (gfx906), libr3d (gfx11) and libr2d (gfx1030..1036) lack for d1set; behind
+ * every chip library, so libr4d's, libhalo's and libcdna's own rows still win where they exist. */
+ROW_DEV_NOTUNE("attn_cross_bf16", "attn_cross", "attn",
+    "dense varlen attention, keys a run of their own per entry (cu_k): a workgroup a (row, KV head), 32-lane groups a query head, 32-key LDS tiles, online softmax",
+    "head_dim 32..256 (a multiple of 32), any gqa, causal or not (from each run's start)",
+    "bf16 q, k, v and out, i32 cu_seqlens and cu_k, f32 scores, softmax and accumulate",
+    GEN_PRIO_ONLY, cAttnCrossBf16, gen_rad_attn_cross),
+
+ROW_DEV_NOTUNE("lora_expand_scalar", "lora_expand", "gemm",
+    "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, j in order (libref's bytes)",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    GEN_PRIO_ONLY, cLoraExpand, gen_rad_lora_expand),
 
 ROW_DEV_NOTUNE("qsa_select_i32", "qsa_select", "attn",
     "the topk highest-scoring blocks as a page-id table, with the partial page appended last",
