@@ -628,3 +628,48 @@ TEST(the_shipped_quantisers_load) {
     CHECK(r.load_errors().empty());
     CHECK(!r.plugins().empty());
 }
+
+/* libr3d compiles libhalo's shared halo_attn_dense_bf16.hip and halo_attn_gen.hip units directly:
+ * verify every attn_dense, attn_cross, and attn_prefix_self row they implement is registered in
+ * libr3d's table (regression: EmbeddingGemma 2 needs h256 gqa2 / h512 gqa4; Hunyuan3D-2 needs
+ * attn_dense h64 and attn_cross h64). */
+TEST(libr3d_registers_shared_halo_attn_rows) {
+    const std::string path = dir_of("kernels") + "/libr3d.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) SKIP("libr3d.so not built here");
+    auto cnt_fn = (int (*)())dlsym(h, "rad_kernel_count");
+    auto at_fn  = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    REQUIRE(cnt_fn && at_fn);
+    std::map<std::string, std::string> rows;
+    const int n = cnt_fn();
+    for (int i = 0; i < n; ++i) {
+        const RadKernelInfo* ki = at_fn(i);
+        if (ki && ki->name && ki->op && ki->launch) rows[ki->name] = ki->op;
+    }
+    const std::pair<const char*, const char*> want[] = {
+        { "attn_prefix_self_h128_bf16", "attn_prefix_self" },
+        { "attn_dense_h128_bf16",       "attn_dense" },
+        { "attn_cross_h128_bf16",       "attn_cross" },
+        { "attn_cross_h64_bf16",        "attn_cross" },
+        { "attn_dense_h64_bf16",        "attn_dense" },
+        { "attn_dense_h80_bf16",        "attn_dense" },
+        { "attn_dense_h96_bf16",        "attn_dense" },
+        { "attn_dense_h256_bf16",       "attn_dense" },
+        { "attn_dense_h256_gqa2_bf16",  "attn_dense" },
+        { "attn_dense_h256_gqa4_bf16",  "attn_dense" },
+        { "attn_dense_h256_gqa8_bf16",  "attn_dense" },
+        { "attn_dense_h512_gqa2_bf16",  "attn_dense" },
+        { "attn_dense_h512_gqa4_bf16",  "attn_dense" },
+        { "attn_dense_h512_gqa8_bf16",  "attn_dense" },
+        { "attn_dense_h384_bf16",       "attn_dense" },
+        { "attn_dense_h512_bf16",       "attn_dense" },
+        { "attn_dense_h768_bf16",       "attn_dense" },
+        { "attn_dense_h1152_bf16",      "attn_dense" },
+    };
+    for (const auto& [name, op] : want) {
+        auto it = rows.find(name);
+        CHECK(it != rows.end());
+        if (it != rows.end()) CHECK_EQ(it->second, op);
+    }
+    dlclose(h);
+}

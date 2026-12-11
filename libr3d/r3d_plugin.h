@@ -132,7 +132,9 @@ int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
 /* --- r3d_qk_norm_rope.hip --- */
 int r3d_rad_qk_norm_rope  (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
+int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
+int halo_rad_attn_cross(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s);
 int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
