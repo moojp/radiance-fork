@@ -34,9 +34,12 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/raon1mini` | `raon1mini` | KRAFTON Raon-1 mini 30B-A4B sparse MoE (BF16 / MXFP8 import, DFlash2 drafter) |
 | `arch/unlimitedocr_bf16` | `unlimitedocr` | Baidu Unlimited-OCR with DeepEncoder vision tower |
 | `arch/clef`, `arch/laya` | `clef`, `laya` | Decision / SystemOne models (`/v1/systemone`, `/v1/decisions`); hs-decide-1-flash too, served by the `qwen35` plugins with `--set decision.type=hsdecide` |
+| `arch/d1set` | `d1set` | LiquidAI d1-2B (`d1_attention: set`) on the LFM3 trunk (BF16 / IQ8R): the state and up to 16 questions in one pooled pass, the full-attention layers reading d1's set mask (`attn_cross` over gathered keys); noul, choice (and `multiple`), score and number estimates on `/v1/systemone` with the release's calibration. Span reads (text / number / date without a range), boxes and media are refused by name |
 | `arch/readout_bf16`, `readout_w8a8` | `readout` | 255-code readout decision models on the Qwen3.5 / 3.8 trunk (BF16 / IQ8R, TP1 or TP2): full attention over the whole prompt, recurrent depth, one prompt a question on the pooled path (templates below) |
 
 ### Decision readout templates
+
+d1-2B: the language model as a plain `lfm3` checkpoint (`model.language_model.*` as `model.*`, `text_config` flattened), then `rad-convert <that> --arch d1set --set decision.type=d1set --set decision.d1set.calibration=<calibration.json> --set decision.d1set.specials=<the added special tokens, a JSON list> --set decision.d1set.codes=2 --set decision.d1set.numbers=1 --set decision.d1set.set_size=16` (IQ8R: add `--recipe data/recipes/lfm3-1.7b-iq8r.recipe`). The prompt strings are the release's, under the LFM Open License v1.0 (`core/server/adapters/LICENSE.lfm`).
 
 `rad-convert <release> --arch readout --set decision.type=readout` (IQ8R: add `--recipe data/recipes/qwen35-readout-iq8r.recipe --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`) reads `decision_config.json` and adds `readout.safetensors`. `decision.readout.template` picks the release's prompt and answer form (`core/server/adapters/readout_<template>.cpp`): set from GLiDE's `prompt_format` and d3's `format_id` (`d3-code-readout-v1`), else given with `--set decision.readout.template=<template>`.
 
