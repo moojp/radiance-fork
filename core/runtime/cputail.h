@@ -114,6 +114,11 @@ struct CtStats {
     uint32_t unbacked;              /* sticky: a timed-out tail job that had no host copy, so the
                                      * rows could not be recomputed. The step is unrecoverable and
                                      * the engine stops (Ctx::ct_poll). */
+    uint32_t declined;              /* sticky: a post was refused while the tail held the layer's
+                                     * experts, so the card's pass had no address for them either.
+                                     * Unrecoverable for the same reason, and counted apart because
+                                     * the cause is different: not a late tail, a mailbox that could
+                                     * not be claimed. */
     unsigned long long wait_ticks;  /* how long the last timed-out merge waited (wall clock) */
     /* HOW LONG THE MERGE WAITED, summed over every mailbox (wall clock ticks). `gwait` is the wait
      * for the TAIL card's done word -- the time by which the tail extended a layer -- `cwait` the
@@ -206,7 +211,8 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
-                                  rad::GtBox* gbox, const uint32_t* gdone, void* stream);
+                                  rad::GtBox* gbox, const uint32_t* gdone,
+                                  rad::CtStats* host_st, void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
                                    const uint16_t* plane, uint16_t* edn, int n_embd, int check,
                                    rad::CtStats* host_st, const rad::CtBox* box, float* fb,

@@ -127,8 +127,10 @@ struct MoveUnit {
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
 
-    /* A GPU tail holds this expert (TailClaim): never on this rank's card, never in its host pool. */
-    bool    tail = false;
+    /* The compute device of the ladder that holds this expert (TailClaim::rung): 0 or -1 for this
+     * rank's own card and its host pool, >= 1 for a tail card. A held expert is never on this rank's
+     * card and never in its host pool, whatever the rung. */
+    int8_t  rung = -1;
 };
 
 /* The strongest access class in a group, "read most surely", decides the group's: a group with
@@ -276,11 +278,22 @@ public:
      * file tier. */
     int64_t file_layer_max = 0;
     int64_t file_stage_vram = 0;
-    /* The tail's reserve, as the plan charged it: the units it took (`tail_experts`, all on the
-     * file tier) and the pool bytes they would have pinned (`tail_bytes`). --host-pool-mib was
-     * reduced by the latter BEFORE this plan ran, so it is also the host RAM the tail freed. */
-    int32_t tail_experts = 0;
-    int64_t tail_bytes = 0;
+    /* The reserve, as the plan charged it, PER RUNG: the units the rung took (all on the file tier)
+     * and the pool bytes they would have pinned. --host-pool-mib was reduced by their sum BEFORE
+     * this plan ran, so the sum is also the host RAM the reserve freed. Index 0 is unused: the rank
+     * card claims nothing, and the ladder's first tail is rung 1. */
+    int32_t tail_experts[kTailMaxRungs] = {0};
+    int64_t tail_bytes[kTailMaxRungs] = {0};
+    int32_t tail_experts_total() const {
+        int32_t n = 0;
+        for (int r = 0; r < kTailMaxRungs; ++r) n += tail_experts[r];
+        return n;
+    }
+    int64_t tail_bytes_total() const {
+        int64_t b = 0;
+        for (int r = 0; r < kTailMaxRungs; ++r) b += tail_bytes[r];
+        return b;
+    }
     /* Slab VRAM no weight occupies: shadow slots (the cost of dynamic placement) and the staging
      * ring (the cost of offload). Reported separately from the tier totals. */
     int64_t slab_overhead = 0;

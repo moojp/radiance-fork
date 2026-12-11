@@ -3041,6 +3041,7 @@ int Engine::plan() {
             if (s0 < 0) return s0;                 /* the same plan will refuse below, with the report */
             rad::GtReserveCfg tcfg;
             tcfg.dev         = tdev;
+            tcfg.rung        = 1;      /* the ladder's first tail rung; a second card is 2 */
             tcfg.budget_mib  = rc.gpu_tail_budget_mib;
             tcfg.reserve_mib = rc.gpu_tail_reserve_mib;
             tcfg.max_experts = rc.gpu_tail_max_experts;
@@ -3048,7 +3049,6 @@ int Engine::plan() {
             gt_reserve(probe, tcfg, &r->tail_claim, &r->tail_slab_bytes, &why);
             if (!why.empty())
                 RAD_INFO("gpu tail: rank %d takes no expert: %s", r->index, why.c_str());
-            RAD_INFO("DBG rank %d: disk_tier=%d ssd_in_cfg=%d dft=%d", r->index, (int)rank_cfg_[ri].weights_disk_tier, (int)rc.weights_disk_tier, (int)rc.gpu_tail_max_experts);
             int64_t freed = 0;
             for (const TailClaim& c : r->tail_claim) {
                 for (const MoveUnit& mu : probe.units) {
@@ -3111,10 +3111,10 @@ int Engine::plan() {
          * divergence between the reserve and the allocation an error instead of a silent zero. */
         RAD_TRY(plan_check_weights_pool(r->plan, r->pools.weights().bytes()));
         RAD_TRY(plan_check_host_pool(r->plan, r->pools.host_pinned().bytes()));
-        if (!r->tail_claim.empty() && r->plan.tail_experts != (int32_t)r->tail_claim.size())
+        if (!r->tail_claim.empty() && r->plan.tail_experts_total() != (int32_t)r->tail_claim.size())
             RAD_WARN("gpu tail: rank %d reserved %zu experts and the plan took %d of them out of "
                      "the host pool; the rest are pooled after all and the slab will not hold them",
-                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts);
+                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts_total());
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
@@ -3666,7 +3666,7 @@ int Engine::start() {
         /* A pass the mailbox serves hands the tail's experts to the tail card, and they have no
          * address here to stage them at; a wider pass, or a CHECK run (the card computes every row
          * there by definition), is all the rank card's, so they are read back then. */
-        r->fstager.set_tail_skip(r->plan.tail_experts > 0 && !cfg_.gpu_tail_check);
+        r->fstager.set_tail_skip(r->plan.tail_experts_total() > 0 && !cfg_.gpu_tail_check);
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
                      "be read from the container); each pass reads a layer's (up to %s) into one "
@@ -3795,6 +3795,7 @@ int Engine::start() {
                 o.check = cfg_.gpu_tail_check;
                 /* The plan's set, and only that set: this is what the host pool was sized net of. */
                 o.claim = &r->tail_claim;
+                o.rung = 1;
                 o.pool_lo = lo;
                 o.pool_hi = hi;
                 o.n_pools = n;

@@ -1826,6 +1826,11 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
+            {
+                const int32_t tu = r->plan.unit_of_weight[i];
+                if (tu >= 0 && (size_t)tu < r->plan.units.size())
+                    w.tail_rung = r->plan.units[(size_t)tu].rung;
+            }
             for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
             if (e) {
                 for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)

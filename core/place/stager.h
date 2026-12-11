@@ -291,7 +291,7 @@ public:
      * tail the rank card never reads it: staging it would put a disk read on the critical path of
      * every decode step -- the exact cost the tail exists to remove. A pass too wide for the
      * mailbox's tile (rows > kCtMaxRows, or more slots than a mailbox carries) is computed entirely
-     * on the card, so there the tail's experts must be staged as any other file-tier unit, and a
+     * on the card, so there the held experts must be staged as any other file-tier unit, and a
      * CHECK run is the same kind of pass: the card computes every row there by definition. */
     void set_tail_skip(bool on) { tail_skip_ = on; }
 
@@ -324,7 +324,7 @@ private:
      * a pass the mailbox serves. `tile_pass_` is that pass, decided from the batch alone. */
     bool     tail_skip_ = false;
     bool     tile_pass_ = false;
-    const std::vector<MoveUnit>* units_ = nullptr;   /* the plan's, for the tail flag */
+    const std::vector<MoveUnit>* units_ = nullptr;   /* the plan's, for the units' rung */
     int64_t  prog_k_ = 0;                            /* the model's top_k, for the mailbox's tile */
     std::vector<int32_t> tile_ux_;                  /* the units a tile pass does not read */
     const std::vector<int32_t>& pass_units(const Layer& L);

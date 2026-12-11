@@ -801,9 +801,7 @@ int Planner::assign_expert_tiered(Plan* p) {
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
-        p->unfit.clear();
-        p->tail_experts = 0;
-        p->tail_bytes = 0;
+        for (int r = 0; r < kTailMaxRungs; ++r) { p->tail_experts[r] = 0; p->tail_bytes[r] = 0; }
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
@@ -820,15 +818,17 @@ int Planner::assign_expert_tiered(Plan* p) {
              * out, and already the address the file stager reads a routed layer from when the
              * tail cannot answer. A claim the file tier cannot serve is refused here rather than
              * silently kept: the plan has already taken the RAM away. */
-            if (mu.tail) {
+            if (mu.rung > 0) {
                 if (ssd_ && mu.file_direct) {
                     mu.tier = Tier::SSD;
                     mu.site = Site::DeviceStaged;
                     mu.movable = false;
-                    mu.reason = "tail: held on another card, read from the container if it stops "
-                                "answering";
-                    ++p->tail_experts;
-                    p->tail_bytes += mu.slot_bytes;
+                    mu.reason = "a tail card of the ladder holds it; read from the container if "
+                                "that rung stops answering";
+                    if (mu.rung < kTailMaxRungs) {
+                        ++p->tail_experts[(int)mu.rung];
+                        p->tail_bytes[(int)mu.rung] += mu.slot_bytes;
+                    }
                 } else {
                     mu.tier = Tier::SSD;
                     mu.site = Site::DeviceStaged;
@@ -1359,17 +1359,21 @@ int Planner::plan(Plan* out) {
 
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
-    /* The GPU tail's claims, marked before any assignment pass consults a tier: a claimed unit is
-     * placed by the fill's own branch and by nothing else. Keyed by (layer, expert), the pair the
-     * tail speaks in, because the units are the planner's and the claims are the container's. */
+    /* The ladder's claims, marked before any assignment pass consults a tier: a claimed unit is
+     * placed by the fill's own branch and by nothing else. Keyed by (layer, expert) -- the pair the
+     * container and the cards speak in -- and VALUED BY RUNG, because which compute device holds an
+     * expert is what the unit, the weight table's permission and the mailbox's section all agree on.
+     * One claim list may name several rungs. */
     if (in_.tail && !in_.tail->empty()) {
-        std::set<std::pair<int32_t, int32_t>> claims;
-        for (const TailClaim& c : *in_.tail) claims.emplace(c.layer, c.expert);
+        std::map<std::pair<int32_t, int32_t>, int8_t> claims;
+        for (const TailClaim& c : *in_.tail)
+            claims.emplace(std::make_pair(c.layer, c.expert), c.rung);
         int32_t marked = 0;
         for (MoveUnit& mu : out->units) {
             if (mu.expert < 0) continue;
-            if (!claims.count(std::make_pair(mu.layer, mu.expert))) continue;
-            mu.tail = true;
+            auto it = claims.find(std::make_pair(mu.layer, mu.expert));
+            if (it == claims.end()) continue;
+            mu.rung = it->second;
             ++marked;
         }
         /* Every claim must find its unit: a tail that reserved RAM for an expert this plan does not
@@ -1537,9 +1541,9 @@ std::string Plan::report(const Program& prog) const {
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
-    if (tail_experts > 0)
-        s += fmt("    of which    %12s  %12d experts   (the GPU tail's; %s of host pool freed)\n",
-                 "tail", tail_experts, humanb(tail_bytes).c_str());
+    if (tail_experts_total() > 0)
+        s += fmt("    of which    %12s  %12d experts   (a tail card holds them; %s of host pool "
+                 "freed)\n", "tail", tail_experts_total(), humanb(tail_bytes_total()).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
     if (totals.bytes[(int)Tier::Mapped])
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",

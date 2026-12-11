@@ -483,6 +483,10 @@ struct GtState {
  * the user decided. */
 struct GtReserveCfg {
     int     dev = -1;               /* the tail's HIP index for this rank, or -1 */
+    /* The ladder rung this card is (gputail.h, "the reserve"): 1 for the first tail of the rank, 2
+     * for the second. The claims it hands back carry it, so the plan and the mailbox agree about
+     * which device holds what -- and the device map the post reads is written with it. */
+    int     rung = 1;
     int64_t budget_mib = 0;         /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
     int64_t reserve_mib = 1024;     /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t max_experts = 0;        /* gpu-tail-max-experts: 0 = as many as fit */
@@ -516,6 +520,10 @@ struct GtOpen {
     /* The tail's HIP index for THIS rank, already resolved from `gpu-tail:`'s comma list by the
      * engine (gt_device_of, engine_bringup.cpp). -1: this rank does not arm a tail. */
     int             device = -1;
+    /* This card's rung of the ladder, from the reserve that sized the pool net of it. It is what the
+     * slot map published to the rank card is tagged with (tail_limits.h, tail_map_encode), so the
+     * post can say which device holds an expert, not merely that some device does. */
+    int             rung = 1;
     int64_t         budget_mib = 0;     /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
     int64_t         reserve_mib = 1024; /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t         max_experts = 0;    /* gpu-tail-max-experts: 0 fills the slab */

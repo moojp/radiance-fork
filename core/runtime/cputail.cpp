@@ -31,7 +31,7 @@ extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  rad::GtBox*, const uint32_t*, void*) {
+                                  rad::GtBox*, const uint32_t*, rad::CtStats*, void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint32_t*, const uint16_t*,
@@ -1039,7 +1039,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax,
                            (gt_ && !(gt_no_mask() & 1)) ? gt_->box : nullptr,
                            (gt_ && !(gt_no_mask() & 1)) ? gt_->gdone : nullptr,
-                           (void*)cur_stream()))
+                           x.hst, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
 }
@@ -1121,6 +1121,17 @@ int Ctx::ct_poll() {
         else
             RAD_ERR("rank %d: cpu tail: another rank switched its tail off; this rank is off too for "
                     "this engine (pure GPU path, requests unaffected)", rank_);
+    }
+    /* THE REFUSED POST. The mailbox could not be claimed while the tail held experts of the layer,
+     * so the pass had no address on this card for them at all: ct_post_k dropped their runs and
+     * flagged the mailbox. Nothing can serve those rows -- the pool was sized net of them -- so the
+     * step is short by real work, not slow by a little. The engine stops, with the layer named. */
+    if (__atomic_load_n(&x.hst->declined, __ATOMIC_ACQUIRE)) {
+        RAD_ERR("rank %d: gpu tail: the post was refused at layer %d (a mailbox was still in flight, "
+                "or an arm is off) and that layer's experts live on the tail card alone, so its rows "
+                "have no address on this one. This run cannot continue: the engine stops here.",
+                rank_, x.hst->err_layer);
+        return RAD_E_STATE;
     }
     /* THE UNRECOVERABLE ONE. A merge that timed out with a tail expert the host pool no longer holds
      * could not recompute it -- the pool was sized net of the tail, so that expert's bytes exist on

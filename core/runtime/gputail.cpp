@@ -1370,7 +1370,7 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
         const int64_t slot = c.slot + 4096;      /* the tail's own layout, padded */
         if (spend + slot > budget) continue;
         spend += slot;
-        claims->push_back(TailClaim{ c.layer, c.expert });
+        claims->push_back(TailClaim{ c.layer, c.expert, (int8_t)cfg.rung });
     }
     if (claims->empty()) {
         if (why) *why = fmt("%s of free VRAM holds no expert of %s", humanb(budget).c_str(),
@@ -2430,9 +2430,25 @@ void Ctx::gt_open(const GtOpen& o) {
             return;
         }
     }
+    /* A CLAIMED EXPERT THE SLAB CANNOT HOLD HAS NO HOME AT ALL. The plan took its bytes out of the
+     * host pool before that pool was allocated (gt_reserve, engine_bringup.cpp), so there is no
+     * copy to fall back on: an expert dropped here would be read from the container on every pass
+     * that routes it, at drive speed, for the life of the process. That is not a degradation to
+     * absorb quietly -- it is the plan's promise broken -- so the tail refuses to arm and the
+     * bring-up stops with the reason (engine_bringup.cpp turns this into an error). */
+    if (dropped > 0 || too_big > 0) {
+        RAD_ERR("rank %d: gpu tail: the plan reserved %lld experts for card %d, and %lld of them "
+                "cannot be mirrored (last reason: %s; %lld more did not fit the slab). Their bytes "
+                "are not in the host pool any more, so leaving them unmirrored would read them from "
+                "the container on every pass. Raise gpu-tail-budget-mib, lower gpu-tail-max-experts, "
+                "or clear gpu-tail to run without the tail",
+                rank_, (long long)o.claim->size(), dev, (long long)dropped, drop_why,
+                (long long)too_big);
+        return;
+    }
     if (mirrored == 0) {
-        RAD_WARN("rank %d: gpu tail off: none of the host pool's routed experts could be mirrored "
-                 "(%lld dropped: %s)", rank_, (long long)dropped, drop_why);
+        RAD_WARN("rank %d: gpu tail off: none of the plan's claimed experts could be mirrored",
+                 rank_);
         return;
     }
     if (rad_stream_sync(x->stream) < 0) {
@@ -2521,8 +2537,13 @@ void Ctx::gt_open(const GtOpen& o) {
         for (int l = 0; l < kCtMaxLayers; ++l) {
             const GtLayer& L = x->layers[(size_t)l];
             if (!L.bound) continue;
+            /* RUNG-TAGGED, not a bare slot: the map is the ladder's, and `>= 0` (which the post
+             * reads today) still means "a device of the ladder holds it". The tag is what lets a
+             * second tail card, or a merge that has to ask a particular device for its rows, tell
+             * which one it is (tail_limits.h, tail_map_encode / tail_map_rung). */
             for (size_t e = 0; e < L.slot.size(); ++e)
-                if (L.slot[e] >= 0) m[(size_t)l * kCtMaxNe + e] = L.slot[e];
+                if (L.slot[e] >= 0)
+                    m[(size_t)l * kCtMaxNe + e] = tail_map_encode(o.rung, L.slot[e]);
         }
         const uint64_t mp = (uint64_t)(uintptr_t)rad_dev_alloc((int64_t)n * 4, RAD_MEM_DEVICE);
         if (mp && rad_memcpy_async((void*)(uintptr_t)mp, m.data(), (int64_t)n * 4, stream_) >= 0 &&

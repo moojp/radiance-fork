@@ -151,6 +151,12 @@ static_assert(kCtFbEmbd <= kCtMaxEmbd && kCtFbFf <= kCtMaxFf,
  * may include the other. */
 struct TailClaim {
     int32_t layer = -1, expert = -1;
+    /* WHICH COMPUTE DEVICE holds it: a rung of the ladder (tail_limits.h, kTailMapBase), 0 for the
+     * rank card -- which never claims -- so a real claim is >= 1. A model may arm more than one tail
+     * card; the claim, the plan's counters, the weight tables' permission and the mailbox's sections
+     * are all keyed by this one number, so a second card is a second rung rather than a second
+     * special case. */
+    int8_t rung = -1;
 };
 
 constexpr int     kTailMaxRungs     = 8;

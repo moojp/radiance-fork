@@ -46,7 +46,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
-    const uint32_t* gdone) {
+    const uint32_t* gdone, rad::CtStats* host_st) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
     __shared__ int s_ok, s_skip;
@@ -54,6 +54,11 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     /* Skip offloading if either tail is dead, or if a prior timed-out mailbox is still in flight on
      * either arm's producer; never overwrite `box` until both done words are observed with acquire
      * at the current sequence. */
+    /* The tail's slot map, from the rank card's copy: -1 for an expert the tail does not hold. Read
+     * before the claim, because a refused claim has to look at it (see the declined branch). */
+    const int32_t* gmap = (gbox && gbox->slot_dev)
+                              ? (const int32_t*)(uintptr_t)gbox->slot_dev
+                              : nullptr;
     if (tid == 0) {
         ctl->layer = layer;
         const int skip = !rad::ct_ctl_try_claim_box(ctl, done, gdone);
@@ -61,13 +66,45 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         if (skip) { ctl->n_list = 0; ctl->n_glist = 0; }
     }
     __syncthreads();
-    if (s_skip) return;
+    if (s_skip) {
+        /* A REFUSED POST ON A LAYER THE TAIL HOLDS IS FATAL, NOT FREE. It used to be free: every
+         * expert had an address on the rank card, so a refused mailbox meant "the card computes this
+         * pass itself" -- slower, correct. It is NOT free once the host pool is netted for the
+         * tail's experts: their bytes are in the slab and nowhere else, the table's entry for them
+         * is null by construction (issue.cpp, table_refresh), and a GEMM that ran their runs would
+         * read that null.
+         *
+         * So their runs are dropped here, which makes the pass harmless, and the step is declared
+         * unrecoverable: the host stops the engine with the layer named (Ctx::ct_poll). The
+         * alternative, computing those rows from a weight that is not there, is a wrong answer --
+         * and a wrong answer is worse than a stop, which is the whole contract of this tail. */
+        if (!gmap) return;
+        int c0 = 0, cnt = 0, mine = 0;
+        if (tid < ne) {
+            c0   = eoff[tid];
+            cnt  = eoff[tid + 1] - c0;
+            mine = cnt > 0 && gmap[(size_t)layer * rad::kCtMaxNe + tid] >= 0;
+        }
+        int n_mine = 0;
+        ct_scan(mine, s_w, &n_mine);
+        if (n_mine == 0) return;    /* nothing the tail holds had a row: the card's pass is whole */
+        for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
+        int vt = 0;
+        const int pre = ct_scan(mine ? 0 : cnt, s_w, &vt);
+        if (tid < ne) eoff[tid] = pre;
+        if (tid == 0) eoff[ne] = vt;
+        if (cnt > 0 && !mine)
+            for (int i = 0; i < cnt; ++i) sorted[pre + i] = s_sorted[c0 + i];
+        if (tid == 0) {
+            __hip_atomic_store(&host_st->err_layer, layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&host_st->declined, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        return;
+    }
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
-    /* The tail's slot map, from the rank card's copy: -1 for an expert the tail does not hold. */
-    const int32_t* gmap = (gbox && gbox->slot_dev)
-                              ? (const int32_t*)(uintptr_t)gbox->slot_dev
-                              : nullptr;
     int c0 = 0, cnt = 0, host = 0, gts = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {
@@ -540,13 +577,13 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
                                   int wq0, int wq1, int wmax, rad::GtBox* gbox,
-                                  const uint32_t* gdone, void* stream) {
+                                  const uint32_t* gdone, rad::CtStats* host_st, void* stream) {
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax, gbox, gdone);
+                       layer, wq0, wq1, wmax, gbox, gdone, host_st);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
