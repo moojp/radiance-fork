@@ -795,6 +795,9 @@ void Ctx::ct_close() {
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
     ct_stop_workers(x);
+    if (x.post_calls != x.post_launched && gt_)
+        RAD_INFO("rank %d: gpu tail: the host post ran %llu time(s) this run and launched the card's "
+                 "mailbox %llu time(s)", x.rank, x.post_calls, x.post_launched);
     if (x.n_layers) {
         const double rel = x.hst->sum_r2 > 0 ? std::sqrt(x.hst->sum_d2 / x.hst->sum_r2) : 0;
         RAD_INFO("rank %d: cpu tail: %llu layers, %.2f experts a layer, %.1f us a layer, merge "
@@ -965,6 +968,7 @@ int gt_no_mask() {
 
 
 int Ctx::ct_post(const RadCpuTail* d) {
+    if (ct_) ++ct_->post_calls;
     /* THE HOST SKIP: a pass that NEITHER arm can serve must not launch the pair at all.
      *
      * Measured on this rig: with the machinery armed and both arms claiming nothing
@@ -984,7 +988,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
     if (x.cap <= 0 && !(gt_ && d->layer >= 0 && d->layer < kCtMaxLayers &&
                         gt_->layers[(size_t)d->layer].bound)) {
         if (gt_) ++gt_->st.host_skip;
-        return 0;
+        return 0;   /* the host skip */
     }
     if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
         d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
@@ -1041,6 +1045,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (gt_ && !(gt_no_mask() & 1)) ? gt_->gdone : nullptr,
                            x.hst, (void*)cur_stream()))
         return RAD_E_DEVICE;
+    ++x.post_launched;
     return 1;
 }
 

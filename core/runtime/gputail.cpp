@@ -697,7 +697,20 @@ GtOut gt_dispatch(GtState& x) {
     /* The activation scale groups: the gate_up reads one a `a_group` of K, the gated quantiser
      * writes one a `qgroup` of the expert width. They are two independent declarations (review
      * finding 11: conjoining them refused a form the engine serves), so each launch checks its own. */
-    const int64_t ag = b.a_group;
+    const int64_t ag = L.a_group;   /* the OP's declared group, never the per-pass mailbox value */
+    /* THE MAILBOX'S GROUP AND THE OP'S MUST BE THE SAME NUMBER. The post lays the activation scales
+     * out with the mailbox's (`ct_post`: box->a_group = n_embd / n_as, from RadCpuTail::a_group),
+     * and this card gathers and reads them with the op's. If they differ, every row but the first
+     * reads another row's scales -- which dequantise finite but wrong, or to inf if the stride
+     * reaches past what the post copied. One line a run, because it is a contract between two
+     * halves that never meet: the block fills RadCpuTail, the kernel reads this. */
+    if (b.a_group != ag && !x.warned_ag) {
+        x.warned_ag = true;
+        RAD_WARN("rank %d: gpu tail: the mailbox's activation group is %lld and this layer's op "
+                 "declares %lld, so the scale copy and the kernel disagree about the layout; the "
+                 "tail's rows past the first read the wrong scales", x.rank, (long long)b.a_group,
+                 (long long)ag);
+    }
     if (ag <= 0 || L.qgroup <= 0 || n_embd % ag || wmax % L.qgroup)
         return gt_fail(RAD_E_SHAPE, "a scale group does not divide its axis");
     const int64_t nas = n_embd / ag, nqs = wmax / L.qgroup;
@@ -829,7 +842,7 @@ GtOut gt_dispatch(GtState& x) {
         gg.set_i("N_odd", L.gu_N1);
         gg.set_i("K_odd", L.n_embd);
         gg.set_i("parts", L.parts);
-        gg.set_i("a_group", b.a_group);
+        gg.set_i("a_group", L.a_group);
         if (gt_kern(x, "moe_gemm_q", gg, &fgu, &k_gu) < 0)
             return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the gate_up at the compact expert count");
         Geometry gd;
@@ -1863,6 +1876,7 @@ void Ctx::gt_open(const GtOpen& o) {
             L.wmax = std::max(g.wq0, g.wq1);
             L.top_k = g.top_k;
             L.qgroup = q_group;              /* the down input's group: the quantiser's own */
+            L.a_group = g.a_group;           /* the gate_up's, as the row declares it */
             L.tab_n0 = (g.n_reg + 1) / 2;
             L.tab_n1 = g.n_reg / 2;
             L.gu_N0 = g.N0; L.gu_N1 = g.N1;
@@ -2479,52 +2493,95 @@ void Ctx::gt_open(const GtOpen& o) {
             slot_of(g, off4);
             const uint64_t dst = L.base + (uint64_t)((int64_t)L.slot[(size_t)v_expert] * L.stride) +
                                  (uint64_t)off4[0];
-            const void* srch = nullptr;
-            int64_t srcl = 0;
-            const char* vsrc = "no source";
+            /* EVERY PART, not just the codes. A slot holds four regions an expert (gate_up codes,
+             * gate_up scales, down codes, down scales) and a wrong SCALE region is the silent kind
+             * of wrong: int8 codes read back as bf16 scales dequantise to inf, which reaches the
+             * plane as NaN and turns every later token into 0. So each part is identified the way
+             * the fill identifies it -- dtype and declared shape against the region -- read back
+             * through the card and compared with the same source the fill copied from. */
+            const uint32_t kDt[4] = { (uint32_t)RAD_I8, (uint32_t)RAD_BF16, (uint32_t)RAD_I8,
+                                      (uint32_t)RAD_BF16 };
+            const char* part_name[4] = { "gate_up codes", "gate_up scales", "down codes",
+                                         "down scales" };
+            /* The gate_up rows are 2 * fc, and the scales' row count names them: classify by shape,
+             * because four int8 weights of two shapes are otherwise ambiguous. */
+            int64_t gu_rows = 0;
             for (rad_weight w : u.weights) {
                 if (!w || (size_t)w >= program_->weights.size()) continue;
                 const WeightInfo& wi = program_->weights[(size_t)w];
-                if (!wi.layout_tag.empty() || wi.decl.dtype != (uint32_t)RAD_I8 || wi.decl.rank != 2)
-                    continue;
-                if (wi.decl.shape[1] != g.n_embd) continue;
-                srcl = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-                /* THE SAME SOURCE RESOLUTION THE FILL USED, or this would compare the slot against
-                 * bytes it was never copied from: the pool's own when the weight's address lies in
-                 * it, and the container's plane when the plan took this expert out of the pool for
-                 * the tail and no pool copy is left. Which one it was is logged, because a verify
-                 * against a different source than the fill is not a verify. */
-                const void* pw = resolve_weight(w);
-                if (pw && gt_in_pool((uint64_t)(uintptr_t)pw, lo, hi, n_pool)) {
-                    srch = pw;
-                    vsrc = "the host pool";
-                } else {
-                    const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
-                    std::string vwy;
-                    if (o.file && wi.n_sel == 1 &&
-                        gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &vwy) && plane[0]) {
-                        srch = plane[0];
-                        vsrc = "the container";
+                if (!wi.layout_tag.empty() || wi.decl.rank != 2) continue;
+                if (wi.decl.dtype == (uint32_t)RAD_I8 && wi.decl.shape[1] == g.n_embd) {
+                    gu_rows = wi.decl.shape[0];
+                    break;
+                }
+            }
+            int n_parts_ok = 0;
+            for (int k = 0; k < 4; ++k) {
+                rad_weight pw_w = 0;
+                for (rad_weight w : u.weights) {
+                    if (!w || (size_t)w >= program_->weights.size()) continue;
+                    const WeightInfo& wi = program_->weights[(size_t)w];
+                    if (!wi.layout_tag.empty() || wi.decl.rank != 2) continue;
+                    if (wi.decl.dtype != kDt[k]) continue;
+                    if (k == 0 && !(wi.decl.shape[1] == g.n_embd)) continue;
+                    if (k == 1 && !(gu_rows > 0 && wi.decl.shape[0] == gu_rows)) continue;
+                    if (k == 2 && !(wi.decl.shape[0] == g.n_embd && wi.decl.shape[1] ==
+                                    ((v_expert & 1) ? g.wq1 : g.wq0))) continue;
+                    if (k == 3 && !(wi.decl.shape[0] == g.n_embd)) continue;
+                    pw_w = w;
+                    break;
+                }
+                const char* vsrc = nullptr;
+                const void* srch = nullptr;
+                int64_t srcl = 0;
+                if (pw_w) {
+                    const WeightInfo& wi = program_->weights[(size_t)pw_w];
+                    srcl = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+                    const void* pw = resolve_weight(pw_w);
+                    if (pw && gt_in_pool((uint64_t)(uintptr_t)pw, lo, hi, n_pool)) {
+                        srch = pw;
+                        vsrc = "the host pool";
+                    } else {
+                        const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
+                        std::string vwy;
+                        if (o.file && wi.n_sel == 1 &&
+                            gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &vwy) && plane[0]) {
+                            srch = plane[0];
+                            vsrc = "the container";
+                        }
                     }
                 }
-                break;
-            }
-            const int64_t n = std::min<int64_t>(srcl, 4096);
-            if (srch && n > 0) {
+                if (!srch || srcl <= 0) {
+                    RAD_WARN("rank %d: gpu tail: the slab's %s of layer %d expert %lld has no "
+                             "source to verify against", rank_, part_name[k], v_layer,
+                             (long long)v_expert);
+                    return;
+                }
+                const int64_t n = std::min<int64_t>(srcl, 4096);
+                const uint64_t dst = L.base +
+                                     (uint64_t)((int64_t)L.slot[(size_t)v_expert] * L.stride) +
+                                     (uint64_t)off4[k];
                 int8_t* back = (int8_t*)x->stage;
-                if (rad_memcpy_async(back, (void*)(uintptr_t)dst, n, x->stream) == 0 &&
-                    rad_stream_sync(x->stream) == 0) {
-                    if (std::memcmp(back, srch, (size_t)n) != 0) {
-                        RAD_WARN("rank %d: gpu tail off: the slab copy of expert %lld of layer %d "
-                                 "does not match %s's own bytes", rank_, (long long)v_expert,
-                                 v_layer, vsrc);
-                        return;
-                    }
-                    RAD_INFO("rank %d: gpu tail: slab verified against %s (layer %d expert %lld, "
-                             "%s read back through card %d)", rank_, vsrc, v_layer,
-                             (long long)v_expert, humanb(n).c_str(), dev);
+                if (rad_memcpy_async(back, (void*)(uintptr_t)dst, n, x->stream) != 0 ||
+                    rad_stream_sync(x->stream) != 0) {
+                    RAD_WARN("rank %d: gpu tail: could not read the slab's %s back", rank_,
+                             part_name[k]);
+                    return;
                 }
+                if (std::memcmp(back, srch, (size_t)n) != 0) {
+                    RAD_WARN("rank %d: gpu tail off: the slab's %s of expert %lld of layer %d does "
+                             "not match %s's own bytes (slot %lld, %s); a scale region read from "
+                             "the wrong source dequantises to inf", rank_, part_name[k],
+                             (long long)v_expert, v_layer, vsrc,
+                             (long long)L.slot[(size_t)v_expert], humanb(n).c_str());
+                    return;
+                }
+                ++n_parts_ok;
+                if (k == 3 || k == 0) (void)vsrc;
             }
+            RAD_INFO("rank %d: gpu tail: slab verified against its sources (layer %d expert %lld, "
+                     "%d of 4 parts, %s a part, read back through card %d)", rank_, v_layer,
+                     (long long)v_expert, n_parts_ok, humanb(4096).c_str(), dev);
         }
     }
 

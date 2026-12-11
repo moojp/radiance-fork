@@ -1779,6 +1779,7 @@ int Engine::load_weights() {
             return false;
         };
 
+        int64_t n_tail_dummy = 0;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of > 0) continue;
@@ -1960,8 +1961,28 @@ int Engine::load_weights() {
 
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             if (!slot || !slot->ptr) {
-                /* A file-tier unit has no address until the mover stages it (spec §5.4). */
-                if (w.tier == Tier::SSD) continue;
+                /* A file-tier unit has no address until the mover stages it (spec §5.4). A GPU
+                 * tail's expert never will: its bytes are in that card's slab, so this rank has
+                 * no address of its own for it EVER -- but the entry may not be null either, since
+                 * the ranked GEMM forms the pointer before it knows which blocks have a run. It
+                 * names the mover's zero region, and the mailbox is what keeps any row from
+                 * reading through it (cputail.hip, ct_post_k). */
+                if (w.tier == Tier::SSD) {
+                    if (w.tail_rung >= 0) {
+                        if (++n_tail_dummy == 1)
+                            RAD_INFO("rank %d: gpu tail: the weights a compute device of the ladder "
+                                     "holds name the mover's zero region in this rank's table (first: "
+                                     "'%s', rung %d)", r->index, w.name.c_str(), (int)w.tail_rung);
+                        w.ptr = r->mover.zero_region();
+                        if (!w.ptr) {
+                            RAD_ERR("rank %d: '%s' is held by a GPU tail and the mover has no zero "
+                                    "region for its table entry, which may not be null", r->index,
+                                    w.name.c_str());
+                            return RAD_E_NOMEM;
+                        }
+                    }
+                    continue;
+                }
                 RAD_ERR("rank %d: '%s' has no address after mover init", r->index, w.name.c_str());
                 return RAD_E_STATE;
             }

@@ -747,11 +747,18 @@ public:
      * dynamic placement can never hand them out to another unit, then copies a dense
      * Site::DeviceStaged unit from HostPinned, HostPageable, or Tier::SSD into the reserved ring
      * slot (`slab_slot` modulo `layer_stage_slots.size()`) behind `after`, records `done`, and
-     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev, pageable_,
-     * or null for SSD) without Move::Kind::Release quarantine polling. */
+     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev,
+     * pageable_, or the zero region for SSD) without Move::Kind::Release quarantine polling. */
     int   reserve_layer_stage(int32_t klass);
     int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
     void  republish(int32_t unit);
+
+    /* THE ZERO REGION: what a table entry names when its unit has no address here. Never null,
+     * because the grouped GEMM forms a class's weight pointer before it knows which blocks have a
+     * run -- a null entry is a fault on the first pass that hands the expert no rows (measured: a
+     * GPU memory fault at address 0, on a 9-row pass whose netted expert had none). Every dummy is
+     * this one region, and every read through it lands in zeros this engine owns. */
+    char* zero_region() const { return zero_region_; }
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }

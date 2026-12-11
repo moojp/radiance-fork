@@ -290,6 +290,13 @@ struct GtLayer {
     int64_t tab_n0 = 0, tab_n1 = 0; /* entries a class's tables hold: ceil/floor(n_reg / 2) */
     int64_t top_k  = 0;
     int64_t qgroup = 128;           /* the down input's scale group: the quantiser's own */
+    /* The gate_up's input scale group, as the OP DECLARES it (GtGeom::a_group, read from the
+     * registry row's base geometry). It is not the mailbox's `a_group`, which is a per-pass value
+     * taken from the block, and it is not `qgroup`: the two are independent declarations. The
+     * compact-expert geometry is CACHED by count, so a kernel resolved from a per-pass value would
+     * keep the first pass's group for the rest of the run -- measured as a group of 1, which made
+     * the kernel read 2048 scales a row out of a 16-float row and dequantise to inf. */
+    int64_t a_group = 128;
     int64_t base   = 0;             /* this layer's first slot, as the tail card addresses it */
     int64_t stride = 0;             /* bytes a slot takes here (>= both classes' footprint) */
     /* The two projections' declared geometry, kept so each launch's operands are built from the
@@ -457,6 +464,7 @@ struct GtState {
     std::thread thr;
     bool        started = false;
     bool        stop = false;
+    bool        warned_ag = false;   /* the mailbox's scale group disagreed with the op's, once */
     uint32_t    last_seq = 0;
     uint64_t    last_log_ns = 0;
     uint32_t    fails_in_row = 0;    /* consecutive mailboxes that published nothing */

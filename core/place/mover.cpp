@@ -578,6 +578,12 @@ void* Mover::unit_base(int32_t unit) const {
 void Mover::republish(int32_t unit) {
     const MoveUnit& mu = plan_->units[(size_t)unit];
     char* base = (char*)unit_base(unit);
+    /* A UNIT A COMPUTE DEVICE OF THE LADDER HOLDS HAS NO ADDRESS ON THIS CARD, and "no address"
+     * is not "nothing to read": the ranked GEMM forms a class's weight pointer before it knows
+     * which blocks have a run, so a null entry faults on the first pass that hands that expert no
+     * rows at all. They name the zero region instead -- the language the file tier's skipped units
+     * already speak, for exactly this reason. */
+    if (!base && mu.rung >= 0) base = zero_region_;
     for (size_t i = 0; i < mu.weights.size(); ++i)
         res_.publish(mu.weights[i], base ? base + mu.offset[i] : nullptr);
 }
