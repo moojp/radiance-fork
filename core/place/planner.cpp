@@ -161,6 +161,21 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
     return RAD_E_STATE;
 }
 
+/* The host-pool counterpart of plan_check_weights_pool. A plan whose host tier exceeds the pinned
+ * pool it was allocated against reads past the end of that pool on the first pass; a plan that uses
+ * less is normal (a re-split rank whose weights all fit its card keeps its pool empty). */
+int plan_check_host_pool(const Plan& p, int64_t pinned_bytes) {
+    const int64_t want = p.totals.bytes[(int)Tier::HostPinned] +
+                         p.totals.bytes[(int)Tier::HostPageable];
+    if (want <= pinned_bytes) return RAD_OK;
+    RAD_ERR("placement: rank %d planned %s of weights into the host tier and its pinned host pool "
+            "holds %s: the planner and the allocation were given different --host-pool-mib "
+            "(the %s the GPU tail reserved is the usual cause)",
+            p.rank, humanb(want).c_str(), humanb(pinned_bytes).c_str(),
+            humanb(want - pinned_bytes).c_str());
+    return RAD_E_STATE;
+}
+
 /* ------------------------------------------------------------------ site availability */
 /* A site is available for an op only if every band resolved a kernel in its domain (spec §5.1),
  * read from Band::dom rather than a flag. Every band, not just the one that runs: the same op
@@ -786,13 +801,48 @@ int Planner::assign_expert_tiered(Plan* p) {
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
+        p->unfit.clear();
+        p->tail_experts = 0;
+        p->tail_bytes = 0;
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
         const bool copyless = in_.config && in_.config->copyless_residents;
+        int32_t rank = 0;
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+            mu.rank = rank++;
+            /* THE TAIL'S EXPERT. It is held, computed and read on another card, so this rank must
+             * not keep a copy: not a slab slot (the two would disagree about who computes the
+             * rows), and not a host-pool slot (that copy is the RAM the tail exists to free). What
+             * is left is the container -- the tier the fill would reach anyway once the pool ran
+             * out, and already the address the file stager reads a routed layer from when the
+             * tail cannot answer. A claim the file tier cannot serve is refused here rather than
+             * silently kept: the plan has already taken the RAM away. */
+            if (mu.tail) {
+                if (ssd_ && mu.file_direct) {
+                    mu.tier = Tier::SSD;
+                    mu.site = Site::DeviceStaged;
+                    mu.movable = false;
+                    mu.reason = "tail: held on another card, read from the container if it stops "
+                                "answering";
+                    ++p->tail_experts;
+                    p->tail_bytes += mu.slot_bytes;
+                } else {
+                    mu.tier = Tier::SSD;
+                    mu.site = Site::DeviceStaged;
+                    mu.movable = false;
+                    mu.reason = "fits in no tier";
+                    note_unfit(p, mu, ssd_
+                        ? "the GPU tail holds it, and its stored form is not the container's in a "
+                          "way a file read cannot make, so nothing can serve it once the tail has it"
+                        : "the GPU tail holds it and no --weights-disk-tier was given: the pool "
+                          "would have to keep a copy, which is the RAM the tail frees");
+                    rc = RAD_E_NOMEM;
+                }
+                continue;
+            }
             /* Copyless-resident model (--copyless-residents): a resident's host copy is
              * best-effort-funded. The pool is this model's second tier - cold units live there,
              * and an eviction there is a blocking file read inside a dispatch - so a copy that
@@ -1309,6 +1359,25 @@ int Planner::plan(Plan* out) {
 
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
+    /* The GPU tail's claims, marked before any assignment pass consults a tier: a claimed unit is
+     * placed by the fill's own branch and by nothing else. Keyed by (layer, expert), the pair the
+     * tail speaks in, because the units are the planner's and the claims are the container's. */
+    if (in_.tail && !in_.tail->empty()) {
+        std::set<std::pair<int32_t, int32_t>> claims;
+        for (const TailClaim& c : *in_.tail) claims.emplace(c.layer, c.expert);
+        int32_t marked = 0;
+        for (MoveUnit& mu : out->units) {
+            if (mu.expert < 0) continue;
+            if (!claims.count(std::make_pair(mu.layer, mu.expert))) continue;
+            mu.tail = true;
+            ++marked;
+        }
+        /* Every claim must find its unit: a tail that reserved RAM for an expert this plan does not
+         * have would free room nothing uses, and the next plan would hand it to somebody else. */
+        if (marked != (int32_t)claims.size())
+            RAD_WARN("placement: rank %d marked %d of the GPU tail's %zu claimed experts; the rest "
+                     "are not units of this rank's plan", in_.rank, marked, claims.size());
+    }
     /* Before build_classes and assign: mapped units get no class and no budget. */
     const int mrc = pin_mapped(prog, out);
     build_classes(out);
@@ -1468,6 +1537,9 @@ std::string Plan::report(const Program& prog) const {
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
+    if (tail_experts > 0)
+        s += fmt("    of which    %12s  %12d experts   (the GPU tail's; %s of host pool freed)\n",
+                 "tail", tail_experts, humanb(tail_bytes).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
     if (totals.bytes[(int)Tier::Mapped])
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",

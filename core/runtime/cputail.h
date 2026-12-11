@@ -46,6 +46,11 @@
 #pragma once
 #include <cstdint>
 
+/* The protocol's bounds (kCtMax*, kCtFb*): one home, shared with every other rung of the ladder
+ * (core/runtime/tail_limits.h). They used to be duplicated here, which made any unit that included
+ * both this header and tail_rung.h fail to compile. */
+#include "tail_limits.h"
+
 namespace rad {
 
 /* The GPU arm's mailbox and its check accumulator (gputail.h): the CPU tail owns the mailbox and the
@@ -56,19 +61,6 @@ namespace rad {
 
 struct GtBox;
 struct GtCheck;
-
-constexpr int kCtMaxRows  = 16;      /* tokens a pass */
-constexpr int kCtMaxSlots = 256;     /* rows * top_k */
-constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
-constexpr int kCtMaxJobs  = 128;
-constexpr int kCtMaxEmbd  = 4096;
-constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
-constexpr int kCtMaxPools = 4;
-constexpr int kCtMaxLayers = 128;
-/* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
- * layers within it, so a timeout always has the fallback. */
-constexpr int kCtFbEmbd = 2560;
-constexpr int kCtFbFf   = 384;
 
 /* What ct_open takes from the engine, beyond the pools. The mailbox, the pinned plane and the merge
  * are opened for the GPU tail too, so "the mailbox exists" is not the same decision as "the CPU arm
@@ -82,13 +74,21 @@ struct CtOpen {
     bool check   = false;
 };
 
+/* `kind`'s values. 2 is a tail expert whose bytes the pool no longer holds: the tail is the only
+ * copy, so nothing but the tail can serve it, and a late one cannot be recomputed (ct_merge_k). */
+constexpr int32_t kCtJobCpu = 0;
+constexpr int32_t kCtJobTail = 1;
+constexpr int32_t kCtJobTailOnly = 2;
+
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
-    int32_t  kind;                  /* 0 = the CPU arm computes it, 1 = the tail card does. Either
-                                     * way the merge's on-card fallback recomputes it from these
-                                     * host addresses, so a late either-arm still yields the right
-                                     * rows. */
+    int32_t  kind;                  /* 0 = the CPU arm computes it, 1 = the tail card does and its
+                                     * four host addresses are live (the merge's on-card fallback
+                                     * recomputes it from them, so a late arm still yields the right
+                                     * rows), 2 = the tail card does and there are NO host addresses
+                                     * (kCtJobTailOnly): the pool was netted away for this expert, so
+                                     * a late tail has nothing to recompute from -- see ct_merge_k. */
     int32_t  pad2[1];
 };
 /* The mailbox, pinned host memory; ct_post writes everything, then `seq`. */
@@ -111,7 +111,9 @@ struct CtStats {
     uint32_t dead;                  /* sticky: too many timeouts, the tail is off */
     int32_t  err_layer;             /* the layer the last timeout was at */
     uint32_t fallback_jobs;         /* the jobs the card recomputed at the last timeout */
-    uint32_t pad;
+    uint32_t unbacked;              /* sticky: a timed-out tail job that had no host copy, so the
+                                     * rows could not be recomputed. The step is unrecoverable and
+                                     * the engine stops (Ctx::ct_poll). */
     unsigned long long wait_ticks;  /* how long the last timed-out merge waited (wall clock) */
     /* HOW LONG THE MERGE WAITED, summed over every mailbox (wall clock ticks). `gwait` is the wait
      * for the TAIL card's done word -- the time by which the tail extended a layer -- `cwait` the

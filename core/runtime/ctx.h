@@ -368,6 +368,7 @@ public:
     void ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o);
     void ct_close();
     bool ct_on() const { return ct_ != nullptr; }
+    bool gt_on() const { return gt_ != nullptr; }
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */
@@ -375,8 +376,11 @@ public:
     /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
     void ct_idle();
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
-     * recomputed its experts) and an ERR when the tail switched itself off. */
-    void ct_poll();
+     * recomputed its experts) and an ERR when the tail switched itself off. Returns RAD_E_STATE when
+     * the step is unrecoverable -- a timed-out tail expert the pool holds no copy of, which is the
+     * gpu tail's contract: an error there stops the engine rather than serving a row nobody
+     * computed. */
+    int  ct_poll();
     /* The GPU tail (gputail.h): host-pool experts held and computed on a second card, at decode.
      * gt_open at bringup from the model's gpu-tail: keys (GtOpen), after ct_open (it shares the CPU
      * arm's mailbox, its pinned plane and its merge). gt_close frees its slab, its stream and its

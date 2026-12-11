@@ -467,6 +467,34 @@ struct GtState {
     ~GtState();
 };
 
+/* ---- the reserve: what the tail takes, decided before the host pool is allocated ---------------
+ *
+ * THE WHOLE MEMORY TRADE IS THIS ONE DECISION. A tail that mirrors experts OUT of the pinned host
+ * pool frees no RAM: the pool holds those bytes for the process's life. So the tail's set is
+ * resolved BEFORE `--host-pool-mib` becomes an allocation (Engine::plan, core/engine_bringup.cpp),
+ * the units it takes are marked `MoveUnit::tail`, the planner keeps them off this rank's card and
+ * out of its pool (place/planner.cpp), and the pool is asked for exactly the bytes it will not
+ * hold. gt_open then mirrors THAT set -- never a set of its own -- so the plan's promise and the
+ * slab's contents cannot drift.
+ *
+ * Nothing here is measured at run time and nothing is adaptive: the capacity is the user's
+ * `gpu-tail-budget-mib` (minus `gpu-tail-reserve-mib`, which is what stays with Xorg on a card that
+ * also drives a desktop), and the ranking is the plan's own expert profile. The engine follows what
+ * the user decided. */
+struct GtReserveCfg {
+    int     dev = -1;               /* the tail's HIP index for this rank, or -1 */
+    int64_t budget_mib = 0;         /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
+    int64_t reserve_mib = 1024;     /* gpu-tail-reserve-mib: left on the card for everything else */
+    int64_t max_experts = 0;        /* gpu-tail-max-experts: 0 = as many as fit */
+};
+
+/* Which experts the tail takes, from the plan's units and the card's free VRAM. Allocation-free and
+ * free of any device state but that one reading; `claims` comes back ranked (hottest first) and
+ * `slab_bytes` is the VRAM they will cost, guard slot included. An empty `claims` with a `why` is the
+ * tail having nothing to take on this rank -- not an error. */
+int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
+               std::vector<TailClaim>* claims, int64_t* slab_bytes, std::string* why);
+
 /* What gt_open needs from the engine. The plan carries the host-tier expert units (with the
  * container's popularity profile, which ranks the mirror) and the program carries the declared
  * geometry of every routed op; the pools are the mover's host pool ranges, exactly as ct_open
@@ -492,7 +520,9 @@ struct GtOpen {
     int64_t         reserve_mib = 1024; /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t         max_experts = 0;    /* gpu-tail-max-experts: 0 fills the slab */
     bool            check = false;      /* gpu-tail-check: the mailbox's CHECK mode */
-    std::string     profile;            /* gpu-tail-profile: rank the mirror by this file's decode */
+    /* THE SET TO MIRROR, from gt_reserve: the experts this rank's host pool no longer holds. Empty
+     * means the plan reserved nothing for the tail, and the tail mirrors nothing. */
+    const std::vector<TailClaim>* claim = nullptr;
     const uint64_t* pool_lo = nullptr;
     const uint64_t* pool_hi = nullptr;
     int             n_pools = 0;

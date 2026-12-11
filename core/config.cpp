@@ -1760,11 +1760,6 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    compares them by value. An instrument: it serialises the\n"
                 "                                    tail's stream and costs throughput",
                 &Config::gpu_tail_check, "on", "off"),
-        opt_str("--gpu-tail-profile", "FILE",
-                "a radiance-expert-stats JSON whose `decode` counts rank the\n"
-                "                                    mirror in place of the container's prefill-heavy profile\n"
-                "                                    (--expert-stats writes one)",
-                &Config::gpu_tail_profile, "off"),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"

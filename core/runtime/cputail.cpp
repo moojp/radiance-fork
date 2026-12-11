@@ -1096,8 +1096,8 @@ bool ct_poll_dead(CtState& x) {
 
 /* After a step's collect: one WARN per merge that ran past the watchdog (the card recomputed its
  * jobs, the output is correct), one ERR when the tail switched itself off. */
-void Ctx::ct_poll() {
-    if (!ct_) return;
+int Ctx::ct_poll() {
+    if (!ct_) return RAD_OK;
     CtState& x = *ct_;
     /* A step was just collected, so the one issued behind it is starting on the card: keep the
      * mailbox watched (a kick at issue alone can be older than idle_ns when the step ahead of it
@@ -1122,6 +1122,20 @@ void Ctx::ct_poll() {
             RAD_ERR("rank %d: cpu tail: another rank switched its tail off; this rank is off too for "
                     "this engine (pure GPU path, requests unaffected)", rank_);
     }
+    /* THE UNRECOVERABLE ONE. A merge that timed out with a tail expert the host pool no longer holds
+     * could not recompute it -- the pool was sized net of the tail, so that expert's bytes exist on
+     * one card and nowhere else. The step's rows are therefore not wrong by a little, they are
+     * missing, and every later pass would read them from an address that is not there. There is no
+     * fallback to build: the engine stops. */
+    const unsigned long long ub = __atomic_load_n(&x.hst->unbacked, __ATOMIC_ACQUIRE);
+    if (ub) {
+        RAD_ERR("rank %d: gpu tail: the merge at layer %d timed out and %llu of its %u jobs were the "
+                "tail's alone (their bytes are in its slab, not in the host pool), so the step's rows "
+                "cannot be recomputed. This run cannot continue: the engine stops here.",
+                rank_, x.hst->err_layer, ub, x.hst->fallback_jobs);
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
 }
 
 }  /* namespace rad */

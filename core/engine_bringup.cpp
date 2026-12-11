@@ -2981,21 +2981,6 @@ int Engine::plan() {
         RadDeviceProps props{};
         rad_dev_props(r->device, &props);
 
-        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
-         * (spec §6). Pools refuses by name and amount rather than shrinking anything. Pause active
-         * GPU steps on this card around VMem allocation / dev_settle_maps so KFD never sends
-         * REMOVE_QUEUE mid-kernel on a co-resident model. */
-        int s = RAD_OK;
-        {
-            TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
-        }
-        RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
-        if (s < 0) {
-            report_pool_refusal(r->index, r->device, r->pools, rc);
-            return s;
-        }
-
         /* Under TP the placement unit is a weight shard, so each rank plans against its own
          * card's budget (spec §5.3), the split its pools were given. */
         PlannerInput in{};
@@ -3030,13 +3015,106 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+
+        /* ---- the GPU tail's reserve: BEFORE the host pool is an allocation --------------------
+         *
+         * THE MEMORY TRADE IS THIS ORDER AND NOTHING ELSE. `--host-pool-mib` is pinned at bring-up
+         * and cannot shrink later, so the experts a tail card will hold must be decided while it is
+         * still a number: the plan's units say which experts exist and how many bytes each charges
+         * the pool, the card's own free VRAM says how many fit, and the difference comes off the
+         * flag before `Pools::configure` reads it. Those units are then `MoveUnit::tail`, which the
+         * planner places on the file tier (their home once the pool is gone), and `gt_open` mirrors
+         * exactly that list. No timing, no benchmark, no fallback decision: what the operator asked
+         * for (gpu-tail-budget-mib, gpu-tail-reserve-mib) and what the card has.
+         *
+         * The plan below is therefore run twice: `probe` for the units alone (it allocates nothing
+         * and is pure arithmetic over the program), then the plan itself against the reduced pool.
+         * A divergence between the two is what plan_check_host_pool catches. */
+        int s = RAD_OK;
+        r->tail_claim.clear();
+        r->tail_slab_bytes = 0;
+        if (!rc.gpu_tail.empty()) {
+            const int tdev = gt_device_of(rc.gpu_tail, r->index);
+            Plan probe;
+            Planner p0(in);
+            const int s0 = p0.plan(&probe);
+            if (s0 < 0) return s0;                 /* the same plan will refuse below, with the report */
+            rad::GtReserveCfg tcfg;
+            tcfg.dev         = tdev;
+            tcfg.budget_mib  = rc.gpu_tail_budget_mib;
+            tcfg.reserve_mib = rc.gpu_tail_reserve_mib;
+            tcfg.max_experts = rc.gpu_tail_max_experts;
+            std::string why;
+            gt_reserve(probe, tcfg, &r->tail_claim, &r->tail_slab_bytes, &why);
+            if (!why.empty())
+                RAD_INFO("gpu tail: rank %d takes no expert: %s", r->index, why.c_str());
+            RAD_INFO("DBG rank %d: disk_tier=%d ssd_in_cfg=%d dft=%d", r->index, (int)rank_cfg_[ri].weights_disk_tier, (int)rc.weights_disk_tier, (int)rc.gpu_tail_max_experts);
+            int64_t freed = 0;
+            for (const TailClaim& c : r->tail_claim) {
+                for (const MoveUnit& mu : probe.units) {
+                    if (mu.layer != c.layer || mu.expert != c.expert) continue;
+                    freed += mu.slot_bytes;
+                    break;
+                }
+            }
+            if (!r->tail_claim.empty()) {
+                /* THE TAIL'S HOME IS THE CONTAINER, so the file tier is implied rather than asked
+                 * for again: the bytes this reserve just took out of the pool have to live somewhere
+                 * the engine can read, and that is the only tier left. It changes nothing for an
+                 * operator who already set --weights-disk-tier, and it is the difference between a
+                 * tail that frees RAM and a plan that refuses the model. */
+                if (!rank_cfg_[ri].weights_disk_tier) {
+                    rank_cfg_[ri].weights_disk_tier = true;
+                    RAD_INFO("gpu tail: rank %d reads its experts from the container, so "
+                             "--weights-disk-tier is on for this rank (the pool no longer holds "
+                             "them; nothing else moves there unless the pool runs out)", r->index);
+                }
+                /* Whole MiB, rounded DOWN: the pool may end up a fraction larger than the plan needs
+                 * (harmless, reported) but never smaller, which would strand experts. */
+                const int64_t freed_mib = freed / kMiB;
+                const int64_t before = rank_cfg_[ri].host_pool_mib;
+                const int64_t after = std::max<int64_t>(0, before - freed_mib);
+                if (after != before) rank_cfg_[ri].host_pool_mib = after;
+                decide("gpu tail reserve",
+                       fmt("%lld experts on card %d, %s of slab, %s of host pool freed",
+                           (long long)r->tail_claim.size(), tdev,
+                           humanb(r->tail_slab_bytes).c_str(),
+                           humanb(freed).c_str()),
+                       fmt("--host-pool-mib %lld -> %lld MiB (rank %d); those experts are never "
+                           "pinned, and the file tier is their home while the tail lives",
+                           (long long)before, (long long)rank_cfg_[ri].host_pool_mib, r->index));
+            }
+        }
+        in.tail = r->tail_claim.empty() ? nullptr : &r->tail_claim;
+
+        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
+         * (spec §6). Pools refuses by name and amount rather than shrinking anything. Pause active
+         * GPU steps on this card around VMem allocation / dev_settle_maps so KFD never sends
+         * REMOVE_QUEUE mid-kernel on a co-resident model. */
+        {
+            TpCardPause pause({ r->device });
+            s = r->pools.configure(rc, props.vram_bytes);
+        }
+        RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
+        if (s < 0) {
+            report_pool_refusal(r->index, r->device, r->pools, rc);
+            return s;
+        }
+
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
             fputs(r->plan.report(r->program).c_str(), stderr);
         if (s < 0) return s;
-        /* The planner's slab must match the weights pool the mover fills. */
+        /* The planner's slab must match the weights pool the mover fills, and its host tier must
+         * fit the pinned pool the tail's reserve left: the second is the check that makes a
+         * divergence between the reserve and the allocation an error instead of a silent zero. */
         RAD_TRY(plan_check_weights_pool(r->plan, r->pools.weights().bytes()));
+        RAD_TRY(plan_check_host_pool(r->plan, r->pools.host_pinned().bytes()));
+        if (!r->tail_claim.empty() && r->plan.tail_experts != (int32_t)r->tail_claim.size())
+            RAD_WARN("gpu tail: rank %d reserved %zu experts and the plan took %d of them out of "
+                     "the host pool; the rest are pooled after all and the slab will not hold them",
+                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts);
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
@@ -3585,6 +3663,10 @@ int Engine::start() {
                                     return ((Ctx*)ud)->route_counts_device(layer, n);
                                 },
                                 &r->ctx));
+        /* A pass the mailbox serves hands the tail's experts to the tail card, and they have no
+         * address here to stage them at; a wider pass, or a CHECK run (the card computes every row
+         * there by definition), is all the rank card's, so they are read back then. */
+        r->fstager.set_tail_skip(r->plan.tail_experts > 0 && !cfg_.gpu_tail_check);
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
                      "be read from the container); each pass reads a layer's (up to %s) into one "
@@ -3711,11 +3793,24 @@ int Engine::start() {
                 o.reserve_mib = cfg_.gpu_tail_reserve_mib;
                 o.max_experts = cfg_.gpu_tail_max_experts;
                 o.check = cfg_.gpu_tail_check;
-                o.profile = cfg_.gpu_tail_profile;
+                /* The plan's set, and only that set: this is what the host pool was sized net of. */
+                o.claim = &r->tail_claim;
                 o.pool_lo = lo;
                 o.pool_hi = hi;
                 o.n_pools = n;
-                r->ctx.gt_open(o);            /* never throws; off is a logged line */
+                r->ctx.gt_open(o);            /* never throws; the lines say what it refused */
+                /* A tail the plan reserved experts for and that then does not open has broken the
+                 * plan's promise: the pool is already smaller by those experts' bytes, and every
+                 * one of them would be read from the container at drive speed for the life of the
+                 * process. That is an error, not a warning -- the tail is a device of this fleet,
+                 * and a device that is declared and absent is not a degradation to absorb. */
+                if (!r->tail_claim.empty() && !r->ctx.gt_on()) {
+                    RAD_ERR("gpu tail: rank %d's plan took %lld experts out of the host pool for the "
+                            "tail on card %d and the tail did not open (see the line above); lower "
+                            "gpu-tail-budget-mib, or clear gpu-tail to run without it",
+                            r->index, (long long)r->tail_claim.size(), gt_dev);
+                    return RAD_E_STATE;
+                }
             }
         }
     }

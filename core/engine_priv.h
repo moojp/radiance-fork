@@ -81,6 +81,11 @@ struct Engine::Rank {
      * container into one of the mover's two file buffers before the layer's first expert op, on
      * every pass. With both stagers in use, the chain hands each the passes it armed for. */
     FileStager  fstager;
+    /* The GPU tail's reserve (gputail.h, gt_reserve): the experts the PLAN took out of this rank's
+     * host pool for the tail card, resolved in plan() and handed to gt_open() in start(), so the
+     * slab mirrors the plan's promise and never a set of its own. Empty when no tail is armed. */
+    std::vector<TailClaim> tail_claim;
+    int64_t     tail_slab_bytes = 0;
     LayerStager lstager;
     StagerChain stagers;
     Ctx       ctx;

@@ -83,9 +83,13 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                 if (!ct_in_pool(p[k], pools)) { host = 0; break; }
             }
         }
-        /* The tail card's, if it holds this expert's slab slot. `gmap` is null with the tail off,
-         * so this arm is unreachable then. */
-        if (host && gmap)
+        /* The tail card's, if it holds this expert's slab slot -- decided from the slot map ALONE,
+         * not from the pool. `host` says "the rank's card can serve this expert where it lies", and
+         * that is now false for the experts the tail was given: their bytes are in the tail's slab
+         * and nowhere else, so an expert the tail holds must leave the card's runs whether or not
+         * the pool still has a copy of it (docs/GPU-TAIL.md, "the memory trade"). `gmap` is null
+         * with the tail off, so this arm is unreachable then. */
+        if (cnt > 0 && gmap)
             gts = gmap[(size_t)layer * rad::kCtMaxNe + tid] >= 0;
     }
     __syncthreads();
@@ -110,7 +114,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
      * tail's block follows the CPU arm's, so a tail expert's rows are contiguous in the plane and
      * the down GEMM's stores are the merge's rows (gputail.cpp checks that at every mailbox). */
     int vt = 0, ct_tot = 0, gt_tot = 0;
-    const int vpre = ct_scan(host ? 0 : cnt, s_w, &vt);
+    const int vpre = ct_scan((host || gts) ? 0 : cnt, s_w, &vt);
     const int cpre = ct_scan(cpu ? cnt : 0, s_w, &ct_tot);
     const int gpre = ct_scan(gts ? cnt : 0, s_w, &gt_tot);
     int nj = 0, ng = 0;
@@ -119,7 +123,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     const int n_all = nj + ng;
     if (check) {
         /* Nothing moves: both arms name the rows where the card writes them too. */
-    } else if (host && n_all > 0) {
+    } else if ((host || gts) && n_all > 0) {
         if (tid < ne) eoff[tid] = vpre;
         if (tid == 0) eoff[ne] = vt;
         if (cnt > 0 && !host)
@@ -139,7 +143,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         /* The same job with the host addresses, marked as the tail's: the CPU workers skip it by
          * `kind`, and the merge's fallback recomputes it from exactly these addresses if the tail
          * card does not answer. */
-        box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0, 1, { 0 } };
+        box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0,
+                               host ? rad::kCtJobTail : rad::kCtJobTailOnly, { 0 } };
         for (int i = 0; i < cnt; ++i) {
             if (!check) sorted[grow0 + i] = s_sorted[c0 + i];
             ctl->glist[gpre + i] = grow0 + i;
@@ -431,6 +436,16 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];
+            /* A NETTED expert has no host copy left to recompute from (kCtJobTailOnly): the pool
+             * was sized net of the tail, so these rows exist only in the tail's slab. There is
+             * nothing to fall back to, so the step is unrecoverable -- say so once, switch the
+             * engine off, and let the host stop rather than serve a row nobody computed. */
+            if (jb.kind >= rad::kCtJobTailOnly) {
+                __hip_atomic_store(&host_st->unbacked, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                continue;
+            }
             ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
         }
         return;

@@ -402,12 +402,19 @@ int gt_kern(GtState& x, std::string_view op, const Geometry& g,
 
  * An expert is mirrored from one of two places, and which one is not a preference:
  *
- *   the POOL   the weight is stored as the container has it (its row reads it unaltered), so the
- *              slab's copy is a byte copy of the pool's slot;
+ *   the POOL   the weight is stored as the container has it (its row reads it unaltered) AND the
+ *              plan left it in the host pool, so the slab's copy is a byte copy of the pool's slot;
  *   the CONTAINER  the weight's row RELAID it at load into a private form (a trellis's states, a
  *              codebook's codes), and that image is nobody else's form to read. Such an expert is
  *              decoded from the encoding's own planes -- once, at load, host-side -- into the int8
  *              form the tail's row computes (core/runtime/gtconvert.h).
+ *
+ * There is a THIRD case, and it is the container again: an expert the plan took OUT OF THE POOL for
+ * this tail (MoveUnit::tail, Tier::SSD, whose file_direct says the container holds it exactly as
+ * its kernel reads it) has no pool copy at all, so its native form comes from the container's
+ * planes too. The pool is therefore no longer where a tail candidate comes from -- the candidates
+ * are the plan's claims (GtOpen::claim) -- and a part with no pool address is a source to be looked
+ * up, not a refusal.
  *
  * The order is the one docs/GPU-TAIL.md states: a native row, then a decode with a stated error,
  * then a named refusal. Never a guess. */
@@ -585,9 +592,15 @@ static Geometry gt_dn_geometry(const GtExpertGeom& g) {
 
 int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
                     const std::map<int32_t, int32_t>& unit_of, const GtGeom& g) {
+    /* ANY tier, not only the pool. What decides whether this card can serve a layer is the form the
+     * expert is STORED in -- the container's encoding and the rows' plane selection -- and not where
+     * the plan put a copy: the experts this tail holds were taken out of the pool on purpose
+     * (MoveUnit::tail) and their stored form is exactly what the mirror reads. The pool test here
+     * used to answer "is there a copy the rank card streams", which is the wrong question for a
+     * slab filled from the container. */
     for (auto& [e, ui] : unit_of) {
         const MoveUnit& u = plan.units[(size_t)ui];
-        if (u.tier != Tier::HostPinned) continue;
+        if (u.expert < 0) continue;
         const int64_t fc = (e & 1) ? g.wq1 : g.wq0;
         GtExpertSrc s;
         gt_expert_source(P, reg, u, gt_expert_geom(g, fc), &s);
@@ -1286,6 +1299,88 @@ GtState::~GtState() {
 
 /* ------------------------------------------------------------------ open */
 
+/* ---- the reserve (gputail.h): what the tail takes, before the pool is an allocation -----------
+ *
+ * The unit's `slot_bytes` is what the pool charges it; the tail's own slot is the same expert cut
+ * into four 256-byte-aligned parts, so it is that number plus at most three alignments. The estimate
+ * below pads it generously and the exact sum is charged in gt_open, which drops (and says so) any
+ * claim the card turns out not to hold: over-reserving by a few hundred bytes an expert costs a
+ * claim the slab could have just fit, never a slot the card cannot back. */
+int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
+               std::vector<TailClaim>* claims, int64_t* slab_bytes, std::string* why) {
+    if (claims) claims->clear();
+    if (slab_bytes) *slab_bytes = 0;
+    if (why) why->clear();
+    if (!claims || !slab_bytes) return RAD_E_INVAL;
+    if (cfg.dev < 0) { if (why) *why = "gpu-tail names no device for this rank"; return RAD_OK; }
+    RadDeviceProps props{};
+    if (rad_dev_props(cfg.dev, &props) < 0 || props.is_host_backend) {
+        if (why) *why = fmt("device %d has no accelerator behind it", cfg.dev);
+        return RAD_OK;
+    }
+    int64_t committed = 0;
+    {
+        GtClaims& c = gt_claims();
+        std::lock_guard<std::mutex> lk(c.mu);
+        auto it = c.committed.find(cfg.dev);
+        if (it != c.committed.end()) committed = it->second;
+    }
+    const int64_t reserve = std::max<int64_t>(0, cfg.reserve_mib) * kMiB;
+    /* What the tail card has for a slab: its free VRAM, less the desktop's reserve, less what this
+     * process already put there, less the fixed buffers a mailbox needs (measured at 6-8 MiB for
+     * these geometries; 64 MiB is the ceiling with room for a wider model, and a claim it costs is
+     * one the slab would not have held anyway). */
+    int64_t budget = props.vram_free - committed - reserve - (64 * kMiB);
+    if (cfg.budget_mib > 0) budget = std::min(budget, cfg.budget_mib * kMiB);
+    if (budget <= 0) {
+        if (why) *why = fmt("card %d (%s) has %s free, %s committed by another tail and %s reserved "
+                            "for the desktop", cfg.dev, props.arch, humanb(props.vram_free).c_str(),
+                            humanb(committed).c_str(), humanb(reserve).c_str());
+        return RAD_OK;
+    }
+    /* The candidates, hottest first: the routed experts of this plan that a strategy could move.
+     * The ranking is the plan's own profile -- the same one that decided which experts the card
+     * keeps -- so the tail takes the experts the pool would have held, in the order the pool would
+     * have ranked them. Ties break on (layer, expert) so the set is a function of the input. */
+    struct Cand { int32_t layer, expert, rank; float share; int64_t slot; };
+    std::vector<Cand> cands;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.expert < 0 || mu.layer < 0) continue;
+        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+        cands.push_back(Cand{ mu.layer, mu.expert, mu.rank, mu.profile_share, mu.slot_bytes });
+    }
+    /* THE PLAN'S ORDER, not a ranking of this function's: `rank` is the position the planner's own
+     * expert ranking gave the unit, which is the order the host pool was filled in. Taking the tail's
+     * set in that order is what makes it the pool's set -- spread over the layers as the pool spread
+     * them. Ranked by popularity instead, a skewed profile puts a whole slab's worth into a handful
+     * of layers and leaves the rest with nothing on the card and everything on the drive, which is
+     * the one arrangement this tier cannot run at (docs/GPU-TAIL.md, "the memory trade"). */
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.rank >= 0 && b.rank >= 0 && a.rank != b.rank) return a.rank < b.rank;
+        if (a.rank < 0 && b.rank >= 0) return false;
+        if (a.rank >= 0 && b.rank < 0) return true;
+        if (a.share != b.share) return a.share > b.share;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    const int64_t cap = std::max<int64_t>(0, cfg.max_experts);
+    int64_t spend = 0;
+    for (const Cand& c : cands) {
+        if (cap > 0 && (int64_t)claims->size() >= cap) break;
+        const int64_t slot = c.slot + 4096;      /* the tail's own layout, padded */
+        if (spend + slot > budget) continue;
+        spend += slot;
+        claims->push_back(TailClaim{ c.layer, c.expert });
+    }
+    if (claims->empty()) {
+        if (why) *why = fmt("%s of free VRAM holds no expert of %s", humanb(budget).c_str(),
+                            humanb(cands.empty() ? 0 : cands.front().slot).c_str());
+        return RAD_OK;
+    }
+    *slab_bytes = spend;
+    return RAD_OK;
+}
+
 void Ctx::gt_open(const GtOpen& o) {
     if (gt_ || device_is_host()) return;
     /* One index a rank, and never a card another rank of this process computes on (review finding
@@ -1630,60 +1725,38 @@ void Ctx::gt_open(const GtOpen& o) {
             if (!g.cls_decl[cls]) g.cls[cls] = gt_parts(g.n_embd, cls ? g.wq1 : g.wq0);
     }
 
-    /* The decode ranking, if one was named. Empty on any failure, and the log says why rather than
-     * silently ranking by something else. */
-    std::map<std::pair<int32_t, int32_t>, float> decode_share;
-    const std::string& prof_path = o.profile;
-    if (!prof_path.empty()) {
-        std::vector<RadFileProfile> prof;
-        int32_t trunk = -1;
-        const int pr = xs_profile_load(prof_path, &prof, &trunk);
-        int64_t n_layers = 0;
-        for (auto& [l, lp] : layers) if (lp.g.ok) ++n_layers;
-        if (pr < 0) {
-            RAD_WARN("rank %d: gpu tail: gpu-tail-profile=%s could not be read (%d); the mirror is "
-                     "ranked by the CONTAINER's profile, which is prefill-heavy", rank_,
-                     prof_path.c_str(), pr);
-        } else {
-            /* A layer count that differs is not fatal and not silently forgiven: a stats file
-             * written by the same model counts its TRUNK layers, which can be one short of the
-             * routed layers a drafter adds. The entries are keyed by (layer, expert) and looked up
-             * exactly, so a profile from another model simply misses -- and `ranked`, printed
-             * below, is the evidence. It is the coverage that decides, not the header. */
-            if (trunk > 0 && n_layers > 0 && (int64_t)trunk != n_layers)
-                RAD_INFO("rank %d: gpu tail: %s counts %d layers and this model has %lld routed "
-                         "ones; its entries are used where they match", rank_, prof_path.c_str(),
-                         (int)trunk, (long long)n_layers);
-            for (const RadFileProfile& f : prof)
-                decode_share.emplace(std::make_pair(f.layer, f.expert), f.share);
-        }
+    /* ---- the claims: the plan's set, not a ranking of this file's ----------------------------
+     *
+     * `o.claim` is what the engine took OUT of the host pool for this tail (gt_reserve, called
+     * before the pool was an allocation). The tail mirrors exactly that list, in that order: the
+     * plan's promise is the bytes it freed, so a tail that picked its own experts would leave the
+     * claimed ones with no home and keep a pool copy of the ones it chose -- the duplication the
+     * reserve exists to end. The list is already ranked (hottest first, ties by layer and expert),
+     * so nothing here sorts. */
+    if (!o.claim || o.claim->empty()) {
+        RAD_WARN("rank %d: gpu tail off: the plan reserved no expert for it (gpu-tail is set but no "
+                 "expert of this rank was taken out of the host pool)", rank_);
+        return;
     }
-    /* How many candidates the ranking actually reached: a profile that misses most of the pool is a
-     * profile from another model, and a mirror ranked by a stale one is a silent no-op. */
-    int64_t ranked = 0, pool_total = 0;
     std::vector<GtCand> cands;
-    for (auto& [l, lp] : layers) {
-        if (!lp.g.ok) continue;
-        for (auto& [e, ui] : lp.unit_of) {
-            const MoveUnit& u = o.plan->units[(size_t)ui];
-            if (u.tier != Tier::HostPinned) continue;
-            ++pool_total;
-            GtCand c;
-            c.layer = l;
-            c.expert = e;
-            c.share = u.profile_share;
-            auto it = decode_share.find(std::make_pair((int32_t)l, (int32_t)e));
-            if (it != decode_share.end()) {
-                c.share = it->second;
-                ++ranked;
-            }
-            c.bytes = u.bytes;
-            cands.push_back(c);
-        }
+    cands.reserve(o.claim->size());
+    for (const TailClaim& cl : *o.claim) {
+        auto it = layers.find(cl.layer);
+        if (it == layers.end() || !it->second.g.ok) continue;
+        const GtGeom& g = it->second.g;
+        if (cl.expert < 0 || cl.expert >= g.n_reg) continue;
+        GtLayer& L = x->layers[(size_t)cl.layer];
+        if (L.slot.empty()) L.slot.assign((size_t)g.n_reg, -1);
+        auto ui = it->second.unit_of.find(cl.expert);
+        if (ui == it->second.unit_of.end()) continue;
+        const MoveUnit& u = o.plan->units[(size_t)ui->second];
+        L.slot[(size_t)cl.expert] = -2;                 /* "claimed"; numbered below */
+        cands.push_back(GtCand{ cl.layer, cl.expert, u.profile_share, u.bytes });
     }
     if (cands.empty()) {
-        RAD_WARN("rank %d: gpu tail off: no routed expert of this model sits in the pinned host "
-                 "pool, so there is nothing the tail card could take", rank_);
+        RAD_ERR("rank %d: gpu tail: the plan claimed %zu experts for this tail and not one is a "
+                "routed expert of this rank's plan; the host pool was sized net of them, so this "
+                "run cannot hold them", rank_, o.claim->size());
         return;
     }
 
@@ -1727,7 +1800,7 @@ void Ctx::gt_open(const GtOpen& o) {
         if (!forms_line.empty()) forms_line += ", ";
         forms_line += f + " " + std::to_string(n) + " proj";
     }
-    RAD_INFO("rank %d: gpu tail: the pool's routed experts by form: %lld already the row's, "
+    RAD_INFO("rank %d: gpu tail: the claimed experts by form: %lld already the row's, "
              "%lld decodable into it at mirror time%s%s, %lld refused", rank_, (long long)n_kind[0],
              (long long)n_kind[1], forms_line.empty() ? "" : " (", 
              forms_line.empty() ? "" : (forms_line + ")").c_str(), (long long)n_kind[2]);
@@ -1741,45 +1814,6 @@ void Ctx::gt_open(const GtOpen& o) {
         RAD_INFO("rank %d: gpu tail: %lld of %lld candidates are refused (first: %s); the slab will "
                  "hold only the ones a row or a decode can read", rank_, (long long)n_kind[2],
                  (long long)cands.size(), refusal.c_str());
-    if (!decode_share.empty() && pool_total > 0 && ranked * 2 < pool_total) {
-        RAD_WARN("rank %d: gpu tail: %s reached only %lld of %lld pool experts, so it is a profile of "
-                 "another model (or of another plan); the mirror is ranked by the CONTAINER's "
-                 "profile", rank_, prof_path.c_str(), (long long)ranked, (long long)pool_total);
-        decode_share.clear();
-        for (GtCand& c : cands) {
-            auto it = layers[c.layer].unit_of.find((int32_t)c.expert);
-            if (it != layers[c.layer].unit_of.end())
-                c.share = o.plan->units[(size_t)it->second].profile_share;
-        }
-    }
-    if (!decode_share.empty())
-        RAD_INFO("rank %d: gpu tail: the mirror is ranked by the DECODE counts in %s (%lld of %lld "
-                 "pool experts carried a count, %zu entries)", rank_, prof_path.c_str(),
-                 (long long)ranked, (long long)pool_total, decode_share.size());
-    else
-        RAD_INFO("rank %d: gpu tail: the mirror is ranked by the CONTAINER's activation profile "
-                 "(%lld pool experts) -- it is prefill-heavy; set gpu-tail-profile to an "
-                 "--expert-stats file to rank by decode instead", rank_, (long long)pool_total);
-    /* Native before decoded, then by share: a native expert costs 1.95x less VRAM for the same
-     * rows (its slab entry IS the container's image), so it is worth more a byte. The refusal
-     * count above already said what was dropped. */
-    {
-        std::vector<size_t> order(cands.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
-            const GtCand& a = cands[ia];
-            const GtCand& b = cands[ib];
-            if (kind[ia] != kind[ib]) return kind[ia] < kind[ib];
-            if (a.share != b.share) return a.share > b.share;
-            if (a.layer != b.layer) return a.layer < b.layer;
-            return a.expert < b.expert;
-        });
-        std::vector<GtCand> sorted;
-        sorted.reserve(cands.size());
-        for (size_t i : order) sorted.push_back(cands[i]);
-        cands.swap(sorted);
-    }
-
     /* A slot's stride is the wider parity class's footprint, aligned; every layer's slots are that
      * layer's stride, so a table entry that points at slot 0 can never read past its slot whatever
      * the classes' shapes are. One guard slot after the last expert covers the last one. */
@@ -2071,6 +2105,14 @@ void Ctx::gt_open(const GtOpen& o) {
     for (auto& [l, lp] : layers) {
         GtLayer& L = x->layers[(size_t)l];
         if (!lp.g.ok) continue;
+        /* The pre-flight resolves this layer's three rows or refuses the tail; a layer it skipped
+         * has no row to mirror, whatever its claim says. */
+        if (L.k_gu < 0 || L.k_dn < 0 || L.k_gq < 0) {
+            for (int32_t& sl : L.slot) if (sl >= 0) sl = -1;
+            RAD_WARN("rank %d: gpu tail: layer %d was claimed and has no resolved row; its experts "
+                     "are not mirrored and are read from the container instead", rank_, l);
+            continue;
+        }
         bool any = false;
         for (int32_t sl : L.slot)
             if (sl != -1) { any = true; break; }
@@ -2149,10 +2191,17 @@ void Ctx::gt_open(const GtOpen& o) {
             bool usable = parts[0] && parts[1] && parts[2] && parts[3];
             void* src[4] = { nullptr, nullptr, nullptr, nullptr };
             int64_t want[4] = { 0, 0, 0, 0 };
+            bool in_pool[4] = { false, false, false, false };
+            /* The sentence of whichever resolution below refuses this expert; it is read by the
+             * drop report at the bottom of the expert loop, so it must outlive both. */
+            std::string cwy;
             /* The row that will run must be able to READ these planes (gt_row_reads: the engine's own
              * admission test, per expert). The op's schema takes the codes then the scales, which is
              * the order `parts` is in; the operand only matters to a row that has a layout hook, and
-             * a hook-bearing form is refused below anyway. */
+             * a hook-bearing form is refused below anyway. Whether the part's address lies in the
+             * host pool is RECORDED rather than required: an expert the plan took out of the pool
+             * for this tail has no pool address at all, and refusing it here would refuse the very
+             * experts the tail was reserved for. */
             const GtKern& kgu_r = *x->kerns[(size_t)L.k_gu];
             const GtKern& kdn_r = *x->kerns[(size_t)L.k_dn];
             std::string rw;
@@ -2160,8 +2209,9 @@ void Ctx::gt_open(const GtOpen& o) {
                 const WeightInfo& wi = program_->weights[(size_t)parts[(size_t)k]];
                 src[k] = resolve_weight(parts[(size_t)k]);
                 want[k] = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-                if (!src[k] || !gt_in_pool((uint64_t)(uintptr_t)src[k], lo, hi, n_pool) ||
-                    want[k] <= 0 || want[k] > room[k]) {
+                in_pool[k] = src[k] != nullptr &&
+                             gt_in_pool((uint64_t)(uintptr_t)src[k], lo, hi, n_pool);
+                if (want[k] <= 0 || want[k] > room[k]) {
                     usable = false;
                     break;
                 }
@@ -2170,6 +2220,44 @@ void Ctx::gt_open(const GtOpen& o) {
                     break;
                 }
             }
+            /* ---- a part with no pool copy comes from the CONTAINER -----------------------------
+             *
+             * A NETTED expert has no pool copy at all: the plan took its unit out of the host pool
+             * for this tail (MoveUnit::tail, on the file tier), and the container's plane IS its
+             * stored form -- that is what MoveUnit::file_direct means -- so there is no host
+             * address to insist on. So every part is resolved from the container here, by the same
+             * gt_conv_planes call the decode below uses: the native path and the decode then cannot
+             * disagree about WHERE an expert's bytes are, which is the only reason one function
+             * serves both. */
+            auto from_container = [&](int k) -> bool {
+                if (!parts[(size_t)k]) {
+                    /* Handle 0 means "no weight", and weights[0] is a real but DIFFERENT weight: a
+                     * part the unit does not declare cannot be resolved from anywhere. */
+                    cwy = "the unit declares no weight for this part";
+                    return false;
+                }
+                const WeightInfo& wi = program_->weights[(size_t)parts[(size_t)k]];
+                if (!o.file) {
+                    cwy = "the container is not open, so this part has no source";
+                    return false;
+                }
+                if (wi.n_sel != 1) {
+                    cwy = "the part selects " + std::to_string(wi.n_sel) +
+                          " planes, and only a single-plane selection is an expert's stored form";
+                    return false;
+                }
+                const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
+                if (!gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &cwy)) return false;
+                if (!plane[0]) {
+                    cwy = "the container's plane for this part is empty";
+                    return false;
+                }
+                src[k] = const_cast<void*>(plane[0]);
+                return true;
+            };
+            if (usable && !(in_pool[0] && in_pool[1] && in_pool[2] && in_pool[3])) {
+                for (int k = 0; k < 4 && usable; ++k) usable = from_container(k);
+            }
             /* ---- or DECODE it, when the pool's image is a form the tail's row cannot read -----
              *
              * The slab is a cache of a form the card can compute, not a copy of the container's
@@ -2177,14 +2265,14 @@ void Ctx::gt_open(const GtOpen& o) {
              * CONTAINER's planes (the pool holds the rank card's kernel's relaid image of it,
              * which is nobody else's form), decoded into the int8 shape the tail's row reads, and
              * copied into the slot part by part. A projection that is already the row's form is
-             * still copied from the pool -- the two are decided apart, because a layer may take one
-             * of each. */
+             * still copied from where it lies -- the pool's slot, or the container's plane when the
+             * plan took the expert out of the pool for this tail -- because the two projections are
+             * decided apart and a layer may take one of each. */
             const GtConvExpertLayout lay = gt_convert_expert_layout(g.n_embd, fc, g.parts);
             bool converted = false;
             void* csrc[4] = { nullptr, nullptr, nullptr, nullptr };
             int64_t clen[4] = { 0, 0, 0, 0 };
             const GtCodec* crow[2] = { nullptr, nullptr };
-            std::string cwy;
             if (!usable && conv_stage) {
                 GtProj pgu, pdn;
                 if (gt_proj_of(*program_, u, g.n_embd, fc, g.parts, &pgu, &pdn)) {
@@ -2202,14 +2290,20 @@ void Ctx::gt_open(const GtOpen& o) {
                             break;
                         }
                         if (v == GT_CONV_NATIVE) {
-                            /* its own two parts come from the pool, as on the native path */
-                            if (!src[2 * p] || !src[2 * p + 1] ||
-                                want[2 * p] != lay.bytes[2 * p] ||
+                            /* Its own two parts are already the row's form, but the plan may have
+                             * taken this expert out of the pool for the tail: such a projection
+                             * can now live ONLY in the container, so it is resolved there -- by
+                             * the same call the decode's own source uses -- instead of being
+                             * refused. A part that still has its pool address stays where it is. */
+                            if (want[2 * p] != lay.bytes[2 * p] ||
                                 want[2 * p + 1] != lay.bytes[2 * p + 1]) {
-                                cwy = "a native projection of a mixed expert is not in the pool";
+                                cwy = "a native projection of a mixed expert is not the slot's "
+                                      "regions";
                                 ok = false;
                                 break;
                             }
+                            for (int k = 2 * p; k < 2 * p + 2 && ok; ++k)
+                                if (!in_pool[k]) ok = from_container(k);
                         }
                     }
                     if (ok) {
@@ -2371,14 +2465,32 @@ void Ctx::gt_open(const GtOpen& o) {
                                  (uint64_t)off4[0];
             const void* srch = nullptr;
             int64_t srcl = 0;
+            const char* vsrc = "no source";
             for (rad_weight w : u.weights) {
                 if (!w || (size_t)w >= program_->weights.size()) continue;
                 const WeightInfo& wi = program_->weights[(size_t)w];
                 if (!wi.layout_tag.empty() || wi.decl.dtype != (uint32_t)RAD_I8 || wi.decl.rank != 2)
                     continue;
                 if (wi.decl.shape[1] != g.n_embd) continue;
-                srch = resolve_weight(w);
                 srcl = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+                /* THE SAME SOURCE RESOLUTION THE FILL USED, or this would compare the slot against
+                 * bytes it was never copied from: the pool's own when the weight's address lies in
+                 * it, and the container's plane when the plan took this expert out of the pool for
+                 * the tail and no pool copy is left. Which one it was is logged, because a verify
+                 * against a different source than the fill is not a verify. */
+                const void* pw = resolve_weight(w);
+                if (pw && gt_in_pool((uint64_t)(uintptr_t)pw, lo, hi, n_pool)) {
+                    srch = pw;
+                    vsrc = "the host pool";
+                } else {
+                    const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
+                    std::string vwy;
+                    if (o.file && wi.n_sel == 1 &&
+                        gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &vwy) && plane[0]) {
+                        srch = plane[0];
+                        vsrc = "the container";
+                    }
+                }
                 break;
             }
             const int64_t n = std::min<int64_t>(srcl, 4096);
@@ -2387,13 +2499,13 @@ void Ctx::gt_open(const GtOpen& o) {
                 if (rad_memcpy_async(back, (void*)(uintptr_t)dst, n, x->stream) == 0 &&
                     rad_stream_sync(x->stream) == 0) {
                     if (std::memcmp(back, srch, (size_t)n) != 0) {
-                        RAD_WARN("rank %d: gpu tail off: the slab copy of expert %lld of layer %d does "
-                                 "not match the host pool's own bytes", rank_, (long long)v_expert,
-                                 v_layer);
+                        RAD_WARN("rank %d: gpu tail off: the slab copy of expert %lld of layer %d "
+                                 "does not match %s's own bytes", rank_, (long long)v_expert,
+                                 v_layer, vsrc);
                         return;
                     }
-                    RAD_INFO("rank %d: gpu tail: slab verified against the host pool (layer %d expert "
-                             "%lld, %s read back through card %d at its host address)", rank_, v_layer,
+                    RAD_INFO("rank %d: gpu tail: slab verified against %s (layer %d expert %lld, "
+                             "%s read back through card %d)", rank_, vsrc, v_layer,
                              (long long)v_expert, humanb(n).c_str(), dev);
                 }
             }

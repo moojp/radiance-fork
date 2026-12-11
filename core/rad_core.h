@@ -1637,7 +1637,9 @@ struct Config {
     std::string expert_stats;
     /* --expert-profile FILE: a radiance-expert-stats JSON (place/xstats.h) whose `decode` counts
      * rank the expert plane, instead of the container's activation profile. Empty serves the
-     * container's profile. */
+     * container's profile. It ranks the GPU tail's set too, because that set is the plan's: the
+     * experts the tail holds are taken out of the host pool before it is allocated, and the tail
+     * itself ranks nothing. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
      * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
@@ -1680,10 +1682,6 @@ struct Config {
      * value (the mailbox's CHECK mode). An instrument: it costs throughput, so it is off unless
      * asked for. */
     bool gpu_tail_check = false;
-    /* --gpu-tail-profile FILE: a radiance-expert-stats JSON whose `decode` counts rank the mirror,
-     * in place of the container's activation profile, which is prefill-heavy. Empty: the
-     * container's. */
-    std::string gpu_tail_profile;
     /* --live: the live view (spec §16). Off by default like everything else in that section. */
     bool    live_view = false;
 

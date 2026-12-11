@@ -48,7 +48,13 @@ namespace rad {
 constexpr int kCtMaxRows  = 16;      /* tokens a pass */
 constexpr int kCtMaxSlots = 256;     /* rows * top_k */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
-constexpr int kCtMaxJobs  = 128;     /* jobs a mailbox may carry, summed over every rung */
+/* Jobs = slots, and that is a correctness bound, not slack. A job carries one expert's four host
+ * addresses for the merge's on-card fallback, so an expert can be off the card only if it got a job.
+ * A pass claims at most `rows * top_k` experts (kCtMaxSlots), and since the host pool can be netted
+ * away for the tail's experts (docs/GPU-TAIL.md, "the memory trade") an expert the post cannot claim
+ * has no fallback address at all -- so a pass that routes more experts than there are jobs could
+ * no longer be declined safely. Flash-Next at 16 rows routes 160. */
+constexpr int kCtMaxJobs  = 256;     /* jobs a mailbox may carry, summed over every rung */
 constexpr int kCtMaxEmbd  = 4096;    /* the widest hidden a mailbox may describe */
 constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
 constexpr int kCtMaxPools = 4;       /* host-pool ranges a mailbox may name */
@@ -139,6 +145,14 @@ static_assert(kCtFbEmbd <= kCtMaxEmbd && kCtFbFf <= kCtMaxFf,
  * then the CPU). Rung 0 never needs an entry -- `kTailMapCard` already says "stays on the card", and
  * the card's own residency is the mover's slab slot, not this map -- so a map that is written at
  * all names a rung the post may hand the expert to, and `tail_rung_of_map` asks for it by id. */
+/* One routed expert a tail card holds: the pair the container and the plan key an expert by, and the
+ * unit of every claim between the tail and the engine. Lives here, with the protocol's other bounds,
+ * because the planner (core/place/planner.h) and the tail's own header must agree on it and neither
+ * may include the other. */
+struct TailClaim {
+    int32_t layer = -1, expert = -1;
+};
+
 constexpr int     kTailMaxRungs     = 8;
 constexpr int32_t kTailMapCard      = -1;            /* the rank card keeps the expert */
 constexpr int32_t kTailMapBase      = 1;             /* the first rung-tagged value */
