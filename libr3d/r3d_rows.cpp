@@ -1396,6 +1396,15 @@ static const RadConstraint cAttnDenseH128[] = {
 static const RadConstraint cAttnVitH72[] = {
     C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* head_dim 64 dense and cross attention (Hunyuan3D-2's DiT and image encoder): libhalo's
+ * halo_attn_dense_bf16.hip / halo_attn_gen.hip kernels, already compiled into libr3d; constraints
+ * as libhalo/halo_rows.cpp. */
+static const RadConstraint cAttnDenseH64[] = {
+    C_EQ("head_dim", 64), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnCrossH64[] = {
+    C_EQ("head_dim", 64), C_LE("gqa", 8), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH80[] = {
     C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
@@ -1796,6 +1805,24 @@ ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "head_dim 128, 1/2/4/8 query heads per KV head",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_dense_h128),
+
+ROW_DEV_NOTUNE("attn_dense_h64_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 64, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH64, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_cross_h128_bf16", "attn_cross", "attn",
+    "dense varlen attention with the keys bounded apart from the queries (cross attention)",
+    "head_dim 128, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel",
+    "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_cross),
+
+ROW_DEV_NOTUNE("attn_cross_h64_bf16", "attn_cross", "attn",
+    "dense varlen attention with the keys bounded apart from the queries (cross attention)",
+    "head_dim 64, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel at 64",
+    "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnCrossH64, halo_rad_attn_cross),
 
 ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
