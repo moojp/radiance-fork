@@ -44,3 +44,13 @@ build/bin/rad-kbench --model /path/to/model.rad --bench
 - **Not covered:** Multi-rank collectives (`allreduce_sum*`, `allgather`, `reduce_scatter`), which require a live tensor-parallel world and are verified by the multi-GPU `ctest --preset gpu` suite instead.
 
 See [`docs/TOOLS.md`](TOOLS.md) for all `rad-kbench` flags and [`docs/OPS.md`](OPS.md) for the op schema contract.
+
+## Checking libgeneric's rows on a card that has none of its own
+
+On Vega 20, MI100, RDNA2 and RDNA3 some ops have no chip-library row, and libgeneric's row serves them (d1set's `attn_cross` and `lora_expand` on libv20, libr2d and libr3d, for example). To check those rows on such a card, name the chip library first, as production loads it, and filter to the ops:
+
+```sh
+rad-kbench -m d1-2b-bf16.rad --kernels libv20,libgeneric,libref --op attn_cross --op lora_expand
+```
+
+On a card whose chip library has its own row (`gfx1201`), put libgeneric first (`--kernels libgeneric,libref`, or `server.kernels: "libgeneric,libr4d,libref"` for a whole serve) so that libgeneric's row runs instead. `debug-selection: true` under a model prints which row each op resolved to. As of this writing, libgeneric's `attn_cross_bf16` and `lora_expand_scalar` have been run only on `gfx1201`. On `gfx906`, `gfx908`, `gfx103x` and `gfx110x` they have only been compiled.
