@@ -137,7 +137,8 @@ TEST(kandinsky6sr_clip_parity) {
     REQUIRE_OK(ck.open(kDir));
     REQUIRE_EQ(ck.meta().arch, std::string("kandinsky6sr"));
     ck.meta().set("restoration.tile_side", std::to_string(kSide));
-    ck.meta().set("restoration.clip_frames", std::to_string(kFrames));
+    /* Declared for a longer clip than it runs, as a server declares for its largest window. */
+    ck.meta().set("restoration.clip_frames", std::to_string(kFrames + 4));
     ck.meta().finish();
 
     Registry reg;
@@ -145,7 +146,7 @@ TEST(kandinsky6sr_clip_parity) {
     RadBuildCtx bc{};
     bc.world_size = 1;
     bc.max_seqs = 1;
-    bc.max_tok = kLatTok;
+    bc.max_tok = kLatTok + 8 * 8;
     bc.scope = "";
     Builder b(reg, ck.meta().m, bc);
     REQUIRE_OK(k6sr::declare(&b, &ck.meta().m, &bc));

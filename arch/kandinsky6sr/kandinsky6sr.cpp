@@ -245,7 +245,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_geom = decl_b(b, nm.f("k6sr.geom"), RAD_I32, {RAD_VGEOM_N}, RAD_BUF_PERSIST);
     m.b_rnd = decl_b(b, nm.f("k6sr.rnd"), RAD_I32, {4}, RAD_BUF_PERSIST);
     m.b_seed = decl_b(b, nm.f("k6sr.seed"), RAD_U32, {2}, RAD_BUF_PERSIST);
-    m.b_sel = decl_b(b, nm.f("k6sr.sel"), RAD_I32, {m.n_head * m.max_tiles, m.max_tiles});
+    m.b_sel = decl_b(b, nm.f("k6sr.sel"), RAD_I32, {m.n_head, m.max_tiles, m.max_tiles});
     m.b_x = decl_b(b, nm.f("k6sr.x"), RAD_BF16, {T, m.vae.latent}, RAD_BUF_PERSIST);
     m.b_noise = decl_b(b, nm.f("k6sr.noise"), RAD_BF16, {T, m.vae.latent});
     m.b_h = decl_b(b, nm.f("k6sr.h"), RAD_BF16, {T, D});
@@ -371,20 +371,20 @@ static int denoise(RadCtx* c, Model& m, const uint32_t* seed_d) {
         for (int64_t i = 0; i < v.h; ++i)
             for (int64_t j = 0; j < v.w; ++j, ++r) {
                 m.pos[size_t(r)] = float(double(t) * m.pos_scale[0]);
-                m.pos[size_t(m.max_tok + r)] = float(double(i) * m.pos_scale[1]);
-                m.pos[size_t(2 * m.max_tok + r)] = float(double(j) * m.pos_scale[2]);
+                m.pos[size_t(T + r)] = float(double(i) * m.pos_scale[1]);
+                m.pos[size_t(2 * T + r)] = float(double(j) * m.pos_scale[2]);
             }
     RAD_ARCH_TRY(upload(c, m.b_cu, m.cu, sizeof m.cu));
     RAD_ARCH_TRY(upload(c, m.b_segs, m.segs, sizeof m.segs));
     RAD_ARCH_TRY(upload(c, m.b_geom, m.geom, sizeof m.geom));
     RAD_ARCH_TRY(upload(c, m.b_rnd, m.rnd, sizeof m.rnd));
-    RAD_ARCH_TRY(upload(c, m.b_pos, m.pos.data(), int64_t(m.pos.size() * sizeof(float))));
+    RAD_ARCH_TRY(upload(c, m.b_pos, m.pos.data(), 3 * T * int64_t(sizeof(float))));
     const RadOperand seed = seed_d ? praw(seed_d, RAD_U32, 2) : brows(m.b_seed, 2);
     if (!seed_d) RAD_ARCH_TRY(upload(c, m.b_seed, m.seed, sizeof m.seed));
 
     const auto x = brows(m.b_x, T), noise = brows(m.b_noise, T);
     RAD_ARCH_TRY(RAD_ISSUE_N(c, m.op_randn, T, RAD_B_N(m.b_rnd, 0, 1), seed, RAD_B_N(m.b_rnd, 1, 1),
-                             RAD_B_N(m.b_rnd, 2, 2), noise));
+                             RAD_B_N(m.b_rnd, 2, 2), brows(m.b_noise, m.max_tok)));
     RAD_ARCH_TRY(RAD_ISSUE_N(c, m.op_keep, T, brows(m.enc.latent, T), x));
     RAD_ARCH_TRY(RAD_ISSUE_N(c, m.op_scale, T, noise, noise));
     RAD_ARCH_TRY(RAD_ISSUE_N(c, m.op_mix, T, x, noise, x));
@@ -392,12 +392,13 @@ static int denoise(RadCtx* c, Model& m, const uint32_t* seed_d) {
     const RadOperand cu = brows(m.b_cu, 2), h = brows(m.b_h, T), z = brows(m.b_z, T), qkv = brows(m.b_qkv, T);
     const RadOperand att = brows(m.b_att, T), ao = brows(m.b_ao, T), ffb = brows(m.b_ff, T);
     const RadOperand segs = brows(m.b_segs, 2), geom = brows(m.b_geom, RAD_VGEOM_N);
+    const RadOperand pos = praw2(rad_buf_ptr(c, m.b_pos), RAD_F32, 3, T);
     for (int64_t s = 0; s < m.nfe; ++s) {
         RAD_ARCH_TRY(RAD_ISSUE_N(c, m.op_in, T, x, RAD_W(m.w_in), RAD_W(m.w_in_b), RAD_NONE, h));
         for (const Block& B : m.blk) {
             RAD_ARCH_TRY(RAD_ISSUE_N(c, B.n1, T, RAD_NONE, RAD_NONE, wrow(B.mod, 6 * D, s, 0, 2 * D), RAD_NONE, cu, h, z));
             RAD_ARCH_TRY(RAD_ISSUE_N(c, B.proj, T, z, RAD_W(B.qkv), RAD_W(B.qkv_b), RAD_NONE, qkv));
-            RAD_ARCH_TRY(RAD_ISSUE_N(c, B.qkr, T, qkv, RAD_B(m.b_pos), RAD_W(B.qn), RAD_W(B.kn)));
+            RAD_ARCH_TRY(RAD_ISSUE_N(c, B.qkr, T, qkv, pos, RAD_W(B.qn), RAD_W(B.kn)));
             const RadOperand q = bcol(m.b_qkv, 0, D, T), k = bcol(m.b_qkv, D, D, T), vv = bcol(m.b_qkv, 2 * D, D, T);
             RAD_ARCH_TRY(RAD_ISSUE_N(c, B.select, T, q, k, RAD_NONE, segs, geom, RAD_B(m.b_sel), RAD_NONE));
             RAD_ARCH_TRY(RAD_ISSUE_N(c, B.attn, T, q, k, vv, segs, geom, RAD_B(m.b_sel), RAD_NONE, RAD_NONE, att));
