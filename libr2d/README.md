@@ -45,8 +45,8 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `logits_gemm` | `r2d_logits_gemm_i8` | `dtype=bf16`, `n_embd >= 2049` and a multiple of 128, any `M`; the head stored as int8 codes with a bf16 scale per (row, 128) |
 | `rmsnorm_had_quant_i8g` | `r2d_rmsnorm_had_quant_i8g` | `group=256`, `n % 256 == 0`, `dtype=bf16`; optional residual and unrotated bf16 output |
 | `had_quant_act_i8g` | `r2d_had_quant_act_i8g` / `_g128` | `group=256` / `group=128`, `dtype=bf16` |
-| `gated_had_quant_i8g` | `r2d_gated_had_quant_i8g` | `group=256`, `act` `silu`/`sigmoid`, `dtype=bf16` |
-| `gate_had_quant_i8g` | `r2d_gate_had_quant_i8g` | `group=256`, `act` `silu`/`sigmoid`, `dtype=bf16` |
+| `gated_had_quant_i8g` | `r2d_gated_had_quant_i8g` / `_g128` | `group=256` / `group=128`, `act` `silu`/`sigmoid`, `dtype=bf16` |
+| `gate_had_quant_i8g` | `r2d_gate_had_quant_i8g` / `_g128` | `group=256` / `group=128`, `act` `silu`/`sigmoid`, `dtype=bf16` |
 | `gdn_kkt_solve` | `r2d_gdn_kkt_solve_k128_c64` | head_k 128, chunk 64 |
 | `gdn_chunk_scan` | `r2d_gdn_chunk_scan_k128_v128_c64` | head_k 128, head_v 128, chunk 64, f32 or f16 state |
 | `gdn_recurrent_update` | `r2d_gdn_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `state_form=per_candidate` |
@@ -55,9 +55,11 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `gdn_conv_recurrent_update` | `r2d_gdn_conv_recurrent_update_k128_v128_bf16_anchor` | the fold's step at `state_form=anchor` |
 | `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_g256` / `_k128_v128` | the same step with the rotated int8 epilogue, one scale a pair of heads at `group=256` or a head at 128 |
 | `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_g256_anchor` | the same with the epilogue, at `state_form=anchor` -- the row an IQ8R trunk drafts with |
+| `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_anchor` | the same at `state_form=anchor` with the narrow epilogue (a scale a head, or no `group` at all, which is what Qwen4-35B's drafting form declares) |
 | `moe_scatter` | `r2d_moe_scatter_i32` | any `M`, `top_k`, `n_expert <= 512`, `expert_base` any slice, `protect` up to eight experts |
 | `moe_gather` | `r2d_moe_gather_bf16` | `dtype=bf16`, any `M`, `n`, `top_k <= 64`; the sum over a token's slots in ascending slot order |
 | `moe_gemm` | `r2d_moe_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K`, `n_expert <= 65536`, both `a_order` readings |
+| `moe_gemm_q` | `r2d_moe_gemm_q_i8` | `dtype=i8a8h`/`i8a8`, `group=128`, `a_group` 128 or 256, any `M`, `N`, `K`, `n_expert <= 65536`, `top_k`, `parts`, both `a_order` readings; int8 codes both sides, one f32 activation scale a (row, `a_group`) and one bf16 weight scale a (row, 128) per expert, two parity tables |
 | `router_gemm_topk_scatter` | `r2d_router_gemm_topk_scatter_bf16` | `dtype=bf16`, `M <= 64`, `n_expert <= 512`, `top_k <= 32`; the router product, the selection and the sort as one op |
 
 
@@ -72,6 +74,21 @@ a prefill chunk:
   32-element K stage with a 20-dword stride, whose rows land on banks 20 apart -- distinct in their
   low five bits for the 8 rows a lane group reads -- so neither fetch replays. One lane does 256
   MACs for 48 LDS dwords.
+
+`r2d_moe_gemm_q_i8` is the routed experts' GEMM at IQ8R's int8 codes: one block serves one
+*segment* of one expert's run -- at most MT rows of it, MT a launch-time constant -- against 32 output
+columns, and a lane group of eight lanes owns one column, splitting the group's 128 codes into 16
+each so a group closes per step and the eight exact int32 partials are one sub-sum. The segment's
+rows ride along in LDS, so a weight dword serves every row of it and a block reads its expert's plane
+once. MT follows the mean run length (`T / n_expert` rounded up to a power of two): at a decode step
+it is 1 and each block is the weight stream and nothing else, at a 512-token prefill a run is sixteen
+rows and MT is 16. A run longer than MT rows takes another block per segment and its expert's plane
+is read again, which is what a run map in a scratch buffer would avoid; `moe_gemm_q` is also the op
+whose two parity tables, `parts` stacking and per-class `N_odd`/`K_odd` this row has to answer, so a
+narrower class fills its parts' leading columns and a class with a shorter K reads only its prefix.
+`rad-kbench` measures 0.000e+00 against libref over the twenty recorded cases of
+`data/kernels_moe.rkb` (both container bands of Qwen4-35B-A3B at ten row counts each), and it is what
+takes that container's routed experts off the host.
 
 `r2d_gemm_i8a8h_g128` is `r2d_gemm_i8a8h` with `GRP` = 128: the group is a template parameter, so
 the tile stages one 128-code group and folds between stages instead of two, and the decode arm's lane
@@ -128,7 +145,18 @@ loader ranks immediately behind this library (`rad_plugin_uses_generic` -> 1). W
 and those, three containers serve end to end on a gfx1031 -- Qwen3.5-0.8B (bf16 trunk and tower),
 Qwen3.5-9B as a rotated int8 container (i8a8h trunk, int8 head, 27-block tower at head 72) and
 Unlimited-OCR (bf16 Llama-MoE with its router and its SAM tower) -- with no op left on the host and
-nothing left in the container's mapping. What is still worth a row:
+nothing left in the container's mapping.
+
+A fourth, Qwen4-35B-A3B (`qwen4_moe` at hidden 2048, 40 layers, 256 experts of 512 at top-8,
+`hc_lowrank` 256), declares its **routed experts** here and no more: both bands (`parts=2` reading
+`a_order=token` for gate/up, `parts=1` reading `sorted` for down) run where they lie, against the
+container's own IQ8R planes, and the `group=128` band of the two gated quantisers and the `anchor`
+form of the rotated-int8 delta-net fold are what that costs. The rest of its graph -- the gated
+residual (`hc_enter`/`hc_write`/`hc_read`/`hc_write_read`), its QSA block scores and its ternary
+`w2a8` draft head -- has no row here, which is the shape of the case this set was narrowed to: a
+second card that holds and computes routed experts, beside a rank card that serves everything else.
+
+What is still worth a row:
 
 1. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
    row each, and a row here would only be faster;

@@ -45,54 +45,16 @@
  * answer should not depend on a batch size. */
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_moe.h"
 #include "r2d_plugin.h"
 #include "r2d_tile64.h"
 
 namespace {
 
-/* An entry of the weight table: `tab` is the pointer array when `stride0` is 0, else the base of a
- * stacked plane (abi/rad_runtime.h's RAD_WTAB). Resolved on the device: the table lives in device
- * memory and the mover may rewrite it, so a host read would need a sync. */
-__device__ __forceinline__ const void* moe_wtab_at(const void* const* tab, size_t stride0,
-                                                   uint32_t e) {
-    if (stride0 == 0) return tab[e];
-    return (const void*)((const uint8_t*)tab + (size_t)e * stride0);
-}
-
-/* The j-th tile of `MT` sorted rows, as (expert, first row, end of the run): the runs are the
- * partition above, and a run of `n` rows is ceil(n / MT) tiles. False past the last tile, which is
- * how a block of the upper-bound grid leaves. Read from `off`, so every block pays the scan over
- * the experts -- a few uniform loads, against a tile of K-long products. */
-__device__ __forceinline__ bool moe_tile_of(uint32_t j, const int32_t* __restrict__ off,
-                                            uint32_t n_expert, uint32_t T, uint32_t MT,
-                                            uint32_t* e_out, uint32_t* r0_out, uint32_t* re_out) {
-    const int64_t raw0 = (int64_t)off[0];
-    uint32_t lo = raw0 < 0 ? 0u : (raw0 > (int64_t)T ? T : (uint32_t)raw0);
-    uint32_t acc = 0;
-    for (uint32_t e = 0; e < n_expert; ++e) {
-        const int64_t raw = (int64_t)off[e + 1];
-        const uint32_t hi = raw < (int64_t)lo ? lo : (raw > (int64_t)T ? T : (uint32_t)raw);
-        const uint32_t n  = (hi - lo + MT - 1) / MT;
-        if (j < acc + n) {
-            *e_out  = e;
-            *r0_out = lo + (j - acc) * MT;
-            *re_out = hi;
-            return true;
-        }
-        acc += n;
-        lo = hi;
-    }
-    if (lo < T) {
-        const uint32_t n = (T - lo + MT - 1) / MT;
-        if (j < acc + n) {
-            *e_out  = UINT32_MAX;
-            *r0_out = lo + (j - acc) * MT;
-            *re_out = T;
-            return true;
-        }
-    }
-    return false;
-}
+/* The weight table's entries and the expert runs are the header's: the int8 grouped GEMM
+ * (r2d_moe_i8.hip) reads the same two, and the two ops have to agree on which expert owns a row. */
+using r2d_moe::moe_tile_of;
+using r2d_moe::moe_wtab_at;
 
 /* ================================================================== the tiled arm (T > 16)
  *
@@ -110,28 +72,8 @@ __global__ __launch_bounds__(r2d::kTileThreads) R2D_WAVES(2) void moe_tile64_ker
     using namespace r2d;
 
     uint32_t e = 0, r0 = 0, re = 0;
-    if (!moe_tile_of((uint32_t)blockIdx.x, off, n_expert, T, (uint32_t)kTileTM, &e, &r0, &re))
+    if (!moe_tile_of((uint32_t)blockIdx.y, off, n_expert, T, (uint32_t)kTileTM, &e, &r0, &re))
         return;
-    if (e == UINT32_MAX) {
-        const int tid  = (int)threadIdx.x;
-        const int lane = tid & (kWave - 1);
-        const int wave = tid / kWave;
-        const int lr   = lane & 7;
-        const int lc   = lane >> 3;
-        const int n0   = (int)blockIdx.y * kTileTN + (wave & 1) * 32;
-        const int qm   = (wave >> 1) * 32;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int m = (int)r0 + qm + lr + 8 * i;
-            if (m >= (int)re) continue;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int n = n0 + lc + 4 * j;
-                if (n < N) Y[(size_t)m * y_ld + n] = 0u;
-            }
-        }
-        return;
-    }
     const uint16_t* __restrict__ Wp = (const uint16_t*)moe_wtab_at(tab, w_s0, e);
 
     __shared__ __align__(16) uint32_t sA[kTileTM][kTilePad];
@@ -144,7 +86,7 @@ __global__ __launch_bounds__(r2d::kTileThreads) R2D_WAVES(2) void moe_tile64_ker
     const int lc   = lane >> 3;
 
     const int mblk = (int)r0;
-    const int nblk = (int)blockIdx.y * kTileTN;
+    const int nblk = (int)blockIdx.x * kTileTN;
     const int qm   = (wave >> 1) * 32;
     const int qn   = (wave & 1) * 32;
     const int n0   = nblk + qn;
@@ -216,23 +158,7 @@ __global__ __launch_bounds__(NTHR) void moe_decode_kernel(
     constexpr int kChunkW   = kChunkK / 2;          /* dwords of one staged activation row */
 
     uint32_t e = 0, r0 = 0, re = 0;
-    if (!moe_tile_of((uint32_t)blockIdx.x, off, n_expert, T, (uint32_t)MT, &e, &r0, &re)) return;
-    if (e == UINT32_MAX) {
-        const int tid  = (int)threadIdx.x;
-        const int lane = tid & (kWave - 1);
-        const int wave = tid / kWave;
-        const int wr   = lane / KL;
-        const int kl   = lane & (KL - 1);
-        const int n    = (int)blockIdx.y * kRowsBlk + wave * kRowsWave + wr;
-        if (n < N && kl == 0) {
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                const int i = (int)r0 + m;
-                if (i < (int)re) Y[(size_t)i * y_ld + n] = 0u;
-            }
-        }
-        return;
-    }
+    if (!moe_tile_of((uint32_t)blockIdx.y, off, n_expert, T, (uint32_t)MT, &e, &r0, &re)) return;
     const uint16_t* __restrict__ Wp = (const uint16_t*)moe_wtab_at(tab, w_s0, e);
 
     __shared__ __align__(16) uint32_t sA[MT][kChunkW];
@@ -259,7 +185,7 @@ __global__ __launch_bounds__(NTHR) void moe_decode_kernel(
     }
     __syncthreads();
 
-    const int n = (int)blockIdx.y * kRowsBlk + wave * kRowsWave + wr;
+    const int n = (int)blockIdx.x * kRowsBlk + wave * kRowsWave + wr;
     const bool live = n < N;
     const uint16_t* __restrict__ b_row = live ? (Wp + (size_t)n * w_ld) : Wp;
 
@@ -445,10 +371,9 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
         constexpr int kDecKL      = 8;
         constexpr int kDecRowsBlk = (kDecThreads / kWave) * (kWave / kDecKL);
         const unsigned ny = (unsigned)((N + kDecRowsBlk - 1) / kDecRowsBlk);
-        if (ny > 65535u) return R2D_NO(RAD_E_SHAPE);
 #define R2D_MOE_DEC(MTV)                                                                         \
         do {                                                                                     \
-            const dim3 grid((unsigned)((T + (MTV) - 1) / (MTV) + n_expert + 1), ny);             \
+            const dim3 grid(ny, (unsigned)((T + (MTV) - 1) / (MTV) + n_expert));                 \
             const dim3 block((unsigned)kDecThreads);                                             \
             if (aligned16)                                                                       \
                 moe_decode_kernel<MTV, kDecKL, kDecThreads, true>                                \
@@ -464,9 +389,8 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
         else              R2D_MOE_DEC(16);
 #undef R2D_MOE_DEC
     } else {
-        const unsigned ny = (unsigned)((N + r2d::kTileTN - 1) / r2d::kTileTN);
-        if (ny > 65535u) return R2D_NO(RAD_E_SHAPE);
-        const dim3 grid((unsigned)((T + r2d::kTileTM - 1) / r2d::kTileTM + n_expert + 1), ny);
+        const dim3 grid((unsigned)((N + r2d::kTileTN - 1) / r2d::kTileTN),
+                        (unsigned)((T + r2d::kTileTM - 1) / r2d::kTileTM + n_expert));
         const dim3 block((unsigned)r2d::kTileThreads);
         if (aligned16) moe_tile64_kernel<true><<<grid, block, 0, st>>>(R2D_MOE_ARGS);
         else           moe_tile64_kernel<false><<<grid, block, 0, st>>>(R2D_MOE_ARGS);
