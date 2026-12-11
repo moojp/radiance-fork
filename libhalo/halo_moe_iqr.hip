@@ -247,7 +247,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     const int32_t* __restrict__ off, uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,  \
     uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,    \
     uint32_t y_ld, uint32_t mode, uint32_t run_tiles, uint32_t inv_ft
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW>
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, bool PK = false>
 __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     using D = Dec<F>;
     static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
@@ -255,6 +255,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     static_assert(NT == 1u || (MAP && KW == 1u),
                   "several token tiles a block: the run map's grid, a wave a weight tile");
     static_assert(TPW == 1u || KW == 1u, "several weight tiles a wave: a wave a tile's whole K");
+    static_assert(!PK || MAP, "packed entries: the run map's grid");
     constexpr uint32_t NW = KW * RTB, NTHR = NW * kWave, kCols = RTB * TPW * 16u;
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bits 8+ `parts` (r4d_moe.hip's). */
@@ -286,9 +287,14 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
             return;
         }
-        const uint32_t oe = (uint32_t)off[e + 1];
-        re = oe < T ? oe : T;
-        if (re > rs + kRows * NT) re = rs + kRows * NT;
+        if constexpr (PK) {
+            re = rs + (e >> 16);
+            e &= 0xFFFFu;
+        } else {
+            const uint32_t oe = (uint32_t)off[e + 1];
+            re = oe < T ? oe : T;
+            if (re > rs + kRows * NT) re = rs + kRows * NT;
+        }
     } else {
         /* The (tile, run) grid. The block's first wave finds the run and the others take it from
          * LDS after one barrier: each of its lanes holds kMaxExpert / 32 consecutive experts'
@@ -382,6 +388,8 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     const int8_t* xrow[NT];
     const float* xsr[NT];
     bool okr[NT];
+    constexpr bool XO = NT > 4u;
+    uint32_t xo[NT], xso[NT], okm = 0u;
     if (dot) {
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) {
@@ -399,9 +407,15 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
             const uint32_t srow = rs + (rj < nrows ? rj : nrows - 1u);
             const int32_t f = sorted[srow];
             const uint32_t tok = a_sorted ? srow : (f < 0 ? 0u : slot_token((uint32_t)f, inv_k));
-            xrow[j] = X + (size_t)tok * x_ld;
-            xsr[j] = XS + (size_t)tok * xs_ld;
-            okr[j] = a_sorted || f >= 0;
+            if constexpr (XO) {
+                xo[j] = tok * x_ld;
+                xso[j] = tok * xs_ld;
+                okm |= ((a_sorted || f >= 0) ? 1u : 0u) << j;
+            } else {
+                xrow[j] = X + (size_t)tok * x_ld;
+                xsr[j] = XS + (size_t)tok * xs_ld;
+                okr[j] = a_sorted || f >= 0;
+            }
         }
     }
 
@@ -453,20 +467,26 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         uint32_t nflush = 0;
         auto bload = [&](uint32_t j, uint32_t kb, v4i_t (&b)[8]) {
 #pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks)
-                b[ks] = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
+            for (uint32_t ks = 0; ks < 8; ++ks) {
+                if constexpr (XO) b[ks] = *(const v4i_t*)(X + (size_t)(xo[j] + kb * kBlock + ks * 16u));
+                else              b[ks] = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
+            }
         };
         /* The weight and the first tile's activation fragments are asked for a unit ahead (16-token
          * tile: 2-3 % behind without), each further tile's before the WMMA steps of the tile
          * before it. */
         typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
-        v4i_t bq[2][8], bn[8];
-        if (kph < c.nkb) bload(0u, kph, bq[0]);
+        v4i_t bq[2][8];
+        v4i_t bn[NT <= 4u ? 8 : 1];
+        if constexpr (NT <= 4u) {
+            if (kph < c.nkb) bload(0u, kph, bq[0]);
+        }
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
-                bload(0u, kb + KW, bn);
+                if constexpr (NT <= 4u) bload(0u, kb + KW, bn);
             }
+            if constexpr (NT > 4u) bload(0u, kb, bq[0]);
             uint32_t w[16];
             D::rows(cur, c, 1.0f, w);
             /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each
@@ -494,7 +514,10 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
                     for (uint32_t ks = 0; ks < 8; ++ks)
                         raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a8[ks], true,
                                                                          bq[j & 1u][ks], raw, false);
-                    const float sb = fb * xsr[j][kb >> ash];
+                    float xsv;
+                    if constexpr (XO) xsv = XS[(size_t)(xso[j] + (kb >> ash))];
+                    else              xsv = xsr[j][kb >> ash];
+                    const float sb = fb * xsv;
                     corr[j] += sb;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
@@ -512,8 +535,10 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
                 nflush = 0;
             }
             cur = nxt;
+            if constexpr (NT <= 4u) {
 #pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
+                for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
+            }
         }
     }
 #pragma unroll
@@ -545,8 +570,11 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         const uint32_t rj = j * kRows + col;
         if (rj < nrows) {
             float v[8];
+            bool okj;
+            if constexpr (XO) okj = ((okm >> j) & 1u) != 0u;
+            else              okj = okr[j];
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) v[t] = okr[j] ? out[j][t] * rsc[t] : 0.0f;
+            for (uint32_t t = 0; t < 8; ++t) v[t] = okj ? out[j][t] * rsc[t] : 0.0f;
             uint16_t* yr = Y + (size_t)(rs + rj) * y_ld + part * fy + tin * 16u;
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) yr[2u * t + hh] = f32_to_bf16(v[t]);
@@ -562,19 +590,109 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h), every block waiting before its first read and adding once after
  * its last write. */
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH>
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
+          bool PK = false>
 __global__ __launch_bounds__(KW * RTB * kWave)
 void moe_iqr_kernel(HALO_MOEIQR_PARAMS) {
     if (CH::on) halo_chain_wait();
-    moe_iqr_body<F, KW, RTB, MAP, NT, TPW>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
-                                           n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
-                                           inv_ft);
+    moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
+                                               n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
+                                               inv_ft);
     if (CH::on) halo_chain_done();
 }
 #undef HALO_MOEIQR_PARAMS
 
+__global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
+    const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t CAP,
+    uint32_t cap, uint32_t* __restrict__ map, const int32_t* __restrict__ sorted,
+    const int32_t* __restrict__ split, uint32_t top_k) {
+    constexpr uint32_t NT = 256, NW = NT / kWave, kTiles = (kMaxExpert + NT) / NT;
+    __shared__ uint32_t s_cnt[kMaxExpert + 1];
+    __shared__ int32_t  s_wt[kTiles][NW];
+    const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+    const uint32_t cslot = split ? (uint32_t)split[0] * top_k : 0u;
+    uint32_t lo[kTiles], n[kTiles], n2[kTiles];
+#pragma unroll
+    for (uint32_t i = 0; i < kTiles; ++i) {
+        const uint32_t e = tid + i * NT;
+        const uint32_t a = (uint32_t)off[e < n_expert ? e : n_expert];
+        const uint32_t b = (uint32_t)off[e + 1 < n_expert ? e + 1 : n_expert];
+        lo[i] = a < T ? a : T;
+        const uint32_t hi = b < T ? b : T;
+        n[i] = hi > lo[i] ? hi - lo[i] : 0u;
+        n2[i] = 0u;
+        if (split && n[i] > 0u) {
+            uint32_t l = lo[i], h = lo[i] + n[i];
+            while (l < h) {
+                const uint32_t m = (l + h) >> 1;
+                if ((uint32_t)sorted[m] < cslot) l = m + 1u;
+                else h = m;
+            }
+            n2[i] = lo[i] + n[i] - l;
+            n[i] = l - lo[i];
+        }
+    }
+    const uint32_t live0 = (uint32_t)off[n_expert];
+    const uint32_t live = live0 < T ? live0 : T;
+#pragma unroll
+    for (uint32_t i = 0; i < kTiles; ++i) {
+        const uint32_t e = tid + i * NT;
+        if (e < n_expert)
+            s_cnt[e] = (n[i] + CAP - 1) / CAP + (n2[i] + CAP - 1) / CAP;
+    }
+    if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + CAP - 1) / CAP : 0u;
+    __syncthreads();
+    uint32_t carry = 0;
+    for (uint32_t b = 0, tl = 0; b <= n_expert; b += NT, ++tl) {
+        const uint32_t e = b + tid;
+        const int32_t  v = e <= n_expert ? (int32_t)s_cnt[e] : 0;
+        const int32_t  x = wave_incl_scan_i32(v, lane);
+        if (lane == kWave - 1) s_wt[tl][wave] = x;
+        lds_barrier();
+        int32_t below = 0, tot = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < NW; ++k) {
+            const int32_t cc = s_wt[tl][k];
+            below += (k < wave) ? cc : 0;
+            tot   += cc;
+        }
+        if (e <= n_expert) s_cnt[e] = carry + (uint32_t)(below + x - v);
+        carry += (uint32_t)tot;
+    }
+    if (tid == 0) map[0] = carry < cap ? carry : cap;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0; i < kTiles; ++i) {
+        const uint32_t e = tid + i * NT;
+        if (e >= n_expert) continue;
+        uint32_t o = s_cnt[e];
+        const uint32_t m = n[i];
+        for (uint32_t r = 0; r < m; r += CAP, ++o) {
+            if (o >= cap) break;
+            map[1 + 2 * o + 0] = e | (m - r < CAP ? m - r : CAP) << 16;
+            map[1 + 2 * o + 1] = lo[i] + r;
+        }
+        const uint32_t lo2 = lo[i] + n[i], m2 = n2[i];
+        for (uint32_t r = 0; r < m2; r += CAP, ++o) {
+            if (o >= cap) break;
+            map[1 + 2 * o + 0] = e | (m2 - r < CAP ? m2 - r : CAP) << 16;
+            map[1 + 2 * o + 1] = lo2 + r;
+        }
+    }
+    if (tid == 0) {
+        uint32_t o = s_cnt[n_expert];
+        for (uint32_t r = live; r < T; r += CAP, ++o) {
+            if (o >= cap) break;
+            map[1 + 2 * o + 0] = kTail;
+            map[1 + 2 * o + 1] = r;
+        }
+    }
+}
+
 /* Token tiles a block of the run map's grid: a run of up to 64 rows decodes its expert once. */
 constexpr uint32_t kMapTiles = 4;
+constexpr uint32_t kPackTiles = 8;
+constexpr long long kPackMinRowsPerExpert = 32;
 /* The routed rows between which a narrow-K wave takes two weight tiles. Flash-Next's down
  * projection (2560 x 384:256, 512 experts, top 10), us a launch at one tile -> two: 10 rows 11.1 ->
  * 11.9 (too few waves to fill the card), 20 rows level, 30 rows 21.1 -> 20.3, 80 rows 48.0 -> 44.1,
@@ -591,6 +709,11 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define HALO_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
+/* The forms the packed map's grid is built for: 3-bit and 4-bit 2^16-state trellis. */
+constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
+    return L == 16u && (bits == 3u || bits == 4u);
+}
+
 struct Launch {
     const int8_t* x;
     const float* xs;
@@ -600,8 +723,16 @@ struct Launch {
     uint32_t* map;
     uint32_t T, N, n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft;
     uint32_t gx, nkb;
+    bool packed;  /* the map is the packed one, at kPackTiles token tiles a block */
     bool chain;   /* the chained form (r4d_chain.h) */
 };
+
+static inline long long pack_cap(long long T, long long n_expert) {
+    return 2 * n_expert + T / (long long)(kRows * kPackTiles) + 2;
+}
+static inline long long pack_cap_split(long long T, long long n_expert) {
+    return 4 * n_expert + T / (long long)(kRows * kPackTiles) + 2;
+}
 
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
@@ -624,7 +755,16 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
-    if (g.map)                     HALO_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    if (g.map && g.packed) {
+        rc = HALO_NO(RAD_E_UNSUPPORTED);
+        if constexpr (pack_map_form(F::B, F::L))
+            rc = HALO_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, kPackTiles, 1u, HaloUnchained, true>),
+                           dim3(g.N / 64u, g.gx), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
+                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
+                           g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode,
+                           g.run_tiles, g.inv_ft);
+    }
+    else if (g.map)                HALO_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (wide_k)               HALO_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     else if (!two)                 HALO_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           HALO_MOEIQR_GO(1u, 4u, false, 1u, 2u);
@@ -648,6 +788,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                                 ncls == 4 ? halo_opt(a, 9) : nullptr,
                                 ncls == 4 ? halo_opt(a, 11) : nullptr };
     const RadTensor* Y      = halo_opt(a, ncls == 4 ? 12 : 8);
+    const RadTensor* split  = halo_opt(a, ncls == 4 ? 13 : 9);
     if (!Aq || !As || !sorted || !off || !Y) return HALO_NO(RAD_E_INVAL);
     if (!Aq->data || !As->data || !sorted->data || !off->data || !Y->data)
         return HALO_NO(RAD_E_INVAL);
@@ -757,12 +898,28 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = halo_geti_or(a, "chain", 0) != 0;
     } else {
-        const long long cap = halo_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
+        long long cap = halo_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         if (!a->scratch || a->scratch_bytes < halo_moe_blockmap_bytes(cap))
             return HALO_NO(RAD_E_SCRATCH);
         g.map = (uint32_t*)a->scratch;
-        const int rc = halo_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
-                                             (uint32_t)cap, g.map);
+        const bool split_on = split && split->data && split->dtype == RAD_I32;
+        const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
+        g.packed = pack_map_form(fm.bits, fm.L) &&
+                   (split_on || T >= kPackMinRowsPerExpert * n_expert) &&
+                   (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
+                       (1ull << 32) &&
+                   (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
+                   a->scratch_bytes >= halo_moe_blockmap_bytes(capp);
+        int rc;
+        if (g.packed) {
+            cap = capp;
+            rc = HALO_EMIT(stream, moe_iqr_packmap_kernel, dim3(1), dim3(256), 0, g.off, g.n_expert,
+                           g.T, kRows * kPackTiles, (uint32_t)cap, g.map, g.sorted,
+                           split_on ? (const int32_t*)split->data : nullptr, (uint32_t)top_k);
+        } else {
+            rc = halo_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
+                                        (uint32_t)cap, g.map);
+        }
         if (rc != RAD_OK) return rc;
         g.gx = (uint32_t)cap;
     }
@@ -785,7 +942,8 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (halo_moe_in_decode_band(T, n_expert)) return 0;
-    return halo_moe_blockmap_bytes(halo_moe_blockmap_cap(T, n_expert, kRows * kMapTiles));
+    return halo_moe_blockmap_bytes(std::max(halo_moe_blockmap_cap(T, n_expert, kRows * kMapTiles),
+                                            pack_cap_split(T, n_expert)));
 }
 
 }  // namespace

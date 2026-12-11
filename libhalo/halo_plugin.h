@@ -576,6 +576,8 @@ int halo_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
 int halo_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
 int halo_rad_gdn_gated_rmsnorm   (const RadArgs*, RadStream);
 int halo_rad_dflash_conv         (const RadArgs*, RadStream);
+int halo_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
+int halo_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
 int halo_rad_dflash_select       (const RadArgs*, RadStream);
 int halo_rad_dflash_markov_greedy(const RadArgs*, RadStream);
 int halo_rad_dflash_markov_greedy_f32(const RadArgs*, RadStream);
@@ -983,6 +985,13 @@ int     halo_rad_sconv_res       (const RadArgs*, RadStream);
 int     halo_rad_sconv_res_add   (const RadArgs*, RadStream);
 /* Block attention residuals (halo_attn_res.hip). */
 int     halo_rad_attn_res_mix    (const RadArgs*, RadStream);
+int     halo_rad_loop_ctl        (const RadArgs*, RadStream);
+int64_t halo_rad_loop_ctl_scratch(const RadArgs*);
+int     halo_rad_loop_ctl_blend  (const RadArgs*, RadStream);
+int     halo_rad_kv_clip_norm_store(const RadArgs*, RadStream);
+int     halo_rad_qr_l2_clip      (const RadArgs*, RadStream);
+int     halo_rad_attn_res_mix3   (const RadArgs*, RadStream);
+int     halo_rad_attn_res_mix4   (const RadArgs*, RadStream);
 /* Inkling 2's attn_paged_rel: a relative-position bias and a sink logit per row (halo_attn_rel.hip),
  * head_dim 128, a bf16 or int8 cache. */
 int     halo_rad_attn_rel_h128_bf16kv(const RadArgs*, RadStream);
@@ -1179,6 +1188,14 @@ int halo_shape_qsa_tail_store     (const RadParam*, int, int operand, RadOpdDesc
 int halo_shape_qsa_work           (const RadParam*, int, int operand, RadOpdDesc*);
 
 int halo_shape_dflash_conv    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_dflash_conv_add_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_loop_ctl         (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_loop_ctl_blend   (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_kv_clip_norm_store(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_qr_l2_clip       (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_attn_res_mix3    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_attn_res_mix4    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_dflash_select  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_dflash_markov  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);

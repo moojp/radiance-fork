@@ -336,3 +336,21 @@ __host__ __device__ __forceinline__ uint32_t halo_cliff_rows(uint32_t rows, uint
     (void)waves;
     return rows;
 }
+
+constexpr uint32_t kHaloSumLanes = 256;
+
+template <typename T, typename F>
+__device__ __forceinline__ float halo_lanes_sumsq(const T* row, uint32_t n, F f) {
+    float ss = 0.0f;
+    if (threadIdx.x >= kHaloSumLanes) return ss;
+    uint32_t i = threadIdx.x;
+    for (; i + 7 * kHaloSumLanes < n; i += 8 * kHaloSumLanes) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = f(row[i + k * kHaloSumLanes]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+    }
+    for (; i < n; i += kHaloSumLanes) { const float v = f(row[i]); ss += v * v; }
+    return ss;
+}

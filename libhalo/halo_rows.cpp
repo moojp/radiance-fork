@@ -2340,6 +2340,45 @@ static const RadConstraint cGroupNorm[] = { C_IN("dtype", "bf16 f32"), C_DIV("n"
 static const RadConstraint cTconvDw[] = { C_IN("dtype", "bf16"), C_EQ("k", 5), C_DIV("n", 8) };
 static const RadConstraint cResizeBil[] = { C_IN("dtype", "bf16 f32"), C_DIV("n", 8) };
 static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C", 64) };
+
+/* Inkling 2 device-only fusions (halo_inkling.hip). */
+static const RadConstraint cLoopCtl[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
+    C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtlBlend[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreBf16[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreI8[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQrL2Clip[] = {
+    C_GE("nq", 1), C_GE("gq", 1), C_GE("nr", 1), C_GE("gr", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnResMixMulti[] = {
+    C_GE("n_state", 0), C_LE("n_state", 15), C_IN("dtype", "bf16"),
+};
+/* Fused DFlash2 conv junctions (halo_dflash_conv_fused.hip). */
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
 /* The rotating int8 form at either scale group; the launcher holds n to whole groups. */
 /* The lane copies move 32-bit words, so any row of whole words: bf16 latents and an f32 mask. */
 /* gelu_quick: x and y of one dtype, any width and pitch. */
@@ -4626,6 +4665,63 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
     "bf16 voxels, weight and residual, bf16 or f32 bias, fp32 accumulate",
     HALO_PRIO_ONLY, cConv3d, halo_rad_conv3d_ndhwc, nullptr, halo_rad_layout_conv3d_tap, halo_rad_relayout_conv3d_tap, nullptr, halo_rad_unrelayout_conv3d_tap),
 
+/* ------------------------------------------------------------------- Inkling 2 & DFlash2 fusions */
+ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+    "fused DFlash2 prepare conv, 128-wide FWHT and symmetric int8 activation quantisation",
+    "T 1..65535, hidden_size a multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+    "bf16 x / delta / base in, int8 codes and f32 per-group scales out; byte-identical to dflash_conv followed by had_quant_act_i8g",
+    HALO_PRIO_ONLY, cDflashConvHadQuantI8g, halo_rad_dflash_conv_had_quant_i8g, nullptr, nullptr,
+    nullptr, halo_shape_dflash_conv_had_quant_i8g),
+
+ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+    "fused DFlash2 finish conv, in-place residual add and RMSNorm",
+    "T 1..65535, hidden_size a multiple of 32, taps 2 or 4, pow2 group_size 1..256, disjoint src / x / y",
+    "bf16 src / delta / base in, bf16 x inout, f32 or bf16 w in, bf16 y out; byte-identical to dflash_conv followed by add_rmsnorm",
+    HALO_PRIO_ONLY, cDflashConvAddRmsNorm, halo_rad_dflash_conv_add_rmsnorm, nullptr, nullptr,
+    nullptr, halo_shape_dflash_conv_add_rmsnorm),
+
+ROW_DEV_NOTUNE("loop_ctl_bf16", "loop_ctl", "elem",
+    "Inkling 2 fused controller: two weightless RMS norms, down projection into f32 scratch, gain and forget projections, tanh and gated blend",
+    "M <= 16, n <= 8192, rank <= 256; two chained launches",
+    "bf16 x, msg, w_down, w_gain, w_forget and y",
+    HALO_PRIO_ONLY, cLoopCtl, halo_rad_loop_ctl, halo_rad_loop_ctl_scratch, nullptr, nullptr, halo_shape_loop_ctl),
+
+ROW_DEV_NOTUNE("loop_ctl_blend_bf16", "loop_ctl_blend", "elem",
+    "Inkling 2 controller elementwise tail: (1 - tanh(fp)) * x + tanh(gp) * msg",
+    "any M and n",
+    "bf16 x, msg, gp, fp and y",
+    HALO_PRIO_ONLY, cLoopCtlBlend, halo_rad_loop_ctl_blend, nullptr, nullptr, nullptr, halo_shape_loop_ctl_blend),
+
+ROW_DEV_NOTUNE("kv_clip_norm_store_bf16", "kv_clip_norm_store", "attn",
+    "Inkling 2 fused K L2 clip + V weightless RMS norm + paged bf16 KV cache scatter, 1 wave/head",
+    "head_dim <= 256 (multiple of 4), block_size >= 1, kv_dtype bf16",
+    "bf16 k, v, i32 slot, bf16 kv",
+    HALO_PRIO_ONLY, cKvClipNormStoreBf16, halo_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, halo_shape_kv_clip_norm_store),
+
+ROW_DEV_NOTUNE("kv_clip_norm_store_i8", "kv_clip_norm_store", "attn",
+    "Inkling 2 fused K L2 clip + V weightless RMS norm + paged int8 KV cache scatter, 1 wave/head",
+    "head_dim <= 256 (multiple of 4), block_size >= 1, kv_dtype i8",
+    "bf16 k, v, i32 slot, i8 kv",
+    HALO_PRIO_ONLY, cKvClipNormStoreI8, halo_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, halo_shape_kv_clip_norm_store),
+
+ROW_DEV_NOTUNE("qr_l2_clip_bf16", "qr_l2_clip", "elem",
+    "Inkling 2 fused Q and R per-group L2 clip with optional position tau, one wave per group",
+    "any nq/gq/nr/gr",
+    "bf16 xq, wq, xr, wr, yq, yr, optional i32 pos",
+    HALO_PRIO_ONLY, cQrL2Clip, halo_rad_qr_l2_clip, nullptr, nullptr, nullptr, halo_shape_qr_l2_clip),
+
+ROW_DEV_NOTUNE("attn_res_mix3_bf16", "attn_res_mix3", "norm",
+    "Inkling 2 three-query block attention residuals sharing states and cur reads, optional gains",
+    "n_state <= 15",
+    "bf16 states/cur/y0..y2, f32 q0..q2, optional bf16/f32 w0..w2",
+    HALO_PRIO_ONLY, cAttnResMixMulti, halo_rad_attn_res_mix3, nullptr, nullptr, nullptr, halo_shape_attn_res_mix3),
+
+ROW_DEV_NOTUNE("attn_res_mix4_bf16", "attn_res_mix4", "norm",
+    "Inkling 2 four-query block attention residuals sharing states and cur reads",
+    "n_state <= 15",
+    "bf16 states/cur/y0..y3, f32 q0..q3",
+    HALO_PRIO_ONLY, cAttnResMixMulti, halo_rad_attn_res_mix4, nullptr, nullptr, nullptr, halo_shape_attn_res_mix4),
+
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -4992,6 +5088,11 @@ extern "C" int rad_kernel_chain(int i) {
          * the rotary table, the n-gram block's gate, convolution and sum */
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
+        /* Inkling 2 and DFlash2 fused ops (halo_inkling.hip, halo_dflash_conv_fused.hip) */
+        "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
+        "loop_ctl_bf16", "loop_ctl_blend_bf16",
+        "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
+        "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
          * norm and rotation, and its decode attention and merge at two query heads a KV head */
         "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",

@@ -2377,7 +2377,6 @@ extern "C" int RAD_SHAPES_FN(shape_gate_quant_fp8)(const RadParam* p, int n_p, i
     RAD_SHAPE_PICK(l);
 }
 
-#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_loop_ctl)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), rank = pi(p, n_p, "rank");
     if (M <= 0 || n <= 0 || rank <= 0) return RAD_E_UNSUPPORTED;
@@ -2407,6 +2406,7 @@ extern "C" int RAD_SHAPES_FN(shape_loop_ctl_blend)(const RadParam* p, int n_p, i
     RAD_SHAPE_PICK(l);
 }
 
+#if RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_plane_copy)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
@@ -2418,6 +2418,7 @@ extern "C" int RAD_SHAPES_FN(shape_plane_copy)(const RadParam* p, int n_p, int o
     };
     RAD_SHAPE_PICK(l);
 }
+#endif
 
 extern "C" int RAD_SHAPES_FN(shape_kv_clip_norm_store)(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out) {
@@ -2503,9 +2504,6 @@ extern "C" int RAD_SHAPES_FN(shape_attn_res_mix4)(const RadParam* p, int n_p, in
     };
     RAD_SHAPE_PICK(l);
 }
-#else
-
-#endif
 
 #undef RAD_SHAPES_SYM
 #undef RAD_SHAPES_FN
