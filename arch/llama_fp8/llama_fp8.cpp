@@ -50,6 +50,7 @@
 #define LLAMA_QUANT "fp8_e4m3"
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -72,7 +73,10 @@ struct Model {
     Names   nm{""};
     Geom    g{};
     int64_t n_rot = 0;
+    int64_t n_phys = 0;
+    int64_t n_loops = 1;
     int64_t n_main = 0;
+    bool    loop_final_norm = false;
 
     rad_kvgroup kv_full = 0;
 
@@ -114,7 +118,8 @@ struct Model {
     bool          have_df = false;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_loop_copy = 0,
+           op_gather = 0, op_logits = 0;
 
     std::vector<Layer> layers;
 };
@@ -374,7 +379,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     Geom&  g  = m.g;
     Names& nm = m.nm;
-    m.n_main  = g.n_layer;
+    m.n_phys  = g.n_layer;
+    m.n_loops = rad_meta_geti(meta, "num_loops", 1);
+    if (m.n_loops < 1) {
+        fprintf(stderr, "radiance: llama: invalid num_loops %lld\n", (long long)m.n_loops);
+        return RAD_E_INVAL;
+    }
+    m.n_main          = m.n_phys * m.n_loops;
+    m.loop_final_norm = m.n_loops > 1 && !rad_meta_geti(meta, "skip_loop_final_norm", 0);
 
     /* The rotary width is the whole head unless `partial_rotary_factor` says otherwise (Phi-style
      * models set it). A config that states nothing means the full head. */
@@ -405,8 +417,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * maps the weight through the layer's own LinearQ, which then does not map it again; the
      * resize before the layer loop keeps the layers sized here. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
-    m.layers.resize((size_t)m.n_main);
-    if (m.n_main > 0) {
+    m.layers.resize((size_t)m.n_phys);
+    if (m.n_phys > 0) {
         const char* pre = "model.layers";
         RAD_ARCH_TRY(m.layers[0].attn.qkv.probe(
             b, nm, g, nm.f("blk.0.attn_qkv"),
@@ -515,10 +527,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
 
-    for (int64_t l = 0; l < m.n_main; ++l) {
+    /* Bind every logical layer (loop * n_phys + phys) to the full KV group so looped models
+     * (Nanbeige4.3-3B: 22 physical x 2 loops = 44 KV slots) keep distinct caches per loop while
+     * sharing the physical weights declared below. */
+    for (int64_t logical = 0; logical < m.n_main; ++logical)
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)logical, m.kv_full));
+
+    /* When looping, map logical taps onto physical layer indices so every physical layer tapped
+     * in any loop writes back a complete residual stream, and keep embed_ar standalone so layer 0
+     * never all-reduces `b_x` a second time on subsequent loops. */
+    int tap_phys[Model::MAX_TAPS] = {};
+    int n_tap_phys = 0;
+    for (int t = 0; t < m.n_taps; ++t) {
+        const int p = m.n_phys > 0 ? (m.tap_layer[t] % (int)m.n_phys) : m.tap_layer[t];
+        if (std::find(tap_phys, tap_phys + n_tap_phys, p) == tap_phys + n_tap_phys)
+            tap_phys[n_tap_phys++] = p;
+    }
+
+    for (int64_t l = 0; l < m.n_phys; ++l) {
         Layer& lay = m.layers[(size_t)l];
         /* Residual fold and collective placement: rad_linear.h, layer_fold. */
-        const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
+        const LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
+                                       m.n_loops == 1 && m.op_embed_ar != 0);
 
         const char* pre = "model.layers";
         AttnQ::Src as{};
@@ -527,7 +557,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.k    = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
         as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
         as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 
@@ -546,6 +575,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.w_out_norm)),
                          {m.b_x}, {m.a_h.x});
+    if (m.loop_final_norm)
+        m.op_loop_copy = cast_op(b, g.max_tok, g.n_embd, g.dtype, g.dtype, m.a_h.x, m.b_x);
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                     RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -577,9 +608,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(declare_dspark(b, meta, ctx, m, (int)m.n_main));
     }
 
-    rad_note(b, "rank %d/%d: %lld layers, all full attention; n_head=%lld n_head_kv=%lld "
-                "head_dim=%lld rot=%lld n_ff=%lld vocab=[%lld,%lld)",
-             g.rank, g.world, (long long)m.n_main, (long long)g.n_head, (long long)g.n_head_kv,
+    rad_note(b, "rank %d/%d: %lld layers (%lld physical x %lld loop%s), all full attention; "
+                "n_head=%lld n_head_kv=%lld head_dim=%lld rot=%lld n_ff=%lld vocab=[%lld,%lld)",
+             g.rank, g.world, (long long)m.n_main, (long long)m.n_phys, (long long)m.n_loops,
+             m.n_loops == 1 ? "" : "s", (long long)g.n_head, (long long)g.n_head_kv,
              (long long)g.head_dim, (long long)m.n_rot, (long long)g.n_ff,
              (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
     const bool dense_src = !meta->quant || !meta->quant[0];
@@ -639,19 +671,27 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
-    if (m.op_embed_ar && !ar_wire_is_exact(m.g, batch->n_tok))
+    if (m.op_embed_ar && (m.n_loops > 1 || !ar_wire_is_exact(m.g, batch->n_tok)))
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
 
-    for (size_t li = 0; li < m.layers.size(); ++li) {
-        m.layers[li].attn.step(c, batch);
-        m.layers[li].mlp.step(c, batch);
-        /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
-         * conditions on every committed token's residual stream. */
-        for (int t = 0; t < m.n_taps; ++t) {
-            if (m.tap_layer[t] != (int)li) continue;
-            RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
-                      bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+    for (int64_t loop = 0; loop < m.n_loops; ++loop) {
+        for (size_t li = 0; li < m.layers.size(); ++li) {
+            const int logical = (int)(loop * m.n_phys + (int64_t)li);
+            m.layers[li].attn.step(c, batch, logical);
+            m.layers[li].mlp.step(c, batch);
+            /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
+             * conditions on every committed token's residual stream. */
+            for (int t = 0; t < m.n_taps; ++t) {
+                if (m.tap_layer[t] != logical) continue;
+                RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
+                          bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+            }
+        }
+        if (m.loop_final_norm && loop + 1 < m.n_loops) {
+            RAD_ISSUE(c, m.op_final_norm,
+                      brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.a_h.x, batch->n_tok));
+            RAD_ISSUE(c, m.op_loop_copy, brows(m.a_h.x, batch->n_tok), brows(m.b_x, batch->n_tok));
         }
     }
 
@@ -709,8 +749,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PROBE(llama_fp8)
 RAD_ARCH_PLUGIN_CLAIMS(llama_fp8, "0.1.0",
-                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-                       "model_type llama), dense bf16 or block-scaled fp8 weights",
-                       { "llama", "fp8_e4m3", 0, 0 },
-                       { "llama", "",         0, 0 })
+                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, Nanbeige, and every derivative "
+                       "that reports model_type llama or nanbeige), dense bf16 or block-scaled fp8 weights",
+                       { "llama",    "fp8_e4m3", 0, 0 },
+                       { "llama",    "",         0, 0 },
+                       { "nanbeige", "fp8_e4m3", 0, 0 },
+                       { "nanbeige", "",         0, 0 })
 #endif

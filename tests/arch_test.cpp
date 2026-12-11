@@ -13421,6 +13421,78 @@ TEST(llama_fp8_steps_lint_clean_with_a_dflash2_drafter) {
              RAD_E_UNSUPPORTED);
 }
 
+/* Looped transformer (Nanbeige4.3-3B: model_type nanbeige, num_loops 2, skip_loop_final_norm 0)
+ * with a DFlash2 drafter whose taps span both loops: physical weights are shared across loops,
+ * logical KV layers (n_phys * n_loops) are distinct, inter-loop final norm runs when not skipped,
+ * and verify/context/query passes lint clean at TP=1 and TP=2 on i8 KV cache. */
+TEST(llama_fp8_looped_nanbeige_with_dflash2_lints_clean) {
+    auto looped_meta = [](bool skip_norm) {
+        MetaKV k = llama_meta("");
+        k.set("num_loops", "2")
+         .set("skip_loop_final_norm", skip_norm ? "1" : "0")
+         .set("draft.architectures", "DFlash2DraftModel")
+         .set("draft.num_hidden_layers", "2")
+         .set("draft.hidden_size", "1024")
+         .set("draft.head_dim", "128")
+         .set("draft.num_attention_heads", "8")
+         .set("draft.num_key_value_heads", "2")
+         .set("draft.intermediate_size", "2048")
+         .set("draft.rms_norm_eps", "1e-05")
+         .set("draft.rope_parameters.rope_theta", "120000000")
+         .set("draft.vocab_size", "32000")
+         .set("draft.is_causal", "0")
+         .set("draft.block_size", "8")
+         .set("draft.dflash_config.conv_group_size", "16")
+         .set("draft.dflash_config.conv_kernel_size", "2")
+         .set("draft.dflash_config.mask_token_id", "0")
+         .set("draft.dflash_config.selector_rank", "128")
+         .set("draft.dflash_config.selector_top_k", "16")
+         .set("draft.dflash_config.target_layer_ids", "1 4 6");
+        return k;
+    };
+    auto df2_iq8r_encs = [](RadBuilder* b) {
+        RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+        b->encs = { { "dflash.draft_head", u2 } };
+        for (const char* t : { "dflash.fc.weight", "attn_qkv.weight", "attn_q.weight",
+                               "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                               "ffn_gate_up.weight", "ffn_down.weight" })
+            b->encs.push_back({ t, iq8r_enc() });
+        b->encs.push_back({ "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+    };
+
+    for (bool skip_norm : { false, true }) {
+        MetaKV mk = looped_meta(skip_norm);
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                df2_iq8r_encs(&b);
+                RadBuildCtx ctx = dspark_ctx(rank, world);
+                ctx.kv_dtype = RAD_I8;
+                REQUIRE_EQ(llama_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+                CHECK_EQ(llama_fp8::g_model[rank].n_phys, 4);
+                CHECK_EQ(llama_fp8::g_model[rank].n_loops, 2);
+                CHECK_EQ(llama_fp8::g_model[rank].n_main, 8);
+                CHECK_EQ(llama_fp8::g_model[rank].layers.size(), (size_t)4);
+                CHECK_EQ(llama_fp8::g_model[rank].n_taps, 3);
+                CHECK_EQ(llama_fp8::g_model[rank].loop_final_norm, !skip_norm);
+                CHECK_EQ(b.binds.size(), (size_t)10);
+                CHECK_EQ(b.binds[0].first, 0);
+                CHECK_EQ(b.binds[7].first, 7);
+                CHECK_EQ(b.binds[8].first, 8);
+                CHECK_EQ(b.binds[9].first, 9);
+                CHECK(b.binds[7].second != b.binds[8].second);
+                const auto ver = kit(b, { 8 }, {});
+                const auto ctxp = context_pass(b, *ver);
+                const auto qry = query_pass(b, 1, 8, 7);
+                const auto v = run_passes(b, llama_fp8::step,
+                                          { ver.get(), ctxp.get(), qry.get() },
+                                          rank, world);
+                CHECK_PASSES(b, v);
+            }
+    }
+}
+
 /* ==================================================================== qwen4exp_fp8 stepped */
 
 namespace {

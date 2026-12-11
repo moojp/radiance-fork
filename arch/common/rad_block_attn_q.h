@@ -93,7 +93,7 @@ struct AttnQ {
                  int64_t rotary_dim, const Wire& wire, const Src& src,
                  bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step(RadCtx* c, const RadBatch* batch, int kv_layer = -1) const;
 };
 
 inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
@@ -304,7 +304,8 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     return RAD_OK;
 }
 
-inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void AttnQ::step(RadCtx* c, const RadBatch* batch, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -324,7 +325,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
         if (op_qkr_store && T <= qkr_rows) {
             RAD_ISSUE_N(c, op_qkr_store, T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         rope_posmc(g, batch, T), RAD_W(w_q_norm), RAD_W(w_k_norm),
-                        praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                        praw(slot, RAD_I32, T), kv_cache(kv, kl));
         } else {
             if (head_norms) {
                 RAD_ISSUE_N(c, op_q_norm, T * g.n_head, brows(w.q, T), RAD_W(w_q_norm),
@@ -337,7 +338,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
                 RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
             }
             RAD_ISSUE(c, op_kv_store, brows(w.k, T), brows(w.v, T),
-                      praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                      praw(slot, RAD_I32, T), kv_cache(kv, kl));
         }
     } else {
         qkv.step(c, w.h, w.qkv, T);
@@ -354,13 +355,13 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE(c, op_kv_store,
                   head_norms ? brows(w.k, T) : bcol(w.qkv, q_dim, kv_dim, T),
                   bcol(w.qkv, q_dim + kv_dim, kv_dim, T),
-                  praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                  praw(slot, RAD_I32, T), kv_cache(kv, kl));
         if (!head_norms) RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
     }
 
     if (w_sink)
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, layer),
+                    brows(w.q, T), kv_cache(kv, kl),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
@@ -368,7 +369,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_sink), brows(w.attn.x, T));
     else
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, layer),
+                    brows(w.q, T), kv_cache(kv, kl),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
