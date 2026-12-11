@@ -2008,7 +2008,7 @@ TEST(a_scored_request_names_at_most_the_candidate_cap) {
         rs[i]->max_tokens = 1;
         rs[i]->prompt.assign(16, 7);
         rs[i]->token_scores = std::make_shared<TokenScores>();
-        rs[i]->token_scores->tokens.assign(4096 + i, 1);
+        rs[i]->token_scores->tokens.assign(65536 + i, 1);
     }
     int rc[2] = { -1, -1 };
     f.sch.add_all(rs, 2, rc);
