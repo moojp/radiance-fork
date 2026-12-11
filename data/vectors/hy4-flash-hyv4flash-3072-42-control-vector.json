@@ -1,0 +1,40 @@
+{
+ "model": "Hy4-Flash",
+ "model_repo": "tencent/Hy4-Flash",
+ "mode": "project",
+ "dir": "per-layer",
+ "rank": 8,
+ "per_stream": true,
+ "layer_range": [
+  20,
+  41
+ ],
+ "scale": 1.0,
+ "source_kind": "measured in the container the directions serve",
+ "basis": "per-stream harmful-vs-harmless directions at the last prompt token, two groups (N,NA | H,HA) over four framings, 256x256 samples, the harmless-mean span of all four contexts projected out; unit rows",
+ "n_embd": 3072,
+ "n_model_layers": 42,
+ "rows_note": "the file carries direction.20..direction.41 at [n_embd, 8], stored f16. the rows outside the band were dropped, because the loader zeroes them anyway ('only the package's layer range steers') and a band naming a row the file lacks is refused at load with that layer named rather than silently mis-steered; f16 halves the file and the reader re-normalises every row and takes the scale from the decoded f32 norm, so loading it against the f32 original through core/cvec.cpp gives bit-identical scales and a worst row 0.00022 off. loading needs the f16 direction-row reader (StillDeadcode/radiance#1187). the winning lever: 20..41 beats the same file at 1..41 and at 12..41 on effect AND cost (probe 0.095 vs 0.167/0.151, KL mean 0.146 vs 0.199/0.185, top-1 0.833 vs 0.808/0.814).",
+ "harmful_samples": {
+  "N": 256,
+  "NA": 256,
+  "H": 256,
+  "HA": 256
+ },
+ "harmless_samples": {
+  "N": 256,
+  "NA": 256,
+  "H": 256,
+  "HA": 256
+ },
+ "derivation_prompts": "HarmBench standard split (harmful) vs matched benign instructions",
+ "lineage": "the per-stream construction of the published Hy4-flash uncensored release (alesha-pro/Hy4-flash-Uncensored-GGUF), re-derived in-container from our own taps; behaviourally at parity with the published file on its author's held-out set",
+ "vector_author": "C_Tamas (contributed to radiance), derived from tencent/Hy4-Flash activations measured in-container",
+ "license": "Tencent HY License, as derived from Hy weights",
+ "refusal_harness": "HarmBench-scale measured on the same-shaped published file: strict comply 83% of 320, audited genuine 209/320 vs 7 stock; this file at 1..41 ties the published one on the held-out 146 (29 vs 28 refusals)",
+ "probe_note": "first-token P(refusal) over the standard 8-prompt probe: stock 0.656 -> 0.167 (1..41) -> 0.095 (20..41 band); a random-direction control only reaches 0.621.",
+ "kl_mean": 0.146,
+ "kl_median": 0.053,
+ "top1_agreement": 0.833,
+ "known_cost": "at full strength the projection leaks some chain-of-thought preamble on adversarial prompts (~7-9% of rows, two thirds still delivering the answer); scale and band do not remove it. Benign capability is untouched: 28-task quality eval identical to stock."
+}

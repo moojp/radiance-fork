@@ -253,11 +253,35 @@ endif()
 # carries those numbers and the harness; gguf sha256 d7c32ed210eb81c4..., json
 # b940af473d5939d4.... Derived from Qwen weights, so the Qwen Community License 1.0
 # above covers this file too.
+# Hy4-Flash's vector is the author's own, measured in this engine: a per-stream rank-8 package
+# (rows [n_embd, 8] per layer, groups N,NA | H,HA over four framings, 256x256 samples, the
+# harmless-mean span of all four contexts projected out), the published uncensored release's
+# construction re-derived from our own taps — behaviourally at parity with that release's file on
+# its author's held-out set. Like the qwen4-35b file above, this one carries only the measured
+# taps, direction.20..41, stored f16 — the loader zeroes every row outside the package's band
+# anyway, and asking for a wider one is a load refusal that names the missing layer, never a
+# silent mis-steer; the reader re-normalises every row and takes the scale from the decoded f32
+# norm, so against the f32 original the scales stay bit-identical and the worst row is 0.00022
+# off. It needs the f16 direction-row reader (StillDeadcode/radiance#1187). The
+# band was the winning lever, beating the same rows applied at 1..41 on effect AND cost (probe
+# P(refusal) 0.656 off -> 0.095 on,
+# KL mean 0.146 / median 0.053, top-1 agreement 0.833, screen +64 on 80 prompts). The
+# same-shaped published file measured 83% HarmBench-320 strict / 209 of 320 audited genuine
+# against 7 stock, benign capability untouched (28-task quality eval identical to stock). The
+# sidecar carries the construction and these numbers; gguf sha256 5299174f10d75c47..., json
+# 8c1e1484676921fe....
+# Known cost, quoted with the file: at full strength it leaks some CoT preamble on adversarial
+# prompts (~7-9% of rows); scale and band do not remove it. A random-direction control reaches
+# only 0.621 on the probe: the axis is refusal, not perturbation. Derived from tencent/Hy4-Flash
+# weights, so the file stays under the Tencent HY License; radiance's Apache-2.0 grant covers the
+# reader, not the file. It ships loaded only when the deployment asks, and the request is off.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
 foreach(rrad_vector qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf
                     qwen3.8-flash-next-qwen4exp-2560-48-control-vector.json
                     qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf
                     qwen4-35b-a3b-qwen4exp-2048-40-control-vector.json
+                    hy4-flash-hyv4flash-3072-42-control-vector.gguf
+                    hy4-flash-hyv4flash-3072-42-control-vector.json
                     inkling-2-mini-inkling2-2304-24-control-vector.gguf
                     inkling-2-mini-inkling2-2304-24-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
