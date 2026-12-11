@@ -1,5 +1,5 @@
-/* gen_attn_cross.hip -- attn_cross, hardware-neutral: dense varlen attention whose keys are a run of
- * their own per entry (docs/OPS.md):
+/* gen_attn_cross.hip -- attn_cross and attn_dense, hardware-neutral: dense varlen attention whose
+ * keys are a run of their own per entry (docs/OPS.md):
  *
  *     entry s: queries rows [cu[s], cu[s+1]) of q, keys and values rows [cu_k[s], cu_k[s+1]) of k, v
  *     causal:  query i of the entry sees key j of its run when j <= i, both counted from the start
@@ -11,12 +11,18 @@
  * family: it uses 32-lane groups only (a wave64 card runs two of them a wave), plain loads, and LDS
  * well under gfx906's 64 KiB.
  *
- * One workgroup a (query row, KV head); its 32-lane groups are the query heads that share that KV
- * head (up to 8 at a time, more in passes). The run's keys and values stream through LDS 32 rows
- * at a time; each lane scores one key of the tile against its group's query, d ascending in f32
- * (fp contract off: libref's dot, bit for bit), and the tile folds into an online softmax (running
- * maximum and sum, f32) and a 32-lane-strided f32 accumulator of head_dim / 32 values a lane. The
- * output is the accumulator over the sum, rounded once to bf16.
+ * One workgroup a run of query rows of one KV head; its 32-lane groups are (query row, query head)
+ * pairs: the query heads that share the KV head (up to 8 at a time, more in passes) and, when there
+ * are fewer than 8 of them, as many consecutive rows as fill eight groups -- at gqa 1 (a vision
+ * tower) eight rows share every key tile. The rows' keys and values stream through LDS 32 rows at a
+ * time, each group masking the keys outside its own row's run; each lane scores one key of the tile
+ * against its group's query, d ascending in f32 (fp contract off: libref's dot, bit for bit), and
+ * the tile folds into an online softmax (running maximum and sum, f32) and a 32-lane-strided f32
+ * accumulator of ceil(head_dim / 32) values a lane. The output is the accumulator over the sum,
+ * rounded once to bf16. head_dim is any multiple of 32 up to 256, or 72 or 80.
+ *
+ * attn_dense (gen_rad_attn_dense) is the same kernel with each entry's keys its own rows: the
+ * self-attention form, which a vision tower issues at head_dim 72 and libv20 / libr2d do not serve.
  *
  * libref takes the maximum over the whole run first and sums once; the online form rescales per
  * tile, so the two agree to f32 rounding, not byte for byte.
@@ -34,72 +40,94 @@
 
 namespace gen_xattn {
 
-enum { kTile = 32, kMaxGroups = 8, kMaxE = 8 };   /* head_dim = 32 E, E in 1..8 */
+enum { kTile = 32, kMaxGroups = 8, kMaxHD = 256 };
 
 struct XArgs {
     const uint16_t* q; const uint16_t* k; const uint16_t* v; uint16_t* o;
     const int32_t* cu; const int32_t* cuk;
     long long q_ld, k_ld, v_ld, o_ld;              /* row pitches, elements */
-    long long tk;                                  /* key rows k and v hold */
+    long long tq, tk;                              /* query rows; key rows k and v hold */
     int n_seq, gqa, causal;
+    int rows;                                      /* query rows a workgroup */
     float scale;
 };
 
-template <int E>
+/* A 32-lane group's (query row, head): rows `rows` consecutive query rows of one KV head, each with
+ * min(gqa, 8) of its query heads at a time. At gqa 1 (a vision tower) that is eight rows sharing
+ * each key tile rather than one row a workgroup. */
+template <int HD>
 __global__ __launch_bounds__(kMaxGroups * 32) void xattn_kernel(XArgs A)
 {
-    constexpr int HD = 32 * E;
+    constexpr int E = (HD + 31) / 32;              /* accumulator values a lane */
     constexpr int KP = HD + 2;                     /* K row pitch in LDS: lanes read rows apart */
     __shared__ uint16_t ks[kTile * KP];
     __shared__ uint16_t vs[kTile * HD];
     __shared__ float    qs[kMaxGroups * HD];
+    __shared__ long long s_lo[kMaxGroups], s_hi[kMaxGroups];
 
-    const long long i = blockIdx.x;
     const int kh = (int)blockIdx.y;
-
-    /* The entry holding row i: the last s with cu[s] <= i (an empty entry never holds a row). */
-    if (i < A.cu[0] || i >= A.cu[A.n_seq]) return;              /* uniform: before any barrier */
-    int lo = 0, hi = A.n_seq;
-    while (hi - lo > 1) {
-        const int mid = (lo + hi) >> 1;
-        if (A.cu[mid] <= i) lo = mid; else hi = mid;
-    }
-    const long long b0 = A.cu[lo];
-    const long long k0 = A.cuk[lo];
-    long long k1 = A.cuk[lo + 1];
-    if (k1 > A.tk) k1 = A.tk;
-    long long jend = k1;
-    if (A.causal && k0 + (i - b0) + 1 < jend) jend = k0 + (i - b0) + 1;
-
     const int lane = (int)(threadIdx.x & 31u), grp = (int)(threadIdx.x >> 5);
     const int G = (int)(blockDim.x >> 5);
+    const int hp = G / A.rows;                     /* query heads a pass */
+    const int r = grp / hp, hg = grp - r * hp;
+    const long long i = (long long)blockIdx.x * A.rows + r;
 
-    for (int h0 = 0; h0 < A.gqa; h0 += G) {
-        const bool active = h0 + grp < A.gqa;
-        const long long h = (long long)kh * A.gqa + h0 + grp;
+    /* The entry holding row i: the last s with cu[s] <= i (an empty entry never holds a row). A
+     * group whose row is outside every entry, or past the last row, only helps load tiles. */
+    const bool row_ok = r < A.rows && i < A.tq && i >= A.cu[0] && i < A.cu[A.n_seq];
+    long long k0 = 0, jend = 0;
+    if (row_ok) {
+        int lo = 0, hi = A.n_seq;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (A.cu[mid] <= i) lo = mid; else hi = mid;
+        }
+        const long long b0 = A.cu[lo];
+        k0 = A.cuk[lo];
+        long long k1 = A.cuk[lo + 1];
+        if (k1 > A.tk) k1 = A.tk;
+        jend = k1;
+        if (A.causal && k0 + (i - b0) + 1 < jend) jend = k0 + (i - b0) + 1;
+        if (jend < k0) jend = k0;
+    }
+    if (lane == 0) { s_lo[grp] = row_ok ? k0 : (long long)1 << 62; s_hi[grp] = row_ok ? jend : 0; }
+    __syncthreads();
+    long long t_lo = (long long)1 << 62, t_hi = 0;
+    for (int g = 0; g < G; ++g) {
+        if (s_hi[g] > s_lo[g]) {
+            t_lo = s_lo[g] < t_lo ? s_lo[g] : t_lo;
+            t_hi = s_hi[g] > t_hi ? s_hi[g] : t_hi;
+        }
+    }
+
+    for (int h0 = 0; h0 < A.gqa; h0 += hp) {
+        const bool active = row_ok && h0 + hg < A.gqa;
+        const long long h = (long long)kh * A.gqa + h0 + hg;
         __syncthreads();                                         /* qs of the previous pass */
         if (active) {
 #pragma unroll
             for (int e = 0; e < E; ++e)
-                qs[grp * HD + lane + 32 * e] = gen_bf2f(A.q[i * A.q_ld + h * HD + lane + 32 * e]);
+                if (lane + 32 * e < HD)
+                    qs[grp * HD + lane + 32 * e] = gen_bf2f(A.q[i * A.q_ld + h * HD + lane + 32 * e]);
         }
         float m = -INFINITY, l = 0.0f, acc[E];
 #pragma unroll
         for (int e = 0; e < E; ++e) acc[e] = 0.0f;
 
-        for (long long t0 = k0; t0 < jend; t0 += kTile) {
-            const int nk = (int)((jend - t0) < kTile ? (jend - t0) : kTile);
+        for (long long t0 = t_lo; t0 < t_hi; t0 += kTile) {
+            const int nk = (int)((t_hi - t0) < kTile ? (t_hi - t0) : kTile);
             __syncthreads();                                     /* the previous tile is read */
             for (int idx = (int)threadIdx.x; idx < nk * HD; idx += (int)blockDim.x) {
-                const int r = idx / HD, d = idx - r * HD;
-                ks[r * KP + d] = A.k[(t0 + r) * A.k_ld + (long long)kh * HD + d];
-                vs[r * HD + d] = A.v[(t0 + r) * A.v_ld + (long long)kh * HD + d];
+                const int rr = idx / HD, d = idx - rr * HD;
+                ks[rr * KP + d] = A.k[(t0 + rr) * A.k_ld + (long long)kh * HD + d];
+                vs[rr * HD + d] = A.v[(t0 + rr) * A.v_ld + (long long)kh * HD + d];
             }
             __syncthreads();
             if (!active) continue;
 
             float sc = -INFINITY;
-            if (lane < nk) {
+            const long long j = t0 + lane;
+            if (lane < nk && j >= k0 && j < jend) {
                 const float* qr = qs + grp * HD;
                 const uint16_t* kr = ks + lane * KP;
                 float dot = 0.0f;
@@ -116,7 +144,8 @@ __global__ __launch_bounds__(kMaxGroups * 32) void xattn_kernel(XArgs A)
             for (int u = 0; u < nk; ++u) {
                 const float pu = __shfl(p, u, 32);
 #pragma unroll
-                for (int e = 0; e < E; ++e) acc[e] += pu * gen_bf2f(vs[u * HD + lane + 32 * e]);
+                for (int e = 0; e < E; ++e)
+                    if (lane + 32 * e < HD) acc[e] += pu * gen_bf2f(vs[u * HD + lane + 32 * e]);
             }
             m = m_new;
         }
@@ -125,7 +154,9 @@ __global__ __launch_bounds__(kMaxGroups * 32) void xattn_kernel(XArgs A)
             const float inv = l > 0.0f ? 1.0f / l : 0.0f;
 #pragma unroll
             for (int e = 0; e < E; ++e)
-                A.o[i * A.o_ld + h * HD + lane + 32 * e] = gen_f2bf(l > 0.0f ? acc[e] * inv : 0.0f);
+                if (lane + 32 * e < HD)
+                    A.o[i * A.o_ld + h * HD + lane + 32 * e] =
+                        gen_f2bf(l > 0.0f ? acc[e] * inv : 0.0f);
         }
     }
 }
@@ -149,15 +180,12 @@ bool head_rows(const RadTensor* t, long long hd, long long* n_tok, long long* n_
     return *ld >= width || *n_tok == 1;
 }
 
-}  // namespace gen_xattn
+/* The head dims instantiated: every multiple of 32 up to 256 and the vision towers' 72 and 80. */
+bool hd_ok(long long hd) { return hd > 0 && hd <= kMaxHD && (hd % 32 == 0 || hd == 72 || hd == 80); }
 
-/* attn_cross: q, k, v, cu_seqlens, cu_k, out. */
-extern "C" int gen_rad_attn_cross(const RadArgs* a, RadStream stream)
+int launch(const RadArgs* a, RadStream stream, const RadTensor* Q, const RadTensor* K,
+           const RadTensor* V, const RadTensor* CU, const RadTensor* CUK, const RadTensor* O)
 {
-    using namespace gen_xattn;
-    if (!a || a->n_t < 6) return GEN_NO(RAD_E_INVAL);
-    const RadTensor *Q = gen_opt(a, 0), *K = gen_opt(a, 1), *V = gen_opt(a, 2);
-    const RadTensor *CU = gen_opt(a, 3), *CUK = gen_opt(a, 4), *O = gen_opt(a, 5);
     if (!Q || !K || !V || !CU || !CUK || !O || !Q->data || !K->data || !V->data || !CU->data ||
         !CUK->data || !O->data)
         return GEN_NO(RAD_E_INVAL);
@@ -167,7 +195,7 @@ extern "C" int gen_rad_attn_cross(const RadArgs* a, RadStream stream)
     const long long hd = gen_geti_or(a, "head_dim", 0), gqa = gen_geti_or(a, "gqa", 1);
     const long long causal = gen_geti_or(a, "causal", 0);
     if (hd <= 0 || gqa <= 0 || causal < 0 || causal > 1) return GEN_NO(RAD_E_SHAPE);
-    if (hd % 32 || hd / 32 > kMaxE) return GEN_NO(RAD_E_UNSUPPORTED);
+    if (!hd_ok(hd)) return GEN_NO(RAD_E_UNSUPPORTED);
     if (!gen_contig(CU) || CU->rank != 1 || CU->shape[0] < 2 || !gen_contig(CUK) ||
         rad_host::numel(CUK) < CU->shape[0] || CU->shape[0] - 1 > 0x7fffffff)
         return GEN_NO(RAD_E_SHAPE);
@@ -187,24 +215,53 @@ extern "C" int gen_rad_attn_cross(const RadArgs* a, RadStream stream)
     A.v = (const uint16_t*)V->data; A.o = (uint16_t*)O->data;
     A.cu = (const int32_t*)CU->data; A.cuk = (const int32_t*)CUK->data;
     A.q_ld = q_ld; A.k_ld = k_ld; A.v_ld = v_ld; A.o_ld = o_ld;
+    A.tq = tq;
     A.tk = tk < tv ? tk : tv;
     A.n_seq = (int)(CU->shape[0] - 1);
     A.gqa = (int)gqa;
     A.causal = (int)causal;
     A.scale = (float)gen_getf(a, "scale", 1.0 / std::sqrt((double)hd));
 
-    const int groups = gqa < kMaxGroups ? (int)gqa : kMaxGroups;
-    const dim3 grid((unsigned)tq, (unsigned)hk), block((unsigned)(32 * groups));
+    const int hp = gqa < kMaxGroups ? (int)gqa : kMaxGroups;
+    A.rows = kMaxGroups / hp;
+    const dim3 grid((unsigned)((tq + A.rows - 1) / A.rows), (unsigned)hk);
+    const dim3 block((unsigned)(32 * hp * A.rows));
     hipStream_t s = (hipStream_t)stream;
-    switch (hd / 32) {
-        case 1: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<1>), grid, block, s, A); break;
-        case 2: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<2>), grid, block, s, A); break;
-        case 3: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<3>), grid, block, s, A); break;
-        case 4: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<4>), grid, block, s, A); break;
-        case 5: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<5>), grid, block, s, A); break;
-        case 6: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<6>), grid, block, s, A); break;
-        case 7: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<7>), grid, block, s, A); break;
-        default: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<8>), grid, block, s, A); break;
+    switch (hd) {
+        case 32:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<32>),  grid, block, s, A); break;
+        case 64:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<64>),  grid, block, s, A); break;
+        case 72:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<72>),  grid, block, s, A); break;
+        case 80:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<80>),  grid, block, s, A); break;
+        case 96:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<96>),  grid, block, s, A); break;
+        case 128: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<128>), grid, block, s, A); break;
+        case 160: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<160>), grid, block, s, A); break;
+        case 192: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<192>), grid, block, s, A); break;
+        case 224: GEN_KLAUNCH(GEN_KNAME(xattn_kernel<224>), grid, block, s, A); break;
+        default:  GEN_KLAUNCH(GEN_KNAME(xattn_kernel<256>), grid, block, s, A); break;
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+}
+
+}  // namespace gen_xattn
+
+/* attn_cross: q, k, v, cu_seqlens, cu_k, out. */
+extern "C" int gen_rad_attn_cross(const RadArgs* a, RadStream stream)
+{
+    using namespace gen_xattn;
+    if (!a || a->n_t < 6) return GEN_NO(RAD_E_INVAL);
+    return launch(a, stream, gen_opt(a, 0), gen_opt(a, 1), gen_opt(a, 2), gen_opt(a, 3),
+                  gen_opt(a, 4), gen_opt(a, 5));
+}
+
+/* attn_dense: q, k, v, cu_seqlens, out -- attn_cross with each entry's keys its own rows. The
+ * window, block-mask and fractional-segment forms are other rows' (refused here, not ignored). */
+extern "C" int gen_rad_attn_dense(const RadArgs* a, RadStream stream)
+{
+    using namespace gen_xattn;
+    if (!a || a->n_t < 5) return GEN_NO(RAD_E_INVAL);
+    if (gen_geti_or(a, "window", 0) != 0 || gen_geti_or(a, "window_right", 0) != 0 ||
+        gen_geti_or(a, "block", 0) != 0 || gen_geti_or(a, "cu_div", 1) != 1)
+        return GEN_NO(RAD_E_UNSUPPORTED);
+    const RadTensor* cu = gen_opt(a, 3);
+    return launch(a, stream, gen_opt(a, 0), gen_opt(a, 1), gen_opt(a, 2), cu, cu, gen_opt(a, 4));
 }
