@@ -326,6 +326,14 @@ int     r4d_rad_attn_decode_h128_gqa7_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa7_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa7_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa7_scratch(const RadArgs*);
+/* SIX queries a KV head, head_dim 128 -- Nanbeige4.3-3B (48 over 8) and its DFlash2 drafter.
+ * Same body at 24 warps and a 60-row decode cap (r4d_attn_paged_h128_gqa6.hip). */
+int     r4d_rad_attn_prefill_h128_gqa6_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa6_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa6_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa6_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa6_scratch(const RadArgs*);
 /* ONE query a KV head, head_dim 128 -- plain MHA, the Unlimited-OCR decoder (10 over 10). Both
  * legs from the generic body instantiated at ratio 1 (r4d_attn_paged_h128_gqa1.hip). */
 int     r4d_rad_attn_prefill_h128_gqa1_i8 (const RadArgs*, RadStream);

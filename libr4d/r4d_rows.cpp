@@ -1084,6 +1084,26 @@ static const RadConstraint cAttnDecodeH128G7Bf16[] = {
     C_GE("causal", 0), C_LE("q_len", 9), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 
+/* Six queries per kv head at head_dim 128 (Nanbeige4.3-3B: 48 query heads over 8, and its
+ * DFlash2 drafter), from r4d_attn_paged_h128_gqa6.hip. 24 warps (64 query positions per prefill
+ * block) and a 60-row decode cap (ten query positions). */
+static const RadConstraint cAttnPrefillH128G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G6Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G6Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+
 /* head_dim 128 at ratio ONE: plain MHA (the Unlimited-OCR decoder, 10 query heads over 10), from
  * r4d_attn_paged_h128_gqa1.hip. The decode leg caps at 64 query rows, which at this ratio is a
  * plain q_len <= 64; the prefill leg has no query-row cap. */
@@ -4117,6 +4137,33 @@ ROW_DEV("attn_decode_h128_gqa7_bf16kv", "attn_paged", "attn",
     "head_dim 128, 7 queries per kv head, paged block 16, q_len*gqa <= 63, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G7Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa7_bf16, r4d_rad_attn_decode_h128_gqa7_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+/* Six queries per kv head at head_dim 128, from r4d_attn_paged_h128_gqa6.hip: Nanbeige4.3-3B,
+ * 48 query heads over 8, and its DFlash2 drafter. 64 query positions a prefill block (24 warps),
+ * and a decode workgroup of 60 rows -- ten query positions. */
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa6_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 6 queries per kv head, paged block 16, varlen",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G6I8, r4d_rad_attn_prefill_h128_gqa6_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa6_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 6 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G6Bf16, r4d_rad_attn_prefill_h128_gqa6_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa6_i8", "attn_paged", "attn",
+    D_3,
+    "head_dim 128, 6 queries per kv head, paged block 16, q_len*gqa <= 60, no window",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G6I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa6_i8, r4d_rad_attn_decode_h128_gqa6_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa6_bf16kv", "attn_paged", "attn",
+    D_3,
+    "head_dim 128, 6 queries per kv head, paged block 16, q_len*gqa <= 60, no window",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G6Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa6_bf16, r4d_rad_attn_decode_h128_gqa6_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_prefill_h128_gqa2_i8", "attn_paged", "attn",
     D_0,
