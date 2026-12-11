@@ -122,6 +122,7 @@ static const RadConstraint cAttnLocalRel[] = {
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
 static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
+static const RadConstraint cPoolRows[] = { C_IN("dtype", "bf16 f32") };
 static const RadConstraint cBlockSparse[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
 static const RadConstraint cMoeBiasAdd[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
@@ -794,8 +795,8 @@ ROW_DEV_NOTUNE("pool_rows_wide_bf16", "pool_rows", "elem",
 ROW_DEV_NOTUNE("pool_rows_bf16", "pool_rows", "elem",
     "mean of every k consecutive rows, then a multiplier: a vision pooler over windows its processor laid out consecutively",
     "any n and k; a workgroup an output row, a thread a column",
-    "bf16 in and out, f32 sum, two roundings",
-    GEN_PRIO_ONLY, cAttnUmt5, gen_rad_pool_rows),
+    "bf16 in, bf16 or f32 out (dtype), f32 sum, two roundings",
+    GEN_PRIO_ONLY, cPoolRows, gen_rad_pool_rows),
 ROW_DEV_NOTUNE("pool_cols_bf16", "pool_cols", "elem",
     "mean of every k consecutive columns within a row, then a multiplier: an encoder posterior's adaptive-average pooling over the feature axis",
     "any n and k with n % k == 0; a thread an output column",

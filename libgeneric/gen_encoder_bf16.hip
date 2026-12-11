@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -333,10 +334,10 @@ __global__ __launch_bounds__(kQkThreads) void qk_norm_rope_any_kernel(
 
 // ---------------------------------------------------------------------------- pool_rows / pool_cols
 // ref_pool_rows / ref_pool_cols: mean of k adjacent rows or columns, summed in f32 and rounded to
-// bf16, then times `mult` and rounded again.
-template <bool COLS>
+// y's dtype (bf16, or f32 for pool_rows), then times `mult` and rounded again.
+template <bool COLS, typename TY = uint16_t>
 __global__ __launch_bounds__(kThreads) void pool_kernel(
-    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t k, float mult,
+    const uint16_t* __restrict__ x, TY* __restrict__ y, uint32_t n, uint32_t k, float mult,
     uint32_t x_ld, uint32_t y_ld, uint32_t M, uint32_t nblk_c, uint32_t grid_r) {
     /* 1D flattened grid (nblk_c * grid_r): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM
      * omits the 16-bit mask when blockIdx.z is unused and upper bits from trap/CWSR state can leak
@@ -353,8 +354,12 @@ __global__ __launch_bounds__(kThreads) void pool_kernel(
                                     : ((size_t)r * k + j) * x_ld + i;
             acc += bf2f(x[idx]);
         }
-        const float mean = bf2f(f32_to_bf16(acc * (1.0f / (float)k)));
-        y[(size_t)r * y_ld + i] = f32_to_bf16(mean * mult);
+        if constexpr (std::is_same_v<TY, float>) {
+            y[(size_t)r * y_ld + i] = acc * (1.0f / (float)k) * mult;
+        } else {
+            const float mean = bf2f(f32_to_bf16(acc * (1.0f / (float)k)));
+            y[(size_t)r * y_ld + i] = f32_to_bf16(mean * mult);
+        }
     }
 }
 
@@ -857,16 +862,22 @@ static inline uint32_t flat_grid_rows(uint32_t nblk_c, int rows) {
     return r < cap ? r : cap;
 }
 
-extern "C" int gen_pool_rows_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
-                                  int y_ld, long stream) {
+extern "C" int gen_pool_rows_bf16(long x, long y, int y_f32, int rows, int n, int k, float mult,
+                                  int x_ld, int y_ld, long stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0) return -2;
     const uint32_t nblk_c = ((uint32_t)n + kThreads - 1) / kThreads;
     const uint32_t grid_r = flat_grid_rows(nblk_c, rows);
-    hipLaunchKernelGGL(pool_kernel<false>, dim3(nblk_c * grid_r), dim3(kThreads), 0,
-                       (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)y, (uint32_t)n,
-                       (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows,
-                       nblk_c, grid_r);
+    if (y_f32)
+        hipLaunchKernelGGL((pool_kernel<false, float>), dim3(nblk_c * grid_r), dim3(kThreads), 0,
+                           (hipStream_t)stream, (const uint16_t*)x, (float*)y, (uint32_t)n,
+                           (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows,
+                           nblk_c, grid_r);
+    else
+        hipLaunchKernelGGL(pool_kernel<false>, dim3(nblk_c * grid_r), dim3(kThreads), 0,
+                           (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)y, (uint32_t)n,
+                           (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows,
+                           nblk_c, grid_r);
     return hip_rc();
 }
 
@@ -1269,7 +1280,7 @@ extern "C" int gen_rad_pool_rows(const RadArgs* a, RadStream s) {
     const RadTensor* Y = gen_opt(a, 1);
     if (!X || !Y) return GEN_NO(RAD_E_INVAL);
     GEN_NEED(dt_bf16(X));
-    GEN_NEED(dt_bf16(Y));
+    if (Y->dtype != RAD_F32) GEN_NEED(dt_bf16(Y));
     const long long n = gen_geti_or(a, "n", 0), k = gen_geti_or(a, "k", 0);
     if (n <= 0 || k <= 0) return GEN_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
@@ -1277,7 +1288,8 @@ extern "C" int gen_rad_pool_rows(const RadArgs* a, RadStream s) {
     const long long y_ld = gen_rows_pitch(Y, n, &My);
     if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (Mx <= 0 || Mx % k || My < Mx / k) return GEN_NO(RAD_E_SHAPE);
-    return enc_status(gen_pool_rows_bf16(gen_addr(X), gen_addr(Y), (int)(Mx / k), (int)n, (int)k,
+    return enc_status(gen_pool_rows_bf16(gen_addr(X), gen_addr(Y), Y->dtype == RAD_F32, (int)(Mx / k),
+                                         (int)n, (int)k,
                                          (float)gen_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
                                          (long)(uintptr_t)s));
 }
