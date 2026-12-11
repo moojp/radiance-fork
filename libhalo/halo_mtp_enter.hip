@@ -36,8 +36,9 @@ __device__ __forceinline__ void mtp_ss_kernel_body(const uint16_t* __restrict__ 
                                                      float* __restrict__ ss,
                                                      long n, int hc, long hrow, long erow) {
     __shared__ float red[8];
-    const long r = blockIdx.x;
-    const int c = blockIdx.y;
+    const int nc = hc + 1;
+    const long r = (long)blockIdx.x / nc;
+    const int c = (int)((long)blockIdx.x - r * nc);
     const uint16_t* src = c < hc ? h + r * hrow + (long)c * n : e + r * erow;
     const int tid = threadIdx.x;
     float acc = 0.0f;
@@ -82,8 +83,9 @@ __device__ __forceinline__ void mtp_norm_kernel_body(const uint16_t* __restrict_
                                                        long hrow, long erow, float eps,
                                                        float wadd) {
     __shared__ float sc_sh;
-    const long r = blockIdx.x;
-    const int c = blockIdx.y;
+    const int nc = hc + 1;
+    const long r = (long)blockIdx.x / nc;
+    const int c = (int)((long)blockIdx.x - r * nc);
     const int tid = threadIdx.x;
     if (tid == 0) {
         float sc;
@@ -520,14 +522,16 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
     const bool dec = f8 && rows * hc <= kMtfRows && (n / 128) % kMtfS == 0 &&
                      n / 128 / kMtfS <= kMtfSubMax &&
                      ((uintptr_t)halo_p(fch) & 15u) == 0 && ((uintptr_t)halo_p(fce) & 15u) == 0;
+    const uint64_t mtp_wg = (uint64_t)rows * (uint64_t)(hc + 1);
+    if (mtp_wg > UINT32_MAX) return HALO_NO(RAD_E_SHAPE);
     if (dec) {
         /* The decode form's launches have chained forms (halo_chain.h), where the row resolved
          * with `chain`. */
         auto launch_dec = [&](auto ch) {
             using CH = decltype(ch);
-            mtp_ss_kernel<CH><<<dim3((unsigned)rows, (unsigned)(hc + 1)), 256, 0, st>>>(
+            mtp_ss_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
                 (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
-            mtp_norm_kernel<CH><<<dim3((unsigned)rows, (unsigned)(hc + 1)), 256, 0, st>>>(
+            mtp_norm_kernel<CH><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
                 (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
                 (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
                 n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
@@ -567,10 +571,10 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
         We = Web;
     }
 
-    mtp_ss_kernel<HaloUnchained><<<dim3((unsigned)rows, (unsigned)(hc + 1)), 256, 0, st>>>(
+    mtp_ss_kernel<HaloUnchained><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
         (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e), ssbuf, n, (int)hc, hrow, erow);
     if (hipGetLastError() != hipSuccess) return HALO_NO(RAD_E_DEVICE);
-    mtp_norm_kernel<HaloUnchained><<<dim3((unsigned)rows, (unsigned)(hc + 1)), 256, 0, st>>>(
+    mtp_norm_kernel<HaloUnchained><<<dim3((unsigned)mtp_wg), 256, 0, st>>>(
         (const uint16_t*)halo_p(h), (const uint16_t*)halo_p(e),
         (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
         n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
