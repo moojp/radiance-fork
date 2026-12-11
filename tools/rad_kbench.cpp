@@ -2287,6 +2287,12 @@ void usage() {
         "                     is checked at this bound. Attention is swept over context depth as\n"
         "                     well as query length, which covers the block table, the KV split\n"
         "                     and the window.\n"
+        "      --world N --rank R  with -m: declare as rank R of an N-way tensor-parallel\n"
+        "                     engine (default 1 and 0). Collectives need peer ranks, so this\n"
+        "                     is for --graph: a card family's coverage of a TP graph it has\n"
+        "                     too few cards to serve\n"
+        "      --graph FILE   with -m: write the declared graph (what --debug-graph prints)\n"
+        "                     to FILE and stop, checking nothing\n"
         "      --home DIR     $RADIANCE_HOME\n"
         "      --kernels A:B  the kernel libraries to load, first wins; default every "
         "library found\n"
@@ -2391,6 +2397,9 @@ int main(int argc, char** argv) {
      * depth is allocated per case (67 MB for the 27B at 16384). The sweep takes 2048 and 16384:
      * one past the window where the block table rebases, one well past it. */
     int64_t  max_ctx_flag = 0;
+    /* --world / --rank: the tensor-parallel place declare runs at; --graph: dump and stop. */
+    int      tp_world = 1, tp_rank = 0;
+    std::string graph_path;
     int      kv_dtype = RAD_DT_INVALID;
     int64_t  sweep_max_ctx = 16384;
     /* --record writes a fixture; with no model and no --record the tool replays one. */
@@ -2487,6 +2496,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-tok") max_tok = rint("--max-tok", 1);
         else if (a == "--max-ctx") max_ctx_flag = rint("--max-ctx", 0);
+        else if (a == "--world") tp_world = (int)rint("--world", 1);
+        else if (a == "--rank") tp_rank = (int)rint("--rank", 0);
+        else if (a == "--graph") graph_path = next("--graph");
         else if (a == "--mm-max-patches") mm_max_patches = rint("--mm-max-patches", 0);
         else if (a == "--max-bytes") max_case_bytes = rint("--max-bytes", 1) << 20;
         else if (a == "--bench-flush") { topts.footprint = rint("--bench-flush", 0) << 20; bench = true; }
@@ -2626,7 +2638,16 @@ int main(int argc, char** argv) {
      * ...) are checked; max_spec 0 would leave them out. The default depth is the plugin's
      * (rad_arch_probe), as in the engine and rad-tune, so the checked graph is the served one. */
     RadBuildCtx ctx{};
-    ctx.rank = 0; ctx.world_size = 1; ctx.max_tok = max_tok;
+    if (tp_rank >= tp_world) {
+        std::fprintf(stderr, "rad-kbench: --rank %d is not below --world %d\n", tp_rank, tp_world);
+        return 2;
+    }
+    if (tp_world > 1 && graph_path.empty()) {
+        std::fprintf(stderr, "rad-kbench: --world > 1 declares a rank whose collectives have no "
+                             "peers; use it with --graph\n");
+        return 2;
+    }
+    ctx.rank = tp_rank; ctx.world_size = tp_world; ctx.max_tok = max_tok;
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta, &probe);
     ctx.max_spec = n_spec >= 0 ? n_spec : probe.draft_depth;
@@ -2679,6 +2700,17 @@ int main(int argc, char** argv) {
     if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr,
                           rad_container_sources(f)) < 0) return 1;
     load_t.stop();
+
+    if (!graph_path.empty()) {
+        FILE* gf = std::fopen(graph_path.c_str(), "w");
+        if (!gf) { std::fprintf(stderr, "rad-kbench: cannot write %s\n", graph_path.c_str()); return 1; }
+        const std::string g = dump_graph_str(prog);
+        std::fwrite(g.data(), 1, g.size(), gf);
+        std::fclose(gf);
+        std::printf("rad-kbench: rank %d/%d, %zu ops declared, graph written to %s\n", tp_rank,
+                    tp_world, prog.ops.size() - 1, graph_path.c_str());
+        return 0;
+    }
 
     Registry& reg = rad_tools_registry();
 
