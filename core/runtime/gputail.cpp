@@ -658,6 +658,8 @@ GtOut gt_dispatch(GtState& x) {
         host_t = now;
     };
     GtBox& b = *x.box;
+    const uint32_t seq = b.seq;      /* the word this pass publishes when the card is done */
+    x.published = false;
     const int layer = b.layer;
     if (layer < 0 || layer >= kCtMaxLayers)
         return gt_fail(RAD_E_STATE, "the mailbox's layer is out of range");
@@ -801,14 +803,17 @@ GtOut gt_dispatch(GtState& x) {
         ++nl;
     }
     coff[nl] = (int32_t)ng;
-    /* The compact count is a POWER OF TWO at least as wide as the live set: each distinct count
-     * costs one selection (host work with the registry's mutex), and a count that changed with every
-     * mailbox would pay that inside the pass. The ladder bounds it to log2(kCtMaxNe) selections a
-     * layer shape for the whole run, and doubling a space of four tables is not what a mailbox costs
-     * -- the block count it saves is 85x. RADIANCE_GPU_TAIL_TEST_NE pads it further, which is the
-     * experiment that separates "cost per live expert" from "cost per table entry". */
-    int64_t ne_eff = 1;
-    while (ne_eff < nl && ne_eff < (int64_t)kCtMaxNe) ne_eff <<= 1;
+    /* The compact count is the LIVE count, exactly. It used to be rounded up to a power of two, to
+     * bound the number of kernel selections a layer shape costs (one per distinct count, host work
+     * under the registry's mutex) -- and the rounding was cheap when only the tables scaled with it.
+     * They do not: the grouped GEMM's segment height is `ceil(T / n_expert)` rounded to a power of
+     * two (libr2d/r2d_moe_i8.hip, "The segment height"), so an inflated count HALVES the rows a block
+     * serves and the same expert's plane is read once per segment. Measured on this rig at six live
+     * experts and sixteen padded rows: a compact space of six takes 73 us a chain, the same six
+     * experts in a table of thirty-two take 219. The selections the rounding saved are host
+     * microseconds on a cache miss (L.ck below remembers every count it has resolved); the reads it
+     * costs are the pass. RADIANCE_GPU_TAIL_TEST_NE pads it deliberately, which is the experiment. */
+    int64_t ne_eff = nl > 0 ? nl : 1;
     if (x.ne_test > ne_eff) ne_eff = std::min<int64_t>(x.ne_test, (int64_t)kCtMaxNe);
     if (ne_eff < nl || ne_eff > (int64_t)kCtMaxNe)
         return gt_fail(RAD_E_SHAPE, "the compact expert space is too wide");
@@ -1071,6 +1076,11 @@ GtOut gt_dispatch(GtState& x) {
                 return gt_fail(RAD_E_DEVICE, "a checked run did not reach the pinned plane");
         }
     }
+    /* THE PUBLISH IS THE CARD'S. See ct_tail_pub_k (cputail.hip): the worker used to store the done
+     * word after its stream sync, and the sync's wake put the host in the merge's path for ~90 us a
+     * pass. Enqueued last, so a failed enqueue above leaves it out and the merge's watchdog takes the
+     * mailbox, which is the contract that was already here. */
+    if (x.gdone && rad_ct_tail_pub(x.gdone, seq, s) == 0) x.published = true;
     hmark(3);  /* the enqueuing: the one bulk copy of the rows and the three launches, all queued */
     if (rad_stream_sync(s) < 0)
         return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
@@ -1117,20 +1127,9 @@ GtOut gt_dispatch(GtState& x) {
 }
 
 /* The worker: one per rank, its own stream on the tail card. It waits on the mailbox's sequence
- * word, serves one mailbox at a time, and publishes its done word only once the card has finished
- * the layer AND the pass succeeded, because the merge reads what the down GEMM wrote. */
-/* THE WORKER'S IDLE POLL, as a knob because it is the whole of the armed-arm cost and it has to be
- * measurable: with 17,640 layer-passes a four-request run and a mailbox every ~213 passes, a worker
- * that polls every 200 us wakes ~7,000 times a second (measured: 141,020 scheduler slices in 20 s,
- * 330 ms of CPU) and that wake storm -- not the 44 ms of mailbox work, which measured 0.7% -- is the
- * candidate for the residual loss. 200 us stays the default: a mailbox arrives on the layer-pass
- * the merge of THAT pass waits for, so a longer sleep trades wake rate for merge wait directly.
- * RADIANCE_GPU_TAIL_IDLE_US=0 spins (diagnostics only). */
-long gt_idle_us() {
-    static const long v = env_int("RADIANCE_GPU_TAIL_IDLE_US", 200);
-    return v < 0 ? 0 : v;
-}
-
+ * word, serves one mailbox at a time, and the card publishes the done word once it has finished the
+ * layer -- because the merge reads what the down GEMM wrote, and it reads it on this worker's card's
+ * behalf, not on this thread's. */
 void gt_worker(GtState& x) {
     /* The thread's own device, first statement: rad_dev_alloc/rad_dev_props key off the CURRENT
      * device while a launch keys off the stream, so a thread that inherits "card 0" and one day
@@ -1140,26 +1139,32 @@ void gt_worker(GtState& x) {
     std::snprintf(nm, sizeof nm, "rad-gt%d", x.rank);
     pthread_setname_np(pthread_self(), nm);
     uint32_t last = 0;
-    int idle = 0;
     uint64_t pub_ns = 0;
     while (!__atomic_load_n(&x.stop, __ATOMIC_ACQUIRE)) {
         const uint32_t seq = __atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE);
         if (seq == last) {
-            /* Back off HARD, because the alternative is measured: a spinning worker competes with
-             * the engine's own single-threaded host path on eight cores, and the tail's busy time
-             * (59 ms over a decode) could not explain an 11% loss, while a core burnt on
-             * `yield()` between mailboxes can. The wait between mailboxes is measured at 2.5 ms a
-             * mailbox, so a 20 us sleep costs nothing and a 200 us one costs 7% of a pass that
-             * takes 555 us. Spin only for the length of one pass's tail. */
-            if (++idle < 256) {
-                std::this_thread::yield();
-            } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(
-                    idle < 20000 ? 20 : gt_idle_us()));
+            /* THE WAIT BETWEEN MAILBOXES IS TAIL LATENCY, and it used to be a sleep's granularity:
+             * a mailbox arrives on the very layer-pass whose merge waits for it, so the delay from
+             * card 0's post to this thread noticing lands in the merge's poll loop -- measured as
+             * 148 polls at ~0.9 us, i.e. ~130 us of wait a pass, against a card window of ~155 us.
+             * A 200 us sleep is uniform over that window, which is half of it. So the thread spins
+             * for one pass's worth and then naps on the mailbox's own line (ct_nap, cputail_state.h,
+             * shared with the CPU arm's worker): card 0's store to `seq` ends the nap, and the
+             * timer bounds a miss at a few microseconds. */
+            for (int i = 0; i < 4000; ++i) {
+                if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) != last) break;
+                _mm_pause();
+            }
+            if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last) {
+                if (ct_have_mwaitx()) {
+                    ct_arm(&x.box->seq);
+                    if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last) ct_nap();
+                } else {
+                    _mm_pause();
+                }
             }
             continue;
         }
-        idle = 0;
         last = seq;
         const uint64_t t0 = rad_mono_ns();
         if (pub_ns && t0 > pub_ns) x.st.wait_us += (double)(t0 - pub_ns) * 1e-3;
@@ -1181,10 +1186,16 @@ void gt_worker(GtState& x) {
         }
         x.fails_in_row = 0;
         /* The worker has consumed the mailbox and the card has finished with it: publish, so the
-         * merge may copy the rows and ct_post may claim the box again. */
+         * merge may copy the rows and ct_post may claim the box again. A pass the card published
+         * for itself (GtState::published) is already visible to the merge; only the outcomes that
+         * never reached the card -- Nop, which returns before the enqueuing -- are the host's. */
+        const bool already = x.published;
+        x.published = false;
         const uint64_t p0 = rad_mono_ns();
-        _mm_sfence();
-        __atomic_store_n(x.gdone, seq, __ATOMIC_RELEASE);
+        if (!already) {
+            _mm_sfence();
+            __atomic_store_n(x.gdone, seq, __ATOMIC_RELEASE);
+        }
         if (x.split) x.st.split_us[6] += (double)(rad_mono_ns() - p0) * 1e-3;
         pub_ns = t1;
         if (t1 - x.last_log_ns > 10000000000ull) {

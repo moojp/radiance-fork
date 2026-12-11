@@ -578,6 +578,20 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     }
 }
 
+/* THE TAIL'S PUBLISH, ON THE CARD. The worker used to publish the tail's done word itself, after
+ * `rad_stream_sync` returned -- and on this rig that sync's sleep-and-wake costs ~90 us a pass over
+ * the enqueued work it waits for (measured: a pass's stream is 244.5 us and the sync around it
+ * 329.3 at RADIANCE_AQL_PROFILE=1; the clean pair is ~220 and ~312). The merge reads the done word
+ * on the rank card, so the host was in the path only for the wait. One thread, one packet, last on
+ * the pass's stream: the merge now sees the word the instant the card's own work is complete, and
+ * whatever the host spends afterwards is off the token's critical path. */
+__global__ void ct_tail_pub_k(uint32_t* done, uint32_t seq) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(done, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 }  // namespace
 
 extern "C" int rad_ct_wall_clock_khz(int device) {
@@ -600,6 +614,11 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
                        layer, wq0, wq1, wmax, gbox, gdone, host_st);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_ct_tail_pub(uint32_t* done, uint32_t seq, void* stream) {
+    hipLaunchKernelGGL(ct_tail_pub_k, dim3(1), dim3(1), 0, (hipStream_t)stream, done, seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

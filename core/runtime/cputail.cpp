@@ -39,6 +39,7 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint32_t*
                                    rad::GtCheck*, unsigned long long, int, void*) {
     return -1;
 }
+extern "C" int rad_ct_tail_pub(uint32_t*, uint32_t, void*) { return -1; }
 #endif
 
 namespace rad {
@@ -47,13 +48,16 @@ namespace {
 
 constexpr int kGuChunk = 32;     /* gate_up weight rows an item */
 constexpr int kDnChunk = 64;     /* down weight rows an item */
-constexpr uint32_t kNapCycles = 20000;   /* MWAITX timer, TSC cycles (~4 us) */
+}  /* namespace */
 
 int env_int(const char* k, int dflt) {
     const char* v = std::getenv(k);
     return v && *v ? std::atoi(v) : dflt;
 }
 
+/* Defined here and declared in cputail_state.h, because the tail card's worker (gputail.cpp) waits
+ * the same way this arm's does: on a word a producer writes into a pinned line. */
+constexpr uint32_t kNapCycles = 20000;   /* MWAITX timer, TSC cycles (~4 us) */
 bool ct_have_mwaitx() {
     static const bool have = [] {
         unsigned a, b, c, d;
@@ -79,6 +83,7 @@ __attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line) {
     _umonitor(const_cast<void*>(line));
 }
 __attribute__((target("waitpkg"))) void ct_nap_u() { (void)_umwait(0, __rdtsc() + kNapCycles); }
+namespace {
 
 void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
     timespec ts{ ms / 1000, (ms % 1000) * 1000000L };

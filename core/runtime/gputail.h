@@ -427,7 +427,10 @@ struct GtState {
     /* The rank's card's copy of the slot map (int32 per (layer, expert)), and the pinned mailbox. */
     uint64_t  slot_map = 0;
     GtBox*    box = nullptr;
-    uint32_t* gdone = nullptr;       /* its own 64-byte line, published by the worker */
+    uint32_t* gdone = nullptr;       /* its own 64-byte line: the card publishes it at the end of
+                                      * a pass (ct_tail_pub_k), the host only for the passes
+                                      * that never reach the card (Nop) */
+    bool      published = false;     /* this pass's done word was written by the card */
     GtCheck*  gchk = nullptr;        /* the merge's tail-arm check, read by gt_close */
 
     /* The tail card's per-pass buffers. One set, because the worker serves one mailbox at a time;

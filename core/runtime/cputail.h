@@ -233,6 +233,10 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
                                   rad::GtBox* gbox, const uint32_t* gdone,
                                   rad::CtStats* host_st, void* stream);
+/* The tail card's own publish of a pass's done word (cputail.hip, ct_tail_pub_k): the last packet
+ * of the pass's stream, so the merge on the rank card sees it when the card finishes and not when
+ * the host's stream sync returns -- see the kernel's note for the measurement. */
+extern "C" int rad_ct_tail_pub(uint32_t* done, uint32_t seq, void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
                                    const uint16_t* plane, uint16_t* edn, int n_embd, int check,
                                    rad::CtStats* host_st, const rad::CtBox* box, float* fb,
