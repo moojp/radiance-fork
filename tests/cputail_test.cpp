@@ -327,6 +327,11 @@ TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
     const uint32_t s1 = ct_ctl_next_seq(ctl.ctr);
     ctl.ctr = s1;
     ctl.in_flight = 1u;
+    /* `n_list` is the CPU producer's presence: the post hands the mailbox to the pool, so a late
+     * worker may still be reading it and the claim must wait for `done`. A quiet pass sets
+     * `n_list = 0` and publishes nothing, which is why the gate reads it (cputail.hip, ct_post_k):
+     * without the count, a mailbox nobody owes could never be reclaimed. */
+    ctl.n_list = 1u;
     __atomic_store_n(&b->seq, s1, __ATOMIC_RELEASE);
 
     /* Simulate a merge timeout before thread 0 wakes: `ctl.in_flight` stays 1. */

@@ -688,6 +688,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
+        /* The GPU tail's knobs: keys on a model entry, and the CLI spells them the same. */
+        { "--gpu-tail", { "0" } }, { "--gpu-tail-budget-mib", { "8192" } },
+        { "--gpu-tail-reserve-mib", { "2560" } }, { "--gpu-tail-max-experts", { "8" } },
+        { "--gpu-tail-check", { "on" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
