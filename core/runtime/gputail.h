@@ -288,6 +288,34 @@ struct GtParts {
     int64_t gu_st = 0, gus_st = 0, dn_st = 0, dns_st = 0;
 };
 
+/* ONE SLOT OF THE SLAB, in the bytes the card will charge for it: the four regions of an expert's
+ * encoding (gate_up codes, their scales, down codes, its scales) laid out at the layer's geometry,
+ * each 256-byte aligned, at the WIDER of its two parity classes. `st` and `dec` are the same expert
+ * in the two size families (GtParts): `st` what the container stores, `dec` what a decode lands in.
+ * The SOURCE picks which is charged -- a native mirror copies the stored planes, so charging the
+ * decoded form prices it twice the bytes it writes, which is how this slab refused a 4-bit model at
+ * every budget. gt_reserve prices a claim with this and gt_open allocates with it.
+ *
+ * `region[4]`/`off4[4]` may be null. Returns the slot's total. */
+inline int64_t gt_slot_of(const GtParts& st_a, const GtParts& st_b, const GtParts& dec_a,
+                          const GtParts& dec_b, GtSrc src, int64_t region[4], int64_t off4[4]) {
+    const bool nat = src == GtSrc::GT_SRC_NATIVE;
+    auto part = [&](int k, const GtParts& st, const GtParts& dec) -> int64_t {
+        if (!nat) { if (k == 0) return dec.gu; if (k == 1) return dec.gus; if (k == 2) return dec.dn; return dec.dns; }
+        if (k == 0) return st.gu_st; if (k == 1) return st.gus_st; if (k == 2) return st.dn_st; return st.dns_st;
+    };
+    const int64_t align = 256;
+    int64_t at = 0, r[4];
+    for (int k = 0; k < 4; ++k) {
+        const int64_t v = std::max(part(k, st_a, dec_a), part(k, st_b, dec_b));
+        r[k] = (v + align - 1) / align * align;
+        if (off4) off4[k] = at;
+        at += r[k];
+    }
+    if (region) for (int k = 0; k < 4; ++k) region[k] = r[k];
+    return at;
+}
+
 /* A routed layer as the tail knows it: the geometry it dispatches at, the slab slots it owns by the
  * rank's own expert index, and the four weight tables (RAD_WTAB: device arrays of pointers in the
  * tail card's VRAM, one entry a class, stride 0 -- the marker that the axis is indexed through the

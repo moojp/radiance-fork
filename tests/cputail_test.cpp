@@ -7,6 +7,7 @@
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "../core/runtime/cputail_state.h"
+#include "../core/runtime/gputail.h"   /* GtParts and gt_slot_of: the slab slot arithmetic */
 
 #include <algorithm>
 #include <chrono>
@@ -651,6 +652,54 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
     p.stop();
     std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
     CHECK(rel < 1e-2);
+}
+
+/* THE SLAB'S SLOT IS PRICED BY THE SOURCE, and the difference is the whole of qwen3.8's refusal.
+ *
+ * A 4-bit expert of that model, as its container declares it: gate_up codes [1280, 2560] stored in
+ * 1,638,912 B, their scale plane 5,376 B, down [2560, 640] in 819,200 B, its scales 25,600 B. The
+ * int8 form a decode would land in is gate_up 3,276,800 + down 1,638,400 plus their bf16 scales --
+ * 4,992,000 B of regions, twice what a native mirror copies. Charging the decoded form to a native
+ * layer is what made a 24 GiB slab hold 5,161 experts of 25,078 and refuse the plan's 10,326
+ * claims (GPU-TAIL-REPORT.md 5.9.6). */
+TEST(a_native_slot_costs_the_stored_planes_and_a_decoded_one_the_int8_form) {
+    GtParts st, dec;
+    st.gu_st = 1638912; st.gus_st = 5376; st.dn_st = 819200; st.dns_st = 25600;
+    dec.gu = 3276800; dec.gus = 10240; dec.dn = 1638400; dec.dns = 5120;
+    int64_t region[4], off[4];
+    const int64_t nat = gt_slot_of(st, st, dec, dec, GT_SRC_NATIVE, region, off);
+    std::printf("  native slot %lld, decoded %lld\n", (long long)nat,
+                (long long)gt_slot_of(st, st, dec, dec, GT_SRC_CONVERT, nullptr, nullptr));
+    /* Every region is the stored plane, so the slot is exactly the sum the plan charges a tier. */
+    CHECK_EQ(nat, (int64_t)1638912 + 5376 + 819200 + 25600);
+    for (int k = 0; k < 4; ++k) CHECK(region[k] > 0);
+    /* The regions tile the slot, in order, so a part's address can never read past its neighbour. */
+    for (int k = 1; k < 4; ++k) CHECK_EQ(off[k], off[k - 1] + region[k - 1]);
+    /* A decoded layer pays for the destination, and it is strictly more (never a silent zero). */
+    const int64_t cv = gt_slot_of(st, st, dec, dec, GT_SRC_CONVERT, nullptr, nullptr);
+    CHECK(cv > nat);
+    CHECK_EQ(cv, (int64_t)3276800 + 10240 + 1638400 + 5120);
+}
+
+/* The wider parity class sets a slot's stride, so a table entry pointing at slot 0 can read any
+ * expert of the layer without running off the end of the narrower class's plane. */
+TEST(a_slot_takes_the_wider_class_and_never_a_zero_region) {
+    GtParts a, b;
+    a.gu_st = 1024; b.gu_st = 4096;          /* class 1 is wider */
+    a.gus_st = b.gus_st = 128;
+    a.dn_st = b.dn_st = 512;
+    a.dns_st = b.dns_st = 64;
+    int64_t region[4], off[4];
+    const int64_t s = gt_slot_of(a, b, a, b, GT_SRC_NATIVE, region, off);
+    CHECK_EQ(region[0], (int64_t)4096);
+    /* Every region is 256-byte aligned, so a scale plane narrower than that still charges one. */
+    CHECK_EQ(region[1], (int64_t)256);
+    CHECK_EQ(region[3], (int64_t)256);
+    CHECK_EQ(s, (int64_t)4096 + 256 + 512 + 256);
+    /* An unresolved geometry (no stored plane at all) has no slot: the reserve must drop the claim
+     * rather than take bytes out of the pool for a layer the slab cannot lay out. */
+    GtParts z;
+    CHECK_EQ(gt_slot_of(z, z, z, z, GT_SRC_NATIVE, nullptr, nullptr), (int64_t)0);
 }
 
 RAD_TEST_MAIN()

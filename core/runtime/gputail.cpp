@@ -326,23 +326,7 @@ int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
  * twice the bytes the mirror writes -- half a 24 GiB slab empty, and the plan's 10,326 claims
  * refused because 5,161 slots fit (GPU-TAIL-REPORT.md 5.9.6). */
 void gt_slot_regions(const GtGeom& g, int64_t region[4], int64_t off4[4]) {
-    const bool nat = g.src == GT_SRC_NATIVE;
-    auto part = [&](int k, int cls) -> int64_t {
-        const GtParts& p = g.cls[cls];
-        switch (k) {
-        case 0: return nat ? p.gu_st  : p.gu;
-        case 1: return nat ? p.gus_st : p.gus;
-        case 2: return nat ? p.dn_st  : p.dn;
-        default: return nat ? p.dns_st : p.dns;
-        }
-    };
-    const int64_t align = 256;
-    int64_t at = 0;
-    for (int k = 0; k < 4; ++k) {
-        region[k] = align_up(std::max(part(k, 0), part(k, 1)), align);
-        off4[k] = at;
-        at += region[k];
-    }
+    gt_slot_of(g.cls[0], g.cls[1], g.cls[0], g.cls[1], g.src, region, off4);
 }
 
 /* One slot: the four regions laid out, plus the caller's guard. gt_open allocates by this and the
@@ -1571,6 +1555,18 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
              * layer stays where the plan put it. A claim here would take bytes out of the host pool
              * that the slab could not hold. */
             if (ls->second <= 0) continue;
+            /* One entry an expert: the planes of a multi-plane unit charge one slot between them, so
+             * a repeat only refines the rank/share the sort reads. */
+            const auto key = std::make_pair(mu.layer, mu.expert);
+            const auto it = at.find(key);
+            if (it == at.end()) {
+                at.emplace(key, cands.size());
+                cands.push_back(Cand{ mu.layer, mu.expert, mu.rank, mu.profile_share, ls->second });
+            } else {
+                Cand& c = cands[it->second];
+                if (mu.rank >= 0 && (c.rank < 0 || mu.rank < c.rank)) c.rank = mu.rank;
+                c.share = std::max(c.share, mu.profile_share);
+            }
         }
     }
     /* THE PLAN'S ORDER, not a ranking of this function's: `rank` is the position the planner's own
@@ -1972,10 +1968,18 @@ void Ctx::gt_open(const GtOpen& o) {
         GtParts p;
         int64_t fc = 0;
         if (gt_parts_decl(*program_, u, &p, &fc)) {
-            g.cls[cls].gu = std::max(g.cls[cls].gu, p.gu);
-            g.cls[cls].gus = std::max(g.cls[cls].gus, p.gus);
-            g.cls[cls].dn = std::max(g.cls[cls].dn, p.dn);
-            g.cls[cls].dns = std::max(g.cls[cls].dns, p.dns);
+            /* Both sizes, or a native slot is laid out with zero-byte regions: the stored planes are
+             * what a native mirror copies, and the formula at this unit's fc is what a decode would
+             * land in (gt_slot_regions picks between them by the layer's source). */
+            const GtParts dec = gt_parts(g.n_embd, fc);
+            g.cls[cls].gu_st  = std::max(g.cls[cls].gu_st,  p.gu_st);
+            g.cls[cls].gus_st = std::max(g.cls[cls].gus_st, p.gus_st);
+            g.cls[cls].dn_st  = std::max(g.cls[cls].dn_st,  p.dn_st);
+            g.cls[cls].dns_st = std::max(g.cls[cls].dns_st, p.dns_st);
+            g.cls[cls].gu  = std::max(g.cls[cls].gu,  dec.gu);
+            g.cls[cls].gus = std::max(g.cls[cls].gus, dec.gus);
+            g.cls[cls].dn  = std::max(g.cls[cls].dn,  dec.dn);
+            g.cls[cls].dns = std::max(g.cls[cls].dns, dec.dns);
             g.cls_decl[cls] = true;
         }
     }
@@ -2086,6 +2090,14 @@ void Ctx::gt_open(const GtOpen& o) {
     int n_layers_ok = 0;
     for (auto& [l, lp] : layers) {
         if (!lp.g.ok) continue;
+        /* THE SOURCE FIRST: a slot's size is a function of it (gt_slot_regions), so a layer priced
+         * with the source still unresolved would lay out zero-byte regions and the slab would find
+         * nothing that fits. This is the same call the binding loop below makes, memoised in the
+         * geometry. */
+        if (lp.g.src == GT_SRC_REFUSE && lp.gu && lp.dn) {
+            const int src = gt_layer_source(*program_, x->reg.get(), *o.plan, lp.unit_of, lp.g);
+            if (src != GT_SRC_REFUSE) lp.g.src = (GtSrc)src;
+        }
         stride_max = std::max(stride_max, slot_of(lp.g, nullptr));
         ++n_layers_ok;
     }
@@ -2453,7 +2465,9 @@ void Ctx::gt_open(const GtOpen& o) {
             for (rad_weight w : u.weights) {
                 if (!w || (size_t)w >= program_->weights.size()) continue;
                 const WeightInfo& wi = program_->weights[(size_t)w];
-                if (!wi.layout_tag.empty()) continue;
+                /* A layout_tag says the container's stored form is not the row's operand layout --
+                 * which is why the surface here is the STORED bytes, and why skipping these skipped
+                 * every plane of a 4-bit model. */
                 const int64_t nb = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
                 const uint32_t dt = wi.decl.dtype;
                 /* A PART IS THE SIZE ITS REGION RESERVED. The slot was laid out from this unit's own
