@@ -22726,7 +22726,9 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
         if (out[p].rq != out[0].rq)   bad += fmt(" rq(p%d)", p);
         if (out[p].rs != out[0].rs)   bad += fmt(" rs(p%d)", p);
     }
-    if (pl.record) {
+    /* libr4d folds hc_write_read_bf16 into 2 logged R4D_EMIT dispatches; libhalo uses a 3-kernel
+     * hcf_normdec + down + upmix split via triple-chevron launches (not logged by pl.record). */
+    if (pl.record && !g_halo) {
         if (out[1].fns == out[0].fns) bad += " unfused-chain-same-fn";
         if (out[3].fns == out[2].fns) bad += " fused-chain-same-fn";
         if (M <= 8 && (out[2].nd != 2 || out[3].nd != 2))
