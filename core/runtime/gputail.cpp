@@ -1656,12 +1656,20 @@ void Ctx::gt_open(const GtOpen& o) {
         const GtQ* best = nullptr;
         for (const GtQ& q : qs) {
             if (q.index >= dn->index) break;
-            if (q.n != g.wq0 && q.n != g.wq1) continue;
+            /* THE QUANTISER'S `n` IS THE LAYER'S WIDER CLASS, not either class. Both classes are
+             * gated through one launch at `wmax` columns (gt_dispatch's `t[1] = gt_t2(qq, ..., T,
+             * wmax)`), so a quantiser declared at the narrower class would be run at a width the
+             * engine never declared. The two are the same number in every model whose parity
+             * classes are equal -- which is why matching either one looked right -- and they are
+             * not the same the moment they differ. */
+            if (q.n != g.wmax) continue;
             best = &q;
         }
         if (!best) {
-            RAD_INFO("rank %d: gpu tail: layer %d declares no gated_had_quant_i8g of its own expert "
-                     "width before its down op, so it is not the tail's form", rank_, l);
+            RAD_INFO("rank %d: gpu tail: layer %d declares no gated_had_quant_i8g at its wider "
+                     "class's width (%lld, its classes being %lld/%lld) before its down op, so it is "
+                     "not the tail's form", rank_, l, (long long)g.wmax, (long long)g.wq0,
+                     (long long)g.wq1);
             g.ok = false;
             continue;
         }
@@ -1697,13 +1705,14 @@ void Ctx::gt_open(const GtOpen& o) {
          * fallback is never handed to either arm (a timeout has to have a fallback), so mirroring
          * its experts would only take VRAM the tail could spend on a layer it can serve. */
         if (g.n_embd > kCtMaxEmbd || g.n_embd % 128 || g.wq0 % 128 || g.wq1 % 128 ||
-            g.wq0 > kCtMaxFf || g.wq1 > kCtMaxFf || (q_n != g.wq0 && q_n != g.wq1) ||
+            g.wq0 > kCtMaxFf || g.wq1 > kCtMaxFf || q_n != g.wmax ||
             g.n_embd > kCtFbEmbd || g.wmax > kCtFbFf ||
             g.n_embd % g.a_group || g.wmax % q_group) {
             RAD_INFO("rank %d: gpu tail: layer %d is not the tail's form (n_embd %lld, ff %lld/%lld, "
-                     "a_group %lld, the quantiser's n %lld group %lld), so it stays on the card",
+                     "a_group %lld, the quantiser's n %lld at the wider class's width %lld, group "
+                     "%lld), so it stays on the card",
                      rank_, l, (long long)g.n_embd, (long long)g.wq0, (long long)g.wq1,
-                     (long long)g.a_group, (long long)q_n, (long long)q_group);
+                     (long long)g.a_group, (long long)q_n, (long long)g.wmax, (long long)q_group);
             lp.g.ok = false;
         }
     }
@@ -2260,13 +2269,36 @@ void Ctx::gt_open(const GtOpen& o) {
                           " planes, and only a single-plane selection is an expert's stored form";
                     return false;
                 }
-                const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
-                if (!gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &cwy)) return false;
-                if (!plane[0]) {
-                    cwy = "the container's plane for this part is empty";
+                /* THE PLANE IS THE WEIGHT'S SELECTION, NOT THE ENCODING'S ORDER. A routed expert's
+                 * entry carries one plane a projection part -- the int8 codes and the bf16 scales
+                 * -- and each declared weight takes the one it wants with `sel`, which for a scale
+                 * part is plane 1. `gt_conv_planes` cannot answer this question and must not be
+                 * asked to: its contract is the ENCODING's planes in encoding order, because that
+                 * is what a decode reads (gtconvert.h, GtConvIn::plane). A copy addressed like a
+                 * decode reads the codes as scales -- measured, and the whole of the wrong tokens:
+                 * 32 KiB of int8 codes in a 32 KiB scale region dequantises the gate_up to inf.
+                 * The engine's own loader addresses a Mapped/SSD weight the same way this does
+                 * (core/engine_load.cpp, `w.ptr = file_->data(file_->plane(*e, w.sel[0]))`). */
+                const RadFileEntry* fe = o.file->find(wi.source);
+                if (!fe) {
+                    cwy = "the container's entry for this part is not in the directory";
                     return false;
                 }
-                src[k] = const_cast<void*>(plane[0]);
+                if (wi.sel[0] < 0 || (uint32_t)wi.sel[0] >= fe->n_planes) {
+                    cwy = "the part selects a plane its container entry does not carry";
+                    return false;
+                }
+                const RadFilePlane& pp = o.file->plane(*fe, wi.sel[0]);
+                /* The invariant engine_load.cpp makes for a Mapped weight, and the one whose
+                 * absence let 32 KiB of codes land in a 32 KiB scale region without a word: the
+                 * plane a weight selects IS its stored form, so its length is the length the slot
+                 * reserved. */
+                if ((int64_t)pp.bytes != want[k]) {
+                    cwy = "the part's selected plane is " + std::to_string(pp.bytes) +
+                          " bytes and the slot reserved " + std::to_string(want[k]);
+                    return false;
+                }
+                src[k] = (void*)(uintptr_t)o.file->data(pp);
                 return true;
             };
             if (usable && !(in_pool[0] && in_pool[1] && in_pool[2] && in_pool[3])) {
@@ -2542,11 +2574,17 @@ void Ctx::gt_open(const GtOpen& o) {
                         srch = pw;
                         vsrc = "the host pool";
                     } else {
-                        const void* plane[RAD_ENC_MAX_PLANES] = { nullptr };
-                        std::string vwy;
-                        if (o.file && wi.n_sel == 1 &&
-                            gt_conv_planes(o.file, wi, plane, wi.enc.n_planes, &vwy) && plane[0]) {
-                            srch = plane[0];
+                        /* THE SAME SELECTION THE FILL USED, and that is the point of this branch:
+                         * a comparator that resolves its reference the way the writer resolved its
+                         * source compares nothing -- it certifies whatever the writer wrote. This
+                         * check read the encoding's plane 0 while the fill copied plane 0 too, so
+                         * it passed while 32 KiB of codes sat in the scale region; the two must
+                         * agree on `sel`, and on nothing less than it. */
+                        const RadFileEntry* vfe = o.file ? o.file->find(wi.source) : nullptr;
+                        if (vfe && wi.n_sel == 1 && wi.sel[0] >= 0 &&
+                            (uint32_t)wi.sel[0] < vfe->n_planes) {
+                            const RadFilePlane& vp = o.file->plane(*vfe, wi.sel[0]);
+                            srch = o.file->data(vp);
                             vsrc = "the container";
                         }
                     }
