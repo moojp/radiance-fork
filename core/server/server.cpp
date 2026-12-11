@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include "adapters/clef.h"
+#include "adapters/d1set.h"
+#include <rad_d1set.h>
 #include "front.h"
 #include "adapters/hsdecide.h"
 #include "adapters/laya.h"
@@ -2285,6 +2287,7 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
+    if (opt_.decision_type == "d1set") return handle_d1set(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
@@ -2751,6 +2754,59 @@ HttpResponse Server::handle_readout(const HttpRequest& req) {
             return error_response(err, req.peer);
         answers[q.name] = std::move(a);
     }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
+}
+
+/* d1set (d1set.h): one engine request a packed sequence, the state then up to d1_set_size
+ * questions, each read whole in one pooled step (abi/rad_d1set.h). The plugin answers in the
+ * sequence's pooled row: each code slot's raw logits at its candidates. The readout, calibration
+ * and answer forms are the release's, done here in double. */
+HttpResponse Server::handle_d1set(const HttpRequest& req) {
+    if (!deps_.tok || !deps_.embed || deps_.embed->dim() != RAD_D1SET_POOLED ||
+        opt_.plugin_words <= RAD_D1SET_W_HEADER)
+        return error_response(err_internal("this container declares d1set but its plugin declares no "
+                                           "d1 pooled row; convert it again with rad-convert --arch "
+                                           "d1set --set decision.type=d1set"), req.peer);
+    D1SetSettings set = opt_.d1set;
+    set.max_tokens = deps_.embed->max_input();
+    set.max_words = opt_.plugin_words;
+    D1SetRequest r;
+    ApiError err;
+    if (parse_d1set_request(req.body, *deps_.tok, lim_, set, &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.sequences.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (d1set) admitted%s questions=%zu sequences=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), r.questions.size(), n, (long long)r.input_tokens);
+    if (log_level() >= Log::Debug)
+        for (int i = 0; i < n; ++i) {
+            const auto& ids = r.sequences[(size_t)i].ids;
+            RAD_DEBUG("systemone (d1set) sequence %d: %zu tokens, ids fnv1a %016llx", i, ids.size(),
+                      (unsigned long long)fnv1a64(ids.data(), ids.size() * sizeof(int32_t)));
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        rqs[(size_t)i].prompt = r.sequences[(size_t)i].ids;
+        rqs[(size_t)i].plugin_words = r.sequences[(size_t)i].words;
+        rqs[(size_t)i].embed = true;
+        names[(size_t)i] = "sequence " + std::to_string(i);
+    }
+    std::vector<std::vector<float>> rows((size_t)n);
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/false,
+                                       [&](const std::vector<Generation>& gens) {
+                                           for (int i = 0; i < n; ++i)
+                                               rows[(size_t)i] = gens[(size_t)i].sink->embedding();
+                                       }))
+        return std::move(*no);
+
+    json answers;
+    if (d1set_answers(r, rows, set, &answers, &err) < 0) return error_response(err, req.peer);
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(json{
         { "model", opt_.model_id },

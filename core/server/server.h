@@ -22,6 +22,7 @@
 #include "adapters/laya.h"
 #include "adapters/readout.h"
 #include "adapters/mica.h"
+#include "adapters/d1set.h"
 #include "liveview.h"
 #include "metrics.h"
 #include "oai.h"
@@ -192,6 +193,8 @@ struct ServerOptions {
     /* readout: the template, temperature and answer codes from the container header
      * (decision.readout.*, written by rad-convert from decision_config.json). */
     ReadoutSettings readout;
+    /* d1set (LiquidAI d1-2B): its prompt settings and calibration (decision.d1set.*). */
+    D1SetSettings d1set;
     /* hsdecide: the release's request limit, from the container header
      * (decision.hsdecide.max_request_tokens, written by rad-convert from decision.json). */
     int64_t     hsdecide_max_request_tokens = 131072;
@@ -421,6 +424,7 @@ private:
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
     HttpResponse handle_readout(const HttpRequest& req);
+    HttpResponse handle_d1set(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
     HttpResponse handle_hsdecide(const HttpRequest& req);
     std::optional<HttpResponse> run_scoring_requests(

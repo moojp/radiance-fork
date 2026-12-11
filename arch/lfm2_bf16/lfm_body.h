@@ -13,6 +13,16 @@
 #if LFM_VER == 2
 #include "siglip2.h"
 #endif
+/* LFM_D1: LiquidAI's d1 decision models over the LFM3 trunk (arch/d1set): every sequence a whole
+ * prompt read in one pooled step, the full-attention layers under d1's `set` attention and the
+ * answer slots read into the pooled row (abi/rad_d1set.h). */
+#ifndef LFM_D1
+#define LFM_D1 0
+#endif
+#if LFM_D1
+#include <rad_d1set.h>
+#include <cmath>
+#endif
 
 #include <sstream>
 #include <string>
@@ -63,6 +73,9 @@ struct Layer {
     rad_weight w_q_norm = 0, w_k_norm = 0;
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_store = 0, op_attn = 0;
+#if LFM_D1
+    rad_op op_kgather = 0, op_vgather = 0;   /* set attention: each run's keys and values */
+#endif
     rad_weight w_ffn_norm = 0;
     LinearQ gate_up, down;
     rad_op op_ffn_norm = 0, op_act = 0, op_ffn_add = 0;
@@ -94,6 +107,16 @@ struct Model {
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_gather = 0, op_final_norm = 0, op_logits = 0;
+#if LFM_D1
+    /* The d1 head (abi/rad_d1set.h): the gathered keys and values of the full-attention runs, the
+     * slot rows (bf16, then f32 for lora_expand), the candidates' embedding rows, the final-normed
+     * state rows a pointer scores, a row of ones (lora_expand's scale) and the pooled rows. */
+    rad_buf b_kx = 0, b_vx = 0, b_slot = 0, b_slot32 = 0, b_cand = 0, b_hn = 0, b_ones = 0;
+    rad_buf b_pooled = 0;
+    rad_op  op_fill_pool = 0, op_fill_ones = 0, op_sgather = 0, op_snorm = 0, op_scast = 0;
+    rad_op  op_cembed = 0, op_hnorm = 0, op_dot = 0;
+    int64_t krows = 0, slots_max = 0, cands_max = 0, ones_w = 0;
+#endif
 
     std::vector<Layer> layers;
 };
@@ -288,7 +311,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* pre = "model";
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
     g.kv_dtype = rad_dtype_name(kvdt);
-    if (has_full) {
+    if (has_full && !LFM_D1) {   /* d1's full-attention layers read the step's own keys */
         RadKVGroupDecl fd{};
         fd.kind = RAD_KV_FULL; fd.dtype = kvdt;
         fd.n_head_kv = g.n_head_kv; fd.head_dim = g.head_dim;
@@ -328,22 +351,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
     m.b_gate_up  = decl_b(b, nm.f("gate_up"),  RAD_BF16, {g.max_tok, 2 * g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      RAD_BF16, {g.max_tok, g.n_ff});
+#if LFM_D1
+    m.krows     = RAD_D1SET_KEY_FACTOR * g.max_tok;
+    m.slots_max = RAD_D1SET_MAX_SLOTS;
+    m.cands_max = RAD_D1SET_MAX_CANDS;
+    m.ones_w    = g.max_tok > 8192 ? g.max_tok : 8192;
+    m.b_kx      = decl_b(b, nm.f("d1_keys"),   RAD_BF16, {m.krows, g.kv_dim()});
+    m.b_vx      = decl_b(b, nm.f("d1_values"), RAD_BF16, {m.krows, g.kv_dim()});
+    m.b_slot    = decl_b(b, nm.f("d1_slots"),  RAD_BF16, {m.slots_max, g.n_embd});
+    m.b_slot32  = decl_b(b, nm.f("d1_slots32"), RAD_F32, {m.slots_max, g.n_embd});
+    m.b_cand    = decl_b(b, nm.f("d1_cands"),  RAD_BF16, {m.cands_max, g.n_embd});
+    m.b_hn      = decl_b(b, nm.f("d1_state"),  RAD_BF16, {g.max_tok, g.n_embd});
+    m.b_ones    = decl_b(b, nm.f("d1_ones"),   RAD_F32,  {1, m.ones_w});
+    m.b_pooled  = decl_b(b, nm.f("d1_pooled"), RAD_F32,  {g.max_seqs, (int64_t)RAD_D1SET_POOLED});
+    RAD_ARCH_TRY(rad_declare_pooled(b, m.b_pooled));
+    RAD_ARCH_TRY(rad_declare_plugin_words(b, m.krows + RAD_D1SET_WORD_RESERVE));
+#else
     m.b_hout     = decl_b(b, nm.f("h_out"),    RAD_BF16, {g.max_logit_rows, g.n_embd});
     m.b_logits   = decl_b(b, nm.f("logits"),   RAD_F32,  {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
+#endif
 
     auto decl_vocab = [&]() -> int {
         RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("%s.embed_tokens.weight", pre)));
         RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.embedding_norm.weight", pre)));
+#if !LFM_D1
         RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                                   nm.ckpt("%s.embed_tokens.weight", pre)));
+#endif
         m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                          RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+#if !LFM_D1   /* d1 reads its candidates off the tied embedding (token_embd), no head of its own */
         m.w_lm_head = decl_w(b, nm.f("output.weight"),
                              weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                              {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+#endif
         m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
                                        RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype)),
@@ -571,7 +615,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const AttnClass& c = m.cls(L);
             const rad_kvgroup kvg = c.kv;
             const int64_t win = c.window;
-            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, kvg));
+            if (!(LFM_D1 && L.kind == kFull)) RAD_ARCH_TRY(rad_bind_layer_kv(b, l, kvg));
             {
                 const std::string dst = nm.f("blk.%d.attn_gate.weight", l);
                 const std::string src = nm.ckpt(a, pre, l, "gate_proj.weight");
@@ -606,6 +650,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             L.op_rope_q = rope(c, g.n_head, m.b_q);
             L.op_rope_k = rope(c, g.n_head_kv, m.b_k);
 #endif
+#if LFM_D1
+          if (L.kind == kFull) {
+            /* d1's set attention: one attn_cross a sequence, each run's keys and values gathered
+             * from the sequence's own rows (abi/rad_d1set.h). Scale head_dim^-0.5, as the
+             * release's. */
+            auto gather_kv = [&](rad_buf from, rad_buf to) {
+                return rw(b, RAD_OP(b, "gather_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, m.krows), RAD_INT("n", g.kv_dim()),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS), {from}, {to});
+            };
+            L.op_kgather = gather_kv(m.b_k, m.b_kx);
+            L.op_vgather = gather_kv(m.b_v, m.b_vx);
+            L.op_attn = rw(b, RAD_OP(b, "attn_cross",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                          RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                          RAD_INT("causal", 0), RAD_STR("dtype", g.dtype),
+                                          RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
+                               RAD_NOWEIGHTS), {m.b_q, m.b_kx, m.b_vx}, {m.b_attn});
+            if (!L.op_kgather || !L.op_vgather || !L.op_attn) return RAD_E_UNSUPPORTED;
+          } else {
+#endif
             L.op_attn = rw(b, RAD_OP(b, "attn_paged",
                                RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
                                           RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
@@ -624,6 +690,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            RAD_INT("block_size", rad_kv_block_size(b, kvg)),
                                            RAD_STR("kv_dtype", g.kv_dtype)),
                                 RAD_NOWEIGHTS), {m.b_k, m.b_v}, {});
+#if LFM_D1
+          }
+#endif
 #if LFM_VER == 2
             RAD_ARCH_TRY(quant(L.q_mix, m.a_attn, g.q_dim()));
             RAD_ARCH_TRY(linear(L.out, l, "blk.%d.attn_output", g.n_embd, g.q_dim(),
@@ -738,6 +807,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
     }
 
+#if LFM_D1
+    if (!lfm_bool(meta, "tie_word_embeddings", false)) {
+        fprintf(stderr, "radiance: d1set reads its answer codes off the tied embedding, and this "
+                        "checkpoint's head is its own (tie_word_embeddings false)\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    auto fill = [&](rad_buf y, int64_t n, double v) {
+        return rw(b, RAD_OP(b, "fill",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n", n),
+                                 RAD_STR("dtype", "f32"), RAD_F64("value", v)),
+                      RAD_NOWEIGHTS), {}, {y});
+    };
+    m.op_fill_pool = fill(m.b_pooled, RAD_D1SET_POOLED, 0.0);
+    m.op_fill_ones = fill(m.b_ones, m.ones_w, 1.0);
+    m.op_sgather = rw(b, RAD_OP(b, "gather_rows",
+                          RAD_PARAMS(RAD_RANGE("M", 1, m.slots_max), RAD_INT("n", g.n_embd),
+                                     RAD_STR("dtype", g.dtype)),
+                          RAD_NOWEIGHTS), {m.b_x}, {m.b_slot});
+    m.op_snorm = rmsnorm(m.slots_max, g.n_embd, m.w_out_norm, m.b_slot, m.b_slot);
+    m.op_scast = rw(b, RAD_OP(b, "cast",
+                        RAD_PARAMS(RAD_RANGE("M", 1, m.slots_max), RAD_INT("n", g.n_embd),
+                                   RAD_STR("from", g.dtype), RAD_STR("to", "f32")),
+                        RAD_NOWEIGHTS), {m.b_slot}, {m.b_slot32});
+    m.op_cembed = rw(b, RAD_OP(b, "embed_lookup",
+                         RAD_PARAMS(RAD_RANGE("M", 1, m.cands_max), RAD_INT("n_embd", g.n_embd),
+                                    RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(m.w_tok)), {}, {m.b_cand});
+    m.op_hnorm = rmsnorm(g.max_tok, g.n_embd, m.w_out_norm, m.b_x, m.b_hn);
+    /* One slot row against N key rows, summed in f32: lora_expand with one adapter (slot 0),
+     * rank n_embd and a scale of one, into the pooled row the fill zeroed. */
+    m.op_dot = rw(b, RAD_OP(b, "lora_expand",
+                      RAD_PARAMS(RAD_INT("M", 1), RAD_RANGE("N", 1, m.ones_w),
+                                 RAD_INT("R", g.n_embd), RAD_INT("S", 1), RAD_STR("dtype", "f32")),
+                      RAD_NOWEIGHTS),
+                  {m.b_slot32, m.b_cand, m.b_hn, m.b_ones, m.b_pooled}, {m.b_pooled});
+    if (!m.op_fill_pool || !m.op_fill_ones || !m.op_sgather || !m.op_snorm || !m.op_scast ||
+        !m.op_cembed || !m.op_hnorm || !m.op_dot)
+        return RAD_E_UNSUPPORTED;
+#else
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
                                     RAD_STR("dtype", g.dtype)),
@@ -750,6 +858,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
                                     RAD_STR("dtype", g.dtype)),
                          RAD_WEIGHTS(m.w_lm_head)), {m.b_hout}, {m.b_logits});
+#endif
 
 #if LFM_VER == 2
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
@@ -802,6 +911,135 @@ static void conv_step(const Model& m, const Layer& L, RadCtx* c, const RadBatch*
                     brows(m.b_conv_out, T));
 }
 
+#if LFM_D1
+/* A sequence's words (abi/rad_d1set.h): its host and device copies, and its first row. */
+struct D1Seq {
+    const int32_t* h = nullptr;
+    const int32_t* d = nullptr;
+    int64_t r0 = 0, len = 0, E = 0, NK = 0, K = 0, R = 0, W = 0, NC = 0;
+    const int32_t* d_cuq() const { return d + RAD_D1SET_W_HEADER; }
+    const int32_t* d_cuk() const { return d_cuq() + E + 1; }
+    const int32_t* d_keys() const { return d_cuk() + E + 1; }
+    const int32_t* d_slots() const { return d_keys() + NK; }
+    int64_t codes_at() const { return RAD_D1SET_W_HEADER + 2 * (E + 1) + NK + K + R; }
+    const int32_t* h_codes() const { return h + codes_at(); }
+    const int32_t* h_reads() const { return h_codes() + 3 * K; }
+    const int32_t* d_cands() const { return d + codes_at() + 3 * K + R; }
+    const int32_t* d_zero() const { return d_cands() + NC; }
+};
+
+/* Every sequence's words, checked against what the program holds; false fails the step. */
+static bool d1_seqs(const Model& m, RadCtx* c, const RadBatch* batch, std::vector<D1Seq>* out) {
+    const Geom& g = m.g;
+    out->clear();
+    if (!batch->plugin_cu_h || !batch->plugin_words_h || batch->n_seq > g.max_seqs) {
+        rad_step_fail(c, "d1set: a step without every sequence's words (abi/rad_d1set.h)");
+        return false;
+    }
+    int64_t r0 = 0;
+    for (int64_t s = 0; s < batch->n_seq; ++s) {
+        const int64_t w0 = batch->plugin_cu_h[s], nw = batch->plugin_cu_h[s + 1] - w0;
+        D1Seq q;
+        q.h = batch->plugin_words_h + w0;
+        q.d = batch->plugin_words + w0;
+        if (nw < RAD_D1SET_W_HEADER) {
+            rad_step_fail(c, "d1set: a sequence carries no d1 header words");
+            return false;
+        }
+        q.r0 = r0;
+        q.len = q.h[RAD_D1SET_W_LEN];
+        q.E = q.h[RAD_D1SET_W_ENTRIES];
+        q.NK = q.h[RAD_D1SET_W_KROWS];
+        q.K = q.h[RAD_D1SET_W_CODES];
+        q.R = q.h[RAD_D1SET_W_READS];
+        q.W = q.h[RAD_D1SET_W_WIDTH];
+        q.NC = q.h[RAD_D1SET_W_CANDS];
+        if (q.len < 1 || q.E < 1 || q.NK < 1 || q.NK > m.krows || q.K < 0 || q.R < 0 ||
+            q.K + q.R > m.slots_max || q.NC < 0 || q.NC > m.cands_max || q.W < 0 ||
+            q.W > q.len || (q.R > 0 && q.W < 1) || q.codes_at() + 3 * q.K + q.R + q.NC + 1 != nw) {
+            rad_step_fail(c, "d1set: a sequence's words do not add up (abi/rad_d1set.h)");
+            return false;
+        }
+        for (int64_t j = 0; j < q.K; ++j) {
+            const int64_t n = q.h_codes()[3 * j], at = q.h_codes()[3 * j + 1],
+                          col = q.h_codes()[3 * j + 2];
+            if (n < 1 || n > m.ones_w || at < 0 || at + n > q.NC || col < 0 ||
+                col + n > RAD_D1SET_POOLED) {
+                rad_step_fail(c, "d1set: a code slot's candidates fall outside its words");
+                return false;
+            }
+        }
+        for (int64_t r = 0; r < q.R; ++r)
+            if (q.h_reads()[r] < 0 || q.h_reads()[r] + q.W > RAD_D1SET_POOLED) {
+                rad_step_fail(c, "d1set: a read slot's pointer falls outside the pooled row");
+                return false;
+            }
+        r0 += q.len;
+        out->push_back(q);
+    }
+    if (r0 != batch->n_tok) {
+        rad_step_fail(c, "d1set: the sequences' lengths do not cover the step");
+        return false;
+    }
+    return true;
+}
+
+/* A full-attention layer under set attention: per sequence, its runs' keys and values gathered,
+ * then one attn_cross whose runs tile the sequence's rows in order. */
+static void d1_set_attention(const Model& m, const Layer& L, RadCtx* c,
+                             const std::vector<D1Seq>& seqs) {
+    const Geom& g = m.g;
+    for (const D1Seq& q : seqs) {
+        RAD_ISSUE_N(c, L.op_kgather, q.NK, brow_slice(m.b_k, q.r0, q.len, g.kv_dim()),
+                    praw(q.d_keys(), RAD_I32, q.NK), brows(m.b_kx, q.NK));
+        RAD_ISSUE_N(c, L.op_vgather, q.NK, brow_slice(m.b_v, q.r0, q.len, g.kv_dim()),
+                    praw(q.d_keys(), RAD_I32, q.NK), brows(m.b_vx, q.NK));
+        RAD_ISSUE_N(c, L.op_attn, q.len, brow_slice(m.b_q, q.r0, q.len, g.q_dim()),
+                    brows(m.b_kx, q.NK), brows(m.b_vx, q.NK),
+                    praw(q.d_cuq(), RAD_I32, q.E + 1), praw(q.d_cuk(), RAD_I32, q.E + 1),
+                    brow_slice(m.b_attn, q.r0, q.len, g.q_dim()));
+    }
+}
+
+/* The answer slots into the pooled rows: each code slot's candidates and each read slot's
+ * pointer, a lora_expand a slot (abi/rad_d1set.h). */
+static void d1_head(const Model& m, RadCtx* c, const RadBatch* batch,
+                    const std::vector<D1Seq>& seqs) {
+    const Geom& g = m.g;
+    const int64_t E = g.n_embd, P = RAD_D1SET_POOLED;
+    RAD_ISSUE_N(c, m.op_fill_pool, batch->n_seq, brows(m.b_pooled, batch->n_seq));
+    RAD_ISSUE_N(c, m.op_fill_ones, 1, brows(m.b_ones, 1));
+    for (size_t s = 0; s < seqs.size(); ++s) {
+        const D1Seq& q = seqs[s];
+        const int64_t S = q.K + q.R;
+        if (S == 0) continue;
+        RAD_ISSUE_N(c, m.op_sgather, S, brow_slice(m.b_x, q.r0, q.len, E),
+                    praw(q.d_slots(), RAD_I32, S), brows(m.b_slot, S));
+        RAD_ISSUE_N(c, m.op_snorm, S, brows(m.b_slot, S), RAD_W(m.w_out_norm), brows(m.b_slot, S));
+        RAD_ISSUE_N(c, m.op_scast, S, brows(m.b_slot, S), brows(m.b_slot32, S));
+        if (q.NC > 0)
+            RAD_ISSUE_N(c, m.op_cembed, q.NC, praw(q.d_cands(), RAD_I32, q.NC), RAD_W(m.w_tok),
+                        brows(m.b_cand, q.NC));
+        for (int64_t j = 0; j < q.K; ++j) {
+            const int64_t n = q.h_codes()[3 * j], at = q.h_codes()[3 * j + 1],
+                          col = q.h_codes()[3 * j + 2];
+            RAD_ISSUE_N(c, m.op_dot, n, brow_slice(m.b_slot32, j, 1, E),
+                        praw(q.d_zero(), RAD_I32, 1), brow_slice(m.b_cand, at, n, E),
+                        bcol(m.b_ones, 0, n, 1), bcol_at(m.b_pooled, (int64_t)s, P, col, n, 1));
+        }
+        if (q.R > 0) {
+            RAD_ISSUE_N(c, m.op_hnorm, q.W, brow_slice(m.b_x, q.r0, q.W, E), RAD_W(m.w_out_norm),
+                        brows(m.b_hn, q.W));
+            for (int64_t r = 0; r < q.R; ++r)
+                RAD_ISSUE_N(c, m.op_dot, q.W, brow_slice(m.b_slot32, q.K + r, 1, E),
+                            praw(q.d_zero(), RAD_I32, 1), brows(m.b_hn, q.W),
+                            bcol(m.b_ones, 0, q.W, 1),
+                            bcol_at(m.b_pooled, (int64_t)s, P, q.h_reads()[r], q.W, 1));
+        }
+    }
+}
+#endif
+
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
     const Geom& g = m.g;
@@ -824,6 +1062,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 #endif
     const int64_t T = batch->n_tok, n = g.n_embd;
+#if LFM_D1
+    std::vector<D1Seq> seqs;
+    if (!d1_seqs(m, c, batch, &seqs)) return;
+#endif
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
 #if LFM_VER == 2
     m.mrows.step(c, batch, m.b_x, T);
@@ -866,6 +1108,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_k, T));
             RAD_ISSUE(c, L.op_rope_q, brows(m.b_q, T), rope_pos1(batch, T));
             RAD_ISSUE(c, L.op_rope_k, brows(m.b_k, T), rope_pos1(batch, T));
+#if LFM_D1
+          if (L.kind == kFull) {
+            d1_set_attention(m, L, c, seqs);
+          } else {
+#endif
             RAD_ISSUE(c, L.op_store, brows(m.b_k, T), brows(m.b_v, T),
                       praw(kv ? kv->slot_mapping : nullptr, RAD_I32, T), kv_cache(grp, l));
             RAD_ISSUE_N(c, L.op_attn, batch->max_q_len,
@@ -876,6 +1123,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(m.b_attn, T));
+#if LFM_D1
+          }
+#endif
 #if LFM_VER == 2
             L.q_mix.step(c, T);
 #else
@@ -945,6 +1195,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
     }
 
+#if LFM_D1
+    d1_head(m, c, batch, seqs);
+#else
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.b_x, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.b_hout, batch->n_out));
@@ -954,6 +1207,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, m.op_logits, batch->n_out, brows(m.b_hout, batch->n_out),
                         RAD_W(m.w_lm_head), brows(m.b_logits, batch->n_out));
     }
+#endif
 }
 
 #if LFM_VER == 2
@@ -974,6 +1228,11 @@ RAD_ARCH_PLUGIN(lfm2_bf16, "lfm2", "", "0.2.0",
                 "LiquidAI LFM2 / LFM2-VL, bf16, or with block-fp8 or int8 linears from a recipe: "
                 "short gated convolutions and GQA attention in the checkpoint's own schedule, one "
                 "rank; LFM2-VL's SigLIP2 tower for images")
+#elif LFM_D1
+RAD_ARCH_PLUGIN(d1set, "d1set", "", "0.1.0",
+                "LiquidAI d1 decision models over the LFM3 trunk (d1-2B), bf16 or IQ8R: d1's `set` "
+                "attention on the full-attention layers, every prompt whole in one pooled step, "
+                "code slots read at their candidates and reads through the pointer, one rank")
 #else
 RAD_ARCH_PLUGIN(lfm3_bf16, "lfm3", "", "0.1.0",
                 "LiquidAI LFM3, bf16 or IQ8R: short gated convolutions, full and sliding-window GQA "

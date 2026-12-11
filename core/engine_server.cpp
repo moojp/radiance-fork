@@ -495,6 +495,32 @@ int Engine::run_server() {
             at = end + 1;
         }
     }
+    /* d1-2B's prompt settings and calibration (server/adapters/d1set.h); rad-convert writes them
+     * from the checkpoint's config.json, tokenizer and calibration.json. */
+    if (o.decision_type == "d1set") {
+        server::D1SetSettings& d = o.d1set;
+        d.bos      = rad_meta_gets(&meta_, "decision.d1set.bos", "<|startoftext|>");
+        d.lead     = rad_meta_gets(&meta_, "decision.d1set.lead", "<think></think>");
+        d.codes    = (int)rad_meta_geti(&meta_, "decision.d1set.codes", 1);
+        d.numbers  = rad_meta_geti(&meta_, "decision.d1set.numbers", 0) != 0;
+        d.set_size = (int)rad_meta_geti(&meta_, "decision.d1set.set_size", 16);
+        try {
+            const server::json sp = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.specials", "[]")));
+            for (const server::json& t : sp)
+                if (t.is_string() && t.get<std::string>().size() > 1) d.specials.push_back(t.get<std::string>());
+            std::stable_sort(d.specials.begin(), d.specials.end(),
+                             [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+            const server::json cal = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.calibration", "{}")));
+            if (cal.contains("default")) d.default_temperature = cal["default"].get<double>();
+            if (cal.contains("temperatures")) d.temperatures = cal["temperatures"];
+            if (cal.contains("tables")) d.tables = cal["tables"];
+        } catch (const std::exception& e) {
+            RAD_WARN("d1set: decision.d1set.specials / calibration do not parse (%s)", e.what());
+        }
+        if (d.specials.empty())
+            RAD_WARN("d1set: no decision.d1set.specials; a state holding a special token's text "
+                     "will read as that token");
+    }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";
