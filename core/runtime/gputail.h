@@ -277,7 +277,16 @@ struct GtSlot {
 /* The four byte sizes of one expert's parts. Read from the declarations where they can be
  * (gputail.cpp's gt_parts_decl), from the 128-group formula where they cannot, and counted either
  * way, so "the mirror took nothing" always has a reason in the log. */
-struct GtParts { int64_t gu = 0, gus = 0, dn = 0, dns = 0; };
+/* ONE EXPERT'S FOUR PARTS, in the two sizes that matter. `gu/gus/dn/dns` are the DECODED form --
+ * what a converted projection lands in and what the row reads. `gu_st/gus_st/dn_st/dns_st` are the
+ * bytes the CONTAINER stores for the same parts, which is what a native mirror copies (gputail.h,
+ * GtSrc: the slab's copy is a byte copy of the stored slot, at most 1.95x smaller than a decoded
+ * one). A 4-bit row is 2:1 on this, and pricing a slot in the wrong one refuses the slab or wastes
+ * half the card. */
+struct GtParts {
+    int64_t gu = 0, gus = 0, dn = 0, dns = 0;
+    int64_t gu_st = 0, gus_st = 0, dn_st = 0, dns_st = 0;
+};
 
 /* A routed layer as the tail knows it: the geometry it dispatches at, the slab slots it owns by the
  * rank's own expert index, and the four weight tables (RAD_WTAB: device arrays of pointers in the
@@ -513,6 +522,17 @@ struct GtReserveCfg {
     int64_t budget_mib = 0;         /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
     int64_t reserve_mib = 1024;     /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t max_experts = 0;        /* gpu-tail-max-experts: 0 = as many as fit */
+    /* The rank's program, so a claim can be priced in the bytes the slab will charge for it. The
+     * plan charges a tier the container's STORED footprint of a unit; the slab charges its own
+     * stride for the expert (int8 codes and bf16 scales at the layer's geometry), and on a 4-bit row
+     * the two differ by 2:1. Without this the reserve prices claims with the plan's number and
+     * gt_open refuses the slab at every budget (GPU-TAIL-REPORT.md 5.9.6). Null keeps the plan's
+     * number, which is what a caller that has no program (a unit test's synthetic plan) wants. */
+    const Program* program = nullptr;
+    /* ...and the kernel registry, because the slot's size is a function of the SOURCE a layer
+     * resolves (gt_layer_geom -> gt_layer_source): a native mirror copies the stored planes, a
+     * decoded one lands in the logical int8 form. Null prices the claims by the plan's own number. */
+    class Registry* reg = nullptr;
 };
 
 /* WHAT THE TAIL CARD CAN HOLD, and the only place that arithmetic lives. Allocation-free: the

@@ -147,46 +147,50 @@ int env_int(const char* k, int dflt) {
  * mirror nothing and say nothing. */
 GtParts gt_parts(int64_t n_embd, int64_t fc) {
     GtParts p;
-    p.gu  = 2 * fc * n_embd;
-    p.gus = 2 * fc * (n_embd / 128) * 2;
-    p.dn  = n_embd * fc;
-    p.dns = n_embd * (fc / 128) * 2;
+    p.gu  = p.gu_st  = 2 * fc * n_embd;
+    p.gus = p.gus_st = 2 * fc * (n_embd / 128) * 2;
+    p.dn  = p.dn_st  = n_embd * fc;
+    p.dns = p.dns_st = n_embd * (fc / 128) * 2;
     return p;
 }
 
-/* The four part sizes of one expert, read from the shapes the container declares for the unit's own
- * weights -- no literal 128, no assumption about the scale group. The two int8 parts are told apart
- * by which extent is the model's hidden width (gate_up is [parts * fc, n_embd], down [n_embd, fc]);
- * the bf16 scales then follow their own part's row count. Returns false when the four cannot be
- * identified unambiguously, and the caller falls back to the formula and counts it. */
-bool gt_parts_decl(const Program& P, const MoveUnit& u, int64_t n_embd, GtParts* out, int64_t* fc_out) {
-    if (n_embd <= 0) return false;
+/* THE FOUR PARTS OF ONE EXPERT, AS THE CONTAINER STORES THEM -- identified by POSITION, never by
+ * dtype or shape. A unit's planes arrive in the op schema's order (codes, scales, codes, scales:
+ * gputail.h's mirror operand), and a 4-bit container declares its scale plane at the CODES' own
+ * shape -- blk.N.ffn_gate_up_exps.<e>.scale is [rows, n_embd] with 5,376 bytes stored, against the
+ * codes' 1,638,912 -- so every dtype-or-shape test either finds the scales where it wants the codes
+ * or finds nothing. Finding nothing is how this model was priced: the fallback formula filled in the
+ * pure int8 form and charged a 4-bit expert twice its bytes (GPU-TAIL-REPORT.md 5.9.6).
+ *
+ * Only the STORED sizes are reported here; a mirror that copies them verbatim is what a native
+ * source does. The decoded destination's sizes are the formula's (gt_parts), which is what the
+ * CONVERT path lays its slot out with, because a codec's destination is not derivable from these
+ * declarations. */
+bool gt_parts_decl(const Program& P, const MoveUnit& u, GtParts* out, int64_t* fc_out) {
+    const WeightInfo* w[4] = { nullptr, nullptr, nullptr, nullptr };
+    int n = 0;
+    for (rad_weight h : u.weights) {
+        if (!h || (size_t)h >= P.weights.size()) continue;
+        const WeightInfo& wi = P.weights[(size_t)h];
+        /* A layout_tag is not a reason to skip: the 4-bit planes carry one BECAUSE the container's
+         * stored form is not the row's operand layout, and their stored bytes are exactly what a
+         * native mirror copies (gt_weight_native already proved the row reads them). */
+        if (wi.decl.rank != 2) continue;
+        if (n == 4) return false;                 /* a fifth plane is not the shape this reads */
+        w[n++] = &wi;
+    }
+    if (n != 4) return false;
+    auto stored = [](const WeightInfo& wi) -> int64_t {
+        return wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+    };
     GtParts p;
-    int64_t gu_rows = 0, fc = 0;
-    for (rad_weight w : u.weights) {
-        if (!w || (size_t)w >= P.weights.size()) continue;
-        const WeightInfo& wi = P.weights[(size_t)w];
-        if (wi.decl.rank != 2 || !wi.layout_tag.empty()) continue;
-        const int64_t r = wi.decl.shape[0], c = wi.decl.shape[1];
-        if (r <= 0 || c <= 0) continue;
-        if (wi.decl.dtype != (uint32_t)RAD_I8) continue;
-        if (c == n_embd) { p.gu = rad_dtype_bytes(RAD_I8, r * c); gu_rows = r; }
-        else if (r == n_embd) { p.dn = rad_dtype_bytes(RAD_I8, r * c); fc = c; }
-    }
-    if (!p.gu || !p.dn || gu_rows <= 0 || fc <= 0) return false;
-    for (rad_weight w : u.weights) {
-        if (!w || (size_t)w >= P.weights.size()) continue;
-        const WeightInfo& wi = P.weights[(size_t)w];
-        if (wi.decl.rank != 2 || !wi.layout_tag.empty()) continue;
-        if (wi.decl.dtype != (uint32_t)RAD_BF16) continue;
-        const int64_t r = wi.decl.shape[0], c = wi.decl.shape[1];
-        if (r <= 0 || c <= 0) continue;
-        if (r == gu_rows) p.gus = rad_dtype_bytes(RAD_BF16, r * c);
-        else if (r == n_embd) p.dns = rad_dtype_bytes(RAD_BF16, r * c);
-    }
-    if (!p.gus || !p.dns) return false;
+    p.gu_st  = stored(*w[0]);
+    p.gus_st = stored(*w[1]);
+    p.dn_st  = stored(*w[2]);
+    p.dns_st = stored(*w[3]);
+    if (p.gu_st <= 0 || p.gus_st <= 0 || p.dn_st <= 0 || p.dns_st <= 0) return false;
     *out = p;
-    if (fc_out) *fc_out = fc;
+    if (fc_out) *fc_out = w[2]->decl.shape[1];    /* down is [n_embd, fc] */
     return true;
 }
 
@@ -223,6 +227,10 @@ struct GtGeom {
     /* The four part sizes by parity class, from the declarations where they can be read. */
     GtParts cls[2];
     bool    cls_decl[2] = { false, false };
+    /* HOW THIS LAYER'S EXPERTS MIRROR (gt_layer_source). The slot's size is a function of it: a
+     * native mirror copies the container's planes and charges their stored bytes, a decoded one
+     * lands in the logical int8 form and charges that. Unresolved (REFUSE) has no slot at all. */
+    GtSrc   src = GT_SRC_REFUSE;
 };
 
 /* The op whose declared weights are a run of expert planes: the first declared weight's rank-2
@@ -300,6 +308,126 @@ GtGeom gt_geom_of(const Program& P, const OpInfo& a, const OpInfo& b, int32_t la
     g.layer = layer;
     g.ok = true;
     return g;
+}
+
+/* gt_layer_geom resolves a layer's source through this, defined with the rest of the source
+ * resolution below (it is the same call gt_open makes, which is the point). */
+int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
+                    const std::map<int32_t, int32_t>& unit_of, const GtGeom& g);
+
+/* ------------------------------------------------------------------ the slab's slot */
+/* THE FOUR REGIONS OF ONE SLAB SLOT, and the only place that arithmetic lives: gate_up codes, their
+ * scales, down codes, its scales, each 256-byte aligned, at the WIDER of the layer's two parity
+ * classes so a table entry pointing at slot 0 can never read past its slot whatever the class.
+ *
+ * The size of each region is a function of the layer's SOURCE, not of its geometry: a native mirror
+ * copies the container's own planes (`GtParts::*_st`), a decoded one lands in the logical int8 form
+ * (`GtParts::gu/dn/...`). It used to be the logical form always, which on a 4-bit row allocated
+ * twice the bytes the mirror writes -- half a 24 GiB slab empty, and the plan's 10,326 claims
+ * refused because 5,161 slots fit (GPU-TAIL-REPORT.md 5.9.6). */
+void gt_slot_regions(const GtGeom& g, int64_t region[4], int64_t off4[4]) {
+    const bool nat = g.src == GT_SRC_NATIVE;
+    auto part = [&](int k, int cls) -> int64_t {
+        const GtParts& p = g.cls[cls];
+        switch (k) {
+        case 0: return nat ? p.gu_st  : p.gu;
+        case 1: return nat ? p.gus_st : p.gus;
+        case 2: return nat ? p.dn_st  : p.dn;
+        default: return nat ? p.dns_st : p.dns;
+        }
+    };
+    const int64_t align = 256;
+    int64_t at = 0;
+    for (int k = 0; k < 4; ++k) {
+        region[k] = align_up(std::max(part(k, 0), part(k, 1)), align);
+        off4[k] = at;
+        at += region[k];
+    }
+}
+
+/* One slot: the four regions laid out, plus the caller's guard. gt_open allocates by this and the
+ * reserve (gt_reserve) prices a claim by it, so the bytes the plan takes out of the pool are the
+ * bytes the card charges. */
+int64_t gt_slot_bytes(const GtGeom& g, int64_t* off4) {
+    int64_t region[4], off[4];
+    gt_slot_regions(g, region, off);
+    if (off4) std::memcpy(off4, off, sizeof off);
+    return off[3] + region[3];
+}
+
+/* ONE LAYER'S GEOMETRY AS THE SLAB WILL SEE IT, from the declarations alone: the routed pair, the
+ * quantiser that gates the projection, and the four parts of each parity class the plan holds a
+ * unit of (gt_parts_decl), with the formula for a class it holds none of. False when the layer is
+ * not the tail's form -- the same gates gt_open applies before it lays a slot out, so a claim is
+ * never made for a layer the slab cannot hold. */
+bool gt_layer_geom(const Program& P, Registry* reg, const Plan& plan, int32_t layer, GtGeom* out) {
+    const OpInfo* pair[2] = { nullptr, nullptr };
+    int n = 0;
+    for (const OpInfo& op : P.ops) {
+        if (op.op != "moe_gemm_q" || op.weights.empty()) continue;
+        const size_t w = (size_t)op.weights[0];
+        if (w >= P.weights.size()) continue;
+        if (P.weights[w].decl.group.layer != layer) continue;
+        if (n == 2) return false;                  /* a third is not the pair */
+        pair[n++] = &op;
+    }
+    if (n != 2) return false;
+    GtGeom g = gt_geom_of(P, *pair[0], *pair[1], layer);
+    if (!g.ok) return false;
+    /* The quantiser: the nearest preceding gated_had_quant_i8g whose n is the layer's wider class
+     * (gt_open resolves the row's arguments from it, and a layer without one is not served). */
+    bool q = false;
+    const OpInfo* dn = nullptr;
+    for (const OpInfo* o : pair) {
+        long long parts = 1;
+        o->base.get_i("parts", &parts);
+        if (parts <= 1) dn = o;
+    }
+    if (!dn) return false;
+    for (const OpInfo& op : P.ops) {
+        if (op.op != "gated_had_quant_i8g" || op.index >= dn->index) continue;
+        long long qn = 0;
+        if (!op.base.get_i("n", &qn) || qn != g.wmax) continue;
+        q = true;
+    }
+    if (!q) return false;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.layer != layer || mu.expert < 0) continue;
+        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+        const int cls = (int)(mu.expert & 1);
+        GtParts p;
+        int64_t fc = 0;
+        if (gt_parts_decl(P, mu, &p, &fc)) {
+            /* Stored: what a native mirror copies. Decoded: the formula at this unit's own fc, which
+             * is the form a codec's destination takes for the encodings this engine ships. */
+            const GtParts dec = gt_parts(g.n_embd, fc);
+            p.gu  = dec.gu;  p.gus = dec.gus;  p.dn = dec.dn;  p.dns = dec.dns;
+            g.cls[cls].gu_st  = std::max(g.cls[cls].gu_st,  p.gu_st);
+            g.cls[cls].gus_st = std::max(g.cls[cls].gus_st, p.gus_st);
+            g.cls[cls].dn_st  = std::max(g.cls[cls].dn_st,  p.dn_st);
+            g.cls[cls].dns_st = std::max(g.cls[cls].dns_st, p.dns_st);
+            g.cls[cls].gu  = std::max(g.cls[cls].gu,  p.gu);
+            g.cls[cls].gus = std::max(g.cls[cls].gus, p.gus);
+            g.cls[cls].dn  = std::max(g.cls[cls].dn,  p.dn);
+            g.cls[cls].dns = std::max(g.cls[cls].dns, p.dns);
+            g.cls_decl[cls] = true;
+        }
+    }
+    for (int cls = 0; cls < 2; ++cls)
+        if (!g.cls_decl[cls]) g.cls[cls] = gt_parts(g.n_embd, cls ? g.wq1 : g.wq0);
+    /* The source decides what a slot costs, and it is resolved from the row the launch would use
+     * (gt_layer_source -> gt_expert_source), which is the same call gt_open makes. A layer no row
+     * reads is not a candidate at all: claiming it would take its bytes out of the pool and leave
+     * the slab unable to hold them. */
+    std::map<int32_t, int32_t> unit_of;
+    for (size_t ui = 0; ui < plan.units.size(); ++ui)
+        if (plan.units[ui].layer == layer && plan.units[ui].expert >= 0)
+            unit_of.emplace(plan.units[ui].expert, (int32_t)ui);
+    g.src = (GtSrc)gt_layer_source(P, reg, plan, unit_of, g);
+    if (g.src == GT_SRC_REFUSE) return false;
+    if (gt_slot_bytes(g, nullptr) <= 0) return false;
+    *out = g;
+    return true;
 }
 
 /* ------------------------------------------------------------------ operands */
@@ -1411,10 +1539,39 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
      * have ranked them. Ties break on (layer, expert) so the set is a function of the input. */
     struct Cand { int32_t layer, expert, rank; float share; int64_t slot; };
     std::vector<Cand> cands;
-    for (const MoveUnit& mu : plan.units) {
-        if (mu.expert < 0 || mu.layer < 0) continue;
-        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-        cands.push_back(Cand{ mu.layer, mu.expert, mu.rank, mu.profile_share, mu.slot_bytes });
+    {
+        /* ONE CANDIDATE AN EXPERT, priced in the bytes the slab will charge for it.
+         *
+         * Two things the plan's own number cannot say. First, a model whose expert is several planes
+         * (qwen3.8's are two) has one MoveUnit a plane while a slot holds the whole expert, so the
+         * candidates are keyed by (layer, expert) and their planes summed. Second, the plan charges a
+         * tier the container's STORED footprint, and the slab holds what the layer's SOURCE resolves
+         * to -- the stored planes for a native mirror, the logical int8 form for a decoded one. The
+         * two were separate arithmetics until a 4-bit row read 2:1 and the slab refused the plan's
+         * own claims (GPU-TAIL-REPORT.md 5.9.6). gt_layer_geom + gt_slot_bytes are the slab's, and
+         * gt_open allocates by the same pair. */
+        std::map<int32_t, int64_t> layer_slot;   /* layer -> the slab's stride there; 0 = not the form */
+        std::map<std::pair<int32_t, int32_t>, size_t> at;
+        for (const MoveUnit& mu : plan.units) {
+            if (mu.expert < 0 || mu.layer < 0) continue;
+            if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+            /* THE CARD'S SET IS NOT A CANDIDATE. The rungs are a stack (tail_rung.h): the rank card
+             * fills first, from the head of the plan's own ranking, and a tail takes the band the
+             * card cannot hold. A unit the plan already put in VRAM is resident on the fastest rung;
+             * claiming it here is the trade that made a bigger slab slower instead of additive. */
+            if (mu.tier == Tier::VRAM) continue;
+            auto ls = layer_slot.find(mu.layer);
+            if (ls == layer_slot.end()) {
+                GtGeom g;
+                const int64_t slot = cfg.program && gt_layer_geom(*cfg.program, cfg.reg, plan, mu.layer, &g)
+                                         ? gt_slot_bytes(g, nullptr) : 0;
+                ls = layer_slot.emplace(mu.layer, slot).first;
+            }
+            /* Not the tail's form (no row reads it, or no declaration says how it is laid out): the
+             * layer stays where the plan put it. A claim here would take bytes out of the host pool
+             * that the slab could not hold. */
+            if (ls->second <= 0) continue;
+        }
     }
     /* THE PLAN'S ORDER, not a ranking of this function's: `rank` is the position the planner's own
      * expert ranking gave the unit, which is the order the host pool was filled in. Taking the tail's
@@ -1814,7 +1971,7 @@ void Ctx::gt_open(const GtOpen& o) {
         const int cls = (int)(u.expert & 1);
         GtParts p;
         int64_t fc = 0;
-        if (gt_parts_decl(*program_, u, g.n_embd, &p, &fc)) {
+        if (gt_parts_decl(*program_, u, &p, &fc)) {
             g.cls[cls].gu = std::max(g.cls[cls].gu, p.gu);
             g.cls[cls].gus = std::max(g.cls[cls].gus, p.gus);
             g.cls[cls].dn = std::max(g.cls[cls].dn, p.dn);
@@ -1921,16 +2078,9 @@ void Ctx::gt_open(const GtOpen& o) {
     /* A slot's stride is the wider parity class's footprint, aligned; every layer's slots are that
      * layer's stride, so a table entry that points at slot 0 can never read past its slot whatever
      * the classes' shapes are. One guard slot after the last expert covers the last one. */
-    const int64_t align = 256;
+    const int64_t align = 256;      /* the slab's part alignment (gt_slot_bytes) */
     auto slot_of = [&](const GtGeom& g, int64_t* off4) -> int64_t {
-        int64_t o4[4];
-        o4[0] = 0;
-        o4[1] = o4[0] + align_up(std::max(g.cls[0].gu, g.cls[1].gu), align);
-        o4[2] = o4[1] + align_up(std::max(g.cls[0].gus, g.cls[1].gus), align);
-        o4[3] = o4[2] + align_up(std::max(g.cls[0].dn, g.cls[1].dn), align);
-        const int64_t s = o4[3] + align_up(std::max(g.cls[0].dns, g.cls[1].dns), align);
-        if (off4) std::memcpy(off4, o4, sizeof o4);
-        return s;
+        return gt_slot_bytes(g, off4);
     };
     int64_t stride_max = 0;
     int n_layers_ok = 0;
@@ -1978,6 +2128,9 @@ void Ctx::gt_open(const GtOpen& o) {
              * compute the slab. */
             const int src = gt_layer_source(*program_, x->reg.get(), *o.plan, lp.unit_of, g);
             if (src == 2) continue;                 /* nothing of this layer can be served */
+            /* The geometry now says how this layer's experts mirror, which is what sizes a slot
+             * (gt_slot_regions): a native layer's slot is the container's stored planes. */
+            lp.g.src = (GtSrc)src;
             L.decoded = (src == GT_SRC_CONVERT);
             const Registry::RowFilter fgu_l = L.decoded
                 ? gt_dest_filter(g.parts * L.wmax, g.n_embd)
@@ -2286,13 +2439,16 @@ void Ctx::gt_open(const GtOpen& o) {
              * instead of a silent drop (review finding 12). */
             GtParts own;
             int64_t own_fc = 0;
-            const bool own_ok = gt_parts_decl(*program_, u, g.n_embd, &own, &own_fc);
+            const bool own_ok = gt_parts_decl(*program_, u, &own, &own_fc);
             if (own_ok && own_fc != fc) {
                 L.slot[(size_t)e] = -1; ++dropped;
                 drop_why = "the unit's declared width is not its class's"; continue;
             }
-            const GtParts region = own_ok ? own : gt_parts(g.n_embd, fc);
-            const int64_t region_sz[4] = { region.gu, region.gus, region.dn, region.dns };
+            /* The slot's four regions, as gt_slot_regions laid them out for THIS layer's source:
+             * the stored planes for a native mirror, the logical form for a decoded one. */
+            int64_t region_sz[4], roff4[4];
+            gt_slot_regions(g, region_sz, roff4);
+            (void)own;
             std::vector<rad_weight> parts(4, 0);
             for (rad_weight w : u.weights) {
                 if (!w || (size_t)w >= program_->weights.size()) continue;
@@ -2300,11 +2456,16 @@ void Ctx::gt_open(const GtOpen& o) {
                 if (!wi.layout_tag.empty()) continue;
                 const int64_t nb = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
                 const uint32_t dt = wi.decl.dtype;
+                /* A PART IS THE SIZE ITS REGION RESERVED. The slot was laid out from this unit's own
+                 * stored planes (gt_slot_regions), so the four sizes are its identity and the dtype
+                 * is not: a 4-bit container's codes are not RAD_I8 and its scale plane is not
+                 * RAD_BF16, and a dtype test here is what silently refused to copy every one of
+                 * this model's experts. A layer whose planes are NOT its slot's regions (a decoded
+                 * one) matches nothing and falls through to the decode below, which is right. */
                 int which = -1;
-                for (int k = 0; k < 4; ++k) {
-                    const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
-                    if (dt == want_dt && nb == region_sz[k]) { which = k; break; }
-                }
+                for (int k = 0; k < 4; ++k)
+                    if (nb == region_sz[k]) { which = k; break; }
+                (void)dt;
                 if (which >= 0 && parts[(size_t)which] == 0) parts[(size_t)which] = w;
             }
             bool usable = parts[0] && parts[1] && parts[2] && parts[3];

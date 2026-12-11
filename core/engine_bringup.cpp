@@ -3095,6 +3095,8 @@ int Engine::plan() {
             tcfg.budget_mib  = rc.gpu_tail_budget_mib;
             tcfg.reserve_mib = rc.gpu_tail_reserve_mib;
             tcfg.max_experts = rc.gpu_tail_max_experts;
+            tcfg.program     = &r->program;
+            tcfg.reg         = reg_.get();   /* the slot's size is a function of the source */
             std::string why;
             gt_reserve(probe, tcfg, &r->tail_claim, &r->tail_slab_bytes, &why);
             if (!why.empty())

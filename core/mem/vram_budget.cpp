@@ -110,16 +110,18 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.kv_ceiling = std::max(b.kv_ceiling, f.kv_ceiling);
         b.kv_fixed   = std::max(b.kv_fixed, f.kv_fixed);
         b.statics    = std::max(b.statics, f.statics);
-        /* A GPU tail holds part of the plane on a card of its own (VramFacts::expert_tail): the
-         * rank card neither bounds it nor has to carry it. One term, both sides, so the split below
-         * is the plane less what another card already holds. */
+        /* THE LADDER IS A STACK, NOT A TRADE (tail_rung.h). A card of its own holding part of the
+         * plane does NOT take that part off this card: the rungs are ordered by the rate each reads
+         * its own bytes at (rank card ~1 TB/s, a tail card ~330 GB/s, the pinned pool ~25 GB/s, the
+         * drive), so this card keeps its whole ceiling and the tail takes the band the card cannot
+         * hold (gt_reserve skips what landed in VRAM). `expert_tail` is still stated because the
+         * report names it -- but subtracting it here is what made a bigger slab slower instead of
+         * additive: at 24 GiB the rank card held 1,746 experts where 7,000 fit. */
         b.expert_tail    = std::max(b.expert_tail, f.expert_tail);
-        b.expert_ceiling = std::max(b.expert_ceiling,
-                                    std::max<int64_t>(f.experts - f.expert_tail, 0));
+        b.expert_ceiling = std::max(b.expert_ceiling, f.experts);
         layer_max        = std::max(layer_max, f.expert_layer_max);
         /* The rank that needs most on the card sets the floor. */
-        b.expert_floor = std::max(b.expert_floor,
-                                  std::max<int64_t>(f.expert_floor - f.expert_tail, 0));
+        b.expert_floor = std::max(b.expert_floor, f.expert_floor);
         kv_one = std::max(kv_one, f.kv_one);
     }
     b.lends = true;

@@ -802,6 +802,9 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
         for (int r = 0; r < kTailMaxRungs; ++r) { p->tail_experts[r] = 0; p->tail_bytes[r] = 0; }
+        /* One count an EXPERT, not an assembly unit: a model whose expert is several planes (two,
+         * for qwen3.8) has one MoveUnit a plane, and the tail holds the expert. */
+        std::map<std::pair<int32_t, int32_t>, bool> tail_counted;
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
@@ -826,7 +829,8 @@ int Planner::assign_expert_tiered(Plan* p) {
                     mu.reason = "a tail card of the ladder holds it; read from the container if "
                                 "that rung stops answering";
                     if (mu.rung < kTailMaxRungs) {
-                        ++p->tail_experts[(int)mu.rung];
+                        if (tail_counted.emplace(std::make_pair(mu.layer, mu.expert), true).second)
+                            ++p->tail_experts[(int)mu.rung];
                         p->tail_bytes[(int)mu.rung] += mu.slot_bytes;
                     }
                 } else {
@@ -1369,12 +1373,13 @@ int Planner::plan(Plan* out) {
         for (const TailClaim& c : *in_.tail)
             claims.emplace(std::make_pair(c.layer, c.expert), c.rung);
         int32_t marked = 0;
+        std::map<std::pair<int32_t, int32_t>, bool> seen;
         for (MoveUnit& mu : out->units) {
             if (mu.expert < 0) continue;
             auto it = claims.find(std::make_pair(mu.layer, mu.expert));
             if (it == claims.end()) continue;
             mu.rung = it->second;
-            ++marked;
+            if (seen.emplace(std::make_pair(mu.layer, mu.expert), true).second) ++marked;
         }
         /* Every claim must find its unit: a tail that reserved RAM for an expert this plan does not
          * have would free room nothing uses, and the next plan would hand it to somebody else. */
