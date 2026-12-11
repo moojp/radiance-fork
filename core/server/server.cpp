@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include "adapters/clef.h"
+#include "adapters/decider.h"
+#include <rad_decider.h>
 #include "front.h"
 #include "adapters/hsdecide.h"
 #include "adapters/laya.h"
@@ -233,6 +235,8 @@ void Server::register_routes() {
     router_.get ("/metrics",             [this](const HttpRequest& q) { return handle_metrics(q); });
     router_.get ("/health",              [this](const HttpRequest& q) { return handle_health(q); });
     router_.get ("/v1/health",           [this](const HttpRequest& q) { return handle_health(q); });
+    /* The JEV System One servers' (Decider-4B's vllm-fast-text) spelling, which their clients poll. */
+    router_.get ("/healthz",             [this](const HttpRequest& q) { return handle_health(q); });
     router_.get ("/ping",                [this](const HttpRequest& q) { return handle_ping(q); });
     router_.post("/ping",                [this](const HttpRequest& q) { return handle_ping(q); });
     router_.get ("/load",                [this](const HttpRequest& q) { return handle_load(q); });
@@ -2285,6 +2289,7 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
+    if (opt_.decision_type == "decider") return handle_decider(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
@@ -2756,6 +2761,61 @@ HttpResponse Server::handle_readout(const HttpRequest& req) {
         { "model", opt_.model_id },
         { "answers", std::move(answers) },
         { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
+}
+
+/* decider (decider.h): one engine request a question, each its own causal sequence with the state
+ * first; the first runs alone so the rest find the state in the prefix cache (attention blocks, a
+ * delta-net checkpoint, and the head's own rows). Each request hands the plugin its decide and
+ * option positions as words, and the head's projections come back through Request::token_scores
+ * off the logits row; the biases, dot products and softmax are done here, in double. */
+HttpResponse Server::handle_decider(const HttpRequest& req) {
+    if (!deps_.tok || !opt_.decider.ok() || opt_.plugin_words < RAD_DECIDER_MAX_WORDS)
+        return error_response(err_internal("this container declares decider but carries no "
+                                           "complete decision.decider.* settings or no decider "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "decider --set decision.type=decider"), req.peer);
+    DeciderRequest r;
+    ApiError err;
+    if (parse_decider_request(req.body, *deps_.tok, lim_, opt_.model_id, &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (decider) admitted%s questions=%d expanded=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.expanded_tokens);
+    if (log_level() >= Log::Debug)
+        for (const DeciderQuestion& q : r.questions) {
+            const uint64_t h = fnv1a64(q.ids.data(), q.ids.size() * sizeof(int32_t));
+            RAD_DEBUG("systemone (decider) question %s: %zu tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.ids.size(), (unsigned long long)h);
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    std::vector<std::shared_ptr<TokenScores>> scores((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const DeciderQuestion& q = r.questions[(size_t)i];
+        scores[(size_t)i] = std::make_shared<TokenScores>();
+        scores[(size_t)i]->tokens = decider_score_ids(q);
+        rqs[(size_t)i].prompt = q.ids;
+        rqs[(size_t)i].token_scores = scores[(size_t)i];
+        rqs[(size_t)i].plugin_words = decider_words(q);
+        names[(size_t)i] = q.name;
+    }
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/true)) return std::move(*no);
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        json a;
+        if (decider_answer(r.questions[(size_t)i], scores[(size_t)i]->logits, opt_.decider, &a,
+                           &err) < 0)
+            return error_response(err, req.peer);
+        answers[r.questions[(size_t)i].name] = std::move(a);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "expanded_input_tokens", r.expanded_tokens } } } }));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {

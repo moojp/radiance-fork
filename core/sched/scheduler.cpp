@@ -673,7 +673,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * decision request far under it and refuses only the pathological. A step whose union still
      * outgrows the pinned pool survives: Engine::stage_scored_rows cancels the scored requests
      * rather than the engine. */
-    static const size_t kMaxScoredCandidates = 4096;
+    /* 65536: Decider-4B's pointer head reads its projections off the logits row, one 256-wide row
+     * an option and one for the decide token (abi/rad_decider.h, RAD_DECIDER_MAX_COLS). */
+    static const size_t kMaxScoredCandidates = 1u << 16;
     if (r->token_scores) {
         if (r->embed || r->token_scores->tokens.empty()) return RAD_E_INVAL;
         if (r->token_scores->tokens.size() > kMaxScoredCandidates) {

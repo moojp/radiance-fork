@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -459,6 +460,30 @@ int Engine::run_server() {
      * and reads each question with (server/adapters/laya.h); rad-convert writes them from the checkpoint's
      * rl_agent_config.json and tokenizer/. */
     /* Mica's calibration: one temperature, and a bias on a noul's true logit (server/adapters/mica.h). */
+    /* Decider's pointer head biases and temperature, which the server applies to the head's
+     * projections (server/adapters/decider.h); rad-convert writes them with --set. */
+    if (o.decision_type == "decider") {
+        o.decider.temperature = rad_meta_getf(&meta_, "decision.decider.temperature", 1.0);
+        auto floats = [&](const char* key) {
+            std::vector<double> v;
+            const char* s = rad_meta_gets(&meta_, key, "");
+            for (const char* p = s ? s : ""; *p;) {
+                char* end = nullptr;
+                const double x = std::strtod(p, &end);
+                if (end == p) break;
+                v.push_back(x);
+                p = end;
+                while (*p == ' ' || *p == ',') ++p;
+            }
+            return v;
+        };
+        o.decider.q_bias = floats("decision.decider.q_bias");
+        o.decider.k_bias = floats("decision.decider.k_bias");
+        if (!o.decider.ok())
+            RAD_WARN("decider: decision.decider.q_bias / k_bias / temperature are incomplete "
+                     "(%zu, %zu); /v1/systemone will refuse", o.decider.q_bias.size(),
+                     o.decider.k_bias.size());
+    }
     if (o.decision_type == "mica") {
         o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
         o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
