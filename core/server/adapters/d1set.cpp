@@ -624,7 +624,7 @@ int parse_d1set_request(const std::string& body, const ITokenizer& tok, const Oa
                 codes.push_back((int32_t)cands.size());
                 codes.push_back(col);
                 cands.insert(cands.end(), sl.cands.begin(), sl.cands.end());
-                col += (int32_t)sl.cands.size();
+                col += (int32_t)rad_d1set_pad((long long)sl.cands.size());
             }
         }
         const int64_t K = (int64_t)slots.size();

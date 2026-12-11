@@ -114,7 +114,7 @@ struct Model {
     rad_buf b_kx = 0, b_vx = 0, b_slot = 0, b_slot32 = 0, b_cand = 0, b_hn = 0, b_ones = 0;
     rad_buf b_pooled = 0;
     rad_op  op_fill_pool = 0, op_fill_ones = 0, op_sgather = 0, op_snorm = 0, op_scast = 0;
-    rad_op  op_cembed = 0, op_hnorm = 0, op_dot = 0;
+    rad_op  op_cembed = 0, op_hnorm = 0, op_dot[3] = {0, 0, 0};
     int64_t krows = 0, slots_max = 0, cands_max = 0, ones_w = 0;
 #endif
 
@@ -355,13 +355,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.krows     = RAD_D1SET_KEY_FACTOR * g.max_tok;
     m.slots_max = RAD_D1SET_MAX_SLOTS;
     m.cands_max = RAD_D1SET_MAX_CANDS;
-    m.ones_w    = g.max_tok > 8192 ? g.max_tok : 8192;
+    m.ones_w    = RAD_D1SET_CHUNK;
     m.b_kx      = decl_b(b, nm.f("d1_keys"),   RAD_BF16, {m.krows, g.kv_dim()});
     m.b_vx      = decl_b(b, nm.f("d1_values"), RAD_BF16, {m.krows, g.kv_dim()});
     m.b_slot    = decl_b(b, nm.f("d1_slots"),  RAD_BF16, {m.slots_max, g.n_embd});
     m.b_slot32  = decl_b(b, nm.f("d1_slots32"), RAD_F32, {m.slots_max, g.n_embd});
-    m.b_cand    = decl_b(b, nm.f("d1_cands"),  RAD_BF16, {m.cands_max, g.n_embd});
-    m.b_hn      = decl_b(b, nm.f("d1_state"),  RAD_BF16, {g.max_tok, g.n_embd});
+    m.b_cand    = decl_b(b, nm.f("d1_cands"),  RAD_BF16, {m.cands_max + RAD_D1SET_CHUNK, g.n_embd});
+    m.b_hn      = decl_b(b, nm.f("d1_state"),  RAD_BF16, {g.max_tok + RAD_D1SET_CHUNK, g.n_embd});
     m.b_ones    = decl_b(b, nm.f("d1_ones"),   RAD_F32,  {1, m.ones_w});
     m.b_pooled  = decl_b(b, nm.f("d1_pooled"), RAD_F32,  {g.max_seqs, (int64_t)RAD_D1SET_POOLED});
     RAD_ARCH_TRY(rad_declare_pooled(b, m.b_pooled));
@@ -837,13 +837,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.op_hnorm = rmsnorm(g.max_tok, g.n_embd, m.w_out_norm, m.b_x, m.b_hn);
     /* One slot row against N key rows, summed in f32: lora_expand with one adapter (slot 0),
      * rank n_embd and a scale of one, into the pooled row the fill zeroed. */
-    m.op_dot = rw(b, RAD_OP(b, "lora_expand",
-                      RAD_PARAMS(RAD_INT("M", 1), RAD_RANGE("N", 1, m.ones_w),
-                                 RAD_INT("R", g.n_embd), RAD_INT("S", 1), RAD_STR("dtype", "f32")),
-                      RAD_NOWEIGHTS),
-                  {m.b_slot32, m.b_cand, m.b_hn, m.b_ones, m.b_pooled}, {m.b_pooled});
+    /* At three fixed widths: a kernel reads N as declared, so a slot is padded to one of them
+     * (rad_d1set_pad) and a wider one runs in RAD_D1SET_CHUNK-wide pieces. */
+    const int64_t widths[3] = {8, 64, RAD_D1SET_CHUNK};
+    for (int i = 0; i < 3; ++i)
+        m.op_dot[i] = rw(b, RAD_OP(b, "lora_expand",
+                             RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("N", widths[i]),
+                                        RAD_INT("R", g.n_embd), RAD_INT("S", 1),
+                                        RAD_STR("dtype", "f32")),
+                             RAD_NOWEIGHTS),
+                         {m.b_slot32, m.b_cand, m.b_hn, m.b_ones, m.b_pooled}, {m.b_pooled});
     if (!m.op_fill_pool || !m.op_fill_ones || !m.op_sgather || !m.op_snorm || !m.op_scast ||
-        !m.op_cembed || !m.op_hnorm || !m.op_dot)
+        !m.op_cembed || !m.op_hnorm || !m.op_dot[0] || !m.op_dot[1] || !m.op_dot[2])
         return RAD_E_UNSUPPORTED;
 #else
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -963,14 +968,14 @@ static bool d1_seqs(const Model& m, RadCtx* c, const RadBatch* batch, std::vecto
         for (int64_t j = 0; j < q.K; ++j) {
             const int64_t n = q.h_codes()[3 * j], at = q.h_codes()[3 * j + 1],
                           col = q.h_codes()[3 * j + 2];
-            if (n < 1 || n > m.ones_w || at < 0 || at + n > q.NC || col < 0 ||
-                col + n > RAD_D1SET_POOLED) {
+            if (n < 1 || at < 0 || at + n > q.NC || col < 0 ||
+                col + rad_d1set_pad(n) > RAD_D1SET_POOLED) {
                 rad_step_fail(c, "d1set: a code slot's candidates fall outside its words");
                 return false;
             }
         }
         for (int64_t r = 0; r < q.R; ++r)
-            if (q.h_reads()[r] < 0 || q.h_reads()[r] + q.W > RAD_D1SET_POOLED) {
+            if (q.h_reads()[r] < 0 || q.h_reads()[r] + rad_d1set_pad(q.W) > RAD_D1SET_POOLED) {
                 rad_step_fail(c, "d1set: a read slot's pointer falls outside the pooled row");
                 return false;
             }
@@ -1003,10 +1008,26 @@ static void d1_set_attention(const Model& m, const Layer& L, RadCtx* c,
 
 /* The answer slots into the pooled rows: each code slot's candidates and each read slot's
  * pointer, a lora_expand a slot (abi/rad_d1set.h). */
+/* Slot row `j` of b_slot32 against `n` rows of `src` from `first`, into pooled row `s` from
+ * `col`: padded to the widths op_dot was declared at, the padding's columns scratch. */
+static void d1_dot(const Model& m, RadCtx* c, const D1Seq& q, int64_t s, int64_t j, rad_buf src,
+                   int64_t first, int64_t n, int64_t col) {
+    const int64_t E = m.g.n_embd, P = RAD_D1SET_POOLED;
+    for (int64_t done = 0; done < n;) {
+        const int64_t left = n - done;
+        const int i = left <= 8 ? 0 : left <= 64 ? 1 : 2;
+        const int64_t w = i == 0 ? 8 : i == 1 ? 64 : RAD_D1SET_CHUNK;
+        RAD_ISSUE_N(c, m.op_dot[i], 1, brow_slice(m.b_slot32, j, 1, E),
+                    praw(q.d_zero(), RAD_I32, 1), brow_slice(src, first + done, w, E),
+                    bcol(m.b_ones, 0, w, 1), bcol_at(m.b_pooled, s, P, col + done, w, 1));
+        done += w;
+    }
+}
+
 static void d1_head(const Model& m, RadCtx* c, const RadBatch* batch,
                     const std::vector<D1Seq>& seqs) {
     const Geom& g = m.g;
-    const int64_t E = g.n_embd, P = RAD_D1SET_POOLED;
+    const int64_t E = g.n_embd;
     RAD_ISSUE_N(c, m.op_fill_pool, batch->n_seq, brows(m.b_pooled, batch->n_seq));
     RAD_ISSUE_N(c, m.op_fill_ones, 1, brows(m.b_ones, 1));
     for (size_t s = 0; s < seqs.size(); ++s) {
@@ -1023,18 +1044,13 @@ static void d1_head(const Model& m, RadCtx* c, const RadBatch* batch,
         for (int64_t j = 0; j < q.K; ++j) {
             const int64_t n = q.h_codes()[3 * j], at = q.h_codes()[3 * j + 1],
                           col = q.h_codes()[3 * j + 2];
-            RAD_ISSUE_N(c, m.op_dot, n, brow_slice(m.b_slot32, j, 1, E),
-                        praw(q.d_zero(), RAD_I32, 1), brow_slice(m.b_cand, at, n, E),
-                        bcol(m.b_ones, 0, n, 1), bcol_at(m.b_pooled, (int64_t)s, P, col, n, 1));
+            d1_dot(m, c, q, (int64_t)s, j, m.b_cand, at, n, col);
         }
         if (q.R > 0) {
             RAD_ISSUE_N(c, m.op_hnorm, q.W, brow_slice(m.b_x, q.r0, q.W, E), RAD_W(m.w_out_norm),
                         brows(m.b_hn, q.W));
             for (int64_t r = 0; r < q.R; ++r)
-                RAD_ISSUE_N(c, m.op_dot, q.W, brow_slice(m.b_slot32, q.K + r, 1, E),
-                            praw(q.d_zero(), RAD_I32, 1), brows(m.b_hn, q.W),
-                            bcol(m.b_ones, 0, q.W, 1),
-                            bcol_at(m.b_pooled, (int64_t)s, P, q.h_reads()[r], q.W, 1));
+                d1_dot(m, c, q, (int64_t)s, q.K + r, m.b_hn, 0, q.W, q.h_reads()[r]);
         }
     }
 }

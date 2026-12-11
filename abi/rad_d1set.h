@@ -39,8 +39,18 @@ enum {
     RAD_D1SET_WORD_RESERVE = 1 << 16,
     /* A sequence's answer slots, and its candidate ids all slots together. */
     RAD_D1SET_MAX_SLOTS = 4096,
-    RAD_D1SET_MAX_CANDS = 1 << 15
+    RAD_D1SET_MAX_CANDS = 1 << 15,
+    /* A slot's dot products run at a fixed width (a kernel sees its ranged parameter at the
+     * band's upper bound, never the issued value): 8, 64, or 512-wide chunks. A slot holds
+     * rad_d1set_pad(n) pooled columns; the columns past n are scratch the server never reads. */
+    RAD_D1SET_CHUNK = 512
 };
+
+/* The pooled columns a slot of n candidates (or n pointer rows) holds. */
+static inline long long rad_d1set_pad(long long n) {
+    return n <= 8 ? 8 : n <= 64 ? 64
+                      : (n + RAD_D1SET_CHUNK - 1) / RAD_D1SET_CHUNK * RAD_D1SET_CHUNK;
+}
 
 /* A sequence's header. Word 0 is the engine's (its row in `out_ids`, RadBatch::plugin_words). */
 enum {
