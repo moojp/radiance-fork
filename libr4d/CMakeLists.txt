@@ -169,6 +169,7 @@ set(R4D_UNITS
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
+  "r4d_qsa_score_h16_bf16|"
   "r4d_qsa_work_bkey_tail_bf16|"
   "r4d_model_bf16|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
