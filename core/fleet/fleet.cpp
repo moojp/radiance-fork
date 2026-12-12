@@ -395,7 +395,7 @@ private:
     struct LoadBroker final : VramBroker {
         Fleet* f = nullptr;
         Model* m = nullptr;
-        int grant(const VramAsk& ask, int64_t* g, std::string* why) override { return f->grant(*m, ask, g, why); }
+        int grant(const VramAsk& ask, VramGrant* g, std::string* why) override { return f->grant(*m, ask, g, why); }
         bool host_room(int64_t bytes) override {
             return f->load_host_room(*m, bytes, 0, /*reserve=*/true);
         }
@@ -450,7 +450,8 @@ private:
         uint64_t                           seq = 0;
         /* Under mu_ (HTTP threads read them). */
         std::vector<int> cards, last_cards;
-        int64_t     charge = 0;          /* bytes it holds on each card when wholly on the cards */
+        int64_t     charge = 0;          /* largest fixed charge, for load and scalar reports */
+        std::map<int, int64_t> card_charge; /* fixed charge by card */
         int64_t     claim = 0;           /* its grant, or the guess before one */
         /* A one-step model serving with weights read in place from host memory because its cards
          * had no room for them (§7.5): they are not room owed to its cards, and they move on only
@@ -493,6 +494,21 @@ private:
             std::lock_guard<std::mutex> lk(spill_mu);
             return spill.joinable() && spill_end && !spill_end->load(std::memory_order_acquire);
         }
+        int64_t charge_on(int card) const {
+            const auto it = card_charge.find(card);
+            return it == card_charge.end() ? charge : it->second;
+        }
+
+        int64_t most_on() const {
+            int64_t bytes = 0;
+            for (int c : cards) {
+                const auto it = out.find(c);
+                const int64_t away = parked && it != out.end() ? it->second : 0;
+                bytes = std::max(bytes, charge_on(c) - away);
+            }
+            return bytes;
+        }
+
         /* The most of it parked off any one card. */
         int64_t most_out() const {
             int64_t o = 0;
@@ -503,7 +519,13 @@ private:
 
     /* A load in flight: its claim on each card until its start returns, less what its engine has
      * allocated so far (dev_owner_bytes), so other loads and restores do not plan into it. */
-    struct Reservation { const Model* m = nullptr; int owner = 0; std::vector<int> cards; int64_t claim = 0; };
+    struct Reservation {
+        const Model* m = nullptr;
+        int owner = 0;
+        std::vector<int> cards;
+        int64_t claim = 0;
+        std::vector<int64_t> expert_extra; /* bytes in cards order, empty for a common claim */
+    };
 
     void   loop();
     Model* find(const std::string& name);
@@ -526,7 +548,7 @@ private:
      * plan its load would make with every busy model kept, and no busy exclusive partner. */
     bool   room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms = nullptr);
     void   yield_op(Model& m);
-    int    grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why);
+    int    grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* why);
     bool   flex_grow(const std::vector<int>& cards, int64_t bytes);
     void   flex_done();
     void   settle_flex();
@@ -818,9 +840,13 @@ int64_t Fleet::free_on(int card) const {
 int64_t Fleet::pending_on(int card) {
     int64_t n = 0;
     std::lock_guard<std::mutex> lk(mu_);
-    for (const Reservation& r : reserved_)
-        if (std::find(r.cards.begin(), r.cards.end(), card) != r.cards.end())
-            n += std::max<int64_t>(r.claim - (r.owner ? dev_owner_bytes(r.owner, card) : 0), 0);
+    for (const Reservation& r : reserved_) {
+        const auto it = std::find(r.cards.begin(), r.cards.end(), card);
+        if (r.claim <= 0 || it == r.cards.end()) continue;
+        const int64_t extra = r.expert_extra.empty() ? 0 : r.expert_extra[it - r.cards.begin()];
+        n += std::max<int64_t>(r.claim + extra -
+                              (r.owner ? dev_owner_bytes(r.owner, card) : 0), 0);
+    }
     /* A serving model's chunks still read from host memory are on their way back to this card,
      * unless they stay there until free memory takes them (in place, §7.5). */
     for (const auto& m : models_)
@@ -911,7 +937,7 @@ std::vector<Resident> Fleet::residents(const Model* except) {
             /* Weights read in place are not on the card, and not owed to it. */
             const int64_t away = m.in_place ? dev_page_live_bytes(m.engine->owner(), c) : 0;
             r.charges.push_back(m.parked ? (it == mapped.end() ? 0 : it->second)
-                                         : m.charge + m.engine->flex_bytes() - away);
+                                         : m.charge_on(c) + m.engine->flex_bytes() - away);
         }
         r.charge = r.charges.empty() ? 0 : r.charges[0];
         r.parked = m.parked;
@@ -1705,8 +1731,8 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
      * well. A park of under a quarter of it goes ahead regardless, since so small a part is
      * mostly unmapped against copies it has already. */
     const double trip = m.trip_s + (double)to_disk / kDiskWrite;
-    /* `asked` is over all its cards, `charge` a card's. */
-    const int64_t whole = m.charge * (int64_t)std::max<size_t>(m.cards.size(), 1);
+    int64_t whole = 0;
+    for (int c : m.cards) whole += m.charge_on(c);
     if (trip > 1.2 * m.load_s && m.load_s > 0 && (want.empty() || asked * 4 >= whole)) {
         RAD_INFO("model %s: its return would take %.1f s (its last page-in and what this park "
                  "writes), its load %.1f s; it unloads", m.entry.name.c_str(), trip, m.load_s);
@@ -1789,7 +1815,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     for (int c : m.cards) {
         const auto it = m.out.find(c);
         const int64_t out = m.parked && it != m.out.end() ? it->second : 0;
-        expect[c] = std::min(std::max<int64_t>(m.charge - out, 0), dev_owner_bytes(owner, c));
+        expect[c] = std::min(std::max<int64_t>(m.charge_on(c) - out, 0), dev_owner_bytes(owner, c));
     }
     m.engine->request_stop(drain_ms);
     if (m.serve.joinable()) m.serve.join();
@@ -2204,7 +2230,7 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
 
 /* ------------------------------------------------------------------ work */
 
-int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why) {
+int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* why) {
     const Config& cfg = m.entry.cfg;
     int64_t claim = 0;
     if (cfg.given.count("--gpu-memory-mib")) {
@@ -2251,6 +2277,26 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     for (int c : ask.cards)
         need[c] = std::max<int64_t>(claim - dev_owner_bytes(m.engine ? m.engine->owner() : 0, c), 0);
     auto commit_claim = [&](int64_t granted) {
+        grant->common = granted;
+        /* The caller holds room_mu_, and this model's guess is already cleared.
+         * Reserve only the surplus over the most constrained card, never evict for it.
+         * A first-use margin leaves room for driver growth beyond the plan. */
+        if (ask.extra_expert_room && ask.cards.size() > 1 && ask.want > granted &&
+            m.entry.flex.experts_max_mib < 0 &&
+            std::any_of(ask.cards.begin(), ask.cards.end(),
+                        [&](int c) { return card_headroom_mib_.count(c) != 0; })) {
+            const int owner = m.engine ? m.engine->owner() : 0;
+            grant->expert_extra.reserve(ask.cards.size());
+            for (int c : ask.cards)
+                grant->expert_extra.push_back(room_on(c) + (owner ? dev_owner_bytes(owner, c) : 0));
+            const int64_t least = *std::min_element(grant->expert_extra.begin(),
+                                                    grant->expert_extra.end());
+            for (int64_t& room : grant->expert_extra) {
+                const int64_t extra = std::min({room - least, room - granted - 256 * kMiB,
+                                                ask.want - granted});
+                room = std::max<int64_t>(extra / kMiB, 0) * kMiB;
+            }
+        }
         std::lock_guard<std::mutex> lk(mu_);
         m.claim = granted;
         for (Reservation& r : reserved_)
@@ -2258,6 +2304,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
                 r.owner = m.engine ? m.engine->owner() : 0;
                 r.cards = ask.cards;
                 r.claim = granted;
+                r.expert_extra = grant->expert_extra;
             }
     };
     /* A model whose one-sequence KV floor (kv_one) pushes its claim past an entire empty card
@@ -2359,7 +2406,6 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
         }
         return wrc;
     }
-    *grant = claim;
     return RAD_OK;
 }
 
@@ -2841,14 +2887,21 @@ void Fleet::load_op(Model& m) {
         return;
     }
     /* What it holds on each card: everything its engine allocated, never below the grant. */
+    std::map<int, int64_t> card_charge;
     int64_t charge = 0;
-    for (int c : chosen) charge = std::max(charge, dev_owner_bytes(raw->owner(), c));
+    for (int c : chosen) {
+        const int64_t held = std::max<int64_t>(dev_owner_bytes(raw->owner(), c),
+                                               m.broker ? m.claim : 0);
+        card_charge.emplace(c, held);
+        charge = std::max(charge, held);
+    }
     const double took = secs_since(t0);
     {
         std::lock_guard<std::mutex> lk(mu_);
         m.cards = chosen;
         m.last_cards = chosen;
-        m.charge = std::max<int64_t>(charge, m.broker ? m.claim : 0);
+        m.charge = charge;
+        m.card_charge = std::move(card_charge);
         m.load_s = took;
         m.on_ns = rad_mono_ns();
         ++m.loads;
@@ -3446,7 +3499,7 @@ std::string Fleet::describe(const std::string& name) {
         if (m.resident || m.parked) {
             j["cards"] = m.cards;
             const int64_t out = m.most_out();
-            j["vram_bytes_per_card"] = std::max<int64_t>(m.charge - out, 0);
+            j["vram_bytes_per_card"] = m.most_on();
             if (m.parked) j["parked_bytes_per_card"] = out;
             if (m.engine && m.resident) {
                 j["flex_bytes_per_card"] = m.engine->flex_bytes();
@@ -3467,14 +3520,14 @@ std::string Fleet::describe(const std::string& name) {
                     int64_t n = 0;
                     if (m.parked) {
                         const auto it = m.out.find(c);
-                        n = m.charge - (it == m.out.end() ? 0 : it->second);
+                        n = m.charge_on(c) - (it == m.out.end() ? 0 : it->second);
                     } else {
                         const int64_t live = dev_page_live_bytes(owner, c);
                         if (live > 0) {
                             live_total += live;
                             live_by[std::to_string(c)] = live;
                         }
-                        n = m.charge + m.engine->flex_bytes() - (m.in_place ? live : 0);
+                        n = m.charge_on(c) + m.engine->flex_bytes() - (m.in_place ? live : 0);
                     }
                     by[std::to_string(c)] = std::max<int64_t>(n, 0);
                 }
@@ -3619,7 +3672,7 @@ std::string Fleet::metrics() {
     family("radiance_fleet_vram_bytes", "gauge", "VRAM the model holds on each of its cards.",
            [](const Model& m) {
                if (!m.resident && !m.parked) return std::string("0");
-               return std::to_string(std::max<int64_t>(m.charge - m.most_out(), 0));
+               return std::to_string(m.most_on());
            });
     family("radiance_fleet_host_read_bytes", "gauge",
            "Bytes of the model's weights currently read from host memory in place.",

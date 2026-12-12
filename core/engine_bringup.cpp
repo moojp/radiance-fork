@@ -2570,6 +2570,7 @@ int Engine::plan() {
          * same card as one that does not (VramFacts::held_out). */
         const int64_t cvec_bytes = control_vector_device_bytes(cvec_);
         for (VramFacts& f : facts) f.held_out = cvec_bytes;
+        VramGrant grant;
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free
          * reading is taken again after the grant, since making room changed it. */
@@ -2627,7 +2628,8 @@ int Engine::plan() {
                 ask.expert_floor = std::max(ask.expert_floor, f.expert_floor);
             }
             ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
-            int64_t grant = 0;
+            ask.extra_expert_room = cfg_.placement == "expert_tiered" &&
+                                    !cfg_.card_headroom_mib.empty() && cfg_.gpu_memory_mib <= 0;
             std::string why;
             if (const int st = broker_->grant(ask, &grant, &why); st < 0) {
                 RAD_ERR("model %s: the fleet has no room for it: %s", cfg_.served_model_name.c_str(),
@@ -2642,12 +2644,12 @@ int Engine::plan() {
                         humanb(broker_->host_margin()).c_str());
                 return RAD_E_NOMEM;
             }
-            cfg_.vram_claim = grant;
+            cfg_.vram_claim = grant.common;
             for (size_t i = 0; i < facts.size(); ++i) {
                 RadDeviceProps props{};
                 if (rad_dev_props(ranks_[i]->device, &props) >= 0) facts[i].free = props.vram_free;
             }
-            decide("vram claim", humanb(grant),
+            decide("vram claim", humanb(grant.common),
                    fmt("granted by the fleet: needs %s, could use %s", humanb(ask.need).c_str(),
                        humanb(ask.want).c_str()));
             /* Flex: the cache reserves address space for the most it may grow to and backs only
@@ -2826,9 +2828,11 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
-                const int64_t spare = vram_budget_rank_spare_mib(cfg_, facts, i);
+                const int64_t spare = broker_
+                    ? (grant.expert_extra.empty() ? 0 : grant.expert_extra[i] / kMiB)
+                    : vram_budget_rank_spare_mib(cfg_, facts, i);
                 const int64_t cap = (facts[i].statics + expert_vram_floor(wfs[i], 0)) / kMiB;
                 const int64_t add = std::min(spare,
                     std::max<int64_t>(cap - rank_cfg_[i].vram_weights_mib, 0));

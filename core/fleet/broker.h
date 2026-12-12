@@ -26,16 +26,21 @@ struct VramAsk {
     int64_t max_tokens = 0;    /* max_seqs x max_ctx */
     int64_t experts = 0;       /* the whole expert plane, 0 for a dense model */
     int64_t expert_floor = 0;  /* the experts the host pool cannot hold */
+    bool extra_expert_room = false;  /* allow fixed expert budgets on the roomier ranks */
+};
+
+struct VramGrant {
+    int64_t common = 0;               /* weights and shared KV coverage, on every card */
+    std::vector<int64_t> expert_extra; /* additional expert bytes in ask.cards order, or empty */
 };
 
 class VramBroker {
 public:
     virtual ~VramBroker() = default;
-    /* Grants a claim per card of at least `ask.need`, blocking until it is free on every card of
-     * the ask. The claim is at most `want` unless the model's configuration fixes it. RAD_OK with
-     * *grant set, or an error with *why naming what is in the way (models that may not leave, a
-     * card too small). */
-    virtual int grant(const VramAsk& ask, int64_t* grant, std::string* why) = 0;
+    /* Grants a common claim of at least `ask.need`, up to `ask.want` unless fixed by the
+     * model's configuration. Optional rank-specific expert room is reserved in the same
+     * transaction and may use only free VRAM. */
+    virtual int grant(const VramAsk& ask, VramGrant* grant, std::string* why) = 0;
 
     /* Room for `bytes` of host memory the engine will pin beyond the pools the fleet already counted
      * (the tables placed in host memory), made and waited for as for a load's pools, and counted

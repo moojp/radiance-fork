@@ -308,7 +308,7 @@ struct Broker final : rad::VramBroker {
     int calls = 0, settled = 0;
     int64_t requested = 0;
     bool allow = true;
-    int grant(const rad::VramAsk&, int64_t*, std::string*) override { return RAD_E_UNSUPPORTED; }
+    int grant(const rad::VramAsk&, rad::VramGrant*, std::string*) override { return RAD_E_UNSUPPORTED; }
     bool flex_grow(const std::vector<int>&, int64_t bytes) override {
         ++calls; requested = bytes; return allow;
     }

@@ -552,13 +552,40 @@ struct FleetSwapHoldTestAccess {
         ask.need = hard + ask.kv_one;
         ask.want = ask.need;
 
-        int64_t granted = 0;
+        VramGrant granted;
         std::string why;
         const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
         CHECK_EQ(rc, (int)RAD_OK);
-        CHECK(granted > hard);
-        CHECK(granted <= p.vram_bytes);
+        CHECK(granted.common > hard);
+        CHECK(granted.common <= p.vram_bytes);
         CHECK(!f.secondary->room_retry.load());
+    }
+
+    static void asymmetric_reservation_and_park_accounting() {
+        Fixture f;
+        init_fixture("", &f);
+        const int64_t gib = 1ll << 30;
+        Fleet::Reservation r;
+        r.m = f.primary;
+        r.cards = { 1, 0 };
+        r.claim = 8 * gib;
+        r.expert_extra = { 0, 2 * gib };
+        f.fleet->reserved_.push_back(r);
+        CHECK_EQ(f.fleet->pending_on(0), 10 * gib);
+        CHECK_EQ(f.fleet->pending_on(1), 8 * gib);
+        CHECK_EQ(f.fleet->pending_on(2), 0);
+        f.fleet->reserved_.front().claim = 0;
+        CHECK_EQ(f.fleet->pending_on(0), 0);
+
+        auto& m = *f.primary;
+        m.cards = { 1, 0 };
+        m.card_charge = { { 0, 10 * gib }, { 1, 8 * gib } };
+        m.parked = true;
+        m.out = { { 0, 6 * gib }, { 1, gib } };
+        CHECK_EQ(m.most_on(), 7 * gib);
+        m.parked = false;
+        m.out.clear();
+        CHECK_EQ(m.most_on(), 10 * gib);
     }
 
     static void grant_does_not_retry_when_hard_floor_exceeds_card() {
@@ -586,7 +613,7 @@ struct FleetSwapHoldTestAccess {
         ask.need = p.vram_bytes + (4ll << 30);
         ask.want = ask.need;
 
-        int64_t granted = 0;
+        VramGrant granted;
         std::string why;
         const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
         CHECK_EQ(rc, (int)RAD_E_NOMEM);
@@ -631,6 +658,10 @@ TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
 }
 TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
     rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
+}
+
+TEST(asymmetric_reservation_and_park_accounting) {
+    rad::fleet::FleetSwapHoldTestAccess::asymmetric_reservation_and_park_accounting();
 }
 
 RAD_TEST_MAIN()
