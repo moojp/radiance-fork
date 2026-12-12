@@ -894,7 +894,9 @@ TEST(heat_step_proposes_exactly_what_repeated_picks_would) {
  * move budget, and step() still matches repeated picks. */
 TEST(heat_swaps_stay_inside_a_slab_class) {
     Fixture f;
-    const Plan plan = expert_plan(f, [](int e) { return (e % 2 ? 2 : 3) * MiB; }, 81, 256);
+    /* Explicitly test unpooled multi-class isolation (two independent fixed slabs). */
+    Plan plan = expert_plan(f, [](int e) { return (e % 2 ? 2 : 3) * MiB; }, 81, 256);
+    for (SlabClass& sc : plan.classes) sc.pooled = false;
     int expert_classes = 0;
     for (const SlabClass& sc : plan.classes) expert_classes += sc.name.rfind("expert", 0) == 0;
     CHECK_EQ(expert_classes, 2);
@@ -5920,6 +5922,250 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
         CHECK(!plan.fits());
         CHECK(has(err, "mixes a mapped weight"));
     }
+}
+
+TEST(expert_pooled_uniform_is_identical_to_tiered) {
+    /* A uniform single-class model under expert_pooled must not engage the arena at all:
+     * sc.pooled stays false and Plan decisions match expert_tiered identically. */
+    Fixture f;
+    for (int e = 0; e < 8; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 1 * MiB,
+                                       RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe", { ew }, false);
+    }
+    Config ct = base_config();
+    ct.placement = "expert_tiered";
+    ct.vram_weights_mib = 6;
+    ct.host_pool_mib = 16;
+    Config cp = ct;
+    cp.placement = "expert_pooled";
+    Plan pt, pp;
+    CHECK_OK(Planner(PlannerInput{&f.prog, &ct, 0, 1, nullptr, 0}).plan(&pt));
+    CHECK_OK(Planner(PlannerInput{&f.prog, &cp, 0, 1, nullptr, 0}).plan(&pp));
+    REQUIRE_EQ(pt.classes.size(), pp.classes.size());
+    for (const SlabClass& sc : pp.classes) CHECK(!sc.pooled);
+    REQUIRE_EQ(pt.units.size(), pp.units.size());
+    for (size_t u = 0; u < pt.units.size(); ++u) {
+        CHECK(pt.units[u].tier == pp.units[u].tier);
+        CHECK_EQ(pt.units[u].slab_slot, pp.units[u].slab_slot);
+    }
+}
+
+TEST(expert_pooled_two_frontier_cross_class_rebalance_and_compaction) {
+    /* Two expert size classes (3-bit 1 MiB + 4-bit 2 MiB) sharing ONE opposing-ends two-frontier
+     * arena. Verifies:
+     *  1. Both classes are pooled into one arena, non-overlapping opposing edges;
+     *  2. Unified HeatEngine proposes cross-class swaps (hot 4-bit displaces cold 3-bit);
+     *  3. 3-bit frontier retreats BELOW its boot-time resident count into the shared middle;
+     *  4. Near-middle EVICT tie-break does not leak HeatEngine::busy_;
+     *  5. Proactive async frontier compaction (compact_frontier -> Migrate) clears deep holes. */
+    Fixture f;
+    const int n_small = 10, n_big = 10;
+    for (int e = 0; e < n_small; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 1 * MiB,
+                                       RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe", { ew }, false);
+    }
+    for (int e = 0; e < n_big; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(n_small + e) + ".weight", 2 * MiB,
+                                       RAD_ACCESS_CONDITIONAL, 0, n_small + e);
+        f.op("moe", { ew }, false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_pooled";
+    cfg.vram_weights_mib = 18;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    REQUIRE_EQ(Planner(PlannerInput{&f.prog, &cfg, 0, 1, nullptr, 0}).plan(&plan), RAD_OK);
+    int pooled_cnt = 0;
+    for (const SlabClass& sc : plan.classes) pooled_cnt += sc.pooled ? 1 : 0;
+    REQUIRE_EQ(pooled_cnt, 2);
+
+    MoverConfig mc{};
+    mc.turnover_slots = 0;
+    Mover m;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    HeatParams hp{};
+    hp.layer_floor_frac = 0.0f;
+    hp.min_gain = 1.0f;
+    hp.hysteresis = 1.2f;
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, hp), RAD_OK);
+
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    /* Count initial VRAM residents per size class. */
+    int init_small_res = 0, init_big_res = 0;
+    std::vector<int32_t> small_u, big_u;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[(size_t)u];
+        if (mu.bytes == 1 * MiB) {
+            small_u.push_back(u);
+            if (mu.tier == Tier::VRAM) ++init_small_res;
+        } else if (mu.bytes == 2 * MiB) {
+            big_u.push_back(u);
+            if (mu.tier == Tier::VRAM) ++init_big_res;
+        }
+    }
+    REQUIRE(init_small_res > 0);
+    REQUIRE(init_big_res < n_big);
+
+    /* Make ALL 4-bit experts hot while 3-bit experts stay cold -> HeatEngine must propose
+     * cross-class swaps (promote 4-bit, demote 3-bit) and 4-bit residency must grow above boot! */
+    std::vector<int32_t> counts((size_t)(n_small + n_big), 0);
+    for (int e = n_small; e < n_small + n_big; ++e) counts[(size_t)e] = 20;
+    bool saw_cross_class = false;
+    for (int step = 0; step < 24; ++step) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(step, &h));
+        h.observe(0, counts.data(), (int32_t)counts.size());
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        for (const Swap& s : sw) {
+            if (s.promote >= 0 && s.demote >= 0 &&
+                plan.units[(size_t)s.promote].slab_class != plan.units[(size_t)s.demote].slab_class)
+                saw_cross_class = true;
+            (void)m.issue(s, &h);
+        }
+        CHECK_OK(m.balance(&h));
+    }
+    CHECK(saw_cross_class);
+    int final_small_res = 0, final_big_res = 0;
+    for (int32_t u : small_u) if (h.tier(u) == Tier::VRAM) ++final_small_res;
+    for (int32_t u : big_u)   if (h.tier(u) == Tier::VRAM) ++final_big_res;
+    CHECK(final_big_res > init_big_res);
+    CHECK(final_small_res < init_small_res);   /* proves n_floor no longer freezes boot split! */
+    CHECK(m.stats().pool_claims > 0);
+    CHECK(m.stats().pool_returns > 0);
+    /* Verify no unit leaked HeatEngine::busy_ after all moves drain. */
+    for (int step = 24; step < 30; ++step) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(step, &h));
+    }
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) CHECK(!h.busy(u));
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+}
+
+TEST(expert_pooled_lent_strips_fill_reclaim_and_regrow) {
+    /* Verifies Arena-v4 lent strips:
+     *  1. balance() fills multiple lent slots in ONE batch (no room=1 throttle);
+     *  2. reclaim() drops uncovered lent units copylessly and returns loan_held <= loan;
+     *  3. Regrowing set_loan() immediately refills the SAME strips (never destroyed on recall). */
+    Fixture f;
+    for (int e = 0; e < 12; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight",
+                                       (e < 6 ? 1 : 2) * MiB, RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe", { ew }, false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_pooled";
+    cfg.vram_weights_mib = 8;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    REQUIRE_EQ(Planner(PlannerInput{&f.prog, &cfg, 0, 1, nullptr, 0}).plan(&plan), RAD_OK);
+
+    MoverConfig mc{};
+    mc.turnover_slots = 0;
+    Mover m;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, HeatParams{}), RAD_OK);
+
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    /* Allocate a 16 MiB simulated lender stretch and lend it to the arena. */
+    const int64_t lend_bytes = 16 * MiB;
+    char* backing = (char*)rad_dev_alloc(lend_bytes, RAD_MEM_DEVICE);
+    REQUIRE(backing != nullptr);
+    LoanStrip strip{ backing + lend_bytes, lend_bytes, 1 * MiB, 1 };
+    CHECK_OK(m.lend_from(Mover::kLendArena, { strip }));
+    CHECK(m.flex_capacity() > 0);
+
+    /* Open full loan -> balance() fills multiple lent experts immediately. */
+    CHECK_OK(m.set_loan(Mover::kLendArena, 16));
+    CHECK_OK(m.begin_dispatch(0, &h));
+    CHECK_OK(m.balance(&h));
+    for (int d = 1; d < 6; ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+    const int64_t used_first = m.flex_used_bytes();
+    CHECK(used_first > 0);
+    CHECK(m.loan_held(Mover::kLendArena) > 0);
+
+    /* Reclaim to 0 -> drops copylessly and releases strips back to idle (NOT destroyed!). */
+    CHECK_OK(m.reclaim(Mover::kLendArena, 0, &h));
+    CHECK_EQ(m.loan_held(Mover::kLendArena), (int64_t)0);
+    CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
+    CHECK(m.stats().dropped > 0);
+
+    /* Regrow loan back to 16 -> strips MUST still exist and refill cleanly! */
+    CHECK_OK(m.set_loan(Mover::kLendArena, 16));
+    CHECK(m.flex_offered_bytes() > 0);
+    CHECK_OK(m.begin_dispatch(6, &h));
+    CHECK_OK(m.balance(&h));
+    for (int d = 7; d < 12; ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+    CHECK_EQ(m.flex_used_bytes(), used_first);
+
+    CHECK_OK(m.reclaim(Mover::kLendArena, 0, &h));
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+    rad_dev_free(backing, RAD_MEM_DEVICE);
+}
+
+TEST(expert_pooled_auto_enables_on_tiered_and_respects_opt_out) {
+    /* Verifies zero-config auto-enable:
+     *  1. Default placement=expert_tiered auto-pools a 2-width RAM-tiered MoE model;
+     *  2. RADIANCE_NO_EXPERT_POOL=1 disables auto-pooling cleanly;
+     *  3. A 3-width MoE model stays unpooled. */
+    Fixture f2;
+    for (int e = 0; e < 12; ++e) {
+        const rad_weight ew = f2.weight("blk.0.exp." + std::to_string(e) + ".weight",
+                                        (e < 6 ? 1 : 2) * MiB, RAD_ACCESS_CONDITIONAL, 0, e);
+        f2.op("moe", { ew }, false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 10;
+    cfg.host_pool_mib = 64;
+    auto count_pooled = [](const Plan& pl) {
+        int n = 0;
+        for (const SlabClass& sc : pl.classes) n += sc.pooled ? 1 : 0;
+        return n;
+    };
+    ::unsetenv("RADIANCE_NO_EXPERT_POOL");
+    Plan p_auto;
+    REQUIRE_EQ(Planner(PlannerInput{&f2.prog, &cfg, 0, 1, nullptr, 0}).plan(&p_auto), RAD_OK);
+    CHECK_EQ(count_pooled(p_auto), 2);
+
+    ::setenv("RADIANCE_NO_EXPERT_POOL", "1", 1);
+    Plan p_off;
+    REQUIRE_EQ(Planner(PlannerInput{&f2.prog, &cfg, 0, 1, nullptr, 0}).plan(&p_off), RAD_OK);
+    CHECK_EQ(count_pooled(p_off), 0);
+    ::unsetenv("RADIANCE_NO_EXPERT_POOL");
+
+    Fixture f3;
+    for (int e = 0; e < 12; ++e) {
+        const rad_weight ew = f3.weight("blk.0.exp." + std::to_string(e) + ".weight",
+                                        ((e % 3) + 1) * MiB, RAD_ACCESS_CONDITIONAL, 0, e);
+        f3.op("moe", { ew }, false);
+    }
+    Plan p3;
+    REQUIRE_EQ(Planner(PlannerInput{&f3.prog, &cfg, 0, 1, nullptr, 0}).plan(&p3), RAD_OK);
+    CHECK_EQ(count_pooled(p3), 0);
 }
 
 RAD_TEST_MAIN()

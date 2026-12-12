@@ -365,7 +365,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     };
     const bool cache_pays_common = off_card && b.lends && b.experts - 2 * one < b.expert_floor &&
                                    b.kv - 2 * one >= kv_one && per_rank_refuses();
-    if (off_card && cfg.placement == "expert_tiered" && uneven && !cache_pays_common) {
+    if (off_card && (cfg.placement == "expert_tiered" || cfg.placement == "expert_pooled") && uneven && !cache_pays_common) {
         b.stage_per_rank = true;
     } else if (off_card && cfg.placement != "all_vram" && cfg.placement != "layer_offload") {
         if (b.lends) {

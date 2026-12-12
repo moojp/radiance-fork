@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -59,6 +60,7 @@ const char* strategy_name(Strategy s) {
         case Strategy::AllVram:      return "all_vram";
         case Strategy::LayerOffload: return "layer_offload";
         case Strategy::ExpertTiered: return "expert_tiered";
+        case Strategy::ExpertPooled: return "expert_pooled";
         case Strategy::Auto:         return "auto";
     }
     return "?";
@@ -69,6 +71,7 @@ int strategy_parse(const char* s, Strategy* out) {
     if (!std::strcmp(s, "all_vram"))      { *out = Strategy::AllVram;      return RAD_OK; }
     if (!std::strcmp(s, "layer_offload")) { *out = Strategy::LayerOffload; return RAD_OK; }
     if (!std::strcmp(s, "expert_tiered")) { *out = Strategy::ExpertTiered; return RAD_OK; }
+    if (!std::strcmp(s, "expert_pooled")) { *out = Strategy::ExpertPooled; return RAD_OK; }
     if (!std::strcmp(s, "auto"))          { *out = Strategy::Auto;         return RAD_OK; }
     return RAD_E_INVAL;
 }
@@ -510,6 +513,7 @@ void Planner::build_classes(Plan* p) {
             SlabClass sc;
             sc.name = kind == 2 ? "expert" : (kind == 1 ? "layer" : "model");
             sc.name += "/" + humanb(stride);
+            sc.kind = kind;
             sc.stride = stride;
             p->classes.push_back(sc);
             mu.slab_class = c;
@@ -1043,6 +1047,36 @@ void Planner::finish(const Program& prog, Plan* p) {
         if (slots > 0) p->slab_overhead += RAD_ALIGN_UNIT;   /* the slab's tail pad */
     }
 
+    /* Two-frontier mixed-width expert pool (Arena-v4):
+     * - Explicit --placement expert_pooled: engage whenever the expert kind splits into exactly
+     *   two classes with n_stage == 0.
+     * - Default --placement expert_tiered (including auto -> expert_tiered): auto-engage on
+     *   2-width mixed MoE models when all experts fit in VRAM+RAM (file_stage_vram == 0) and at
+     *   least one expert is offloaded, unless RADIANCE_NO_EXPERT_POOL=1 is set. Uniform single-
+     *   class models (n_expert_classes == 1), 3+ width mixes, and SSD-spilling plans keep
+     *   sc.pooled == false and run unchanged on expert_tiered. */
+    const char* no_pool = std::getenv("RADIANCE_NO_EXPERT_POOL");
+    const bool pool_disabled = (no_pool && no_pool[0] == '1' && !no_pool[1]);
+    const bool explicit_pool = (p->strategy == Strategy::ExpertPooled);
+    const bool auto_pool =
+        !pool_disabled && p->strategy == Strategy::ExpertTiered && p->dynamic &&
+        p->file_stage_vram == 0;
+    for (SlabClass& sc : p->classes) sc.pooled = false;
+    if (explicit_pool || auto_pool) {
+        int n_expert_classes = 0;
+        bool stage_ok = true;
+        bool any_offloaded = false;
+        for (const SlabClass& sc : p->classes) {
+            if (sc.kind != 2) continue;
+            ++n_expert_classes;
+            if (sc.n_stage > 0) stage_ok = false;
+            if (sc.n_slots < sc.n_units) any_offloaded = true;
+        }
+        if (n_expert_classes == 2 && stage_ok && (explicit_pool || any_offloaded)) {
+            for (SlabClass& sc : p->classes) sc.pooled = (sc.kind == 2);
+        }
+    }
+
     /* Host runs, from the final assignment. */
     std::vector<std::pair<int32_t, int64_t>> host_layers;
     for (const MoveUnit& mu : p->units)
@@ -1407,6 +1441,7 @@ int Planner::assign(Plan* p) {
         case Strategy::AllVram:      return assign_all_vram(p);
         case Strategy::LayerOffload: return assign_layer_offload(p);
         case Strategy::ExpertTiered: return assign_expert_tiered(p);
+        case Strategy::ExpertPooled: return assign_expert_tiered(p);
         default:                     return RAD_E_INVAL;
     }
 }

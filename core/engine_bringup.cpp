@@ -2391,7 +2391,7 @@ int Engine::plan() {
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
             if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
-                (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
+                (cfg_.placement == "auto" || placement_experts(cfg_.placement)) && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
                 for (const WeightInfo& w : r->program.weights)
@@ -2421,7 +2421,7 @@ int Engine::plan() {
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
-                      (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
+                      (cfg_.placement == "auto" || placement_experts(cfg_.placement));
             emb_bytes.push_back(wf.embedding);
             ngram_bytes = std::max(ngram_bytes, wf.ngram);
             ngram_device = ngram_device || wf.ngram_device;
@@ -2762,7 +2762,7 @@ int Engine::plan() {
         int64_t T = -1;
         if (cheaper.empty()) {
             /* Every rank's cache costs the same per token: there is nothing to re-split. */
-        } else if (cfg_.placement != "expert_tiered") {
+        } else if (!placement_experts(cfg_.placement)) {
             kept = fmt("--placement %s keeps one split for every card; only expert_tiered re-splits",
                        cfg_.placement.c_str());
         } else {
@@ -2826,7 +2826,7 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!broker_ && !cfg_.card_headroom_mib.empty() && placement_experts(cfg_.placement)) {
             for (size_t i = 0; i < facts.size(); ++i) {
                 const int64_t spare = vram_budget_rank_spare_mib(cfg_, facts, i);
                 const int64_t cap = (facts[i].statics + expert_vram_floor(wfs[i], 0)) / kMiB;
@@ -2863,7 +2863,7 @@ int Engine::plan() {
          * plans no attention buffers) was charged the larger one by the common split. The
          * difference is program arithmetic, not a reading, and goes to its weights pool, up to all
          * of its weights resident: the same move as the KV re-split above. */
-        for (size_t i = 0; i < facts.size() && cfg_.placement == "expert_tiered"; ++i) {
+        for (size_t i = 0; i < facts.size() && placement_experts(cfg_.placement); ++i) {
             const int64_t saved = std::max<int64_t>(vb.arena - facts[i].arena, 0) / kMiB;
             const int64_t cap =
                 (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;
@@ -2932,7 +2932,7 @@ int Engine::plan() {
          * per-card VRAM, move host-pool room from ranks whose weights fit in VRAM to peers that
          * overflow. Any leftover budget inside --host-pool-mib funds spare donor pool slots so
          * initial-VRAM experts can demote while loans occupy VRAM without starving the pool. */
-        if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && cfg_.placement == "expert_tiered") {
+        if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && placement_experts(cfg_.placement)) {
             const std::vector<int64_t> over = overflow_mib();
             const int64_t total_host = cfg_.host_pool_mib * (int64_t)ranks_.size();
             std::vector<int64_t> split;

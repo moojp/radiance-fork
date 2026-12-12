@@ -968,11 +968,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_lora_targets,
                 [](const Config& c) { return joined_vec(c.lora.targets, c.lora.enabled() ? "the adapters' own" : "-"); }),
 
-        opt_custom("--placement", "MODE", "all_vram | layer_offload | expert_tiered | auto",
+        opt_custom("--placement", "MODE", "all_vram | layer_offload | expert_tiered | expert_pooled | auto",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     Strategy st;
                     if (strategy_parse(v, &st) < 0) {
-                        RAD_ERR("--placement takes all_vram, layer_offload, expert_tiered or auto, not '%s'", v);
+                        RAD_ERR("--placement takes all_vram, layer_offload, expert_tiered, expert_pooled or auto, not '%s'", v);
                         return false;
                     }
                     c->placement = v; return true;

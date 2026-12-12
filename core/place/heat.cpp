@@ -35,7 +35,17 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
      * candidate) until the mover admits one and marks it evictable. */
     cls_.assign(n, -1);
     {
+        /* Pooled classes of the same kind share ONE two-frontier VRAM arena, so map them to ONE
+         * unified heat class: HeatEngine compares both sizes directly by heat(u) (= exact PCIe
+         * bytes saved per VRAM byte) and proposes cross-class swaps. Non-pooled classes keep
+         * their distinct slab_class index untouched. */
         std::vector<int32_t> dense;
+        auto key_of = [&plan](int32_t sc_idx) -> int32_t {
+            if (sc_idx >= 0 && (size_t)sc_idx < plan.classes.size() &&
+                plan.classes[(size_t)sc_idx].pooled)
+                return -(plan.classes[(size_t)sc_idx].kind + 1);
+            return sc_idx;
+        };
         auto dense_of = [&dense](int32_t k) {
             auto it = std::find(dense.begin(), dense.end(), k);
             if (it == dense.end()) { dense.push_back(k); it = dense.end() - 1; }
@@ -43,8 +53,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         };
         for (size_t u = 0; u < n; ++u) {
             const MoveUnit& mu = plan.units[u];
-            if (mu.movable) cls_[u] = dense_of(mu.slab_class);
-            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(mu.slab_class);
+            if (mu.movable) cls_[u] = dense_of(key_of(mu.slab_class));
+            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(key_of(mu.slab_class));
         }
         n_cls_ = dense.empty() ? 1 : (int32_t)dense.size();
     }
@@ -382,6 +392,14 @@ void HeatEngine::end_rebuild(size_t slot) {
 void HeatEngine::abandon(const Swap& s) {
     set_busy(s.promote, false);
     set_busy(s.demote, false);
+}
+
+bool HeatEngine::can_demote_unit(int32_t unit) const {
+    if (!enabled_ || unit < 0 || (size_t)unit >= tier_.size()) return false;
+    const size_t i = (size_t)unit;
+    if (tier_[i] != Tier::VRAM || busy_[i] || pinned_[i]) return false;
+    if (!movable_[i] && !evictable_[i]) return false;
+    return layer_can_demote(cls_[i], layer_of_[i]);
 }
 
 /* The one-pair pick, kept as the reference definition of the ranking: the hottest movable unit

@@ -34,7 +34,15 @@
 namespace rad {
 
 /* ------------------------------------------------------------------ strategy */
-enum class Strategy { AllVram = 0, LayerOffload = 1, ExpertTiered = 2, Auto = 3 };
+/* ExpertPooled places like ExpertTiered -- same tiers, same residency, same report -- but the
+ * Mover serves a routed expert kind that splits into two size classes from ONE opposing-ends
+ * two-frontier byte arena instead of two isolated fixed-stride slabs. A kind with a single class
+ * is never pooled, so a uniform model's plan and behaviour are identical to ExpertTiered's. */
+enum class Strategy { AllVram = 0, LayerOffload = 1, ExpertTiered = 2, Auto = 3, ExpertPooled = 4 };
+
+inline bool placement_experts(const std::string& p) {
+    return p == "expert_tiered" || p == "expert_pooled";
+}
 
 const char* strategy_name(Strategy s);
 /* RAD_E_INVAL and *out untouched if the string is not one of the four. */
@@ -129,6 +137,9 @@ int access_strength(int access);
  */
 struct SlabClass {
     std::string name;            /* "expert", "layer", "model" plus the byte size */
+    int         kind = 0;        /* 2 expert, 1 layer, 0 model (build_classes) */
+    bool        pooled = false;  /* served from the kind's two-frontier arena: auto-enabled on
+                                  * 2-width RAM-tiered MoE models (or forced via expert_pooled) */
     int64_t     stride = 0;      /* bytes per slot, aligned */
     int64_t     n_units = 0;     /* units of this class in the model */
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */
