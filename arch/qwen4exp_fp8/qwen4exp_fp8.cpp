@@ -763,12 +763,37 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              (long long)g.world);
                 }
             } else {
-                fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d ranks "
-                                "cannot each take a whole block of in both parities. Lower the rank "
-                                "count, or serve whole experts (a bf16 container or a calibration "
-                                "run does).\n",
-                        (long long)nb, RAD_SCALE_GROUP, g.world);
-                return RAD_E_INVAL;
+                /* More ranks than an expert has blocks (five or six ranks over a 512-wide
+                 * expert): no rank can take a whole block of each parity, so each rank owns whole
+                 * experts instead. The grouped GEMM takes a rank's experts as two equal parity
+                 * tables, so every rank's count is even: the model's experts in pairs, the first
+                 * pairs % world ranks taking one pair more (256 over five ranks: 52, 52, 52, 50,
+                 * 50; over six: 44, 44, 42, 42, 42, 42). The router stays replicated and scatters
+                 * only this rank's range (expert_base, n_local), and the block's all-reduce sums
+                 * whole experts' outputs as it sums slices. Routing is random, so a step waits on
+                 * the rank that drew the most experts (the cost the parity split avoids, see
+                 * above), which is what serving at this many ranks costs. */
+                const int64_t pairs = mc.n_expert_all / 2;
+                if (mc.n_expert_all % 2 || pairs < g.world) {
+                    fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d "
+                                    "ranks cannot each take a whole block of in both parities, and "
+                                    "%lld experts do not give each rank an even count of whole "
+                                    "ones. Lower the rank count.\n",
+                            (long long)nb, RAD_SCALE_GROUP, g.world,
+                            (long long)mc.n_expert_all);
+                    return RAD_E_INVAL;
+                }
+                const int64_t base_p = pairs / g.world, extra = pairs % g.world;
+                const int64_t my_p   = base_p + (g.rank < extra ? 1 : 0);
+                const int64_t first  = g.rank * base_p + std::min<int64_t>(g.rank, extra);
+                mc.n_ff_exp    = g.n_ff_all;
+                mc.n_expert    = 2 * my_p;
+                mc.expert_base = 2 * first;
+                rad_note(b, "routed experts: %lld blocks of %d do not reach %d ranks, so rank %d "
+                            "owns experts [%lld, %lld) of %lld whole",
+                         (long long)nb, RAD_SCALE_GROUP, g.world, g.rank,
+                         (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
+                         (long long)mc.n_expert_all);
             }
         }
     }
