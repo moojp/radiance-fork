@@ -50,8 +50,8 @@ namespace rad {
  * the kernel tiles. kCtMaxSlots is rows * top_k. kCtMaxNe is the
  * experts a rank's layer may present -- a row's launcher sizes its grid as one block an expert of
  * the table, so this is a launch-shape bound, not a memory one. */
-constexpr int kCtMaxRows  = 64;      /* tokens a mailbox tile (a prefill tile) */
-constexpr int kCtMaxSlots = 640;     /* rows * top_k */
+constexpr int kCtMaxRows  = 256;     /* tokens a mailbox tile (a prefill tile) */
+constexpr int kCtMaxSlots = 2560;    /* rows * top_k */
 constexpr int kCtCpuRows  = 16;      /* the CPU ARM's own tile: its kernels hold the whole
                                       * activation tile in LDS, kCtCpuRows * kCtFbEmbd bytes, so
                                       * 16 is a shared-memory bound and 64 would not fit (160 KiB) */
@@ -66,7 +66,7 @@ constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
  * away for the tail's experts (docs/GPU-TAIL.md, "the memory trade") an expert the post cannot claim
  * has no fallback address at all -- so a pass that routes more experts than there are jobs could
  * no longer be declined safely. Flash-Next at 16 rows routes 160. */
-constexpr int kCtMaxJobs  = 640;     /* jobs a mailbox may carry, summed over every rung */
+constexpr int kCtMaxJobs  = 2560;    /* jobs a mailbox may carry, summed over every rung */
 constexpr int kCtMaxEmbd  = 4096;    /* the widest hidden a mailbox may describe */
 constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
 constexpr int kCtMaxPools = 4;       /* host-pool ranges a mailbox may name */
