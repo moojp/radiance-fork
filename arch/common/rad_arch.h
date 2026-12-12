@@ -1493,14 +1493,23 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     int s;
-    /* The attention world (see Geom::attn_world): the world itself when it is at most the KV head
-     * count or a multiple of it, else the largest multiple below it, with the ranks past it
-     * attention-zero. */
+    /* The attention world (see Geom::attn_world): the world itself when it splits both head
+     * counts (at most the KV head count and dividing it, or a multiple of it) and divides the
+     * query heads; else the largest world below it that does, with the ranks past it
+     * attention-zero. Three ranks over two KV heads attend on two; six over two KV heads and
+     * sixteen query heads, which six does not divide, attend on four. */
     g.attn_world = g.world;
     g.attn_rank  = g.rank;
     g.attn_zero  = false;
-    if (attn_world_ok && g.world > g.n_head_kv_all && g.world % g.n_head_kv_all != 0) {
-        g.attn_world = (int)(g.n_head_kv_all * (g.world / g.n_head_kv_all));
+    auto attn_fits = [&](int aw) {
+        const int64_t kv = g.n_head_kv_all;
+        const bool kv_ok = aw <= kv ? kv % aw == 0 : aw % kv == 0;
+        return kv_ok && g.n_head_all % aw == 0;
+    };
+    if (attn_world_ok && g.n_head_kv_all > 0 && !attn_fits(g.world)) {
+        int aw = g.world - 1;
+        while (aw > 1 && !attn_fits(aw)) --aw;
+        g.attn_world = aw;
         g.attn_zero  = g.rank >= g.attn_world;
         g.attn_rank  = g.attn_zero ? g.attn_world - 1 : g.rank;
         fprintf(stderr, "radiance: world_size = %d over n_head_kv = %lld: attention on %d rank(s), "
