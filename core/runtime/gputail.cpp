@@ -1899,7 +1899,10 @@ void* Ctx::gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64
 
 bool Ctx::gt_ladder_copy(int32_t layer, int32_t expert, uint64_t weight, char* dst, int64_t cap) {
     static int said = 0;
+    static unsigned long long calls = 0, bytes = 0;
     const bool diag = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
+    ++calls;
+    const bool tick = diag && (calls % 64) == 0;
     auto refuse = [&](const char* why, int64_t n, void* src) {
         if (diag && said < 4) {
             ++said;
@@ -1946,10 +1949,14 @@ bool Ctx::gt_ladder_copy(int32_t layer, int32_t expert, uint64_t weight, char* d
     const int rc = rad_memcpy_async(bounce, src, n, s2);
     const bool ok = rc == 0 && rad_stream_sync(s2) == 0;
     if (home >= 0) rad_dev_set(home);
+    if (tick) RAD_INFO("rank %d: ladder read %llu: %lld B -> %p, copied%s", rank_, calls, (long long)n,
+                       (void*)dst, ok ? "" : " (REFUSED)");
     if (ok) std::memcpy(dst, bounce, (size_t)n);
+    if (tick) RAD_INFO("rank %d: ladder read %llu: landed (%llu B so far)", rank_, calls, bytes + n);
     if (ok) {
         ++gt_->st.ladder_reads;
         gt_->st.ladder_bytes_read += (uint64_t)n;
+        bytes += (unsigned long long)n;
         return true;
     }
     return refuse("the copy refused", n, src);
