@@ -108,6 +108,23 @@ static const RadConstraint cAgP2p[] = {
 static const RadConstraint cAgHost[] = {
     C_IN("dtype", "f32 u32 i32"), C_EQ("world_size", 2), C_GE("numel", 1),
 };
+/* Three to eight ranks (v20_collectives.hip, "three to eight ranks"): exact sums, which a lossy
+ * (exact=0) caller also accepts. */
+static const RadConstraint cArBf16NP2p[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 3), C_LE("world_size", 8),
+    C_GE("exact", 0), C_P2P, C_GE("numel", 1),
+};
+static const RadConstraint cArBf16NHost[] = {
+    C_IN("dtype", "bf16"), C_GE("world_size", 3), C_LE("world_size", 8),
+    C_GE("exact", 0), C_GE("numel", 1),
+};
+static const RadConstraint cAgNP2p[] = {
+    C_IN("dtype", "f32 u32 i32"), C_GE("world_size", 3), C_LE("world_size", 8), C_P2P,
+    C_GE("numel", 1),
+};
+static const RadConstraint cAgNHost[] = {
+    C_IN("dtype", "f32 u32 i32"), C_GE("world_size", 3), C_LE("world_size", 8), C_GE("numel", 1),
+};
 static const RadConstraint cHadQuantI8g[] = {
     C_DIV("n", 128), C_GE("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"), C_GE("M", 1),
 };
@@ -480,6 +497,30 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2, dtype in f32/u32/i32", "32-bit x -> y",
       RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cAgHost), NOTUNE,
       v20_ar_host_init, v20_ar_fini, v20_rad_all_gather_f32, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_reduce_bf16_nrank", "all_reduce", "ar",
+      "3-8 rank exact bf16 one-shot all-reduce over P2P (f32 from zero, ascending rank order)",
+      "world_size 3..8, dtype=bf16, device.p2p=1", "bf16 x inout (optional y)",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cArBf16NP2p), NOTUNE,
+      v20_arn_init, v20_arn_fini, v20_rad_all_reduce_bf16_nrank, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_reduce_bf16_nrank_host", "all_reduce", "ar",
+      "3-8 rank exact bf16 one-shot all-reduce over pinned host mailboxes (f32 from zero, ascending rank order)",
+      "world_size 3..8, dtype=bf16", "bf16 x inout (optional y)",
+      RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cArBf16NHost), NOTUNE,
+      v20_arn_host_init, v20_arn_fini, v20_rad_all_reduce_bf16_nrank, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_gather_f32_nrank", "all_gather", "ar",
+      "3-8 rank 32-bit one-shot all-gather over P2P (flat or row-interleaved)",
+      "world_size 3..8, dtype in f32/u32/i32, device.p2p=1", "32-bit x -> y",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cAgNP2p), NOTUNE,
+      v20_arn_init, v20_arn_fini, v20_rad_all_gather_f32_nrank, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_gather_f32_nrank_host", "all_gather", "ar",
+      "3-8 rank 32-bit one-shot all-gather over pinned host mailboxes (flat or row-interleaved)",
+      "world_size 3..8, dtype in f32/u32/i32", "32-bit x -> y",
+      RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cAgNHost), NOTUNE,
+      v20_arn_host_init, v20_arn_fini, v20_rad_all_gather_f32_nrank, nullptr, nullptr, nullptr, nullptr },
 };
 
 /* ================================================================== plugin exports */
@@ -553,5 +594,6 @@ extern "C" int rad_kernel_concurrent(int i) {
 extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     return (k && (k->init == v20_ar_init || k->init == v20_ar_host_init ||
+                  k->init == v20_arn_init || k->init == v20_arn_host_init ||
                   k->init == v20_ar_ln_init || k->init == v20_ar_ln_host_init)) ? 1 : 0;
 }

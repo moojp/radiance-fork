@@ -78,6 +78,11 @@ int v20_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int v20_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int v20_rad_ar_sandwich_rmsnorm(const RadArgs*, RadStream);
 void v20_collectives_close(void);
+int v20_arn_init(const RadParam*, int, int, int, void**);
+int v20_arn_host_init(const RadParam*, int, int, int, void**);
+void v20_arn_fini(void*);
+int v20_rad_all_reduce_bf16_nrank(const RadArgs*, RadStream);
+int v20_rad_all_gather_f32_nrank(const RadArgs*, RadStream);
 
 /* --- Shape hooks (v20_shapes.cpp) --- */
 int v20_shape_gemm_w4a8(const RadParam*, int, int, RadOpdDesc*);

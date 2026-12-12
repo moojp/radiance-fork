@@ -1,5 +1,6 @@
-/* v20_collectives.hip -- TP2 collectives (exact bf16 all_reduce, f32 all_gather) for Vega 20
- * (MI60, gfx906, wave64).
+/* v20_collectives.hip -- collectives (exact bf16 all_reduce, f32 all_gather) for Vega 20
+ * (MI60, gfx906, wave64): the two-rank kernels, and one-shot kernels for three to eight ranks
+ * (the section "three to eight ranks") on the same coherence protocol.
  *
  * Supports both direct P2P fine-grained VRAM (device.p2p == 1, v20_ar_init) and pinned coherent
  * host-memory mailbox with a VRAM staging mirror (device.p2p == 0, v20_ar_host_init, or automatic
@@ -2054,6 +2055,439 @@ int choose_nt(int tuned_nt) {
     return nt;
 }
 
+
+/* ================================================================== three to eight ranks
+ *
+ * The same protocol as the two-rank kernels above, one mailbox slot per source. Each rank's
+ * scratch holds [2 parities][world sources][slot]; its flags hold a release word per (source,
+ * block) and a push-check word per (source, parity, block). A block pushes its range of the
+ * message into slot (parity, own rank) of every peer, raises its flag there, then waits for every
+ * peer's flag on itself, checks each source's bytes against that source's hash (retrying behind
+ * an invalidate, as above) and reads them. In host-mailbox mode the check's rehash also moves each
+ * source's bytes into the VRAM stage, at the same offset, so the reduction reads HBM2.
+ *
+ * all_reduce sums in f32 from zero in ascending rank order and rounds once (libref's rule), so
+ * every rank computes the same bits. all_gather copies bytes. Both are one-shot: every rank sends
+ * the whole message to every peer, (world - 1) times the two-rank traffic, the right shape for the
+ * decode and verify messages a three-to-eight-card Vega 20 box moves; a prefill chunk's reduce is
+ * bound by the same PCIe link either way. */
+
+constexpr int kMaxN = 8;
+
+struct NPeers {
+    uintptr_t sc[kMaxN];   /* every rank's scratch (own included; own slots unused) */
+    uintptr_t fl[kMaxN];   /* every rank's flags */
+};
+
+__device__ __forceinline__ unsigned int* nr_rel_word(uintptr_t fl, unsigned int nbw, int src,
+                                                     unsigned int b) {
+    return reinterpret_cast<unsigned int*>(fl) + (size_t)src * nbw + b;
+}
+__device__ __forceinline__ unsigned int* nr_ck_word(uintptr_t fl, unsigned int nbw, int world,
+                                                    int src, unsigned int slot, unsigned int b) {
+    return reinterpret_cast<unsigned int*>(fl) + (size_t)world * nbw +
+           ((size_t)slot * (size_t)world + (size_t)src) * nbw + b;
+}
+
+__device__ __forceinline__ unsigned int nr_hash(uint4 v, unsigned int k) {
+    return v20_archk_u4(v, 4u * k);
+}
+__device__ __forceinline__ unsigned int nr_hash(uint32_t v, unsigned int k) {
+    return v20_archk_mix(v, k);
+}
+__device__ __forceinline__ unsigned int nr_hash(uint16_t v, unsigned int k) {
+    return v20_archk_mix((unsigned int)v, k);
+}
+
+/* The block's total of a per-thread hash term, written to `word` with the salt (v20_archk_put's
+ * arithmetic, to an explicit word). */
+__device__ __forceinline__ unsigned int nr_block_sum(unsigned int h) {
+    __shared__ unsigned int s_part[16];
+    const unsigned int tid = threadIdx.x, nw = (blockDim.x + 63u) >> 6;
+    h = v20_archk_wave_sum(h);
+    if ((tid & 63u) == 0u) s_part[tid >> 6] = h;
+    __syncthreads();
+    unsigned int t = 0u;
+    for (unsigned int w = 0u; w < nw; ++w) t += s_part[w];
+    __syncthreads();
+    return t;
+}
+
+/* Wait until source `src`'s bytes in this block's range match its check word. */
+template <typename V>
+__device__ __forceinline__ void nr_check(unsigned int* word, unsigned int seq, const V* ms,
+                                         intptr_t md, int start, int end) {
+    __shared__ unsigned int s_ok;
+    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    unsigned long long tries = 0ULL;
+    for (;;) {
+        unsigned int h = 0u;
+        for (int k = start + tid; k < end; k += nt)
+            h += nr_hash(v20_archk_keep(&ms[k], md), (unsigned int)k);
+        const unsigned int t = nr_block_sum(h);
+        if (tid == 0) {
+            const unsigned int want = __hip_atomic_load(word, __ATOMIC_RELAXED,
+                                                        __HIP_MEMORY_SCOPE_SYSTEM);
+            const bool ok = t + seq * kArchkSalt == want;
+            if (!ok && ++tries > kArchkSpinMax) __builtin_trap();
+            s_ok = ok ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_ok) return;
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        __builtin_amdgcn_s_sleep(2);
+    }
+}
+
+/* Push this block's range to every peer and wait for every peer's push to this rank. `get(k)` is
+ * the k-th vector of the message. */
+template <typename V, typename Get>
+__device__ __forceinline__ unsigned int nr_exchange(const NPeers& P, int rank, int world,
+                                                    unsigned int* seq_ctrs, unsigned int nbw,
+                                                    int slot_stride, int start, int end,
+                                                    const Get& get, unsigned int* slot_out) {
+    __shared__ unsigned int s_seq, s_slot;
+    v20_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+    const unsigned int s = s_seq, slot = s_slot;
+    const unsigned int b = blockIdx.x;
+    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+
+    unsigned int hck = 0u;
+    for (int k = start + tid; k < end; k += nt) {
+        const V v = get(k);
+        hck += nr_hash(v, (unsigned int)k);
+        for (int p = 0; p < world; ++p) {
+            if (p == rank) continue;
+            V* ps = reinterpret_cast<V*>(P.sc[p]) +
+                    ((size_t)slot * (size_t)world + (size_t)rank) * (size_t)slot_stride;
+            ps[k] = v;
+        }
+    }
+    const unsigned int t = nr_block_sum(hck);
+    if (tid == 0)
+        for (int p = 0; p < world; ++p)
+            if (p != rank)
+                __hip_atomic_store(nr_ck_word(P.fl[p], nbw, world, rank, slot, b),
+                                   t + s * kArchkSalt, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        for (int p = 0; p < world; ++p)
+            if (p != rank) v20_store_sys_rel(nr_rel_word(P.fl[p], nbw, rank, b), s);
+        for (int p = 0; p < world; ++p) {
+            if (p == rank) continue;
+            unsigned long long z = 0ULL;
+            while (v20_ar_seq_behind(v20_load_sys_acq(nr_rel_word(P.fl[rank], nbw, p, b)), s)) {
+                if (++z > kArSpinMax) __builtin_trap();
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    *slot_out = slot;
+    return s;
+}
+
+template <typename V>
+__device__ __forceinline__ const V* nr_src(const NPeers& P, int rank, int world, unsigned int slot,
+                                           int src, int slot_stride) {
+    return reinterpret_cast<const V*>(P.sc[rank]) +
+           ((size_t)slot * (size_t)world + (size_t)src) * (size_t)slot_stride;
+}
+
+__device__ __forceinline__ void nr_acc(float (&a)[8], uint4 v) {
+    a[0] = __fadd_rn(a[0], bf16w_lo(v.x)); a[1] = __fadd_rn(a[1], bf16w_hi(v.x));
+    a[2] = __fadd_rn(a[2], bf16w_lo(v.y)); a[3] = __fadd_rn(a[3], bf16w_hi(v.y));
+    a[4] = __fadd_rn(a[4], bf16w_lo(v.z)); a[5] = __fadd_rn(a[5], bf16w_hi(v.z));
+    a[6] = __fadd_rn(a[6], bf16w_lo(v.w)); a[7] = __fadd_rn(a[7], bf16w_hi(v.w));
+}
+__device__ __forceinline__ void nr_acc(float (&a)[8], uint16_t v) {
+    a[0] = __fadd_rn(a[0], bf16_to_f32(v));
+}
+__device__ __forceinline__ void nr_out(const float (&a)[8], uint4* o) {
+    *o = make_uint4(bf16x2_rne(a[0], a[1]), bf16x2_rne(a[2], a[3]), bf16x2_rne(a[4], a[5]),
+                    bf16x2_rne(a[6], a[7]));
+}
+__device__ __forceinline__ void nr_out(const float (&a)[8], uint16_t* o) { *o = f32_to_bf16(a[0]); }
+
+/* Exact bf16 all-reduce, V = uint4 (eight values) or uint16_t (one). Safe in place. */
+template <typename V>
+__global__ void v20_ar_oneshot_nrank_bf16_kernel(const V* __restrict__ in, V* out, NPeers P,
+                                                 unsigned int* seq_ctrs, int n, int slot_stride,
+                                                 int rank, int world, unsigned int nbw,
+                                                 uintptr_t stage) {
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const int w = (n + nb - 1) / nb, start = b * w, end = start + w < n ? start + w : n;
+    unsigned int slot = 0;
+    const unsigned int s = nr_exchange<V>(P, rank, world, seq_ctrs, nbw, slot_stride, start, end,
+                                          [&](int k) { return in[k]; }, &slot);
+    const intptr_t md = v20_archk_md(stage, reinterpret_cast<const void*>(P.sc[rank]));
+    for (int r = 0; r < world; ++r) {
+        if (r == rank) continue;
+        nr_check(nr_ck_word(P.fl[rank], nbw, world, r, slot, (unsigned)b), s,
+                 nr_src<V>(P, rank, world, slot, r, slot_stride), md, start, end);
+    }
+    for (int k = start + tid; k < end; k += nt) {
+        float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (int r = 0; r < world; ++r) {
+            const V v = r == rank ? in[k]
+                                  : v20_archk_moved(nr_src<V>(P, rank, world, slot, r,
+                                                              slot_stride), md)[k];
+            nr_acc(a, v);
+        }
+        nr_out(a, &out[k]);
+    }
+}
+
+/* 32-bit all-gather, V = uint4 (four values) or uint32_t (one): flat, or row-interleaved
+ * (v20_g_dst / v20_g_src with the destination pitch `dp` covering every rank's row). */
+template <typename V>
+__global__ void v20_ar_gather_nrank_kernel(const V* __restrict__ in, V* __restrict__ out, NPeers P,
+                                           unsigned int* seq_ctrs, int n, int slot_stride,
+                                           int rank, int world, int row, int dp, int sp,
+                                           unsigned int nbw, uintptr_t stage) {
+    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const int w = (n + nb - 1) / nb, start = b * w, end = start + w < n ? start + w : n;
+    for (int k = start + tid; k < end; k += nt)
+        out[v20_g_dst(k, row, n, rank, dp)] = in[v20_g_src(k, row, n, sp)];
+    unsigned int slot = 0;
+    const unsigned int s = nr_exchange<V>(P, rank, world, seq_ctrs, nbw, slot_stride, start, end,
+                                          [&](int k) { return in[v20_g_src(k, row, n, sp)]; },
+                                          &slot);
+    const intptr_t md = v20_archk_md(stage, reinterpret_cast<const void*>(P.sc[rank]));
+    for (int r = 0; r < world; ++r) {
+        if (r == rank) continue;
+        const V* ms = nr_src<V>(P, rank, world, slot, r, slot_stride);
+        nr_check(nr_ck_word(P.fl[rank], nbw, world, r, slot, (unsigned)b), s, ms, md, start, end);
+        ms = v20_archk_moved(ms, md);
+        for (int k = start + tid; k < end; k += nt) out[v20_g_dst(k, row, n, r, dp)] = ms[k];
+    }
+}
+
+/* ---- host side: one instance per (group, rank, world, dtype, numel, mailbox kind). */
+
+struct NRendezvous {
+    std::mutex              m;
+    std::condition_variable cv;
+    int       arrived = 0, epoch = 0;
+    int       dev[kMaxN] = {}, host_req[kMaxN] = {}, p2p_ok[kMaxN] = {}, failed[kMaxN] = {};
+    uintptr_t scratch[kMaxN] = {}, flags[kMaxN] = {};
+};
+
+std::mutex                                        g_nrv_mu;
+std::map<long long, std::unique_ptr<NRendezvous>> g_nrvs;
+
+NRendezvous& nrv_for(long long group) {
+    std::lock_guard<std::mutex> lk(g_nrv_mu);
+    std::unique_ptr<NRendezvous>& r = g_nrvs[group];
+    if (!r) r.reset(new NRendezvous());
+    return *r;
+}
+
+int nrv_barrier(NRendezvous& rv, int world) {
+    std::unique_lock<std::mutex> lk(rv.m);
+    const int e = rv.epoch;
+    if (++rv.arrived == world) {
+        rv.arrived = 0;
+        ++rv.epoch;
+        rv.cv.notify_all();
+        return RAD_OK;
+    }
+    const bool ok = rv.cv.wait_for(lk, std::chrono::seconds(60), [&] { return rv.epoch != e; });
+    if (!ok) --rv.arrived;
+    return ok ? RAD_OK : RAD_E_STATE;
+}
+
+struct NInst {
+    int       rank = 0, world = 0, esize = 2, dtype_code = 0, host = 0;
+    long      slot_bytes = 0, max_numel = 0;
+    int       max_blocks = kArMaxBlocks, nb_cap = 24;
+    uintptr_t my_seq = 0, my_stage = 0;
+    NPeers    peers{};
+};
+
+void free_ninst(NInst* in) {
+    if (!in) return;
+    const uintptr_t sc = in->peers.sc[in->rank], fl = in->peers.fl[in->rank];
+    if (in->host) {
+        if (sc) (void)hipHostFree(reinterpret_cast<void*>(sc));
+        if (fl) (void)hipHostFree(reinterpret_cast<void*>(fl));
+    } else {
+        if (sc) (void)hipFree(reinterpret_cast<void*>(sc));
+        if (fl) (void)hipFree(reinterpret_cast<void*>(fl));
+    }
+    if (in->my_seq)   (void)hipFree(reinterpret_cast<void*>(in->my_seq));
+    if (in->my_stage) (void)hipFree(reinterpret_cast<void*>(in->my_stage));
+    in->peers = NPeers{};
+    in->my_seq = in->my_stage = 0;
+}
+
+int nbuild(NInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
+           int esize, int host_req) {
+    if (world < 3 || world > kMaxN || rank < 0 || rank >= world || max_numel <= 0)
+        return RAD_E_SHAPE;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+    in->rank = rank; in->world = world; in->dtype_code = dtype_code; in->esize = esize;
+    in->max_numel  = (long)max_numel;
+    in->slot_bytes = align16((long)max_numel * (long)esize);
+    if (const char* e = std::getenv("RAD_V20_AR_MAX_BLOCKS")) {
+        const int cap = std::atoi(e);
+        if (cap > 0 && cap < in->max_blocks) in->max_blocks = cap;
+    }
+    if (in->nb_cap > in->max_blocks) in->nb_cap = in->max_blocks;
+
+    NRendezvous& rv = nrv_for(group);
+    {
+        std::lock_guard<std::mutex> lk(rv.m);
+        rv.dev[rank] = dev; rv.host_req[rank] = host_req;
+        rv.p2p_ok[rank] = 0; rv.failed[rank] = 0; rv.scratch[rank] = 0; rv.flags[rank] = 0;
+    }
+    int rc = nrv_barrier(rv, world);
+    if (rc != RAD_OK) return rc;
+
+    /* P2P only when every rank asked for it and this rank reaches every peer both ways. */
+    bool want_host = false;
+    for (int r = 0; r < world; ++r) want_host = want_host || rv.host_req[r] != 0;
+    int p2p_ready = 0;
+    if (!want_host) {
+        p2p_ready = 1;
+        for (int r = 0; r < world && p2p_ready; ++r) {
+            if (r == rank || rv.dev[r] == dev) continue;
+            int to = 0, from = 0;
+            if (hipDeviceCanAccessPeer(&to, dev, rv.dev[r]) != hipSuccess ||
+                hipDeviceCanAccessPeer(&from, rv.dev[r], dev) != hipSuccess || !to || !from) {
+                (void)hipGetLastError();
+                p2p_ready = 0;
+                break;
+            }
+            const hipError_t pe = hipDeviceEnablePeerAccess(rv.dev[r], 0);
+            (void)hipGetLastError();
+            if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) p2p_ready = 0;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(rv.m);
+        rv.p2p_ok[rank] = p2p_ready;
+    }
+    rc = nrv_barrier(rv, world);
+    if (rc != RAD_OK) return rc;
+    int use_host = want_host ? 1 : 0;
+    for (int r = 0; r < world; ++r) use_host = use_host || !rv.p2p_ok[r];
+    in->host = use_host;
+
+    const size_t scratch_sz = (size_t)2 * (size_t)world * (size_t)in->slot_bytes;
+    const size_t flags_sz   = (size_t)3 * (size_t)world * (size_t)kArMaxBlocks * 4u +
+                              (size_t)kWakeBytes;
+    const size_t seq_sz     = (size_t)seq_words(kArMaxBlocks) * 4u;
+    uintptr_t sc = 0, fl = 0, stg = 0;
+    if (use_host) {
+        sc  = host_alloc_zero(scratch_sz);
+        fl  = host_alloc_zero(flags_sz);
+        stg = dev_alloc_zero(scratch_sz, false);
+    } else {
+        sc = dev_alloc_zero(scratch_sz, true);
+        fl = dev_alloc_zero(flags_sz, true);
+    }
+    const uintptr_t sq = dev_alloc_zero(seq_sz, false);
+    in->peers.sc[rank] = sc; in->peers.fl[rank] = fl;
+    in->my_seq = sq; in->my_stage = stg;
+    const bool ok = sc && fl && sq && (!use_host || stg);
+    {
+        std::lock_guard<std::mutex> lk(rv.m);
+        rv.scratch[rank] = sc; rv.flags[rank] = fl; rv.failed[rank] = ok ? 0 : 1;
+    }
+    rc = nrv_barrier(rv, world);
+    bool any_fail = rc != RAD_OK;
+    if (!any_fail)
+        for (int r = 0; r < world; ++r) {
+            any_fail = any_fail || rv.failed[r] || !rv.scratch[r] || !rv.flags[r];
+            in->peers.sc[r] = rv.scratch[r];
+            in->peers.fl[r] = rv.flags[r];
+        }
+    /* Every rank has its peers' pointers before any can re-enter and reset the rendezvous. */
+    const int rc2 = rc == RAD_OK ? nrv_barrier(rv, world) : rc;
+    if (rc2 != RAD_OK || any_fail) {
+        for (int r = 0; r < world; ++r) if (r != rank) in->peers.sc[r] = in->peers.fl[r] = 0;
+        in->peers.sc[rank] = sc; in->peers.fl[rank] = fl;
+        free_ninst(in);
+        return rc2 != RAD_OK ? rc2 : RAD_E_NOMEM;
+    }
+    return RAD_OK;
+}
+
+struct NCacheSlot {
+    long long group; int rank, world, dtype_code, host_req; long long numel;
+    NInst* in; int refs;
+};
+std::mutex              g_ncache_mu;
+std::vector<NCacheSlot> g_ncache;
+
+int nr_init_common(const RadParam* p, int n_p, int rank, int world, int host_req, void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    if (world < 3 || world > kMaxN || pgeti_hi(p, n_p, "world_size", world) != world)
+        return RAD_E_SHAPE;
+    int esize = 0;
+    const int dt = ar_dtype_code(v20_pgets(p, n_p, "dtype"), &esize);
+    if (dt < 0) return RAD_E_DTYPE;
+    const long long numel = pgeti_hi(p, n_p, "numel", 0);
+    if (numel <= 0) return RAD_E_INVAL;
+    const long long group = pgeti_hi(p, n_p, "tp_group", 0);
+    {
+        std::lock_guard<std::mutex> lk(g_ncache_mu);
+        for (NCacheSlot& s : g_ncache)
+            if (s.group == group && s.rank == rank && s.world == world && s.dtype_code == dt &&
+                s.host_req == host_req && s.numel == numel) {
+                ++s.refs;
+                *out = s.in;
+                return RAD_OK;
+            }
+    }
+    NInst* in = new (std::nothrow) NInst();
+    if (!in) return RAD_E_NOMEM;
+    const int rc = nbuild(in, group, rank, world, numel, dt, esize, host_req);
+    if (rc != RAD_OK) { delete in; return rc; }
+    {
+        std::lock_guard<std::mutex> lk(g_ncache_mu);
+        g_ncache.push_back(NCacheSlot{ group, rank, world, dt, host_req, numel, in, 1 });
+    }
+    *out = in;
+    return RAD_OK;
+}
+
+void nr_release(NInst* in) {
+    if (!in) return;
+    {
+        std::lock_guard<std::mutex> lk(g_ncache_mu);
+        for (size_t i = 0; i < g_ncache.size(); ++i) {
+            if (g_ncache[i].in != in) continue;
+            if (--g_ncache[i].refs > 0) return;
+            g_ncache.erase(g_ncache.begin() + (long)i);
+            break;
+        }
+    }
+    free_ninst(in);
+    delete in;
+}
+
+void nr_close_all() {
+    std::vector<NInst*> left;
+    {
+        std::lock_guard<std::mutex> lk(g_ncache_mu);
+        for (NCacheSlot& s : g_ncache) if (s.in) left.push_back(s.in);
+        g_ncache.clear();
+    }
+    for (NInst* in : left) { free_ninst(in); delete in; }
+    std::lock_guard<std::mutex> lk(g_nrv_mu);
+    g_nrvs.clear();
+}
+
 }  /* namespace */
 
 /* ================================================================== exported C ABI */
@@ -2071,6 +2505,7 @@ extern "C" void v20_ar_fini(void* instance) {
 }
 
 extern "C" void v20_collectives_close(void) {
+    nr_close_all();
     std::vector<ArInst*> leftover;
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -2639,4 +3074,131 @@ extern "C" int v20_rad_ar_rmsnorm(const RadArgs* a, RadStream stream) {
 
 extern "C" int v20_rad_ar_sandwich_rmsnorm(const RadArgs* a, RadStream stream) {
     return ar_rmsnorm_bf16_launch(a, stream, true);
+}
+
+/* ================================================================== three to eight ranks: C ABI */
+
+extern "C" int v20_arn_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
+    return nr_init_common(p, n_p, rank, world_size, 0, out);
+}
+extern "C" int v20_arn_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
+    return nr_init_common(p, n_p, rank, world_size, 1, out);
+}
+extern "C" void v20_arn_fini(void* instance) { nr_release(static_cast<NInst*>(instance)); }
+
+extern "C" int v20_rad_all_reduce_bf16_nrank(const RadArgs* a, RadStream stream) {
+    if (!a) return V20_NO(RAD_E_INVAL);
+    const NInst* in = static_cast<const NInst*>(a->instance);
+    if (!in) return V20_NO(RAD_E_STATE);
+    if (in->dtype_code != 0) return V20_NO(RAD_E_DTYPE);
+    const RadTensor* x = v20_opt(a, 0);
+    if (!v20_has(x)) return V20_NO(RAD_E_INVAL);
+    if (!v20_is_bf16(x)) return V20_NO(RAD_E_DTYPE);
+    if (!v20_contig(x)) return V20_NO(RAD_E_STRIDE);
+    const RadTensor* y = v20_opt(a, 1);
+    if (y) {
+        if (!v20_is_bf16(y)) return V20_NO(RAD_E_DTYPE);
+        if (!v20_contig(y)) return V20_NO(RAD_E_STRIDE);
+        if (v20_numel(y) != v20_numel(x)) return V20_NO(RAD_E_SHAPE);
+    }
+    const long long n64 = v20_numel(x);
+    if (n64 <= 0 || n64 > (long long)in->max_numel || n64 > 0x7fffffffLL)
+        return V20_NO(RAD_E_SHAPE);
+    const long n = (long)n64;
+    const void* inp = v20_p(x);
+    void* outp = y ? v20_wp(y) : v20_wp(x);
+    const int tuned_nb = (int)v20_geti_or(a, "nblocks", 0);
+    const int nt = choose_nt((int)v20_geti_or(a, "nthreads", 256));
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    /* exact=0 callers get the exact sum: there is no lossy wire at these widths. */
+    const bool vec16 = ((n * 2L) % 16L == 0L) && v20_aligned(inp, 16) && v20_aligned(outp, 16);
+    if (vec16) {
+        const int n16 = (int)((n * 2L) / 16L);
+        const int nb = choose_nb(n16, in->nb_cap, in->max_blocks, tuned_nb);
+        hipLaunchKernelGGL(v20_ar_oneshot_nrank_bf16_kernel<uint4>, dim3((unsigned)nb),
+                           dim3((unsigned)nt), 0, st, static_cast<const uint4*>(inp),
+                           static_cast<uint4*>(outp), in->peers,
+                           reinterpret_cast<unsigned int*>(in->my_seq), n16,
+                           (int)(in->slot_bytes / 16L), in->rank, in->world,
+                           (unsigned int)kArMaxBlocks, in->my_stage);
+    } else {
+        if (!v20_aligned(inp, 2) || !v20_aligned(outp, 2)) return V20_NO(RAD_E_ALIGN);
+        const int nb = choose_nb((n + 7L) / 8L, in->nb_cap, in->max_blocks, tuned_nb);
+        hipLaunchKernelGGL(v20_ar_oneshot_nrank_bf16_kernel<uint16_t>, dim3((unsigned)nb),
+                           dim3((unsigned)nt), 0, st, static_cast<const uint16_t*>(inp),
+                           static_cast<uint16_t*>(outp), in->peers,
+                           reinterpret_cast<unsigned int*>(in->my_seq), (int)n,
+                           (int)(in->slot_bytes / 2L), in->rank, in->world,
+                           (unsigned int)kArMaxBlocks, in->my_stage);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+}
+
+extern "C" int v20_rad_all_gather_f32_nrank(const RadArgs* a, RadStream stream) {
+    if (!a) return V20_NO(RAD_E_INVAL);
+    const NInst* in = static_cast<const NInst*>(a->instance);
+    if (!in) return V20_NO(RAD_E_STATE);
+    if (in->esize != 4) return V20_NO(RAD_E_DTYPE);
+    const RadTensor* x = v20_opt(a, 0);
+    const RadTensor* y = v20_opt(a, 1);
+    if (!v20_has(x) || !v20_has(y)) return V20_NO(RAD_E_INVAL);
+    if (x->data == y->data) return V20_NO(RAD_E_INVAL);
+    const bool x_ok = (x->dtype == RAD_F32 || x->dtype == RAD_U32 || x->dtype == RAD_I32);
+    if (!x_ok || y->dtype != x->dtype) return V20_NO(RAD_E_DTYPE);
+    const long long n64 = v20_numel(x);
+    if (n64 <= 0 || n64 > (long long)in->max_numel || n64 > 0x7fffffffLL)
+        return V20_NO(RAD_E_SHAPE);
+    if (v20_numel(y) != n64 * (long long)in->world) return V20_NO(RAD_E_SHAPE);
+    const long long row = v20_geti_or(a, "row", 0);
+    if (row < 0 || (row > 0 && (n64 % row) != 0)) return V20_NO(RAD_E_SHAPE);
+    const long long W = in->world;
+    long long dpitch = 0;
+    if (!v20_contig(y)) {
+        const long long p = v20_row_pitch(y);
+        if (row <= 0 || y->rank != 2 || p < W * row || y->shape[1] != W * row)
+            return V20_NO(RAD_E_STRIDE);
+        dpitch = p;
+    }
+    long long spitch = 0;
+    if (!v20_contig(x)) {
+        const long long p = v20_row_pitch(x);
+        if (row <= 0 || x->rank != 2 || p < row || x->shape[1] != row)
+            return V20_NO(RAD_E_STRIDE);
+        spitch = p;
+    }
+    const long n = (long)n64;
+    const void* inp = v20_p(x);
+    void* outp = v20_wp(y);
+    const int tuned_nb = (int)v20_geti_or(a, "nblocks", 0);
+    const int nt = choose_nt((int)v20_geti_or(a, "nthreads", 256));
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const bool vec16 = ((n * 4L) % 16L == 0L) && ((row * 4L) % 16L == 0L) &&
+                       ((dpitch * 4L) % 16L == 0L) && ((spitch * 4L) % 16L == 0L) &&
+                       v20_aligned(inp, 16) && v20_aligned(outp, 16);
+    if (vec16) {
+        const int n16 = (int)((n * 4L) / 16L);
+        const int row16 = row > 0 ? (int)((row * 4L) / 16L) : 0;
+        const int dp16  = dpitch > 0 ? (int)((dpitch * 4L) / 16L) : (int)W * row16;
+        const int sp16  = spitch > 0 ? (int)((spitch * 4L) / 16L) : row16;
+        const int nb = choose_nb(n16, in->nb_cap, in->max_blocks, tuned_nb);
+        hipLaunchKernelGGL(v20_ar_gather_nrank_kernel<uint4>, dim3((unsigned)nb),
+                           dim3((unsigned)nt), 0, st, static_cast<const uint4*>(inp),
+                           static_cast<uint4*>(outp), in->peers,
+                           reinterpret_cast<unsigned int*>(in->my_seq), n16,
+                           (int)(in->slot_bytes / 16L), in->rank, in->world, row16, dp16, sp16,
+                           (unsigned int)kArMaxBlocks, in->my_stage);
+    } else {
+        if (!v20_aligned(inp, 4) || !v20_aligned(outp, 4)) return V20_NO(RAD_E_ALIGN);
+        const int row4 = (int)row;
+        const int dp4  = dpitch > 0 ? (int)dpitch : (int)W * row4;
+        const int sp4  = spitch > 0 ? (int)spitch : row4;
+        const int nb = choose_nb((n + 3L) / 4L, in->nb_cap, in->max_blocks, tuned_nb);
+        hipLaunchKernelGGL(v20_ar_gather_nrank_kernel<uint32_t>, dim3((unsigned)nb),
+                           dim3((unsigned)nt), 0, st, static_cast<const uint32_t*>(inp),
+                           static_cast<uint32_t*>(outp), in->peers,
+                           reinterpret_cast<unsigned int*>(in->my_seq), (int)n,
+                           (int)(in->slot_bytes / 4L), in->rank, in->world, row4, dp4, sp4,
+                           (unsigned int)kArMaxBlocks, in->my_stage);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
