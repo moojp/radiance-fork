@@ -574,6 +574,11 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
  * tile_out's order: the same bits. A pass of more rows folds all 8, as iq2w_tile does. */
 constexpr int kGwLsMaxK = 5120;   /* x row 0 in LDS: 10 KB */
 constexpr int kGwLsRows = 8;      /* a pass's rows, T <= 8 */
+/* Tiles a block, one after the other. A block's setup (the table and x copied to LDS, the expert
+ * list) is about as long as one 16-column tile of a one-token pass, so two tiles share it; each
+ * tile's passes are the one-tile kernel's, in the same order, so the bytes do not change. Three or
+ * four leave too few blocks to fill the card on short rows. */
+constexpr int kGwLsTiles = 2;
 template <int MR, bool DK>
 __device__ __forceinline__ v8f iq2w_tile_lds(const uint8_t* __restrict__ row, const u4* sg,
                                              const __hip_bfloat16* xr, int K, int wave, int kw, int h, bool dead) {
@@ -640,9 +645,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_ls_kernel(const uint8_t* __r
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, h = lane >> 4;
-    const int kw = iq2w_kw(K), tile = blockIdx.x * (KW / kw) + wave / kw;
-    const bool live = tile * 16 < N;
-    const int n0 = (live ? tile : 0) * 16;
+    const int kw = iq2w_kw(K);
     const int L = ne < T ? ne : T;
     const u4* gt = (const u4*)(const void*)&kGwTab;
     s_grid[threadIdx.x] = gt[threadIdx.x];   /* 256 threads, the 256 grid rows */
@@ -679,51 +682,57 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_ls_kernel(const uint8_t* __r
     }
     __syncthreads();
     const int np = __builtin_amdgcn_readfirstlane(s_np);
-    for (int q = 0; q < np; ++q) {
-        const int pk = __builtin_amdgcn_readfirstlane(s_pass[q]);
-        const int e = pk & 1023, p0 = (pk >> 10) & 1023, Mp = (pk >> 20) + 1;
-        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
-        const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * 66;
-        bool dead = false;   /* a dropped slot; a live row reads x row 0 */
-        if (c < Mp) {
-            const int i = p0 + c, flat = sorted[i];
-            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
-            dead = !(tok >= 0 && tok < AR);
-        }
-        const bool anyd = __ballot(dead) != 0;   /* the same for every wave of the block */
-        v8f acc;
-        if (Mp == 1) {
-            if (anyd) acc = iq2w_tile_lds<1, true>(row, s_grid, xs, K, wave % kw, kw, h, dead);
-            else acc = iq2w_tile_lds<1, false>(row, s_grid, xs, K, wave % kw, kw, h, dead);
-        } else {
-            acc = iq2w_tile_lds<8, true>(row, s_grid, xs, K, wave % kw, kw, h, dead);
-        }
-        float (*P)[kGwLsRows][16] = sP[q & 1];
-        if (h == 0) {
+    int qq = 0;   /* the block's passes over both tiles: sP's two buffers alternate */
+    for (int tl = 0; tl < kGwLsTiles; ++tl) {
+        const int tile = ((int)blockIdx.x * kGwLsTiles + tl) * (KW / kw) + wave / kw;
+        const bool live = tile * 16 < N;
+        const int n0 = (live ? tile : 0) * 16;
+        for (int q = 0; q < np; ++q, ++qq) {
+            const int pk = __builtin_amdgcn_readfirstlane(s_pass[q]);
+            const int e = pk & 1023, p0 = (pk >> 10) & 1023, Mp = (pk >> 20) + 1;
+            const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+            const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * 66;
+            bool dead = false;   /* a dropped slot; a live row reads x row 0 */
+            if (c < Mp) {
+                const int i = p0 + c, flat = sorted[i];
+                const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+                dead = !(tok >= 0 && tok < AR);
+            }
+            const bool anyd = __ballot(dead) != 0;   /* the same for every wave of the block */
+            v8f acc;
+            if (Mp == 1) {
+                if (anyd) acc = iq2w_tile_lds<1, true>(row, s_grid, xs, K, wave % kw, kw, h, dead);
+                else acc = iq2w_tile_lds<1, false>(row, s_grid, xs, K, wave % kw, kw, h, dead);
+            } else {
+                acc = iq2w_tile_lds<8, true>(row, s_grid, xs, K, wave % kw, kw, h, dead);
+            }
+            float (*P)[kGwLsRows][16] = sP[qq & 1];
+            if (h == 0) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) P[wave][j][c] = acc[j];
+                for (int j = 0; j < 8; ++j) P[wave][j][c] = acc[j];
+            }
+            __syncthreads();
+            const int w0 = wave - wave % kw, ln = (int)threadIdx.x - w0 * 32;
+            for (int ee = ln; ee < kGwLsRows * 16 && live; ee += kw * 32) {
+                const int r = ee >> 4, cc = ee & 15;
+                if (r >= Mp) continue;
+                float sum = 0.f;
+                for (int w = 0; w < kw; ++w) sum += P[w0 + w][r][cc];
+                y[(size_t)(p0 + r) * y_ld + n0 + cc] = __float2bfloat16(sum);
+            }
         }
-        __syncthreads();
-        const int w0 = wave - wave % kw, ln = (int)threadIdx.x - w0 * 32;
-        for (int ee = ln; ee < kGwLsRows * 16 && live; ee += kw * 32) {
-            const int r = ee >> 4, cc = ee & 15;
-            if (r >= Mp) continue;
-            float sum = 0.f;
-            for (int w = 0; w < kw; ++w) sum += P[w0 + w][r][cc];
-            y[(size_t)(p0 + r) * y_ld + n0 + cc] = __float2bfloat16(sum);
+        /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
+        if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+            int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+            int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+            lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+            hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+            const __hip_bfloat16 z = __float2bfloat16(0.f);
+            for (int r = 0; r < lo0; ++r)
+                if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+            for (int r = hi0; r < T; ++r)
+                if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
         }
-    }
-    /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
-    if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
-        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
-        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
-        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
-        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
-        const __hip_bfloat16 z = __float2bfloat16(0.f);
-        for (int r = 0; r < lo0; ++r)
-            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
-        for (int r = hi0; r < T; ++r)
-            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
     }
     if (CH::on) r4d_chain_done();
 }
@@ -916,7 +925,8 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     if (nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
         /* One token's rows (one x row): iq2w_moe_ls_kernel, the same bytes. */
         if (AR == 1 && T <= kGwLsRows && K <= kGwLsMaxK) {
-#define GW_MOE_LS(CH) R4D_EMIT(s, iq2w_moe_ls_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+            const dim3 gl((gx + kGwLsTiles - 1) / kGwLsTiles, gy);
+#define GW_MOE_LS(CH) R4D_EMIT(s, iq2w_moe_ls_kernel<CH>, gl, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                               (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
                               (__hip_bfloat16*)y, (long)y_ld, N, K)
             return chain ? GW_MOE_LS(r4dchain) : GW_MOE_LS(R4dUnchained);
