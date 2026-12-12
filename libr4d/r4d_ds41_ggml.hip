@@ -2607,6 +2607,8 @@ struct WqBase {
      * blocks (Q6_K, Q5_K) decode in their own step: the second fragment set and the inits it
      * keeps live cost them a block a WGP (> 240 VGPRs). */
     static constexpr int PIPE = 1;
+    /* Weight rows prefetched into L2 ahead of the register loads (see the kernel). */
+    static constexpr int PF = 1;
     /* A K step's LDS table reads, issued a step ahead of its decode (none for the K-quants). */
     struct Pf {};
     template <int J>
@@ -2677,10 +2679,14 @@ template <> struct Wq<GG_IQ1_S> : WqBase {
 };
 
 /* IQ2_XXS. K step J is sub-block J >> 1 of the slab, group 2 (J & 1) + h. Table: the 256 grid
- * entries as bf16 (8 / 25 / 43, exact), then 128 sign masks (0x8000 a negated value, by the seven
- * stored sign bits): a B fragment is one xor. */
+ * entries as bf16 (8 / 25 / 43, exact). The signs are not a second table read: every grid value
+ * has a clear sign bit, so negating one is setting bit 15 of its half, and the eight sign bits
+ * (the seven stored and their parity) go straight into place, two a dword, with a shift and a
+ * bitfield insert. Same bits as a table of xor masks; one LDS read a fragment fewer, which is
+ * what the kernel waits on (LDS serves 512 B a WMMA, the two reads and A took ~600). No prefetch:
+ * the s_prefetch_data walk costs more issue than it saves here (2-5% slower with it). */
 template <> struct Wq<GG_IQ2_XXS> : WqBase {
-    static constexpr int RAW = 9, SPG = 2, TB = 256 * 16 + 128 * 16;
+    static constexpr int RAW = 9, SPG = 2, TB = 256 * 16, PF = 0;
     __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
     __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
         const uint8_t* b = row + (long long)(s >> 1) * 66 + 32 * (s & 1);
@@ -2695,7 +2701,7 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
     __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
         return gg_wm_fin(gg_h2f(r[0])) * (0.5f + (float)(r[2 + 2 * q] >> 28)) * 0.25f;   /* exact; inf d -> NaN either way */
     }
-    struct Pf { r4d_u32x4 sel, sm; };
+    struct Pf { r4d_u32x4 sel; uint32_t sq; };
     template <int J>
     __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
         constexpr int SB = J >> 1;
@@ -2703,11 +2709,20 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
         const uint32_t gi = (r[1 + 2 * SB] >> (8 * G)) & 0xffu;
         const uint32_t sx = (r[2 + 2 * SB] >> (7 * G)) & 127u;
         f.sel = *(const r4d_u32x4*)(const void*)(tab + 16 * gi);
-        f.sm = *(const r4d_u32x4*)(const void*)(tab + 4096 + 16 * sx);
+        /* sg: the seven sign bits, their parity at bit 7 (bits 8-9, the rest of the count, are never
+         * read); sq: sg twice, 15 bits apart, so sq << (15 - 2p) has sign 2p at bit 15 and 2p + 1 at 31. */
+        const uint32_t sg = sx | ((uint32_t)__builtin_popcount(sx) << 7);
+        f.sq = sg | (sg << 15);
     }
     template <int J>
     __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) {
-        return f.sel ^ f.sm;
+        constexpr uint32_t M = 0x80008000u;
+        r4d_u32x4 b;
+        b.x = (M & (f.sq << 15)) | (~M & f.sel.x);
+        b.y = (M & (f.sq << 13)) | (~M & f.sel.y);
+        b.z = (M & (f.sq << 11)) | (~M & f.sel.z);
+        b.w = (M & (f.sq << 9)) | (~M & f.sel.w);
+        return b;
     }
     __device__ static __forceinline__ void table(uint8_t* lds) {
         const int tid = (int)threadIdx.x;
@@ -2725,13 +2740,6 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
                 v[p] = w;
             }
             ((r4d_u32x4*)(void*)lds)[i] = v;
-        }
-        for (int i = tid; i < 128; i += (int)blockDim.x) {
-            const uint32_t sg = (uint32_t)i | ((__builtin_popcount((uint32_t)i) & 1u) << 7);
-            r4d_u32x4 v;
-#pragma unroll
-            for (int p = 0; p < 4; ++p) v[p] = (((sg >> (2 * p)) & 1u) << 15) | (((sg >> (2 * p + 1)) & 1u) << 31);
-            ((r4d_u32x4*)(void*)(lds + 4096))[i] = v;
         }
     }
 };
@@ -3211,7 +3219,7 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
              * on some path leaves the wait-count pass assuming the worst, a wait for the loads just
              * issued. */
             const int sn = s + 1 < S ? s + 1 : s;
-            if constexpr (PB == 0) prefetch(s);
+            if constexpr (PB == 0 && W::PF) prefetch(s);
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 uint32_t t[W::RAW];
@@ -3616,20 +3624,36 @@ constexpr unsigned gg_wm_lds(int bm) {
 }
 /* 16-row tiles a block: three; IQ1_S four. IQ1_S at 4 is held to 2 blocks a WGP (LDS 50 KiB, 241+
  * VGPRs) and at 3 runs 3 (1.15x in the uniform-routing bench), but the real serve's skewed routing
- * splits more heavy experts into extra tiles, each re-reading the expert's weights. */
-int gg_wm_mt(int ty) { return ty == GG_IQ1_S ? 4 : 3; }
-template <int T>
+ * splits more heavy experts into extra tiles, each re-reading the expert's weights.
+ * IQ2_XXS's cost is decoding B (a table read and the sign bits a fragment), so a fourth row tile
+ * sharing each fragment pays where there are rows to fill it. At four it runs 2 blocks a WGP (256
+ * VGPRs) against three's 3, and a block of four costs about a quarter more than a block of three,
+ * so it takes four only where that buys enough fewer blocks: in the MoE form when the experts' runs
+ * average 48 rows or more (under that most experts fit one block either way); in the dense form
+ * when its blocks make fewer waves over the WGPs (a block's 8 waves fill a WGP's four SIMDs), a wave
+ * of four counted a quarter more. With K under 1536 it stays at three: the K loop is too short for
+ * the fourth tile to pay at any row count. Every output keeps its K order either way, so the choice
+ * never changes the bits. */
+int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long K) {
+    if (ty == GG_IQ1_S) return 4;
+    if (ty != GG_IQ2_XXS || K < 1536) return 3;
+    if (moe) return M >= 48 * L ? 4 : 3;
+    const long long cols = (N + kWmBN - 1) / kWmBN, wgp = gg_cu_count();
+    const auto waves = [&](long long bm) { return ((M + bm - 1) / bm * cols + wgp - 1) / wgp; };
+    return 5 * waves(64) < 4 * waves(48) ? 4 : 3;
+}
+template <int T, int MT = T == GG_IQ1_S ? 4 : 3>
 int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
-    constexpr int MT = T == GG_IQ1_S ? 4 : 3;
     const unsigned lds = gg_wm_lds<T>(16 * MT);
     if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t>), grid, dim3(256), lds, A);
     if (f32out) return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, float>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t>), grid, dim3(256), lds, A);
 }
 
-int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid) {
+int gg_launch_wm(RadStream s, int ty, int mt, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid) {
     switch (ty) {
-    case GG_IQ2_XXS: return gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
+    case GG_IQ2_XXS: return mt == 4 ? gg_launch_wm_t<GG_IQ2_XXS, 4>(moe, f32out, s, A, grid)
+                                    : gg_launch_wm_t<GG_IQ2_XXS>(moe, f32out, s, A, grid);
     case GG_IQ1_S: return gg_launch_wm_t<GG_IQ1_S>(moe, f32out, s, A, grid);
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
@@ -3764,9 +3788,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.x_al = x_al; A.tab_bytes = (int)tb;
     /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
     if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
-        const int bmw = 16 * gg_wm_mt(ty);
+        const int mt = gg_wm_mt(ty, false, M, 0, N, K), bmw = 16 * mt;
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
-        return gg_launch_wm(s, ty, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
+        return gg_launch_wm(s, ty, mt, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
     }
     const long long gy = (N + kTN - 1) / kTN;
     if (gy > 65535) return R4D_NO(RAD_E_SHAPE);
@@ -3976,10 +4000,10 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
     if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
-        const int bmw = 16 * gg_wm_mt(ty);
+        const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
-        return gg_launch_wm(s, ty, true, false, A, dim3((unsigned)gx, (unsigned)gy));
+        return gg_launch_wm(s, ty, mt, true, false, A, dim3((unsigned)gx, (unsigned)gy));
     }
     /* 32-row tiles while the experts' runs average under 64 rows (prefill over many experts). */
     const int bm = T < 64 * L ? 32 : 128;

@@ -5,8 +5,10 @@
 // Builds random llama.cpp blocks (the stored form: blocks row after row), runs the rows at M = 1, 8,
 // 17 and 48 and holds the result to a double dequant reference by llama.cpp's formulas at the output
 // rounding. Then the decode band's two promises: a row has the same bits at every M, and an
-// expert's moe output row has the bits of the gemm's for that row and expert. Ordinary host CTest
-// skips this; the explicit card entry is the hardware gate. No model weights required.
+// expert's moe output row has the bits of the gemm's for that row and expert. Above the band the
+// IQ2_XXS rows go to gg_wm_kernel (r4d_ds41_ggml.hip), held to the same reference and the same
+// promise. Ordinary host CTest skips this; the explicit card entry is the hardware gate. No model
+// weights required.
 #include "rad_test.h"
 #include "rad_abi.h"
 #include "rad_device.h"
@@ -220,6 +222,21 @@ void band(const RadKernelInfo* kg, const Weight& W, bool logits, RadStream s) {
     }
 }
 
+/* Above the decode band gemm_nt_ggml takes IQ2_XXS rows to gg_wm_kernel, which builds its B
+ * fragments from the grid table and puts the sign bits in place itself: M = 200 (full blocks of row
+ * tiles and a partial one) checked against the reference, then M = 49, 64 and 96: their rows have
+ * the bits of M = 200's, whichever row tiles a block the launch picks for each (on a 32-WGP card,
+ * K = 4096 runs 96 rows three a block and the others four; K = 1024 runs every M three a block). */
+void prefill(const RadKernelInfo* kg, const Weight& W, RadStream s) {
+    const auto x = acts(200, W.K, 0x5eu + (unsigned)W.N);
+    const auto g200 = gemm(kg, W, x, 200, false, s);
+    check(W, x, g200, 200, false);
+    for (int M : { 49, 64, 96 }) {
+        const auto g = gemm(kg, W, x, M, false, s);
+        CHECK(std::memcmp(g.data(), g200.data(), g.size()) == 0);
+    }
+}
+
 /* moe_gemm_ggml over ne IQ2_XXS experts, 8 tokens at top 9 (a speculative verify of depth 7), a
  * dropped slot among them: every output row is the gemm's row for its token and expert, bit for
  * bit, and the dropped slot's row is the gemm's for a row of zeros: zeros, or with `bad` the NaN a
@@ -428,6 +445,8 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     band(g32, Weight(false, 4096, 1024, 6), false, s);
     band(g32, Weight(false, 4608, 4096, 7), false, s);
     band(l32, Weight(false, 8192, 4096, 8), true, s);
+    prefill(g256, Weight(true, 5376, 4096, 1), s);
+    prefill(g256, Weight(true, 2560, 1024, 3), s);
     moe(m256, g256, 1024, 2560, s);
     moe(m256, g256, 2560, 1024, s);
     /* DeepSeek-V4.1-Flash's routed gate_up at decode (288 tile blocks: one row of them walks the
