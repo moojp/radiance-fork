@@ -166,28 +166,35 @@ GtParts gt_parts(int64_t n_embd, int64_t fc) {
  * source does. The decoded destination's sizes are the formula's (gt_parts), which is what the
  * CONVERT path lays its slot out with, because a codec's destination is not derivable from these
  * declarations. */
-bool gt_parts_decl(const Program& P, const MoveUnit& u, GtParts* out, int64_t* fc_out) {
-    const WeightInfo* w[4] = { nullptr, nullptr, nullptr, nullptr };
+bool gt_part_weights(const Program& P, const MoveUnit& u, rad_weight out[4]) {
     int n = 0;
     for (rad_weight h : u.weights) {
         if (!h || (size_t)h >= P.weights.size()) continue;
         const WeightInfo& wi = P.weights[(size_t)h];
         /* A layout_tag is not a reason to skip: the 4-bit planes carry one BECAUSE the container's
          * stored form is not the row's operand layout, and their stored bytes are exactly what a
-         * native mirror copies (gt_weight_native already proved the row reads them). */
+         * native mirror copies. Skipping them skipped every plane of a 4-bit model. */
         if (wi.decl.rank != 2) continue;
         if (n == 4) return false;                 /* a fifth plane is not the shape this reads */
-        w[n++] = &wi;
+        out[n++] = h;
     }
-    if (n != 4) return false;
-    auto stored = [](const WeightInfo& wi) -> int64_t {
-        return wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-    };
+    return n == 4;
+}
+
+int64_t gt_part_bytes(const WeightInfo& wi) {
+    return wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+}
+
+bool gt_parts_decl(const Program& P, const MoveUnit& u, GtParts* out, int64_t* fc_out) {
+    rad_weight h[4] = { 0, 0, 0, 0 };
+    if (!gt_part_weights(P, u, h)) return false;
+    const WeightInfo* w[4] = { &P.weights[(size_t)h[0]], &P.weights[(size_t)h[1]],
+                               &P.weights[(size_t)h[2]], &P.weights[(size_t)h[3]] };
     GtParts p;
-    p.gu_st  = stored(*w[0]);
-    p.gus_st = stored(*w[1]);
-    p.dn_st  = stored(*w[2]);
-    p.dns_st = stored(*w[3]);
+    p.gu_st  = gt_part_bytes(*w[0]);
+    p.gus_st = gt_part_bytes(*w[1]);
+    p.dn_st  = gt_part_bytes(*w[2]);
+    p.dns_st = gt_part_bytes(*w[3]);
     if (p.gu_st <= 0 || p.gus_st <= 0 || p.dn_st <= 0 || p.dns_st <= 0) return false;
     *out = p;
     if (fc_out) *fc_out = w[2]->decl.shape[1];    /* down is [n_embd, fc] */
@@ -655,8 +662,13 @@ static bool gt_weight_native(const Program& P, Registry* reg, rad_weight h, cons
     if (!w.enc_known) return false;
     RadTensor planes[RAD_ENC_MAX_PLANES];
     weight_planes(w, planes);
+    /* OPERAND 0: a projection's codes are the first operand of the row that reads them (the mirror
+     * asks gt_row_reads with `k & 1`, and the bind with the op's own weight_opd). Asking about
+     * operand 2 -- a third operand no moe_gemm_q row has -- let a hook that ignores operands it
+     * does not know answer "readable", so a trellis-coded projection resolved NATIVE here while the
+     * row the bind chose could not read it and refused every expert (qwen3.8, GPU-TAIL-REPORT 5.9.6). */
     const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& gg) {
-        return weight_refusal(r.info, gg, 2, w.enc, w.sel, planes, w.n_sel, w.name);
+        return weight_refusal(r.info, gg, 0, w.enc, w.sel, planes, w.n_sel, w.name);
     };
     SelectionTrace trace;
     const Resolved rr = reg->resolve("moe_gemm_q", geom, RAD_DOMAIN_DEVICE, &trace, &accept);
@@ -2792,6 +2804,15 @@ void Ctx::gt_open(const GtOpen& o) {
             GtLayer& L = x->layers[(size_t)v_layer];
             GtGeom& g = layers[v_layer].g;
             const MoveUnit& u = o.plan->units[(size_t)layers[v_layer].unit_of[v_expert]];
+            /* A DECODED slot is not its source: the bytes in it are the codec's output, so a
+             * byte-for-byte comparison with the container's planes would refuse a correct mirror.
+             * The decode has its own proof (gt_convert_tally, and the CHECK pass compares a decoded
+             * slot with a decode of the same planes); this check covers the copy that is a copy. */
+            if (L.decoded) {
+                RAD_INFO("rank %d: gpu tail: layer %d's slab holds a decode of its sources, so the "
+                         "byte-for-byte check does not apply%s", rank_, v_layer,
+                         o.check ? " (the CHECK pass owns it)" : "");
+            } else {
             int64_t off4[4] = { 0, 0, 0, 0 };
             slot_of(g, off4);
             const uint64_t dst = L.base + (uint64_t)((int64_t)L.slot[(size_t)v_expert] * L.stride) +
@@ -2802,44 +2823,26 @@ void Ctx::gt_open(const GtOpen& o) {
              * plane as NaN and turns every later token into 0. So each part is identified the way
              * the fill identifies it -- dtype and declared shape against the region -- read back
              * through the card and compared with the same source the fill copied from. */
-            const uint32_t kDt[4] = { (uint32_t)RAD_I8, (uint32_t)RAD_BF16, (uint32_t)RAD_I8,
-                                      (uint32_t)RAD_BF16 };
+            /* THE SAME FOUR PARTS THE FILL COPIED (gt_part_weights), never a dtype-and-shape
+             * search: a 4-bit container's parts are not I8/BF16 and every plane carries a
+             * layout_tag, so the search found nothing and this check refused a correct mirror. */
             const char* part_name[4] = { "gate_up codes", "gate_up scales", "down codes",
                                          "down scales" };
-            /* The gate_up rows are 2 * fc, and the scales' row count names them: classify by shape,
-             * because four int8 weights of two shapes are otherwise ambiguous. */
-            int64_t gu_rows = 0;
-            for (rad_weight w : u.weights) {
-                if (!w || (size_t)w >= program_->weights.size()) continue;
-                const WeightInfo& wi = program_->weights[(size_t)w];
-                if (!wi.layout_tag.empty() || wi.decl.rank != 2) continue;
-                if (wi.decl.dtype == (uint32_t)RAD_I8 && wi.decl.shape[1] == g.n_embd) {
-                    gu_rows = wi.decl.shape[0];
-                    break;
-                }
+            rad_weight pwt[4] = { 0, 0, 0, 0 };
+            if (!gt_part_weights(*program_, u, pwt)) {
+                RAD_WARN("rank %d: gpu tail: the slab's slot of layer %d expert %lld has no four "
+                         "parts to check", rank_, v_layer, (long long)v_expert);
+                return;
             }
             int n_parts_ok = 0;
             for (int k = 0; k < 4; ++k) {
-                rad_weight pw_w = 0;
-                for (rad_weight w : u.weights) {
-                    if (!w || (size_t)w >= program_->weights.size()) continue;
-                    const WeightInfo& wi = program_->weights[(size_t)w];
-                    if (!wi.layout_tag.empty() || wi.decl.rank != 2) continue;
-                    if (wi.decl.dtype != kDt[k]) continue;
-                    if (k == 0 && !(wi.decl.shape[1] == g.n_embd)) continue;
-                    if (k == 1 && !(gu_rows > 0 && wi.decl.shape[0] == gu_rows)) continue;
-                    if (k == 2 && !(wi.decl.shape[0] == g.n_embd && wi.decl.shape[1] ==
-                                    ((v_expert & 1) ? g.wq1 : g.wq0))) continue;
-                    if (k == 3 && !(wi.decl.shape[0] == g.n_embd)) continue;
-                    pw_w = w;
-                    break;
-                }
+                const rad_weight pw_w = pwt[k];
                 const char* vsrc = nullptr;
                 const void* srch = nullptr;
                 int64_t srcl = 0;
                 if (pw_w) {
                     const WeightInfo& wi = program_->weights[(size_t)pw_w];
-                    srcl = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+                    srcl = gt_part_bytes(wi);
                     const void* pw = resolve_weight(pw_w);
                     if (pw && gt_in_pool((uint64_t)(uintptr_t)pw, lo, hi, n_pool)) {
                         srch = pw;
@@ -2891,6 +2894,7 @@ void Ctx::gt_open(const GtOpen& o) {
             RAD_INFO("rank %d: gpu tail: slab verified against its sources (layer %d expert %lld, "
                      "%d of 4 parts, %s a part, read back through card %d)", rank_, v_layer,
                      (long long)v_expert, n_parts_ok, humanb(4096).c_str(), dev);
+            }
         }
     }
 
