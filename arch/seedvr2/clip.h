@@ -3,7 +3,7 @@
 /* A fresh clip: the source frames padded to whole 4n + 1 the way the runner pads them, encoded
  * once, restored in one pass and decoded at the source length. */
 #include <algorithm>
-#include "vae.h"
+#include "colour.h"
 
 namespace seedvr2_clip {
 using namespace rad::arch;
@@ -103,7 +103,9 @@ struct FreshClip {
             clip->chunk || clip->n_chunks != 1 || clip->n_frames_out != frames)
             return rad_step_fail(c, "SeedVR2 SR decode requires one complete updated clip at its original length");
         RAD_ARCH_TRY(seedvr2_vae_decoder_input::decode_volume(c, latent_frames(), h / 8, w / 8));
-        // generation_phases trims sample[:ori_length] after decoding the padded volume.
+        // generation_phases trims sample[:ori_length] after decoding the padded volume, then fixes colour.
+        RAD_ARCH_TRY(seedvr2_colour::apply(c, rad_slot(c), seedvr2_vae_decoder_input::decoders[rad_slot(c)].output.output,
+                                           frames, h, w));
         return seedvr2_vae_decoder_input::issue_rgb8(c, rad_slot(c), int64_t(frames) * h * w);
     }
 };

@@ -229,6 +229,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `pixel_unshuffle` | `M`(range) `C` `r` `dtype` | `x` → `y` |
 | `pixel_shuffle` | `M`(range) `C` `r` `dtype` | `x`, `res`? → `y` |
 | `conv2d_dw` | `M`(range) `n` `width` `k` `act` `dtype` | `x`, `w`w, `b`w?, `g`? → `y` (depthwise k x k over row-held pixels, then act and gate) |
+| `wavelet_blur` | `M`(range) `n` `dtype` | `x`, `geom` → `y` (a dilated 3 x 3 binomial blur of each frame, edges replicated) |
 | `attn_swin` | `M`(range) `head_dim` `n_head` `width` `win_h` `win_w` `shift_h` `shift_w` `scale`:f64 `dtype` | `q`, `k`, `v`, `bias`w → `out` (shifted-window attention, position-bias table, Swin masks) |
 | `attn_xca_map` | `M`(range) `head_dim` `n_head` `dtype` | `q`, `k`, `temp`w → `A` (channel attention's map, f32) |
 | `attn_xca_apply` | `M`(range) `head_dim` `n_head` `dtype` | `A`, `v` → `out` |

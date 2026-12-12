@@ -3222,6 +3222,14 @@ static int64_t cube_side(int64_t M) {
     return c;
 }
 
+/* M counts pixels: a cube of side c, c frames of c x c at dilation c. */
+SHAPE_FN(wavelet_blur) {
+    const int64_t M = G("M"), n = G("n"), c = cube_side(M);
+    if (c <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { c * c * c, n }).idx_c({ 4 }, c).t(D, { c * c * c, n })
+        .finish("wavelet_blur", operand, out);
+}
 SHAPE_FN(conv3d_ndhwc) {
     const int64_t M = G("M"), cin = G("cin"), cout = G("cout");
     const int64_t k = G("k"), kt = G("kt"), c = cube_side(M);

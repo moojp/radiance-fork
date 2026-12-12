@@ -163,6 +163,7 @@ int         avx_par_force(int threads);
     /* ---- the upscalers */                                                                      \
     X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
     X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \
+    X(wavelet_blur)                                                                               \
     /* ---- video generation */                                                                   \
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \

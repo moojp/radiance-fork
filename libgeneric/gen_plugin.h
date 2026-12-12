@@ -359,6 +359,7 @@ int gen_rad_pixel_unshuffle(const RadArgs* a, RadStream s);
 int gen_rad_pixel_shuffle(const RadArgs* a, RadStream s);
 int gen_rad_pool_rows_wide(const RadArgs* a, RadStream s);
 int gen_rad_conv2d_dw(const RadArgs* a, RadStream s);
+int gen_rad_wavelet_blur(const RadArgs* a, RadStream s);
 int gen_rad_attn_swin(const RadArgs* a, RadStream s);
 int gen_rad_attn_xca_map(const RadArgs* a, RadStream s);
 int gen_rad_attn_xca_apply(const RadArgs* a, RadStream s);

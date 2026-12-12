@@ -13,6 +13,7 @@
  *             128, the first ten with separate visual and text weights
  *   correct   x0 = x_t - v, the sampler's one Euler step
  *   decode    the VAE's decoder on x0 over 0.9152
+ *   colour    the decoded detail over the input's colour (colour.h), ComfyUI-SeedVR2's default
  *
  * The noise is Radiance's Philox stream (randn_lanes), so a seed reproduces Radiance's output and
  * not the reference's torch.randn_like. A still takes the package's seedvr2.seed; a clip its
@@ -72,6 +73,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(seedvr2_vae::declare_vae_bundle(b, meta, &tile, rows * latent_frames, temporal, false));
     if (temporal) RAD_ARCH_TRY(seedvr2_vae_decoder_input::declare_rgb8(b, slot));
     const auto& decoder = seedvr2_vae_decoder_input::decoders[slot];
+    RAD_ARCH_TRY(seedvr2_colour::declare(b, slot, seedvr2_vae_stem::stems[slot].capacity, decoder.output.output));
     const int64_t voxels = decoder.capacity;
     m.x_t = decl_b(b, "dit.x_t", RAD_BF16, {voxels, kLatent}, RAD_BUF_PERSIST);
     m.control = decl_b(b, "sampler.draw_control", RAD_I32, {4}, RAD_BUF_PERSIST);
@@ -170,6 +172,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         case RAD_GEN_PASS_DENOISE: status = denoise(c, batch); break;
         case RAD_GEN_PASS_DECODE:
             status = seedvr2_vae_decoder_input::decode(c, batch);
+            if (status >= 0)
+                status = seedvr2_colour::apply(c, rad_slot(c), seedvr2_vae_decoder_input::decoders[rad_slot(c)].output.output,
+                                               1, batch->gen_b->dec_height, batch->gen_b->dec_width);
             if (status >= 0 && m.copy_rgb) {
                 const int64_t rows = int64_t(batch->gen_b->dec_height) * batch->gen_b->dec_width;
                 const auto rgb = seedvr2_vae_decoder_input::decoders[rad_slot(c)].output.output;

@@ -338,6 +338,7 @@ REF_OP_DECL(ref_gelu_tanh);
 REF_OP_DECL(ref_gelu_quick);
 REF_OP_DECL(ref_add_scaled);
 REF_OP_DECL(ref_pixel_unshuffle);
+REF_OP_DECL(ref_wavelet_blur);
 REF_OP_DECL(ref_pixel_shuffle);
 REF_OP_DECL(ref_conv2d_dw);
 REF_OP_DECL(ref_attn_swin);

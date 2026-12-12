@@ -1567,6 +1567,45 @@ int ref_conv2d_dw(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ wavelet_blur */
+/* One level of StableSR's wavelet decomposition (SeedVR2's colour fix): frames of H x W pixels
+ * held as rows, x [M, n] at its own pitch with geom = (T, H, W, d), each frame blurred alone by
+ * the 3 x 3 kernel K = [1 2 1]^T [1 2 1] / 16 at dilation d, its edges replicated:
+ *
+ *   y[t, i, j, c] = rd(sum K[a][b] x[t, clamp(i + (a - 1) d, 0, H - 1), clamp(j + (b - 1) d, 0, W - 1), c])
+ *
+ * in f32, row by row, one rounding. */
+int ref_wavelet_blur(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *g = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0 || numel(g) < 4) return RAD_E_SHAPE;
+    const int64_t T = ld_int(g->dtype, g->data, 0), H = ld_int(g->dtype, g->data, 1);
+    const int64_t W = ld_int(g->dtype, g->data, 2), d = ld_int(g->dtype, g->data, 3);
+    const int64_t rows = rows_of(y, n);
+    if (T <= 0 || H <= 0 || W <= 0 || d <= 0 || rows != T * H * W || rows_of(x, n) < rows)
+        return RAD_E_SHAPE;
+    static const float kTap[3] = { 0.25f, 0.5f, 0.25f };
+    const int64_t xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(rows * n * 9)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t frame = r / (H * W) * (H * W), i = r / W % H, j = r % W;
+        const int64_t yb = rowoff(y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = 0.0f;
+            for (int64_t ka = 0; ka < 3; ++ka) {
+                const int64_t si = std::clamp(i + (ka - 1) * d, int64_t(0), H - 1);
+                for (int64_t kb = 0; kb < 3; ++kb) {
+                    const int64_t sj = std::clamp(j + (kb - 1) * d, int64_t(0), W - 1);
+                    acc += kTap[ka] * kTap[kb] * ldt(x, rowoff(x, frame + si * W + sj, n) + c * xs);
+                }
+            }
+            stt(y, yb + c * ys, acc);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ attn_swin */
 /* Window self-attention over an image held as rows (DAT's spatial attention, Swin's shifted
  * windows): q, k, v, out [M, n_head head_dim] at their own pitch, pixel (r / width, r % width).

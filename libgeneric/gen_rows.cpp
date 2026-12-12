@@ -352,6 +352,7 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* The image filters' ops (gen_filter.hip). */
 static const RadConstraint cFiltElem[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
 static const RadConstraint cUnshuffle[] = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cWaveletBlur[] = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
 static const RadConstraint cConv2dDw[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1),
                                             C_GE("k", 1), C_IN("act", "none gelu") };
 static const RadConstraint cAttnSwin[]  = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
@@ -2110,6 +2111,11 @@ ROW_DEV_NOTUNE("pixel_shuffle", "pixel_shuffle", "elem",
     "any C and r, x's and res's row pitches honoured",
     "bf16 or f32 x, res and y",
     GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_shuffle),
+ROW_DEV_NOTUNE("wavelet_blur", "wavelet_blur", "conv",
+    "one level of StableSR's wavelet blur (SeedVR2's colour fix)",
+    "any n and frame size, row pitches honoured, geom read on the card",
+    "bf16 or f32 x and y",
+    GEN_PRIO_ONLY, cWaveletBlur, gen_rad_wavelet_blur),
 ROW_DEV_NOTUNE("conv2d_dw_bf16", "conv2d_dw", "conv",
     "depthwise k x k over row-held pixels, gelu, gate (DAT)",
     "any n, width and odd k; x's, g's and y's row pitches honoured",

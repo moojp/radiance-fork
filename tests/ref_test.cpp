@@ -2734,6 +2734,8 @@ TEST(op_vocabulary) {
          * shuffles, DAT's depthwise conv, window and channel attention and gated mix. */
         "add_scaled", "pixel_unshuffle", "pixel_shuffle", "conv2d_dw", "attn_swin", "attn_xca_map",
         "attn_xca_apply", "gate_mix",
+        /* SeedVR2's colour fix (arch/seedvr2). */
+        "wavelet_blur",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -11553,6 +11555,18 @@ TEST(tconv_dw_convolves_each_position_across_frames) {
     }
 }
 
+/* wavelet_blur at dilation 2 over two one-row frames: the taps past an edge read the edge
+ * (torch's replicate padding), and neither frame reads the other. Frame 0, [0 4 8 12], becomes
+ * [1 2 1] / 4 over (0, 0, 8), (0, 4, 12), (0, 8, 12) and (4, 12, 12). */
+TEST(wavelet_blur_replicates_edges_frame_by_frame) {
+    T x(RAD_F32, {8, 1}); x.f({0, 4, 8, 12, 16, 16, 16, 16});
+    T geom(RAD_I32, {4}); geom.n({2, 1, 4, 2});
+    T y(RAD_F32, {8, 1});
+    CHECK_OK(run("wavelet_blur", A().t(x).t(geom).t(y).i("M", 8).i("n", 1).s("dtype", "f32")));
+    const float want[8] = { 2, 5, 7, 10, 16, 16, 16, 16 };
+    for (int r = 0; r < 8; ++r) CHECK_EQ(y.at(r), want[r]);
+}
+
 /* resize_bilinear as torch's align_corners=False at a size: 2 x 2 to 4 x 4 gives the familiar
  * [[1, 1.25, 1.75, 2], [1.5, 1.75, 2.25, 2.5], [2.5, 2.75, 3.25, 3.5], [3, 3.25, 3.75, 4]]. The
  * first row's source clamps to 0; the last's is 1.25, whose neighbour is clamped to row 1, so it
@@ -14292,6 +14306,7 @@ std::vector<Geo> geometries() {
         G("pixel_shuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
         G("conv2d_dw", "M", 16, a.i("M", R).i("n", 5).i("width", 4).i("k", 3).s("act", "gelu")
                                 .s("dtype", "bf16")),
+        G("wavelet_blur", "M", 7, a.i("M", R).i("n", 3).s("dtype", "f32")),
         G("attn_swin", "M", 16, a.i("M", R).i("head_dim", 4).i("n_head", 2).i("width", 4)
                                 .i("win_h", 2).i("win_w", 2).i("shift_h", 1).i("shift_w", 1)
                                 .d("scale", 0.5).s("dtype", "bf16")),

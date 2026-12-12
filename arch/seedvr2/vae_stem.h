@@ -11,8 +11,9 @@ struct Stem {
     int64_t capacity;
     int32_t shape[3];
     rad_buf normalised, input, grid, output;
+    rad_buf kept;  // the input in [-1, 1], kept past the encoder for the colour fix (colour.h)
     rad_weight weight, bias;
-    rad_op to_unit, normalise, copy, tile_copy, zero, conv;
+    rad_op to_unit, normalise, copy, tile_copy, zero, keep, conv;
 };
 static Stem stems[RAD_MAX_SLOTS];
 
@@ -33,6 +34,7 @@ static int declare_stem(RadBuilder* b, const RadBuildCtx* ctx, bool temporal) {
     s.grid = decl_b(b, "vae.pixel_grid", RAD_I32, {3}, RAD_BUF_PERSIST);
     s.input = decl_b(b, "vae.padded_rgb", RAD_BF16, {s.capacity, padded});
     s.output = decl_b(b, "encoder.stem", RAD_BF16, {s.capacity, features});
+    s.kept = decl_b(b, "vae.kept_rgb", RAD_BF16, {s.capacity, rgb}, RAD_BUF_PERSIST);
     constexpr auto w = "encoder.conv_in.weight", bias = "encoder.conv_in.bias";
     // The convolution reads eight input channels; RGB's weights are zero-padded to them.
     RAD_ARCH_TRY(map_pad(b, w, w, 1, padded));
@@ -40,7 +42,7 @@ static int declare_stem(RadBuilder* b, const RadBuildCtx* ctx, bool temporal) {
     s.weight = decl_w(b, w, RAD_BF16, {features, padded, 3, 3, 3}, RAD_ACCESS_PER_REQUEST,
                       RAD_SHARD_NONE, grp_model());
     s.bias = decl_w(b, bias, RAD_BF16, {features}, RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
-    if (!s.input || !s.grid || !s.output || !s.weight || !s.bias) return RAD_E_INVAL;
+    if (!s.input || !s.grid || !s.output || !s.kept || !s.weight || !s.bias) return RAD_E_INVAL;
     s.normalise = s.tile_copy = 0;
     if (temporal) {
         s.normalised = decl_b(b, "vae.normalised_clip", RAD_F32, {s.capacity, rgb});
@@ -65,7 +67,8 @@ static int declare_stem(RadBuilder* b, const RadBuildCtx* ctx, bool temporal) {
                           RAD_INT("cin", padded), RAD_INT("cout", features), RAD_INT("k", 3),
                           RAD_INT("kt", 3), RAD_STR("tpad", "causal"), RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(s.weight, s.bias)), {s.input, s.grid}, {s.output});
-    return s.copy && s.zero && s.conv ? RAD_OK : RAD_E_NOKERNEL;
+    s.keep = cast_op(b, s.capacity, rgb, "bf16", "bf16", s.input, s.kept);
+    return s.copy && s.zero && s.keep && s.conv ? RAD_OK : RAD_E_NOKERNEL;
 }
 
 static int encode(RadCtx* c, const RadBatch* batch) {
@@ -111,6 +114,7 @@ static int encode(RadCtx* c, const RadBatch* batch) {
     }
     RAD_ARCH_TRY(RAD_ISSUE_N(c, batch->gen == RAD_GEN_PASS_VENCODE ? s.copy : s.tile_copy, rows, source, bcol(s.input, 0, rgb, rows)));
     RAD_ARCH_TRY(RAD_ISSUE_N(c, s.zero, rows, bcol(s.input, rgb, padded - rgb, rows)));
+    RAD_ARCH_TRY(RAD_ISSUE_N(c, s.keep, rows, bcol(s.input, 0, rgb, rows), brows(s.kept, rows)));
     return RAD_ISSUE_N(c, s.conv, rows, brows(s.input, rows), RAD_W(s.weight), RAD_W(s.bias),
                        RAD_B(s.grid), RAD_NONE, brows(s.output, rows));
 }

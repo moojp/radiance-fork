@@ -832,6 +832,8 @@ SIMPLE("ref_pixel_unshuffle", "pixel_unshuffle", "elem", "space to depth, torch'
        DT_FLOAT, ref_pixel_unshuffle),
 SIMPLE("ref_pixel_shuffle", "pixel_shuffle", "elem", "depth to space, torch's order, + residual",
        DT_FLOAT, ref_pixel_shuffle),
+SIMPLE("ref_wavelet_blur", "wavelet_blur", "conv", "a dilated binomial blur of each frame, edges replicated",
+       DT_FLOAT, ref_wavelet_blur),
 SIMPLE("ref_conv2d_dw", "conv2d_dw", "conv", "depthwise 2-D convolution over row-held pixels, "
        "act, gate", DT_FLOAT, ref_conv2d_dw),
 SIMPLE("ref_attn_swin", "attn_swin", "attn", "shifted-window attention with a position-bias table",

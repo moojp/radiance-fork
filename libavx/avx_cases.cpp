@@ -1062,6 +1062,7 @@ std::vector<Case> build_cases() {
         for (const char* act : { "none", "gelu" })
             add("conv2d_dw", { HI("M", 96), HI("n", 37), HI("width", 12), HI("k", 3), HS("act", act),
                                HS("dtype", dt) });
+        add("wavelet_blur", { HI("M", 125), HI("n", 3), HS("dtype", dt) });
         for (int shift : { 0, 1 })
             add("attn_swin", { HI("M", 128), HI("head_dim", 6), HI("n_head", 3), HI("width", 16),
                                HI("win_h", 2), HI("win_w", 4), HI("shift_h", shift),
