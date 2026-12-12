@@ -369,6 +369,10 @@ public:
     void ct_close();
     bool ct_on() const { return ct_ != nullptr; }
     bool gt_on() const { return gt_ != nullptr; }
+    /* Whether the GPU tail mirrored this layer (`gt_serves`, gputail.cpp). The routed block posts the
+     * mailbox for a layer EITHER arm can serve, and the two arms' predicates are not the same one:
+     * the CPU arm reads plain int8 planes, the tail reads whatever its own row was given. */
+    bool gt_serves(int32_t layer) const;
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */

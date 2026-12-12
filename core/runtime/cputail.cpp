@@ -883,7 +883,10 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
         void** ent[4] = {};
         int32_t part_slots[4] = { -1, -1, -1, -1 };
         const int64_t fc = d.wq[e & 1];
-        bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
+        /* `parts` is the CPU arm's own four handles and a tail-only pass has none: the map is then
+         * all-null, which is exactly "no expert of this layer is the CPU arm's" and leaves the GPU
+         * arm's list (built from the slot map) the only one. */
+        bool usable = d.parts && fc > 0 && d.n_embd > 0 && program_ != nullptr;
         for (int k = 0; k < 4 && usable; ++k) {
             const rad_weight w = d.parts[e * 4 + k];
             if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0 ||
@@ -1018,9 +1021,13 @@ int Ctx::ct_post(const RadCpuTail* d) {
         d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
         d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
         d->n_embd % d->a_group ||
-        d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 || !d->parts ||
+        d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 ||
         d->n_embd > kCtFbEmbd || d->wmax > kCtFbFf || d->wq[0] > d->wmax || d->wq[1] > d->wmax)
         return 0;   /* outside what the merge's fallback serves: the layer stays on the card */
+    /* `d->parts` is the CPU arm's four handles an expert and a layer the CPU arm cannot serve has
+     * none: it used to be part of the test above, so a mailbox posted for the tail alone -- which is
+     * every model whose experts are not plain int8 -- was refused here and the tail was never asked
+     * anything (measured: 10,332 experts mirrored, 0 rows served). */
     CtLayer& L = x.layers[(size_t)d->layer];
     if (!L.seen) {
         L.wq[0] = d->wq[0]; L.wq[1] = d->wq[1]; L.wmax = d->wmax;
@@ -1059,6 +1066,14 @@ int Ctx::ct_post(const RadCpuTail* d) {
     const char* as = (const char*)buf_ptr(d->as);
     if (!eoff || !sorted || !aq || !as) return 0;
     const int64_t n_as = d->n_embd / d->a_group;
+    static int n_dbg = 0;
+    const bool dbg = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
+    if (dbg && n_dbg < 4) {
+        ++n_dbg;
+        std::fprintf(stderr, "ct_post: layer %d rows %lld k %lld n_reg %lld tail_slots %d\n",
+                     (int)d->layer, (long long)d->rows, (long long)d->top_k, (long long)d->n_reg,
+                     gt_ ? (int)gt_->slots : -1);
+    }
     if (rad_ct_post_launch(eoff, sorted, (int)(d->rows * d->top_k), (int)d->n_reg,
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
                            (const int8_t*)(aq + d->r0 * d->n_embd),

@@ -2604,15 +2604,32 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
-    /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
+    /* The mailbox: host-pool experts leave the GEMMs' runs and are computed on the CPU, and a tail
+     * card's experts leave them for that card. `ct_ok` is the CPU ARM's predicate -- plain int8
+     * planes, which its worker reads -- and it used to gate the whole mailbox, so a model whose gate_up
+     * is a trellis (`!gu_trellis` is in it) never posted a mailbox at all and a tail that had mirrored
+     * every expert of it was served nothing. The two arms answer to different tests: the tail serves a
+     * layer it mirrored, whatever form its rows read. */
     bool ct_posted = false;
-    if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+    const bool gt_here = rad_gpu_tail_serves(c_, (int)layer) > 0;
+    if (std::getenv("RADIANCE_TAIL_GUARD") && rows <= 16) {
+        /* Which term of the mailbox's guard decides, for the first small-row (decode) passes: the
+         * guard's arms are facts about the layer that a missing mailbox needs said out loud. */
+        static int once = 0;
+        if (once < 3) {
+            ++once;
+            std::fprintf(stderr, "tail guard: layer %d rows %lld k %lld ct_ok %d gt_here %d op_pgu %d "
+                         "ct_on %d\n", (int)layer, (long long)rows, (long long)k, (int)ct_ok,
+                         (int)gt_here, (int)(op_pgu != 0), rad_cpu_tail_on(c_));
+        }
+    }
+    if ((ct_ok || gt_here) && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
         d.n_embd = g.n_embd; d.a_group = gin_g;
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
-        d.parts = ct_parts.data();
+        d.parts = ct_ok ? ct_parts.data() : nullptr;
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }

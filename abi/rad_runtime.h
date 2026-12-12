@@ -1113,6 +1113,10 @@ typedef struct RadCpuTail {
     rad_buf           sorted, eoff, aq, as;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
+/* Whether the GPU tail holds experts of `layer`: the mailbox must then be posted for that layer even
+ * when the CPU arm can serve nothing, because the tail's rows are the whole point of the mirror and
+ * `ct_ok` -- the CPU arm's predicate -- is about plain int8 codes, which a tail does not need. */
+int rad_gpu_tail_serves(RadCtx* c, int layer);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 

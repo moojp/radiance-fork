@@ -1247,12 +1247,17 @@ GtOut gt_dispatch(GtState& x) {
                        wcols[1]);
         t[4] = gt_t1(st_dev, RAD_I32, T);
         t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
-        gt_tab_shape(L, 2, L.gu_N1, n_embd, &wrows[2], &wcols[2]);
-        gt_tab_shape(L, 3, L.gu_N1, n_embd / 128, &wrows[3], &wcols[3]);
+        /* The odd class is the SAME projection: its table is the second half of the same pointer
+         * block and it declares the same form, so its dtype and its plane shape are record 0/1 --
+         * not 2/3, which are the down projection's (`gputail.h`, GtExpertSrc::pdt). Asking the
+         * down's record here put `w4nl64a8i8h`'s plane dtype on a trellis table, and the kernel
+         * refused the launch with RAD_E_DTYPE (measured: 0x107 against 0x41f10046). */
+        gt_tab_shape(L, 0, L.gu_N1, n_embd, &wrows[2], &wcols[2]);
+        gt_tab_shape(L, 1, L.gu_N1, n_embd / 128, &wrows[3], &wcols[3]);
         t[6] = gt_wtab((void*)(uintptr_t)(L.gu_tab + (uint64_t)cnt0 * 8),
-                       gt_tab_dt(L, 2, RAD_I8), cnt1, wrows[2], wcols[2]);
+                       gt_tab_dt(L, 0, RAD_I8), cnt1, wrows[2], wcols[2]);
         t[7] = gt_wtab((void*)(uintptr_t)(L.gus_tab + (uint64_t)cnt0 * 8),
-                       gt_tab_dt(L, 3, RAD_BF16), cnt1, wrows[3], wcols[3]);
+                       gt_tab_dt(L, 1, RAD_BF16), cnt1, wrows[3], wcols[3]);
         t[8] = gt_t2(egu, RAD_BF16, T, N);
         const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 9, s, x.rank, x.world, x.wgp);
         if (rc < 0) return gt_fail(rc, "the gate_up moe_gemm_q refused to launch");
@@ -1287,10 +1292,12 @@ GtOut gt_dispatch(GtState& x) {
         t[0] = gt_t2(qq, RAD_I8, T, wmax);
         t[1] = gt_t2(qs, RAD_F32, T, nqs);
         int64_t wrows[4], wcols[4];
-        gt_tab_shape(L, 0, n_embd, L.DK0, &wrows[0], &wcols[0]);
-        gt_tab_shape(L, 1, n_embd, L.DK0 / 128, &wrows[1], &wcols[1]);
-        t[2] = gt_wtab((void*)(uintptr_t)L.dn_tab, gt_tab_dt(L, 0, RAD_I8), cnt0, wrows[0], wcols[0]);
-        t[3] = gt_wtab((void*)(uintptr_t)L.dns_tab, gt_tab_dt(L, 1, RAD_BF16), cnt0, wrows[1],
+        /* The down projection's own record, 2/3 -- every one of its four tables. See the gate_up's
+         * block: the two projections are two records, and a table reads the one it came from. */
+        gt_tab_shape(L, 2, n_embd, L.DK0, &wrows[0], &wcols[0]);
+        gt_tab_shape(L, 3, n_embd, L.DK0 / 128, &wrows[1], &wcols[1]);
+        t[2] = gt_wtab((void*)(uintptr_t)L.dn_tab, gt_tab_dt(L, 2, RAD_I8), cnt0, wrows[0], wcols[0]);
+        t[3] = gt_wtab((void*)(uintptr_t)L.dns_tab, gt_tab_dt(L, 3, RAD_BF16), cnt0, wrows[1],
                        wcols[1]);
         t[4] = gt_t1(st_dev, RAD_I32, T);
         t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
@@ -1516,6 +1523,22 @@ int gt_kern(GtState& x, std::string_view op, const Geometry& g,
     k->key = key;
     k->r = std::move(r);
     k->scratch_bytes = k->r.scratch_bytes;
+    /* SIZE THE SCRATCH HERE, because nobody else will. `Registry::resolve` leaves the field at 0
+     * by design -- inside the builder the arena is sized at declare, from this same hook, and the
+     * selection path has no operands to pass (`core/plugin/select.cpp`). A row selected at runtime,
+     * which is every row this tail selects, therefore arrived with no scratch at all and the launch
+     * refused with RAD_E_SCRATCH over the run map's 28 bytes (measured, layer 0). The hook takes
+     * geometry alone, so it can be asked here exactly as rad_builder asks it at declare; and the
+     * geometry's M is the segment cap, so the size it gives is an upper bound on any pass's. */
+    if (k->scratch_bytes == 0 && k->r.row && k->r.row->info && k->r.row->info->scratch) {
+        RadArgs a{};
+        a.p = k->r.geom.params();
+        a.n_p = k->r.geom.n_params();
+        a.rank = x.rank;
+        a.world_size = x.world;
+        const int64_t s = k->r.row->info->scratch(&a);
+        if (s > 0) k->scratch_bytes = s;
+    }
     if (k->scratch_bytes > 0) {
         k->scratch = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(k->scratch_bytes, 256),
                                                        RAD_MEM_DEVICE);
@@ -1795,6 +1818,11 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
     }
     *slab_bytes = spend;
     return RAD_OK;
+}
+
+bool Ctx::gt_serves(int32_t layer) const {
+    if (!gt_ || layer < 0 || layer >= kCtMaxLayers) return false;
+    return gt_->layers[(size_t)layer].bound;
 }
 
 void Ctx::gt_open(const GtOpen& o) {
