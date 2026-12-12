@@ -15,9 +15,11 @@
  * above (tail-biting over a run). Row r's state is L bits of that stream from its own code; its
  * int8 value is bytesum((state * A + B) mod 2^32 & 0x3F3F3F3F) - 126.
  *
- * Those libraries decode with gfx11's mixed-sign dot (sudot4) and DPP row reductions. This one
- * uses only 32-bit integer arithmetic, plain loads and 32-lane xor shuffles, so it runs on gfx906,
- * gfx103x and every later family: a 32-lane group decodes a unit where it reads it, for each of up
+ * Those libraries decode with WMMA and DPP row reductions. This one uses one integer dot4 a
+ * (weight, row): the masked hash bytes against the activation byte replicated, which is
+ * (w + 126) * x, with -126 * x folded in once a row and 128-K block for all sixteen weight rows
+ * (v_dot4_i32_i8 on gfx906, v_dot4c on gfx908/gfx103x, v_dot4_i32_iu8 on gfx11/gfx12), plus
+ * plain loads and 32-lane xor shuffles. A 32-lane group decodes a unit where it reads it, for each of up
  * to four sorted rows of one expert that share it, and the eight groups of a workgroup take eight
  * 16-row weight tiles. The kernel is instantiated per (code bits, state bits), so every bit
  * position of the decode is a constant and the code words stay in registers. Each (row, 128-K block)
@@ -75,9 +77,24 @@ __device__ __forceinline__ uint32_t bits_at(const uint32_t (&d)[ND]) {
     return (uint32_t)(w >> s) & ((1u << N) - 1u);
 }
 
-__device__ __forceinline__ int mad_value(uint32_t st, uint32_t A, uint32_t Bc) {
-    const uint32_t h = (st * A + Bc) & 0x3F3F3F3Fu;
-    return (int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) + (h >> 24)) - 126;
+/* A state's four masked hash bytes: the weight is their sum less 126. */
+__device__ __forceinline__ uint32_t mad_hash(uint32_t st, uint32_t A, uint32_t Bc) {
+    return (st * A + Bc) & 0x3F3F3F3Fu;
+}
+
+/* c + the four hash bytes (0..63) . the four signed bytes of xr. With xr an activation byte
+ * replicated, that is c + (w + 126) * x exactly, so w * x is one dot4 and a correction of
+ * -126 * x shared by every weight row (Vega 20 has v_dot4_i32_i8, RDNA2 its v_dot4c form, gfx11
+ * and gfx12 the mixed-sign v_dot4_i32_iu8). */
+__device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(false, (int)h, true, (int)xr, c, false);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sdot4((int)h, (int)xr, c, false);
+#else
+    return c + (int)(h & 0xFFu) * (int8_t)xr + (int)((h >> 8) & 0xFFu) * (int8_t)(xr >> 8) +
+           (int)((h >> 16) & 0xFFu) * (int8_t)(xr >> 16) + (int)(h >> 24) * (int8_t)(xr >> 24);
+#endif
 }
 
 /* Tile row q's state of the lane's column C: L bits of the column's stream from its code
@@ -131,31 +148,33 @@ __device__ __forceinline__ RowEx row_expert(const MoeP& P, long i) {
     return { lo, t };
 }
 
-/* acc[r][Q] += the lane's four columns of tile row Q against row r's four activation bytes. */
+/* acc[r][Q] += the lane's four columns of tile row Q against row r's four activation bytes:
+ * four dot4s from the row's -126 * (x0 + x1 + x2 + x3), exact in int32. */
 template <uint32_t B, uint32_t L, uint32_t Q>
 __device__ __forceinline__ void row_dot(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
-                                        uint32_t A, uint32_t Bc, const int (&av)[kRows][4],
-                                        const float (&sa)[kRows], int r0, int r1,
-                                        float (&acc)[kRows][16]) {
-    const int v0 = mad_value(trellis_state<B, L, 0, Q>(own, up), A, Bc);
-    const int v1 = mad_value(trellis_state<B, L, 1, Q>(own, up), A, Bc);
-    const int v2 = mad_value(trellis_state<B, L, 2, Q>(own, up), A, Bc);
-    const int v3 = mad_value(trellis_state<B, L, 3, Q>(own, up), A, Bc);
+                                        uint32_t A, uint32_t Bc, const uint32_t (&xr)[kRows][4],
+                                        const int (&corr)[kRows], const float (&sa)[kRows],
+                                        int r0, int r1, float (&acc)[kRows][16]) {
+    const uint32_t h0 = mad_hash(trellis_state<B, L, 0, Q>(own, up), A, Bc);
+    const uint32_t h1 = mad_hash(trellis_state<B, L, 1, Q>(own, up), A, Bc);
+    const uint32_t h2 = mad_hash(trellis_state<B, L, 2, Q>(own, up), A, Bc);
+    const uint32_t h3 = mad_hash(trellis_state<B, L, 3, Q>(own, up), A, Bc);
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         if (r < r0 || r >= r1) continue;
-        const int d = v0 * av[r][0] + v1 * av[r][1] + v2 * av[r][2] + v3 * av[r][3];
+        const int d = dot4_acc(h3, xr[r][3],
+                      dot4_acc(h2, xr[r][2], dot4_acc(h1, xr[r][1], dot4_acc(h0, xr[r][0], corr[r]))));
         acc[r][Q] = __fadd_rn(acc[r][Q], __fmul_rn((float)d, sa[r]));
     }
 }
 
 template <uint32_t B, uint32_t L, uint32_t... Q>
 __device__ __forceinline__ void tile_dot(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
-                                         uint32_t A, uint32_t Bc, const int (&av)[kRows][4],
-                                         const float (&sa)[kRows], int r0, int r1,
-                                         float (&acc)[kRows][16],
+                                         uint32_t A, uint32_t Bc, const uint32_t (&xr)[kRows][4],
+                                         const int (&corr)[kRows], const float (&sa)[kRows],
+                                         int r0, int r1, float (&acc)[kRows][16],
                                          std::integer_sequence<uint32_t, Q...>) {
-    (row_dot<B, L, Q>(own, up, A, Bc, av, sa, r0, r1, acc), ...);
+    (row_dot<B, L, Q>(own, up, A, Bc, xr, corr, sa, r0, r1, acc), ...);
 }
 
 template <uint32_t B, uint32_t L>
@@ -243,24 +262,28 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
 
             /* Each row's four activation bytes of this block and its scale times the block's
              * factor. */
-            int av[kRows][4];
+            uint32_t xr[kRows][4];   /* each activation byte replicated into a word */
+            int corr[kRows];         /* -126 * the four bytes' sum */
             float sa[kRows];
             const float f_kb = cf[kb];
             const int kk = kb * 128 + lane * 4;
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-                av[r][0] = av[r][1] = av[r][2] = av[r][3] = 0;
+                xr[r][0] = xr[r][1] = xr[r][2] = xr[r][3] = 0u;
+                corr[r] = 0;
                 sa[r] = 0.0f;
                 if (r < r0 || r >= r1) continue;
                 const long t = tk[r];
                 const uint32_t aw = *(const uint32_t*)(P.a + t * P.a_ld + kk);
-                av[r][0] = (int)(int8_t)(aw & 0xFFu);
-                av[r][1] = (int)(int8_t)((aw >> 8) & 0xFFu);
-                av[r][2] = (int)(int8_t)((aw >> 16) & 0xFFu);
-                av[r][3] = (int)(int8_t)(aw >> 24);
+                xr[r][0] = (aw & 0xFFu) * 0x01010101u;
+                xr[r][1] = ((aw >> 8) & 0xFFu) * 0x01010101u;
+                xr[r][2] = ((aw >> 16) & 0xFFu) * 0x01010101u;
+                xr[r][3] = (aw >> 24) * 0x01010101u;
+                corr[r] = -126 * ((int)(int8_t)(aw & 0xFFu) + (int)(int8_t)((aw >> 8) & 0xFFu) +
+                                  (int)(int8_t)((aw >> 16) & 0xFFu) + (int)(int8_t)(aw >> 24));
                 sa[r] = __fmul_rn(P.as[t * P.as_ld + (kk >> P.a_shift)], f_kb);
             }
-            tile_dot<B, L>(own, up, A, Bc, av, sa, r0, r1, acc,
+            tile_dot<B, L>(own, up, A, Bc, xr, corr, sa, r0, r1, acc,
                            std::make_integer_sequence<uint32_t, 16>{});
         }
 
