@@ -103,7 +103,7 @@ struct MoveUnit;   /* core/place/planner.h */
  * opinion of the same encoding, which its own comment calls advisory for exactly this reason. A
  * projection needs a decode only when no row reads it. A mixed expert (one native, one decoded) is
  * CONVERT: GtLayer::decoded is one flag for the layer today, so the mirror decodes both. */
-enum GtSrc { GT_SRC_NATIVE = 0, GT_SRC_CONVERT = 1, GT_SRC_REFUSE = 2 };
+enum GtSrc { GT_SRC_NATIVE = 0, GT_SRC_CONVERT = 1, GT_SRC_REFUSE = 2, GT_SRC_RELAY = 3 };
 
 /* The layer's declared numbers, as GtGeom carries them (gputail.cpp), spelled out so the predicate
  * has no input that is not a number and has none that is optional. */
@@ -118,6 +118,14 @@ struct GtExpertGeom {
 struct GtExpertSrc {
     GtSrc       src = GT_SRC_REFUSE;
     bool        native_gu = false, native_dn = false;
+    /* A projection the row LAYS OUT at mirror time (GT_SRC_RELAY): the hook's form is what the card
+     * holds, so the slot is the hook's bytes and the launch's table carries the hook's dtype. */
+    bool        laid_gu = false, laid_dn = false;
+    /* The four parts' table dtypes and one entry's [rows, cols], as the row's hook described them:
+     * gu codes, gu scales, down codes, down scales. Zero where the part is the container's own. */
+    uint32_t    pdt[4] = { 0, 0, 0, 0 };
+    int64_t     psh[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    int64_t     pby[4] = { 0, 0, 0, 0 };   /* the hook's byte count for the part */
     const char* form_gu = nullptr;   /* the codec's form name, when the gate_up needs a decode */
     const char* form_dn = nullptr;   /* and the down's */
     std::string why;                 /* the refusal's sentence, or the decode's stated error */
@@ -299,7 +307,9 @@ struct GtParts {
  * `region[4]`/`off4[4]` may be null. Returns the slot's total. */
 inline int64_t gt_slot_of(const GtParts& st_a, const GtParts& st_b, const GtParts& dec_a,
                           const GtParts& dec_b, GtSrc src, int64_t region[4], int64_t off4[4]) {
-    const bool nat = src == GtSrc::GT_SRC_NATIVE;
+    /* A decoded slot is the only one in the logical int8 form; a native copy and a relay both hold
+     * the form the declarations state, which is what `*_st` counts. */
+    const bool nat = src != GtSrc::GT_SRC_CONVERT;
     auto part = [&](int k, const GtParts& st, const GtParts& dec) -> int64_t {
         if (!nat) { if (k == 0) return dec.gu; if (k == 1) return dec.gus; if (k == 2) return dec.dn; return dec.dns; }
         if (k == 0) return st.gu_st; if (k == 1) return st.gus_st; if (k == 2) return st.dn_st; return st.dns_st;
@@ -363,6 +373,14 @@ struct GtLayer {
      * dtype strings. */
     int64_t     parts = 2;
     std::string dtype_gu, dtype_dn;
+    /* A RELAY layer's four part forms (GtExpertSrc::pdt/psh): the dtype and one entry's
+     * [rows, cols] that the launch's weight-table tensors carry, because this layer's slab is the
+     * row's own arrangement of the bytes and not the container's (`dt4[k] == 0` means the part is
+     * the container's, and the launch states its dtype from the projection's geometry). */
+    uint32_t    dt4[4] = { 0, 0, 0, 0 };
+    int64_t     sh4[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    int64_t     pb4[4] = { 0, 0, 0, 0 };
+    bool        laid4[4] = { false, false, false, false };
 };
 
 /* What the tail is and what it has done. Every number here exists to answer one question the first
@@ -423,6 +441,7 @@ struct GtStats {
     /* The mirror's two sources (docs/GPU-TAIL.md, "the load line says which"): experts copied as
      * they are, and experts decoded into the row's form from the container. */
     uint64_t native_experts = 0;
+    uint64_t relay_experts = 0;     /* laid out by the row's own hook into its kernel's form */
     uint64_t conv_experts = 0;
     uint64_t conv_refused = 0;      /* candidates a form refused, by name, at load */
 };
