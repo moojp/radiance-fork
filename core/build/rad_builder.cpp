@@ -949,10 +949,20 @@ int Builder::op_declared(const char* op) const {
     if (!op || !reg_.schema(op)) return 0;
     /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
      * fused-op schema even though none of its device rows can run on this engine's card. Only
-     * report an op as declared when at least one row survives this registry's device filter. */
+     * report an op as declared when at least one row survives this registry's device filter.
+     *
+     * On a card that row must be a device row. The callers ask in order to choose between a
+     * fused op and its unfused chain, and libref's host row (always loaded) would otherwise
+     * answer yes for a card with no device kernel for the fusion (Vega 20's libv20 has no
+     * router_gemm_topk_scatter), putting the fused op on the host every step where the chain
+     * runs on the device. */
     if (reg_.code_device() >= 0) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
+        bool device = false;
+        for (const KernelRow* r : *rows)
+            device = device || (r && r->info && r->info->domain == RAD_DOMAIN_DEVICE);
+        if (!device) return 0;
     }
     return 1;
 }
