@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "rad_tail_tile.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -2785,6 +2786,19 @@ const RadBatch* Scheduler::step(int* status) {
     }
 
     int64_t budget = cfg_.max_tok;
+    /* THE MAILBOX'S TILE IS THE PREFILL TILE WHEN A TAIL SERVES. A routed layer's pass wider than
+     * the mailbox is not posted at all (arch/common/rad_block_moe_q.h), so its experts are staged
+     * -- read from the pool -- instead of computed on the tail card, and that read is the whole of
+     * a pair's prefill cost: measured on Qwen3.8-Next-Flash, a 138-token prompt read 111.9 GiB in
+     * 188,136 preads and opened in 18.4 s, against 0.18 GiB and 0.20 s once the pass was a tile.
+     * So the step's prefill budget is the tile while a tail is armed. A geometry whose own minimum
+     * is past the tile keeps that minimum (the engine is never handed a chunk that ends off a
+     * boundary); the tail then serves decode only, which is the one case where a wider prefill is
+     * still the right call. */
+    if (!cfg_.gpu_tail.empty()) {
+        const int64_t tile = std::max<int64_t>((int64_t)RAD_CPU_TAIL_MAX_ROWS, geo_.min_max_tok);
+        budget = std::min(budget, tile);
+    }
     bool preempted_here = false;
     /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, with the
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing

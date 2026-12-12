@@ -35,18 +35,30 @@
  */
 #pragma once
 #include <stdint.h>
+#include "rad_tail_tile.h"
 
 namespace rad {
 
 /* ---- the pass and the layer ------------------------------------------------------------------
  *
- * kCtMaxRows is 16 because M <= 16 is where the tail cards' routed GEMM stays on its stripe arm
- * (docs/GPU-TAIL.md: at M=18 the 6700 XT's gate_up goes from 24.5 us to 65.9 us), and because a
- * decode, verify or draft pass is at most 16 rows. kCtMaxSlots is rows * top_k. kCtMaxNe is the
+ * kCtMaxRows is 64, not 16: a mailbox tile has to reach the engine's smallest PREFILL tile, or
+ * every prefill pass is wider than the mailbox and its experts are staged (read) instead of
+ * computed -- which is where a resident pair's time went (ttft 18.4 s against 1.3 s). 64 is that
+ * floor: this model's chunk geometry needs 64 rows for a chunk to end on a linear-state boundary
+ * (attn_block 4). Decode is still 1..16 rows; a 64-row tile is the prefill's. The tile's M in the
+ * tail card's kernels stays kCtMaxKernM (16): M selects the row, the tensor's own count is what
+ * the kernel tiles. kCtMaxSlots is rows * top_k. kCtMaxNe is the
  * experts a rank's layer may present -- a row's launcher sizes its grid as one block an expert of
  * the table, so this is a launch-shape bound, not a memory one. */
-constexpr int kCtMaxRows  = 16;      /* tokens a pass */
-constexpr int kCtMaxSlots = 256;     /* rows * top_k */
+constexpr int kCtMaxRows  = 64;      /* tokens a mailbox tile (a prefill tile) */
+constexpr int kCtMaxSlots = 640;     /* rows * top_k */
+constexpr int kCtCpuRows  = 16;      /* the CPU ARM's own tile: its kernels hold the whole
+                                      * activation tile in LDS, kCtCpuRows * kCtFbEmbd bytes, so
+                                      * 16 is a shared-memory bound and 64 would not fit (160 KiB) */
+constexpr int kCtCpuSlots = 256;     /* the CPU arm's rows * top_k */
+constexpr int kCtMaxKernM = 16;      /* the row tile the tail card's routed kernels are selected
+                                      * at: M <= 16 is where their stripe arm wins (at M=18 the
+                                      * 6700 XT's gate_up goes 24.5 us -> 65.9 us) */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
 /* Jobs = slots, and that is a correctness bound, not slack. A job carries one expert's four host
  * addresses for the merge's on-card fallback, so an expert can be off the card only if it got a job.
@@ -54,7 +66,7 @@ constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
  * away for the tail's experts (docs/GPU-TAIL.md, "the memory trade") an expert the post cannot claim
  * has no fallback address at all -- so a pass that routes more experts than there are jobs could
  * no longer be declined safely. Flash-Next at 16 rows routes 160. */
-constexpr int kCtMaxJobs  = 256;     /* jobs a mailbox may carry, summed over every rung */
+constexpr int kCtMaxJobs  = 640;     /* jobs a mailbox may carry, summed over every rung */
 constexpr int kCtMaxEmbd  = 4096;    /* the widest hidden a mailbox may describe */
 constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
 constexpr int kCtMaxPools = 4;       /* host-pool ranges a mailbox may name */
@@ -98,9 +110,9 @@ constexpr int kCtFbFf   = 640;
 constexpr int kTailLdsBudget = 64 * 1024;   /* a block's LDS on every RDNA CU (gfx10xx-12xx) */
 
 constexpr int tail_fb_tile_lds(int merge_threads) {
-    return kCtMaxRows * kCtFbEmbd                                   /* s_a, aliased by s_v */
-         + kCtMaxRows * kCtFbFf                                     /* s_q */
-         + 4 * kCtMaxRows * (kCtFbEmbd / 128 + kCtFbFf / 128)       /* s_as + s_qs, f32 */
+    return kCtCpuRows * kCtFbEmbd                                   /* s_a, aliased by s_v */
+         + kCtCpuRows * kCtFbFf                                     /* s_q */
+         + 4 * kCtCpuRows * (kCtFbEmbd / 128 + kCtFbFf / 128)       /* s_as + s_qs, f32 */
          + (4 + 3 * (merge_threads / 32) * 8);                      /* the merge's s_ok/s_d2/.. */
 }
 constexpr bool tail_fb_tile_fits(int merge_threads) {
@@ -114,6 +126,9 @@ static_assert(tail_fb_tile_alias_ok(),
               "s_v would overrun the s_a region it is aliased over: kCtFbFf > kCtFbEmbd / 4");
 static_assert(kCtFbFf % 128 == 0 && kCtFbEmbd % 128 == 0,
               "the tile's scale blocks are whole 128-wide blocks by construction");
+static_assert(kCtMaxRows == RAD_CPU_TAIL_MAX_ROWS && kCtMaxSlots == RAD_CPU_TAIL_MAX_SLOTS,
+              "the arch posts against abi/rad_runtime.h's RAD_CPU_TAIL_MAX_*: they are the mailbox's "
+              "own tile, and a narrower arch test stages the pass instead of computing it");
 static_assert(kCtMaxSlots <= kCtMaxRows * kCtMaxNe, "a pass cannot present more slots than rows "
                                                     "x experts");
 static_assert(kCtFbEmbd <= kCtMaxEmbd && kCtFbFf <= kCtMaxFf,

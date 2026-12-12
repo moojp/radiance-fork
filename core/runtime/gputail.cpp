@@ -820,7 +820,7 @@ static GtProjForm gt_proj_form(const Program& P, Registry* reg, rad_weight hw, r
  * (not the architecture's -- moe_probe's note), and the classes are the layer's declared widths. */
 static Geometry gt_gu_geometry(const GtExpertGeom& g) {
     Geometry gg;
-    gg.set_i("M", kCtMaxRows);
+    gg.set_i("M", kCtMaxKernM);
     gg.set_i("N", g.parts * g.fc);
     gg.set_i("K", g.n_embd);
     gg.set_i("n_expert", g.n_reg);
@@ -837,7 +837,7 @@ static Geometry gt_gu_geometry(const GtExpertGeom& g) {
 
 static Geometry gt_dn_geometry(const GtExpertGeom& g) {
     Geometry gd;
-    gd.set_i("M", kCtMaxRows);
+    gd.set_i("M", kCtMaxKernM);
     gd.set_i("N", g.n_embd);
     gd.set_i("K", g.fc);
     gd.set_i("n_expert", g.n_reg);
@@ -1149,7 +1149,7 @@ GtOut gt_dispatch(GtState& x) {
         const Registry::RowFilter fdn = L.decoded ? gt_dest_filter(L.n_embd, L.wmax)
                                                   : gt_weight_filter(*x.prog, *L.dn_op);
         Geometry gg;
-        gg.set_i("M", kCtMaxRows);
+        gg.set_i("M", kCtMaxKernM);
         gg.set_i("N", L.gu_N0);
         gg.set_i("K", L.n_embd);
         gg.set_i("n_expert", ne_eff);
@@ -1164,7 +1164,7 @@ GtOut gt_dispatch(GtState& x) {
         if (gt_kern(x, "moe_gemm_q", gg, &fgu, &k_gu) < 0)
             return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the gate_up at the compact expert count");
         Geometry gd;
-        gd.set_i("M", kCtMaxRows);
+        gd.set_i("M", kCtMaxKernM);
         gd.set_i("N", L.n_embd);
         gd.set_i("K", L.DK0);
         gd.set_i("n_expert", ne_eff);
@@ -2530,7 +2530,7 @@ void Ctx::gt_open(const GtOpen& o) {
                 ? gt_dest_filter(g.n_embd, L.wmax)
                 : gt_weight_filter(*program_, *lp.dn);
             Geometry gg;
-            gg.set_i("M", kCtMaxRows);
+            gg.set_i("M", kCtMaxKernM);
             gg.set_i("N", L.gu_N0);
             gg.set_i("K", L.n_embd);
             gg.set_i("n_expert", L.n_reg);
@@ -2550,7 +2550,7 @@ void Ctx::gt_open(const GtOpen& o) {
                 return;
             }
             Geometry gd;
-            gd.set_i("M", kCtMaxRows);
+            gd.set_i("M", kCtMaxKernM);
             gd.set_i("N", L.n_embd);
             gd.set_i("K", L.DK0);
             gd.set_i("n_expert", L.n_reg);
@@ -2570,7 +2570,7 @@ void Ctx::gt_open(const GtOpen& o) {
                 return;
             }
             Geometry gq;
-            gq.set_i("M", kCtMaxRows);
+            gq.set_i("M", kCtMaxKernM);
             gq.set_i("n", L.wmax);
             gq.set_i("group", q_group);
             gq.set_s("dtype", "bf16");

@@ -68,6 +68,7 @@
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
+#include "rad_tail_tile.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -2619,10 +2620,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         static unsigned char seen[1024];
         static unsigned long long visits = 0, posted = 0, wide = 0;
         ++visits;
-        if (rows > 16) ++wide;
+        if (rows > RAD_CPU_TAIL_MAX_ROWS) ++wide;
         if (ct_posted) ++posted;
         if ((visits % 1024) == 0)
-            std::fprintf(stderr, "tail guard: %llu visits, %llu posted, %llu wide (rows > 16)\n",
+            std::fprintf(stderr, "tail guard: %llu visits, %llu posted, %llu wide (rows > tile)\n",
                          visits, posted, wide);
         const int li = (int)layer & 1023;
         if (!seen[li]) {
@@ -2633,7 +2634,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                          rad_cpu_tail_on(c_));
         }
     }
-    if ((ct_ok || gt_here) && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+    /* The tile is the post's, not a literal here: see RAD_CPU_TAIL_MAX_ROWS. The CPU arm still
+     * refuses more than its own LDS-sized tile, and it does so at its worker (core/runtime/
+     * cputail.hip), where a refusal is the card's fallback and never a truncation. */
+    if ((ct_ok || gt_here) && rows <= RAD_CPU_TAIL_MAX_ROWS && rows * k <= RAD_CPU_TAIL_MAX_SLOTS &&
+        !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;

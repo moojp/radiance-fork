@@ -292,9 +292,9 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     const int ash = ag == 256 ? 1 : 0, nb = n_embd / 128, nbk = fc / 128;
     int8_t* s_a = (int8_t*)lds;                                   /* [16][kCtFbEmbd] */
     float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
-    int8_t* s_q = (int8_t*)(lds + rad::kCtMaxRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
-    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
+    int8_t* s_q = (int8_t*)(lds + rad::kCtCpuRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
+    float*  s_as = (float*)(s_q + rad::kCtCpuRows * rad::kCtFbFf);     /* [16][20] */
+    float*  s_qs = s_as + rad::kCtCpuRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
     for (int r = 0; r < nr; ++r) {
         const int t = box->slot[jb.row0 + r] / top_k;
         const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
@@ -305,22 +305,22 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
     const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
     for (int o = tid; o < 2 * fc; o += nt) {
-        float acc[rad::kCtMaxRows];
+        float acc[rad::kCtCpuRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+        for (int r = 0; r < rad::kCtCpuRows; ++r) acc[r] = 0.f;
         for (int b = 0; b < nb; ++b) {
-            int id[rad::kCtMaxRows];
+            int id[rad::kCtCpuRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+            for (int r = 0; r < rad::kCtCpuRows; ++r) id[r] = 0;
             for (int c = 0; c < 8; ++c) {
                 const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
 #pragma unroll
-                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                for (int r = 0; r < rad::kCtCpuRows; ++r)
                     if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_a + r * rad::kCtFbEmbd + b * 128 + c * 16), w16);
             }
             const float ws = ct_bf(WS[(size_t)o * nb + b]);
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
+            for (int r = 0; r < rad::kCtCpuRows; ++r)
                 if (r < nr) acc[r] += (float)id[r] * (s_as[r * (rad::kCtFbEmbd / 128) + (b >> ash)] * ws);
         }
         const int col = (o / fc) * wmax + (o % fc);
@@ -353,22 +353,22 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
     const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
     for (int o = tid; o < n_embd; o += nt) {
-        float acc[rad::kCtMaxRows];
+        float acc[rad::kCtCpuRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+        for (int r = 0; r < rad::kCtCpuRows; ++r) acc[r] = 0.f;
         for (int b = 0; b < nbk; ++b) {
-            int id[rad::kCtMaxRows];
+            int id[rad::kCtCpuRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+            for (int r = 0; r < rad::kCtCpuRows; ++r) id[r] = 0;
             for (int c = 0; c < 8; ++c) {
                 const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
 #pragma unroll
-                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                for (int r = 0; r < rad::kCtCpuRows; ++r)
                     if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_q + r * rad::kCtFbFf + b * 128 + c * 16), w16);
             }
             const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
+            for (int r = 0; r < rad::kCtCpuRows; ++r)
                 if (r < nr) acc[r] += (float)id[r] * (s_qs[r * 3 + b] * ws);
         }
         for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
@@ -376,8 +376,8 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     __syncthreads();
 }
 
-constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + 3);
+constexpr int kFbLds = rad::kCtCpuRows * rad::kCtFbEmbd + rad::kCtCpuRows * rad::kCtFbFf +
+                       4 * rad::kCtCpuRows * (rad::kCtFbEmbd / 128 + 3);
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint32_t* gdone,
@@ -608,7 +608,7 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
                                   int wq0, int wq1, int wmax, rad::GtBox* gbox,
                                   const uint32_t* gdone, rad::CtStats* host_st, void* stream) {
-    if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
+    if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtCpuRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,

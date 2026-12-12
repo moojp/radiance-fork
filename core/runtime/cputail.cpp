@@ -471,7 +471,7 @@ void ct_worker(CtState& x, int id) {
             seq = load_seq();
             /* The layer's work. */
             x.n_jobs = std::clamp<int>((int)b->n_jobs, 0, kCtMaxJobs);
-            x.rows = std::clamp<int>((int)b->rows, 0, kCtMaxRows);
+            x.rows = std::clamp<int>((int)b->rows, 0, kCtCpuRows);
             x.top_k = b->top_k; x.layer = b->layer;
             x.n_embd = std::clamp<int>((int)b->n_embd, 0, kCtMaxEmbd);
             x.a_group = b->a_group == 256 ? 256 : 128;
