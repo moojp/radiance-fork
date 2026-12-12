@@ -71,7 +71,9 @@ a prefill chunk:
   each lane 4 rows by 8 columns (32 f32 accumulators). Both operands are staged in LDS per
   32-element K stage with a 20-dword stride, whose rows land on banks 20 apart -- distinct in their
   low five bits for the 8 rows a lane group reads -- so neither fetch replays. One lane does 256
-  MACs for 48 LDS dwords.
+  MACs for 48 LDS dwords. Where `M` would leave most of a 64-row tile empty (`M <= 32`, or
+  `M < 128` with `M mod 64` in 1..32), the tile is its top half: 32 x 64 on two waves, the same lane
+  layout, so no output changes by a bit (`tile_rows_for` in `r2d_tile64.h`).
 - the tile's arithmetic is the row's `impl` tune axis (below): the dot2 fold by default, the f32
   chain at `impl=1`.
 
@@ -125,14 +127,18 @@ below 2^-24): an absolute error under 2^-24 an operand, far below an output's bf
 Measured on a Radeon 610M (gfx1036, 2 CUs at 1.9 GHz; the only RDNA2 part this was run on), K = 1024
 to 3072, N = 1024 to 6144, GFLOP/s:
 
-| M | f32 chain (before) | dot2 tile |
+| M | f32 chain, 64-row tile (before) | dot2 tile, tile height by `tile_rows_for` |
 |---|---|---|
-| 20 | 58 | 109 (1.9x) |
-| 32 | 92 | 174 (1.9x) |
+| 20 | 58 | 165 (2.8x) |
+| 32 | 92 | 260 (2.8x) |
 | 64 | 180 | 318 (1.8x) |
-| 96 | 137 | 253 (1.8x) |
+| 96 | 137 | 262 (1.9x) |
 | 128 | 181 | 322 (1.8x) |
 | 512 | 182 | 325 (1.8x) |
+
+and end to end, Qwen3-Embedding-0.6B (bf16 checkpoint) over 39 inputs of 2 to 303 tokens: 1.99 to
+3.25 inputs a second one request at a time, 2.46 to 4.01 at 13 a request, with every embedding's
+cosine to an f32 Hugging Face reference above 0.9997 both before and after.
 `tests/r2d_tile_device_test.cpp` holds both arms to the contract above on the card.
 
 `r2d_attn_paged` is one wave a (query row, query head): the lanes split the head into

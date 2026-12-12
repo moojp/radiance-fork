@@ -188,8 +188,8 @@ struct StorePlain {
 
 /* ================================================================== the selectable tile
  *
- * `tile_kernel` is the tile above with a compile-time choice of arithmetic, which the bf16 GEMM
- * rows (gemm_nt's tiled arm and gemm_nt_bias) expose:
+ * `tile_kernel` is the tile above with two compile-time choices, which the bf16 GEMM rows
+ * (gemm_nt's tiled arm and gemm_nt_bias) expose:
  *
  *   IMPL, the arithmetic, which the rows' `impl` tune axis selects:
  *     kImplDot2 (0): each K stage is staged as f16 pairs and folded by v_dot2_f32_f16, two MACs an
@@ -208,7 +208,11 @@ struct StorePlain {
  *       an in-range stage pays two integer ops a staged dword and a ballot.
  *     kImplF32 (1): the f32 chain of tile64_mac -- libref's bytes, bit for bit.
  *
- *   TM, the tile's height: 64 rows (2 * TM threads, a wave a 32 x 32 quarter, as above). */
+ *   TM, the tile's height, 64 or 32 rows (2 * TM threads; the wave layout is unchanged, a wave
+ *     still owns a 32 x 32 quarter, so TM = 32 is the top half of the 64-row tile). Each output
+ *     is still one lane's chain in ascending k, so the height changes no bit of the result; it
+ *     only stops a short M from paying for 64 rows: the rows past M stage zeros and multiply them.
+ *     tile_rows_for() is the host's choice. */
 constexpr int kImplDot2 = 0;
 constexpr int kImplF32  = 1;
 
@@ -345,7 +349,7 @@ template <bool ALIGNED16, class Ep, int IMPL, int TM>
 __global__ __launch_bounds__(TM * 2) R2D_WAVES(2) void tile_kernel(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
     uint16_t* __restrict__ Y, int M, int N, int K, int a_ld, int b_ld, int y_ld, Ep ep) {
-    static_assert(TM == 64, "the tile is 64 rows");
+    static_assert(TM == 64 || TM == 32, "the tile is 64 or 32 rows");
     static_assert(IMPL == kImplDot2 || IMPL == kImplF32, "impl 0 (dot2) or 1 (f32 chain)");
     constexpr int kThreads = TM * 2;
     __shared__ __align__(16) uint32_t sA[TM][kTilePad];
@@ -436,18 +440,31 @@ __global__ __launch_bounds__(TM * 2) R2D_WAVES(2) void tile_kernel(
     }
 }
 
-/* Launch tile_kernel for impl: the grid, the block and the two compiled forms. */
+/* The tile height for M rows. 32 where the 64-row tile would leave more than half of its only
+ * tile, or of one of its two, empty (M <= 32, or M mod 64 in 1..32 below 128 rows); else 64,
+ * whose weight stage serves twice the rows. Measured on a 2-CU gfx1036 at N = 1024..4096,
+ * K = 1024..3072: the 32-row tile is ahead at M = 17..32, 80 and 96, behind at 40..64 and 128 up. */
+static inline int tile_rows_for(long long M) {
+    const long long r = M % 64;
+    return (M <= 32 || (M < 128 && r >= 1 && r <= 32)) ? 32 : 64;
+}
+
+/* Launch tile_kernel for (impl, M): the grid, the block and the four compiled forms. */
 template <bool ALIGNED16, class Ep>
 static inline void tile_launch(int impl, const uint16_t* A, const uint16_t* B, uint16_t* Y,
                                int M, int N, int K, int a_ld, int b_ld, int y_ld, Ep ep,
                                hipStream_t st) {
-    const dim3 grid((unsigned)((N + kTileTN - 1) / kTileTN), (unsigned)((M + kTileTM - 1) / kTileTM));
-    const dim3 block((unsigned)(kTileTM * 2));
+    const int tm = tile_rows_for(M);
+    const dim3 grid((unsigned)((N + kTileTN - 1) / kTileTN), (unsigned)((M + tm - 1) / tm));
+    const dim3 block((unsigned)(tm * 2));
 #define R2D_TILE_GO(IM, TMV)                                                                     \
     tile_kernel<ALIGNED16, Ep, IM, TMV><<<grid, block, 0, st>>>(A, B, Y, M, N, K, a_ld, b_ld,   \
                                                                  y_ld, ep)
-    if (impl == kImplF32) R2D_TILE_GO(kImplF32, kTileTM);
-    else                  R2D_TILE_GO(kImplDot2, kTileTM);
+    if (impl == kImplF32) {
+        if (tm == 32) R2D_TILE_GO(kImplF32, 32); else R2D_TILE_GO(kImplF32, 64);
+    } else {
+        if (tm == 32) R2D_TILE_GO(kImplDot2, 32); else R2D_TILE_GO(kImplDot2, 64);
+    }
 #undef R2D_TILE_GO
 }
 

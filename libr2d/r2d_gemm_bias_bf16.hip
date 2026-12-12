@@ -15,8 +15,9 @@
  * would leave in the same bytes. `res` may be `y`: the epilogue runs in the thread that owns the
  * element, after the whole product is in its registers, and each element is visited once.
  *
- * The GEMM is r2d_tile64.h's 64 x 64 tile (tile_launch), unaided by the decode arm: the tower is
- * only ever walked over a whole picture's patches, where M is in the hundreds or thousands. The K tail is staged as zeros, so K need not
+ * The GEMM is r2d_tile64.h's tile (tile_launch: 64 rows, or 32 where M would leave a 64-row tile
+ * mostly empty), unaided by the decode arm: the tower is only ever walked over a whole picture's
+ * patches, where M is in the hundreds or thousands. The K tail is staged as zeros, so K need not
  * be a multiple of the tile, and `bias` is bf16 or f32. The `impl` tune axis picks the product's
  * arithmetic, as on gemm_nt: 0, the default, the dot2 tile; 1, the f32 chain, libref's bytes. The
  * epilogue is the same in both.

@@ -10,9 +10,10 @@
  *     M = 1 this kernel moves b's bytes and nothing else.
  *
  *   tiled (M > 17): a 64 x 64 tile of the output, four waves (128 threads), each wave a 32 x 32
- *     quarter, 4 x 8 outputs a lane. Both operands are staged in LDS per 32-element K stage and
- *     the lane reuses its 4 activation dwords across 8 weight columns and its 8 weight dwords
- *     across 4 rows: 256 MACs for 48 LDS dwords. The `impl` tune axis
+ *     quarter, 4 x 8 outputs a lane -- or its top half, 32 x 64 on two waves, where M would leave
+ *     most of a 64-row tile empty (r2d_tile64.h, tile_rows_for). Both operands are staged in LDS
+ *     per 32-element K stage and the lane reuses its 4 activation dwords across 8 weight columns
+ *     and its 8 weight dwords across 4 rows: 256 MACs for 48 LDS dwords. The `impl` tune axis
  *     picks the arithmetic: 0, the default, folds f16 pairs with v_dot2_f32_f16; 1 is the f32
  *     chain below.
  *

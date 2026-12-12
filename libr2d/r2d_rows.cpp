@@ -315,9 +315,10 @@ static int r2d_impl_tune_valid(const RadParam* p, int n_p, const RadParam* c, in
 
 static const RadKernelInfo kKernels[] = {
     ROW_DEV("r2d_gemm_bf16", "gemm_nt", "gemm",
-            "RDNA2 wave32 bf16 GEMM: weight-row streaming decode arm (M<=16) and a 64x64 LDS "
-            "tile above it; the tile's impl axis: 0 = v_dot2_f32_f16 over exactly widened f16 "
-            "pairs, 1 = f32 MACs in ascending k",
+            "RDNA2 wave32 bf16 GEMM: weight-row streaming decode arm (M<=16) and an LDS tile "
+            "above it (64x64, or 32x64 where M would leave most of 64 rows empty); the tile's "
+            "impl axis: 0 = v_dot2_f32_f16 over exactly widened f16 pairs, 1 = f32 MACs in "
+            "ascending k",
             "dtype=bf16, any M, N, K",
             "bf16 a, b -> bf16 y; impl 1 and the decode arm's f32 chain are libref's arithmetic, "
             "impl 0 folds each k pair with one rounding (under 0.1% of outputs one bf16 step off)",
