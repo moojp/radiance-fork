@@ -55,18 +55,25 @@ static int dflash_conv_launch(const void* x, const void* delta, const void* base
                               int T, int H, int dpitch, int NG, int taps, int group,
                               int block_size, void* stream, bool chain)
 {
-  if (taps != 2 || group != 16) return -1;
+  if ((taps != 2 && taps != 4) || group != 16) return -1;
   if (H % (group * DFC_VEC) || NG != H / group) return -1;
   if (block_size < 1 || (block_size & (block_size - 1))) return -1;  // body masks: pow2 only
   if (T <= 0) return 0;
 
   const int vpr = H / DFC_VEC;
   dim3 grid((vpr + DFC_THREADS - 1) / DFC_THREADS, T), blk(DFC_THREADS);
-  hipLaunchKernelGGL((chain && T <= 64 ? r4dchain_dflash_conv<2, 16>
-                                         : gen_dflash_conv_kernel<2, 16>),
-                     grid, blk, 0, (hipStream_t)stream,
-                     (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
-                     (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+  const bool ch = chain && T <= 64;
+  if (taps == 4) {
+    hipLaunchKernelGGL((ch ? r4dchain_dflash_conv<4, 16> : gen_dflash_conv_kernel<4, 16>),
+                       grid, blk, 0, (hipStream_t)stream,
+                       (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                       (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+  } else {
+    hipLaunchKernelGGL((ch ? r4dchain_dflash_conv<2, 16> : gen_dflash_conv_kernel<2, 16>),
+                       grid, blk, 0, (hipStream_t)stream,
+                       (const gen_u16*)x, (const gen_u16*)delta, (const gen_u16*)base,
+                       (gen_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+  }
   return (int)hipGetLastError();
 }
 

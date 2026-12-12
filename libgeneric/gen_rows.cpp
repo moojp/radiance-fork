@@ -106,6 +106,9 @@ static const RadConstraint cQuantActI8[] = {
 static const RadConstraint cDflashConv[] = {
     C_EQ("taps", 2), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDflashConvT4[] = {
+    C_EQ("taps", 4), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cDflashSelect[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
@@ -649,6 +652,12 @@ ROW_DEV_NOTUNE("dflash_conv_t2_g16_bf16", "dflash_conv", "dflash",
     "taps 2, group_size 16, hidden_size divisible by 128, block_size power of two",
     "bf16 x / delta / base / out, fp32 accumulate",
     GEN_PRIO_ONLY, cDflashConv, gen_rad_dflash_conv, nullptr, nullptr, nullptr, gen_shape_dflash_conv, nullptr),
+
+ROW_DEV_NOTUNE("dflash_conv_t4_g16_bf16", "dflash_conv", "dflash",
+    "DFlash2 grouped dynamic depthwise conv: coefficient add, four taps and block-position mask",
+    "taps 4, group_size 16, hidden_size divisible by 128, block_size power of two",
+    "bf16 x / delta / base / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cDflashConvT4, gen_rad_dflash_conv, nullptr, nullptr, nullptr, gen_shape_dflash_conv, nullptr),
 
 ROW_DEV_NOTUNE("dflash_select_bf16", "dflash_select", "dflash",
     "DFlash2 candidate selector: low-rank edge scores and greedy walk, one workgroup a sequence",
@@ -2256,6 +2265,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_block_key_bf16",
         "quant_act_i8",
         "dflash_conv_t2_g16_bf16",
+        "dflash_conv_t4_g16_bf16",
         "dflash_select_bf16",
         "dflash_tree_bf16",
         "situ_mul_bf16",
