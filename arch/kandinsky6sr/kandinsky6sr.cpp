@@ -29,13 +29,16 @@
  * folded into the output linear, so a step ends x += W_s z + b_s.
  *
  * A latent side must be a multiple of 8 for NABLA's tiles, so pixel sides are multiples of 128.
- * A still is a one-frame clip of one tile. restoration.tile_side (512) bounds a tile's and a
- * frame's side and restoration.clip_frames (9) a window's frames; both size every buffer.
+ * A single frame, a picture's tile or a one-frame clip, is restored as a window of kStill copies
+ * of it: on a window of one latent frame the model blurs and speckles, as Kandinsky6SRPipeline
+ * does. restoration.tile_side (512) bounds a tile's and a frame's side and
+ * restoration.clip_frames (9) a window's frames; both, with kStill, size every buffer.
  */
 #include "kvae.h"
 
 #include <arch/rad_arch.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +51,7 @@ enum : int64_t {
     kHd = 64,
     kTile = 8,                         /* NABLA's tiles are 1 x kTile x kTile latents */
     kSteps = 4,                        /* the most PiFlow steps baked */
+    kStill = 5,                        /* the window a single frame is restored in */
 };
 /* Kandinsky6SRPipeline's default lq_noise_scale. */
 constexpr double kNoise = 0.7;
@@ -63,7 +67,8 @@ struct Block {
 struct Model {
     Names nm{""};
     int64_t D = 0, ff = 0, n_blk = 0, n_head = 0, nfe = 0;
-    int64_t side = 0, frames_cap = 0;  /* the largest tile or frame side, and the most window frames */
+    int64_t side = 0, frames_cap = 0;  /* the largest tile or frame side, and the most clip frames */
+    int64_t window_cap = 0;            /* the most window frames, frames_cap or kStill */
     int64_t px = 0, max_tok = 0, max_tiles = 0;
     double cdf = 0, pos_scale[3] = {};
     int64_t sta[3] = {};
@@ -233,7 +238,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.side < 128 || m.side % 128 || m.side > 4096 || m.frames_cap < 1 || (m.frames_cap - 1) % 4)
         return RAD_E_INVAL;
     m.px = m.side * m.side;
-    const Vol cap = KvaeEncoder::latent_volume(m.frames_cap, m.side, m.side);
+    m.window_cap = std::max<int64_t>(m.frames_cap, kStill);
+    const Vol cap = KvaeEncoder::latent_volume(m.window_cap, m.side, m.side);
     m.max_tok = cap.rows();
     m.max_tiles = m.max_tok / (kTile * kTile);
 
@@ -263,7 +269,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the encoder, then the noised latent */
     RAD_ARCH_TRY(m.grid.declare(b, nm.f("k6sr.grid")));
-    RAD_ARCH_TRY(m.enc.declare(b, nm, m.vae, m.frames_cap * m.px, &m.grid, kGrpEnc));
+    RAD_ARCH_TRY(m.enc.declare(b, nm, m.vae, m.window_cap * m.px, &m.grid, kGrpEnc));
     const int64_t C = m.vae.latent;
     m.op_randn = rw(b, RAD_OP(b, "randn_lanes", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", C), RAD_INT("stride", T),
                                                           RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
@@ -429,11 +435,11 @@ static int clip_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     case RAD_GEN_PASS_VENCODE: {
         if (!v->enc_pixels) return rad_step_fail(c, "kandinsky6sr: an encode pass without frames");
         m.lat = window(v->enc_frames, v->enc_height, v->enc_width);
-        if (!m.lat.rows() || v->enc_frames > m.frames_cap || v->enc_height > m.side || v->enc_width > m.side)
+        if (!m.lat.rows() || v->enc_frames > m.window_cap || v->enc_height > m.side || v->enc_width > m.side)
             return rad_step_fail(c, "kandinsky6sr: a window the encoder cannot take");
         m.frames = v->geom.frames;
         const Vol clip{v->enc_frames, v->enc_height, v->enc_width};
-        return m.enc.issue(c, praw2(v->enc_pixels, RAD_F32, clip.rows(), 3), true, clip);
+        return m.enc.issue(c, praw2(v->enc_pixels, RAD_F32, clip.rows(), 3), true, clip, false);
     }
     case RAD_GEN_PASS_VSTEP:
         if (!m.lat.rows() || v->geom.lat_frames != m.lat.t || v->geom.lat_h != m.lat.h || v->geom.lat_w != m.lat.w)
@@ -454,14 +460,15 @@ static int tile_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     const RadGenBatch* g = batch->gen_b;
     if (!g || g->dec_height != m.side || g->dec_width != m.side)
         return rad_step_fail(c, "kandinsky6sr: a tile of another side than declared");
-    m.lat = window(1, m.side, m.side);
+    m.lat = window(kStill, m.side, m.side);
     m.frames = 1;
     switch (batch->gen) {
     case RAD_GEN_PASS_COND:
-        return m.enc.issue(c, praw2(g->px, RAD_BF16, m.px, 3), false, {1, m.side, m.side});
+        return m.enc.issue(c, praw2(g->px, RAD_BF16, m.px, 3), false, {kStill, m.side, m.side}, true);
     case RAD_GEN_PASS_DENOISE:
         return denoise(c, m, g->seed);
     case RAD_GEN_PASS_DECODE:
+        /* The window's first frame. */
         RAD_ARCH_TRY(m.dec.issue(c, m.lat));
         return RAD_ISSUE_N(c, m.op_tile, m.px, brows(m.dec.rgb, m.px), brows(m.b_tile, m.px));
     }
@@ -479,10 +486,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 /* The window the driver stages (rad_arch_encode_geom): frames padded to 4n + 1 by repeating the
- * last, the latent grid and no text rows. */
+ * last, a single frame to kStill, the latent grid and no text rows. */
 static int64_t encode_geom(int32_t kind, const int64_t* in, int32_t* out, int64_t cap) {
     if (kind != RAD_GEN_PASS_VENCODE || !in) return RAD_E_UNSUPPORTED;
-    const int64_t frames = in[0], padded = frames < 1 ? 0 : 4 * ((frames + 2) / 4) + 1;
+    const int64_t frames = in[0], padded = frames < 1 ? 0 : std::max<int64_t>(kStill, 4 * ((frames + 2) / 4) + 1);
     const Vol v = window(padded, in[1], in[2]);
     if (!v.rows() || in[3] != 3) return RAD_E_SHAPE;
     if (!out) return 25;

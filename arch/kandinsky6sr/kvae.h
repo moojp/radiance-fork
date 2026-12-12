@@ -408,9 +408,10 @@ struct KvaeEncoder {
         return r.c2.issue(c, rows, geom, true);
     }
 
-    /* `pixels` is the clip as interleaved RGB rows: F32 0..255 (`bytes`) or BF16 in [-1, 1]. Writes
-     * the scaled latent to `latent`. */
-    int issue(RadCtx* c, RadOperand pixels, bool bytes, Vol clip) {
+    /* `pixels` is the clip as interleaved RGB rows: F32 0..255 (`bytes`) or BF16 in [-1, 1], or
+     * with `still` one BF16 frame that every frame of `clip` repeats. Writes the scaled latent to
+     * `latent`. */
+    int issue(RadCtx* c, RadOperand pixels, bool bytes, Vol clip, bool still) {
         const int64_t rows = clip.rows();
         if (clip.t < 1 || (clip.t - 1) % 4 || clip.h % 16 || clip.w % 16 || clip.h < 16 || clip.w < 16 || rows > cap)
             return rad_step_fail(c, "kandinsky6sr: the K-VAE encoder takes 4n + 1 frames of 16-aligned sides");
@@ -430,6 +431,9 @@ struct KvaeEncoder {
         if (grid->upload(c) < 0) return rad_step_fail(c, "kandinsky6sr: K-VAE volume upload failed");
         const auto px = brows(color, rows);
         if (bytes) RAD_ARCH_TRY(RAD_ISSUE_N(c, to_bf16_bytes, rows, pixels, px));
+        else if (still)
+            for (int64_t t = 0; t < clip.t; ++t)
+                RAD_ARCH_TRY(RAD_ISSUE_N(c, to_bf16, clip.plane(), pixels, bcol_at(color, t * clip.plane(), 3, 0, 3, clip.plane())));
         else RAD_ARCH_TRY(RAD_ISSUE_N(c, to_bf16, rows, pixels, px));
         RAD_ARCH_TRY(RAD_ISSUE_N(c, shift, rows, px, px));
         RAD_ARCH_TRY(RAD_ISSUE_N(c, squeeze, rows, px, px));

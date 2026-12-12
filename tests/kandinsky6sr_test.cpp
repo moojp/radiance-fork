@@ -121,8 +121,9 @@ TEST(kandinsky6sr_window_geometry) {
     CHECK_EQ(g[24], 3);
     const int64_t still[] = {1, 128, 128, 3};
     REQUIRE_EQ(k6sr::encode_geom(RAD_GEN_PASS_VENCODE, still, g, 25), int64_t(25));
-    CHECK_EQ(g[23], 1);
-    CHECK_EQ(g[24], 1);
+    CHECK_EQ(g[0], 1);
+    CHECK_EQ(g[23], 5);
+    CHECK_EQ(g[24], 2);
     /* NABLA's 8 x 8 latent tiles need pixel sides of 128. */
     const int64_t odd[] = {5, 128, 144, 3};
     CHECK(k6sr::encode_geom(RAD_GEN_PASS_VENCODE, odd, nullptr, 0) < 0);
