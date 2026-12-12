@@ -5,7 +5,7 @@
  * card (gfx1031, RX 6700 XT) computes a mailbox's routed experts with libr2d's `moe_gemm_q`
  * (row `r2d_moe_gemm_q_i8`), a gated quantiser, and `moe_gemm_q` again. In the live engine that
  * chain measured 95 us for the gate_up, 98 us for the quantiser and 173 us for the down
- * (docs/GPU-TAIL.md, `RADIANCE_GPU_TAIL_SPLIT=1`), against 17.3 / - / 8.2 us for the *dense*
+ * (`RADIANCE_GPU_TAIL_SPLIT=1`), against 17.3 / - / 8.2 us for the *dense*
  * `gemm_nt_q` at the same N, K and one row -- a 4x and a 15x gap that was read as "the routed row is
  * slow".
  *
@@ -94,10 +94,9 @@ constexpr int64_t kGusOff = kGuOff + kUpCodes;
 constexpr int64_t kDnOff = kGusOff + kUpScaleBytes;
 constexpr int64_t kDnsOff = kDnOff + kDownCodes;
 
-/* The library's own segment height: `avg = ceil(T / n_expert)` rounded up to a power of two, at
- * most 16 (libr2d/r2d_moe_i8.hip, "The segment height"). Recomputed so the report can say which arm
- * a case takes and how many blocks its runs cost -- MT is what turns 8 padded rows into two reads
- * of an expert's plane. */
+/* The row's own segment height: `avg = ceil(T / n_expert)` rounded up to a power of two, at most
+ * 16. Recomputed so a case's arm and the number of blocks its runs cost can be stated -- MT is what
+ * turns 8 padded rows into two reads of an expert's plane. */
 int seg_mt(int64_t T, int64_t ne) {
     int64_t avg = (T + ne - 1) / ne;
     if (avg < 1) avg = 1;

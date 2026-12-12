@@ -16,7 +16,7 @@
  *    middle.
  *
  * 2. `a_order` is "sorted" for BOTH projections. libr2d's row refuses "token" outright
- *    (r2d_moe_i8.hip: `else if (!strcmp(ord, "token")) return R2D_NO(RAD_E_UNSUPPORTED)`) -- it has
+ *    (libr2d/r2d_moe_gemm.hip: `else if (!strcmp(ord, "token")) return R2D_NO(RAD_E_UNSUPPORTED)`) -- it has
  *    no activation gather -- while the engine declares gate_up as "token", so libr2d never serves
  *    the rank's own gate_up. The tail therefore gathers its activation rows into (token, slot) order
  *    itself, on the host, into card-1 VRAM (one copy of n_rows rows rather than 32 blocks' worth of
@@ -1075,7 +1075,7 @@ GtOut gt_dispatch(GtState& x) {
     /* ---- the compact expert space -----------------------------------------------------------
      *
      * The row's launcher sizes its grid as (N / kSlots) x (ceil(T/mt) + n_expert)
-     * (libr2d/r2d_moe_i8.hip, "The segment height" and `const dim3 grid`), so a layer's launch
+     * (libr2d/r2d_moe_gemm.hip, `const dim3 grid`), so a layer's launch
      * carries ONE BLOCK PER EXPERT of the table whatever the runs hold, and every block scans that
      * whole table (moe_tile_of: "every block pays the scan over the experts"). A 256-expert table
      * with three live runs therefore launches 264 x 16 blocks to do three rows of work: measured at
@@ -1108,14 +1108,13 @@ GtOut gt_dispatch(GtState& x) {
      * bound the number of kernel selections a layer shape costs (one per distinct count, host work
      * under the registry's mutex) -- and the rounding was cheap when only the tables scaled with it.
      * They do not: the grouped GEMM's segment height is `ceil(T / n_expert)` rounded to a power of
-     * two (libr2d/r2d_moe_i8.hip, "The segment height"), so an inflated count HALVES the rows a block
+     * two (at most 16), so an inflated count HALVES the rows a block
      * serves and the same expert's plane is read once per segment. Measured on this rig at six live
      * experts and sixteen padded rows: a compact space of six takes 73 us a chain, the same six
      * experts in a table of thirty-two take 219. The selections the rounding saved are host
      * microseconds on a cache miss (L.ck below remembers every count it has resolved); the reads it
-     * costs are the pass. RADIANCE_GPU_TAIL_TEST_NE pads it deliberately, which is the experiment. */
+     * costs are the pass. */
     int64_t ne_eff = nl > 0 ? nl : 1;
-    if (x.ne_test > ne_eff) ne_eff = std::min<int64_t>(x.ne_test, (int64_t)kCtMaxNe);
     if (ne_eff < nl || ne_eff > (int64_t)kCtMaxNe)
         return gt_fail(RAD_E_SHAPE, "the compact expert space is too wide");
     for (int64_t k = nl; k < ne_eff; ++k) coff[k] = (int32_t)ng;
@@ -1240,7 +1239,7 @@ GtOut gt_dispatch(GtState& x) {
         sst[i] = slot;
     }
     /* The pad rows are dead: moe_i8_seg_kernel stages a row whose sorted entry is -1 as zeros and
-     * never reads its activation (r2d_moe_i8.hip, `s_tok` and the group loop's `t >= 0`), so they are
+     * never reads its activation (libr2d/r2d_moe_gemm.hip, `s_tok` and the group loop's `t >= 0`), so they are
      * written here as -1 and no activation is written for them at all -- the codes region of the
      * pack ends at `ng` rows and what follows it is the scales' own first row. */
     for (int64_t i = ng; i < T; ++i) sst[i] = -1;
@@ -2083,7 +2082,6 @@ void Ctx::gt_open(const GtOpen& o) {
         x->split = splitv == 1;      /* the stage table: one rad_stream_sync a stage */
         x->hostm = splitv >= 1;      /* the host half: no syncs of its own, so 2 is the honest run */
     }
-    x->ne_test = std::clamp(env_int("RADIANCE_GPU_TAIL_TEST_NE", 0), 0, kCtMaxNe);
     x->live_of.assign(kCtMaxLayers, {});
     x->live_ne.assign(kCtMaxLayers, -1);
     x->live_geom.assign(kCtMaxLayers, -1);
@@ -3556,7 +3554,6 @@ void gt_check_report(int rank, GtState& x) {
         RAD_ERR("rank %d: gpu tail: the tail's rows do not match the rank card's: rel L2 %.3e, max "
                 "abs %.3e over %llu rows, and the limit is %.3e", rank, rel, (double)c.max_abs,
                 (unsigned long long)c.rows, lim);
-        if (env_int("RADIANCE_GPU_TAIL_CHECK_FATAL", 0) != 0) std::abort();
     } else {
         RAD_INFO("rank %d: gpu tail: CHECK passed: rel L2 %.3e, max abs %.3e over %llu tail rows "
                  "(limit %.3e)", rank, rel, (double)c.max_abs, (unsigned long long)c.rows, lim);

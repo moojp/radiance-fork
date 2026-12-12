@@ -31,16 +31,7 @@
 #   tools/gt_tail_bench.sh --selftest                          prove the grader refuses a mechanism
 #                                                              that never engaged; starts nothing
 #
-# WHY THIS SCRIPT AND NOT tools/gt_matrix.sh
-# ------------------------------------------
-# gt_matrix.sh is the four-arm matrix of the ENV surface, and on this surface its central assumption
-# is dead: it switches an arm with `env -u ... RADIANCE_GPU_TAIL=0`, and it hard-codes the model
-# blocks (and their two container paths) that it assembles a run file from. Here an arm is a YAML
-# difference -- the same entry with the gpu-tail keys and without them -- and the model block is the
-# operator's, not the script's. Adapting it would have meant replacing both of those, i.e. rewriting
-# the two halves that decide what a row is, and keeping 600 lines of table writer around the result.
-#
-# What it keeps, because it was right (and is what a row is graded on):
+# What a row is graded on:
 #   * readiness is /health == 200 plus the model named by /v1/models, never a sleep -- and on top of
 #     that /health?model=<id>, which is the only readiness signal that means "this model is Open"
 #     in a file that names more than one model (core/server/front.cpp, Front::health);
@@ -85,7 +76,7 @@
 #
 # `gpu-tail-check` is the one value the harness always writes: `off`. With it on, the rank card also
 # computes the tail's rows and the merge compares them, which doubles the work the row measures --
-# it is the validation pass (docs/GPU-TAIL-BENCH.md S5), not a measurement. If the fleet asks for
+# it is the validation pass, not a measurement. If the fleet asks for
 # `on`, the fact is printed and the row runs with it off.
 #
 # A NOTE ON THE CPU ARM
@@ -113,10 +104,9 @@
 #   GT_REQUEST_TIMEOUT GT_VRAM_SLACK_MIB GT_RAM_SLACK_MIB GT_TAIL_DEV GT_TAIL_BUDGET_MIB
 #   GT_TAIL_RESERVE_MIB GT_TAIL_MAX GT_TAIL_PROFILE
 #
-# The idiom is the repository's own (tools/gt_matrix.sh, scripts/serve-common.sh): POSIX sh, curl,
-# jq, one server at a time, the method in the header where the number is read, and the settings that
-# decide a number printed with it. Sources: docs/GPU-TAIL-BENCH.md (the rig and the protocol) and
-# docs/GPU-TAIL-BENCH-YAML.md (this surface).
+# The idiom is the repository's own (scripts/serve-common.sh): POSIX sh, curl, jq, one server at a
+# time, the method in the header where the number is read, and the settings that decide a number
+# printed with it.
 set -eu
 set -f      # no globbing: word lists below rely on splitting alone
 # printf/sort/awk are compared and printed as numbers: a locale with a comma decimal separator makes

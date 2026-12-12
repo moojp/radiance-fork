@@ -257,7 +257,7 @@ inline int gt_pad_rows(int n, int top_k) {
  * hold -- and every region starts on a sixteen-byte boundary because both ends of the one copy this
  * exists for want it: aql_blit_copy takes its vector path only when both addresses and the byte
  * count are multiples of 16 (core/device/aql_blit.hip, `aligned16`), and moe_gemm_q takes its own
- * only when the activation's base is (libr2d/r2d_moe_i8.hip, `aligned16`).
+ * only when the activation's base is (libr2d/r2d_moe_gemm.hip, `aligned16`).
  *
  * FOUR COPIES BECAME ONE. A rad_memcpy_async on this card is a launch on the stream and a round trip
  * over the link: one more copy of these sizes measured ~6-9 us in isolation (12 a copy on HIP's blit
@@ -476,9 +476,6 @@ struct GtState {
                                       * sync at every stage mark, so its host figures are read for
                                       * SHAPE; 2 keeps the host marks and drops the stage table,
                                       * and its figures are the pass as the token pays it */
-    int      ne_test = 0;            /* RADIANCE_GPU_TAIL_TEST_NE: pad the compact expert space to
-                                      * this many entries (diagnostics: the row's launcher sizes its
-                                      * grid as ceil(T/mt) + n_expert, so this measures that term) */
     /* The compact expert space, per layer, cached: the live experts in packed order and the padded
      * count the resident kernel was resolved at. The tables are rewritten only when it changes. */
     std::vector<std::vector<int32_t>> live_of;      /* [kCtMaxLayers] */
