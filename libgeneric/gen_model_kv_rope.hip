@@ -402,7 +402,7 @@ __device__ __forceinline__ void kv_row_i8_store(const uint16_t* __restrict__ k,
         *(uint16_t*)(rope + 2u * i) = kv_row_i8_col(k, v, t, g, g.L + i);
 }
 
-__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+__device__ __forceinline__ void kv_store_i8_row_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
     uint32_t n_blocks, KvRowI8 g) {
@@ -412,6 +412,20 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
     const size_t row = ((size_t)((uint32_t)s / block_size) * block_size +
                         (uint32_t)s % block_size) * g.row_bytes;
     kv_row_i8_store(k, v, t, g, kv + row);
+}
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    kv_store_i8_row_body(k, v, slot, kv, block_size, n_blocks, g);
+}
+__global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_i8_row(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    gen_chain_wait();
+    kv_store_i8_row_body(k, v, slot, kv, block_size, n_blocks, g);
+    gen_chain_done();
 }
 
 __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
@@ -803,11 +817,13 @@ static int kv_store_i8_row_emit(const RadArgs* a, RadStream stream) {
     KvRowI8 o{};
     const int grc = kv_row_i8_geom(a, g, &o);
     if (grc != RAD_OK) return grc;
-    return GEN_EMIT(stream, kv_store_i8_row_kernel, dim3((uint32_t)g.T),
-                    dim3(kv_row_i8_threads()), 0, (const uint16_t*)gen_addr(g.k),
-                    (const uint16_t*)gen_addr(g.v), (const int32_t*)gen_addr(g.sm),
-                    (uint8_t*)gen_addr(g.kv), (uint32_t)g.block_size, (uint32_t)g.n_blocks,
-                    o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+    return GEN_EMIT(stream, (chain ? r4dchain_kv_store_i8_row : kv_store_i8_row_kernel),
+                    dim3((uint32_t)g.T), dim3(kv_row_i8_threads()), 0,
+                    (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
+                    (const int32_t*)gen_addr(g.sm), (uint8_t*)gen_addr(g.kv),
+                    (uint32_t)g.block_size, (uint32_t)g.n_blocks, o) == RAD_OK ? RAD_OK
+                                                                               : RAD_E_DEVICE;
 }
 
 /* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes, or -- X-07 --
