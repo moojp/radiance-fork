@@ -1498,13 +1498,24 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
     const Resolved& r     = o.bands[(size_t)band].dom[dom];
     const char*     key   = o.ranged_key.empty() ? "n" : o.ranged_key.c_str();
 
-    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. */
+    /* Allocating is fine here: the step is already lost, and the diagnostic must be complete. The
+     * operands as issued say which one a dtype or shape refusal is about. */
+    std::string opds;
+    for (int i = 0; i < ip.args.n_t; ++i) {
+        const RadTensor& t = ip.args.t[i];
+        opds += i ? " " : "";
+        opds += rad_dtype_name(t.dtype);
+        opds += '[';
+        for (uint32_t d = 0; d < t.rank && d < RAD_MAX_RANK; ++d)
+            opds += (d ? "," : "") + std::to_string(t.shape[d]);
+        opds += ']';
+    }
     step_fail_ = fmt("kernel %s (%s, %s, %s domain) refused op '%s' at %s=%lld "
-                     "[band %s<=%lld] geometry {%s}: %s",
+                     "[band %s<=%lld] geometry {%s} operands {%s}: %s",
                      kname, pname, r.choice.empty() ? "no tunables" : r.choice.c_str(),
                      dom == RAD_DOMAIN_HOST ? "host" : "device",
                      o.op.c_str(), key, (long long)n, key,
-                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(),
+                     (long long)o.bands[(size_t)band].hi, r.geom.str().c_str(), opds.c_str(),
                      rad_strerror(status));
 
     /* A kernel refusing at issue is a selection bug, not a runtime condition: the step fails
