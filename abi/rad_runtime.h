@@ -52,6 +52,11 @@ typedef struct RadKVStream {
     int64_t  slots;
     /* The whole mirror's bytes, every layer. */
     int64_t  host_bytes;
+    /* Covered-mode decode (docs/KV-STREAMING.md §3.10): 1 when this step's selection can name
+     * only blocks whose bytes sit at their identity slot -- every table id below `slots`, with
+     * the ring's identity intact since the last hand-off that restamped it -- so the resolve
+     * may be skipped and `sel`'s block ids are already the slots the attention reads. */
+    int64_t  covered;
 } RadKVStream;
 
 typedef struct RadKVGroupBatch {

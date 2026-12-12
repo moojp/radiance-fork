@@ -822,7 +822,8 @@ inline void AttnGatedQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
     }
     RAD_ISSUE(c, op_kv_stream,
               brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
-              praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
+              praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+              staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
     if (staged) store_stage_identity(c, slot, T);
 }
 
@@ -851,6 +852,23 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     vp.step(c, w.h, w.v, T);
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+    /* store_kv() runs no attention, so on a staged pass (depth == 1) it must NOT copy the
+     * layer's full prior history from host RAM into the stage buffer or touch VRAM at all: write
+     * the new chunk directly into the host mirror only. In-ring covered passes (depth == 0) still
+     * go through store_cache() so both host mirror and ring slots stay populated at identity. */
+    if (kvb && kvb->stream && rad_kv_stage_layer(c, kv, kvb, -1) != 0) {
+        const KVStreamLayer L = kv_stream_layer(c, kv, layer, kvb);
+        if (!op_kv_stream || !L.host || L.blocks <= 0) {
+            rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
+                             "kv_store_streamed row to write its host mirror with");
+            return;
+        }
+        RAD_ISSUE(c, op_kv_stream,
+                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+                  praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                  RAD_NONE);
+        return;
+    }
     store_cache(c, kvb, slot, T);
 }
 
@@ -984,7 +1002,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     RAD_W(w_q_norm), RAD_W(w_k_norm),
                     brows(w.q, T), brows(w.k, T), RAD_NONE,
                     brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
-                    praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
+                    praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
         if (staged) store_stage_identity(c, slot, T);
     } else if (fused_kv) {
         RAD_ISSUE_N(c, op_fused_kv, T,
@@ -1056,6 +1075,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const KVStreamLayer res_l = op_resolve ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
     auto resolve_sel = [&](int64_t off, int64_t rows) {
         if (by_table) return;                   /* never a streamed group (qsa_use) */
+        if (st && st->covered) return;          /* covered decode: the ids ARE the slots */
         if (kv_stage_layer(c, kv, kvb, layer)) return;
         if (!res_l.host || res_l.blocks <= 0 || res_l.slots <= 0 || rows <= 0) return;
         kv_resolve_issue(c, op_resolve, res_l, brow_slice(qsa_sel, off, rows, qsa_topk + 1),

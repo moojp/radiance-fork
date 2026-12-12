@@ -146,6 +146,11 @@ public:
             const char* name = f[i].name;
             while (*name == '-') ++name;
             flags_[name] = &f[i];
+            if (f[i].alias) {
+                const char* al = f[i].alias;
+                while (*al == '-') ++al;
+                flags_[al] = &f[i];
+            }
         }
     }
 

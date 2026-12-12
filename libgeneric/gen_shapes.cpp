@@ -775,7 +775,7 @@ extern "C" int gen_shape_kv_store_streamed(const RadParam* p, int n_p, int opera
     const int64_t row = kvh * bs * 2 * hd * (KV == kBF16 ? 2 : 1);
     GEN_RET(opd(kBF16, M, kvh, hd), opd(kBF16, M, kvh, hd),
             opd_idx(M, 0, bs, -1, RAD_OPD_F_IDX_UNIQUE), opd(KV, 1, kvh, bs, 2 * hd),
-            opd_idx(1, 0, 1, 0), opd(kU8, 1, row));
+            opd_idx(1, 0, 1, 0), opd(kU8, 1, row), opd_idx(1, 0, 1, 0));
 }
 
 extern "C" int gen_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

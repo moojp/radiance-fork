@@ -2423,6 +2423,10 @@ StreamGeom require_resolve_geom(const RadBuilder& b) {
     return g;
 }
 
+/* The full-attention layers of qwen4exp_meta (interval 4: layers 3, 7, ...), which bind the
+ * streamed group. */
+int64_t q4_full_layers(const RadModelMeta& m) { return m.n_layers / 4; }
+
 /* The `slots` the plugin declared for `kv_resolve`: the ceiling a ring may not pass. */
 int64_t resolve_slots(const RadBuilder& b) {
     int64_t slots = 0;
@@ -2448,7 +2452,10 @@ TEST(the_declared_slot_ceiling_covers_a_ring_raised_to_one_decode_step) {
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
     const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
     const int64_t slots = resolve_slots(b);
-    CHECK_EQ(slots, c.max_seqs * (1 + c.max_spec) * pitch);
+    /* Raised past the step bound to the free ring: the one-layer stage's depth, `blocks` over the
+     * full layers (Geom::kv_stream_layers), which the engine may carve for no VRAM. */
+    const int64_t step = c.max_seqs * (1 + c.max_spec) * pitch;
+    CHECK_EQ(slots, std::max(step, blocks / q4_full_layers(meta)));
     CHECK(slots > c.kv_resident_blocks / 4);  /* the raised depth, not the flag's */
     CHECK(slots < blocks);
 
@@ -2482,7 +2489,8 @@ TEST(the_declared_id_space_is_the_host_token_budget) {
     resolve_geom(b, &got, &gb, &gp);
     CHECK_EQ(got, (300000 + 1 + bs - 1) / bs);
     CHECK_EQ(gb, bbytes);
-    CHECK_EQ(resolve_slots(b), std::min(got, c.max_seqs * (1 + c.max_spec) * gp));
+    CHECK_EQ(resolve_slots(b), std::min(got, std::max(c.max_seqs * (1 + c.max_spec) * gp,
+                                                      got / q4_full_layers(meta))));
 
     /* At or above the context the budget is the context. */
     c.kv_host_tokens = c.max_seqs * c.max_ctx;

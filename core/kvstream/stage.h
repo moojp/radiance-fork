@@ -89,14 +89,17 @@ void kvstream_runs(const std::vector<const std::vector<int32_t>*>& tables, int64
 /* Into `*runs`, by group index, every group's ranges for the step `b` about to run (empty for a
  * group that does not stream): from the tables of `seqs`, the step's sequences, when its trunk
  * pass stages; otherwise [0, held_top_blocks) of `kv` (rank 0's manager, which hands out the
- * ids). The vectors are refilled in place. */
+ * ids). When `copy_runs` and `seq_ctx` are non-null, `*copy_runs` receives the subset of `runs`
+ * already present in the host mirror before this step (excluding newly appended blocks). */
 void kvstream_step_runs(const KVManager& kv, const RadBatch* b, const std::vector<uint64_t>* seqs,
-                        std::vector<std::vector<KVStageRun>>* runs);
+                        std::vector<std::vector<KVStageRun>>* runs,
+                        const std::vector<int32_t>* seq_ctx = nullptr,
+                        std::vector<std::vector<KVStageRun>>* copy_runs = nullptr);
 
 /* Install `runs` (kvstream_step_runs) as the step's stage ranges of every streamed group of `c`.
- * Called for every rank from Engine::prepare_release, with the ranks parked and the step's blocks
- * ensured. */
-void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& runs);
+ * When `copy_runs` is non-null, also installs the pre-step mirror copy ranges (`has_copy_runs`). */
+void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& runs,
+                         const std::vector<std::vector<KVStageRun>>* copy_runs = nullptr);
 
 /* The driver, also re-run by a recorded pass (Ctx::tape_kv_stage). `after` is the call after the
  * layer's attention (rad_kv_stage_next) rather than before its store. */

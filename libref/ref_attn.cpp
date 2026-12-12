@@ -1177,6 +1177,8 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (!have(a, 6)) return RAD_E_INVAL;
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
     const RadTensor *res = &a->t[4], *host = &a->t[5];
+    const RadTensor* sb = have(a, 7) ? &a->t[6] : nullptr;
+    if (sb && !sb->data) sb = nullptr;
 
     const int64_t head_dim   = p_int(a, "head_dim", k->rank >= 3 ? k->shape[k->rank - 1] : 0);
     const int64_t block_size = p_int(a, "block_size", 0);
@@ -1221,6 +1223,8 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (kv->stride[0] * rad_dtype_bytes(kv->dtype, 1) != row) return RAD_E_STRIDE;
     if (slots <= 0 || blocks <= 0) return RAD_E_SHAPE;
     if (numel(res) < blocks || res->stride[0] != 1) return RAD_E_SHAPE;
+    if (sb && (sb->dtype != RAD_I32 || sb->stride[0] != 1 || numel(sb) < slots))
+        return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
     if (M <= 0 || numel(k) < M * kv_heads * head_dim || numel(v) < M * kv_heads * head_dim)
@@ -1230,13 +1234,28 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     const HeadStrides vst = head_strides(v, kv_heads, head_dim);
     /* Everything that can refuse is checked before the first write: a half-written mirror would
      * make later copies plausible and wrong. */
-    const int32_t* const R = (int32_t*)res->data;
+    int32_t* const R = (int32_t*)res->data;
+    int32_t* const SB = sb ? (int32_t*)sb->data : nullptr;
     for (int64_t t = 0; t < M; ++t) {
         const int64_t s = ld_int(sm->dtype, sm->data, offlin(sm, t));
         if (s < 0) continue;                      /* padded row, no cache slot */
         const int64_t blk = s / block_size;
         if (blk >= blocks) return RAD_E_SHAPE;
         if (R[blk] < -1 || R[blk] >= slots) return RAD_E_INVAL;
+    }
+    /* The claim, once per block and before any copy (after all checks succeed): a fresh block
+     * takes the free slot its own id names on its first row. */
+    if (SB) {
+        for (int64_t t = 0; t < M; ++t) {
+            const int64_t s = ld_int(sm->dtype, sm->data, offlin(sm, t));
+            if (s < 0 || (s % block_size) != 0) continue;
+            const int64_t blk = s / block_size;
+            if (blk >= slots || (R[blk] >= 0 && R[blk] < slots)) continue;
+            if (SB[blk] != -1 && SB[blk] != (int32_t)blk) continue;
+            if (R[blk] != -1 && R[blk] != (int32_t)blk) continue;
+            SB[blk] = (int32_t)blk;
+            R[blk] = (int32_t)blk;
+        }
     }
 
     /* The mirror seen as the plane it holds, so both copies round the same. A view's strides are

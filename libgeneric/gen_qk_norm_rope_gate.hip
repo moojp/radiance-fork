@@ -16,11 +16,11 @@ struct QkKvStore {
   const __hip_bfloat16* v;
   const int32_t*        slot;
   void*                 cache;
-  int   v_pitch, block_size, n_blocks;
-  float k_inv, v_inv;
-  const int32_t*        res;
+  int32_t*              res;
+  int32_t*              slot_block;
   void*                 host;
-  int                   blocks;
+  int   v_pitch, block_size, n_blocks, blocks;
+  float k_inv, v_inv;
 };
 
 enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2,
@@ -135,7 +135,9 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
           const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
           const size_t brow = (size_t)nkv * kvs.block_size * rowb;
           put((unsigned char*)kvs.host + (size_t)blk * brow + o);
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = gen_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 gen_kv_stream_first(kvs.slot, tok, sl, off));
           if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
             put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
         } else {
@@ -156,7 +158,9 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
                             (size_t)lh * kvs.block_size * rowb;
           const __hip_bfloat16 kb = __float2bfloat16(res);
           const __hip_bfloat16 vb = kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t];
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = gen_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 gen_kv_stream_first(kvs.slot, tok, sl, off));
           unsigned char* const m = (unsigned char*)kvs.host + at;
           unsigned char* const c_dst =
               (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
@@ -254,7 +258,7 @@ void gen_qk_rope_table_kernel(GEN_QK_ROPE_TABLE_PARAMS) {
 #undef GEN_QK_ROPE_TABLE_PARAMS
 
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
-       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
+       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST, QK_SBLK };
 
 template <int KVF>
 int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
@@ -380,15 +384,16 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   const RadTensor* kv  = gen_opt(args, QK_CACHE);
   const RadTensor* res = gen_opt(args, QK_RES);
   const RadTensor* ho  = gen_opt(args, QK_HOST);
+  const RadTensor* sb  = gen_opt(args, QK_SBLK);
   if (!k || !v || !sm || !kv || !res || !ho) return GEN_NO(RAD_E_INVAL);
   const char* kvd = gen_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
       (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8) ||
-      res->dtype != RAD_I32 || ho->dtype != RAD_U8)
+      res->dtype != RAD_I32 || ho->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
     return GEN_NO(RAD_E_DTYPE);
   if (!gen_contig(sm) || !gen_contig(kv) || !gen_contig(res) || !gen_contig(ho) ||
-      ho->rank != 2)
+      ho->rank != 2 || (sb && !gen_contig(sb)))
     return GEN_NO(RAD_E_STRIDE);
   const bool i8 = kv->dtype == RAD_I8;
 
@@ -411,6 +416,7 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
   if (ho->shape[1] != row || ho->stride[0] != row) return GEN_NO(RAD_E_STRIDE);
   if (gen_numel(res) < blocks) return GEN_NO(RAD_E_SHAPE);
+  if (sb && gen_numel(sb) < slots) return GEN_NO(RAD_E_SHAPE);
 
   const double ks = gen_getf(args, "k_scale", 1.0);
   const double vs = gen_getf(args, "v_scale", 1.0);
@@ -425,7 +431,8 @@ extern "C" int gen_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   kvs.n_blocks   = (int)slots;
   kvs.k_inv      = 1.0f / (float)ks;
   kvs.v_inv      = 1.0f / (float)vs;
-  kvs.res        = (const int32_t*)gen_p(res);
+  kvs.res        = (int32_t*)gen_wp(res);
+  kvs.slot_block = sb ? (int32_t*)gen_wp(sb) : nullptr;
   kvs.host       = gen_wp(ho);
   kvs.blocks     = (int)blocks;
   if (i8) return qk_body<QK_KV_STREAMED_I8>(args, stream, kvs);

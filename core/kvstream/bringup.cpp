@@ -94,7 +94,7 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
         return RAD_E_INVAL;
     }
     KVStreamRing ring;
-    kvstream_ring(cfg, ctx, bs, ops.sel_pitch, &ring);
+    kvstream_ring(cfg, ctx, bs, ops.sel_pitch, &ring, (int64_t)gi.layers.size(), ops.slots);
     if (ring.raised_blocks > 0) {
         /* The line names the floor that bound: one decode step's selection (a correctness bound) or
          * kStreamFloorTokens (a cost bound). */
@@ -104,7 +104,7 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
             RAD_WARN("--kv-resident %lld raised to %lld tokens: one decode step can select %lld "
                      "blocks of %lld tokens (--max-num-seqs %lld x %lld rows x %lld), and the ring "
                      "must hold them",
-                     (long long)out->asked_tokens, (long long)(ring.ring_blocks * bs),
+                     (long long)out->asked_tokens, (long long)(ring.raised_blocks * bs),
                      (long long)step, (long long)bs,
                      (long long)(cfg.max_seqs > 0 ? cfg.max_seqs : 1),
                      (long long)(1 + (cfg.n_spec > 0 ? cfg.n_spec : 0)),
@@ -112,10 +112,16 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
         } else {
             RAD_WARN("--kv-resident %lld raised to %lld tokens: a ring under %lld tokens (%lld "
                      "blocks of %lld) misses more than it saves",
-                     (long long)out->asked_tokens, (long long)(ring.ring_blocks * bs),
+                     (long long)out->asked_tokens, (long long)(ring.raised_blocks * bs),
                      (long long)kStreamFloorTokens, (long long)ring.raised_blocks, (long long)bs);
         }
     }
+    if (ring.free_blocks > 0)
+        RAD_INFO("--kv-streaming: ring of group '%s' raised to %lld tokens (%lld blocks), the depth "
+                 "its one-layer prefill stage (%lld blocks over %lld layers) already reserves in "
+                 "vram_kv (no extra VRAM)",
+                 gi.name.c_str(), (long long)(ring.free_blocks * bs), (long long)ring.free_blocks,
+                 (long long)ring.ctx_blocks, (long long)gi.layers.size());
     /* The raised ring may cover the whole id space, which does not stream. */
     if (!ring.streams() && out->host_tokens > 0)
         RAD_WARN("--kv-host-tokens %lld ignored: the ring raised to %lld tokens covers it, so group "
@@ -124,7 +130,7 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
                  gi.name.c_str());
     out->ring_blocks   = ring.ring_blocks;
     out->ring_tokens   = ring.ring_blocks * bs;
-    out->raised_tokens = ring.raised_blocks > 0 ? ring.ring_blocks * bs : 0;
+    out->raised_tokens = ring.raised_blocks > 0 ? ring.raised_blocks * bs : 0;
     out->raised_by_union = ring.raised_blocks > 0 && ring.by_union;
     out->group         = ring.streams() ? g : -1;
     /* Prefill takes the stage and never resolves: above `qsa_exact_to` a launch selects a chunk's

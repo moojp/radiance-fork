@@ -1693,6 +1693,7 @@ struct ConfigFlag {
     const char* name;
     const char* arg;
     const char* help;
+    const char* alias = nullptr;
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

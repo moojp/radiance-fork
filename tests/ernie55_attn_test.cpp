@@ -280,7 +280,10 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     CHECK_EQ(klat.d.n_head_kv, 1);
     CHECK_EQ(klat.d.head_dim, 288);
     CHECK(klat.replicated);
-    CHECK_EQ(rad_kv_block_size(&b, caches.latent), 16);
+    /* The latent group pages one token at a time (ErnieDsa::kLatentBlock): the selection is
+     * token-granular, so a 16-token page would over-fetch on the streamed path. The index group,
+     * dense-read and never streamed, keeps 16. */
+    CHECK_EQ(rad_kv_block_size(&b, caches.latent), 1);
 
     const RecKV& kidx = b.kv_groups[caches.index - 1];
     CHECK_EQ(kidx.d.kind, RAD_KV_FULL);

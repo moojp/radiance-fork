@@ -732,7 +732,7 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
  *
  * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
- *           [12] res  [13] host
+ *           [12] res  [13] host  [14] slot_block?
  *
  * The store is `kv_store_streamed`, whose `k` is the prologue's own `k_out`. */
 extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadParam* p, int n_p,
@@ -754,8 +754,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
          .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
          .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k_out, v, slot_mapping, kv_cache, res, host */
-        return s.wire({ 7, 9, 10, 11, 12, 13 });
+        /* k_out, v, slot_mapping, kv_cache, res, host, slot_block? */
+        return s.wire({ 7, 9, 10, 11, 12, 13, opt(14) });
     }
     default:
         return RAD_E_NOTFOUND;

@@ -59,6 +59,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -81,7 +82,7 @@ static long long kv_pow2ceil(long long n) {
  * dynamic LDS room in ints, for the entry cache. */
 static int kv_claim_cap(long long M, long long pitch, int* room_out) {
     /* Static LDS: the two reduction arrays and the scalars. Everything else is dynamic. */
-    const size_t stat = (size_t)kThreads * 2 * sizeof(int) + 64;
+    const size_t stat = (size_t)kThreads * 2 * sizeof(int) + 128;
     static const int room = [] {
         int dev = 0;
         if (hipGetDevice(&dev) != hipSuccess) return 0;
@@ -96,10 +97,13 @@ static int kv_claim_cap(long long M, long long pitch, int* room_out) {
     }();
     *room_out = room;
     if (room < 1) return 0;
-    /* The largest power of two the room holds: the sort pads the list to one. */
-    int top = 1;
-    while (top <= room / 2) top *= 2;
+    /* Reserve half of LDS for the entry cache only when M * pitch can actually fit beside the
+     * claim list (<= room / 2). When M * pitch > room / 2, ecache is always 0 anyway, so give the
+     * full power-of-two LDS room to the claim list (e.g. 8192 instead of 4096 on gfx1201, keeping
+     * large speculative hand-off launches in LDS without spilling to global scratch sort). */
     const long long bound = M * pitch;   /* the call's claim ceiling */
+    const int half = room >= 2 ? room / 2 : 1;
+    const int top = bound <= half ? half : room;
     int p = 1;
     while ((long long)p < bound && p < top) p <<= 1;
     return p;
@@ -143,7 +147,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache) {
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
-    __shared__ int s_free;
+    __shared__ int s_free, s_hand, s_stop, s_has_ident, s_ovf_flag;
     __shared__ int s_cnt[kThreads], s_off[kThreads];
     /* The claim list, `cap` ids of dynamic LDS (kv_claim_cap), in LDS because the sort reads every
      * element from every thread; the placed miss list stays in the row's scratch. The entry cache
@@ -324,8 +328,23 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * per miss. A slot this call stamped is not free: it is the call's own. */
     if (claims > 0) {
         int nf = 0;
-        for (int s = tid; s < slots; s += kThreads)
-            if (slot_block[s] < 0 && slot_state[(size_t)s * sst_ld] != epoch) ++nf;
+        if ((slots & 3) == 0 && ((uintptr_t)slot_block & 15u) == 0) {
+            const int4* const sb4 = (const int4*)slot_block;
+            const int n4 = slots >> 2;
+            for (int i = tid; i < n4; i += kThreads) {
+                const int4 v = sb4[i];
+                if ((v.x | v.y | v.z | v.w) < 0) {
+                    const int s0 = i << 2;
+                    if (v.x < 0 && slot_state[(size_t)s0 * sst_ld] != epoch) ++nf;
+                    if (v.y < 0 && slot_state[(size_t)(s0 + 1) * sst_ld] != epoch) ++nf;
+                    if (v.z < 0 && slot_state[(size_t)(s0 + 2) * sst_ld] != epoch) ++nf;
+                    if (v.w < 0 && slot_state[(size_t)(s0 + 3) * sst_ld] != epoch) ++nf;
+                }
+            }
+        } else {
+            for (int s = tid; s < slots; s += kThreads)
+                if (slot_block[s] < 0 && slot_state[(size_t)s * sst_ld] != epoch) ++nf;
+        }
         if (nf != 0) atomicAdd(&s_free, nf);
     }
     __syncthreads();
@@ -335,8 +354,129 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * context shorter than the ring has res[b] = b and the attention's run of adjacent ids walks
      * one stripe in order. It never evicts and leaves the hand alone, so the fallback (free slot,
      * then CLOCK) is unchanged. The free scan changes nothing when it finds nothing, and
-     * `free_left` (step 3b) only falls during the call, so a full ring pays the count once. */
-    if (tid == 0 && claims > 0) {
+     * `free_left` (step 3b) only falls during the call, so a full ring pays the count once.
+     *
+     * Full-ring parallel CLOCK: when `s_free == 0` and no miss qualifies for identity placement
+     * (the steady-state over-ring hot path), all 1,024 threads evaluate `chunk = min(1024, slots)`
+     * consecutive slots from `hand` in parallel, prefix-sum immediate victims, find the exact
+     * serial stop position, and update maps/heat in parallel. Exact bit-for-bit match to the
+     * serial CLOCK loop below. */
+    if (claims > 0 && s_free == 0) {
+        if (tid == 0) s_has_ident = 0;
+        __syncthreads();
+        const int nmiss = s_nmiss;
+        int ident_hit = 0;
+        for (int k = tid; k < nmiss; k += kThreads) {
+            const int b = miss_block[k];
+            if (b < slots && slot_state[(size_t)b * sst_ld] != epoch &&
+                (slot_block[b] < 0 || slot_block[b] == b)) {
+                ident_hit = 1;
+                break;
+            }
+        }
+        if (ident_hit) atomicExch(&s_has_ident, 1);
+        __syncthreads();
+    }
+
+    if (claims > 0 && s_free == 0 && s_has_ident == 0) {
+        if (tid == 0) {
+            int h = ctl[1];
+            if (h < 0 || h >= slots) h = 0;
+            s_hand = h;
+            s_placed = 0;
+            s_ovf_flag = s_overflow ? 1 : 0;
+        }
+        __syncthreads();
+        const int nmiss = s_nmiss;
+        const int chunk = slots < kThreads ? slots : kThreads;
+        const long long max_scan = 3LL * slots;
+        const int lane_p = tid & 31;
+        const int warp_p = tid >> 5;
+        long long since_vic = 0;
+        while (s_placed < nmiss) {
+            const int hand = s_hand;
+            const int placed_base = s_placed;
+            const int rem = nmiss - placed_base;
+            int s = -1, ep = 0, ht = 0, old = -1;
+            int is_vic = 0;
+            if (tid < chunk) {
+                s = hand + tid;
+                if (s >= slots) s -= slots;
+                const size_t st_off = (size_t)s * sst_ld;
+                ep = slot_state[st_off];
+                if (ep != epoch) {
+                    old = slot_block[s];
+                    ht = slot_state[st_off + 1];
+                    if (!(old >= 0 && old < blocks && ht > 0)) is_vic = 1;
+                }
+            }
+            const int wv = (int)gen_wave_prefix_u32((uint32_t)is_vic, lane_p);
+            if (lane_p == 31) s_cnt[warp_p] = wv;
+            __syncthreads();
+            if (warp_p == 0)
+                s_off[lane_p] = (int)gen_wave_prefix_u32((uint32_t)s_cnt[lane_p], lane_p);
+            __syncthreads();
+            const int incl = (warp_p > 0 ? s_off[warp_p - 1] : 0) + wv;
+            const int total_vic = s_off[31];
+            const int rank = incl - is_vic;
+
+            if (total_vic == 0) {
+                if (tid < chunk && ep != epoch && old >= 0 && old < blocks && ht > 0)
+                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
+                since_vic += chunk;
+                if (tid == 0) {
+                    int nh = hand + chunk;
+                    if (nh >= slots) nh -= slots;
+                    s_hand = nh;
+                }
+                __threadfence_block();
+                __syncthreads();
+                if (since_vic >= max_scan) {
+                    if (tid == 0) s_ovf_flag = 1;
+                    __syncthreads();
+                    break;
+                }
+                continue;
+            }
+
+            if (tid == 0) s_stop = chunk - 1;
+            __syncthreads();
+            if (total_vic >= rem && is_vic && rank == rem - 1) s_stop = tid;
+            __syncthreads();
+            const int stop = s_stop;
+            const int take = total_vic < rem ? total_vic : rem;
+
+            if (tid <= stop && tid < chunk && ep != epoch) {
+                if (is_vic) {
+                    /* ---- 5. re-point both maps ---- */
+                    const int k = placed_base + rank;
+                    const int b = miss_block[k];
+                    if (old >= 0 && old < blocks) res[old] = -1;
+                    slot_block[s] = b;
+                    slot_state[(size_t)s * sst_ld] = epoch;
+                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(ht);
+                    res[b] = s;
+                    miss_slot[k] = s;
+                } else if (old >= 0 && old < blocks && ht > 0) {
+                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
+                }
+            }
+            since_vic = 0;
+            if (tid == 0) {
+                int nh = hand + stop + 1;
+                if (nh >= slots) nh -= slots;
+                s_hand = nh;
+                s_placed = placed_base + take;
+            }
+            __threadfence_block();
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ctl[1] = s_hand;
+            ctl[2] = s_placed;
+            if (s_ovf_flag) ctl[3] = 1;
+        }
+    } else if (tid == 0 && claims > 0) {
         int hand = ctl[1];
         /* A hand outside the ring is a state fault libref refuses; start at 0 rather than address
          * outside it. */
@@ -370,15 +510,16 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 if (victim < 0) free_left = 0;
             }
             if (victim < 0) {
-                for (long long scanned = 0; scanned < 3LL * slots; ++scanned) {
+                const long long max_scan = 3LL * slots;
+                for (long long scanned = 0; scanned < max_scan; ++scanned) {
                     const int s = hand;
                     hand = hand + 1 == slots ? 0 : hand + 1;
-                    if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
+                    const size_t st_off = (size_t)s * sst_ld;
+                    if (slot_state[st_off] == epoch) continue;               /* used by this call */
                     const int old = slot_block[s];
-                    if (old >= 0 && old < blocks &&
-                        slot_state[(size_t)s * sst_ld + 1] > 0) {            /* second chance */
-                        slot_state[(size_t)s * sst_ld + 1] =
-                            kv_heat_down(slot_state[(size_t)s * sst_ld + 1]);
+                    const int s_ht = slot_state[st_off + 1];
+                    if (old >= 0 && old < blocks && s_ht > 0) {              /* second chance */
+                        slot_state[st_off + 1] = kv_heat_down(s_ht);
                         continue;
                     }
                     victim = s;
@@ -393,8 +534,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             if (old >= 0 && old < blocks) res[old] = -1;
             slot_block[s] = b;
             slot_state[(size_t)s * sst_ld] = epoch;
-            slot_state[(size_t)s * sst_ld + 1] =
-                kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
+            slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
             res[b] = s;
             miss_slot[k] = s;
             ++placed;
@@ -454,8 +594,19 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 dst[i + 64] = c;
                 dst[i + 96] = d;
             }
-            /* A block that is not a whole number of four-wide turns finishes one vector at a time. */
-            for (; i < vec; i += 32) dst[i] = src[i];
+            /* Pipelined remainder (at most 3 vectors per lane since i + 96 >= vec): issue all
+             * remaining loads before any store so sub-2 KiB blocks (e.g. ERNIE bs=1, 1152 B ->
+             * vec=72) pay one PCIe read latency instead of 2-3 serial round-trips. */
+            const bool h0 = i < vec;
+            const bool h1 = i + 32 < vec;
+            const bool h2 = i + 64 < vec;
+            kv_v16 a0, a1, a2;
+            if (h0) a0 = src[i];
+            if (h1) a1 = src[i + 32];
+            if (h2) a2 = src[i + 64];
+            if (h0) dst[i] = a0;
+            if (h1) dst[i + 32] = a1;
+            if (h2) dst[i + 64] = a2;
         }
     } else {
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {

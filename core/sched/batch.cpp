@@ -262,6 +262,8 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
         o.kv_used_max_h.assign(s.groups.size(), 0);
         o.seqs.clear();
         o.seqs.reserve((size_t)max_seqs_);   /* a build fills it without allocating */
+        o.seq_ctx.clear();
+        o.seq_ctx.reserve((size_t)max_seqs_);
         o.has_seqs = false;
     }
     pitch_.assign(s.groups.size(), 1);
@@ -772,7 +774,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
 
 /* ------------------------------------------------------------------ per-group fill */
 int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
-                               uint64_t* bad_seq) {
+                               int step, uint64_t* bad_seq) {
     const int64_t n_seq = (int64_t)plan.e.size();
     int32_t* const pay = s.bt_h0;   /* payload: the table entries this build restages */
     int64_t np = 0;
@@ -822,6 +824,8 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
          * with the table walk that already opens each window, so the group header below needs no
          * second pass over the plan. */
         int32_t ring_blocks = 0;
+        const RadKVStream* sv_g = kv.stream_view((int32_t)gi);
+        int32_t bt_max_id = 0;
         for (int64_t i = 0; i < n_seq; ++i) {
             const StepEntry& e = plan.e[(size_t)i];
 
@@ -851,6 +855,10 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                 }
                 bt_len = (int64_t)gv.bt_n;
                 table_end = bt_len * L.block_size;
+                if (sv_g && bt_len > 0) {
+                    const int32_t mx = simd::max_i32(gv.bt, (size_t)bt_len);
+                    if (mx > bt_max_id) bt_max_id = mx;
+                }
                 /* Consecutive positions: the segment walk (KVGeom::slots) stages the same
                  * slots slot()/slot_ring() would, one division a block instead of two a token. */
                 if (has_win)
@@ -983,7 +991,57 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
         }
 
         /* Each rank's own view of the group's ring and mirror (kvstream_step_view). */
-        const RadKVStream* sv = kv.stream_view((int32_t)gi);
+        const RadKVStream* sv = sv_g;
+        /* Covered decode (docs/KV-STREAMING.md §3.10): when single-seq on Ring view with every
+         * block id < slots, open hand-off gate, intact identity latch, and opposite-parity step
+         * not past-ring, skip kv_resolve (ids ARE slots). Guard gate-close and past-ring updates
+         * on draft_pass == 0 so a drafter pass that never touches this group (e.g. ERNIE
+         * ErnieDspark) cannot close the gate; a drafter that genuinely stages closes it in
+         * kvstage_run. */
+        int64_t covered = 0;
+        if (sv) {
+            const bool ring_view =
+                kv_pass_view(plan.phase, plan.n_tok, n_seq, plan.n_spec) == KVView::Ring;
+            const bool in_ring = (int64_t)bt_max_id < sv->slots;
+            /* In-ring covered prefill: when every held block in the group lies strictly below
+             * `slots` (so no concurrent sequence can hold a past-ring id), stay on KVView::Ring
+             * at block-id identity instead of staging through the 1-layer stage. `covered = 2`
+             * tells every rank's kvstream_enter() to wipe dirty/scrambled maps (and restore any
+             * pre-existing prefix blocks at identity) before store-claim populates new tokens.
+             * A draft history pass (`draft_pass != 0`, e.g. Qwen4-Exp MTP sharing `kv_attn`)
+             * running immediately after an in-ring trunk chunk also stays on `KVView::Ring`
+             * (`covered = 1`) so it writes its draft layer directly into the ring instead of
+             * staging and wiping the trunk's ring. */
+            const bool in_ring_prefill =
+                plan.draft_pass == 0 && !ring_view && n_seq >= 1 &&
+                in_ring && kv.held_top_blocks((int32_t)gi) <= sv->slots;
+            const bool in_ring_draft_hist =
+                plan.draft_pass != 0 && !ring_view && n_seq >= 1 &&
+                in_ring && kv.held_top_blocks((int32_t)gi) <= sv->slots &&
+                kv.stream_gate((int32_t)gi) && kv.stream_identity((int32_t)gi);
+            if (in_ring_prefill) {
+                const bool need_reset = !kv.stream_gate((int32_t)gi) ||
+                                        !kv.stream_identity((int32_t)gi) ||
+                                        kv.stream_past_ring((int32_t)gi, (step + 1) & 1);
+                covered = need_reset ? 2 : 1;
+                if (need_reset) {
+                    kv.reset_stream_identity((int32_t)gi);
+                    kv.set_stream_gate((int32_t)gi, true);
+                }
+                kv.note_stream_past_ring((int32_t)gi, step & 1, false);
+            } else if (in_ring_draft_hist) {
+                covered = 1;
+            } else {
+                if (plan.draft_pass == 0) {
+                    if (!ring_view) kv.set_stream_gate((int32_t)gi, false);
+                    kv.note_stream_past_ring((int32_t)gi, step & 1, !in_ring);
+                }
+                if (n_seq == 1 && ring_view && in_ring && kv.stream_gate((int32_t)gi) &&
+                    kv.stream_identity((int32_t)gi) &&
+                    !kv.stream_past_ring((int32_t)gi, (step + 1) & 1))
+                    covered = 1;
+            }
+        }
         for (size_t r = 0; r < ranks_.size(); ++r) {
             void* base = s.dev[r];
             RadKVGroupBatch& b = o.kv[r][gi];
@@ -1001,6 +1059,7 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                                           ranks_[r].kv_streams ? ranks_[r].kv_streams[gi] : sv,
                                           ranks_[r].kv_streams != nullptr,
                                           ranks_[0].kv_base, ranks_[r].kv_base);
+            if (b.stream) o.stream[r][gi].covered = covered;
 
             /* The group's arrays are uploaded with the rest of the slab in build(). */
         }
@@ -1076,7 +1135,11 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     Out& o = out_[out_next_];
     o.has_seqs = true;
     o.seqs.clear();
-    for (const StepEntry& e : plan.e) o.seqs.push_back(e.seq);
+    o.seq_ctx.clear();
+    for (const StepEntry& e : plan.e) {
+        o.seqs.push_back(e.seq);
+        o.seq_ctx.push_back(e.ctx_len);
+    }
 
     const int64_t n_tok = plan.n_tok;
 
@@ -1368,7 +1431,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* build_groups consumes the manager's change marks, so any failure before every rank's
      * upload is issued must forget_tables(). */
     uint64_t bad_seq = 0;
-    if (int st = build_groups(plan, kv, s, o, &bad_seq); st < 0) {
+    if (int st = build_groups(plan, kv, s, o, step, &bad_seq); st < 0) {
         forget_tables();
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return fail(st, bad_seq, "kv group staging failed");
@@ -1588,6 +1651,14 @@ const std::vector<uint64_t>* BatchBuilder::step_seqs(const RadBatch* b) const {
     for (const Out& o : out_)
         for (const RadBatch& rb : o.batch)
             if (&rb == b) return o.has_seqs ? &o.seqs : nullptr;
+    return nullptr;
+}
+
+const std::vector<int32_t>* BatchBuilder::step_seq_ctx(const RadBatch* b) const {
+    if (!b) return nullptr;
+    for (const Out& o : out_)
+        for (const RadBatch& rb : o.batch)
+            if (&rb == b) return o.has_seqs ? &o.seq_ctx : nullptr;
     return nullptr;
 }
 

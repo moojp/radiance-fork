@@ -544,6 +544,7 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
      * the ring. */
     g.kv_resident = ctx->kv_resident_blocks;
     g.kv_host_tokens = ctx->kv_host_tokens;
+    g.kv_stream_layers = meta->n_layers;
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;

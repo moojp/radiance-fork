@@ -67,7 +67,7 @@ template <int BF16>
 __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld, float k_inv, float v_inv) {
     const uint32_t t = blockIdx.x;
@@ -81,7 +81,8 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     const size_t row = (size_t)kv_heads * block_size * 2 * head_dim * EB;
     const size_t so  = (size_t)off * 2 * head_dim * EB;
     uint8_t* const m = host + (size_t)blk * row + so;
-    const int32_t sl = res[blk];
+    const int32_t sl = halo_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                            halo_kv_stream_first(slot, t, s, off));
     /* A map entry outside [-1, slots) is not an address: treat it as absent. */
     uint8_t* const c = (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * row + so : nullptr;
     const size_t head_step = (size_t)block_size * 2 * head_dim * EB;
@@ -554,16 +555,19 @@ extern "C" int halo_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 
     const RadTensor* res  = halo_opt(a, 4);
     const RadTensor* host = halo_opt(a, 5);
+    const RadTensor* sb   = halo_opt(a, 6);
     if (!res || !host) return HALO_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !halo_contig(res)) return HALO_NO(RAD_E_STRIDE);
     if (host->dtype != RAD_U8 || !halo_contig(host) || host->rank != 2)
         return HALO_NO(RAD_E_STRIDE);
+    if (sb && (sb->dtype != RAD_I32 || !halo_contig(sb))) return HALO_NO(RAD_E_STRIDE);
 
     const long long row    = g.kv_heads * g.block_size * 2 * g.head_dim;
     const long long blocks = host->shape[0], slots = g.kv->shape[0];
     if (blocks <= 0 || slots <= 0 || row <= 0) return HALO_NO(RAD_E_SHAPE);
     if (host->shape[1] != row || host->stride[0] != row) return HALO_NO(RAD_E_STRIDE);
     if (halo_numel(res) < blocks) return HALO_NO(RAD_E_SHAPE);
+    if (sb && halo_numel(sb) < slots) return HALO_NO(RAD_E_SHAPE);
 
     const double ks = halo_getf(a, "k_scale", 1.0);
     const double vs = halo_getf(a, "v_scale", 1.0);
@@ -574,7 +578,8 @@ extern "C" int halo_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     return HALO_EMIT(stream, kv_store_streamed_kernel<0>, dim3((uint32_t)g.T), dim3(kThreads), 0,
                      (const uint16_t*)halo_addr(g.k), (const uint16_t*)halo_addr(g.v),
                      (const int32_t*)halo_addr(g.sm), (uint8_t*)halo_addr(g.kv),
-                     (const int32_t*)halo_addr(res), (uint8_t*)halo_addr(host),
+                     (int32_t*)halo_addr(res), (uint8_t*)halo_addr(host),
+                     (int32_t*)(sb ? halo_addr(sb) : 0),
                      (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                      (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld,
                      (float)(1.0 / ks), (float)(1.0 / vs)) == RAD_OK ? RAD_OK : RAD_E_DEVICE;

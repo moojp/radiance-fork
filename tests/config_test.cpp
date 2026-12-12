@@ -684,7 +684,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--gpu-memory-mib", { "16384" } }, { "--gpu-headroom-mib", { "128" } },
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
-        { "--kv-resident", { "65536" } },
+        { "--kv-streaming", { "on" } },
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
@@ -1239,11 +1239,24 @@ TEST(kv_resident_is_the_whole_switch_and_its_ring_is_whole_tokens) {
     CHECK_EQ(d.kv_resident, 0ll);              /* nothing streams */
     CHECK(!d.kv_streams);                      /* derived: no group streams either */
     Config c;
+    CHECK_EQ(parse({ "--kv-streaming", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
+    CHECK_EQ(parse({ "--kv-streaming", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 0ll);
+    CHECK_EQ(parse({ "--kv-streaming", "true" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
+    CHECK_EQ(parse({ "--kv-streaming", "false" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 0ll);
+    CHECK_EQ(parse({ "--kv-streaming", "262144" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 262144ll);
     CHECK_EQ(parse({ "--kv-resident", "262144" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 262144ll);
+    CHECK_EQ(parse({ "--kv-resident", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_resident, 49152ll);
     CHECK_EQ(parse({ "--kv-resident", "0" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 0ll);
     CHECK_EQ(parse({ "--kv-resident", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-streaming", "bogus" }, &c), RAD_E_INVAL);
 }
 
 /* --kv-host-tokens is whole tokens, 0 (every sequence at full length) by default; what it may be

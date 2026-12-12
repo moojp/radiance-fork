@@ -219,7 +219,7 @@ __global__ __launch_bounds__(kThreads) void r4dchain_kv_store(GEN_KVS_PARAMS) {
 __global__ __launch_bounds__(kThreads) void kv_store_streamed_bf16_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld) {
     const uint32_t t = blockIdx.x;
@@ -227,11 +227,16 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_bf16_kernel(
     if (s < 0) return;
     const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
     if (blk >= blocks) return;
+    __shared__ int32_t s_sl;
+    if (threadIdx.x == 0)
+        s_sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                   gen_kv_stream_first(slot, t, s, off));
+    __syncthreads();
+    const int32_t sl = s_sl;
     const size_t EB = 2;
     const size_t row = (size_t)kv_heads * block_size * 2 * head_dim * EB;
     const size_t so  = (size_t)off * 2 * head_dim * EB;
     uint8_t* const m = host + (size_t)blk * row + so;
-    const int32_t sl = res[blk];
     uint8_t* const c = (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * row + so : nullptr;
     const size_t head_step = (size_t)block_size * 2 * head_dim * EB;
 
@@ -239,17 +244,31 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_bf16_kernel(
         const uint32_t h = j / head_dim, d = j % head_dim;
         uint8_t* const mrow = m + (size_t)h * head_step;
         uint8_t* const crow = c ? c + (size_t)h * head_step : nullptr;
-        uint16_t* const mk = (uint16_t*)mrow;
-        uint16_t* const mv = (uint16_t*)(mrow + (size_t)head_dim * 2);
-        uint16_t* const ck = crow ? (uint16_t*)crow : nullptr;
-        uint16_t* const cv = crow ? (uint16_t*)(crow + (size_t)head_dim * 2) : nullptr;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const uint16_t kb = k[(size_t)t * k_ld + j + (uint32_t)e];
-            const uint16_t vb = v[(size_t)t * v_ld + j + (uint32_t)e];
-            mk[d + e] = kb;
-            mv[d + e] = vb;
-            if (ck) { ck[d + e] = kb; cv[d + e] = vb; }
+        uint16_t* const mk = (uint16_t*)mrow + d;
+        uint16_t* const mv = (uint16_t*)(mrow + (size_t)head_dim * 2) + d;
+        uint16_t* const ck = crow ? (uint16_t*)crow + d : nullptr;
+        uint16_t* const cv = crow ? (uint16_t*)(crow + (size_t)head_dim * 2) + d : nullptr;
+        const uint16_t* const ks = k + (size_t)t * k_ld + j;
+        const uint16_t* const vs = v + (size_t)t * v_ld + j;
+        uint64_t kv64 = (uint64_t)ks[0] | ((uint64_t)ks[1] << 16) |
+                        ((uint64_t)ks[2] << 32) | ((uint64_t)ks[3] << 48);
+        uint64_t vv64 = (uint64_t)vs[0] | ((uint64_t)vs[1] << 16) |
+                        ((uint64_t)vs[2] << 32) | ((uint64_t)vs[3] << 48);
+        if (((uintptr_t)mk & 7u) == 0u) {
+            *(uint64_t*)mk = kv64;
+            *(uint64_t*)mv = vv64;
+        } else {
+            mk[0] = ks[0]; mk[1] = ks[1]; mk[2] = ks[2]; mk[3] = ks[3];
+            mv[0] = vs[0]; mv[1] = vs[1]; mv[2] = vs[2]; mv[3] = vs[3];
+        }
+        if (ck) {
+            if (((uintptr_t)ck & 7u) == 0u) {
+                *(uint64_t*)ck = kv64;
+                *(uint64_t*)cv = vv64;
+            } else {
+                ck[0] = ks[0]; ck[1] = ks[1]; ck[2] = ks[2]; ck[3] = ks[3];
+                cv[0] = vs[0]; cv[1] = vs[1]; cv[2] = vs[2]; cv[3] = vs[3];
+            }
         }
     }
 }
@@ -337,7 +356,7 @@ __global__ __launch_bounds__(1024) void r4dchain_kv_store_i8(GEN_KVI_PARAMS) {
 __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld) {
     __shared__ float s_m[2][32];
@@ -351,7 +370,8 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const size_t brow = (size_t)kv_heads * block_size * row;      // one block of every head
     const size_t o = ((size_t)h * block_size + off) * row;
     kv_i8_put(host + (size_t)blk * brow + o, head_dim, q);
-    const int32_t sl = res[blk];
+    const int32_t sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                           gen_kv_stream_first(slot, t, s, off));
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
 
@@ -417,8 +437,8 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
 __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
-    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
+    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g) {
     const uint32_t t = blockIdx.x;
     const int32_t s = slot[t];
     if (s < 0) return;
@@ -427,7 +447,8 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_
     const size_t brow = (size_t)block_size * g.row_bytes;
     const size_t o = (size_t)off * g.row_bytes;
     kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
-    const int32_t sl = res[blk];
+    const int32_t sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                           gen_kv_stream_first(slot, t, s, off));
     if (sl >= 0 && (uint32_t)sl < slots)
         kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
 }
@@ -847,23 +868,27 @@ extern "C" int gen_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 
     const RadTensor* res  = gen_opt(a, 4);
     const RadTensor* host = gen_opt(a, 5);
+    const RadTensor* sb   = gen_opt(a, 6);
     if (!res || !host) return GEN_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !gen_contig(res)) return GEN_NO(RAD_E_STRIDE);
     if (host->dtype != RAD_U8 || !gen_contig(host) || host->rank != 2)
         return GEN_NO(RAD_E_STRIDE);
+    if (sb && (sb->dtype != RAD_I32 || !gen_contig(sb))) return GEN_NO(RAD_E_STRIDE);
 
     const long long row    = g.kv_heads * g.block_size * 2 * g.head_dim * 2;
     const long long blocks = host->shape[0], slots = g.kv->shape[0];
     if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
     if (host->shape[1] != row || host->stride[0] != row) return GEN_NO(RAD_E_STRIDE);
     if (gen_numel(res) < blocks) return GEN_NO(RAD_E_SHAPE);
+    if (sb && gen_numel(sb) < slots) return GEN_NO(RAD_E_SHAPE);
 
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
     return GEN_EMIT(stream, kv_store_streamed_bf16_kernel, dim3((uint32_t)g.T), dim3(kThreads),
                     0, (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
                     (const int32_t*)gen_addr(g.sm), (uint8_t*)gen_addr(g.kv),
-                    (const int32_t*)gen_addr(res), (uint8_t*)gen_addr(host),
+                    (int32_t*)gen_addr(res), (uint8_t*)gen_addr(host),
+                    (int32_t*)(sb ? gen_addr(sb) : 0),
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld) == RAD_OK
         ? RAD_OK : RAD_E_DEVICE;
@@ -882,21 +907,25 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
         if (grc != RAD_OK) return grc;
         const RadTensor* res  = gen_opt(a, 4);
         const RadTensor* host = gen_opt(a, 5);
+        const RadTensor* sb   = gen_opt(a, 6);
         if (!res || !host) return GEN_NO(RAD_E_INVAL);
         if (res->dtype != RAD_I32 || !gen_contig(res)) return GEN_NO(RAD_E_STRIDE);
         if (host->dtype != RAD_U8 || !gen_contig(host) || host->rank != 2)
             return GEN_NO(RAD_E_STRIDE);
+        if (sb && (sb->dtype != RAD_I32 || !gen_contig(sb))) return GEN_NO(RAD_E_STRIDE);
         if (!gen_aligned(host->data, 16)) return GEN_NO(RAD_E_ALIGN);
         const long long row    = g.block_size * o.row_bytes;
         const long long blocks = host->shape[0], slots = g.kv->shape[0];
         if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
         if (host->shape[1] != row || host->stride[0] != row) return GEN_NO(RAD_E_STRIDE);
         if (gen_numel(res) < blocks) return GEN_NO(RAD_E_SHAPE);
+        if (sb && gen_numel(sb) < slots) return GEN_NO(RAD_E_SHAPE);
         return GEN_EMIT(stream, kv_store_streamed_i8_row_kernel, dim3((uint32_t)g.T),
                         dim3(kv_row_i8_threads()), 0, (const uint16_t*)gen_addr(g.k),
                         (const uint16_t*)gen_addr(g.v), (const int32_t*)gen_addr(g.sm),
-                        (uint8_t*)gen_addr(g.kv), (const int32_t*)gen_addr(res),
-                        (uint8_t*)gen_addr(host), (uint32_t)g.block_size, (uint32_t)blocks,
+                        (uint8_t*)gen_addr(g.kv), (int32_t*)gen_addr(res),
+                        (uint8_t*)gen_addr(host), (int32_t*)(sb ? gen_addr(sb) : 0),
+                        (uint32_t)g.block_size, (uint32_t)blocks,
                         (uint32_t)slots, o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
     }
     KvStoreGeom g{};
@@ -905,22 +934,26 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
     if (g.head_dim % 4 || g.head_dim > 1024) return GEN_NO(RAD_E_SHAPE);
     const RadTensor* res  = gen_opt(a, 4);
     const RadTensor* host = gen_opt(a, 5);
+    const RadTensor* sb   = gen_opt(a, 6);
     if (!res || !host) return GEN_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !gen_contig(res)) return GEN_NO(RAD_E_STRIDE);
     if (host->dtype != RAD_U8 || !gen_contig(host) || host->rank != 2)
         return GEN_NO(RAD_E_STRIDE);
+    if (sb && (sb->dtype != RAD_I32 || !gen_contig(sb))) return GEN_NO(RAD_E_STRIDE);
     const long long row    = g.kv_heads * g.block_size * (2 * g.head_dim + 4);
     const long long blocks = host->shape[0], slots = g.kv->shape[0];
     if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
     if (host->shape[1] != row || host->stride[0] != row) return GEN_NO(RAD_E_STRIDE);
     if (gen_numel(res) < blocks) return GEN_NO(RAD_E_SHAPE);
+    if (sb && gen_numel(sb) < slots) return GEN_NO(RAD_E_SHAPE);
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
     return GEN_EMIT(stream, kv_store_streamed_i8_kernel, dim3((uint32_t)g.T, (uint32_t)g.kv_heads),
                     dim3((uint32_t)((g.head_dim + 31) / 32 * 32)), 0,
                     (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
                     (const int32_t*)gen_addr(g.sm), (uint8_t*)gen_addr(g.kv),
-                    (const int32_t*)gen_addr(res), (uint8_t*)gen_addr(host),
+                    (int32_t*)gen_addr(res), (uint8_t*)gen_addr(host),
+                    (int32_t*)(sb ? gen_addr(sb) : 0),
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld,
                     (uint32_t)v_ld) == RAD_OK ? RAD_OK : RAD_E_DEVICE;

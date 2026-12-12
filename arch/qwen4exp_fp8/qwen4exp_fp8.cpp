@@ -491,6 +491,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
                                       g.n_layer, interval,
                                       {"full_attention", "qwen_sparse_attention"}));
+    /* The trunk's full layers bind the streamed group (an MTP layer may add one more, which only
+     * makes this an undercount: Geom::kv_stream_layers). */
+    g.kv_stream_layers = 0;
+    for (int64_t l = 0; l < g.n_layer; ++l)
+        if (is_full_attention(l, interval)) ++g.kv_stream_layers;
 
     /* ---- the delta net. */
     {

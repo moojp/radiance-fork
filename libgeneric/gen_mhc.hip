@@ -37,6 +37,14 @@ struct InX {
     uint16_t* x;
     long xp;
     int chunks;
+    /* A kernel's arguments are recorded and replayed, and the verify compares the argument bytes
+     * verbatim (core/device/aql.cpp, a_tape_verify: "its arguments differ at byte N"), struct
+     * padding included. Four bytes of trailing padding after `chunks` are otherwise indeterminate,
+     * so two launches of an identical pass compare unequal once anything shifts the stack -- an
+     * ERNIE decode pass failed exactly there (byte 36, the padding) after the latent KV block
+     * size moved from 16 to 1. Naming the padding as a zeroed member makes every byte of the
+     * struct defined, so the recording is stable. The kernels ignore it; the size stays 24. */
+    int _pad = 0;
     __device__ float* at(long row, int j, int chunk) const {
         return partials(x, row, xp) + j * chunks + chunk;
     }

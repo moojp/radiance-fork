@@ -391,7 +391,8 @@ struct GlmMla {
         RAD_ISSUE_N(ctx, op_store_stream, T, bcol(w.latent, 0, 256, T),
                     bcol(w.latent, 256, 256, T), praw(kb->slot_mapping, RAD_I32, T),
                     kv_cache(kv, layer), praw(L.res, RAD_I32, L.blocks),
-                    praw2(L.host, RAD_U8, L.blocks, L.bbytes));
+                    praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
         if (staged)
             RAD_ISSUE_N(ctx, op_store, T, bcol(w.latent, 0, 256, T), bcol(w.latent, 256, 256, T),
                         praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
@@ -402,7 +403,8 @@ struct GlmMla {
         /* A streamed group's selection is resolved here, after this layer's indexer wrote fresh
          * block ids into the one `selected` buffer every layer shares and before either form of
          * the attention reads it. A pass on the stage view reads block ids and never resolves. */
-        if (kb && kb->stream && !kv_stage_layer(ctx, kv, kb, layer) && T > 0) {
+        if (kb && kb->stream && !kv_stage_layer(ctx, kv, kb, layer) && T > 0 &&
+            !kb->stream->covered) {
             const KVStreamLayer L = kv_stream_layer(ctx, kv, layer, kb);
             if (!op_resolve || !w.core.nsel || !L.host || L.blocks <= 0 || L.slots <= 0) {
                 rad_step_fail(ctx, "GLM MLA: this layer's KV group streams but the build has no "

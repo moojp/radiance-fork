@@ -69,7 +69,7 @@ template <int BF16>
 __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld, float k_inv, float v_inv) {
     const uint32_t t = blockIdx.x;
@@ -83,7 +83,8 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     const size_t row = (size_t)kv_heads * block_size * 2 * head_dim * EB;
     const size_t so  = (size_t)off * 2 * head_dim * EB;
     uint8_t* const m = host + (size_t)blk * row + so;
-    const int32_t sl = res[blk];
+    const int32_t sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                           r4d_kv_stream_first(slot, t, s, off));
     /* A map entry outside [-1, slots) is not an address: treat it as absent. */
     uint8_t* const c = (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * row + so : nullptr;
     const size_t head_step = (size_t)block_size * 2 * head_dim * EB;
@@ -144,7 +145,7 @@ template <int HD, int BITS, int STREAMED>
 __device__ __forceinline__ void kv_store_i4r_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld, float nrm, int rot) {
     constexpr int VPL = HD / 32;
@@ -163,7 +164,8 @@ __device__ __forceinline__ void kv_store_i4r_body(
     if constexpr (STREAMED) {
         const size_t brow = (size_t)kv_heads * block_size * row;
         const size_t o = ((size_t)h * block_size + off) * row;
-        const int32_t sl = res[blk];
+        const int32_t sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                           r4d_kv_stream_first(slot, t, s, off));
         r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h, host + (size_t)blk * brow + o,
                                       (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * brow + o
                                                                         : nullptr);
@@ -176,11 +178,11 @@ __device__ __forceinline__ void kv_store_i4r_body(
 #define R4D_KVR_PARAMS                                                                           \
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,                              \
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,                                 \
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,     \
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,                     \
     uint32_t k_ld, uint32_t v_ld, float nrm, int rot
-#define R4D_KVR_ARGS k, v, slot, kv, res, host, kv_heads, block_size, blocks, slots, k_ld, v_ld, nrm, \
-                     rot
+#define R4D_KVR_ARGS k, v, slot, kv, res, host, slot_block, kv_heads, block_size, blocks, slots, \
+                     k_ld, v_ld, nrm, rot
 template <int HD, int BITS, int STREAMED>
 __global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
     kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
@@ -796,16 +798,19 @@ extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 
     const RadTensor* res  = r4d_opt(a, 4);
     const RadTensor* host = r4d_opt(a, 5);
+    const RadTensor* sb   = r4d_opt(a, 6);
     if (!res || !host) return R4D_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
     if (host->dtype != RAD_U8 || !r4d_contig(host) || host->rank != 2)
         return R4D_NO(RAD_E_STRIDE);
+    if (sb && (sb->dtype != RAD_I32 || !r4d_contig(sb))) return R4D_NO(RAD_E_STRIDE);
 
     const long long row    = g.kv_heads * g.block_size * 2 * g.head_dim;
     const long long blocks = host->shape[0], slots = g.kv->shape[0];
     if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
     if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
+    if (sb && r4d_numel(sb) < slots) return R4D_NO(RAD_E_SHAPE);
 
     const double ks = r4d_getf(a, "k_scale", 1.0);
     const double vs = r4d_getf(a, "v_scale", 1.0);
@@ -816,7 +821,8 @@ extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     return R4D_EMIT(stream, kv_store_streamed_kernel<0>, dim3((uint32_t)g.T), dim3(kThreads), 0,
                     (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
                     (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
-                    (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                    (int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                    (int32_t*)(sb ? r4d_addr(sb) : 0),
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld,
                     (float)(1.0 / ks), (float)(1.0 / vs)) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
@@ -836,6 +842,7 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
     if (g.head_dim != 64 && g.head_dim != 128 && g.head_dim != 256) return R4D_NO(RAD_E_SHAPE);
     const RadTensor* res  = streamed ? r4d_opt(a, 4) : nullptr;
     const RadTensor* host = streamed ? r4d_opt(a, 5) : nullptr;
+    const RadTensor* sb   = streamed ? r4d_opt(a, 6) : nullptr;
     long long blocks = g.n_blocks;
     const long long slots = g.kv->shape[0];
     if (streamed) {
@@ -843,11 +850,13 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
         if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
         if (host->dtype != RAD_U8 || !r4d_contig(host) || host->rank != 2)
             return R4D_NO(RAD_E_STRIDE);
+        if (sb && (sb->dtype != RAD_I32 || !r4d_contig(sb))) return R4D_NO(RAD_E_STRIDE);
         const long long row = g.kv_heads * g.block_size * rad_kvr_row_bytes(g.head_dim, bits);
         blocks = host->shape[0];
         if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
         if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
         if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
+        if (sb && r4d_numel(sb) < slots) return R4D_NO(RAD_E_SHAPE);
     }
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
@@ -860,7 +869,8 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
     R4D_EMIT(stream, (KER<HD, B, ST>), dim3((uint32_t)g.T, (uint32_t)g.kv_heads), dim3(64), 0,   \
              (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),                     \
              (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),                           \
-             (const int32_t*)(res ? r4d_addr(res) : 0), (uint8_t*)(host ? r4d_addr(host) : 0),   \
+             (int32_t*)(res ? r4d_addr(res) : 0), (uint8_t*)(host ? r4d_addr(host) : 0),         \
+             (int32_t*)(sb ? r4d_addr(sb) : 0),                                                  \
              (uint32_t)g.kv_heads, (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots,    \
              (uint32_t)k_ld, (uint32_t)v_ld, nrm, rad_kv_i4r_rot_mask())
 #define R4D_KVR_HD(HD)                                                                           \

@@ -169,6 +169,8 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* Pre-step context lengths (tokens already in KV cache before this step) matching step_seqs. */
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -305,8 +307,9 @@ private:
         std::vector<std::vector<RadKVStream>>     stream;
         std::vector<RadBatch>                     batch;
         std::vector<int32_t>                      kv_used_max_h;
-        /* The build's sequences in row order (step_seqs); none for an encoder pass. */
+        /* The build's sequences and pre-step ctx_len in row order; none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
+        std::vector<int32_t>                      seq_ctx;
         bool                                      has_seqs = false;
     };
 
@@ -435,7 +438,7 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
                          int32_t ckpt_cut);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };
 

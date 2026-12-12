@@ -22,6 +22,27 @@ using gen_u16 = uint16_t;
 #endif
 #define GEN_NTILE    16
 
+/* Streamed KV store claim (banked QFN cd7ecdb3): when writing a block's first row and the block
+ * is not resident yet, claim its own identity slot if free or already holding it (kv_resolve step 4
+ * rule). Idempotent across threads; a slot held by another block is left alone for kv_resolve. */
+__device__ __forceinline__ bool gen_kv_stream_first(const int32_t* __restrict__ slot,
+                                                    uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t gen_kv_stream_claim(int32_t* __restrict__ res,
+                                                       int32_t* __restrict__ slot_block,
+                                                       uint32_t blk, uint32_t slots, int32_t rs,
+                                                       bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
+}
+
 struct GenSpecDraw {
     uint32_t tok;
     uint32_t tok_excl;

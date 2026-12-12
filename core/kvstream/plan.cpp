@@ -111,6 +111,9 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
             if (!op.base.get_i("sel_pitch", &pitch) || pitch <= 0) continue;
             /* Every layer of the group declares the same pitch; the first wins. */
             if (!ops.resolve) ops.sel_pitch = (int64_t)pitch;
+            long long decl_slots = 0;
+            if (!ops.resolve && op.base.get_i("slots", &decl_slots) && decl_slots > 0)
+                ops.slots = (int64_t)decl_slots;
             ops.resolve = true;
         } else if (op.op == "kv_store_streamed") {
             ops.store = true;
@@ -142,7 +145,7 @@ KVStreamRing kvstream_ring_shape(const Config& cfg, int64_t ctx, int64_t block_s
 }
 
 void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t sel_pitch,
-                   KVStreamRing* out) {
+                   KVStreamRing* out, int64_t n_layers, int64_t declared_slots) {
     *out = kvstream_ring_shape(cfg, ctx, block_size);
     if (!out->streams()) return;   /* absent, 0, or a ring that covers the context */
 
@@ -154,6 +157,18 @@ void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t s
         out->ring_blocks   = ceiling < out->ctx_blocks ? ceiling : out->ctx_blocks;
         out->raised_blocks = out->ring_blocks;
         out->by_union      = true;
+    }
+
+    /* The free ring (plan.h): as deep as the one-layer stage, which the allocation already
+     * holds. A deeper ring keeps more of the context resident at decode and more prompts in-ring
+     * at prefill, and the pool's bytes do not change. */
+    if (n_layers > 0 && out->streams()) {
+        int64_t free = out->ctx_blocks / n_layers;
+        if (declared_slots > 0 && free > declared_slots) free = declared_slots;
+        if (free > out->ring_blocks && free < out->ctx_blocks) {
+            out->ring_blocks = free;
+            out->free_blocks = free;
+        }
     }
 }
 
@@ -195,7 +210,7 @@ int kvstream_cap_probe(KVManager& probe, Config& cfg, const Program& prog, int64
     if (!ops.streams()) return RAD_OK;
     KVStreamRing ring;
     /* The raised ring, so the budget and the carve take the same depth. */
-    kvstream_ring(cfg, ctx, p->block_size, ops.sel_pitch, &ring);
+    kvstream_ring(cfg, ctx, p->block_size, ops.sel_pitch, &ring, p->n_layers, ops.slots);
     if (!ring.streams()) return RAD_OK;
     cfg.kv_streams = true;
     probe.cap_resident_tokens(g, ring.ring_blocks * p->block_size);

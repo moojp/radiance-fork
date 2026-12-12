@@ -64,6 +64,7 @@ uint64_t kvstream_view_key(const RadKVStream* v) {
     p(v->ctl);
     mix((uint64_t)v->block_bytes);      mix((uint64_t)v->host_layer_stride);
     mix((uint64_t)v->slots);            mix((uint64_t)v->host_bytes);
+    mix((uint64_t)v->covered);          /* the resolve may or may not be issued; re-record */
     return h | 1;
 }
 

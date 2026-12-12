@@ -38,6 +38,13 @@ struct ErnieDsa {
     static constexpr int64_t kWin = 128;
     static constexpr int64_t kMaxSel = kTopk + kWin;   /* 2176 */
     static constexpr int64_t kKvBlock = 16;
+    /* The latent KV group's page, in tokens. ERNIE's selection is TOKEN-granular (dsa_token_select
+     * names individual tokens, not blocks), so a 16-token latent page would page in up to sixteen
+     * unselected tokens for every one selected -- a 16x over-fetch on the streamed path. One token a
+     * page makes a latent block id equal the token's pool slot, so a selected token's block is
+     * exactly what is copied, and the existing block-granular kv_resolve works unchanged. The index
+     * group (dense-read, never streamed) keeps kKvBlock = 16 for its scoring. */
+    static constexpr int64_t kLatentBlock = 1;
     static constexpr int64_t kIdxBytes = 132;          /* 128 E4M3 + 4B f32 scale */
     static constexpr int64_t kVhaRank = 16;
     static constexpr int64_t kScoreMaxBytes = 256LL << 20;
@@ -109,6 +116,11 @@ struct ErnieDsa {
     NormQuantPair qa_nq{};
     rad_op op_q_rope = 0;
     rad_op op_kva_norm = 0, op_k_rope = 0, op_kv_store = 0;
+    /* The streamed path (a latent group --kv-resident made a ring): the store that writes the host
+     * mirror (and the ring slot where the block is resident) and the resolve that makes every
+     * selected block resident and rewrites its token slot as `ring_slot * kLatentBlock + offset`.
+     * Both null unless the architecture streams and the operator asked for a ring. */
+    rad_op op_kv_store_stream = 0, op_resolve = 0;
     rad_op op_idx_q_rope = 0, op_idx_qq = 0;
     rad_op op_idx_knorm = 0, op_idx_k_rope = 0, op_idx_kq = 0, op_idx_store = 0;
     rad_op op_idx_gate = 0, op_score = 0, op_select = 0, op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
@@ -255,7 +267,7 @@ struct ErnieDsa {
                 if (!rw(b, RAD_OP(b, "kv_store",
                                   RAD_PARAMS(RAD_RANGE("M", 1, T),
                                              RAD_INT("head_dim", (kLatent + kRope) / 2),
-                                             RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
+                                             RAD_INT("n_head_kv", 1), RAD_INT("block_size", kLatentBlock),
                                              RAD_STR("kv_dtype", kvd)),
                                   RAD_NOWEIGHTS),
                         {}, {}))
@@ -397,12 +409,28 @@ struct ErnieDsa {
                                 RAD_PARAMS(RAD_RANGE("M", 1, T),
                                            RAD_INT("head_dim", (kLatent + kRope) / 2),
                                            RAD_INT("n_head_kv", 1),
-                                           RAD_INT("block_size", kKvBlock),
+                                           RAD_INT("block_size", kLatentBlock),
                                            RAD_STR("kv_dtype", kvd)),
                                 RAD_NOWEIGHTS),
                          { w.kv_mqa }, {});
-        if (!op_kv_store || rad_kv_block_size(b, out_caches->latent) != kKvBlock)
+        if (!op_kv_store || rad_kv_block_size(b, out_caches->latent) != kLatentBlock)
             return RAD_E_INVAL;
+        /* The streamed store and the resolve. Both declarations fall through (return 0) unless the
+         * architecture streams and the operator asked for a ring: kvstream_op_gated gates the ops,
+         * so a resident build is byte-identical to before. The resolve's sel_pitch is the selection
+         * row pitch (kMaxSel): with one-token pages a selected token's block IS its slot, so the
+         * resolve rewrites each entry as `ring_slot * kLatentBlock + offset`. */
+        if (rad_op_declared(b, "kv_store_streamed"))
+            op_kv_store_stream = rw(b,
+                                    RAD_OP(b, "kv_store_streamed",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                      RAD_INT("head_dim", (kLatent + kRope) / 2),
+                                                      RAD_INT("n_head_kv", 1),
+                                                      RAD_INT("block_size", kLatentBlock),
+                                                      RAD_STR("kv_dtype", kvd)),
+                                           RAD_NOWEIGHTS),
+                                    { w.kv_mqa }, {});
+        op_resolve = kv_resolve_declare(b, g, out_caches->latent, w.slots, w.length, kMaxSel);
 
         /* 3. Indexer: replicated over all 64 heads (dsa_token_score reduces over all heads into
          * a single score plane before top-k selection). */
@@ -514,7 +542,7 @@ struct ErnieDsa {
         op_select = rw(b,
                        RAD_OP(b, "dsa_token_select",
                               RAD_PARAMS(RAD_RANGE("M", 1, score_rows), RAD_INT("topk", kTopk),
-                                         RAD_INT("window", kWin), RAD_INT("block_size", kKvBlock),
+                                         RAD_INT("window", kWin), RAD_INT("block_size", kLatentBlock),
                                          RAD_INT("seqs", g.max_seqs)),
                               RAD_NOWEIGHTS),
                        { w.scores }, { w.slots, w.length });
@@ -571,7 +599,7 @@ struct ErnieDsa {
                      RAD_OP(b, "mla_attn_sparse",
                             RAD_PARAMS(RAD_RANGE("M", lo_w, T), RAD_INT("heads", local_heads),
                                        RAD_INT("latent_dim", kLatent), RAD_INT("rope_dim", kRope),
-                                       RAD_INT("block_size", kKvBlock),
+                                       RAD_INT("block_size", kLatentBlock),
                                        RAD_F64("scale", 1.0 / 16.0), RAD_STR("dtype", "bf16"),
                                        RAD_STR("kv_dtype", kvd)),
                             RAD_WEIGHTS(w_sink)),
@@ -655,7 +683,7 @@ struct ErnieDsa {
                            RAD_OP(b, "mla_attn_sparse",
                                   RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("heads", local_heads_1),
                                              RAD_INT("latent_dim", kLatent), RAD_INT("rope_dim", kRope),
-                                             RAD_INT("block_size", kKvBlock),
+                                             RAD_INT("block_size", kLatentBlock),
                                              RAD_F64("scale", 1.0 / 16.0), RAD_STR("dtype", "bf16"),
                                              RAD_STR("kv_dtype", kvd)),
                                   RAD_WEIGHTS(w_sink_1)),
@@ -818,11 +846,39 @@ struct ErnieDsa {
         RAD_ISSUE_N(ctx, op_kva_norm, T, brows(w.kv_lat_raw, T), RAD_W(w_kva_norm),
                     bcol(w.kv_mqa, 0, kLatent, T));
         RAD_ISSUE_N(ctx, op_k_rope, T, bcol(w.kv_mqa, kLatent, kRope, T), rope_pos1(batch, T));
-        RAD_ISSUE_N(ctx, op_kv_store, T,
-                    bcol(w.kv_mqa, 0, (kLatent + kRope) / 2, T),
-                    bcol(w.kv_mqa, (kLatent + kRope) / 2, (kLatent + kRope) / 2, T),
-                    praw(lb->slot_mapping, RAD_I32, T),
-                    kv_cache(caches.latent, layer));
+        if (!lb->stream) {
+            RAD_ISSUE_N(ctx, op_kv_store, T,
+                        bcol(w.kv_mqa, 0, (kLatent + kRope) / 2, T),
+                        bcol(w.kv_mqa, (kLatent + kRope) / 2, (kLatent + kRope) / 2, T),
+                        praw(lb->slot_mapping, RAD_I32, T),
+                        kv_cache(caches.latent, layer));
+        } else {
+            /* A streamed group writes its host mirror always and the ring slot only where the
+             * residency map says the block is resident; the stage wait goes immediately before the
+             * store (core/kvstream/stage.h). A staged pass (prefill) also stores at block-id
+             * identity, which is how the stage view is read. */
+            const bool staged = kv_stage_wait(ctx, caches.latent, lb, layer);
+            const KVStreamLayer L = kv_stream_layer(ctx, caches.latent, layer, lb);
+            if (!op_kv_store_stream || !L.host || L.blocks <= 0) {
+                rad_step_fail(ctx, "ernie_dsa: this layer's latent KV group streams but the build "
+                                   "has no kv_store_streamed row to write its host mirror with");
+                return;
+            }
+            RAD_ISSUE_N(ctx, op_kv_store_stream, T,
+                        bcol(w.kv_mqa, 0, (kLatent + kRope) / 2, T),
+                        bcol(w.kv_mqa, (kLatent + kRope) / 2, (kLatent + kRope) / 2, T),
+                        praw(lb->slot_mapping, RAD_I32, T),
+                        kv_cache(caches.latent, layer),
+                        praw(L.res, RAD_I32, L.blocks),
+                        praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                        staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
+            if (staged)
+                RAD_ISSUE_N(ctx, op_kv_store, T,
+                            bcol(w.kv_mqa, 0, (kLatent + kRope) / 2, T),
+                            bcol(w.kv_mqa, (kLatent + kRope) / 2, (kLatent + kRope) / 2, T),
+                            praw(lb->slot_mapping, RAD_I32, T),
+                            kv_cache(caches.latent, layer));
+        }
 
         /* 3. Indexer keys & queries (NeoX RoPE [0,64) BEFORE dsa_query), store, score, select. */
         idx_wq_b.step(ctx, w.c_q, w.idx_q_raw, T);
@@ -896,6 +952,23 @@ struct ErnieDsa {
             }
         }
 
+        /* A streamed group's selection is resolved here, after this layer's indexer wrote block ids
+         * into w.slots and before either form of the attention reads them: every selected block is
+         * made resident in the ring and its token slot rewritten as
+         * `ring_slot * kLatentBlock + offset`. A pass on the stage view (prefill) reads block ids
+         * directly and never resolves. */
+        if (lb->stream && !kv_stage_layer(ctx, caches.latent, lb, layer) && T > 0 &&
+            !lb->stream->covered) {
+            const KVStreamLayer L = kv_stream_layer(ctx, caches.latent, layer, lb);
+            if (!op_resolve || !L.host || L.blocks <= 0 || L.slots <= 0) {
+                rad_step_fail(ctx, "ernie_dsa: this layer's latent KV group streams but the build "
+                                   "has no kv_resolve for its selection");
+                return;
+            }
+            kv_resolve_issue(ctx, op_resolve, L, brow_slice(w.slots, 0, T, kMaxSel),
+                             brow_slice(w.length, 0, T, 1), caches.latent, layer, T);
+        }
+
         /* 4. Absorbed MLA + sparse attention + expand + VHA + gate + o_proj. */
         RAD_ISSUE_N(ctx, use_alias ? op_absorb_1 : op_absorb, T, bcol(qb_b, 0, kNope, T),
                     RAD_W(use_alias ? w_kv_b_1 : w_kv_b), brows(qabs_b, T));
@@ -903,6 +976,9 @@ struct ErnieDsa {
                     brows(qabs_b, T), bcol(qb_b, kNope, kRope, T), kv_cache(caches.latent, layer),
                     brows(w.slots, T), brows(w.length, T),
                     RAD_W(use_alias ? w_sink_1 : w_sink), brows(lat_b, T));
+        /* After every attention launch of this layer: the next layer's stage copy starts once the
+         * last read of the aliased stage is behind it (core/kvstream/stage.h). */
+        if (lb->stream) kv_stage_next(ctx, caches.latent, layer);
         RAD_ISSUE_N(ctx, use_alias ? op_expand_1 : op_expand, T, brows(lat_b, T),
                     RAD_W(use_alias ? w_kv_b_1 : w_kv_b), brows(vout_b, T));
         if (use_alias || op_vha_partial) {

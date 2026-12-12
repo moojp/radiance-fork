@@ -957,6 +957,7 @@ extern "C" int RAD_SHAPES_FN(shape_kv_store_streamed)(const RadParam* p, int n_p
         opd(KV, 1, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
         opd_idx(1, 0, 1, 0),                      /* res -- the block, resident in slot 0 */
         opd((uint32_t)RAD_U8, 1, row),            /* host -- the layer's mirror */
+        opd_idx(1, 0, 1, 0),                      /* slot_block -- holds block 0 */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1509,6 +1510,7 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate_kv_store_streamed)(const Ra
         opd(KV, 1, kvh, bs, 2 * hd),                   /* kv_cache -- the ring */
         opd_idx(1, 0, 1, 0),                           /* res -- the block, resident in slot 0 */
         opd((uint32_t)RAD_U8, 1, row),                 /* host -- the layer's mirror */
+        opd_idx(1, 0, 1, 0),                           /* slot_block -- holds block 0 */
     };
     RAD_SHAPE_PICK(l);
 }

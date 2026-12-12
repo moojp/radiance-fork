@@ -50,15 +50,10 @@ struct QkKvStore {
   const __hip_bfloat16* v;
   const int32_t*        slot;
   void*                 cache;
-  int   v_pitch, block_size, n_blocks;
-  /* The streamed forms only: the group's host mirror and per-layer residency map, as
-   * kv_store_streamed takes them (libr4d/r4d_model_bf16.hip). `blocks` is the mirror's block
-   * count (the id space) while `n_blocks` stays the ring depth. */
-  const int32_t*        res;
+  int32_t*              res;
+  int32_t*              slot_block;
   void*                 host;
-  int                   blocks;
-  /* The rotated int4 / int6 forms only: the host's 1 / sqrtf(head_dim) (r4d_kv_i4r.h) and which
-   * halves are rotated (bit 0 K, bit 1 V; abi/rad_kv_i4r.h's ablation switch). */
+  int   v_pitch, block_size, n_blocks, blocks;
   float                 nrm;
   int                   rot;
 };
@@ -193,7 +188,9 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
         if constexpr (STREAMED) {
           const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
           const size_t brow = (size_t)nkv * kvs.block_size * rowb;
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = r4d_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 r4d_kv_stream_first(kvs.slot, tok, sl, off));
           r4d_i4r::store_head<HD, BITS>(
               x, lane, wv, kvs.nrm, rot, (unsigned char*)kvs.host + (size_t)blk * brow + o,
               (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
@@ -221,7 +218,7 @@ void r4d_qk_norm_rope_gate_kernel(R4D_QK_NORM_ROPE_GATE_PARAMS) {
 #undef R4D_QK_NORM_ROPE_GATE_PARAMS
 
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
-       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
+       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST, QK_SBLK };
 
 /* The body of both forms; KVF is the kv_store fold and `kvs` its cache, already checked. */
 template <int KVF>
@@ -307,15 +304,17 @@ static int qk_kv_store(const RadArgs* args, RadStream stream, bool streamed) {
   const RadTensor* kv  = r4d_opt(args, QK_CACHE);
   const RadTensor* res = streamed ? r4d_opt(args, QK_RES) : nullptr;
   const RadTensor* ho  = streamed ? r4d_opt(args, QK_HOST) : nullptr;
+  const RadTensor* sb  = streamed ? r4d_opt(args, QK_SBLK) : nullptr;
   if (!k || !v || !sm || !kv || (streamed && (!res || !ho))) return R4D_NO(RAD_E_INVAL);
   const char* kvd = r4d_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
       (kv->dtype != RAD_I4R && kv->dtype != RAD_I6R))
     return R4D_NO(RAD_E_DTYPE);
-  if (streamed && (res->dtype != RAD_I32 || ho->dtype != RAD_U8)) return R4D_NO(RAD_E_DTYPE);
+  if (streamed && (res->dtype != RAD_I32 || ho->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32)))
+    return R4D_NO(RAD_E_DTYPE);
   if (!r4d_contig(sm) || !r4d_contig(kv)) return R4D_NO(RAD_E_STRIDE);
-  if (streamed && (!r4d_contig(res) || !r4d_contig(ho) || ho->rank != 2))
+  if (streamed && (!r4d_contig(res) || !r4d_contig(ho) || ho->rank != 2 || (sb && !r4d_contig(sb))))
     return R4D_NO(RAD_E_STRIDE);
   const bool i4r = kv->dtype == RAD_I4R;
 
@@ -350,9 +349,11 @@ static int qk_kv_store(const RadArgs* args, RadStream stream, bool streamed) {
   if (blocks <= 0 || kvs.n_blocks <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
   if (ho->shape[1] != row || ho->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
   if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
-  kvs.res    = (const int32_t*)r4d_p(res);
-  kvs.host   = r4d_wp(ho);
-  kvs.blocks = (int)blocks;
+  if (sb && r4d_numel(sb) < kvs.n_blocks) return R4D_NO(RAD_E_SHAPE);
+  kvs.res        = (int32_t*)r4d_wp(res);
+  kvs.slot_block = sb ? (int32_t*)r4d_wp(sb) : nullptr;
+  kvs.host       = r4d_wp(ho);
+  kvs.blocks     = (int)blocks;
   return i4r ? qk_body<QK_KV_STREAMED_I4R>(args, stream, kvs)
              : qk_body<QK_KV_STREAMED_I6R>(args, stream, kvs);
 }

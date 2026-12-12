@@ -3434,7 +3434,8 @@ void kv_cases(std::vector<Hand>& hs) {
 namespace kvstream {
 
 Hand store(const char* name, int64_t blocks, int64_t slots, int64_t bs, int64_t kvh, int64_t hd,
-           std::vector<int64_t> sm, std::vector<int64_t> res, uint32_t dt = RAD_I8) {
+           std::vector<int64_t> sm, std::vector<int64_t> res, uint32_t dt = RAD_I8,
+           std::vector<int64_t> slot_block = {}) {
     const int64_t M    = (int64_t)sm.size(), lane = kvh * hd;
     const int64_t rowe = dt == RAD_I4R ? hd + 4 : dt == RAD_I6R ? hd * 3 / 2 + 4 : 2 * hd + 4;
     const int64_t row  = kvh * bs * rowe, span = M * 2 * lane;
@@ -3443,10 +3444,11 @@ Hand store(const char* name, int64_t blocks, int64_t slots, int64_t bs, int64_t 
      .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 13) - 6) * 0.25f; })
      .idx(sm)
      .dense(dt, { slots, kvh, bs, rowe }, [](int64_t i) { return (float)((int)(i % 5) + 1); }, true)
-     .idx(res)
+     .idx(res, !slot_block.empty())
      .dense(RAD_U8, { blocks, row }, [](int64_t i) { return (float)(int)((i * 37) % 251); }, true)
      .pi("M", M).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
      .ps("kv_dtype", rad_dtype_name(dt));
+    if (!slot_block.empty()) h.idx(std::move(slot_block), true);
     return h;
 }
 
@@ -3487,6 +3489,42 @@ void kvstream_cases(std::vector<Hand>& hs) {
     {
         Hand h = store("an identity map writes both planes alike", 3, 3, 2, 1, 2,
                        { 0, 3, 5 }, { 0, 1, 2 });
+        hs.push_back(std::move(h));
+    }
+    /* The store's claim, pinned: four tokens fill blocks 0 and 1, nothing is resident, and every
+     * slot is free. Each block's first row takes the slot its own id names while blocks 2 and 3,
+     * past the ring, stay the resolve's. */
+    {
+        Hand h = store("a fresh block claims its identity slot", 4, 2, 2, 2, 4,
+                       { 0, 1, 2, 3 }, { -1, -1, -1, -1 }, RAD_I8, { -1, -1, -1, -1 });
+        h.expect(4, { 0, 1, -1, -1 });
+        std::vector<uint8_t> sbb;
+        for (int32_t v : std::vector<int32_t>{ 0, 1, -1, -1 })
+            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
+        h.expect_bytes(6, sbb);
+        hs.push_back(std::move(h));
+    }
+    /* Only a block's FIRST row claims: token 1 is block 0's second row, so the ring must not take
+     * a half-written block; token 2 is block 1's first and claims. */
+    {
+        Hand h = store("only a block's first row claims", 4, 2, 2, 2, 4,
+                       { 1, 2 }, { -1, -1, -1, -1 }, RAD_I8, { -1, -1, -1, -1 });
+        h.expect(4, { -1, 1, -1, -1 });
+        std::vector<uint8_t> sbb;
+        for (int32_t v : std::vector<int32_t>{ -1, 1, -1, -1 })
+            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
+        h.expect_bytes(6, sbb);
+        hs.push_back(std::move(h));
+    }
+    /* A taken identity slot is not stolen by the store; block 1 claims. */
+    {
+        Hand h = store("a taken identity slot is not stolen", 2, 2, 2, 1, 2,
+                       { 0, 1, 2, 3 }, { -1, -1 }, RAD_I8, { 3, -1 });
+        h.expect(4, { -1, 1 });
+        std::vector<uint8_t> sbb;
+        for (int32_t v : std::vector<int32_t>{ 3, 1 })
+            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
+        h.expect_bytes(6, sbb);
         hs.push_back(std::move(h));
     }
     /* The mirror's exact bytes, laid out by hand: four tokens fill both blocks at both offsets

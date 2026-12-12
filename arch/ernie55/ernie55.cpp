@@ -732,6 +732,11 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     g.max_seqs = ctx->max_seqs;
     g.max_spec = ctx->max_spec;
     g.kv_resident = ctx->kv_resident_blocks;
+    g.kv_host_tokens = ctx->kv_host_tokens;
+    /* kv_dsa_latent, the streamed group, is bound by the DSA layers alone. */
+    g.kv_stream_layers = 0;
+    for (int l = 0; l < (int)meta->n_layers; ++l)
+        if (is_dsa(l)) ++g.kv_stream_layers;
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
@@ -1080,6 +1085,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    /* DSA's kv_dsa_latent group streams from host RAM; the HCA/index groups stay resident
+     * (windowed, dense-read, or per-sequence state). */
+    out->kv_stream_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     /* The trunk this plugin can shard: layers 1..n split their shared expert's intermediate AND
      * fc2 (`ffn_latent_out`) on identical 256-wide latent column slices (IQ8R: a code a weight and

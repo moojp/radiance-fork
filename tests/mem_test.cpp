@@ -1787,7 +1787,9 @@ TEST(a_model_whose_architecture_declares_no_streamed_ops_ignores_the_flag) {
     KVStreamSetup ok;
     CHECK_OK(kvstream_configure(f.cfg, 65536, groups, stream_program(groups[G_FULL], 8), &ok));
     CHECK_EQ(ok.group, (int32_t)G_FULL);
-    CHECK_EQ(ok.ring_blocks, (int64_t)2048);   /* raised to the 32 768-token floor */
+    /* Raised to the 32 768-token floor, then to the free ring: the one-layer stage is 8192 blocks,
+     * so a 2-layer ring of 4096 costs no VRAM the stage has not taken (kvstream_ring). */
+    CHECK_EQ(ok.ring_blocks, (int64_t)4096);
     CHECK_EQ(ok.stage_blocks, ok.ctx_blocks);
 }
 
@@ -9628,7 +9630,8 @@ TEST(a_host_token_budget_is_refused_below_one_conversation_and_ignored_where_not
     CHECK_EQ(s.stage_blocks, (int64_t)(67584 / 16));
     CHECK_EQ(s.host_tokens, (int64_t)67584);
     CHECK_EQ(s.context_tokens, (int64_t)(4 * 65536));
-    CHECK_EQ(s.ring_blocks, (int64_t)(32768 / 16));
+    /* The 48K floor (49152 / 16 = 3072) exceeds the 2-layer free stage (4224 / 2 = 2112). */
+    CHECK_EQ(s.ring_blocks, (int64_t)(49152 / 16));
     {
         KVManager probe;
         CHECK_OK(probe.plan_groups(groups, c));

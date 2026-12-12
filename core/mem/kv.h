@@ -297,6 +297,17 @@ public:
     void note_stream_traffic(int64_t misses, int64_t bytes) {
         stream_.note_traffic(misses, bytes);
     }
+    void set_stream_gate(int32_t group, bool open) const { stream_.set_covered_gate(group, open); }
+    bool stream_gate(int32_t group) const                { return stream_.covered_gate(group); }
+    bool stream_identity(int32_t group) const            { return stream_.identity_intact(group); }
+    void reset_stream_identity(int32_t group) const      { stream_.reset_identity(group); }
+    void note_stream_past_ring(int32_t group, int parity, bool past) const {
+        stream_.note_stream_past_ring(group, parity, past);
+    }
+    bool stream_past_ring(int32_t group, int parity) const {
+        return stream_.stream_past_ring(group, parity);
+    }
+    void break_stream_identity(int32_t group)            { stream_.break_identity(group); }
     int     carve(Pool& kv_pool);
 
     const std::vector<KVGroupPlan>& plans() const { return plans_; }

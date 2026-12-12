@@ -1708,7 +1708,7 @@ SHAPE_FN(kv_store_streamed) {
     const int64_t row = kvh * bs * rowe * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
 
     return Opd().bf16({ M, kvh, hd }).bf16({ M, kvh, hd })
-        .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row })
+        .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row }).idx({ 1 }, 1)
         .finish("kv_store_streamed", operand, out);
 }
 

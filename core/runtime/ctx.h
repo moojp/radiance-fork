@@ -38,6 +38,8 @@ struct RadCtx { };
 
 namespace rad {
 
+struct IKVManager;
+
 class Registry;
 struct XpState;
 struct CtState;
@@ -183,9 +185,20 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    /* True once a staged pass actually wrote/staged into this group's pool at depth 1 (set in
+     * kvstage_run). Guards the Stage->Ring hand-off so a pass that switched views without ever
+     * touching this group (e.g. ERNIE's block drafter) never wipes or refills the ring. */
+    bool        stage_dirty = false;
+    uint64_t    handoff_pass_id = 0;
     /* The ranges of a layer's mirror row a staged pass copies (kvstream/stage.h, "Volume"), set
-     * each step. Empty copies the whole row. */
+     * each step. Empty copies the whole row. `copy_runs` narrows `stage_runs` to pre-existing
+     * history blocks (excluding current-chunk unwritten blocks) when `has_copy_runs` is true.
+     * `handoff_runs` snapshots `stage_runs` on the last pass that actually staged this group, for
+     * the Stage->Ring hand-off fill. */
     std::vector<KVStageRun> stage_runs;
+    std::vector<KVStageRun> copy_runs;
+    bool                    has_copy_runs = false;
+    std::vector<KVStageRun> handoff_runs;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -311,6 +324,9 @@ public:
     KVPoolBinding* kv_binding(rad_kvgroup g) {
         return g < kv_.size() ? &kv_[(size_t)g] : nullptr;
     }
+    /* Rank 0's KV manager interface for covered-mode hand-off verdicts (kvstream/stage.cpp). */
+    void        set_kv_iface(IKVManager* kv) { kv_iface_ = kv; }
+    IKVManager* kv_iface() const             { return kv_iface_; }
 
     /* ---------------------------------------------------------- a checkpoint inside the step
      * (RadBatch::ckpt_cut, rad_ckpt_snap). The engine arms the rank before it releases such a
@@ -1035,6 +1051,7 @@ private:
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};
+    IKVManager*          kv_iface_ = nullptr;
 };
 
 }  /* namespace rad */

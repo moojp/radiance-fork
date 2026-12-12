@@ -15,6 +15,7 @@
 #include "fleet/config.h"
 #include "util/kernel_list.h"
 #include "place/planner.h"
+#include "kvstream/plan.h"
 #include "util/json.h"
 
 #include <algorithm>
@@ -805,13 +806,31 @@ const std::vector<ConfigOpt>& config_opts() {
                 "f16 halves the state pool, its checkpoints and its traffic,\n"
                 "and is lossy; the qwen35 plugins serve it",
                 &Config::state_cache_dtype, { "f32", "f16" }, "f32 or f16"),
-        opt_int_z("--kv-resident", "N",
-                "stream the sparse attention group's KV from host memory,\n"
-                "                                    keeping N tokens of it in a VRAM ring (0, the default, is\n"
-                "                                    off). Raised to 32768 and to what one decode step selects;\n"
-                "                                    a ring that covers the context (sequences x\n"
-                "                                    --max-model-len) streams nothing",
-                &Config::kv_resident, 0, INT64_MAX, "0 (off)"),
+        ConfigOpt{ "--kv-streaming", "V",
+                "off (default) | on | N -- stream the sparse attention group's KV from\n"
+                "                                    host memory (alias --kv-resident). When on (or given N),\n"
+                "                                    sizes the VRAM ring automatically to the largest of 48K\n"
+                "                                    (49152), the free one-layer prefill stage ceiling, one\n"
+                "                                    decode step's selection, and N. A ring that covers the\n"
+                "                                    context (sequences x --max-model-len) streams nothing",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    if (!std::strcmp(v, "off") || !std::strcmp(v, "false")) {
+                        c->kv_resident = 0;
+                        return true;
+                    }
+                    if (!std::strcmp(v, "on") || !std::strcmp(v, "true")) {
+                        c->kv_resident = kStreamFloorTokens;
+                        return true;
+                    }
+                    int64_t x = 0;
+                    if (!parse_int(f, v, 0, INT64_MAX, &x)) return false;
+                    c->kv_resident = x;
+                    return true;
+                },
+                [](const Config& c) {
+                    return c.kv_resident <= 0 ? std::string("off") : num_s(c.kv_resident);
+                },
+                "--kv-resident" },
         opt_int_z("--kv-host-tokens", "N",
                 "with --kv-resident: the tokens all sequences together keep in\n"
                 "                                    the streamed group's host mirror (0, the default, is\n"
@@ -1782,7 +1801,7 @@ const ConfigFlag* config_flags(size_t* n) {
         const auto& opts = config_opts();
         std::vector<ConfigFlag> out;
         out.reserve(opts.size());
-        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help });
+        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help, o.alias });
         return out;
     }();
     *n = kFlags.size();

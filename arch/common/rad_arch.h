@@ -976,6 +976,13 @@ struct Geom {
     /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
      * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
     int64_t kv_host_tokens = 0;
+    /* The layers the streamed group binds, as far as the architecture can count them before it
+     * binds them; 0 when it does not say. kv_resolve_declare lets the ring's ceiling reach
+     * `blocks / kv_stream_layers`, the depth the one-layer stage already reserves (the group's
+     * allocation is max(ring, stage), core/kvstream/plan.h), so the engine can carve a ring that
+     * deep for no VRAM. An undercount only declares a higher ceiling, which the engine clamps to
+     * the real stage; an overcount only lowers the free ring. */
+    int64_t kv_stream_layers = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -1651,7 +1658,12 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
-    const int64_t want  = ring > 0 && step > ring ? step : ring;
+    int64_t want        = ring > 0 && step > ring ? step : ring;
+    /* The free ring: as deep as the one-layer stage the group carves beside it (Geom::
+     * kv_stream_layers). The engine raises --kv-resident to it (kvstream_ring) but never past
+     * this declaration. */
+    if (want > 0 && g.kv_stream_layers > 0 && blocks / g.kv_stream_layers > want)
+        want = blocks / g.kv_stream_layers;
     const int64_t slots = want > 0 && want < blocks ? want : blocks;
     const rad_op op = RAD_OP(b, "kv_resolve",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),
