@@ -346,8 +346,11 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         /* An unresolved handle is 0, not an error: without the fused kernel the pair runs and
          * takes_ar() always answers no. At four ranks only the exact form exists, declared over the
          * decode and verify rows. `wire` 0 is stated, not omitted, because rows constrain it. */
+        /* A library set none of whose rows is the fused write (Vega 20's, RDNA2's: libv20 or
+         * libr2d with libgeneric) does not know the op's name at all, which declare refuses as a
+         * misspelling rather than leaving the handle 0, so ask first. */
         const int64_t ar_rows = ar_exact_write_rows(g);
-        if (c.reduce && ar_rows >= 1)
+        if (c.reduce && ar_rows >= 1 && rad_op_declared(b, "ar_hc_write"))
             op_ar_write = rw(b, RAD_OP(b, "ar_hc_write",
                                 RAD_PARAMS(RAD_RANGE("M", 1, ar_rows), RAD_INT("n", g.n_embd),
                                            RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
@@ -373,6 +376,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     /* Two or four ranks. At four only the exact form exists (op_ar_write6 is 0). Other widths keep
      * the block's own gather and both bounds stay 0. */
     if (g.world != 2 && g.world != 4) return RAD_OK;
+    if (!rad_op_declared(b, "ar_gather_hc_write")) return RAD_OK;   /* as ar_hc_write, above */
     const bool shared = src.sh && src.sg;
     gsrc = src;
     /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks

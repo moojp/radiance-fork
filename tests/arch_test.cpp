@@ -15123,7 +15123,7 @@ struct ArchCases {
             qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0xa0348bae0667b8e1ull);
+            nullptr, 3, {}, 0xa0348bae0667b8e1ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
