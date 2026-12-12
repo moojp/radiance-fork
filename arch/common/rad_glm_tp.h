@@ -10,7 +10,8 @@
  *   rows      a prefill-sized step's rows, one run a rank, each rank computing its run with the
  *             unsplit kernels (`run_rows`, `run_of`); joined by an all_gather of whole runs
  *   columns   a replicated F32 projection's output columns (SplitF32Proj); joined by a
- *             row-interleaved all_gather, bit for bit the replicated projection
+ *             row-interleaved all_gather, bit for bit the replicated projection; not at
+ *             three ranks
  *
  * The one rule for a run: ceil(T / world) rows, rounded up to whole 16-byte words of the gathered
  * row, because an all_gather moves whole words. The MLA gathers 4096-wide bf16 rows, so its runs
@@ -108,7 +109,13 @@ struct SplitF32Proj {
     int declare(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t rows, int64_t n,
                 int64_t width, rad_weight weight, rad_buf input, rad_buf output) {
         min_rows = GlmTp::kSplitRows;
-        if (g.world < 2 || n % g.world || (n / g.world * 4) % 16) {
+        /* Three ranks keep the replicated projection at every step, as every step below
+         * kSplitRows does: there the gather costs more than the columns it saves. It is a meeting
+         * point where every rank waits for the slowest one's slice; without it each rank goes on
+         * to its own experts and meets the others at the MoE's all_reduce. Two, four and eight
+         * ranks still split. The slices are the replicated projection's bit for bit, so the
+         * routing is the same either way. */
+        if (g.world < 2 || g.world == 3 || n % g.world || (n / g.world * 4) % 16) {
             min_rows = 0;
             return RAD_OK;
         }

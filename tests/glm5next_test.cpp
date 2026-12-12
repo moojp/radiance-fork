@@ -324,7 +324,7 @@ TEST(glm_routing_keeps_f32_logits_and_correction_replicated_under_tp4) {
 
 TEST(glm_router_and_index_head_split_columns_over_ranks_from_the_row_threshold) {
     using namespace rad::arch;
-    for (int world : { 1, 2, 4, 8 })
+    for (int world : { 1, 2, 3, 4, 8 })
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             Names nm("");
@@ -344,7 +344,8 @@ TEST(glm_router_and_index_head_split_columns_over_ranks_from_the_row_threshold) 
                                 "model.layers.3.mlp.gate.e_score_correction_bias" };
             GlmRouter router;
             REQUIRE_EQ(router.declare(&b, nm, g, 3, "blk.3.router", cfg, w, src), RAD_OK);
-            const bool split = world > 1;
+            /* Three ranks keep the projection replicated at every step (SplitF32Proj). */
+            const bool split = world > 1 && world != 3;
             const int64_t cols = 288 / world;
             CHECK_EQ(count_op(b, "all_gather"), split ? 1 : 0);
             CHECK_EQ(count_op(b, "gemm_nt_f32"), split ? 2 : 1);
