@@ -1176,6 +1176,15 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             const WeightInfo& w = prog_->weights[wi];
             if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
             char* const wdst = unit_dst + mu.offset[k];
+            /* THE LADDER FIRST: the card that holds this expert serves its bytes, so a pass too wide
+             * for the mailbox reads the tail's slab and never the container. A false answer is the
+             * old path, unchanged -- a refusal here costs a pread, never a weight. */
+            if (ladder_copy_ && mu.layer >= 0 && mu.expert >= 0 &&
+                ladder_copy_(ladder_ud_, mu.layer, mu.expert, (uint64_t)wi, wdst, w.stored_bytes)) {
+                ++stats_.ladder_reads;
+                stats_.ladder_bytes += (uint64_t)w.stored_bytes;
+                continue;
+            }
             if (weight_file_direct(w, prog_->ctx.world_size)) {
                 fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
                                          wdst, hot, deposit, -1, -1 });
@@ -2847,8 +2856,12 @@ std::string Mover::report() const {
                  "by a recall, %llu left past one with no free slot\n",
                  (unsigned long long)stats_.donated, (unsigned long long)stats_.relocated,
                  (unsigned long long)stats_.stranded);
+    if (stats_.ladder_reads)
+        s += fmt("  ladder reads: %llu parts (%.2f GiB) copied out of the tail card's slab instead of "
+                 "read from the container\n",
+                 (unsigned long long)stats_.ladder_reads, (double)stats_.ladder_bytes / gib);
     if (stats_.ssd_reads)
-        s += fmt("  file tier: %llu demand reads (%.2f GiB), each a blocking pread in the middle "
+        s += fmt("  file tier: %llu reads (%.2f GiB), each a blocking pread in the middle "
                  "of a dispatch. Raise --host-pool-mib.\n",
                  (unsigned long long)stats_.ssd_reads, (double)stats_.ssd_bytes * gib);
     if (stats_.ssd_promotions)

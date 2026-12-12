@@ -347,6 +347,9 @@ struct LoanStrip {
 };
 
 struct MoverStats {
+    /* Units the LADDER's card held, copied out of its slab instead of read from the container: the
+     * wide pass's read (see Mover::set_ladder). Zero for a model with no tail. */
+    uint64_t ladder_reads = 0, ladder_bytes = 0;
     uint64_t dispatches = 0;
     uint64_t promotions = 0, demotions = 0;
     uint64_t h2d_bytes = 0, d2h_bytes = 0;
@@ -402,6 +405,9 @@ struct MoverCounters {
                       ssd_promotions, ssd_promoted_bytes, ssd_deposits, ssd_deposit_bytes,
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
                       ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes;
+    /* The ladder's read (set_ladder): parts copied out of the tail card's slab instead of the
+     * container. */
+    Relaxed<uint64_t> ladder_reads, ladder_bytes;
 
     MoverStats snapshot() const {
         MoverStats s;
@@ -420,6 +426,8 @@ struct MoverCounters {
         s.donated            = donated;
         s.relocated          = relocated;
         s.stranded           = stranded;
+        s.ladder_reads       = ladder_reads;
+        s.ladder_bytes       = ladder_bytes;
         s.ssd_reads          = ssd_reads;
         s.ssd_bytes          = ssd_bytes;
         s.stage_layers       = stage_layers;
@@ -509,6 +517,18 @@ public:
      * one address the mover does not own, recorded so the residency table stays the only record
      * of weight addresses. A mapped unit has no slab class, so nothing republishes over it. */
     void publish_mapped(rad_weight w, void* p) { res_.publish(w, p); }
+
+    /* THE LADDER'S READ, as a hook: `copy(ud, layer, expert, weight, dst, cap)` asks the card that
+     * holds the expert for its bytes. It is tried BEFORE the container for every unit a demand read
+     * touches, so a model whose experts all live on a tail card reads none of them from the drive; a
+     * false answer -- not held, wider than the destination, copy refused -- leaves the container path
+     * exactly as it was. */
+    using LadderCopy = bool (*)(void* ud, int32_t layer, int32_t expert, uint64_t weight, char* dst,
+                                int64_t cap);
+    void set_ladder(LadderCopy fn, void* ud) {
+        ladder_copy_ = fn;
+        ladder_ud_ = ud;
+    }
 
     /* ---- the run phase, in the order a layer dispatch calls it -----------------------------
      *
@@ -956,6 +976,10 @@ private:
     char*    windows_ = nullptr;
     int      n_windows_ = 0;
     char*    zero_region_ = nullptr; /* zeroed: dummy table entries read zeros, not NaN */
+    /* The ladder's read (set_ladder): the card that holds an expert the plan put on the file tier
+     * serves its bytes, so a wide pass does not touch the container. */
+    LadderCopy ladder_copy_ = nullptr;
+    void*      ladder_ud_ = nullptr;
     int      win_next_ = 0;
     std::vector<RadEvent> win_ev_;
     std::vector<uint8_t>  win_rec_;

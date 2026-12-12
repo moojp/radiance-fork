@@ -3897,6 +3897,26 @@ int Engine::start() {
                 o.pool_hi = hi;
                 o.n_pools = n;
                 r->ctx.gt_open(o);            /* never throws; the lines say what it refused */
+                /* THE LADDER'S READ, wired after the slab exists: the mover asks this rank's tail
+                 * for a unit's bytes before it asks the container, which is what keeps a pass the
+                 * mailbox cannot carry (prefill) off the drive. A tail that did not open leaves the
+                 * hook null and every path exactly as it was. */
+                /* OFF by default: the read is correct (it copies a part out of the slab through a
+                 * pinned bounce) but as it stands it does ONE pinned allocation, ONE stream sync and
+                 * ONE host memcpy per part, where the container path does ~10 contiguous preads a
+                 * layer -- measured slower than the drive it replaces. RADIANCE_GPU_TAIL_LADDER=1
+                 * turns it on for the work that batches it (one sync a unit, a persistent bounce). */
+                {
+                    const char* lad = std::getenv("RADIANCE_GPU_TAIL_LADDER");
+                    if (lad && *lad && *lad != '0')
+                        r->mover.set_ladder(
+                            +[](void* ud, int32_t layer, int32_t expert, uint64_t w, char* dst,
+                                int64_t cap) {
+                                return static_cast<rad::Ctx*>(ud)->gt_ladder_copy(layer, expert, w,
+                                                                                 dst, cap);
+                            },
+                            &r->ctx);
+                }
                 /* A tail the plan reserved experts for and that then does not open has broken the
                  * plan's promise: the pool is already smaller by those experts' bytes, and every
                  * one of them would be read from the container at drive speed for the life of the

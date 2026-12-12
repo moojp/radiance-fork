@@ -371,9 +371,11 @@ struct GtLayer {
      * (their declared weights are what the weight-refusal filter reads when a compact geometry needs
      * a row of its own). */
     int64_t poff[4] = { 0, 0, 0, 0 };
-    /* THE LADDER'S MAP (GtGeom::pw4): per parity class, the four declared weights and their byte
-     * counts, so `gt_ladder_bytes(layer, expert, weight)` can name a part's address in this slab. */
-    uint64_t pw4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+    /* THE LADDER'S MAP (GtGeom::pw4e): the four declared weights of EVERY expert of this layer, four
+     * a expert, in the slot's part order -- a `rad_weight` is per expert, not per class, so a map
+     * filled once a class answers for exactly one expert. `pby4` stays per parity class: the four
+     * parts' byte counts are the class's, not the expert's. */
+    std::vector<uint64_t> pw4e;
     int64_t  pby4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
     const OpInfo* gu_op = nullptr;
     const OpInfo* dn_op = nullptr;
@@ -410,6 +412,8 @@ struct GtStats {
      * whose (layer, expert, weight) resolution came back at the address this fill used. A mismatch
      * is a mapping bug, said at open, not a wrong token later. */
     uint64_t ladder_ok = 0, ladder_bad = 0;
+    /* The wide pass's read: parts copied out of the slab instead of read from the container. */
+    uint64_t ladder_reads = 0, ladder_bytes_read = 0;
     uint64_t jobs = 0;
     uint64_t rows = 0;
     uint64_t pads = 0;
@@ -555,6 +559,13 @@ struct GtState {
 
     /* Out of line (gputail.cpp): it destroys the unique_ptrs above, whose types this header does not
      * complete. */
+    /* The ladder read's own stream and pinned bounce, grown on demand and kept: one allocation a
+     * model, not one a part (`gt_ladder_copy`). The stream is the read's OWN, because the worker
+     * thread submits and syncs ITS stream for every mailbox pass -- syncing that one from the
+     * staging thread is a race, and measured: it stalls a prefill instead of serving it. */
+    RadStream lad_stream = nullptr;
+    void*   lad_bounce = nullptr;
+    int64_t lad_cap = 0;
     ~GtState();
 };
 

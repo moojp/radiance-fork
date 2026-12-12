@@ -234,9 +234,9 @@ struct GtGeom {
     /* The four part sizes by parity class, from the declarations where they can be read. */
     GtParts cls[2];
     bool    cls_decl[2] = { false, false };
-    /* The ladder's map (GtLayer::pw4): per parity class, the four declared weights and the hook's
-     * byte count for each, so a reader holding only a weight can name a part of this layer's slab. */
-    uint64_t pw4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+    /* The ladder's map (GtLayer::pw4e): per EXPERT, the four declared weights, and per parity class
+     * the four parts' byte counts. */
+    std::vector<uint64_t> pw4e;
     int64_t  pby4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
     /* HOW THIS LAYER'S EXPERTS MIRROR (gt_layer_source). The slot's size is a function of it: a
      * native mirror copies the container's planes, a relay lays them into the row's own form at
@@ -876,24 +876,33 @@ int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
             gp->sh4[k][1] = s.psh[k][1];
             gp->pb4[k] = s.pby[k];
             gp->laid4[k] = k < 2 ? s.laid_gu : s.laid_dn;
-            gp->pw4[cls][k] = s.pw[k];
             gp->pby4[cls][k] = s.pby[k];
         }
-        /* THE OTHER PARITY, because a reader holding only a `rad_weight` needs the handles of BOTH
-         * classes: they differ expert by expert (each class is its own declared weight), so a map
-         * filled from one unit answers for half the layer. */
-        if (gp->pw4[1 - cls][0] == 0) {
-            for (auto& [e2, ui2] : unit_of) {
-                const MoveUnit& u2 = plan.units[(size_t)ui2];
-                if (u2.expert < 0 || (int)(e2 & 1) == cls) continue;
-                GtExpertSrc s2;
-                gt_expert_source(P, reg, u2, gt_expert_geom(g, (e2 & 1) ? g.wq1 : g.wq0), &s2);
-                const int c2 = (int)(e2 & 1);
-                for (int k = 0; k < 4; ++k) {
-                    gp->pw4[c2][k] = s2.pw[k];
-                    gp->pby4[c2][k] = s2.pby[k];
+        /* THE MAP, FOR EVERY EXPERT OF THE LAYER: a `rad_weight` is per expert -- the four handles of
+         * expert 218 are 130/642/1154/1666 and of 496 they are 269/781/..., 512 apart -- so a map
+         * built from one expert answers for that expert alone (measured: every wide-pass read
+         * refused). `gt_part_weights` is a filter over the unit's own list, no registry involved, so
+         * this is a scan of the plan's units and nothing else. */
+        int32_t emax = -1;
+        for (auto& [e3, ui3] : unit_of) {
+            const MoveUnit& u3 = plan.units[(size_t)ui3];
+            if (u3.expert >= 0 && (int32_t)u3.expert > emax) emax = (int32_t)u3.expert;
+        }
+        if (emax >= 0) {
+            gp->pw4e.assign((size_t)(emax + 1) * 4, 0);
+            for (auto& [e3, ui3] : unit_of) {
+                const MoveUnit& u3 = plan.units[(size_t)ui3];
+                if (u3.expert < 0 || (size_t)u3.expert >= (size_t)(emax + 1)) continue;
+                rad_weight h3[4] = { 0, 0, 0, 0 };
+                if (!gt_part_weights(P, u3, h3)) continue;
+                for (int k = 0; k < 4; ++k) gp->pw4e[(size_t)u3.expert * 4 + (size_t)k] = h3[k];
+                if (!gp->pby4[(int)(u3.expert & 1)][0]) {
+                    /* the parts' byte counts, from the same four weights the fill will copy */
+                    const int c3 = (int)(u3.expert & 1);
+                    for (int k = 0; k < 4; ++k)
+                        if ((size_t)h3[k] < P.weights.size())
+                            gp->pby4[c3][k] = gt_part_bytes(P.weights[(size_t)h3[k]]);
                 }
-                break;
             }
         }
         return (int)s.src;
@@ -1869,8 +1878,9 @@ static void* gt_ladder_addr(const GtState& gs, int32_t layer, int32_t expert, ui
     const int32_t slot = L.slot[(size_t)expert];
     if (slot < 0) return nullptr;
     const int cls = (int)(expert & 1);
+    if ((size_t)expert * 4 + 3 >= L.pw4e.size()) return nullptr;
     for (int k = 0; k < 4; ++k) {
-        if (L.pw4[cls][k] != weight) continue;
+        if (L.pw4e[(size_t)expert * 4 + (size_t)k] != weight) continue;
         if (L.poff[k] <= 0 && k > 0) return nullptr;   /* a part the mirror does not lay out */
         if (bytes) *bytes = L.pby4[cls][k];
         return (void*)(uintptr_t)(L.base + (uint64_t)((int64_t)slot * L.stride) +
@@ -1885,6 +1895,64 @@ void* Ctx::gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64
         return nullptr;
     }
     return gt_ladder_addr(*gt_, layer, expert, weight, bytes);
+}
+
+bool Ctx::gt_ladder_copy(int32_t layer, int32_t expert, uint64_t weight, char* dst, int64_t cap) {
+    static int said = 0;
+    const bool diag = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
+    auto refuse = [&](const char* why, int64_t n, void* src) {
+        if (diag && said < 4) {
+            ++said;
+            RAD_INFO("rank %d: ladder copy refused (%s): layer %d expert %d weight %llu n %lld cap "
+                     "%lld src %p", rank_, why, layer, expert, (unsigned long long)weight,
+                     (long long)n, (long long)cap, src);
+        }
+        return false;
+    };
+    if (!gt_ || !dst || cap <= 0) return refuse("no tail, no dst or no room", 0, nullptr);
+    int64_t n = 0;
+    void* const src = gt_ladder_addr(*gt_, layer, expert, weight, &n);
+    if (!src || n <= 0) {
+        if (diag && said < 2 && gt_ && layer >= 0 && layer < kCtMaxLayers) {
+            const GtLayer& L = gt_->layers[(size_t)layer];
+            const int cl = expert & 1;
+            RAD_INFO("rank %d: ladder map for layer %d expert %d holds %llu %llu %llu %llu (slot %d)",
+                     rank_, layer, expert, (unsigned long long)L.pw4e[(size_t)expert * 4],
+                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 1],
+                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 2],
+                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 3],
+                     (expert >= 0 && (size_t)expert < L.slot.size()) ? (int)L.slot[(size_t)expert] : -1);
+        }
+        return refuse("the map has no such part", n, src);
+    }
+    if (n > cap) return refuse("wider than the destination", n, src);
+    /* ON THE TAIL'S CARD, because that is where the bytes are: a D2H copy from the slab, one sync,
+     * the device restored. THROUGH A PINNED BOUNCE, because the destination the mover hands over is
+     * pageable host memory (its own allocator's, not the pinned staging pool) and the copy kernel
+     * cannot write pageable memory -- measured: `aql_copy_link` faults on
+     * `page-not-present write-to-read-only` at the destination. The bounce is allocated a call
+     * (30 us) and freed; a persistent one is the optimisation, not the fix. */
+    if (!gt_->lad_bounce || gt_->lad_cap < n) {
+        if (gt_->lad_bounce) rad_dev_free(gt_->lad_bounce, RAD_MEM_HOST_PINNED);
+        gt_->lad_cap = (n + (1 << 20) - 1) & ~(int64_t)((1 << 20) - 1);   /* a MiB at a time */
+        gt_->lad_bounce = rad_dev_alloc(gt_->lad_cap, RAD_MEM_HOST_PINNED);
+        if (!gt_->lad_bounce) { gt_->lad_cap = 0; return refuse("no pinned bounce", n, src); }
+    }
+    void* const bounce = gt_->lad_bounce;
+    const int home = gt_->home;
+    rad_dev_set(gt_->dev);
+    if (!gt_->lad_stream && rad_stream_create(&gt_->lad_stream, false) < 0) gt_->lad_stream = nullptr;
+    RadStream const s2 = gt_->lad_stream ? gt_->lad_stream : gt_->stream;
+    const int rc = rad_memcpy_async(bounce, src, n, s2);
+    const bool ok = rc == 0 && rad_stream_sync(s2) == 0;
+    if (home >= 0) rad_dev_set(home);
+    if (ok) std::memcpy(dst, bounce, (size_t)n);
+    if (ok) {
+        ++gt_->st.ladder_reads;
+        gt_->st.ladder_bytes_read += (uint64_t)n;
+        return true;
+    }
+    return refuse("the copy refused", n, src);
 }
 
 void Ctx::gt_open(const GtOpen& o) {
@@ -2445,11 +2513,9 @@ void Ctx::gt_open(const GtOpen& o) {
                 L.sh4[k][1] = lp.g.sh4[k][1];
                 L.pb4[k] = lp.g.pb4[k];
             }
+            L.pw4e = lp.g.pw4e;
             for (int c = 0; c < 2; ++c)
-                for (int k = 0; k < 4; ++k) {
-                    L.pw4[c][k] = lp.g.pw4[c][k];
-                    L.pby4[c][k] = lp.g.pby4[c][k];
-                }
+                for (int k = 0; k < 4; ++k) L.pby4[c][k] = lp.g.pby4[c][k];
             const Registry::RowFilter fgu_l = L.decoded
                 ? gt_dest_filter(g.parts * L.wmax, g.n_embd)
                 : gt_weight_filter(*program_, *lp.gu);
@@ -3121,11 +3187,11 @@ void Ctx::gt_open(const GtOpen& o) {
              * will (a weight handle, a layer, an expert) and require the address this fill just
              * used. One line at open if it ever disagrees, instead of a wrong token later. */
             {
-                const int cl = (int)(e & 1);
                 for (int k = 0; k < 4; ++k) {
-                    if (!L.pw4[cl][k]) continue;
+                    const size_t at = (size_t)e * 4 + (size_t)k;
+                    if (at >= L.pw4e.size() || !L.pw4e[at]) continue;
                     int64_t nb = 0;
-                    void* const a = gt_ladder_addr(*x, (int32_t)l, (int32_t)e, L.pw4[cl][k], &nb);
+                    void* const a = gt_ladder_addr(*x, (int32_t)l, (int32_t)e, L.pw4e[at], &nb);
                     if (a == (void*)(uintptr_t)(slot_base + (uint64_t)off4[k]) && nb > 0) {
                         ++x->st.ladder_ok;
                     } else {

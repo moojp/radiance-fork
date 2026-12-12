@@ -380,6 +380,11 @@ public:
      * too wide for the mailbox reads the tail's card instead of the container (gputail.h, the ladder).
      */
     void* gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64_t* bytes) const;
+    /* The same part, copied OUT of the slab into `dst` (at most `cap` bytes) on the tail's own
+     * stream: the read a pass wider than the mailbox does instead of the container's pread. True
+     * when the bytes landed; false leaves the caller on its old path, so a refusal is a slowdown and
+     * never a wrong weight. */
+    bool gt_ladder_copy(int32_t layer, int32_t expert, uint64_t weight, char* dst, int64_t cap);
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */
