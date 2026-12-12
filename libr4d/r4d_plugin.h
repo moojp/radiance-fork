@@ -464,6 +464,7 @@ int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_try_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i4r_scratch(const RadArgs*);

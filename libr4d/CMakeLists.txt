@@ -70,6 +70,7 @@ set(R4D_UNITS
   # one or two (16 query heads over 2).
   "r4d_attn_paged_h256_gqa4_bs4|"
   "r4d_attn_paged_h256_gqa8_bs4|"
+  "r4d_attn_qsa_pair_i8|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers and Unlimited-OCR's h128 MHA
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
