@@ -54,3 +54,18 @@ rad-kbench -m d1-2b-bf16.rad --kernels libv20,libgeneric,libref --op attn_cross 
 ```
 
 On a card whose chip library has its own row (`gfx1201`), put libgeneric first (`--kernels libgeneric,libref`, or `server.kernels: "libgeneric,libr4d,libref"` for a whole serve) so that libgeneric's row runs instead. `debug-selection: true` under a model prints which row each op resolved to. As of this writing, libgeneric's `attn_cross_bf16` and `lora_expand_scalar` have been run only on `gfx1201`. On `gfx906`, `gfx908`, `gfx103x` and `gfx110x` they have only been compiled.
+
+### Qwen4-Exp's rows (`gen_moe_gemm_iqr`, `gen_hc_*`, `gen_qsa_score_bf16`, `gen_attn_dense_*`, `gen_moe_scatter_i32`, `gen_moe_gather_bf16`)
+
+kbench checks these against libref, except `moe_gemm_q` over IQR experts: libref has no kernel for IQR experts, and kbench reads a stacked table entry's size from `rad_dtype_bytes()`, which is 0 for the plugin-private IQR dtypes. It falls back to drawn weights that the oracle and the kernel do not share, so every IQR expert row, libr4d's included, fails there on zeros. Check those rows end to end instead: serve with `debug-selection: true` to confirm `moe_gemm_q` resolved to `gen_moe_gemm_iqr`, then compare next-token distributions on fixed contexts against the card's own library (`/v1/completions` with `max_tokens: 1` and `logprobs: 20` at each position of one continuation).
+
+On an R9700 (u3 container, TP1, 300 positions of fiction) that gave:
+
+| kernels compared with `libr4d,libref` | top-1 agreement | mean KL (top-20) |
+|---|---|---|
+| `libr4d,libref` with `deterministic: true` | 297 / 300 | 1.5e-3 |
+| `libgeneric,libr4d,libref`, only `gen_moe_gemm_iqr` | 282 / 300 | 1.7e-2 |
+| `libgeneric,libr4d,libref`, only the `gen_hc_*` rows | 278 / 300 | 1.9e-2 |
+| `libgeneric,libr4d,libref`, every row | 280 / 300 | 1.6e-2 |
+
+That is rounding, not a defect. Against libref, libr4d's own `hc_read_e4m3` and `hc_write_read_e4m3` miss by the same amount as libgeneric's (rel_l2 1.1e-2 and 1.3e-2 on the e4m3/int8 twin codes, where a one-step code flip is expected; 2.1e-3 and 2.5e-3 on the bf16 outputs). This model turns any change in where an e4m3 code or a top-8 expert choice flips into about 1e-2 of KL. Deterministic mode leaves those roundings alone, so it moves the distribution less. Greedy outputs stay fluent and correct either way. They first diverge after 30 to 130 tokens.
