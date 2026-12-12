@@ -2612,15 +2612,25 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * layer it mirrored, whatever form its rows read. */
     bool ct_posted = false;
     const bool gt_here = rad_gpu_tail_serves(c_, (int)layer) > 0;
-    if (std::getenv("RADIANCE_TAIL_GUARD") && rows <= 16) {
-        /* Which term of the mailbox's guard decides, for the first small-row (decode) passes: the
-         * guard's arms are facts about the layer that a missing mailbox needs said out loud. */
-        static int once = 0;
-        if (once < 3) {
-            ++once;
-            std::fprintf(stderr, "tail guard: layer %d rows %lld k %lld ct_ok %d gt_here %d op_pgu %d "
-                         "ct_on %d\n", (int)layer, (long long)rows, (long long)k, (int)ct_ok,
-                         (int)gt_here, (int)(op_pgu != 0), rad_cpu_tail_on(c_));
+    if (std::getenv("RADIANCE_TAIL_GUARD")) {
+        /* Which term of the mailbox's guard decides, ONCE A LAYER and whatever the row count: the
+         * guard's arms are facts about the layer, so a layer that never posts says here which one
+         * refused it -- and a layer that posts on its first visit says so too. */
+        static unsigned char seen[1024];
+        static unsigned long long visits = 0, posted = 0, wide = 0;
+        ++visits;
+        if (rows > 16) ++wide;
+        if (ct_posted) ++posted;
+        if ((visits % 1024) == 0)
+            std::fprintf(stderr, "tail guard: %llu visits, %llu posted, %llu wide (rows > 16)\n",
+                         visits, posted, wide);
+        const int li = (int)layer & 1023;
+        if (!seen[li]) {
+            seen[li] = 1;
+            std::fprintf(stderr, "tail guard: visit %llu layer %d rows %lld k %lld T %lld ct_ok %d "
+                         "gt_here %d op_pgu %d ct_on %d\n", visits, (int)layer, (long long)rows,
+                         (long long)k, (long long)T, (int)ct_ok, (int)gt_here, (int)(op_pgu != 0),
+                         rad_cpu_tail_on(c_));
         }
     }
     if ((ct_ok || gt_here) && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
