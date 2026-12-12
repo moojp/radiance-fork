@@ -373,6 +373,13 @@ public:
      * mailbox for a layer EITHER arm can serve, and the two arms' predicates are not the same one:
      * the CPU arm reads plain int8 planes, the tail reads whatever its own row was given. */
     bool gt_serves(int32_t layer) const;
+    /* The ladder's address map: where the tail's slab holds one PART of (layer, expert), named by the
+     * weight handle the part is declared as -- the only form a caller that has a `rad_weight` can ask
+     * in. Null for an expert the tail does not hold or a weight that is not one of its parts; `bytes`
+     * gets the part's byte count. Read by whoever stages a unit the mailbox cannot carry, so a pass
+     * too wide for the mailbox reads the tail's card instead of the container (gputail.h, the ladder).
+     */
+    void* gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64_t* bytes) const;
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */

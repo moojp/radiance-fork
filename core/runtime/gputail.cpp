@@ -234,6 +234,10 @@ struct GtGeom {
     /* The four part sizes by parity class, from the declarations where they can be read. */
     GtParts cls[2];
     bool    cls_decl[2] = { false, false };
+    /* The ladder's map (GtLayer::pw4): per parity class, the four declared weights and the hook's
+     * byte count for each, so a reader holding only a weight can name a part of this layer's slab. */
+    uint64_t pw4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+    int64_t  pby4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
     /* HOW THIS LAYER'S EXPERTS MIRROR (gt_layer_source). The slot's size is a function of it: a
      * native mirror copies the container's planes, a relay lays them into the row's own form at
      * mirror time, and both charge what the declarations state; a decoded one lands in the logical
@@ -865,12 +869,32 @@ int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
         const int64_t fc = (e & 1) ? g.wq1 : g.wq0;
         GtExpertSrc s;
         gt_expert_source(P, reg, u, gt_expert_geom(g, fc), &s);
+        const int cls = (int)(e & 1);
         for (int k = 0; k < 4; ++k) {
             gp->dt4[k] = s.pdt[k];
             gp->sh4[k][0] = s.psh[k][0];
             gp->sh4[k][1] = s.psh[k][1];
             gp->pb4[k] = s.pby[k];
             gp->laid4[k] = k < 2 ? s.laid_gu : s.laid_dn;
+            gp->pw4[cls][k] = s.pw[k];
+            gp->pby4[cls][k] = s.pby[k];
+        }
+        /* THE OTHER PARITY, because a reader holding only a `rad_weight` needs the handles of BOTH
+         * classes: they differ expert by expert (each class is its own declared weight), so a map
+         * filled from one unit answers for half the layer. */
+        if (gp->pw4[1 - cls][0] == 0) {
+            for (auto& [e2, ui2] : unit_of) {
+                const MoveUnit& u2 = plan.units[(size_t)ui2];
+                if (u2.expert < 0 || (int)(e2 & 1) == cls) continue;
+                GtExpertSrc s2;
+                gt_expert_source(P, reg, u2, gt_expert_geom(g, (e2 & 1) ? g.wq1 : g.wq0), &s2);
+                const int c2 = (int)(e2 & 1);
+                for (int k = 0; k < 4; ++k) {
+                    gp->pw4[c2][k] = s2.pw[k];
+                    gp->pby4[c2][k] = s2.pby[k];
+                }
+                break;
+            }
         }
         return (int)s.src;
     }
@@ -1572,6 +1596,7 @@ void gt_expert_source(const Program& P, Registry* reg, const MoveUnit& u, const 
     } else {
         fgu = gt_proj_form(P, reg, h4[0], h4[1], gt_gu_geometry(g), cls);
         fdn = gt_proj_form(P, reg, h4[2], h4[3], gt_dn_geometry(g), cls);
+        for (int k = 0; k < 4; ++k) out->pw[k] = h4[k];
     }
     out->native_gu = fgu.src == GT_SRC_NATIVE;
     out->native_dn = fdn.src == GT_SRC_NATIVE;
@@ -1823,6 +1848,43 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
 bool Ctx::gt_serves(int32_t layer) const {
     if (!gt_ || layer < 0 || layer >= kCtMaxLayers) return false;
     return gt_->layers[(size_t)layer].bound;
+}
+
+/* THE LADDER'S SECOND RUNG, AS AN ADDRESS. A pass wider than the mailbox cannot be computed by the
+ * tail, so the rank card has to read the experts somewhere; without this it reads the container. The
+ * slab holds them, and this is the one form of the question a caller with a `rad_weight` can ask
+ * (GtLayer::pw4 is per parity class, because each class declares its own weights). */
+/* The map itself, on an explicit state: `gt_open` fills the slab BEFORE it installs `gt_`, so the
+ * check that runs inside that fill cannot go through the Ctx method (it would read a null `gt_` and
+ * report a mismatch on every pair -- measured, 46,492 of them). */
+static void* gt_ladder_addr(const GtState& gs, int32_t layer, int32_t expert, uint64_t weight,
+                            int64_t* bytes) {
+    if (bytes) *bytes = 0;
+    if (!weight || layer < 0 || layer >= kCtMaxLayers) return nullptr;
+    const GtLayer& L = gs.layers[(size_t)layer];
+    /* NOT `L.bound`: that flag is set after the fill loop, so a check running inside the fill (and
+     * any caller before arming finishes) would be told "not held" for a slot that is already
+     * written. `slot < 0` is the fact -- an expert the mirror did not fill. */
+    if (expert < 0 || (size_t)expert >= L.slot.size()) return nullptr;
+    const int32_t slot = L.slot[(size_t)expert];
+    if (slot < 0) return nullptr;
+    const int cls = (int)(expert & 1);
+    for (int k = 0; k < 4; ++k) {
+        if (L.pw4[cls][k] != weight) continue;
+        if (L.poff[k] <= 0 && k > 0) return nullptr;   /* a part the mirror does not lay out */
+        if (bytes) *bytes = L.pby4[cls][k];
+        return (void*)(uintptr_t)(L.base + (uint64_t)((int64_t)slot * L.stride) +
+                                  (uint64_t)L.poff[k]);
+    }
+    return nullptr;
+}
+
+void* Ctx::gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64_t* bytes) const {
+    if (!gt_) {
+        if (bytes) *bytes = 0;
+        return nullptr;
+    }
+    return gt_ladder_addr(*gt_, layer, expert, weight, bytes);
 }
 
 void Ctx::gt_open(const GtOpen& o) {
@@ -2383,6 +2445,11 @@ void Ctx::gt_open(const GtOpen& o) {
                 L.sh4[k][1] = lp.g.sh4[k][1];
                 L.pb4[k] = lp.g.pb4[k];
             }
+            for (int c = 0; c < 2; ++c)
+                for (int k = 0; k < 4; ++k) {
+                    L.pw4[c][k] = lp.g.pw4[c][k];
+                    L.pby4[c][k] = lp.g.pby4[c][k];
+                }
             const Registry::RowFilter fgu_l = L.decoded
                 ? gt_dest_filter(g.parts * L.wmax, g.n_embd)
                 : gt_weight_filter(*program_, *lp.gu);
@@ -3050,6 +3117,52 @@ void Ctx::gt_open(const GtOpen& o) {
                 if (own_ok) ++by_decl;
                 ++x->st.native_experts;
             }
+            /* THE MAP, CHECKED WHERE THE MIRROR WRITES IT. Resolve each part the way a staging read
+             * will (a weight handle, a layer, an expert) and require the address this fill just
+             * used. One line at open if it ever disagrees, instead of a wrong token later. */
+            {
+                const int cl = (int)(e & 1);
+                for (int k = 0; k < 4; ++k) {
+                    if (!L.pw4[cl][k]) continue;
+                    int64_t nb = 0;
+                    void* const a = gt_ladder_addr(*x, (int32_t)l, (int32_t)e, L.pw4[cl][k], &nb);
+                    if (a == (void*)(uintptr_t)(slot_base + (uint64_t)off4[k]) && nb > 0) {
+                        ++x->st.ladder_ok;
+                    } else {
+                        if (x->st.ladder_bad == 0)
+                            RAD_INFO("rank %d: ladder mismatch: layer %d expert %d part %d: map %p "
+                                     "(nb %lld) against fill %p (off4 %lld, poff %lld, base %llx "
+                                     "stride %lld s %lld slot %d)", rank_, (int)l, (int)e, k, a,
+                                     (long long)nb,
+                                     (void*)(uintptr_t)(slot_base + (uint64_t)off4[k]),
+                                     (long long)off4[k], (long long)L.poff[k],
+                                     (unsigned long long)L.base, (long long)L.stride, (long long)s,
+                                     (int)L.slot[(size_t)e]);
+                        ++x->st.ladder_bad;
+                    }
+                }
+            }
+            if (mirrored == 0) {
+                /* ONE READ-BACK A MODEL: the slab's bytes come back through the same copy a ladder
+                 * read would use and are compared with what was just written, so the mechanism is
+                 * proven before anything depends on it. */
+                void* const rb = rad_dev_alloc(4096, RAD_MEM_HOST_PINNED);
+                if (rb) {
+                    const int64_t n_rb = std::min<int64_t>(4096, staged ? clen[0] : want[0]);
+                    const void* const wsrc = staged ? (const void*)csrc[0] : (const void*)src[0];
+                    bool same = false;
+                    if (n_rb > 0 && wsrc &&
+                        rad_memcpy_async(rb, (void*)(uintptr_t)(slot_base + (uint64_t)off4[0]), n_rb,
+                                         x->stream) == 0 &&
+                        rad_stream_sync(x->stream) == 0)
+                        same = std::memcmp(rb, wsrc, (size_t)n_rb) == 0;
+                    RAD_INFO("rank %d: gpu tail: the slab reads back %s (%lld B of layer %d expert "
+                             "%lld's part 0) -- the copy a ladder read uses",
+                             rank_, same ? "byte for byte" : "DIFFERENT", (long long)n_rb, (int)l,
+                             (long long)e);
+                    rad_dev_free(rb, RAD_MEM_HOST_PINNED);
+                }
+            }
             ++mirrored;
         }
         L.n_slots = next;
@@ -3260,6 +3373,14 @@ void Ctx::gt_open(const GtOpen& o) {
         }
         rad_dev_set(dev);
     }
+    if (x->st.ladder_ok || x->st.ladder_bad)
+        RAD_INFO("rank %d: gpu tail: the ladder's map reproduces the mirror's own addresses on %llu "
+                 "of %llu (layer, part) pairs%s",
+                 rank_, (unsigned long long)x->st.ladder_ok,
+                 (unsigned long long)(x->st.ladder_ok + x->st.ladder_bad),
+                 x->st.ladder_bad
+                     ? " -- A MISMATCH: a staging read would name the wrong bytes"
+                     : " (the wide pass's read path, ready to be wired)");
     x->box->slot_dev = x->slot_map;
     x->box->check = (uint64_t)(uintptr_t)x->gchk;
     x->plane_rows = (int64_t)kCtMaxSlots * (int64_t)kCtMaxEmbd / (nmax > 0 ? nmax : 1);

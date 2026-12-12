@@ -126,6 +126,10 @@ struct GtExpertSrc {
     uint32_t    pdt[4] = { 0, 0, 0, 0 };
     int64_t     psh[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
     int64_t     pby[4] = { 0, 0, 0, 0 };   /* the hook's byte count for the part */
+    /* The four DECLARED WEIGHTS this expert's parts are (gu codes, gu scales, dn codes, dn scales).
+     * A reader holding only a `rad_weight` -- the mover, staging a unit -- resolves that part's
+     * address in the slab through this list and nothing else. */
+    uint64_t    pw[4] = { 0, 0, 0, 0 };
     const char* form_gu = nullptr;   /* the codec's form name, when the gate_up needs a decode */
     const char* form_dn = nullptr;   /* and the down's */
     std::string why;                 /* the refusal's sentence, or the decode's stated error */
@@ -367,6 +371,10 @@ struct GtLayer {
      * (their declared weights are what the weight-refusal filter reads when a compact geometry needs
      * a row of its own). */
     int64_t poff[4] = { 0, 0, 0, 0 };
+    /* THE LADDER'S MAP (GtGeom::pw4): per parity class, the four declared weights and their byte
+     * counts, so `gt_ladder_bytes(layer, expert, weight)` can name a part's address in this slab. */
+    uint64_t pw4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+    int64_t  pby4[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
     const OpInfo* gu_op = nullptr;
     const OpInfo* dn_op = nullptr;
     /* What a compact geometry has to restate: the gate_up's stacked parts and the two declared
@@ -398,6 +406,10 @@ struct GtLayer {
  *   verify_bad                    VERIFY-mode readbacks that did not match the kernel's own result
  */
 struct GtStats {
+    /* The ladder's address map, checked against the mirror as it was written: (layer, part) pairs
+     * whose (layer, expert, weight) resolution came back at the address this fill used. A mismatch
+     * is a mapping bug, said at open, not a wrong token later. */
+    uint64_t ladder_ok = 0, ladder_bad = 0;
     uint64_t jobs = 0;
     uint64_t rows = 0;
     uint64_t pads = 0;
