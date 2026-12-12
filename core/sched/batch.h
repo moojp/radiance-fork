@@ -133,6 +133,11 @@ public:
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
+     * computed the same way, for the host memory still to be allocated when bring-up sizes what
+     * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
+     * -1 if init() would refuse. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -428,6 +433,7 @@ private:
     /* Fill the set's groups and sizes (dev_bytes, host_bytes) without reserving anything. */
     void size_set(Set& s, const std::vector<KVGroupInfo>& groups);
     int  alloc_set(Set& s, const std::vector<KVGroupInfo>& groups);
+    int64_t ring_bytes(const Set& s) const;
     void free_set(Set& s);
     /* Point every h_* at host staging based at `base`, and every d_* at rank 0's slab. */
     void carve(Set& s, char* base);

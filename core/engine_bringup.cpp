@@ -2353,7 +2353,7 @@ int Engine::plan() {
     {
         std::vector<VramFacts> facts;
         facts.reserve(ranks_.size());
-        late_step_bytes_ = late_lazy_bytes_ = 0;
+        late_step_bytes_ = late_lazy_bytes_ = late_step_host_bytes_ = 0;
         /* The lookup tables' sizes: per rank where sharded (the embedding; the towers are read
          * from `wfs`), once where not (the n-gram table, read by every rank from one mapping). */
         std::vector<int64_t> emb_bytes;
@@ -2497,6 +2497,16 @@ int Engine::plan() {
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
+            /* The step batch's pinned host staging: one ring for every rank (BatchBuilder::init),
+             * so the largest, not a sum. The generators run their own drivers, not the step batch. */
+            const bool step_batch = !(r->program.is_generator() || r->program.is_audio_generator() ||
+                                      r->program.is_video_generator() || r->program.is_image_filter() ||
+                                      r->program.is_shape_generator() || r->program.is_restoration());
+            if (step_batch) {
+                const int64_t hb = BatchBuilder::host_bytes(r->program, cfg_, kg);
+                if (hb < 0) return RAD_E_INVAL;
+                late_step_host_bytes_ = std::max(late_step_host_bytes_, hb);
+            }
             int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
             /* The KV tiers' copy staging, built by TierExec::device_init on the first copy out.
              * The cached groups are settled later, so every paged group is counted (an upper
@@ -2580,6 +2590,7 @@ int Engine::plan() {
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
+                                 late_step_host_bytes_ +
                                  handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
@@ -2670,7 +2681,8 @@ int Engine::plan() {
         }
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
                                         ngram_device, ngram_host,
-                                        ck_store + host_arenas + handoff_host));
+                                        ck_store + host_arenas + handoff_host +
+                                            late_step_host_bytes_));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -3090,7 +3102,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const std::unique_ptr<CheckpointPolicy> pol =
         make_checkpoint_policy(cfg_.checkpoint_policy, interval);
 
-    int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20);
+    int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales

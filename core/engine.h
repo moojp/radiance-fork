@@ -1261,6 +1261,11 @@ private:
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
+    /* Host memory the step batch pins when serve() starts it (BatchBuilder::host_bytes): its
+     * staging ring and media mirrors. Counted as still to be allocated wherever bring-up sizes a
+     * pin (the tables, the checkpoint slots) so they do not take the room it needs; on unified
+     * memory that room is the card's. */
+    int64_t  late_step_host_bytes_ = 0;
     /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
      * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no

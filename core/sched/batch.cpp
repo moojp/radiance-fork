@@ -204,6 +204,15 @@ void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     carve(s, nullptr);
 }
 
+/* The staging ring's size for a sized set (alloc_set explains the kRingBuilds); host_bytes()
+ * reports the same figure to bring-up before anything is allocated. */
+int64_t BatchBuilder::ring_bytes(const Set& s) const {
+    int64_t worst_pay = 0;
+    for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
+    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
+    return kRingBuilds * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
+}
+
 int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     size_set(s, groups);
 
@@ -230,7 +239,7 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
     const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
     ranges_.reserve((size_t)worst_ranges);
-    ring_.bytes = kRingBuilds * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
+    ring_.bytes = ring_bytes(s);
     ring_.host = static_cast<char*>(rad_dev_alloc(ring_.bytes, RAD_MEM_HOST_PINNED));
     if (!ring_.host) {
         RAD_ERR("step batch staging: could not reserve %s of pinned host staging",
@@ -386,6 +395,19 @@ int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeo
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
     if (m.mm < 0) return -1;
     return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
+}
+
+int64_t BatchBuilder::host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
+    BatchBuilder b;
+    b.prog_ = &prog;
+    b.cfg_ = cfg;
+    b.kvgeom_ = kvg;
+    if (b.layout(prog, cfg) < 0) return -1;
+    b.size_set(b.set_, prog.kv_groups);
+    /* alloc_media pins a host mirror of each media region beside the card's. */
+    const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
+    if (m.mm < 0) return -1;
+    return b.ring_bytes(b.set_) + m.mm + m.pix + m.crd + m.cu;
 }
 
 int BatchBuilder::layout(Program& prog, const Config& cfg) {
