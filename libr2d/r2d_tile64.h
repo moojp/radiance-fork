@@ -186,6 +186,271 @@ struct StorePlain {
     }
 };
 
+/* ================================================================== the selectable tile
+ *
+ * `tile_kernel` is the tile above with a compile-time choice of arithmetic, which the bf16 GEMM
+ * rows (gemm_nt's tiled arm and gemm_nt_bias) expose:
+ *
+ *   IMPL, the arithmetic, which the rows' `impl` tune axis selects:
+ *     kImplDot2 (0): each K stage is staged as f16 pairs and folded by v_dot2_f32_f16, two MACs an
+ *       instruction where the f32 chain spends a v_mul and a v_add on each (-ffp-contract=off) plus
+ *       the bf16 widening. The widening is exact: a bf16 of magnitude in [2^-14, 65280] has seven
+ *       mantissa bits and f16 ten, so the products are the reference's products; a product of two
+ *       f16 fits f32 exactly; the instruction rounds a0*b0 + a1*b1 + acc once. The output differs
+ *       from libref only by that fold's rounding (one rounding a pair where libref rounds twice),
+ *       which moves well under 0.1% of outputs by one bf16 store step. Below 2^-14 an operand
+ *       becomes an f16 subnormal (v_cvt_pkrtz truncates off its grid, flushes below 2^-24): an
+ *       absolute error under 2^-24 an operand, as libr3d's bf16x2_to_f16x2 accounts. Above 65280
+ *       the conversion does not round to infinity: v_cvt_pkrtz saturates to +-65504, silently. So
+ *       every staged dword is tested, and a tile in which any operand is above 65280, infinite or
+ *       NaN starts over on the f32 chain -- that tile is libref's arithmetic, bit for bit, and an
+ *       Inf or NaN propagates as libref propagates it. The vote rides the stage's own barrier, so
+ *       an in-range stage pays two integer ops a staged dword and a ballot.
+ *     kImplF32 (1): the f32 chain of tile64_mac -- libref's bytes, bit for bit.
+ *
+ *   TM, the tile's height: 64 rows (2 * TM threads, a wave a 32 x 32 quarter, as above). */
+constexpr int kImplDot2 = 0;
+constexpr int kImplF32  = 1;
+
+/* Bit 15 or 31 set iff that bf16 of the dword is above 65280 in magnitude, infinite or NaN: a
+ * value f16's finite range does not hold exactly (0x477f is 65280, the largest bf16 not above
+ * 65504). Both halves at once: a magnitude is at most 0x7fff, and 0x7fff + 0x3880 < 0x10000, so the
+ * add carries into its own sign bit exactly when the magnitude is 0x4780 or more, never across. */
+__device__ __forceinline__ uint32_t bf16x2_past_f16(uint32_t d) {
+    return ((d & 0x7fff7fffu) + 0x38803880u) & 0x80008000u;
+}
+
+/* A dword of two bf16 as a dword of two f16; exact inside the range above. */
+__device__ __forceinline__ uint32_t bf16x2_as_f16x2(uint32_t d) {
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(bf16w_lo(d), bf16w_hi(d)));
+}
+
+/* stage64 over NTHR threads; with F16, the plane is stored as f16 pairs and the return is nonzero
+ * iff a staged value was out of f16's exact range (bf16x2_past_f16). */
+template <bool ALIGNED16, int NROW, int NTHR, bool F16, class RowFn>
+__device__ __forceinline__ uint32_t stage_rows(uint32_t (&s)[NROW][kTilePad], RowFn row, int k0, int K,
+                                           int tid) {
+    constexpr int kUnits = kTileKC / 8;
+    constexpr int kTotal = NROW * kUnits;
+    uint32_t past = 0u;
+    for (int idx = tid; idx < kTotal; idx += NTHR) {
+        const int r  = idx / kUnits;
+        const int c8 = idx % kUnits;
+        const int k  = k0 + c8 * 8;
+        const uint16_t* __restrict__ p = row(r);
+        uint32_t d[4] = { 0u, 0u, 0u, 0u };
+        if (p && k < K) {
+            p += k;
+            if (k + 8 <= K && ALIGNED16) {
+                const r2d_u32x4 v = *(const __attribute__((address_space(1))) r2d_u32x4*)p;
+                d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t lo = (k + 2 * i < K) ? ldg_u16(p + 2 * i) : 0u;
+                    const uint32_t hi = (k + 2 * i + 1 < K) ? ldg_u16(p + 2 * i + 1) : 0u;
+                    d[i] = lo | (hi << 16);
+                }
+            }
+        }
+        if constexpr (F16) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                past |= bf16x2_past_f16(d[i]);
+                d[i] = bf16x2_as_f16x2(d[i]);
+            }
+        }
+        *(r2d_u32x4*)(&s[r][c8 * 4]) = r2d_u32x4{ d[0], d[1], d[2], d[3] };
+    }
+    return past;
+}
+
+/* tile64_mac for a tile of TMR rows: one K stage, f32 chain, the lane's 4 x 8 outputs. */
+template <int TMR>
+__device__ __forceinline__ void tile_mac_f32(const uint32_t (&sA)[TMR][kTilePad],
+                                             const uint32_t (&sB)[kTileTN][kTilePad],
+                                             int qm, int qn, int lr, int lc, float (&acc)[4][8]) {
+#pragma unroll
+    for (int s = 0; s < kTileKC / 8; ++s) {
+        const int kc = s * 4;
+        uint32_t aw[4][4];
+        uint32_t bw[8][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const r2d_u32x4 v = *(const r2d_u32x4*)(&sA[qm + lr + 8 * i][kc]);
+            aw[i][0] = v.x; aw[i][1] = v.y; aw[i][2] = v.z; aw[i][3] = v.w;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const r2d_u32x4 v = *(const r2d_u32x4*)(&sB[qn + lc + 4 * j][kc]);
+            bw[j][0] = v.x; bw[j][1] = v.y; bw[j][2] = v.z; bw[j][3] = v.w;
+        }
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            float bv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) bv[j] = bf16w_lo(bw[j][d]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float a = bf16w_lo(aw[i][d]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = acc[i][j] + a * bv[j];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) bv[j] = bf16w_hi(bw[j][d]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float a = bf16w_hi(aw[i][d]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = acc[i][j] + a * bv[j];
+            }
+        }
+    }
+}
+
+/* The same stage over f16 pairs: one v_dot2_f32_f16 a (row, column, pair), k ascending. */
+template <int TMR>
+__device__ __forceinline__ void tile_mac_dot2(const uint32_t (&sA)[TMR][kTilePad],
+                                              const uint32_t (&sB)[kTileTN][kTilePad],
+                                              int qm, int qn, int lr, int lc, float (&acc)[4][8]) {
+    typedef __fp16 h2 __attribute__((ext_vector_type(2)));
+#pragma unroll
+    for (int s = 0; s < kTileKC / 8; ++s) {
+        const int kc = s * 4;
+        uint32_t aw[4][4];
+        uint32_t bw[8][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const r2d_u32x4 v = *(const r2d_u32x4*)(&sA[qm + lr + 8 * i][kc]);
+            aw[i][0] = v.x; aw[i][1] = v.y; aw[i][2] = v.z; aw[i][3] = v.w;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const r2d_u32x4 v = *(const r2d_u32x4*)(&sB[qn + lc + 4 * j][kc]);
+            bw[j][0] = v.x; bw[j][1] = v.y; bw[j][2] = v.z; bw[j][3] = v.w;
+        }
+#pragma unroll
+        for (int d = 0; d < 4; ++d)
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    acc[i][j] = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, aw[i][d]),
+                                                       __builtin_bit_cast(h2, bw[j][d]),
+                                                       acc[i][j], false);
+    }
+}
+
+template <bool ALIGNED16, class Ep, int IMPL, int TM>
+__global__ __launch_bounds__(TM * 2) R2D_WAVES(2) void tile_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+    uint16_t* __restrict__ Y, int M, int N, int K, int a_ld, int b_ld, int y_ld, Ep ep) {
+    static_assert(TM == 64, "the tile is 64 rows");
+    static_assert(IMPL == kImplDot2 || IMPL == kImplF32, "impl 0 (dot2) or 1 (f32 chain)");
+    constexpr int kThreads = TM * 2;
+    __shared__ __align__(16) uint32_t sA[TM][kTilePad];
+    __shared__ __align__(16) uint32_t sB[kTileTN][kTilePad];
+    __shared__ uint32_t sPast[kThreads / kWave];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid / kWave;
+    const int lr   = lane & 7;
+    const int lc   = lane >> 3;
+
+    const int mblk = (int)blockIdx.y * TM;
+    const int nblk = (int)blockIdx.x * kTileTN;
+    const int qm   = (wave >> 1) * 32;
+    const int qn   = (wave & 1) * 32;
+    const int m0   = mblk + qm;
+    const int n0   = nblk + qn;
+
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+
+    auto row_a = [&](int r) -> const uint16_t* {
+        const int m = mblk + r;
+        return m < M ? A + (size_t)m * a_ld : nullptr;
+    };
+    auto row_b = [&](int r) -> const uint16_t* {
+        const int n = nblk + r;
+        return n < N ? B + (size_t)n * b_ld : nullptr;
+    };
+
+    /* The f32 chain over the whole K: impl 1, and impl 0's restart. */
+    auto run_f32 = [&]() {
+        for (int k0 = 0; k0 < K; k0 += kTileKC) {
+            stage_rows<ALIGNED16, TM, kThreads, false>(sA, row_a, k0, K, tid);
+            stage_rows<ALIGNED16, kTileTN, kThreads, false>(sB, row_b, k0, K, tid);
+            __syncthreads();
+            tile_mac_f32<TM>(sA, sB, qm, qn, lr, lc, acc);
+            __syncthreads();
+        }
+    };
+
+    if constexpr (IMPL == kImplDot2) {
+        /* A stage's vote rides its barrier: a wave's ballot into its slot, the barrier, then every
+         * lane reads the TM / 16 slots. The previous stage's readers are past the barrier that
+         * closed it, so the slots are free to write. A tile that meets a value f16 cannot carry
+         * leaves the loop at that stage, every lane together, and runs the f32 chain from k = 0:
+         * the tile is then libref's arithmetic, Inf and NaN included. The two loops are separate
+         * so the dot2 loop's registers are its own. */
+        bool past_any = false;
+        for (int k0 = 0; k0 < K; k0 += kTileKC) {
+            const uint32_t past = stage_rows<ALIGNED16, TM, kThreads, true>(sA, row_a, k0, K, tid) |
+                                  stage_rows<ALIGNED16, kTileTN, kThreads, true>(sB, row_b, k0, K, tid);
+            const bool wave_past = __ballot(past != 0u) != 0;
+            if (lane == 0) sPast[wave] = wave_past ? 1u : 0u;
+            __syncthreads();
+            uint32_t any = 0u;
+#pragma unroll
+            for (int w = 0; w < kThreads / kWave; ++w) any |= sPast[w];
+            if (any) { past_any = true; break; }
+            tile_mac_dot2<TM>(sA, sB, qm, qn, lr, lc, acc);
+            __syncthreads();
+        }
+        if (past_any) {
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+            run_f32();
+        }
+    } else {
+        run_f32();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + lr + 8 * i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + lc + 4 * j;
+            if (n < N) Y[(size_t)m * y_ld + n] = ep(m, n, acc[i][j]);
+        }
+    }
+}
+
+/* Launch tile_kernel for impl: the grid, the block and the two compiled forms. */
+template <bool ALIGNED16, class Ep>
+static inline void tile_launch(int impl, const uint16_t* A, const uint16_t* B, uint16_t* Y,
+                               int M, int N, int K, int a_ld, int b_ld, int y_ld, Ep ep,
+                               hipStream_t st) {
+    const dim3 grid((unsigned)((N + kTileTN - 1) / kTileTN), (unsigned)((M + kTileTM - 1) / kTileTM));
+    const dim3 block((unsigned)(kTileTM * 2));
+#define R2D_TILE_GO(IM, TMV)                                                                     \
+    tile_kernel<ALIGNED16, Ep, IM, TMV><<<grid, block, 0, st>>>(A, B, Y, M, N, K, a_ld, b_ld,   \
+                                                                 y_ld, ep)
+    if (impl == kImplF32) R2D_TILE_GO(kImplF32, kTileTM);
+    else                  R2D_TILE_GO(kImplDot2, kTileTM);
+#undef R2D_TILE_GO
+}
+
 }  /* namespace r2d */
 
 #endif /* R2D_TILE64_H */

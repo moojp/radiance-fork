@@ -12,12 +12,16 @@
  *   tiled (M > 17): a 64 x 64 tile of the output, four waves (128 threads), each wave a 32 x 32
  *     quarter, 4 x 8 outputs a lane. Both operands are staged in LDS per 32-element K stage and
  *     the lane reuses its 4 activation dwords across 8 weight columns and its 8 weight dwords
- *     across 4 rows: 256 MACs for 48 LDS dwords.
+ *     across 4 rows: 256 MACs for 48 LDS dwords. The `impl` tune axis
+ *     picks the arithmetic: 0, the default, folds f16 pairs with v_dot2_f32_f16; 1 is the f32
+ *     chain below.
  *
  * Numerics: every product is an f32 MAC, added one rounding at a time, with no FMA contraction
  * (rad_hipify compiles this file -ffp-contract=off) and no reassociation across k. That is
- * libref's definition, with one qualification: the tiled arm carries each output through the
- * whole K in one lane, so its answer is libref's bit for bit, while the decode arm splits K over
+ * libref's definition, with two qualifications. The tiled arm at impl 0 folds each k pair with
+ * one rounding (v_dot2_f32_f16 over exactly widened operands; r2d_tile64.h states the range and
+ * its guard), which moves well under 0.1% of outputs by one bf16 step; at impl 1 it carries each
+ * output through the whole K in one lane, so its answer is libref's bit for bit. The decode arm splits K over
  * KL = 8 lanes and sums the eight partials in a lane tree, which is a different order of the same
  * arithmetic -- 4e-5 rel_l2 at M <= 16 and up to one bf16 step on an element where that moves it
  * across a rounding boundary. bf16 is widened by a 16-bit shift, so no f16 range limit applies.
@@ -213,17 +217,15 @@ extern "C" int r2d_rad_gemm_bf16(const RadArgs* a, RadStream stream) {
         else              R2D_BF16_DEC(16);
 #undef R2D_BF16_DEC
     } else {
-        const dim3 grid((unsigned)((N + r2d::kTileTN - 1) / r2d::kTileTN),
-                        (unsigned)((M + r2d::kTileTM - 1) / r2d::kTileTM));
-        const dim3 block((unsigned)r2d::kTileThreads);
+        /* The tile row's `impl` tune axis: 0 = the dot2 tile, 1 = the f32 chain (r2d_tile64.h). */
+        const int impl = (int)r2d_geti_or(a, "impl", r2d::kImplDot2);
+        if (impl != r2d::kImplDot2 && impl != r2d::kImplF32) return R2D_NO(RAD_E_INVAL);
         if (aligned16) {
-            r2d::tile64_kernel<true, r2d::StorePlain><<<grid, block, 0, st>>>(
-                Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld, (int)y_ld,
-                r2d::StorePlain{});
+            r2d::tile_launch<true>(impl, Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld,
+                                   (int)y_ld, r2d::StorePlain{}, st);
         } else {
-            r2d::tile64_kernel<false, r2d::StorePlain><<<grid, block, 0, st>>>(
-                Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld, (int)y_ld,
-                r2d::StorePlain{});
+            r2d::tile_launch<false>(impl, Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld,
+                                    (int)y_ld, r2d::StorePlain{}, st);
         }
     }
 

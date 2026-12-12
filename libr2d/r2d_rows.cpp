@@ -292,17 +292,38 @@ static const RadConstraint cGdnConvRecurrentWideAnchor[] = {
     C_IN("state_form", "anchor"), C_IN("group", "256"),
 };
 
+/* ================================================================== tunables */
+
+/* The bf16 tile's arithmetic (r2d_tile64.h). 0, the untuned default: K stages folded as f16 pairs
+ * by v_dot2_f32_f16, with each operand widened exactly and a tile that meets a value f16 cannot
+ * hold rerun on the f32 chain; under 0.1% of outputs land one bf16 step from libref. 1: the f32
+ * chain, libref's bytes bit for bit. Only the tiled arm (M > 16) reads it; the decode arm runs the
+ * same kernel at either point. */
+static const int64_t kImpl2[] = { 0, 1 };
+static const RadTunable tTileImpl[] = {
+    { "impl", kImpl2, NELEM(kImpl2), 0,
+      "the tile's arithmetic: 0 = v_dot2_f32_f16 over exactly widened pairs, 1 = the f32 chain "
+      "(libref's bytes)" },
+};
+static int r2d_impl_tune_valid(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    (void)p; (void)n_p;
+    const long long impl = rad_param_geti(c, n_c, "impl", 0);
+    return impl == 0 || impl == 1;
+}
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
-    ROW_DEV_NOTUNE("r2d_gemm_bf16", "gemm_nt", "gemm",
-                   "RDNA2 wave32 bf16 GEMM: weight-row streaming decode arm (M<=16) and a 64x64 "
-                   "LDS tile above it, f32 MACs in ascending k",
-                   "dtype=bf16, any M, N, K", "bf16 a, b -> bf16 y",
-                   R2D_PRIO, cGemmBf16,
-                   /* launch, scratch, layout, relayout, opd_shape (ROW_DEV_NOTUNE supplies the
-                    * tunable axes and init/fini) */
-                   r2d_rad_gemm_bf16, nullptr, nullptr, nullptr, r2d_shape_gemm_bf16),
+    ROW_DEV("r2d_gemm_bf16", "gemm_nt", "gemm",
+            "RDNA2 wave32 bf16 GEMM: weight-row streaming decode arm (M<=16) and a 64x64 LDS "
+            "tile above it; the tile's impl axis: 0 = v_dot2_f32_f16 over exactly widened f16 "
+            "pairs, 1 = f32 MACs in ascending k",
+            "dtype=bf16, any M, N, K",
+            "bf16 a, b -> bf16 y; impl 1 and the decode arm's f32 chain are libref's arithmetic, "
+            "impl 0 folds each k pair with one rounding (under 0.1% of outputs one bf16 step off)",
+            R2D_PRIO, cGemmBf16, tTileImpl, NELEM(tTileImpl), r2d_impl_tune_valid, nullptr, nullptr,
+            /* launch, scratch, layout, relayout, opd_shape */
+            r2d_rad_gemm_bf16, nullptr, nullptr, nullptr, r2d_shape_gemm_bf16),
 
     ROW_DEV_NOTUNE("r2d_gemm_i8a8h", "gemm_nt_q", "gemm",
                    "RDNA2 wave32 w8a8 trunk GEMM at IQ8R's group: int8 codes both sides, "
@@ -326,15 +347,16 @@ static const RadKernelInfo kKernels[] = {
                    r2d_rad_gemm_i8a8h_g128, nullptr, nullptr, nullptr,
                    r2d_shape_gemm_i8a8h, nullptr),
 
-    ROW_DEV_NOTUNE("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",
-                   "RDNA2 wave32 biased bf16 GEMM: the 64x64 tile of r2d_tile64.h, with the "
-                   "bias, the activation (exact or tanh GELU) and the residual in the store, each "
-                   "step rounded as a separate tensor would be",
-                   "dtype=bf16, act none/gelu/gelu_tanh, bf16 or f32 bias, any M, N, K; `res` may "
-                   "be the output itself",
-                   "bf16 a, b, res and y, bf16 or f32 bias -> bf16 y",
-                   R2D_PRIO, cGemmBiasBf16,
-                   r2d_rad_gemm_nt_bias, nullptr, nullptr, nullptr, r2d_shape_gemm_nt_bias),
+    ROW_DEV("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",
+            "RDNA2 wave32 biased bf16 GEMM: the tile of r2d_tile64.h, with the bias, the "
+            "activation (exact or tanh GELU) and the residual in the store, each step rounded as "
+            "a separate tensor would be; the tile's impl axis as on r2d_gemm_bf16",
+            "dtype=bf16, act none/gelu/gelu_tanh, bf16 or f32 bias, any M, N, K; `res` may "
+            "be the output itself",
+            "bf16 a, b, res and y, bf16 or f32 bias -> bf16 y",
+            R2D_PRIO, cGemmBiasBf16, tTileImpl, NELEM(tTileImpl), r2d_impl_tune_valid, nullptr,
+            nullptr,
+            r2d_rad_gemm_nt_bias, nullptr, nullptr, nullptr, r2d_shape_gemm_nt_bias),
 
     ROW_DEV_NOTUNE("r2d_moe_gemm_bf16", "moe_gemm", "moe",
                    "RDNA2 wave32 grouped bf16 GEMM over an expert-sorted order: one run of one "

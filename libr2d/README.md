@@ -32,10 +32,10 @@ tile is loaded by the lanes that read it, behind a barrier.
 
 | op | row | geometry |
 |---|---|---|
-| `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
+| `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K`; the tile's `impl` axis: 0 the dot2 tile (default), 1 the f32 chain |
 | `gemm_nt_q` | `r2d_gemm_i8a8h` | `dtype=i8a8h`, `group=256`, `K % 256 == 0`, any `M`, `N`; int8 codes both sides, one f32 scale per (row, 256) for the activation and one bf16 a row for the weight |
 | `gemm_nt_q` | `r2d_gemm_i8a8h_g128` | the same two arms at `group=128`, `K % 128 == 0`: the retrieval FFNs' form, one f32 activation scale and one bf16 weight scale per (row, 128 of K) and no second scale level to join |
-| `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
+| `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y`; the same `impl` axis |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
 | `attn_paged` | `r2d_attn_paged_i8` | the same over the int8 cache: `kv_dtype=i8`, head 64/128/256, the key's codes widened by the scale its own row carries |
 | `attn_dense` | `r2d_attn_dense_q64` / `_q72` | `dtype=bf16`, head 64 or 72, `causal=0`, any `gqa` and ragged `cu_seqlens`; one thread a query row, the key rows amortized over the wave's 32 rows |
@@ -72,6 +72,8 @@ a prefill chunk:
   32-element K stage with a 20-dword stride, whose rows land on banks 20 apart -- distinct in their
   low five bits for the 8 rows a lane group reads -- so neither fetch replays. One lane does 256
   MACs for 48 LDS dwords.
+- the tile's arithmetic is the row's `impl` tune axis (below): the dot2 fold by default, the f32
+  chain at `impl=1`.
 
 `r2d_gemm_i8a8h_g128` is `r2d_gemm_i8a8h` with `GRP` = 128: the group is a template parameter, so
 the tile stages one 128-code group and folds between stages instead of two, and the decode arm's lane
@@ -92,12 +94,46 @@ double and rounds once, so a `gelu` stage can differ from libref by a bf16 step 
 sitting near a rounding boundary; `act=none` and the residual add are exact.
 
 Numerics are libref's: f32 MACs, one rounding an add, no FMA contraction (`rad_hipify` compiles
-these units `-ffp-contract=off`) and no reassociation, with bf16 widened by a 16-bit shift. The
-tiled arm carries each output through the whole K in one lane, in ascending k, so its answer is
-libref's bit for bit -- `rad-kbench` measures 0.000e+00 on every `gemm_nt` and `gemm_nt_bias` case
-it records. The decode arm splits K over eight lanes and sums the eight partials in a lane tree,
-which is a different order of the same arithmetic: 4e-5 relative L2 at `M <= 16`, with up to one
-bf16 step on an element that order moves across a rounding boundary.
+these units `-ffp-contract=off`) and no reassociation, with bf16 widened by a 16-bit shift. At
+`impl=1` the tiled arm carries each output through the whole K in one lane, in ascending k, so its
+answer is libref's bit for bit -- `rad-kbench` measures 0.000e+00 on every `gemm_nt` and
+`gemm_nt_bias` case it records. The decode arm splits K over eight lanes and sums the eight partials
+in a lane tree, which is a different order of the same arithmetic: 4e-5 relative L2 at `M <= 16`,
+with up to one bf16 step on an element that order moves across a rounding boundary.
+
+### The dot2 tile (`impl=0`, the default)
+
+The f32 chain spends two VALU instructions on every MAC (`v_mul_f32` and `v_add_f32`, since nothing
+is contracted) plus the bf16 widening: 3045 VALU a K stage in the 64 x 64 tile. The default arm
+stages each K stage as f16 pairs instead and folds a pair with one `v_dot2_f32_f16`: 1149 VALU a
+stage. The re-encoding is exact -- a bf16 of magnitude in [2^-14, 65280] has seven mantissa bits
+and f16 ten -- a product of two f16 is exact in f32, and the instruction rounds `a0*b0 + a1*b1 +
+acc` once. So the products are libref's and only the sum's rounding differs: one rounding a pair
+where libref rounds twice, k still ascending and one accumulator an output, as libr3d's dot2 rows
+(`libr3d/r3d_codecs.h`, `bf16x2_to_f16x2`). Under 0.1% of outputs land one bf16 step from libref's;
+none further.
+
+Outside that range the re-encoding is not exact, and `v_cvt_pkrtz_f16_f32` does not round a large
+value to infinity: it saturates to +-65504, silently. Every staged dword is therefore tested (two
+integer ops, `bf16x2_past_f16`), the stage's barrier carries a ballot of the result, and a tile
+that meets a magnitude above 65280, an infinity or a NaN leaves the dot2 loop and runs the whole K
+again on the f32 chain: that tile is libref's bytes, and an Inf or a NaN lands where libref puts
+it. The test costs about 4% of the arm's rate. Below 2^-14 an operand becomes an f16 subnormal
+(`v_dot2_f32_f16` keeps subnormal operands; the conversion truncates off their grid and flushes
+below 2^-24): an absolute error under 2^-24 an operand, far below an output's bf16 step.
+
+Measured on a Radeon 610M (gfx1036, 2 CUs at 1.9 GHz; the only RDNA2 part this was run on), K = 1024
+to 3072, N = 1024 to 6144, GFLOP/s:
+
+| M | f32 chain (before) | dot2 tile |
+|---|---|---|
+| 20 | 58 | 109 (1.9x) |
+| 32 | 92 | 174 (1.9x) |
+| 64 | 180 | 318 (1.8x) |
+| 96 | 137 | 253 (1.8x) |
+| 128 | 181 | 322 (1.8x) |
+| 512 | 182 | 325 (1.8x) |
+`tests/r2d_tile_device_test.cpp` holds both arms to the contract above on the card.
 
 `r2d_attn_paged` is one wave a (query row, query head): the lanes split the head into
 head_dim / 32 elements each, so a key is one dword a lane group and the dot is one wave butterfly.

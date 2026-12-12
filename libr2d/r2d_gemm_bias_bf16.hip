@@ -15,14 +15,17 @@
  * would leave in the same bytes. `res` may be `y`: the epilogue runs in the thread that owns the
  * element, after the whole product is in its registers, and each element is visited once.
  *
- * The GEMM is r2d_tile64.h's 64 x 64 tile, unaided by the decode arm: the tower is only ever
- * walked over a whole picture's patches, where M is in the hundreds or thousands. The K tail is
- * staged as zeros, so K need not be a multiple of the tile, and `bias` is bf16 or f32.
+ * The GEMM is r2d_tile64.h's 64 x 64 tile (tile_launch), unaided by the decode arm: the tower is
+ * only ever walked over a whole picture's patches, where M is in the hundreds or thousands. The K tail is staged as zeros, so K need not
+ * be a multiple of the tile, and `bias` is bf16 or f32. The `impl` tune axis picks the product's
+ * arithmetic, as on gemm_nt: 0, the default, the dot2 tile; 1, the f32 chain, libref's bytes. The
+ * epilogue is the same in both.
  *
  * The activations are OCML's erff / tanhf, where libref evaluates the same functions in double and
  * rounds once (abi/rad_host_common.h). A gelu stage therefore differs from libref's by up to a
  * bf16 step on an element whose f32 value sits near a rounding boundary, and the tanh stage by
- * less; `act: none` and the residual add are exact.
+ * less; `act: none` and the residual add are exact (at impl 1; at impl 0 the product itself is
+ * the dot2 tile's, which r2d_tile64.h states).
  */
 #include "r2d_args.h"
 #include "r2d_common.h"
@@ -60,18 +63,14 @@ struct StoreBiased {
     }
 };
 
-/* The whole tile, picked over the epilogue and the two alignment cases. */
+/* The whole tile, picked over the epilogue, the two alignment cases and the `impl` arm. */
 template <int ACT, bool BF32B>
-void launch(const uint16_t* Ap, const uint16_t* Bp, const void* bias, const uint16_t* Rp,
+void launch(int impl, const uint16_t* Ap, const uint16_t* Bp, const void* bias, const uint16_t* Rp,
             int r_ld, uint16_t* Yp, int M, int N, int K, long long a_ld, long long b_ld,
             long long y_ld, bool aligned16, bool has_res, hipStream_t st) {
-    const dim3 grid((unsigned)((N + r2d::kTileTN - 1) / r2d::kTileTN),
-                    (unsigned)((M + r2d::kTileTM - 1) / r2d::kTileTM));
-    const dim3 block((unsigned)r2d::kTileThreads);
 #define R2D_BIAS_LAUNCH(AL, RS)                                                                  \
-    r2d::tile64_kernel<AL, StoreBiased<ACT, RS, BF32B>><<<grid, block, 0, st>>>(                 \
-        Ap, Bp, Yp, M, N, K, (int)a_ld, (int)b_ld, (int)y_ld,                                    \
-        StoreBiased<ACT, RS, BF32B>{ bias, Rp, r_ld })
+    r2d::tile_launch<AL>(impl, Ap, Bp, Yp, M, N, K, (int)a_ld, (int)b_ld, (int)y_ld,              \
+                         StoreBiased<ACT, RS, BF32B>{ bias, Rp, r_ld }, st)
     if (has_res) {
         if (aligned16) { R2D_BIAS_LAUNCH(true, true); } else { R2D_BIAS_LAUNCH(false, true); }
     } else {
@@ -142,21 +141,24 @@ extern "C" int r2d_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     const uint16_t* Rp = R ? (const uint16_t*)r2d_p(R) : nullptr;
     uint16_t*       Yp = (uint16_t*)r2d_wp(Y);
     const void*     bp = r2d_p(Bs);
+    /* The `impl` tune axis: 0 = the dot2 tile, 1 = the f32 chain (r2d_tile64.h). */
+    const int impl = (int)r2d_geti_or(a, "impl", r2d::kImplDot2);
+    if (impl != r2d::kImplDot2 && impl != r2d::kImplF32) return R2D_NO(RAD_E_INVAL);
 
     if (bf32) {
-        if (act == 0)      launch<0, true >(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
-        else if (act == 1) launch<1, true >(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
-        else               launch<2, true >(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        if (act == 0)      launch<0, true >(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        else if (act == 1) launch<1, true >(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        else               launch<2, true >(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
     } else {
-        if (act == 0)      launch<0, false>(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
-        else if (act == 1) launch<1, false>(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
-        else               launch<2, false>(Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N, (int)K,
-                                            a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        if (act == 0)      launch<0, false>(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        else if (act == 1) launch<1, false>(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
+        else               launch<2, false>(impl, Ap, Bp, bp, Rp, (int)r_ld, Yp, (int)M, (int)N,
+                                            (int)K, a_ld, b_ld, y_ld, aligned16, R != nullptr, st);
     }
 
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
