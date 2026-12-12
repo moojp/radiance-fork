@@ -140,14 +140,43 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
 }
 
 constexpr long kSwiRowsGrid = 65535;
+__device__ __forceinline__ float swiglu_clamped_elem(float g_in, float u_in, float limit) {
+    const float g = fminf(g_in, limit);
+    const float u = fminf(fmaxf(u_in, -limit), limit);
+    return (g / (1.0f + expf(-g))) * u;
+}
+
 __device__ __forceinline__ void swiglu_clamped_rows(const uint16_t* gu, uint16_t* y, long gp, long yp,
                                                     int n, float limit, long rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
     for (long r = blockIdx.x; r < rows; r += gridDim.x) {
-        const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
-        const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
-        y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+        y[r * yp + i] = f32_to_bf16(
+            swiglu_clamped_elem(bf16_to_f32(gu[r * gp + i]), bf16_to_f32(gu[r * gp + n + i]), limit));
+    }
+}
+
+__device__ __forceinline__ void swiglu_clamped_vec8_rows(const uint16_t* __restrict__ gu,
+                                                         uint16_t* __restrict__ y, long gp, long yp,
+                                                         int n8, float limit, long rows) {
+    const int i = blockIdx.y * 256 + threadIdx.x;
+    if (i >= n8) return;
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        const uint4* __restrict__ g_row = (const uint4*)(gu + (size_t)r * (size_t)gp);
+        const uint4* __restrict__ u_row = g_row + n8;
+        uint4* __restrict__ y_row = (uint4*)(y + (size_t)r * (size_t)yp);
+        const uint4 vg = g_row[i];
+        const uint4 vu = u_row[i];
+        uint4 vy;
+        vy.x = bf16x2_rne_nan(swiglu_clamped_elem(bf16w_lo(vg.x), bf16w_lo(vu.x), limit),
+                              swiglu_clamped_elem(bf16w_hi(vg.x), bf16w_hi(vu.x), limit));
+        vy.y = bf16x2_rne_nan(swiglu_clamped_elem(bf16w_lo(vg.y), bf16w_lo(vu.y), limit),
+                              swiglu_clamped_elem(bf16w_hi(vg.y), bf16w_hi(vu.y), limit));
+        vy.z = bf16x2_rne_nan(swiglu_clamped_elem(bf16w_lo(vg.z), bf16w_lo(vu.z), limit),
+                              swiglu_clamped_elem(bf16w_hi(vg.z), bf16w_hi(vu.z), limit));
+        vy.w = bf16x2_rne_nan(swiglu_clamped_elem(bf16w_lo(vg.w), bf16w_lo(vu.w), limit),
+                              swiglu_clamped_elem(bf16w_hi(vg.w), bf16w_hi(vu.w), limit));
+        y_row[i] = vy;
     }
 }
 
@@ -158,6 +187,15 @@ __global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, 
                                       float limit, long rows) {
     if constexpr (CH::on) gen_chain_wait_vec();
     swiglu_clamped_rows(gu, y, gp, yp, n, limit, rows);
+    if constexpr (CH::on) gen_chain_done();
+}
+
+template <class CH = GenUnchained>
+__global__ void swiglu_clamped_vec8_kernel(const uint16_t* __restrict__ gu,
+                                           uint16_t* __restrict__ y, long gp, long yp, int n8,
+                                           float limit, long rows) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    swiglu_clamped_vec8_rows(gu, y, gp, yp, n8, limit, rows);
     if constexpr (CH::on) gen_chain_done();
 }
 
@@ -185,12 +223,30 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
         y.stride[1] != 1 || gu.stride[0] < 2 * n || y.stride[0] < n || (n + 255) / 256 > 65535)
         return RAD_E_SHAPE;
     const long rows = y.shape[0];
-    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
-                    (unsigned)((n + 255) / 256));
-    if (step)
+    if (step) {
+        const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
+                        (unsigned)((n + 255) / 256));
         return GEN_EMIT(stream, swiglu_step_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
                         (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, limit, rows);
-    if (gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows))
+    }
+    const bool chained = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
+    const bool vec8_ok = (n & 7) == 0 && (gu.stride[0] & 7) == 0 && (y.stride[0] & 7) == 0 &&
+                         (((uintptr_t)gu.data | (uintptr_t)y.data) & 15u) == 0;
+    if (vec8_ok) {
+        const int n8 = (int)(n / 8);
+        const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
+                        (unsigned)((n8 + 255) / 256));
+        if (chained)
+            return GEN_EMIT(stream, swiglu_clamped_vec8_kernel<r4dchain>, grid, dim3(256), 0,
+                            (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0],
+                            n8, limit, rows);
+        return GEN_EMIT(stream, swiglu_clamped_vec8_kernel<GenUnchained>, grid, dim3(256), 0,
+                        (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0],
+                        n8, limit, rows);
+    }
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
+                    (unsigned)((n + 255) / 256));
+    if (chained)
         return GEN_EMIT(stream, swiglu_clamped_kernel<r4dchain>, grid, dim3(256), 0,
                         (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n,
                         limit, rows);
