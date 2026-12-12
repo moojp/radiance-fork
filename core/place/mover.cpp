@@ -1883,26 +1883,30 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
  * a pool slot of its own. Its pool slot has no reader: the unit is resident and the copy into the
  * slot waits on the gate. */
 int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
+    /* File admissions and deposits can take the fixed or host slot a swap frees before
+     * a recall needs it. Keep a backing copy for every lent resident when those caches
+     * compete for the return slot. Fixed residents can still demote into free pool slots. */
+    if (file_vram_) return -1;
     /* Copyless-resident model (--copyless-residents): a funded copy never needs a donor slot (its
      * demotion is a drop, its recall an address change), so donors are reached only by units that
      * own no funded copy - the unfunded residents the planner declined to seed and the classic
      * model's own demotions. Both take a donor exactly as the classic model does. */
     ClassPools& cp = pools_[klass];
     if (cp.n_donated >= cp.n_turn) return -1;
+    const auto kv = std::find_if(cp.lent.begin(), cp.lent.end(),
+                                [](const ClassPools::Lent& l) { return l.lender == kLendKV; });
+    if (kv == cp.lent.end()) return -1;
+    const int64_t lo = kv->first, hi = cp.slab.target(kv->seg);
     DonorRank& d = donors_[klass];
     if (d.at != dispatch_) {
         d.at = dispatch_;
         d.by_layer.assign((size_t)std::max(n_layers_, 1), {});
-        for (const ClassPools::Lent& l : cp.lent) {
-            if (l.lender != kLendKV) continue;
-            const int64_t lo = cp.slab.seg_lo(l.seg), hi = cp.slab.target(l.seg);
-            for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
-                const UnitState& us = unit_[(size_t)u];
-                if (us.klass != (int32_t)klass || us.slab_slot < lo || us.slab_slot >= hi) continue;
-                const int32_t ul = plan_->units[(size_t)u].layer;
-                if (ul < 0 || ul >= n_layers_) continue;
-                d.by_layer[(size_t)ul].push_back({ heat ? heat->heat(u) : 0.0f, u });
-            }
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != (int32_t)klass || us.slab_slot < lo || us.slab_slot >= hi) continue;
+            const int32_t ul = plan_->units[(size_t)u].layer;
+            if (ul < 0 || ul >= n_layers_) continue;
+            d.by_layer[(size_t)ul].push_back({ heat ? heat->heat(u) : 0.0f, u });
         }
         for (auto& v : d.by_layer) std::sort(v.begin(), v.end());
     }
@@ -1921,8 +1925,8 @@ int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
         pick->pop_back();
         UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.pool_slot < 0 || us.slab_slot < 0) continue;
-        if (us.tier != Tier::VRAM || us.site != Site::Device || !cp.slab.covered(us.slab_slot))
-            continue;
+        if (us.tier != Tier::VRAM || us.site != Site::Device ||
+            us.slab_slot < lo || us.slab_slot >= hi) continue;
         if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
         const int64_t g = us.pool_slot;
         us.pool_slot = -1;
@@ -2240,6 +2244,13 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
      * copies land. A donor with nowhere to go stays and the recall finishes short by its slot
      * (a later recall or balance() moves it); aborting instead would leak the slots already
      * taken off their units. */
+    const auto recalled = [lender](const ClassPools& cp, int64_t slot) {
+        for (const ClassPools::Lent& l : cp.lent)
+            if (l.lender == lender)
+                return slot >= cp.slab.target(l.seg) &&
+                       slot < l.first + (int64_t)l.need.size();
+        return false;
+    };
     std::vector<std::pair<size_t, int64_t>> freed;
     std::vector<int32_t> moved;
     int stuck = 0;
@@ -2248,7 +2259,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         UnitState& us = unit_[(size_t)u];
         if (us.klass < 0 || us.slab_slot < 0) continue;
         ClassPools& cp = pools_[(size_t)us.klass];
-        if (!cp.is_flex(us.slab_slot) || cp.slab.covered(us.slab_slot)) continue;
+        if (!recalled(cp, us.slab_slot)) continue;
         if (us.pool_slot < 0) {
             const int64_t from = us.slab_slot;
             int64_t to = cp.slab.take();
@@ -2330,7 +2341,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         const int32_t klass = unit_[(size_t)m.unit].klass;
         if (klass < 0) continue;
         ClassPools& cp = pools_[(size_t)klass];
-        if (!cp.is_flex(m.slab_slot) || cp.slab.covered(m.slab_slot)) continue;
+        if (!recalled(cp, m.slab_slot)) continue;
         if (m.frees_slab()) cp.slab.add_free(m.slab_slot);
         if (heat && m.kind != Move::Kind::Stage && m.kind != Move::Kind::Release)
             heat->set_busy(m.unit, false);

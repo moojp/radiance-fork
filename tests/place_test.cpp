@@ -201,9 +201,11 @@ struct MoverRig {
     RadStream s = nullptr;
     std::string file_to_remove;
 
-    int init(const Program& prog, const Plan& p, const std::string& container_path = {}) {
+    int init(const Program& prog, const Plan& p, const std::string& container_path = {},
+             int turnover = RAD_PLACE_TURNOVER_SLOTS) {
         MoverConfig mc;
         mc.container_path = container_path;
+        mc.turnover_slots = turnover;
         int st = m.init(prog, p, mc);
         if (st < 0) return st;
         st = rad_stream_create(&s, 0);
@@ -2513,6 +2515,57 @@ TEST(a_demotion_with_no_slab_slot_takes_no_host_copy) {
     CHECK(!r.h.busy(pooled));
 }
 
+/* A full file-tier pool has no spare backing for a borrowed slot after a donation. */
+TEST(file_tier_lent_experts_keep_host_backing_when_the_pool_is_full) {
+    Fixture f;
+    build_moe_layers(f, 2, 8, MiB, MiB / 2);
+    Loan kv;
+    MoverRig rig;
+    const auto path = own_file("place_test_file_loan.rad");
+    const auto img = write_container(f, path);
+    if (img.empty()) SKIP("the working directory has no O_DIRECT");
+    rig.file_to_remove = path;
+
+    Config c = make_config("expert_tiered", 26,
+                           (file_stage_reserve(MiB + MiB / 2, true) + 3 * MiB) / MiB);
+    c.weights_disk_tier = true;
+    Plan p;
+    REQUIRE_EQ(run_plan(f.prog, c, &p), RAD_OK);
+    REQUIRE(p.file_stage_vram > 0);
+    CHECK_OK(rig.init(f.prog, p, path, 1));
+    HeatEngine h;
+    CHECK_OK(h.init(p, HeatParams{}));
+    int32_t victim = -1;
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u) {
+        const MoveUnit& unit = p.units[(size_t)u];
+        if (unit.tier == Tier::VRAM && unit.movable) { victim = u; break; }
+    }
+    REQUIRE(victim >= 0);
+    auto addr = [&](int32_t u) {
+        return rig.m.residency()->lookup(p.units[(size_t)u].weights.front())->ptr;
+    };
+    auto& m = rig.m;
+    CHECK_OK(m.lend_from(Mover::kLendKV, kv.strips));
+    CHECK_OK(m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (int d = 0; d < 6; ++d) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(rad_stream_sync(rig.s));
+        CHECK_OK(m.begin_dispatch(d, &h));
+        CHECK_OK(m.balance(&h));
+    }
+    REQUIRE(m.loan_held(Mover::kLendKV) > 0);
+    const auto* resident = addr(victim);
+    Swap s;
+    s.demote = victim;
+    CHECK_EQ(m.issue(s, &h), RAD_E_FULL);
+    CHECK_OK(m.reclaim(Mover::kLendKV, 0, &h));
+    CHECK_EQ(m.loan_held(Mover::kLendKV), 0);
+    CHECK_EQ(addr(victim), resident);
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u)
+        if (p.units[(size_t)u].tier == Tier::HostPinned)
+            CHECK(!kv.inside(addr(u)) && h.tier(u) == Tier::HostPinned);
+}
+
 /* A loan shrinking under a donor moves it out before the slot is given back (balance's sweep):
  * an on-card copy into the budgeted slot its victim left, and the shrink completes once it lands.
  * The working slot it took is rebuilt by demoting the coldest budgeted unit, and every unit's
@@ -2628,6 +2681,8 @@ TEST(a_second_lender_is_recalled_without_touching_the_first) {
     CHECK(in_arena > 0);
     const int64_t kv_held = r.m.loan_held(Mover::kLendKV);
 
+    /* A KV shrink not yet served by balance must not be swept into the arena recall. */
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, 0));
     CHECK_OK(r.m.reclaim(Mover::kLendArena, 0, &r.h));
     CHECK_EQ(r.m.loan_held(Mover::kLendArena), (int64_t)0);
     CHECK_EQ(r.m.loan_held(Mover::kLendKV), kv_held);
@@ -2637,7 +2692,8 @@ TEST(a_second_lender_is_recalled_without_touching_the_first) {
         kv_after += r.loan.inside(r.addr(u));
     }
     CHECK_EQ(kv_after, in_kv);
-    CHECK_EQ(r.m.loan(Mover::kLendKV), kv_part);
+    CHECK_EQ(r.m.loan(Mover::kLendKV), 0);
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, kv_part));
 
     /* Re-lent: the arena's slots fill again while the cache's stay put. */
     CHECK_OK(r.m.set_loan(Mover::kLendArena, r.m.loan_ceiling(Mover::kLendArena)));
