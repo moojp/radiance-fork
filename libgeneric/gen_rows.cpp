@@ -1576,19 +1576,19 @@ ROW_DEV_NOTUNE("lora_expand_scalar", "lora_expand", "gemm",
 /* ------------------------------------------------ Qwen4-Exp on any AMD GPU (gen_hc.hip, ...) */
 ROW_DEV_NOTUNE("gen_attn_dense_bf16", "attn_dense", "attn",
     "dense varlen self-attention: attn_cross_bf16's kernel with each entry's keys its own rows; up to eight query rows a workgroup at gqa 1",
-    "head_dim 32..256 (a multiple of 32), any gqa, causal or not; no window, block mask or fractional segments (refused at launch)",
+    "head_dim 32..256 (a multiple of 32), any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
     "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
     GEN_PRIO_ONLY, cAttnDenseBf16, gen_rad_attn_dense),
 
 ROW_DEV_NOTUNE("gen_attn_dense_h72_bf16", "attn_dense", "attn",
     "attn_dense_bf16 at head_dim 72 (a vision tower's): the lanes past 72 of the third 32-wide slice masked",
-    "head_dim 72, any gqa, causal or not",
+    "head_dim 72, any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
     "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
     GEN_PRIO_ONLY, cAttnDenseH72Bf16, gen_rad_attn_dense),
 
 ROW_DEV_NOTUNE("gen_attn_dense_h80_bf16", "attn_dense", "attn",
     "attn_dense_bf16 at head_dim 80",
-    "head_dim 80, any gqa, causal or not",
+    "head_dim 80, any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
     "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
     GEN_PRIO_ONLY, cAttnDenseH80Bf16, gen_rad_attn_dense),
 

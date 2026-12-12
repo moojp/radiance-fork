@@ -1321,8 +1321,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_INVAL;
         }
         /* The quantised GEMM takes two equal tables by parity; with four classes
-         * (Config::ff_lo4), four tables with the first n_reg % 4 one longer, so any count works. */
-        if (!(c.ff_hi4[0] > 0) && n_reg % 2) {
+         * (Config::ff_lo4), four tables with the first n_reg % 4 one longer, so any count works.
+         * A rank owning whole experts takes four whole-width classes when its count is odd (see
+         * `ncls` below). */
+        const bool whole = c.n_expert != c.n_expert_all && !(c.ff_hi[0] > 0);
+        if (!(c.ff_hi4[0] > 0) && !whole && n_reg % 2) {
             fprintf(stderr, "radiance: layer %d keeps %zu experts plain bf16 on this rank, which "
                             "leaves %lld quantised; they come in pairs on a rank so the rest split "
                             "into two equal tables by parity\n", l, prot.size(), (long long)n_reg);
@@ -1493,6 +1496,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * the parity classes. */
     const bool split = c.ff_hi[0] > 0 || c.ff_hi4[0] > 0;
     ncls = c.ff_hi4[0] > 0 ? 4 : 2;
+    /* A rank owning whole experts (more ranks than an expert has blocks) holds an odd count of
+     * one rate when the layer keeps an unpaired expert of its range plain bf16. Parity tables
+     * would then differ by one, so that layer takes four classes, each the whole width
+     * (`moe_gemm_q_mod4` with no slicing): four tables, the first n % 4 one longer. */
+    if (!split && !c.expert_mx && !act_bf16() && c.n_expert != c.n_expert_all)
+        for (const Cohort& co : cohorts)
+            if (co.len % 2) ncls = 4;
     if (c.expert_mx && ncls == 4) {
         fprintf(stderr, "radiance: MXFP4 experts use two parity tables; use equal TP width slices\n");
         return RAD_E_UNSUPPORTED;

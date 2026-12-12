@@ -630,7 +630,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * decides whether that split is used, and the expert is declared on this rank either way
          * (whole, or a slice under the parity split), so the block skips exactly the map the probe
          * made. */
-        mc.probed_expert = (g.world > 1 && mc.n_expert % g.world == 0)
+        /* Whole experts per rank when the world outnumbers an expert's blocks (the last branch
+         * below): pairs of experts, the first pairs % world ranks taking one pair more. Worked
+         * out here, before the probe, so that the probe reads an expert this rank owns. */
+        const int64_t nb_all = g.n_ff_all % RAD_SCALE_GROUP ? 0 : g.n_ff_all / RAD_SCALE_GROUP;
+        const bool    whole_ep = g.world > 1 && nb_all > 0 && nb_all % g.world != 0 &&
+                                 g.world > nb_all && mc.n_expert % 2 == 0 &&
+                                 mc.n_expert / 2 >= g.world;
+        int64_t ep_first = 0, ep_pairs = 0;
+        if (whole_ep) {
+            const int64_t pairs = mc.n_expert / 2, base_p = pairs / g.world,
+                          extra = pairs % g.world;
+            ep_pairs = base_p + (g.rank < extra ? 1 : 0);
+            ep_first = 2 * ((int64_t)g.rank * base_p + std::min<int64_t>(g.rank, extra));
+        }
+        mc.probed_expert = whole_ep ? ep_first
+                         : (g.world > 1 && mc.n_expert % g.world == 0)
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
             MoeQ::Src ps{};
@@ -773,8 +788,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  * whole experts' outputs as it sums slices. Routing is random, so a step waits on
                  * the rank that drew the most experts (the cost the parity split avoids, see
                  * above), which is what serving at this many ranks costs. */
-                const int64_t pairs = mc.n_expert_all / 2;
-                if (mc.n_expert_all % 2 || pairs < g.world) {
+                if (!whole_ep) {
                     fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d "
                                     "ranks cannot each take a whole block of in both parities, and "
                                     "%lld experts do not give each rank an even count of whole "
@@ -783,12 +797,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             (long long)mc.n_expert_all);
                     return RAD_E_INVAL;
                 }
-                const int64_t base_p = pairs / g.world, extra = pairs % g.world;
-                const int64_t my_p   = base_p + (g.rank < extra ? 1 : 0);
-                const int64_t first  = g.rank * base_p + std::min<int64_t>(g.rank, extra);
                 mc.n_ff_exp    = g.n_ff_all;
-                mc.n_expert    = 2 * my_p;
-                mc.expert_base = 2 * first;
+                mc.n_expert    = 2 * ep_pairs;
+                mc.expert_base = ep_first;
                 rad_note(b, "routed experts: %lld blocks of %d do not reach %d ranks, so rank %d "
                             "owns experts [%lld, %lld) of %lld whole",
                          (long long)nb, RAD_SCALE_GROUP, g.world, g.rank,

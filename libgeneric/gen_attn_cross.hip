@@ -50,6 +50,10 @@ struct XArgs {
     int n_seq, gqa, causal;
     int rows;                                      /* query rows a workgroup */
     float scale;
+    /* attn_dense's bounds (libref's attn_dense, docs/OPS.md), 0 for none: a sliding window
+     * (`window`, and a non-causal right side `wright`), a block mask (`block`), and cu_seqlens
+     * read in units of `cdiv` rows. attn_cross passes 0, 0, 0, 1. */
+    int window, wright, block, cdiv;
 };
 
 /* A 32-lane group's (query row, head): rows `rows` consecutive query rows of one KV head, each with
@@ -74,20 +78,35 @@ __global__ __launch_bounds__(kMaxGroups * 32) void xattn_kernel(XArgs A)
 
     /* The entry holding row i: the last s with cu[s] <= i (an empty entry never holds a row). A
      * group whose row is outside every entry, or past the last row, only helps load tiles. */
-    const bool row_ok = r < A.rows && i < A.tq && i >= A.cu[0] && i < A.cu[A.n_seq];
+    const int cd = A.cdiv;
+    const bool row_ok = r < A.rows && i < A.tq && i >= A.cu[0] / cd && i < A.cu[A.n_seq] / cd;
     long long k0 = 0, jend = 0;
     if (row_ok) {
         int lo = 0, hi = A.n_seq;
         while (hi - lo > 1) {
             const int mid = (lo + hi) >> 1;
-            if (A.cu[mid] <= i) lo = mid; else hi = mid;
+            if (A.cu[mid] / cd <= i) lo = mid; else hi = mid;
         }
-        const long long b0 = A.cu[lo];
-        k0 = A.cuk[lo];
-        long long k1 = A.cuk[lo + 1];
+        const long long b0 = A.cu[lo] / cd;
+        k0 = A.cuk[lo] / cd;
+        long long k1 = A.cuk[lo + 1] / cd;
         if (k1 > A.tk) k1 = A.tk;
         jend = k1;
-        if (A.causal && k0 + (i - b0) + 1 < jend) jend = k0 + (i - b0) + 1;
+        /* This row's place among its run's keys; attn_dense's bounds as libref applies them. */
+        const long long pos = k0 + (i - b0);
+        if (A.causal && pos + 1 < jend) jend = pos + 1;
+        if (A.window > 0) {
+            if (pos - A.window + 1 > k0) k0 = pos - A.window + 1;
+            if (!A.causal) {
+                const long long rgt = pos + (A.wright > 0 ? A.wright : A.window);
+                if (rgt < jend) jend = rgt;
+            }
+        }
+        if (A.block > 0) {
+            const long long blk = (long long)A.cuk[lo] / cd + (i - b0) / A.block * A.block;
+            if (blk > k0) k0 = blk;
+            if (blk + A.block < jend) jend = blk + A.block;
+        }
         if (jend < k0) jend = k0;
     }
     if (lane == 0) { s_lo[grp] = row_ok ? k0 : (long long)1 << 62; s_hi[grp] = row_ok ? jend : 0; }
@@ -184,7 +203,8 @@ bool head_rows(const RadTensor* t, long long hd, long long* n_tok, long long* n_
 bool hd_ok(long long hd) { return hd > 0 && hd <= kMaxHD && (hd % 32 == 0 || hd == 72 || hd == 80); }
 
 int launch(const RadArgs* a, RadStream stream, const RadTensor* Q, const RadTensor* K,
-           const RadTensor* V, const RadTensor* CU, const RadTensor* CUK, const RadTensor* O)
+           const RadTensor* V, const RadTensor* CU, const RadTensor* CUK, const RadTensor* O,
+           bool dense)
 {
     if (!Q || !K || !V || !CU || !CUK || !O || !Q->data || !K->data || !V->data || !CU->data ||
         !CUK->data || !O->data)
@@ -221,6 +241,16 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor* Q, const RadTens
     A.gqa = (int)gqa;
     A.causal = (int)causal;
     A.scale = (float)gen_getf(a, "scale", 1.0 / std::sqrt((double)hd));
+    A.cdiv = 1;
+    if (dense) {
+        const long long win = gen_geti_or(a, "window", 0), wr = gen_geti_or(a, "window_right", 0);
+        const long long blk = gen_geti_or(a, "block", 0), cdv = gen_geti_or(a, "cu_div", 1);
+        /* libref's rule: the right side is a non-causal window's. */
+        if (win < 0 || wr < 0 || blk < 0 || cdv <= 0 || win > 0x7fffffff || wr > 0x7fffffff ||
+            blk > 0x7fffffff || cdv > 0x7fffffff || (wr > 0 && (causal || win == 0)))
+            return GEN_NO(RAD_E_SHAPE);
+        A.window = (int)win; A.wright = (int)wr; A.block = (int)blk; A.cdiv = (int)cdv;
+    }
 
     const int hp = gqa < kMaxGroups ? (int)gqa : kMaxGroups;
     A.rows = kMaxGroups / hp;
@@ -250,18 +280,18 @@ extern "C" int gen_rad_attn_cross(const RadArgs* a, RadStream stream)
     using namespace gen_xattn;
     if (!a || a->n_t < 6) return GEN_NO(RAD_E_INVAL);
     return launch(a, stream, gen_opt(a, 0), gen_opt(a, 1), gen_opt(a, 2), gen_opt(a, 3),
-                  gen_opt(a, 4), gen_opt(a, 5));
+                  gen_opt(a, 4), gen_opt(a, 5), false);
 }
 
-/* attn_dense: q, k, v, cu_seqlens, out -- attn_cross with each entry's keys its own rows. The
- * window, block-mask and fractional-segment forms are other rows' (refused here, not ignored). */
+/* attn_dense: q, k, v, cu_seqlens, out -- attn_cross with each entry's keys its own rows, and
+ * libref's sliding window (window, window_right), block mask (block) and fractional segments
+ * (cu_div). Its rows cannot constrain those away: a constraint on an optional key the caller
+ * leaves out does not hold, so every plain caller would lose the row. */
 extern "C" int gen_rad_attn_dense(const RadArgs* a, RadStream stream)
 {
     using namespace gen_xattn;
     if (!a || a->n_t < 5) return GEN_NO(RAD_E_INVAL);
-    if (gen_geti_or(a, "window", 0) != 0 || gen_geti_or(a, "window_right", 0) != 0 ||
-        gen_geti_or(a, "block", 0) != 0 || gen_geti_or(a, "cu_div", 1) != 1)
-        return GEN_NO(RAD_E_UNSUPPORTED);
     const RadTensor* cu = gen_opt(a, 3);
-    return launch(a, stream, gen_opt(a, 0), gen_opt(a, 1), gen_opt(a, 2), cu, cu, gen_opt(a, 4));
+    return launch(a, stream, gen_opt(a, 0), gen_opt(a, 1), gen_opt(a, 2), cu, cu, gen_opt(a, 4),
+                  true);
 }

@@ -7,7 +7,10 @@
  * cards that is one card a rank and real peer traffic.
  *
  *   hipcc -std=c++17 -O2 -ffp-contract=off --offload-arch=gfx906 -Ilibv20 -Ikernelcommon -Iabi \
- *         -Icore/include tools/v20_nrank_test.hip -o v20_nrank_test -lpthread
+ *         -Icore/include tools/v20_nrank_test.hip -o v20_nrank_test -lpthread \
+ *         -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib
+ *   (the -L and rpath keep the link on /opt/rocm where the distribution also ships an older
+ *   libamdhip64.so.5 in /lib)
  *   ./v20_nrank_test [world_lo world_hi [small]]          (default 3 6)
  *
  * With fewer cards than ranks, several ranks share a card and their kernels spin waiting for each

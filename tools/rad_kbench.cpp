@@ -2696,9 +2696,12 @@ int main(int argc, char** argv) {
         return RAD_OK;
     };
 
+    /* --graph launches nothing, so it initialises nothing: a collective's init() rendezvouses
+     * with peers a lone rank does not have (it would wait out the timeout on a GPU, and fail at
+     * once without one). */
     Program prog;
-    if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr,
-                          rad_container_sources(f)) < 0) return 1;
+    if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr, rad_container_sources(f),
+                          /*instances=*/graph_path.empty()) < 0) return 1;
     load_t.stop();
 
     if (!graph_path.empty()) {
