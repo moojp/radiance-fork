@@ -233,6 +233,12 @@ string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
 target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
 
+# Restrict the experiment to dedicated gfx1103 builds.
+option(R3D_EXPERIMENT_H128_WMMA "Try single-sequence H128 GQA8 WMMA prefill" ON)
+if(R3D_EXPERIMENT_H128_WMMA AND R3D_GPU_TARGETS STREQUAL "gfx1103")
+  target_compile_definitions(libr3d PRIVATE R3D_EXPERIMENT_H128_WMMA)
+endif()
+
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
 # in the .so is caught too.

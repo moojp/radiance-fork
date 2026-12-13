@@ -532,6 +532,9 @@ int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStrea
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
 /* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
+#ifdef R3D_EXPERIMENT_H128_WMMA
+int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s);
+#endif
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);

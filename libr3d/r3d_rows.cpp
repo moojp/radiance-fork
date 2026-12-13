@@ -1307,6 +1307,13 @@ static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
 };
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
+#ifdef R3D_EXPERIMENT_H128_WMMA
+static const RadConstraint cExperimentalH128G8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_EQ("head_dim", 128),
+    C_EQ("gqa", 8), C_EQ("n_head", 16), C_EQ("block_size", 16),
+    C_EQ("window", 0), C_EQ("causal", 1), C_GE("q_len", 64),
+};
+#endif
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_GE("q_len", 17) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
@@ -2430,6 +2437,15 @@ ROW_DEV_NOTUNE("attn_paged_bf16_decode", "attn_paged", "attn",
     "head_dim 128; q_len <= 16; two passes over the blocks -- scores are recomputed in the second so the softmax sum accumulates ascending like the reference, and a masked key is never exponentiated; the block bounds come from the workgroup's 16 rows, because the staged tile is shared",
     "bf16 q and out, bf16 cache, i32 block_table and seqused; a descale on a bf16 cache is refused",
     R3D_PRIO_ATTN_DECODE, cAttnBf16Decode, r3d_rad_attn_decode_h128, attn_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+#ifdef R3D_EXPERIMENT_H128_WMMA
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_wmma_experimental", "attn_paged", "attn",
+    "single-sequence causal WMMA prefill with online softmax and generic batch fallback",
+    "16 heads, head_dim 128, gqa 8, block 16, full context, q_len >= 64",
+    "bf16 q, kv and out, bf16 QK and f16 PV on the matrix path",
+    R3D_PRIO_ATTN_PREFILL + 5, cExperimentalH128G8, r3dh_rad_attn_window_h128_gqa8_bf16,
+    nullptr, nullptr, nullptr, r3d_shape_attn_paged),
+#endif
 
 ROW_DEV_NOTUNE("attn_paged_bf16_prefill", "attn_paged", "attn",
     "the same walk over a 16-token query tile, for a chunk that is wider than the decode bucket",
