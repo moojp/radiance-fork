@@ -158,6 +158,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
+| `aligner` | none | A speech model's aligner: the fleet model (one serving `/v1/audio/align`) that times its words when a request sets `timestamp_granularities`; see "Word times" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
@@ -239,7 +240,7 @@ option reads no plugin.
 | **Embeddings, Rerank & Classify** | `POST /v1/embeddings`, `POST /v1/rerank` (also ModernBERT cross-encoders, declared at convert with `rad-convert --set retrieval.type=rerank`), `POST /v1/classify` (sequence classifiers; vLLM's request and response) |
 | **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` (served only when the container declares one: convert with `rad-convert --set decision.type=d1\|clef\|mica\|readout\|hsdecide`; `rad-convert` sets `laya` for a Laya checkpoint directory, and `hsdecide` reads the release's `decision.json` beside the checkpoint) |
 | **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` |
-| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `GET /v1/audio/voices`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
+| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `GET /v1/audio/voices`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `POST /v1/audio/align`, `WS /v1/realtime` |
 | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
@@ -353,6 +354,48 @@ request's own `references` win, and a name the library doesn't hold is the model
 library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
 built-in voices are not listed; their names are in the model's documentation. There is no
 default folder.
+
+**Word times (`/v1/audio/align`):** a forced aligner (Qwen3-ForcedAligner-0.6B) answers where each
+word of a known transcript is spoken. It takes the recording and its text as a form, and an
+optional `language`:
+
+```sh
+curl -s localhost:8000/v1/audio/align -F model=aligner -F file=@speech.wav \
+  -F text='For just now he was not allowed to speak out loud'
+# {"task":"align","language":"","duration":3.2,"text":"For just now he was not allowed ...",
+#  "words":[{"word":"For","start":0.0,"end":0.16},{"word":"just","start":0.16,"end":0.48}, ...],
+#  "usage":{"type":"tokens","input_tokens":78,"output_tokens":0,"total_tokens":78}}
+```
+
+The words are the transcript's letters and numbers: punctuation is dropped, each CJK character is a
+word of its own, and Japanese and Korean, which need a morphological analyser, are refused. A clip
+is timed in one pass of up to 300 s; the aligner's plugin option `align-seconds` (`qwen3asr_bf16`, 30 to
+300) lowers that bound, and its audio encoder's memory with it, without changing any time:
+
+```yaml
+models:
+  aligner:
+    model: /srv/models/Qwen3-ForcedAligner-0.6B-hf
+    preload: false               # loaded on the first request that needs it
+    ttl: 300                     # and unloaded once idle (park: unload), if wanted
+    park: unload
+    plugin-options:
+      qwen3asr_bf16: { align-seconds: 60 }
+  ming3-tts:
+    model: /srv/models/ming3-tts-bf16.rad
+    aligner: aligner             # this model's requests may ask for word times
+```
+
+A speech model whose entry names an `aligner` answers `"timestamp_granularities": ["word"]` on
+`/v1/audio/speech` with each word's time in the audio it made: each piece is aligned with its own
+text once it is generated, its times placed after the audio of the pieces before it. The response
+is then JSON, `{"audio": <base64 in response_format>, "response_format", "sample_rate",
+"channels", "words": [{"word", "start", "end"}]}`; streamed as events, each piece's words follow its
+audio as a `speech.audio.words` event (`{"piece": i, "words": [...]}`) before `speech.audio.done`.
+Without the field nothing is aligned and the aligner is never loaded. The field is refused on a
+model whose entry names no aligner (a music model, or a single-model server: align the audio with
+`/v1/audio/align` instead) and with `stream_format: "audio"`, whose bytes cannot carry the words.
+The aligner must fit on the cards beside the speech model, or wait for room as any request does.
 
 **Live concurrency tuning:**
 ```sh

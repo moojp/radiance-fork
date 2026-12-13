@@ -82,7 +82,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/nemotron35_embed` | `/v1/embeddings`, `/v1/rerank` | Nemotron-3.5-Embed (1B/8B, text + Pixtral vision) & Rerank 8B |
 | `arch/nomicbert` | `/v1/embeddings` | `nomic-embed-text-v2-moe` (BF16) |
 | `arch/modernbert` | `/v1/embeddings`, `/classify` | ModernBERT encoders and sequence classifiers (BF16) |
-| `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription) |
+| `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/audio/align` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription); Qwen3-ForcedAligner-0.6B (word times of a known transcript, 11 languages, clips up to 300 s) |
 
 ---
 
