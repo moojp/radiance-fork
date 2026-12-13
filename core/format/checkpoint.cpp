@@ -3617,6 +3617,24 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     if (map_json && lora_map_read(*map_json, &strips, &rules) < 0) return RAD_E_FORMAT;
     for (const char* pre : kLoraPrefixes) strips.push_back(pre);
 
+    /* PEFT's `target_parameters` (LoRA on a stacked expert parameter): adapter_config.json beside
+     * the adapter lists the parameters, and the safetensors names only their parent module. */
+    std::vector<std::string> tparams;
+    {
+        const std::filesystem::path dir = std::filesystem::is_directory(path, ec)
+                                              ? std::filesystem::path(path)
+                                              : std::filesystem::path(path).parent_path();
+        const std::string cfg = (dir / "adapter_config.json").string();
+        if (std::filesystem::exists(cfg, ec)) {
+            Json j;
+            std::string why;
+            if (read_checkpoint_json(cfg, &j, &why) == RAD_OK && j.is_object() &&
+                j.contains("target_parameters") && j["target_parameters"].is_array())
+                for (const auto& t : j["target_parameters"])
+                    if (t.is_string()) tparams.push_back(t.get<std::string>());
+        }
+    }
+
     /* One pair's A/B/alpha, by module; `module` keeps the wrapper prefix, so the lookup below
      * strips it. */
     struct Pair { std::string module; const StTensor *a = nullptr, *b = nullptr, *al = nullptr; };
@@ -3780,6 +3798,75 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 auto it = km.find(p.module.substr(10));
                 if (it != km.end() && it->second) tg.push_back(it->second);
             }
+            /* A stacked expert parameter: the one `target_parameters` entry under this module,
+             * a rank-3 [E, N, K] tensor, A [E r, K] and B [N, E r]. */
+            if (tg.empty() && !tparams.empty()) {
+                const SrcTensor* X = nullptr;
+                int hits = 0;
+                for (const std::string& tp : tparams)
+                    for (const std::string* m : { &norm, &norm2 })
+                        if (tp.size() > m->size() + 1 && tp.compare(0, m->size(), *m) == 0 &&
+                            tp[m->size()] == '.' && tp.find('.', m->size() + 1) == std::string::npos) {
+                            const SrcTensor* W = find(tp);
+                            if (!W) W = find(tp + ".weight");
+                            if (!W)
+                                for (const char* pre : kLoraCkptPrefixes)
+                                    if ((W = find(std::string(pre) + tp)) != nullptr) break;
+                            if (W && W != X) { X = W; ++hits; }
+                            break;
+                        }
+                if (hits > 1) {
+                    RAD_ERR("lora: '%s' targets several parameters of one module; a merge needs "
+                            "one A/B pair a parameter", p.module.c_str());
+                    return RAD_E_UNSUPPORTED;
+                }
+                if (X) {
+                    const StTensor& A = *p.a;
+                    const StTensor& B = *p.b;
+                    const auto plain = [](uint32_t d) {
+                        return d == RAD_BF16 || d == RAD_F16 || d == RAD_F32;
+                    };
+                    if (X->shape.size() != 3 || X->gptq_bits || X->ct_group ||
+                        X->rad_dtype == RAD_DT_INVALID || !plain(X->rad_dtype)) {
+                        RAD_ERR("lora: '%s' is not a plain bf16/f16/f32 stack of expert matrices "
+                                "[E, N, K]", X->name.c_str());
+                        return RAD_E_UNSUPPORTED;
+                    }
+                    const int64_t E = X->shape[0], N = X->shape[1], K = X->shape[2];
+                    if (A.shape.size() != 2 || B.shape.size() != 2 || A.shape[0] % E ||
+                        A.shape[0] <= 0 || A.shape[1] != K || B.shape[0] != N ||
+                        B.shape[1] != A.shape[0] || A.shape[0] / E > 64) {
+                        RAD_ERR("lora: '%s' [a %lld x %lld, b %lld x %lld] is not an expert-stacked "
+                                "pair for '%s' [%lld x %lld x %lld] (a [E r, K], b [N, E r])",
+                                p.module.c_str(), (long long)A.shape[0],
+                                A.shape.size() > 1 ? (long long)A.shape[1] : 0LL,
+                                (long long)B.shape[0], B.shape.size() > 1 ? (long long)B.shape[1] : 0LL,
+                                X->name.c_str(), (long long)E, (long long)N, (long long)K);
+                        return RAD_E_FORMAT;
+                    }
+                    if (!plain(A.dtype) || !plain(B.dtype) || !A.data || !B.data) {
+                        RAD_ERR("lora: '%s' ships A/B in dtypes the merge cannot read", p.module.c_str());
+                        return RAD_E_UNSUPPORTED;
+                    }
+                    const int64_t r = A.shape[0] / E;
+                    float scale = (float)strength;
+                    if (p.al) {
+                        if (!p.al->data || (p.al->shape.empty() ? 1 : p.al->numel()) != 1) {
+                            RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
+                            return RAD_E_FORMAT;
+                        }
+                        scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
+                    }
+                    LoraPatch lp{ &A, &B, 0, K, scale };
+                    lp.n_expert = E;
+                    lp.r = r;
+                    lp.expert_rows = N;
+                    staged.push_back({ index_[X->name], lp });
+                    staged_merged.push_back(X->name);
+                    ++n_merged;
+                    continue;
+                }
+            }
             if (tg.empty()) {
                 RAD_ERR("lora: '%s' names a module this checkpoint does not ship as "
                         "'<module>.weight' (nor stripped of a known wrapper prefix)%s",
@@ -3942,7 +4029,18 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
         v.loras = st.loras;
         const int64_t stride =
             st.shape.size() == 2 ? 1 : st.numel() / (st.shape[0] * st.shape.back());
-        for (LoraPatch& lp : v.loras) lp.b_row_off += (int64_t)index * stride;
+        for (LoraPatch& lp : v.loras) {
+            if (lp.n_expert > 0 && lp.expert_rows > 0) {
+                /* the stacked-expert form on its own expert: its rows are that expert's rows */
+                lp.expert += index;
+                lp.expert_rows = 0;
+            } else if (lp.n_expert > 0) {
+                RAD_ERR("'%s': a slice of one expert's slice", declared);
+                return nullptr;
+            } else {
+                lp.b_row_off += (int64_t)index * stride;
+            }
+        }
     }
     sliced_.push_back(std::move(v));
     return &sliced_.back();
@@ -4975,7 +5073,43 @@ int ct_zero_at(const SrcTensor& t, int64_t n, int64_t g) {
     return (int)((w >> ((n % 8) * 4)) & 0xFu);
 }
 
+/* One PEFT stacked-expert patch (LoraPatch's n_expert form) added into elements [e, e + n) of `t`,
+ * `out` holding them in f32: each row's expert and its rank-r delta, rounded to the tensor's
+ * dtype as the plain form does. */
+static int lora_expert_rows(const SrcTensor& t, const LoraPatch& lp, int64_t e, int64_t n,
+                            float* out) {
+    const int64_t K = lp.K, r = lp.r, E = lp.n_expert;
+    if (K <= 0 || r <= 0 || r > 64) return RAD_E_FORMAT;
+    float bv[64];
+    for (int64_t row = e / K; row <= (e + n - 1) / K; ++row) {
+        const int64_t g = lp.b_row_off + row;
+        const int64_t ex = lp.expert_rows ? lp.expert + g / lp.expert_rows : lp.expert;
+        const int64_t lr = lp.expert_rows ? g % lp.expert_rows : g;
+        if (ex < 0 || ex >= E) return RAD_E_SHAPE;
+        for (int64_t j = 0; j < r; ++j)
+            bv[j] = lp.scale * rad_load_f32(lp.b->data, lp.b->dtype, lr * (E * r) + j * E + ex);
+        const int64_t c0 = std::max(e, row * K) - row * K;
+        const int64_t c1 = std::min(e + n, (row + 1) * K) - row * K;
+        for (int64_t c = c0; c < c1; ++c) {
+            float acc = 0.0f;
+            for (int64_t j = 0; j < r; ++j)
+                if (bv[j] != 0.0f) acc += bv[j] * rad_load_f32(lp.a->data, lp.a->dtype, (ex * r + j) * K + c);
+            float& o = out[row * K + c - e];
+            const float v = o + acc;
+            if (t.rad_dtype == RAD_F32) {
+                o = v;
+            } else {
+                uint8_t tmp[4];
+                rad_store_f32(tmp, t.rad_dtype, 0, v);
+                o = rad_load_f32(tmp, t.rad_dtype, 0);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* `n` elements of a stored-dtype piece from element `e`, as f32. */
+
 int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     if (t.ct_group) {
         /* Element (row, k) of the logical [N, K] matrix is nibble k % 8 of word [row, k / 8]: less
@@ -5040,6 +5174,10 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     if (n > 0 && !t.loras.empty()) {
         std::vector<float> Af, acc;
         for (const LoraPatch& lp : t.loras) {
+            if (lp.n_expert > 0) {
+                RAD_TRY(lora_expert_rows(t, lp, e, n, out));
+                continue;
+            }
             const int64_t K = lp.K;
             const int64_t r = lp.a->shape[0];
             const int64_t row_lo = e / K;

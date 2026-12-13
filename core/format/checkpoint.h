@@ -50,6 +50,16 @@ struct LoraPatch {
     int64_t         b_row_off = 0;   /* starting row in b (from --lora-map / slice / rows) */
     int64_t         K = 0;           /* A.shape[1] */
     float           scale = 1.0f;    /* strength * (alpha / r, or 1 without alpha) */
+    /* A PEFT adapter on a stacked expert parameter (`target_parameters`, the [E, N, K] tensor of
+     * a fused MoE layer): A is [E r, K] with expert e's rank-j row at e r + j, B is [N, E r] with
+     * its column at j E + e, and expert e's delta is the sum over j of B[:, j E + e] A[e r + j, :].
+     * n_expert > 0 marks it: `r` the rank an expert, `expert` the expert a slice holds (set by
+     * Checkpoint::slice), and `expert_rows` N while the patch is on the whole stacked tensor (row
+     * g of it is expert g / N's row g % N), 0 on a slice. */
+    int64_t         n_expert = 0;
+    int64_t         r = 0;
+    int64_t         expert = 0;
+    int64_t         expert_rows = 0;
 };
 
 struct SrcTensor {
@@ -186,7 +196,12 @@ public:
      * renamed blocks): `{"strip": ["prefix."], "modules": {"<pattern>": ["<target>", ...]}}`,
      * a `*` in a pattern matching one run (the block index) that fills each target's `*`. With
      * several targets the module is their concatenation, B's rows split along them in order. A
-     * rule's target the checkpoint lacks is refused. */
+     * rule's target the checkpoint lacks is refused.
+     *
+     * A module that names no `<module>.weight` but is the parent of exactly one parameter that the
+     * adapter's adapter_config.json lists in `target_parameters` (PEFT's LoRA on a fused MoE
+     * layer's stacked [E, N, K] expert tensor) merges into that tensor, one rank-r delta an expert
+     * (LoraPatch's n_expert form). */
     int add_lora(const std::string& path, double strength, std::vector<std::string>* merged,
                  const std::string* map_json = nullptr);
 

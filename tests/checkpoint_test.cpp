@@ -5364,6 +5364,85 @@ TEST(add_lora_supports_lora_up_and_alpha_before_down) {
     }
 }
 
+/* PEFT `target_parameters`: an adapter on a fused MoE layer's stacked [E, N, K] expert tensor
+ * names only the parent module, A is [E r, K] (expert e's rank-j row at e r + j) and B [N, E r]
+ * (its column at j E + e). Each expert's slice reads W[e] + scale B_e A_e. */
+TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
+    auto vals = [](const std::string& name, std::vector<int64_t> shape, const char* dt,
+                   const std::vector<float>& v) {
+        const uint32_t d = std::string(dt) == "F32" ? RAD_F32 : RAD_BF16;
+        T t{ name, dt, std::move(shape), {} };
+        t.bytes.resize(v.size() * (d == RAD_F32 ? 4 : 2));
+        for (size_t i = 0; i < v.size(); ++i) rad_store_f32(t.bytes.data(), d, (int64_t)i, v[i]);
+        return t;
+    };
+    auto bf16_round = [](float v) {
+        uint8_t b[2];
+        rad_store_f32(b, RAD_BF16, 0, v);
+        return rad_load_f32(b, RAD_BF16, 0);
+    };
+    const int E = 3, N = 4, K = 6, r = 2;
+    std::vector<float> w((size_t)(E * N * K)), a((size_t)(E * r * K)), b((size_t)(N * E * r));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.125f * (float)(i % 11);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = 0.25f * (float)((i % 5) + 1);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = 0.125f * (float)((i % 7) - 3);
+    const std::string dir = write_checkpoint(
+        { vals("model.layers.0.mlp.experts.down_proj", { E, N, K }, "BF16", w) }, kConfig);
+    const std::string ldir = fresh_dir();
+    write_file(ldir + "/adapter_config.json",
+               "{\"r\": 2, \"target_parameters\": "
+               "[\"model.layers.0.mlp.experts.down_proj\"]}");
+    write_shard(ldir + "/adapter_model.safetensors", {
+        vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+        vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+    });
+
+    /* Without the config the module has no target, and is refused by name. */
+    {
+        const std::string bare = fresh_dir();
+        write_shard(bare + "/adapter_model.safetensors", {
+            vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+            vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+        });
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.add_lora(bare, 1.0, nullptr), (int)RAD_E_NOTFOUND);
+    }
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    std::vector<std::string> merged;
+    REQUIRE_EQ(ck.add_lora(ldir, 0.5, &merged), RAD_OK);
+    REQUIRE_EQ(merged.size(), (size_t)1);
+    CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
+    CHECK_EQ(ck.owned_bytes(), (size_t)0);
+
+    const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
+    REQUIRE(X != nullptr);
+    const float scale = 0.5f;   /* no alpha tensor: strength alone */
+    for (int e = 0; e < E; ++e) {
+        const SrcTensor* S = ck.slice(*X, e, "s");
+        REQUIRE(S != nullptr);
+        CkptWeight ws;
+        ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
+        ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
+        ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
+        std::vector<float> got((size_t)(N * K));
+        std::vector<uint16_t> pl((size_t)(N * K));
+        std::string why;
+        REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
+        for (int n = 0; n < N; ++n)
+            for (int k = 0; k < K; ++k) {
+                float d = 0.0f;
+                for (int j = 0; j < r; ++j)
+                    d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
+                const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
+                CHECK_EQ(got[(size_t)(n * K + k)], want);
+                CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
+            }
+    }
+}
+
 TEST(add_lora_matches_lightning_and_diffusers_prefixes) {
     auto make_const_bf16 = [](const std::string& name, std::vector<int64_t> shape, float val) {
         T t{ name, "BF16", shape, {} };
