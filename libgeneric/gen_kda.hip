@@ -1,3 +1,4 @@
+#include "gen_chain.h"
 #include "gen_common.h"
 /* Exact recurrent baseline for GLM KDA, including speculative candidate snapshots.
  * One wave owns four value rows and keeps each row's 128-wide state in four registers per lane.
@@ -57,8 +58,8 @@ __device__ long factor_offset(long base, int logical, long pitch) {
 }
 /* Separate dispatch: all old factor reads finish before the next window overwrites them. */
 template <int SDT>
-__global__ void kda_replay_kernel(void* state, const int* idx, const int* cu, const int* accepted,
-                                  const int* init, KdaMeta m) {
+__device__ __forceinline__ void kda_replay_body(void* state, const int* idx, const int* cu,
+                                                const int* accepted, const int* init, KdaMeta m) {
     const int lane = threadIdx.x & 31, e = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y,
               seq = blockIdx.z;
     /* A sequence without tokens this step leaves its slots as they are. */
@@ -102,15 +103,26 @@ __global__ void kda_replay_kernel(void* state, const int* idx, const int* cu, co
 #pragma unroll
     for (int d = 0; d < 4; ++d) kda_set<SDT>(state, sb + lane + d * 32, s[d]);
 }
+
+template <int SDT, class CH = GenUnchained>
+__global__ __launch_bounds__(128) void kda_replay_kernel(void* state, const int* idx,
+                                                         const int* cu, const int* accepted,
+                                                         const int* init, KdaMeta m) {
+    if constexpr (CH::on) gen_chain_wait();
+    kda_replay_body<SDT>(state, idx, cu, accepted, init, m);
+    if constexpr (CH::on) gen_chain_done();
+}
 /* R value rows a wave: the loads, norms and decay exponentials, which do not depend on the state,
  * are formed once for R rows, and the rows' reductions interleave. The next token's operands are
  * loaded while this one is reduced. */
 template <int R, int SDT>
-__global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint16_t* v,
-                                const uint16_t* g, const uint16_t* beta, const float* alog,
-                                const float* bias, void* state_ptr, uint16_t* out, const int* idx,
-                                const int* cu, const int* accepted_ptr, const int* init,
-                                KdaMeta meta) {
+__device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t* k,
+                                              const uint16_t* v, const uint16_t* g,
+                                              const uint16_t* beta, const float* alog,
+                                              const float* bias, void* state_ptr, uint16_t* out,
+                                              const int* idx, const int* cu,
+                                              const int* accepted_ptr, const int* init,
+                                              KdaMeta meta) {
     static_assert(32 % R == 0, "the 128 value rows split evenly over the waves");
     KdaJob j{};
     static_cast<KdaMeta&>(j) = meta;
@@ -275,6 +287,17 @@ __global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint
         kda_set<SDT>(j.state, fb, j.verify ? (float)(end - begin) : 0.0f);
 }
 
+template <int R, int SDT, class CH = GenUnchained>
+__global__ __launch_bounds__(128) void kda_rows_kernel(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* g,
+    const uint16_t* beta, const float* alog, const float* bias, void* state_ptr, uint16_t* out,
+    const int* idx, const int* cu, const int* accepted_ptr, const int* init, KdaMeta meta) {
+    if constexpr (CH::on) gen_chain_wait();
+    kda_rows_body<R, SDT>(q, k, v, g, beta, alog, bias, state_ptr, out, idx, cu, accepted_ptr,
+                          init, meta);
+    if constexpr (CH::on) gen_chain_done();
+}
+
 template <class Pitch>
 bool headed(const RadTensor& t, long tokens, long heads, long dim, Pitch* row, Pitch* head) {
     if (!t.data || t.dtype != RAD_BF16 || t.shape[0] != tokens || t.stride[0] > INT_MAX ||
@@ -366,16 +389,21 @@ int body(const RadArgs* a, RadStream stream) {
     }
     const unsigned seqs = (unsigned)(cu.shape[0] - 1);
     const bool fp16 = state.dtype == RAD_F16;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && tokens <= 64;
     auto emit = [&](auto sdt) {
         constexpr int SDT = decltype(sdt)::value;
         if (j.anchor && j.verify) {
+            auto* rkern = chain ? kda_replay_kernel<SDT, r4dchain>
+                                : kda_replay_kernel<SDT, GenUnchained>;
             const int rc =
-                GEN_EMIT(stream, kda_replay_kernel<SDT>, dim3(32, (unsigned)H, seqs), dim3(128),
+                GEN_EMIT(stream, rkern, dim3(32, (unsigned)H, seqs), dim3(128),
                          0, j.state, j.idx, j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
             if (rc != RAD_OK) return rc;
         }
         constexpr int kRows = 4;
-        return GEN_EMIT(stream, (kda_rows_kernel<kRows, SDT>),
+        auto* kkern = chain ? kda_rows_kernel<kRows, SDT, r4dchain>
+                            : kda_rows_kernel<kRows, SDT, GenUnchained>;
+        return GEN_EMIT(stream, kkern,
                         dim3(32 / kRows, (unsigned)H, seqs), dim3(128), 0, j.input[0], j.input[1],
                         j.input[2], j.input[3], j.input[4], j.alog, j.bias, j.state, j.out, j.idx,
                         j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
