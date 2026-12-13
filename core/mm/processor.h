@@ -248,7 +248,7 @@ struct ImageMode {
  *             padding, and, where that exceeds a whole chunk, frames past it that the encoder
  *             reads as zero. Plane 1 of the coordinates marks those (RadBatch::enc_coord), which
  *             keeps one chunk's convolution from seeing the next. */
-enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified };
+enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified, CohereAsr };
 
 /* Audio features, configured from the container: Gemma 4's framing from `preprocessor.*` (the
  * checkpoint's preprocessor_config.json), Qwen3-ASR's from `processor.feature_extractor.*`
@@ -277,6 +277,9 @@ struct AudioConfig {
     /* Qwen3ASR: a shorter clip is zero-padded to this many samples first (the reference's
      * min_length); the frames the encoder convolves on their own (2 * n_window). */
     int64_t min_samples = 0;
+    int32_t win_length = 0;
+    double  cohere_eps = 1e-5;
+    double  cohere_log_guard = 0.0;
     int32_t chunk = 0;
     int32_t tok_audio = -1, tok_start = -1, tok_end = -1;
 
@@ -541,11 +544,13 @@ private:
                        std::string* why) const;
     int audio_unified(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                       std::string* why) const;
+    int audio_cohere(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                     std::string* why) const;
 
     std::vector<float>  hann_;          /* the window, float32 as the reference stores it */
     std::vector<double> mel_;           /* [n_mels, fft/2 + 1]: filter b's weight on bin k */
     std::vector<int32_t> mel_lo_, mel_hi_;  /* filter b's nonzero bins, [lo, hi) */
-    std::vector<double> tw_re_, tw_im_;     /* exp(-2 pi i k / fft), k < fft/2 */
+    std::vector<double> tw_re_, tw_im_;
     std::vector<int32_t> brev_;             /* the FFT's bit-reversal permutation */
     std::vector<int32_t> radix_;            /* a non-power-of-two FFT's factors, smallest first */
     std::function<std::vector<int32_t>(const std::string&)> encode_text_;

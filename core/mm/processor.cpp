@@ -3247,13 +3247,51 @@ static int unified_from_meta(const RadModelMeta& m, AudioConfig* c, std::string*
     return RAD_OK;
 }
 
+static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* why) {
+    auto gi = [&](const char* k, int64_t d) {
+        char key[96];
+        std::snprintf(key, sizeof key, "processor.feature_extractor.%s", k);
+        return rad_meta_geti(&m, key, d);
+    };
+    c->family       = AudioFamily::CohereAsr;
+    c->rate         = (int32_t)gi("sampling_rate", 16000);
+    c->hop          = (int32_t)gi("hop_length", 160);
+    c->fft          = (int32_t)gi("n_fft", 512);
+    c->win_length   = (int32_t)gi("win_length", c->fft);
+    c->frame_length = c->win_length;
+    c->n_mels       = (int32_t)gi("feature_size",
+                                  rad_meta_geti(&m, "encoder_config.num_mel_bins", 128));
+    c->min_freq     = 0.0;
+    c->max_freq     = (double)c->rate / 2.0;
+    c->preemphasis  = rad_meta_getf(&m, "processor.feature_extractor.preemphasis", 0.97);
+    c->cohere_log_guard = 1.0 / 16777216.0;
+    c->cohere_eps = 1e-5;
+    if (const double dither = rad_meta_getf(&m, "processor.feature_extractor.dither", 0.0))
+        RAD_WARN("cohere-asr: the feature extractor dithers its input by %.3g; that noise is "
+                 "below the bf16 the features are staged in and is not reproduced", dither);
+    c->tok_audio = (int32_t)rad_meta_geti(&m, "audio_token_id", -1);
+    if (c->rate <= 0 || c->hop <= 0 || c->fft < 2 || (c->fft & (c->fft - 1)) != 0 ||
+        c->win_length <= 0 || c->win_length > c->fft || c->n_mels <= 0) {
+        if (why) *why = "the container's Cohere-ASR feature configuration is incomplete "
+                        "(sampling_rate, hop_length, a power-of-two n_fft >= win_length, "
+                        "win_length, feature_size)";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
     const char* mt = rad_meta_gets(&m, "audio_config.model_type", "");
     if (mt && !std::strcmp(mt, "qwen3_asr_encoder")) return qwen3asr_from_meta(m, this, why);
     if (mt && !std::strcmp(mt, "gemma4_unified_audio")) return unified_from_meta(m, this, why);
+    const char* emt = rad_meta_gets(&m, "encoder_config.model_type", "");
+    if ((mt && !std::strcmp(mt, "cohere_asr_v2_encoder")) ||
+        (emt && !std::strcmp(emt, "cohere_asr_v2_encoder")))
+        return cohere_from_meta(m, this, why);
     if (!mt || std::strcmp(mt, "gemma4_audio")) {
         if (why) *why = "the container states no audio tower this processor knows (audio_config."
-                        "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder)";
+                        "model_type gemma4_audio, gemma4_unified_audio, qwen3_asr_encoder or "
+                        "encoder_config.model_type cohere_asr_v2_encoder)";
         return RAD_E_NOTFOUND;
     }
     /* preprocessor_config.json's keys (`preprocessor.`), else processor_config.json's
@@ -3397,7 +3435,7 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return RAD_OK;
     }
     const bool qwen = cfg.family == AudioFamily::Qwen3ASR;
-    /* Gemma 4's FFT is radix 2; Qwen3-ASR's runs mixed radix over any length. */
+    const bool cohere = cfg.family == AudioFamily::CohereAsr;
     if (!qwen && (cfg.fft < 2 || (cfg.fft & (cfg.fft - 1)) != 0))
         return refuse(RAD_E_UNSUPPORTED, "the feature extractor's " + std::to_string(cfg.fft) +
                                              "-point FFT is not a power of two, which this "
@@ -3416,12 +3454,21 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
             return refuse(RAD_E_INVAL, "the clip's opening or closing token is unresolved");
         acfg_.max_samples = cfg.max_frames / staged * cfg.chunk * cfg.hop;
     }
+    if (cohere && acfg_.max_samples <= 0) acfg_.max_samples = (int64_t)cfg.max_frames * cfg.hop;
     /* np.hanning(frame_length + 1)[:-1] -- torch.hann_window's periodic window -- stored as
      * float32. */
-    hann_.resize((size_t)cfg.frame_length);
-    for (int32_t i = 0; i < cfg.frame_length; ++i)
-        hann_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i /
-                                                        (double)cfg.frame_length));
+    if (cohere) {
+        hann_.assign((size_t)cfg.fft, 0.0f);
+        const int32_t lead = (cfg.fft - cfg.win_length) / 2;
+        for (int32_t j = 0; j < cfg.win_length; ++j)
+            hann_[(size_t)(lead + j)] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)j /
+                                                                     (double)(cfg.win_length - 1)));
+    } else {
+        hann_.resize((size_t)cfg.frame_length);
+        for (int32_t i = 0; i < cfg.frame_length; ++i)
+            hann_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i /
+                                                            (double)cfg.frame_length));
+    }
     /* transformers' mel_filter_bank: triangles between consecutive mel points, in Hz, over the
      * FFT bins' frequencies -- Gemma 4's on the HTK scale with no area normalisation, Qwen3-ASR's
      * (Whisper's) on the Slaney scale, each triangle scaled to unit area by 2 / (its width in
@@ -3437,14 +3484,15 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return m >= 15.0 ? 1000.0 * std::exp((m - 15.0) / slaney_step) : 200.0 * m / 3.0;
     };
     const std::vector<double> fft_f = linspace(0.0, (double)(cfg.rate / 2), nb);
-    std::vector<double> filt = qwen ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
-                                    : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
-    for (double& f : filt) f = qwen ? mel2slaney(f) : mel2htk(f);
+    const bool slaney = qwen || cohere;
+    std::vector<double> filt = slaney ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
+                                      : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
+    for (double& f : filt) f = slaney ? mel2slaney(f) : mel2htk(f);
     mel_.assign((size_t)(nb * nm), 0.0);
     mel_lo_.assign((size_t)nm, 0);
     mel_hi_.assign((size_t)nm, 0);
     for (int64_t i = 0; i < nm; ++i) {
-        const double enorm = qwen ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
+        const double enorm = slaney ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
         int32_t lo = -1, hi = 0;
         for (int64_t k = 0; k < nb; ++k) {
             const double down = -(filt[(size_t)i] - fft_f[(size_t)k]) /
@@ -3636,12 +3684,114 @@ int Processor::audio_unified(const std::vector<float>& samples, std::shared_ptr<
     return RAD_OK;
 }
 
+int Processor::audio_cohere(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                            std::string* why) const {
+    const AudioConfig& c = acfg_;
+    const int64_t n = (int64_t)samples.size();
+    const int64_t real = n / c.hop;
+    const int64_t rows = (real + c.merge - 1) / c.merge;
+    const int64_t frames = rows * c.merge;
+    const int64_t nm = c.n_mels, nb = c.fft / 2 + 1;
+    if (frames > c.max_frames) {
+        if (why) *why = "the clip is more frames than one audio encoder pass holds";
+        return RAD_E_INVAL;
+    }
+
+    const int64_t pad = c.fft / 2;
+    const float p = (float)c.preemphasis;
+    std::vector<float> z((size_t)n);
+    for (int64_t q = 0; q < n; ++q)
+        z[(size_t)q] = q == 0 ? samples[0] : samples[(size_t)q] - p * samples[(size_t)(q - 1)];
+    auto y = [&](int64_t q) -> float { return (q >= 0 && q < n) ? z[(size_t)q] : 0.0f; };
+    std::vector<double> re((size_t)c.fft), im((size_t)c.fft), pw((size_t)nb), pw2((size_t)nb);
+    auto window = [&](int64_t t, double* dst) {
+        const int64_t base = t * c.hop - pad;
+        for (int32_t j = 0; j < c.fft; ++j) dst[j] = (double)(y(base + j) * hann_[(size_t)j]);
+    };
+    std::vector<double> logmel((size_t)(real * nm));
+    for (int64_t t = 0; t < real; t += 2) {
+        const bool pair = t + 1 < real;
+        window(t, re.data());
+        if (pair) window(t + 1, im.data());
+        else std::fill(im.begin(), im.end(), 0.0);
+        fft_inplace(re, im, tw_re_, tw_im_, brev_);
+        for (int64_t k = 0; k < nb; ++k) {
+            const size_t a = (size_t)k, b = k ? (size_t)(c.fft - k) : 0;
+            const double ar = 0.5 * (re[a] + re[b]), ai = 0.5 * (im[a] - im[b]);
+            const double br = 0.5 * (im[a] + im[b]), bi = -0.5 * (re[a] - re[b]);
+            pw[a]  = ar * ar + ai * ai;
+            pw2[a] = br * br + bi * bi;
+        }
+        for (int u = 0; u < 2; ++u) {
+            if (u && !pair) break;
+            const double* p2 = u ? pw2.data() : pw.data();
+            double* dst = logmel.data() + (t + u) * nm;
+            for (int64_t b = 0; b < nm; ++b) {
+                double s = 0.0;
+                const double* w = mel_.data() + (size_t)b * nb;
+                for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k)
+                    s += p2[k] * w[k];
+                dst[b] = std::log(s + c.cohere_log_guard);
+            }
+        }
+    }
+    if (real > 0) {
+        const int64_t denom = std::max<int64_t>(real - 1, 1);
+        for (int64_t b = 0; b < nm; ++b) {
+            double s = 0.0;
+            for (int64_t t = 0; t < real; ++t) s += logmel[(size_t)(t * nm + b)];
+            const double mu = s / (double)real;
+            double q = 0.0;
+            for (int64_t t = 0; t < real; ++t) {
+                const double d = logmel[(size_t)(t * nm + b)] - mu;
+                q += d * d;
+            }
+            const float mu32 = (float)mu;
+            const float sd32 = (float)std::sqrt(q / (double)denom);
+            const float inv = 1.0f / (sd32 + (float)c.cohere_eps);
+            for (int64_t t = 0; t < real; ++t) {
+                double& v = logmel[(size_t)(t * nm + b)];
+                v = (v - (double)mu32) * (double)inv;
+            }
+        }
+    }
+
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Audio;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)frames;
+    it->grid_w = 1;
+    it->patch_dim = nm;
+    it->n_patch = frames;
+    it->valid = (int32_t)real;
+    it->rows_h = (int32_t)rows;
+    it->rows_w = 1;
+    it->seg_rows = (int32_t)rows;
+    it->n_seg = rows > 0 ? 1 : 0;
+    it->pixels.assign((size_t)(frames * nm), 0);
+    for (int64_t t = 0; t < real; ++t) {
+        uint16_t* dst = it->pixels.data() + (size_t)(t * nm);
+        const double* src = logmel.data() + (size_t)(t * nm);
+        for (int64_t b = 0; b < nm; ++b) dst[b] = rad_f32_to_bf16((float)src[b]);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    it->expand.push_back(c.tok_start);
+    if (rows > 0) {
+        it->seg_at.push_back(1);
+        it->expand.push_back(c.tok_audio >= 0 ? c.tok_audio : c.tok_start);
+    } else it->encoded = true;
+    it->expand.push_back(c.tok_end);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
 int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                           std::string* why) const {
     if (!audio_on_) { if (why) *why = "this program declares no audio encoder"; return RAD_E_UNSUPPORTED; }
     const AudioConfig& c = acfg_;
     if (c.family == AudioFamily::Qwen3ASR) return audio_qwen3asr(samples, out, why);
     if (c.family == AudioFamily::Gemma4Unified) return audio_unified(samples, out, why);
+    if (c.family == AudioFamily::CohereAsr) return audio_cohere(samples, out, why);
     const int64_t n = std::min<int64_t>((int64_t)samples.size(), c.max_samples);
     const int64_t real = c.real_frames(n);
     const int64_t rows = (real + c.merge - 1) / c.merge;
