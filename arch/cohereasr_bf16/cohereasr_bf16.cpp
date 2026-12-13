@@ -463,7 +463,7 @@ struct Decoder {
         rad_weight self_qkv = 0, self_o = 0, self_qn = 0, self_kn = 0;
         rad_weight cross_q = 0, cross_k = 0, cross_v = 0, cross_o = 0, cross_qn = 0, cross_kn = 0;
         rad_weight ffn_gu = 0, ffn_dn = 0, n_self = 0, n_cross = 0, n_ffn = 0;
-        rad_op ln_self = 0, qkv = 0, qkr = 0, kvst = 0, attn = 0, so = 0, o = 0;
+        rad_op ln_self = 0, qkv = 0, qkr = 0, lift = 0, kvst = 0, attn = 0, so = 0, o = 0;
         rad_op ln_cross = 0, cq = 0, cqn = 0, cross = 0, co = 0, coad = 0;
         rad_op ln_ffn = 0, gu = 0, glu = 0, dn = 0, dna = 0;
         rad_buf b_k = 0, b_v = 0;
@@ -471,7 +471,7 @@ struct Decoder {
     };
     std::vector<Layer> L;
 
-    rad_buf b_x = 0, b_h = 0, b_qkv = 0, b_att = 0, b_gu = 0, b_u = 0, b_n = 0, b_tmp = 0;
+    rad_buf b_x = 0, b_h = 0, b_qkv = 0, b_qd = 0, b_att = 0, b_gu = 0, b_u = 0, b_n = 0, b_tmp = 0;
     rad_buf b_cq = 0;
     rad_buf b_hout = 0, b_logits = 0;
     rad_op  op_embed = 0, op_norm = 0, op_gather = 0, op_logits = 0;
@@ -547,6 +547,7 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     b_x     = decl_b(b, nm.f("dec.x"),   RAD_BF16, { T, H });
     b_h     = decl_b(b, nm.f("dec.h"),   RAD_BF16, { T, H });
     b_qkv   = decl_b(b, nm.f("dec.qkv"), RAD_BF16, { T, QKV });
+    b_qd    = decl_b(b, nm.f("dec.qd"),  RAD_BF16, { T, H });
     b_att   = decl_b(b, nm.f("dec.att"), RAD_BF16, { T, H });
     b_gu    = decl_b(b, nm.f("dec.gu"),  RAD_BF16, { T, 2 * ffn });
     b_u     = decl_b(b, nm.f("dec.u"),   RAD_BF16, { T, ffn });
@@ -599,6 +600,7 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
                                         RAD_STR("mode", "neox")),
                              RAD_WEIGHTS(y.self_qn, y.self_kn)),
                    { b_qkv }, { b_qkv });
+        y.lift = cast_op(b, T, H, dt, dt, b_qkv, b_qd);
         y.kvst = rw(b, RAD_OP(b, "kv_store",
                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
                                          RAD_INT("n_head_kv", kv_heads),
@@ -615,7 +617,7 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
                                          RAD_INT("max_ctx", (int)ctx->max_ctx),
                                          RAD_STR("q_dtype", dt), RAD_STR("kv_dtype", kdt)),
                               RAD_NOWEIGHTS),
-                   { b_qkv }, { b_att });
+                   { b_qd }, { b_att });
         y.so = gemm_plain_op(b, 1, dt, T, H, H, y.self_o, { b_att }, b_tmp);
         y.o  = add_op(b, 1, dt, T, H, b_x, b_tmp, b_x);
 
@@ -698,9 +700,10 @@ void Decoder::step(RadCtx* c, const RadBatch* batch, const Encoder& enc) const {
         RAD_ISSUE_N(c, y.ln_self, T, brows(b_x, T), RAD_W(y.n_self), brows(b_h, T));
         RAD_ISSUE_N(c, y.qkv, T, brows(b_h, T), RAD_W(y.self_qkv), brows(b_qkv, T));
         RAD_ISSUE_N(c, y.qkr, T, brows(b_qkv, T), pos, RAD_W(y.self_qn), RAD_W(y.self_kn));
+        RAD_ISSUE_N(c, y.lift, T, bcol(b_qkv, 0, H, T), brows(b_qd, T));
         RAD_ISSUE_N(c, y.kvst, T, bcol(b_qkv, H, KV, T), bcol(b_qkv, H + KV, KV, T), slot,
                     kv_cache(kv, (int)l));
-        RAD_ISSUE_N(c, y.attn, batch->max_q_len, bcol(b_qkv, 0, H, T), kv_cache(kv, (int)l),
+        RAD_ISSUE_N(c, y.attn, batch->max_q_len, brows(b_qd, T), kv_cache(kv, (int)l),
                     table, used, RAD_NONE, RAD_NONE, cu, brows(b_att, T));
         RAD_ISSUE_N(c, y.so, T, brows(b_att, T), RAD_W(y.self_o), brows(b_tmp, T));
         RAD_ISSUE_N(c, y.o, T, brows(b_x, T), brows(b_tmp, T), brows(b_x, T));
