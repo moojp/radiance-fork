@@ -43,6 +43,7 @@
 #include "r4d_ar_shards.h"
 #include "r4d_ar_arc.h"     // the chunk codec (r4d_arc_enc / r4d_arc_dec), shared with the two-rank fused writes
 #include "r4d_chain.h"
+#include "r4d_ar_twoshot_4rank_coded_u4.h"
 #include <stdexcept>
 #include <string>
 
@@ -504,14 +505,22 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
     r4d_ar_check_extent(peer_flags[i], flag_bytes, "all_reduce", "peer flags");
   }
 
-  hipStream_t st = (hipStream_t)stream_i;
+  RadStream st = (RadStream)(uintptr_t)stream_i;
+  int emit_rc = RAD_OK;
 #define R4D_AR_TS_LAUNCH_F(T, LN, P, F)                                               \
-  (chain ? r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F>                            \
-         : r4d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F>)<<<nb, nt, 0, st>>>(     \
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
-      (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                    \
-      (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                    \
-      (unsigned int*)gate_ctr, np, (long long*)timeline)
+  emit_rc = (chain                                                                    \
+      ? R4D_EMIT(st, (r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F>),               \
+            dim3((unsigned)nb), dim3((unsigned)nt), 0,                                \
+            (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,\
+            (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,              \
+            (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,              \
+            (unsigned int*)gate_ctr, np, (long long*)timeline)                        \
+      : R4D_EMIT(st, (r4d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F>),             \
+            dim3((unsigned)nb), dim3((unsigned)nt), 0,                                \
+            (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,\
+            (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,              \
+            (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,              \
+            (unsigned int*)gate_ctr, np, (long long*)timeline))
 #define R4D_AR_TS_LAUNCH_P(T, LN, P)                                                  \
   do {                                                                                \
     if constexpr (WS == 8) {                                                          \
@@ -537,6 +546,7 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
 #undef R4D_AR_TS_LAUNCH
 #undef R4D_AR_TS_LAUNCH_P
 #undef R4D_AR_TS_LAUNCH_F
+  if (emit_rc != RAD_OK) throw std::runtime_error("all_reduce (twoshot): emit failed");
 }
 
 void r4d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long peer_flags0,
@@ -594,6 +604,15 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long drain, long acq, long pub, long gate, long gate_ctr,
                                       long chain) {
   constexpr int WS = 4;
+  if (r4d_coded4::coded_u4_fits_slot(n_elem, slot_stride16 * 16)) {
+    const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+    const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+    const long pieces = (n_elem >= 4000000L) ? 2L : 1L;
+    r4d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16 * 16,
+                                      inp, out, n_elem, 0L, rank, stream, nblocks, nthreads, drain,
+                                      acq, pub, gate, gate_ctr, nullptr, pieces, chain != 0);
+    return;
+  }
   if (!r4d_ar_twoshot_coded_ok(n_elem, 0, WS, slot_stride16))
     throw std::runtime_error("all_reduce (coded): message or slot outside the coded form");
   if (rank < 0 || rank >= WS) throw std::runtime_error("all_reduce (coded): rank out of range");
@@ -615,11 +634,17 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
     peers.flags[i] = (unsigned int*)pf[i];
     peers.rank[i] = (i < (int)rank) ? i : i + 1;
   }
-  hipStream_t st = (hipStream_t)stream;
-  (chain ? r4dchain_ar_twoshot_coded<WS> : r4d_ar_twoshot_coded_kernel<WS>)<<<nb, nt, 0, st>>>(
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-      (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
-      (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+  RadStream st = (RadStream)(uintptr_t)stream;
+  const int emit_rc = chain
+      ? R4D_EMIT(st, (r4dchain_ar_twoshot_coded<WS>), dim3((unsigned)nb), dim3((unsigned)nt), 0,
+            (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+            (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+            (int)pub, (long long*)gate, (unsigned int*)gate_ctr)
+      : R4D_EMIT(st, (r4d_ar_twoshot_coded_kernel<WS>), dim3((unsigned)nb), dim3((unsigned)nt), 0,
+            (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+            (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+            (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+  if (emit_rc != RAD_OK) throw std::runtime_error("all_reduce (coded): emit failed");
 }
 
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
