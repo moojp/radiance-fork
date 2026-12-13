@@ -201,6 +201,21 @@ finished step. Cancelling the run, a failed job or a timeout cancels the server'
 Outputs: `video`, the clip as a `VIDEO`; `file`, its path under `radiance/` in ComfyUI's output
 folder; and `job id`, the server's job id (`GET /v1/videos/<id>`).
 
+### Radiance Shape (3-D)
+
+`RadianceShape` posts one picture to the server's `POST /generate` (Hunyuan3D-2) and gets a
+mesh file back: `glb`, `obj`, `ply` or `stl`. The picture's alpha channel marks the object —
+connect `LoadImage`'s mask output (its second output, `1 = cut away`) or use a picture that
+already has one; an opaque picture is taken whole (the server does not remove backgrounds).
+`octree_resolution` (0 = the model's own, 256), `steps` (0 = its own, 50) and `guidance`
+(0 = its own, 5.0) are read from the server's `shape_max_steps`, `shape_resolutions` and
+`shape_formats` capabilities when the card declares them. The request blocks until the mesh
+is finished — there is no progress feed on this route — and a cancelled run's closed
+connection cancels the server's job. The mesh is saved under `radiance/` in the output folder
+and previewed in the node; its `mesh` output (a `File3D`) feeds ComfyUI's own `SaveGLB`,
+`Preview 3D (Advanced)` and `Get3DComponents`. Texturing and text-to-shape are not served by
+the route and are not offered here.
+
 ### Radiance Speech & Music
 
 Speaks a text or sings lyrics with `POST /v1/audio/speech` and returns the WAV.
@@ -249,7 +264,6 @@ These hold for radiance 2.9.0 and come from the server's own rules, not from any
 
 - Adapters on the video models: passed to the server like the image ones, not verified (see
   [Adapters](#adapters-loras)).
-- 3-D shape models (`POST /generate`) are not covered: there is no shape node.
 
 ## Tests
 

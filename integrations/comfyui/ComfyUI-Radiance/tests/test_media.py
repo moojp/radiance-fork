@@ -2,7 +2,7 @@ import io, sys, unittest, wave
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from radiance_client import (audio_from_wav, image_tensor_from_png, mask_png,
-                           png_from_image_tensor)
+                           png_from_image_tensor, rgba_png)
 
 import numpy as np
 from PIL import Image
@@ -52,6 +52,34 @@ class T(unittest.TestCase):
     def test_mask_resized_to_the_reference(self):
         mask = np.zeros((1, 4, 4), dtype=np.float32)
         self.assertEqual(Image.open(io.BytesIO(mask_png(mask, size=(8, 6)))).size, (8, 6))
+
+    def test_rgba_png_keeps_the_fourth_channel(self):
+        img = np.zeros((1, 2, 2, 4), dtype=np.float32)
+        img[0, ..., 3] = 0.5
+        im = Image.open(io.BytesIO(rgba_png(img)))
+        self.assertEqual(im.mode, "RGBA")
+        self.assertEqual(im.getpixel((0, 0))[3], 128)
+
+    def test_rgba_png_with_mask_inverts_it(self):
+        # LoadImage outputs mask = 1 - alpha; the shape routes want alpha back.
+        img = np.full((1, 2, 2, 3), 0.25, dtype=np.float32)
+        mask = np.array([[[1.0, 0.0], [0.0, 1.0]]], dtype=np.float32)
+        im = Image.open(io.BytesIO(rgba_png(img, mask)))
+        self.assertEqual(im.mode, "RGBA")
+        self.assertEqual([im.getpixel((x, y))[3] for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))],
+                         [0, 255, 255, 0])
+        self.assertEqual(im.getpixel((0, 0))[:3], (64, 64, 64))
+
+    def test_rgba_png_resizes_the_mask_to_the_picture(self):
+        img = np.zeros((1, 2, 3, 3), dtype=np.float32)
+        mask = np.zeros((1, 4, 6), dtype=np.float32)
+        im = Image.open(io.BytesIO(rgba_png(img, mask)))
+        self.assertEqual(im.size, (3, 2))
+
+    def test_rgba_png_without_mask_is_opaque(self):
+        img = np.full((1, 2, 2, 3), 0.5, dtype=np.float32)
+        im = Image.open(io.BytesIO(rgba_png(img)))
+        self.assertEqual(im.getpixel((0, 0))[3], 255)
 
     def test_stereo_wav_from_server(self):
         pcm = np.zeros((480, 2), dtype="<i2")  # [N, C]: interleaved, as a WAV stores it

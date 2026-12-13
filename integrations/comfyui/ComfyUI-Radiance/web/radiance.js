@@ -13,6 +13,7 @@ const NODE_CAPS = {
   RadianceVideo: "video_generation",
   RadianceSpeech: "audio_generation",
   RadianceText: "chat",
+  RadianceShape: "shape_generation",
 };
 // A card with none of these is a model the server knows nothing about yet: listed, never hidden.
 const KIND_CAPS = ["image_generation", "video_generation", "audio_generation", "shape_generation",

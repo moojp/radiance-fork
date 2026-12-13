@@ -1,8 +1,8 @@
-import sys, unittest
+import base64, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from radiance_client import (RadianceError, chat_request, chat_text, image_request,
-                           speech_request, video_request)
+                           shape_request, speech_request, video_request)
 
 IMG_CAPS = {"image_generation": True, "image_edit": True, "image_edit_mask": True,
             "image_max_batch": 16, "image_max_ref_images": 3,
@@ -276,7 +276,58 @@ class TestOtherRequests(unittest.TestCase):
         self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
         self.assertEqual(body["temperature"], 0.2)
 
-    # No shape_request tests: this package has no shape node (design decision 5).
+
+SHAPE_CAPS = {"shape_generation": True, "shape_max_steps": 200,
+              "shape_resolutions": [16, 512], "shape_formats": ["glb", "obj", "ply", "stl"]}
+
+
+class TestShapeRequest(unittest.TestCase):
+    def test_minimal_body_is_base64_image_and_model(self):
+        body, route = shape_request("hunyuan3d-2", b"\x89PNG", None, 0, 0, 0.0, "", {})
+        self.assertEqual(route, "/generate")
+        self.assertEqual(body, {"model": "hunyuan3d-2",
+                                "image": base64.b64encode(b"\x89PNG").decode("ascii")})
+
+    def test_seed_sent_when_set(self):
+        body, _ = shape_request("m", b"p", 7, 0, 0, 0.0, "", {})
+        self.assertEqual(body["seed"], 7)
+
+    def test_negative_seed_is_the_server_default(self):
+        body, _ = shape_request("m", b"p", -1, 0, 0, 0.0, "", {})
+        self.assertNotIn("seed", body)
+
+    def test_steps_checked_only_against_declared_caps(self):
+        body, _ = shape_request("m", b"p", None, 0, 50, 0.0, "", {})
+        self.assertEqual(body["num_inference_steps"], 50)
+        with self.assertRaises(ValueError) as cm:
+            shape_request("m", b"p", None, 0, 201, 0.0, "", SHAPE_CAPS)
+        self.assertIn("at most 200", str(cm.exception))
+
+    def test_resolution_checked_only_against_declared_caps(self):
+        body, _ = shape_request("m", b"p", None, 256, 0, 0.0, "", {})
+        self.assertEqual(body["octree_resolution"], 256)
+        with self.assertRaises(ValueError) as cm:
+            shape_request("m", b"p", None, 513, 0, 0.0, "", SHAPE_CAPS)
+        self.assertIn("16..512", str(cm.exception))
+
+    def test_guidance_sent_only_above_zero(self):
+        body, _ = shape_request("m", b"p", None, 0, 0, 5.0, "", {})
+        self.assertEqual(body["guidance_scale"], 5.0)
+        body, _ = shape_request("m", b"p", None, 0, 0, 0.0, "", {})
+        self.assertNotIn("guidance_scale", body)
+
+    def test_type_checked_only_against_declared_caps(self):
+        body, _ = shape_request("m", b"p", None, 0, 0, 0.0, "stl", {})
+        self.assertEqual(body["type"], "stl")
+        with self.assertRaises(ValueError) as cm:
+            shape_request("m", b"p", None, 0, 0, 0.0, "usdz", SHAPE_CAPS)
+        self.assertIn("glb, obj, ply, stl", str(cm.exception))
+
+    def test_capability_less_card_skips_every_local_check(self):
+        body, _ = shape_request("m", b"p", None, 4096, 9999, 99.0, "usdz", {})
+        self.assertEqual(body["octree_resolution"], 4096)
+        self.assertEqual(body["num_inference_steps"], 9999)
+        self.assertEqual(body["type"], "usdz")
 
 
 class TestChatText(unittest.TestCase):

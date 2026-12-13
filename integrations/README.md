@@ -11,7 +11,7 @@ A ComfyUI node that renders a clip on a radiance server serving MiniMax-H3, over
 ## comfyui/ComfyUI-Radiance
 
 ComfyUI nodes for the generative models a radiance server serves: one node per kind of output
-(picture, video, speech and music, text), each a client of the matching route. The
+(picture, video, speech and music, text, 3-D shape), each a client of the matching route. The
 model list, each model's limits and its adapters are read from the server, so a model the server
 gains later needs no new node. The folder is a ComfyUI custom node as it stands: copy it into
 `ComfyUI/custom_nodes/`. Its README documents the inputs and the server it expects.

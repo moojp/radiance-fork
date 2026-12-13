@@ -1,8 +1,9 @@
-"""Radiance: the four ComfyUI node classes (image, video, speech and music, text).
+"""Radiance: the five ComfyUI node classes (image, video, speech and music, text, 3-D shape).
 
-Each node is a thin HTTP client of a radiance server: it reads the model's capabilities, builds
-the request with the builders in radiance_client.py, sends it through Client, converts the media
-and saves it. The model runs in the server process; the nodes hold no model and no VRAM.
+Each node is a thin HTTP client of a radiance server (/v1/images/*, /v1/videos, /v1/audio/speech,
+/v1/chat/completions or /generate): it reads the model's capabilities, builds the request with
+the builders in radiance_client.py, sends it through Client, converts the media and saves it.
+The model runs in the server process; the nodes hold no model and no VRAM.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ import time
 import folder_paths
 import requests
 import torch
-from comfy_api.latest import io, ui
+from comfy_api.latest import Types, io, ui
 from comfy_api.input_impl import VideoFromFile
 
 try:
@@ -28,7 +29,8 @@ except ImportError:  # outside ComfyUI
 from .radiance_client import (LOG, MAX_SEED, Client, Pace, RadianceError, audio_from_wav,
                               caps_of, chat_request, chat_text, image_request,
                               image_tensor_from_png, leading, mask_png, png_from_image_tensor,
-                              progress_line, proxy_target, speech_request, video_request)
+                              progress_line, proxy_target, rgba_png, shape_request,
+                              speech_request, video_request)
 
 KEEPALIVE_SECONDS = 30.0
 POLL_SECONDS = 3.0
@@ -454,8 +456,78 @@ class RadianceText(io.ComfyNode):
         return io.NodeOutput(text, json.dumps(usage), ui=ui.PreviewText(text))
 
 
+class RadianceShape(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="RadianceShape",
+            display_name="Radiance Shape",
+            category="3d/radiance",
+            is_output_node=True,
+            description=(
+                "Makes a 3-D mesh from one picture on a radiance server (POST /generate, "
+                "Hunyuan3D-2). The node is an HTTP client: the model runs in the server process "
+                "and the node holds no VRAM. An alpha channel, or a connected mask (1 = cut "
+                "away), marks the object; without one the whole picture is taken. The mesh is "
+                "saved under radiance/ in the output folder and shown in the node; 0 in "
+                "resolution, steps or guidance means the model's own."),
+            inputs=[
+                *_server_inputs("hunyuan3d-2"),
+                io.Image.Input("image", tooltip="the picture; a cut-out marks the object"),
+                io.Mask.Input("mask", optional=True,
+                              tooltip="1 = cut away, as LoadImage outputs it"),
+                io.Combo.Input("type", options=["glb", "obj", "ply", "stl"], default="glb",
+                               tooltip="the mesh file format"),
+                _seed_input(),
+                io.Int.Input("octree_resolution", default=0, min=0, max=512, step=16,
+                             tooltip="0 = the model's own; finer is slower"),
+                io.Int.Input("steps", default=0, min=0, max=200, step=1,
+                             tooltip="0 = the model's own"),
+                io.Float.Input("guidance", default=0.0, min=0.0, max=30.0, step=0.5,
+                               tooltip="0 = the model's own"),
+                _timeout_input(),
+            ],
+            hidden=[io.Hidden.unique_id],
+            outputs=[
+                io.File3DAny.Output("mesh"),
+                io.String.Output("info", tooltip="model, type, seed and path as JSON"),
+            ],
+        )
+
+    @classmethod
+    def validate_inputs(cls, model=None):
+        """The model list is the server's, filled in by the frontend, so a chosen model is not
+        among the schema's options. ComfyUI checks an input against its options only when
+        validate_inputs does not take it; the server checks the names."""
+        return True
+
+    @classmethod
+    def execute(cls, server_url, model, image, mask=None, type="glb", seed=1234,
+                octree_resolution=0, steps=0, guidance=0.0, timeout=1800):
+        t0 = time.time()
+        client = Client(server_url, timeout)
+        caps = _caps(client, model, "RadianceShape")
+        png = rgba_png(image, mask)
+        body, route = shape_request(model, png, seed, octree_resolution, steps, guidance,
+                                    type, caps)
+        logging.info(f"[{LOG}] RadianceShape: model={model} type={type} route={route}; a "
+                     f"server that has to load the model first answers only once it is loaded")
+        data = client.post_json_bytes(route, body)
+        ftype = body.get("type", "glb")
+        path, file, subfolder = _save(data, ftype)
+        info = {"model": model, "type": ftype, "path": path, "seed": body.get("seed")}
+        logging.info(f"[{LOG}] RadianceShape: model={model} type={ftype} bytes={len(data)} "
+                     f"file={file} in {time.time() - t0:.1f}s")
+        return io.NodeOutput(
+            Types.File3D(path),
+            json.dumps(info),
+            ui=ui.Saved3DModels([ui.SavedResult(file, subfolder, io.FolderType.output)]),
+        )
+
+
 NODE_CLASS_MAPPINGS = {
     "RadianceImage": RadianceImage,
+    "RadianceShape": RadianceShape,
     "RadianceVideo": RadianceVideo,
     "RadianceSpeech": RadianceSpeech,
     "RadianceText": RadianceText,
@@ -463,6 +535,7 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "RadianceImage": "Radiance Image",
+    "RadianceShape": "Radiance Shape",
     "RadianceVideo": "Radiance Video",
     "RadianceSpeech": "Radiance Speech & Music",
     "RadianceText": "Radiance Text",

@@ -334,6 +334,38 @@ def chat_text(reply) -> str:
     return text
 
 
+def shape_request(model, image_png, seed, resolution, steps, guidance, ftype, caps):
+    """(body, path) for one /generate shape job. `image_png` is the picture's PNG bytes; the
+    server reads base64. Checks run only for capabilities the card declares, so a card with no
+    capabilities yet passes straight to the server, which has the last word."""
+    caps = caps or {}
+    body = {"model": model, "image": base64.b64encode(image_png).decode("ascii")}
+    s = _seed(seed)
+    if s is not None:
+        body["seed"] = s
+    if steps and int(steps) > 0:
+        st = int(steps)
+        max_steps = caps.get("shape_max_steps")
+        if max_steps and st > int(max_steps):
+            raise ValueError(f"this model runs at most {max_steps} steps")
+        body["num_inference_steps"] = st
+    if resolution and int(resolution) > 0:
+        r = int(resolution)
+        rng = caps.get("shape_resolutions")
+        if rng and not (int(rng[0]) <= r <= int(rng[1])):
+            raise ValueError(f"octree_resolution must be {rng[0]}..{rng[1]} on this model")
+        body["octree_resolution"] = r
+    if guidance and float(guidance) > 0:
+        body["guidance_scale"] = float(guidance)
+    if ftype:
+        offered = caps.get("shape_formats")
+        if offered and ftype not in offered:
+            raise ValueError(f"type {ftype!r} is not one this model writes: "
+                             f"{', '.join(offered)}")
+        body["type"] = ftype
+    return body, "/generate"
+
+
 # ---------------------------------------------------------------- HTTP client
 
 class Client:
@@ -555,6 +587,39 @@ def mask_png(mask, size=None) -> bytes:
         a = a.resize(tuple(size), Image.NEAREST)
     im = Image.new("RGBA", a.size, (255, 255, 255, 255))
     im.putalpha(a)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def rgba_png(image, mask=None) -> bytes:
+    """The first frame of a ComfyUI IMAGE [B, H, W, C] (0..1) as an RGBA PNG for the shape
+    routes. A fourth channel is the alpha; otherwise an optional MASK (1 = cut away, as
+    LoadImage outputs it) becomes alpha = 1 - mask, resized to the picture when their sizes
+    differ; with neither, the PNG is opaque."""
+    arr = _as_numpy(image)
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim != 3 or arr.shape[-1] not in (3, 4):
+        raise ValueError(f"expected an IMAGE [B, H, W, C] with 3 or 4 channels, "
+                         f"got shape {tuple(arr.shape)}")
+    rgb = (np.clip(arr[..., :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if arr.shape[-1] == 4:
+        alpha = (np.clip(arr[..., 3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    elif mask is not None:
+        m = _as_numpy(mask)
+        if m.ndim == 3:
+            m = m[0]
+        if m.ndim != 2:
+            raise ValueError(f"expected a MASK [B, H, W], got shape {tuple(m.shape)}")
+        alpha = ((1.0 - np.clip(m, 0.0, 1.0)) * 255.0 + 0.5).astype(np.uint8)
+        if alpha.shape != (rgb.shape[0], rgb.shape[1]):
+            a = Image.fromarray(alpha, "L").resize((rgb.shape[1], rgb.shape[0]), Image.NEAREST)
+            alpha = np.asarray(a)
+    else:
+        alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
+    im = Image.fromarray(rgb, "RGB").convert("RGBA")
+    im.putalpha(Image.fromarray(alpha, "L"))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
