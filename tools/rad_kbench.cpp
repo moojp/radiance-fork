@@ -3074,14 +3074,26 @@ int main(int argc, char** argv) {
                             from_container = true;
                         }
                         std::string why;
-                        if (kf_planes_logical(kop[k], pl, &ref_out[k], &why) != RAD_OK) {
-                            skipped_ops[o.op + "  ('" + wi->source + "' as " +
-                                        enc_name(wi->enc) + " does not make the operand '" +
-                                        opd_name + "' the reference reads: " + why + ")"]++;
-                            unusable = true;
-                            break;
+                        if (kf_planes_logical(kop[k], pl, &ref_out[k], &why) == RAD_OK) {
+                            t_ref[k] = mk(ref_out[k]);
+                        } else {
+                            /* A selection that decodes to nothing on its own (a zero-point
+                             * grid's scale and zero, which libref reads joined,
+                             * abi/rad_host_planes.h) reaches the oracle in the oracle's own
+                             * layout, as it would at load. A recording keeps the skip: replay
+                             * hands the reference decoded tensors only. */
+                            RadLayout olay{};
+                            if (recording || !oracle ||
+                                kf_lay_weight(oracle->info, g.params(), g.n_params(), (int)k,
+                                              kop[k], pl, &olay, &ref_out[k]) != RAD_OK) {
+                                skipped_ops[o.op + "  ('" + wi->source + "' as " +
+                                            enc_name(wi->enc) + " does not make the operand '" +
+                                            opd_name + "' the reference reads: " + why + ")"]++;
+                                unusable = true;
+                                break;
+                            }
+                            kf_describe_laid(kop[k], olay, ref_out[k].data(), &t_ref[k]);
                         }
-                        t_ref[k] = mk(ref_out[k]);
                         RadLayout lay{};
                         std::vector<uint8_t> laid;
                         const int lrc = kf_lay_weight(r.row->info, g.params(), g.n_params(),
@@ -3195,6 +3207,31 @@ int main(int argc, char** argv) {
                     ref_out[k] = bufs[k];   /* same inputs, separate outputs */
                     t_test[k] = mk(bufs[k]);
                     t_ref[k]  = mk(ref_out[k]);
+                }
+                /* gemm_nt_q's `a_sum` is quant_act_i8's code sums of `a` per `group` columns,
+                 * group-major [K/group][Mpad], not an independent input: the reference removes the
+                 * zero point through it while a kernel may fold the zero into its codes and never
+                 * read it (libhalo's w2a8), so a drawn one sets the two sides apart by that term.
+                 * A group spans whole 16-column steps, so the step order leaves the sums as
+                 * they are. */
+                if (!unusable && o.op == "gemm_nt_q" && sh.size() > 5 && !sh[0].absent &&
+                    !sh[5].absent && sh[0].dtype == RAD_I8 && sh[0].shape.size() == 2 &&
+                    sh[5].dtype == RAD_F32 && sh[5].shape.size() == 2) {
+                    long long grp = 0;
+                    const int64_t am = sh[0].shape[0], ak = sh[0].shape[1];
+                    const int64_t ng = sh[5].shape[0], mpad = sh[5].shape[1];
+                    if (g.get_i("group", &grp) && grp > 0 && ng * grp == ak && mpad >= am) {
+                        const int8_t* av = (const int8_t*)bufs[0].data();
+                        float* s = (float*)bufs[5].data();
+                        for (int64_t gi = 0; gi < ng; ++gi)
+                            for (int64_t m = 0; m < am; ++m) {
+                                int64_t sum = 0;
+                                for (int64_t c = gi * grp; c < (gi + 1) * grp; ++c)
+                                    sum += av[m * ak + c];
+                                s[gi * mpad + m] = (float)sum;
+                            }
+                        std::copy(bufs[5].begin(), bufs[5].end(), ref_out[5].begin());
+                    }
                 }
                 draw_t.stop();
                 if (unusable) { ++st.skipped; continue; }

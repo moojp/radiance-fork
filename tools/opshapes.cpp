@@ -71,13 +71,15 @@ int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int6
     };
     auto skip_opd = [&]() { OpdShape o; o.absent = true; out->push_back(std::move(o)); };
 
-    /* Packed-weight gemm_nt_q grids sized from each kernel's stored layout. All other ops and
-     * gemm_nt_q grids are described by libref's RadKernelInfo::opd_shape hook (ref_shapes.cpp). */
+    /* Packed-weight gemm_nt_q grids. All other ops and gemm_nt_q grids are described by libref's
+     * RadKernelInfo::opd_shape hook (ref_shapes.cpp). `b` is the codes as declared and stored,
+     * [N, K] of the sub-byte code dtype: the reference reads that tensor, and a kernel's own
+     * arrangement (fragments, tiles) comes from its layout hooks, not from this description. */
     if (q && std::strcmp(q, "mxfp4a8") == 0) {
         if (N <= 0 || K <= 0 || group != 32) return RAD_E_UNSUPPORTED;
         add((uint32_t)RAD_F8E4M3, {M, K});
         add((uint32_t)RAD_F32,    {M, (K + 127) / 128});
-        add((uint32_t)RAD_U8,     {N, K / 2});     /* b       -- e2m1 codes, fragment order */
+        add((uint32_t)RAD_FP4E2M1, {N, K});        /* b       -- e2m1 codes */
         add((uint32_t)RAD_U8,     {K / 32, N});    /* b_scale -- E8M0, [K/32][N] */
         add((uint32_t)RAD_BF16,   {M, N});         /* y */
         skip_opd();                                /* a_sum */
@@ -87,7 +89,7 @@ int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int6
             return RAD_E_UNSUPPORTED;
         add((uint32_t)RAD_I8,   {M, K});                /* a       -- int8 codes */
         add((uint32_t)RAD_F32,  {M, 1});                /* a_scale -- one f32 per row */
-        add((uint32_t)RAD_U8,   {N, K / 4});            /* b       -- u2 codes, fragments */
+        add((uint32_t)RAD_U2,   {N, K});                /* b       -- u2 codes */
         add((uint32_t)RAD_U32,  {N, K / group});        /* b_scale -- scale+zero dwords */
         add((uint32_t)RAD_BF16, {M, N});                /* y */
         add((uint32_t)RAD_F32,  {K / group, (M + 15) / 16 * 16});  /* a_sum, group-major */
@@ -103,7 +105,7 @@ int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int6
         const bool five = std::strcmp(q, "w5a8i8") == 0;
         add((uint32_t)RAD_I8,   {M, parts * K});                         /* a       */
         add((uint32_t)RAD_F32,  {M, parts * (K / 128)});                 /* a_scale */
-        add((uint32_t)RAD_U8,   {N, five ? K * 5 / 8 : K / 2});          /* b       */
+        add((uint32_t)(five ? RAD_U5 : RAD_U4), {N, K});                 /* b       */
         add((uint32_t)RAD_U32,  {N, K / group});                         /* b_scale */
         add((uint32_t)RAD_BF16, {M, N});                                 /* y       */
         skip_opd();                                                      /* a_sum   */
