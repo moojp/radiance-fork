@@ -25,7 +25,7 @@
  *   biases, refines the prompt before it joins the sequence, and the output stage normalises the
  *   image rows, applies a head modulation and projects to 128 latent channels.
  *
- *   Decoder: the FLUX.2 VAE (AutoencoderKLFlux2), arch/mossimage/rad_block_flux2_vae.h.
+ *   Decoder: the FLUX.2 VAE (AutoencoderKLFlux2), arch/common/rad_block_flux2_vae.h.
  *
  * The passes are the core generator's (core/gen) in the JOINT_STEP layout: COND leaves the
  * conditioning rows in this plugin's store at every lane and branch, DENOISE runs the joint
@@ -47,8 +47,8 @@
  * rotary positions, which the plugin writes into a host buffer itself (write_positions).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_flux2_vae.h>
 #include <arch/rad_dit_common.h>
-#include "rad_block_flux2_vae.h"
 #include <arch/rad_linear.h>
 
 #include <algorithm>
@@ -861,7 +861,7 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* ================================================================== the decoder */
 /* FLUX.2's VAE decoder: the latent denormalised by the BatchNorm over the packed width, unpacked
  * 2x2 to 32 channels, then GroupNorm residual blocks, the mid-block attention and nearest-neighbour
- * upsampling, run whole on every rank (arch/mossimage/rad_block_flux2_vae.h). */
+ * upsampling, run whole on every rank (arch/common/rad_block_flux2_vae.h). */
 static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t NT = m.max_tok;
     const int64_t zc = rad_meta_geti(meta, "vae.latent_channels", 32);
