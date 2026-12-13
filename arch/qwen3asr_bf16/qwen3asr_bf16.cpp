@@ -898,6 +898,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (AudioTower::present(meta)) out->audio_frames = AudioTower::frames_for(meta);
+    /* The aligner reads a clip and its words in one step: the clip's rows and its two markers,
+     * every marker the words may carry (RAD_ALIGN_MAX_MARKERS) and as many tokens again for the
+     * words themselves, rounded up to whole thousands. */
+    if (is_aligner(meta) && out->audio_frames > 0) {
+        const int64_t rows = out->audio_frames / AudioTower::kMerge + 2 + 2 * RAD_ALIGN_MAX_MARKERS;
+        out->step_rows = (rows + 1023) / 1024 * 1024;
+    }
     return RAD_OK;
 }
 
