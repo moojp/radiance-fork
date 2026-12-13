@@ -354,14 +354,19 @@ __global__ __launch_bounds__(kThreads) void binary_i32_kernel(
 
 // ref_mul_weight over an f32 weight (a layer scale kept f32): y = x * w, one row of n elements
 // broadcast down the rows, or with `w_step` 0 one element for the whole op.
+//
+// r4dchain_mul_wf32 is the chained form (r4d_chain.h), taken at decode heights.
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void mul_wf32_kernel(
     const uint16_t* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t n, uint32_t x_ld, uint32_t y_ld, uint32_t w_step) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     const uint32_t m = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = threadIdx.x; i < n; i += kThreads)
         yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * w[i * w_step]);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 // ref_mul_weight into an f32 output (a layer scale on a branch about to join an f32 residual):
@@ -1347,12 +1352,15 @@ extern "C" int gen_rad_mul_weight(const RadArgs* a, RadStream s) {
         if (wf)       return gen_emit(s, mul_weight_f32_kernel<uint16_t, float>, grid, dim3(kThreads), 0, (const uint16_t*)X->data, (const float*)W->data, (float*)Y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, ws, total);
         return gen_emit(s, mul_weight_f32_kernel<uint16_t, uint16_t>, grid, dim3(kThreads), 0, (const uint16_t*)X->data, (const uint16_t*)W->data, (float*)Y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, ws, total);
     }
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (W->dtype == RAD_F32)
-        return gen_emit(s, mul_wf32_kernel, dim3((uint32_t)M), dim3(kThreads), 0,
+        return gen_emit(s, chain ? mul_wf32_kernel<r4dchain> : mul_wf32_kernel<GenUnchained>,
+                        dim3((uint32_t)M), dim3(kThreads), 0,
                         (const uint16_t*)X->data, (const float*)W->data, (uint16_t*)Y->data,
                         (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, w_ld < 0 ? 0u : 1u);
-    return gen_binary_bf16(gen_addr(X), gen_addr(W), gen_addr(Y), (int)M, (int)n, 1, (int)x_ld,
-                           (int)w_ld, (int)y_ld, (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+    return binary_bf16_emit<uint16_t>(gen_addr(X), gen_addr(W), gen_addr(Y), (int)M, (int)n, 1,
+                                      (int)x_ld, (int)w_ld, (int)y_ld, (long)(uintptr_t)s,
+                                      chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ sigmoid / fill / softcap / multimax / scale */

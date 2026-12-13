@@ -2292,6 +2292,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mhc_pre_rmsnorm_had_quant_i8g",
         "mhc_post_bf16",
         "mul_bf16",
+        "mul_weight_bf16",
         "multimax_bf16",
         "multimax_f32",
         "qk_norm_rope_gate",
