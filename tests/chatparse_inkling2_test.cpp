@@ -520,4 +520,120 @@ TEST(the_grammar_writes_the_envelope) {
     CHECK_EQ(admits(g.text, reply), 1);
 }
 
+static ChatFormat hermes_json_envelope() {
+    static const char* const kTrig[] = { "<tool_call>" };
+    RadChatFormat c{};
+    c.struct_size         = (uint32_t)sizeof(RadChatFormat);
+    c.name                = "hermes-test";
+    c.reasoning_open      = "<think>\n";
+    c.reasoning_close     = "</think>\n";
+    c.reasoning_breaks    = kTrig;
+    c.n_reasoning_breaks  = 1;
+    c.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
+    c.name_prefix         = "<tool_call>";
+    c.name_suffix         = "";
+    c.call_end            = "</tool_call>";
+    c.triggers            = kTrig;
+    c.n_triggers          = 1;
+    c.args_form           = RAD_CHAT_ARGS_OBJECT;
+    c.object_args_key     = "arguments";
+    return rad_chattest::format_from_abi(&c);
+}
+
+TEST(hermes_json_envelope_single_parallel_and_streaming) {
+    const ChatFormat f = hermes_json_envelope();
+    std::string why;
+    CHECK_OK(chat_format_check(f, &why));
+    CHECK(f.json_envelope_only());
+
+    auto p = rad_chattest::make_parser(f, "", &tools(), true);
+    REQUIRE(p);
+
+    /* Reasoning + single call, streamed at every byte cut, every 2-way cut, and 20 random seeds. */
+    const std::string one =
+        "<think>\nNeed weather in Lehi.\n</think>\n"
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Lehi, Utah\", "
+        "\"units\": \"f\"}}\n</tool_call>";
+    bool strict = false;
+    const ReplyMessage m1 = reply_parse(*p, one, &strict);
+    CHECK_EQ(m1.reasoning, std::string("Need weather in Lehi.\n"));
+    CHECK(m1.content.empty());
+    REQUIRE(m1.calls.size() == 1u);
+    CHECK_EQ(m1.calls[0].name, std::string("get_weather"));
+    CHECK(args(m1.calls[0]) == json::parse(R"({"city":"Lehi, Utah","units":"f"})"));
+    CHECK(m1.calls[0].closed);
+    CHECK_EQ(m1.calls[0].at, one.find("<tool_call>"));
+    CHECK(strict);
+    streams(*p, one);
+
+    /* Two parallel calls + quoted <tool_call> inside argument string. */
+    const std::string two =
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"<tool_call>x"
+        "</tool_call>\"}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\"}}\n</tool_call>";
+    const ReplyMessage m2 = reply_parse(*p, two, &strict);
+    REQUIRE(m2.calls.size() == 2u);
+    CHECK_EQ(m2.calls[0].name, std::string("get_weather"));
+    CHECK(args(m2.calls[0]) == json::parse(R"({"city":"<tool_call>x</tool_call>"})"));
+    CHECK_EQ(m2.calls[1].name, std::string("get_time"));
+    CHECK(args(m2.calls[1]) == json::parse(R"({"tz":"UTC"})"));
+    CHECK(strict);
+    streams(*p, two);
+
+    /* Plain answer with reasoning and no tool calls. */
+    const std::string plain = "<think>\nEasy.\n</think>\nHello there!";
+    const ReplyMessage mp = reply_parse(*p, plain, &strict);
+    CHECK_EQ(mp.reasoning, std::string("Easy.\n"));
+    CHECK_EQ(mp.content, std::string("Hello there!"));
+    CHECK(mp.calls.empty());
+    streams(*p, plain);
+}
+
+TEST(hermes_json_envelope_lenient_shapes_and_grammar) {
+    const ChatFormat f = hermes_json_envelope();
+    auto p = rad_chattest::make_parser(f, "", &tools(), true);
+    REQUIRE(p);
+
+    /* Reversed key order: arguments before name. */
+    const std::string rev =
+        "<tool_call>\n{\"arguments\": {\"tz\": \"UTC\"}, \"name\": \"get_time\"}\n</tool_call>";
+    bool strict = true;
+    const ReplyMessage mr = reply_parse(*p, rev, &strict);
+    REQUIRE(mr.calls.size() == 1u);
+    CHECK_EQ(mr.calls[0].name, std::string("get_time"));
+    CHECK(args(mr.calls[0]) == json::parse(R"({"tz":"UTC"})"));
+    CHECK(!strict);
+    streams(*p, rev);
+
+    /* Name only (no arguments field). */
+    const std::string noargs = "<tool_call>\n{\"name\": \"get_time\"}\n</tool_call>";
+    const ReplyMessage mn = reply_parse(*p, noargs, &strict);
+    REQUIRE(mn.calls.size() == 1u);
+    CHECK_EQ(mn.calls[0].name, std::string("get_time"));
+    CHECK(args(mn.calls[0]) == json::object());
+    CHECK(!strict);
+
+    /* Lazy grammar admits both spaced and compact Hermes calls, rejects unknown tools. */
+    ChatGrammar g;
+    std::string why;
+    ChatGrammarRequest rq;
+    rq.tools = &tools();
+    CHECK_OK(chat_format_grammar(f, rq, &g, &why));
+    REQUIRE(!g.text.empty());
+    CHECK(g.lazy);
+    REQUIRE(g.trigger_words.size() == 1u);
+    CHECK_EQ(g.trigger_words[0], std::string("<tool_call>"));
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
+                    "{\"city\": \"Lehi, Utah\", \"units\": \"f\"}}\n</tool_call>"),
+             1);
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC\"}}"
+                    "</tool_call>"),
+             1);
+    CHECK_EQ(admits(g.text,
+                    "<tool_call>\n{\"name\": \"unknown_tool\", \"arguments\": {}}\n</tool_call>"),
+             0);
+}
+
 RAD_TEST_MAIN()

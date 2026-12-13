@@ -326,8 +326,13 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
             if (f.object_args_key.find_first_of("\"\\") != std::string::npos)
                 return no("object_args_key " + show(f.object_args_key) + " holds a quote or a "
                           "backslash");
-            if (f.name_suffix.empty())
-                return no("object_args_key needs a name_suffix: the envelope begins after it");
+            if (f.name_suffix.empty()) {
+                if (!f.message_open.empty() || !f.call_open.empty())
+                    return no("object_args_key needs a name_suffix with message_open or call_open");
+                if (trim_ws(f.name_prefix) != f.name_prefix || f.name_prefix.empty())
+                    return no("object_args_key without name_suffix needs a trimmed non-empty "
+                              "name_prefix");
+            }
         }
         const int st = object_check(f, why);
         if (st < 0) return st;
@@ -554,15 +559,21 @@ std::string chat_format_describe(const ChatFormat& f) {
     if (f.has_tools() && !f.section_open.empty())
         s += "; section " + show(f.section_open) + ".." + show(f.section_close);
     if (f.has_tools() && f.object_args()) {
-        s += "; calls " + show(f.call_open) + show(f.name_prefix) + "NAME" + show(f.name_suffix) +
-             " {OBJECT";
-        if (!f.object_string_open.empty())
-            s += ", strings " + show(f.object_string_open) + ".." + show(f.object_string_close);
-        if (f.object_bare_keys) s += ", bare keys";
-        s += "}";
-        if (f.args_envelope())
-            s += " in the envelope {\"name\":NAME,\"" + f.object_args_key + "\":OBJECT}";
-        s += " " + show(f.call_end) + show(f.call_close);
+        if (f.json_envelope_only()) {
+            s += "; calls " + show(f.name_prefix) + " {\"name\":NAME,\"" + f.object_args_key +
+                 "\":OBJECT} " + show(f.call_end);
+        } else {
+            s += "; calls " + show(f.call_open) + show(f.name_prefix) + "NAME" +
+                 show(f.name_suffix) + " {OBJECT";
+            if (!f.object_string_open.empty())
+                s += ", strings " + show(f.object_string_open) + ".." +
+                     show(f.object_string_close);
+            if (f.object_bare_keys) s += ", bare keys";
+            s += "}";
+            if (f.args_envelope())
+                s += " in the envelope {\"name\":NAME,\"" + f.object_args_key + "\":OBJECT}";
+            s += " " + show(f.call_end) + show(f.call_close);
+        }
     } else if (f.has_tools()) {
         s += "; calls " + show(f.call_open) + show(f.name_prefix) + "NAME" + show(f.name_suffix) +
              " " + show(f.arg_prefix) + "ARG" + show(f.arg_name_suffix) + show(f.arg_value_prefix) +
@@ -1047,19 +1058,34 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 const std::string name = fn.at("name");
                 if (!req.only_tool.empty() && name != req.only_tool) continue;
                 if (f.object_args()) {
-                    /* The name, then the object; the object's own closing brace may be all
-                     * that ends the call. */
-                    G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)), lit(f.name_suffix) }));
-                    /* An envelope names the call again and holds the object under its key,
-                     * written compactly as the template writes it. */
-                    G args = rule_ref("obj-object");
-                    if (f.args_envelope())
-                        args = seq({ lit("{\"name\":" + Json(name).dump() + ",\"" +
-                                         f.object_args_key + "\":"),
-                                     rule_ref("obj-object"), lit("}") });
-                    G func = f.call_end.empty()
-                                 ? seq({ open, args })
-                                 : seq({ open, args, space(), wrap(lit(f.call_end)) });
+                    G func;
+                    if (f.json_envelope_only()) {
+                        /* Hermes-style envelope: name_prefix then JSON {"name":NAME,"KEY":{...}}. */
+                        G open = wrap(seq({ lit(f.name_prefix), space() }));
+                        G args = seq({ lit("{"), space(),
+                                       lit("\"name\""), space(), lit(":"), space(),
+                                       lit(Json(name).dump()), space(), lit(","), space(),
+                                       lit("\"" + f.object_args_key + "\""), space(), lit(":"),
+                                       space(), rule_ref("obj-object"), space(), lit("}") });
+                        func = f.call_end.empty()
+                                   ? seq({ open, args })
+                                   : seq({ open, args, space(), wrap(lit(trim_ws(f.call_end))) });
+                    } else {
+                        /* The name, then the object; the object's own closing brace may be all
+                         * that ends the call. */
+                        G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)),
+                                            lit(f.name_suffix) }));
+                        /* An envelope names the call again and holds the object under its key,
+                         * written compactly as the template writes it. */
+                        G args = rule_ref("obj-object");
+                        if (f.args_envelope())
+                            args = seq({ lit("{\"name\":" + Json(name).dump() + ",\"" +
+                                             f.object_args_key + "\":"),
+                                         rule_ref("obj-object"), lit("}") });
+                        func = f.call_end.empty()
+                                   ? seq({ open, args })
+                                   : seq({ open, args, space(), wrap(lit(f.call_end)) });
+                    }
                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(func))));
                     continue;
                 }

@@ -3602,23 +3602,28 @@ struct ReplyStream::Impl {
     Fr          fr = Fr::Scan;
     std::string fh;                    /* the bytes held */
     std::string fpass;                 /* bytes passed on, not yet read by the parser */
-    bool        fr_on = false, fr_env = false;
-    bool        fr_lead[256] = {};     /* a byte that may begin the header or name_suffix */
+    bool        fr_on = false, fr_env = false, fr_env_only = false;
+    bool        fr_lead[256] = {};     /* a byte that may begin the header, name_suffix, or opener */
     size_t      fr_out = 0, fr_dropped = 0;
     std::vector<std::pair<size_t, size_t>> fr_drops;   /* (offset passed on, dropped so far) */
     /* the envelope: whether its key came first, and how far its arguments have been read */
     bool        env_reversed = false;
+    std::string env_lead_ws;           /* whitespace between name_prefix and `{` (env_only) */
+    std::string env_rev_val;           /* buffered arguments when keys are reversed (env_only) */
     int         ev_depth = 0;
     bool        ev_started = false, ev_str = false, ev_esc = false, et_str = false, et_esc = false;
     size_t      ev_end = 0;            /* bytes of call_end's core matched outside a string */
     static constexpr size_t kMaxEnvHead = kMaxLooseName + 64;
+    static constexpr size_t kMaxEnvRev  = 65536;
 
     void frame_init() {
         const std::string& h = F.f.message_open;
-        fr_env = P.calls && F.f.args_envelope();
-        fr_on = !h.empty() || fr_env;
+        fr_env_only = P.calls && F.f.json_envelope_only();
+        fr_env = P.calls && F.f.args_envelope() && !fr_env_only;
+        fr_on = !h.empty() || fr_env || fr_env_only;
         if (!h.empty()) fr_lead[(unsigned char)h[0]] = true;
         if (fr_env) fr_lead[(unsigned char)F.f.name_suffix[0]] = true;
+        if (fr_env_only) fr_lead[(unsigned char)F.f.name_prefix[0]] = true;
     }
     void fr_pass(std::string_view s) { fpass.append(s); }
     void fr_flush() {
@@ -3643,17 +3648,27 @@ struct ReplyStream::Impl {
     static bool starts(std::string_view lit, std::string_view s) {
         return !lit.empty() && s.size() <= lit.size() && lit.compare(0, s.size(), s) == 0;
     }
-    void fr_name_check(const std::string& quoted) {
-        std::string nm = quoted;
+    static bool fr_unquote(const std::string& quoted, std::string* out) {
         try {
             const Json v = Json::parse(quoted);
-            if (v.is_string()) nm = v.get<std::string>();
+            if (v.is_string()) {
+                *out = v.get<std::string>();
+                return !out->empty();
+            }
         } catch (...) {
         }
+        return false;
+    }
+    void fr_name_check(const std::string& quoted) {
+        std::string nm = quoted;
+        fr_unquote(quoted, &nm);
         if (msg.calls.empty() || msg.calls.back().name != nm) lenient();
     }
     void fr_again(const std::string& s) {
         for (char x : s) fr_byte(x);
+    }
+    bool fr_env_only_ready() const {
+        return st == St::LeadWs || st == St::ThinkCloseWs || st == St::Text || st == St::AfterCall;
     }
 
     void frame_feed(std::string_view in) {
@@ -3673,17 +3688,41 @@ struct ReplyStream::Impl {
 
     void frame_finish() {
         switch (fr) {
-        case Fr::Scan: case Fr::Head: case Fr::EnvHead:
-            /* an unfinished header or envelope head: as written */
+        case Fr::Scan: case Fr::Head:
+            /* an unfinished header: as written */
+            fr_pass(fh);
+            break;
+        case Fr::EnvHead:
+            /* an unfinished envelope head: as written */
+            if (fr_env_only) {
+                fr_pass(F.f.name_prefix);
+                fr_pass(env_lead_ws);
+            }
             fr_pass(fh);
             break;
         case Fr::EnvTail:
-            fr_drop(fh.size());
+            if (fr_env_only && env_reversed) {
+                fr_pass(F.f.name_prefix);
+                fr_pass(env_lead_ws);
+                fr_pass(env_rev_val);
+                fr_pass(fh);
+                env_rev_val.clear();
+            } else {
+                fr_drop(fh.size());
+            }
             lenient();
             break;
         case Fr::EnvValue:
+            if (fr_env_only && env_reversed) {
+                fr_pass(F.f.name_prefix);
+                fr_pass(env_lead_ws);
+                fr_pass(env_rev_val);
+                env_rev_val.clear();
+                lenient();
+            }
             break;
         }
+        env_lead_ws.clear();
         fh.clear();
         fr = Fr::Scan;
         fr_flush();
@@ -3740,9 +3779,23 @@ struct ReplyStream::Impl {
         return s[i] == ':' ? Eh::Canonical : Eh::NameThenOther;
     }
 
+    /* Extract `"name": "..."` from a reversed envelope's tail (`...}`). */
+    static bool env_tail_name(const std::string& tail, std::string* out) {
+        try {
+            const Json v = Json::parse("{" + tail.substr(tail.find('"')));
+            if (v.is_object() && v.contains("name") && v["name"].is_string()) {
+                *out = v["name"].get<std::string>();
+                return !out->empty();
+            }
+        } catch (...) {
+        }
+        return false;
+    }
+
     void env_start(bool reversed) {
         fh.clear();
         env_reversed = reversed;
+        env_rev_val.clear();
         ev_depth = 0;
         ev_started = ev_str = ev_esc = et_str = et_esc = false;
         ev_end = 0;
@@ -3764,7 +3817,20 @@ struct ReplyStream::Impl {
                 if (st == St::ObjStart) fr = Fr::EnvHead;
                 return;
             }
-            if (starts(h, fh) || (fr_env && starts(F.f.name_suffix, fh))) return;
+            if (fr_env_only && fh == F.f.name_prefix) {
+                fh.clear();
+                fr_flush();
+                if (fr_env_only_ready()) {
+                    env_lead_ws.clear();
+                    fr = Fr::EnvHead;
+                } else {
+                    fr_pass(F.f.name_prefix);
+                }
+                return;
+            }
+            if (starts(h, fh) || (fr_env && starts(F.f.name_suffix, fh)) ||
+                (fr_env_only && starts(F.f.name_prefix, fh)))
+                return;
             const std::string again = fh.substr(1);
             fr_pass(std::string_view(fh).substr(0, 1));
             fh.clear();
@@ -3800,10 +3866,107 @@ struct ReplyStream::Impl {
             return;
         }
         case Fr::EnvHead: {
-            if (fh.empty() && is_ws(c)) { fr_pass(std::string_view(&ch, 1)); return; }
+            if (fh.empty() && is_ws(c)) {
+                if (fr_env_only) {
+                    env_lead_ws.push_back(ch);
+                    if (env_lead_ws.size() > kMaxEnvHead) {
+                        lenient();
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        env_lead_ws.clear();
+                        fr = Fr::Scan;
+                    }
+                } else {
+                    fr_pass(std::string_view(&ch, 1));
+                }
+                return;
+            }
             fh.push_back(ch);
             std::string nm;
             size_t other = 0;
+            if (fr_env_only) {
+                std::string nm_raw;
+                switch (env_head(&nm, &other)) {
+                case Eh::Need:
+                    if (fh.size() > kMaxEnvHead) {
+                        lenient();
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(fh);
+                        env_lead_ws.clear();
+                        fh.clear();
+                        fr = Fr::Scan;
+                    }
+                    return;
+                case Eh::Canonical:
+                    if (!fr_unquote(nm, &nm_raw)) {
+                        lenient();
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(fh);
+                        env_lead_ws.clear();
+                        fh.clear();
+                        fr = Fr::Scan;
+                        return;
+                    }
+                    fr_pass(F.f.name_prefix);
+                    fr_drop(env_lead_ws.size() + fh.size() - nm_raw.size());
+                    fr_pass(nm_raw);
+                    env_lead_ws.clear();
+                    env_start(false);
+                    return;
+                case Eh::KeyFirst:
+                    lenient();
+                    /* Hold until EnvTail reads `"name": ...`, keeping env_lead_ws + fh in drop count. */
+                    env_lead_ws.append(fh);
+                    env_start(true);
+                    return;
+                case Eh::NameOnly:
+                    lenient();
+                    if (fr_unquote(nm, &nm_raw)) {
+                        fr_pass(F.f.name_prefix);
+                        const size_t raw = env_lead_ws.size() + fh.size();
+                        const size_t emitted = nm_raw.size() + 2;
+                        if (raw > emitted) fr_drop(raw - emitted);
+                        fr_pass(nm_raw);
+                        fr_pass("{}");
+                    } else {
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(fh);
+                    }
+                    env_lead_ws.clear();
+                    break;
+                case Eh::NameThenOther: {
+                    lenient();
+                    if (fr_unquote(nm, &nm_raw)) {
+                        const std::string keep = "{" + fh.substr(other);
+                        fr_pass(F.f.name_prefix);
+                        const size_t raw = env_lead_ws.size() + fh.size();
+                        const size_t emitted = nm_raw.size() + keep.size();
+                        if (raw > emitted) fr_drop(raw - emitted);
+                        fr_pass(nm_raw);
+                        fr_pass(keep);
+                    } else {
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(fh);
+                    }
+                    env_lead_ws.clear();
+                    break;
+                }
+                case Eh::Plain:
+                    lenient();
+                    fr_pass(F.f.name_prefix);
+                    fr_pass(env_lead_ws);
+                    fr_pass(fh);
+                    env_lead_ws.clear();
+                    break;
+                }
+                fh.clear();
+                fr = Fr::Scan;
+                return;
+            }
             switch (env_head(&nm, &other)) {
             case Eh::Need:
                 if (fh.size() > kMaxEnvHead) {
@@ -3850,6 +4013,11 @@ struct ReplyStream::Impl {
             return;
         }
         case Fr::EnvValue: {
+            const bool buf_rev = fr_env_only && env_reversed;
+            auto emit_val = [&](char x) {
+                if (buf_rev) env_rev_val.push_back(x);
+                else fr_pass(std::string_view(&x, 1));
+            };
             const std::string& ec = F.end_core;
             if (!ev_str && !ec.empty()) {
                 ev_end = c == (unsigned char)ec[ev_end] ? ev_end + 1
@@ -3858,20 +4026,43 @@ struct ReplyStream::Impl {
                     /* The call ended inside its arguments: the envelope is left open, and the
                      * arguments' reader says what the object was. */
                     lenient();
-                    fr_pass(std::string_view(&ch, 1));
+                    if (buf_rev) {
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(env_rev_val);
+                        fr_pass(std::string_view(&ch, 1));
+                        env_lead_ws.clear();
+                        env_rev_val.clear();
+                    } else {
+                        fr_pass(std::string_view(&ch, 1));
+                    }
                     fr = Fr::Scan;
                     return;
                 }
             }
             if (!ev_started) {
-                if (is_ws(c)) { fr_pass(std::string_view(&ch, 1)); return; }
+                if (is_ws(c)) {
+                    if (buf_rev) env_lead_ws.push_back(ch);
+                    else if (fr_env_only) fr_drop(1);
+                    else fr_pass(std::string_view(&ch, 1));
+                    return;
+                }
                 ev_started = true;
             }
             if (ev_str) {
                 if (ev_esc) ev_esc = false;
                 else if (c == '\\') ev_esc = true;
                 else if (c == '"') ev_str = false;
-                fr_pass(std::string_view(&ch, 1));
+                emit_val(ch);
+                if (buf_rev && env_rev_val.size() > kMaxEnvRev) {
+                    lenient();
+                    fr_pass(F.f.name_prefix);
+                    fr_pass(env_lead_ws);
+                    fr_pass(env_rev_val);
+                    env_lead_ws.clear();
+                    env_rev_val.clear();
+                    fr = Fr::Scan;
+                }
                 return;
             }
             if ((c == '}' || c == ']' || c == ',') && ev_depth == 0) {
@@ -3880,7 +4071,7 @@ struct ReplyStream::Impl {
                 fr_byte(ch);
                 return;
             }
-            fr_pass(std::string_view(&ch, 1));
+            emit_val(ch);
             if (c == '"') ev_str = true;
             else if (c == '{' || c == '[') ++ev_depth;
             else if ((c == '}' || c == ']') && --ev_depth == 0) fr = Fr::EnvTail;
@@ -3900,8 +4091,17 @@ struct ReplyStream::Impl {
                 fh.compare(fh.size() - ec.size(), ec.size(), ec) == 0) {
                 /* the call's end with the envelope unclosed */
                 lenient();
-                fr_drop(fh.size() - ec.size());
-                fr_pass(ec);
+                if (fr_env_only && env_reversed) {
+                    fr_pass(F.f.name_prefix);
+                    fr_pass(env_lead_ws);
+                    fr_pass(env_rev_val);
+                    fr_pass(fh);
+                    env_lead_ws.clear();
+                    env_rev_val.clear();
+                } else {
+                    fr_drop(fh.size() - ec.size());
+                    fr_pass(ec);
+                }
                 fh.clear();
                 fr = Fr::Scan;
                 return;
@@ -3909,6 +4109,26 @@ struct ReplyStream::Impl {
             if (c == '}') {
                 /* The envelope's close: what stood before it is the envelope's, not the
                  * arguments'. Only a close alone is the grammar's. */
+                if (fr_env_only && env_reversed) {
+                    std::string nm_raw;
+                    if (fh.find('"') != std::string::npos && env_tail_name(fh, &nm_raw)) {
+                        fr_pass(F.f.name_prefix);
+                        const size_t raw = env_lead_ws.size() + fh.size();
+                        if (raw > nm_raw.size()) fr_drop(raw - nm_raw.size());
+                        fr_pass(nm_raw);
+                        fr_pass(env_rev_val);
+                    } else {
+                        fr_pass(F.f.name_prefix);
+                        fr_pass(env_lead_ws);
+                        fr_pass(env_rev_val);
+                        fr_pass(fh);
+                    }
+                    env_lead_ws.clear();
+                    env_rev_val.clear();
+                    fh.clear();
+                    fr = Fr::Scan;
+                    return;
+                }
                 size_t k = 0;
                 while (k < fh.size() && is_ws((unsigned char)fh[k])) ++k;
                 if (env_reversed || k + 1 != fh.size()) lenient();
@@ -3919,7 +4139,17 @@ struct ReplyStream::Impl {
             }
             if (fh.size() > kMaxEnvHead) {
                 lenient();
-                fr_drop(fh.size());
+                if (fr_env_only && env_reversed) {
+                    fr_pass(F.f.name_prefix);
+                    fr_pass(env_lead_ws);
+                    fr_pass(env_rev_val);
+                    fr_pass(fh);
+                    env_lead_ws.clear();
+                    env_rev_val.clear();
+                    fr = Fr::Scan;
+                } else {
+                    fr_drop(fh.size());
+                }
                 fh.clear();
             }
             return;

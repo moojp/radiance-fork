@@ -183,6 +183,7 @@ struct ChatFormat {
     bool object_args() const { return args_form == ChatArgs::Object; }
     bool harmony() const { return args_form == ChatArgs::Harmony; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
+    bool json_envelope_only() const { return args_envelope() && name_suffix.empty(); }
 };
 
 /* Can the streaming parser run this format? RAD_OK, or RAD_E_UNSUPPORTED with *why naming the
