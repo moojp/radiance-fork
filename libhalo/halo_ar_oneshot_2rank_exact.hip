@@ -25,13 +25,15 @@
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
 #define HALO_AR_SPIN_MAX 4000000000ULL
 #define HALO_AR_MAX_BLOCKS 512
-#define HIPOK(e) do { hipError_t _e = (e); if (_e != hipSuccess) \
-    throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
+#define HIPOK(e) do { hipError_t _e = (e); if (_e == hipErrorOutOfMemory) throw std::bad_alloc(); \
+    if (_e != hipSuccess) \
+        throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
 
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);

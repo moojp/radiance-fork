@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #define RAD_AR_CAT2(a, b) a##_##b
@@ -45,25 +46,32 @@ static_assert(RAD_AR_SYM(MAX_RANKS) == 8, "the 8-rank entry point names exactly 
  *
  * The all-reduce entry points throw; the ABI returns error codes, so every call is wrapped. The
  * shim pre-checks everything the entry points throw about, so an escaping throw is a library or
- * device fault: it becomes RAD_E_DEVICE and is printed once. */
-static int rad_ar_caught(const char* who, const char* what) {
+ * device fault: it becomes RAD_E_DEVICE and is printed once. An allocation the card or host could
+ * not make (std::bad_alloc, HIPOK's out of memory) is RAD_E_NOMEM instead: a load beside another
+ * may find the room once that one is in. */
+static int rad_ar_caught(const char* who, const char* what, int code = RAD_E_DEVICE) {
     static bool said = false;
     if (!said) {
         said = true;
         std::fprintf(stderr, "[" RAD_AR_TAG "] %s threw: %s\n", who, what ? what : "(null)");
     }
-    return RAD_E_DEVICE;
+    return code;
 }
 
 #define RAD_AR_TRY(who, ...)                                                       \
     do {                                                                           \
         try { __VA_ARGS__; }                                                       \
+        catch (const std::bad_alloc&) {                                            \
+            return rad_ar_caught(who, "out of memory", RAD_E_NOMEM);               \
+        }                                                                          \
         catch (const std::exception& e_) { return rad_ar_caught(who, e_.what()); } \
         catch (...) { return rad_ar_caught(who, "unknown exception"); }            \
     } while (0)
 
 #define RAD_AR_TRY_BEGIN try {
 #define RAD_AR_TRY_END(who)                                                        \
+    } catch (const std::bad_alloc&) {                                              \
+        return rad_ar_caught(who, "out of memory", RAD_E_NOMEM);                   \
     } catch (const std::exception& e_) { return rad_ar_caught(who, e_.what()); }   \
       catch (...) { return rad_ar_caught(who, "unknown exception"); }
 
