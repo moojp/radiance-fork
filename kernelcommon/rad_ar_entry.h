@@ -2729,6 +2729,21 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
     return RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+/* On a 2-rank P2P chained decode/verify launch, widening nblocks up to 8 keeps every thread at
+ * one word (words16 <= nb * nt) so the fused writes take their register form (e.g. M=32, n=2048:
+ * 5 -> 8 blocks). Respects explicit cfgv.nblocks and the instance's block caps. */
+static int ar_hc_reg_nb(int nb, long words16, int nt, long long hc, int cap) {
+    if (hc > 8) return nb;
+    int t = nt < 64 ? 64 : (nt > 1024 ? 1024 : nt);
+    t &= ~31;
+    const long nb_reg = (words16 + t - 1) / t;
+    const int lim = cap < 8 ? cap : 8;
+    if (nb_reg > nb && nb_reg <= lim) return (int)nb_reg;
+    return nb;
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -2776,8 +2791,11 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
     }
 #if RAD_AR_EXTENDED
     const long coded = ar_coded(a, in, words16);
+    const long chain = (long)RAD_AR_FN(geti_or)(a, "chain", 0);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
                                    : nb_for(words16, coded ? RAD_AR_SYM(AR_CODED_NB_CAP) : in->nb_cap);
+    if (cfgv.nblocks <= 0 && !coded && chain && !in->host)
+        nblocks = ar_hc_reg_nb(nblocks, words16, cfgv.nthreads, hc, in->nb_cap);
 #else
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
 #endif
@@ -2797,7 +2815,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
 #endif
         cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
 #if RAD_AR_EXTENDED
-        early ? in->gate_ctr : 0L, in->my_stage, (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded);
+        early ? in->gate_ctr : 0L, in->my_stage, chain, coded);
 #else
         early ? in->gate_ctr : 0L);
 #endif
@@ -2941,8 +2959,11 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
     }
 #if RAD_AR_EXTENDED
     const long coded = ar_coded(a, in, words16);
+    const long chain = (long)RAD_AR_FN(geti_or)(a, "chain", 0);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
                                    : nb_for(words16, coded ? RAD_AR_SYM(AR_CODED_NB_CAP) : in->nb_cap);
+    if (cfgv.nblocks <= 0 && !coded && chain && !in->host)
+        nblocks = ar_hc_reg_nb(nblocks, words16, cfgv.nthreads, hc, in->nb_cap);
 #else
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
 #endif
@@ -2959,7 +2980,7 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
 #if RAD_AR_EXTENDED
                         nblocks, coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads, cfgv.drain,
                         cfgv.acq, early, early ? in->gate_ctr : 0L, in->my_stage,
-                        (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded);
+                        chain, coded);
 #else
                         nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,
                         early ? in->gate_ctr : 0L);
