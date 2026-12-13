@@ -195,9 +195,10 @@ static const int kSegMod[kSegs] = { 1, 2, 0 };
  * soundtrack and video, standalone soundtracks and the two latents in their runs. */
 enum { kMaxSegs = 8 };
 
-/* ---- MiniMax-H3-Image. The prompt's own tokens (the model card truncates there), and a reference
- * picture's in the prompt: the tower sees it at 1024 x 1024 of area, a token a 32 x 32 square
- * with the slack of its sides' rounding, and the prompt adds its label and markers. */
+/* ---- MiniMax-H3-Image. The prompt's own tokens (the model card truncates there; a longer one is
+ * refused), and a reference picture's in the prompt: the tower sees it at 1024 x 1024 of area, a
+ * token a 32 x 32 square with the slack of its sides' rounding, and the prompt adds its label and
+ * markers. */
 enum { kImgPrompt = 4096, kImgVitSide = 1024,
        kImgVitTok = kImgVitSide * kImgVitSide / 1024 * 11 / 10, kImgVitRows = kImgVitTok + 16 };
 /* Reference pictures: four by default and the model card's sixteen at most, each shrunk to at
@@ -4164,6 +4165,11 @@ static void step_img_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
             ic.runs.push_back({ start, i + 1, 0 });
             start = -1;
         }
+    }
+    /* The prompt after the pictures, which the model card truncates at kImgPrompt tokens. */
+    if (T - (ic.runs.empty() ? 0 : ic.runs.back().end) > kImgPrompt) {
+        rad_step_fail(c, "minimaxh3: a prompt longer than MiniMax-H3-Image's 4096 tokens");
+        return;
     }
     std::vector<int32_t> geom((size_t)(n_px * kVEncGeomN));
     int64_t ref_rows = 0;

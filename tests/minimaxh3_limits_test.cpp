@@ -654,7 +654,7 @@ TEST(h3_image_packs_its_text_references_and_image) {
     CHECK_EQ(p.pos[(size_t)p.rows - 1], 302.0f);
 }
 
-TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance) {
+TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance_and_long_prompts) {
     for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
         auto meta = h3_image_fixture();
         RadBuilder builder;
@@ -726,6 +726,14 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance) {
         RadCtx guided; guided.b = &builder; guided.batch = &cb; guided.rank = rank; guided.world = world;
         minimaxh3::step(&guided, &cb);
         CHECK(!guided.step_fail.empty());
+        cond.branch = 0;
+        std::vector<int32_t> longer(4097, 7);
+        cond.rows = 4097; cond.tokens_h = longer.data();
+        cb.n_tok = 4097; cb.token_ids = longer.data();
+        RadCtx refused; refused.b = &builder; refused.batch = &cb;
+        refused.rank = rank; refused.world = world;
+        minimaxh3::step(&refused, &cb);
+        CHECK(refused.step_fail.find("4096 tokens") != std::string::npos);
     }
 }
 
