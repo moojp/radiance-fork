@@ -2100,7 +2100,7 @@ SHAPE_FN(moe_gemm) {
 }
 
 #ifdef REF_HAVE_GGML
-/* moe_gemm's operands with each expert's weight in gemm_nt_ggml's logical form. */
+/* moe_gemm's operands with each expert's weight in gemm_nt_ggml's logical form; `part` not passed. */
 SHAPE_FN(moe_gemm_ggml) {
     const RadParam* t = rad_param_find(p, n_p, "type");
     const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr), M  = G("M");
@@ -2111,7 +2111,7 @@ SHAPE_FN(moe_gemm_ggml) {
     Opd o;
     const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
     o.t(D, { AR, K }).f32({ ne, N, K }).idx_u({ M * k }, M * k)
-     .t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX).t(D, { M * k, N });
+     .t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX).t(D, { M * k, N }).skip();
     return o.finish("moe_gemm_ggml", operand, out);
 }
 

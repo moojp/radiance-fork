@@ -529,6 +529,120 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
     }
 }
 
+/* An entry a sorted row of moe_gemm_ggml's `part` operand (GgMdPart, r4d_ds41_ggml.hip). */
+struct Part { const uint8_t* w; int32_t r0, r1, tok, pad; };
+static_assert(sizeof(Part) == 24, "the kernel reads 24 bytes an entry");
+
+/* The routed decode kernel computing part of a row (`part`): one rank's step, token t with 1 + t % 3
+ * of its top-6 slots here. A table of whole rows changes nothing. Then every live row cut at an
+ * even column: its own slot computes the columns before the cut, and a slot without an expert
+ * behind the live ones, given the expert's weight by address and the row's token, the columns from
+ * it. Between them they hold the whole launch's bits, neither writes a column outside its range
+ * (the output is preset), and a slot with neither an expert nor an address is zeros. The first
+ * row's cut is at 0 and the second's at N: a live row with no columns is left as it was. */
+void moe_part(const RadKernelInfo* km, int N, int K, RadStream s) {
+    const int ne = 64, top_k = 6;
+    std::vector<Weight> ex;
+    std::vector<uint8_t> all;
+    for (int e = 0; e < ne; ++e) {
+        ex.emplace_back(kIq3, N, K, 0xb00u + (unsigned)e);
+        all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
+    }
+    const long long rb = ex[0].rb;
+    Dev d;
+    const uint8_t* dw = (const uint8_t*)d.put(all.data(), all.size(), s);
+    RadTensor W{};
+    W.data = (void*)dw;
+    W.dtype = RAD_U8;
+    W.rank = 3;
+    W.shape[0] = ne; W.shape[1] = N; W.shape[2] = rb;
+    W.stride[0] = N * rb; W.stride[1] = rb; W.stride[2] = 1;
+    std::mt19937 g(23);
+    for (int tok : { 1, 8, 49 }) {
+        const int T = tok * top_k;
+        const auto x = acts(tok, K, 0x55u + (unsigned)T);
+        std::vector<std::vector<int>> by(ne);
+        for (int t = 0; t < tok; ++t) {
+            std::vector<int> p(ne);
+            for (int i = 0; i < ne; ++i) p[i] = i;
+            std::shuffle(p.begin(), p.end(), g);
+            for (int j = 0; j < 1 + t % 3; ++j) by[p[j]].push_back(t * top_k + j);
+        }
+        std::vector<int32_t> sorted, off(ne + 1, 0);
+        std::vector<int> owner;
+        for (int e = 0; e < ne; ++e) {
+            off[e] = (int32_t)sorted.size();
+            for (int f : by[e]) { sorted.push_back(f); owner.push_back(e); }
+        }
+        const int rows = (int)sorted.size();
+        off[ne] = rows;
+        REQUIRE(rows >= 1 && 2 * rows <= T);
+        sorted.resize(T, -1);
+        void* dx = d.put(x.data(), x.size() * 2, s);
+        void* dso = d.put(sorted.data(), sorted.size() * 4, s);
+        void* dof = d.put(off.data(), off.size() * 4, s);
+        RadTensor so{}, of{};
+        so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
+        of.data = dof; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
+        /* One launch into an output preset to 0x5a5a, with the table or without; its return code. */
+        std::vector<uint16_t> y;
+        auto run = [&](const std::vector<Part>* pt, bool chain) {
+            y.assign((size_t)T * N, 0x5a5a);
+            void* dy = d.put(y.data(), y.size() * 2, s);
+            RadTensor P{};
+            if (pt) {
+                P.data = d.put(pt->data(), pt->size() * sizeof(Part), s);
+                P.dtype = RAD_U8; P.rank = 1; P.shape[0] = (int64_t)(pt->size() * sizeof(Part)); P.stride[0] = 1;
+            }
+            RadTensor t[6] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N), P };
+            std::vector<RadParam> p = { RAD_STR("type", "iq3_xxs"), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
+                                        RAD_INT("top_k", top_k), RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
+            if (chain) p.push_back(RAD_INT("chain", 1));
+            RadArgs a{};
+            a.t = t;
+            a.n_t = pt ? 6 : 5;
+            a.p = p.data();
+            a.n_p = p.size();
+            const int rc = km->launch(&a, s);
+            if (rc == RAD_OK) ENSURE_OK(rad_memcpy_async(y.data(), dy, y.size() * 2, s));
+            ENSURE_OK(rad_stream_sync(s));
+            return rc;
+        };
+        const std::vector<Part> whole((size_t)T, Part{ nullptr, 0, N, -1, 0 });
+        if (T > 288) {   /* more sorted rows than the decode kernel takes: the table is refused */
+            CHECK_EQ(run(&whole, false), RAD_E_UNSUPPORTED);
+            continue;
+        }
+        REQUIRE_OK(run(nullptr, false));
+        const auto y0 = y;
+        std::vector<int> cut(rows);
+        std::vector<Part> pt((size_t)T, Part{ nullptr, 0, 0, -1, 0 });
+        for (int q = 0; q < rows; ++q) {
+            cut[q] = q == 0 ? 0 : q == 1 ? N : 2 * (int)(g() % (unsigned)(N / 2 + 1));
+            pt[q] = Part{ nullptr, 0, cut[q], -1, 0 };
+            pt[rows + q] = Part{ dw + (size_t)owner[q] * N * rb, cut[q], N, sorted[q] / top_k, 0 };
+        }
+        size_t outside = 0;
+        for (bool chain : { false, true }) {
+            REQUIRE_OK(run(&whole, chain));
+            CHECK(y == y0);
+            REQUIRE_OK(run(&pt, chain));
+            for (int q = 0; q < rows; ++q) {
+                const uint16_t *own = &y[(size_t)q * N], *guest = &y[(size_t)(rows + q) * N], *ref = &y0[(size_t)q * N];
+                const int c = cut[q];
+                CHECK(std::memcmp(own, ref, (size_t)c * 2) == 0);
+                CHECK(std::memcmp(guest + c, ref + c, (size_t)(N - c) * 2) == 0);
+                outside += (size_t)std::count_if(own + c, own + N, [](uint16_t v) { return v != 0x5a5a; });
+                outside += (size_t)std::count_if(guest, guest + c, [](uint16_t v) { return v != 0x5a5a; });
+            }
+            CHECK(std::all_of(y.begin() + (size_t)2 * rows * N, y.end(), [](uint16_t v) { return v == 0; }));
+        }
+        CHECK_EQ(outside, (size_t)0);
+        fprintf(stderr, "    moe part iq3_xxs N=%d K=%d: %d tokens, %d rows cut in two, %d slots zero\n", N, K, tok, rows,
+                T - 2 * rows);
+    }
+}
+
 }  // namespace
 
 TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
@@ -582,6 +696,19 @@ TEST(ggml_iq3_xxs_device_rows_match_the_dequant_and_a_routed_row_is_the_gemm_s) 
     moe(m256, g256, 64, 512, s, 1000, true, kIq3);
     moe_rank(m256, g256, 4608, 5120, s, kIq3);
     moe_rank(m256, g256, 5120, 2304, s, kIq3);
+}
+
+/* moe_gemm_ggml's `part` operand on the routed decode kernel: the two wide projections, the down
+ * one with its packed last step under a cut, and an odd row count (the last task a single row). */
+TEST(ggml_iq3_xxs_device_part_of_a_routed_row_has_the_whole_launch_s_bits) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    auto* m256 = lib.row_or_throw("moe_gemm_ggml_qk256_gemv");
+    RadStreamGuard s;
+    moe_part(m256, 4608, 5120, s);
+    moe_part(m256, 5120, 2304, s);
+    moe_part(m256, 65, 512, s);
 }
 
 RAD_TEST_MAIN()
