@@ -8,6 +8,7 @@
  * wave overwrites a record another is still reading. The replay applies a record with the window's
  * own fmaf, so the committed state is the per-candidate one bit for bit. */
 #include <hip/hip_runtime.h>
+#include "gen_chain.h"
 #include "gen_common.h"
 #include <climits>
 #include <cmath>
@@ -33,8 +34,8 @@ __device__ __forceinline__ long factor_offset(long base, int i, long pitch) {
 
 /* The previous window's accepted prefix onto the committed state (column 0), published; a cold
  * sequence's committed rows are zeroed instead. One wave a state row. */
-__global__ void ssd_replay_kernel(float* state, const int* idx, const int* cu, const int* accepted,
-                                  const int* init, SsdMeta m) {
+__device__ __forceinline__ void ssd_replay_body(float* state, const int* idx, const int* cu,
+                                                const int* accepted, const int* init, SsdMeta m) {
     const int lane = threadIdx.x & 31, e = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y,
               seq = blockIdx.z;
     if (cu[(long)seq * m.cs0] == cu[(long)(seq + 1) * m.cs0]) return;
@@ -70,12 +71,23 @@ __global__ void ssd_replay_kernel(float* state, const int* idx, const int* cu, c
     for (int d = 0; d < 4; ++d) state[sb + lane + d * 32] = s[d];
 }
 
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(128) void ssd_replay_kernel(float* state, const int* idx,
+                                                         const int* cu, const int* accepted,
+                                                         const int* init, SsdMeta m) {
+    if constexpr (CH::on) gen_chain_wait();
+    ssd_replay_body(state, idx, cu, accepted, init, m);
+    if constexpr (CH::on) gen_chain_done();
+}
+
 template <int R>
-__global__ void ssd_rows_kernel(const uint16_t* x, const uint16_t* B, const uint16_t* C,
-                                const uint16_t* dt, const float* alog, const float* dtb,
-                                const float* dskip, float* state, uint16_t* out, const int* idx,
-                                const int* cu, const int* accepted_ptr, const int* init,
-                                SsdMeta m) {
+__device__ __forceinline__ void ssd_rows_body(const uint16_t* x, const uint16_t* B,
+                                              const uint16_t* C, const uint16_t* dt,
+                                              const float* alog, const float* dtb,
+                                              const float* dskip, float* state, uint16_t* out,
+                                              const int* idx, const int* cu,
+                                              const int* accepted_ptr, const int* init,
+                                              SsdMeta m) {
     const int lane = threadIdx.x & 31, e0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
     const int head = blockIdx.y, seq = blockIdx.z, grp = head / m.per_group;
     const int begin = cu[(long)seq * m.cs0], end = cu[(long)(seq + 1) * m.cs0];
@@ -179,6 +191,16 @@ __global__ void ssd_rows_kernel(const uint16_t* x, const uint16_t* B, const uint
     if (m.anchor && e0 == 0 && !lane) state[fb] = m.verify ? (float)(end - begin) : 0.0f;
 }
 
+template <int R, class CH = GenUnchained>
+__global__ __launch_bounds__(128) void ssd_rows_kernel(
+    const uint16_t* x, const uint16_t* B, const uint16_t* C, const uint16_t* dt,
+    const float* alog, const float* dtb, const float* dskip, float* state, uint16_t* out,
+    const int* idx, const int* cu, const int* accepted_ptr, const int* init, SsdMeta m) {
+    if constexpr (CH::on) gen_chain_wait();
+    ssd_rows_body<R>(x, B, C, dt, alog, dtb, dskip, state, out, idx, cu, accepted_ptr, init, m);
+    if constexpr (CH::on) gen_chain_done();
+}
+
 /* A [tokens, heads, width] bf16 plane as rank 3, or rank 2 [tokens, heads * width]: its row and
  * head pitches. */
 bool headed(const RadTensor& t, long tokens, long heads, long width, long* row, long* head) {
@@ -257,9 +279,11 @@ int body(const RadArgs* a, RadStream stream) {
     if (accepted) m.as0 = accepted->stride[0];
     if (init) m.hs0 = init->stride[0];
     const unsigned seqs = (unsigned)(cu.shape[0] - 1);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && tokens <= 64;
     if (anchor && m.verify) {
         const dim3 rgrid((unsigned)(P / 4), (unsigned)H, seqs);
-        const int rc = GEN_EMIT(stream, ssd_replay_kernel, rgrid, dim3(128), 0,
+        auto* rkern = chain ? ssd_replay_kernel<r4dchain> : ssd_replay_kernel<GenUnchained>;
+        const int rc = GEN_EMIT(stream, rkern, rgrid, dim3(128), 0,
                                 (float*)state.data, (const int*)idx.data,
                                 (const int*)cu.data,
                                 accepted ? (const int*)accepted->data : nullptr,
@@ -267,7 +291,8 @@ int body(const RadArgs* a, RadStream stream) {
         if (rc != RAD_OK) return rc;
     }
     const dim3 grid((unsigned)(P / (4 * kRows)), (unsigned)H, seqs);
-    return GEN_EMIT(stream, (ssd_rows_kernel<kRows>), grid, dim3(128), 0,
+    auto* kkern = chain ? ssd_rows_kernel<kRows, r4dchain> : ssd_rows_kernel<kRows, GenUnchained>;
+    return GEN_EMIT(stream, kkern, grid, dim3(128), 0,
                     (const uint16_t*)a->t[0].data, (const uint16_t*)a->t[1].data,
                     (const uint16_t*)a->t[2].data, (const uint16_t*)a->t[3].data,
                     (const float*)a->t[4].data, (const float*)a->t[5].data,
