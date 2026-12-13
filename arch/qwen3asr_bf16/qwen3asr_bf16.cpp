@@ -82,8 +82,12 @@ static bool is_aligner(const RadModelMeta* m) {
     return std::strstr(rad_meta_gets(m, "architectures", ""), "ForTokenClassification") != nullptr;
 }
 
+/* The aligner's pass is the plugin option align-seconds (kAlignPassSeconds unset): the encoder's
+ * activations grow with it, and a clip it holds is timed exactly as the reference times it. */
 static int64_t pass_seconds(const RadModelMeta* m) {
-    return is_aligner(m) ? kAlignPassSeconds : kPassSeconds;
+    if (!is_aligner(m)) return kPassSeconds;
+    const int64_t s = rad_param_geti(m->options, m->n_options, "align-seconds", kAlignPassSeconds);
+    return s < kPassSeconds ? kPassSeconds : s > kAlignPassSeconds ? kAlignPassSeconds : s;
 }
 
 /* Rows a chunk of `frames` keeps: three convolutions of kernel 3, stride 2, padding 1. */
@@ -962,4 +966,13 @@ RAD_ARCH_PLUGIN(qwen3asr_bf16, "qwen3asr", "", "0.2.0",
                 "activations")
 RAD_ARCH_PROBE(qwen3asr_bf16)
 RAD_ARCH_AUDIO_FORMAT(qwen3asr_bf16)
+static const RadOptionSpec kOptions[] = {
+    { "align-seconds", RAD_OPT_INT, "300", nullptr, 0,
+      "Qwen3-ForcedAligner: the longest clip timed, 30 to 300 s; its audio encoder's memory grows "
+      "with it, and a longer clip is refused" },
+};
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 #endif
