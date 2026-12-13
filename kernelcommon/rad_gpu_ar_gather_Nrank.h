@@ -59,7 +59,8 @@ extern "C" void RAD_AR_F(gather_8rank)(long peer_scratch0, long peer_scratch1, l
 // __device__ definitions of one name in the two units would violate the ODR.
 // `dp16` is the output's row pitch in words, WS * row16 when the gathered rows are tight.
 __device__ __forceinline__ int RAD_AR_P(g_dst_ws)(int k, int row16, int n16, int who, int dp16) {
-  if (row16 <= 0 || row16 >= n16) return who * n16 + k;
+  if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
+  if (row16 >= n16) return who * n16 + k;
   const int m = k / row16, c = k - m * row16;
   return m * dp16 + who * row16 + c;
 }
@@ -204,7 +205,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
                              " out of range for the " + std::to_string(WS) +
                              " ranks this entry point is compiled for");
 
-  const int esize = (dtype == 2) ? 4 : 2;
+  const int esize = (dtype == 2) ? 4 : (dtype == 3) ? 1 : 2;
   const long nbytes = (long)n_elem * esize;
   if (nbytes % 16 != 0) throw std::runtime_error("all_gather: n_elem*esize not 16B-aligned");
   const long n16l = nbytes / 16;
@@ -221,9 +222,12 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   // The output's row pitch in elements, 0 for a tight [rows][WS][row]: whole words, at least the
   // WS ranks' row (the gathered rows as the leading columns of a wider buffer).
   const long dpb = (long)dpitch * esize;
-  if (dpitch > 0 && (row16 <= 0 || dpb % 16 != 0 || dpitch < (long)WS * row_elems))
+  if (dpitch > 0 && row16 > 0 && (dpb % 16 != 0 || dpitch < (long)WS * row_elems))
     throw std::runtime_error("all_gather: the output pitch is not a whole number of 16B words "
                              "at least " + std::to_string(WS) + " rows wide");
+  if (dpitch > 0 && row16 <= 0 && (dpb % 16 != 0 || dpitch < n_elem))
+    throw std::runtime_error("all_gather: the rank stride is not a whole number of 16B words "
+                             "at least n_elem");
   const int dp16 = dpitch > 0 ? (int)(dpb / 16) : WS * row16;
   // The input's row pitch in elements, 0 for tight rows: whole words, at least a row (a rank's
   // window of a wider row).
