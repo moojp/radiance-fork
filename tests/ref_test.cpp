@@ -2693,7 +2693,7 @@ TEST(op_vocabulary) {
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
         "rmsnorm_had_quant_i8",
-        "gated_had_quant_i8",
+        "gated_had_quant_i8", "gated_had_quant_i8g",
         "dequant", "dequant_w4",
         "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
         "grid_embed",
@@ -2710,7 +2710,8 @@ TEST(op_vocabulary) {
          * issues them has no other host path. */
         "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "dflash_conv",
         "router_topk", "moe_scatter", "router_topk_scatter", "router_gemm_topk_scatter",
-        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
+        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather", "moe_gather_inv",
+        "moe_gather_inv_i8g",
         "row_topk",
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
@@ -2797,6 +2798,8 @@ TEST(op_vocabulary) {
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* ERNIE-5.5 DSpark coupled walk op. */
+        "dspark_walk_topk",
         /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
         "swiglu_oss", "moe_bias_add",
         /* Hy4-Flash ops. */
@@ -14062,6 +14065,8 @@ std::vector<Geo> geometries() {
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("gated_had_quant_i8g", "M", 3, a.i("M", R).i("n", 256).i("group", 128).s("dtype", "bf16")
+                                          .s("act", "situ").d("gate_cap", 4.0).d("up_cap", 25.0)),
         G("gram_accum", "M", 3, a.i("M", R).i("n", 16).i("group", 8).s("dtype", "fp8a8")),
         G("dequant", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("dequant_w4", "N", 16, a.i("N", R).i("K", 64).i("group", 64).i("twos", 1)
@@ -14203,6 +14208,9 @@ std::vector<Geo> geometries() {
                                      .i("top_k", 2).i("group", 128).s("a_order", "sorted")
                                      .s("dtype", "fp8a8")),
         G("moe_gather", "M", 3, a.i("M", R).i("n", 8).i("top_k", 2).s("dtype", "f32")),
+        G("moe_gather_inv", "M", 3, a.i("M", R).i("n", 8).i("top_k", 2).s("dtype", "bf16")),
+        G("moe_gather_inv_i8g", "M", 3, a.i("M", R).i("n", 256).i("top_k", 2).i("group", 128)
+                                         .s("dtype", "bf16")),
         G("row_topk", "M", 3, a.i("M", R).i("N", 20).i("R", 4).s("dtype", "f32")),
         G("row_topk_merge", "M", 3, a.i("M", R).i("R", 4).i("world_size", 2).s("dtype", "f32")),
         G("pair_argmax", "M", 3, a.i("M", R).i("n", 4).s("dtype", "f32")),
@@ -14506,6 +14514,10 @@ std::vector<Geo> geometries() {
                                               .d("post_mag", 2.0).s("dtype", "f32")),
         G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
                                                    .s("dtype", "f32")),
+        G("dspark_walk_topk", "M", 3, a.i("M", R).i("step", 0).i("steps", 2).i("top_k", 4).i("rank", 32)
+                                       .i("n_vocab", 20).i("N", 10).i("vocab_off", 0)
+                                       .i("anchor_stride", 2).s("dtype", "f32").i("form", 0)
+                                       .i("succ_sharded", 1)),
     };
 }
 #undef G

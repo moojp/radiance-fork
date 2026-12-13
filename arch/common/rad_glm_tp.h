@@ -77,9 +77,22 @@ struct GlmTp {
     }
 
     /* The all_reduce of a replicated 4096-wide bf16 row over the ranks: the embedding's (exact)
-     * and each head-split block's (the deployment's wire). */
-    static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
+     * and each head-split block's (the deployment's wire). `overlap > 0` selects the narrow launch
+     * beside compute on lane 1. */
+    static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false,
+                         int overlap = 0) {
         if (g.world == 1) return 0;
+        if (overlap > 0)
+            return rw(b,
+                      RAD_OP(b, "all_reduce",
+                             RAD_PARAMS(RAD_INT("world_size", g.world),
+                                        RAD_RANGE("numel", 4096, g.max_tok * 4096),
+                                        RAD_STR("dtype", "bf16"),
+                                        RAD_INT("exact", exact ? 1 : g.wire_exact),
+                                        RAD_INT("min_bytes", g.wire_min_bytes),
+                                        RAD_INT("overlap", overlap)),
+                             RAD_NOWEIGHTS),
+                      { x }, { x });
         return rw(b,
                   RAD_OP(b, "all_reduce",
                          RAD_PARAMS(RAD_INT("world_size", g.world),

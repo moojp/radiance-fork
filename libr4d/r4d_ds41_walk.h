@@ -13,4 +13,8 @@
 int r4d_rad_dspark_walk_step(const RadArgs*, RadStream);
 int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+int r4d_rad_dspark_walk_topk(const RadArgs*, RadStream);
+int64_t r4d_rad_dspark_walk_topk_scratch(const RadArgs*);
+int r4d_shape_dspark_walk_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
 #endif

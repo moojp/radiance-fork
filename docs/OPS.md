@@ -354,6 +354,7 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `router_sigmoid_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt | `logits`, `bias`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`?, `inverse`? |
 | `moe_scatter_inv` | `M`(range) `n_expert` `top_k` `expert_base`/opt `protect`:str/opt | `expert_ids` → `sorted_tok`, `expert_offset`, `expert_count`, `inverse` |
 | `moe_gather_inv` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `inverse`, `shared`?, `shared_gate`? → `y` |
+| `moe_gather_inv_i8g` | `M`(range) `n` `top_k` `dtype` `group` | `y_expert`, `expert_w`, `inverse` → `q8`, `q8_scale`, `y` |
 | `moe_gather` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`? → `y` |
 | `moe_bias_add` | `M`(range) `N` `n_expert` `top_k` `dtype` | `y`:inout, `bias`w, `expert_offset` |
 | `row_topk` | `M`(range) `N` `R` `vocab_off`/opt `dtype` | `x` → `idx`, `val`, `pairs`? |
@@ -493,7 +494,12 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `vha_postmix_partial` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w → `part` |
 | `vha_postmix_finish` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `v`w, `part` → `out` |
 | `hca_compress` | `M`(range) `n` `ratio` `rotary_dim` `rotary_offset`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `kg`, `ape`w, `w`w, `page`?, `pos` → `out` |
-| `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` `anchor`/opt | `q`, `comp_kv`?, `comp_bt`?, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
+| `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` `anchor`/opt `row_tail`/opt | `q`, `comp_kv`?, `comp_bt`?, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
+| `hca_irope_vha_partial` | `M`(range) `heads` `head_dim` `rank` `theta`:f64 `scale`:f64/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `dtype` | `x`:inout, `positions`, `u`w → `part` |
+| `hca_kv_norm_rope_store` | `M`(range) `n` `block_size` `eps`:f64 `theta`:f64 `scale`:f64/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `dtype` | `kv_tmp`, `w_norm`w, `positions`, `slot_mapping`, `kv_cache`:inout |
+| `hca_q_norm_rope` | `M`(range) `n_head` `head_dim` `eps`:f64 `theta`:f64 `scale`:f64/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `dtype` | `q_raw`, `positions` → `q_out` |
+| `vha_finish_gate_had_quant_i8g` | `M`(range) `heads` `head_dim` `rank` `group` `dtype` | `x`, `v`w, `part`, `gate` → `q`, `scale` |
+| `vha_finish_had_quant_i8g` | `M`(range) `heads` `head_dim` `rank` `group` `dtype` | `x`, `v`w, `part` → `q`, `scale` |
 
 ## Draft heads
 
@@ -503,6 +509,7 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 |---|---|---|
 | `dflash_markov_greedy` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | BF16 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
 | `dflash_markov_greedy_f32` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | F32 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
+| `dspark_walk_topk` | `M`(range) `step` `steps` `top_k` `rank` `n_vocab` `N` `vocab_off`/opt `anchor_stride`/opt `dtype` `form`/opt `succ_sharded`/opt | `logits`, `anchor`, `prev`?, `pred`w, `succ`w, `mm_r`w?, `mm_t`w? → `idx`, `val`, `pairs`? |
 | `dflash_select` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens` |
 | `dflash_tree` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `nodes` `temp`:f64/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens`, `parents` |
 | `dflash_conv` | `T` `hidden_size` `taps` `group_size` `NG` `block_size` `dtype` | `x`, `delta`, `base`w → `out` |

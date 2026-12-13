@@ -861,7 +861,7 @@ extern "C" int gen_shape_router_ernie_topk(const RadParam* p, int n_p, int opera
     const int64_t M = PI("M"), ne = PI("n_expert"), k = PI("top_k");
     if (ne <= 0 || ne > 512 || k <= 0 || k > 32 || k > ne) return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
-    GEN_RET(opd(D, M, 2 * ne), opd(kF32, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(D, M, k));
+    GEN_RET(opd(D, M, 2 * ne), opd(kF32, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(kF32, M, k));
 }
 
 extern "C" int gen_shape_router_sigmoid_topk(const RadParam* p, int n_p, int operand,
@@ -897,7 +897,7 @@ extern "C" int gen_shape_router_ernie_topk_scatter(const RadParam* p, int n_p, i
     if (ne <= 0 || ne > 512 || k <= 0 || k > ne || nl <= 0 || nl > ne || M * k > 1024)
         return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
-    GEN_RET(opd(D, M, 2 * ne), opd(kF32, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(D, M, k),
+    GEN_RET(opd(D, M, 2 * ne), opd(kF32, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(kF32, M, k),
             opd(kI32, M * k), opd(kI32, nl + 1), opd(kI32, nl), opd(kI32, M * k));
 }
 

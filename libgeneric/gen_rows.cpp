@@ -338,6 +338,14 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterErnie[] = { C_GE("M", 1),        C_LE("M", 65535),
+                                              C_GE("n_expert", 1), C_LE("n_expert", 512),
+                                              C_GE("top_k", 1),    C_LE("top_k", 32),
+                                              C_IN("dtype", "f32 bf16") };
+static const RadConstraint cRouterErnieScatter[] = { C_GE("M", 1),        C_LE("M", 1024),
+                                                     C_GE("n_expert", 1), C_LE("n_expert", 512),
+                                                     C_GE("top_k", 1),    C_LE("top_k", 32),
+                                                     C_IN("dtype", "f32 bf16") };
 static const RadConstraint cRouterTopK[] = {
     C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
     C_LE("top_k", 32), C_IN("dtype", "bf16"),
@@ -1928,16 +1936,16 @@ ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
     GEN_PRIO_ONLY, cRouterSigmoid, gen_rad_router_sigmoid_topk, nullptr, nullptr, nullptr, gen_shape_router_sigmoid_topk),
 
 ROW_DEV_NOTUNE("router_ernie_topk_f32", "router_ernie_topk", "moe",
-    "ERNIE-5.5 dual-sigmoid split-feature routing with per-expert F32 scales",
+    "ERNIE-5.5 dual-sigmoid split-feature routing with per-expert F32 scales (f32 or direct bf16 logits)",
     "experts <=512, top_k<=32",
-    "f32 logits [M, 2*n_expert], f32 bias/scale [n_expert] and weights [M, k]; i32 ids",
-    GEN_PRIO_ONLY, cRouterSigmoid, gen_rad_router_ernie_topk, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk),
+    "f32 or bf16 logits [M, 2*n_expert], f32 bias/scale [n_expert] and weights [M, k]; i32 ids",
+    GEN_PRIO_ONLY, cRouterErnie, gen_rad_router_ernie_topk, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk),
 
 ROW_DEV_NOTUNE("router_ernie_topk_scatter_f32", "router_ernie_topk_scatter", "moe",
-    "ERNIE-5.5 dual-sigmoid routing and stable counting sort in one launch",
+    "ERNIE-5.5 dual-sigmoid routing and stable counting sort in one launch (f32 or direct bf16 logits)",
     "experts <=512, top_k<=32, M*top_k<=1024",
-    "f32 logits/bias/scale/weights; i32 ids, sorted slots, offsets and counts",
-    GEN_PRIO_ONLY, cRouterSigmoidScatter, gen_rad_router_ernie_topk_scatter, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk_scatter, nullptr, gen_fuse_router_ernie_topk_scatter),
+    "f32 or bf16 logits; f32 bias/scale/weights; i32 ids, sorted slots, offsets and counts",
+    GEN_PRIO_ONLY, cRouterErnieScatter, gen_rad_router_ernie_topk_scatter, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk_scatter, nullptr, gen_fuse_router_ernie_topk_scatter),
 
 ROW_DEV_NOTUNE("router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
     "sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one launch",

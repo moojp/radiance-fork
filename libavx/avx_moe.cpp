@@ -24,6 +24,7 @@
  * instead would differ in the last bits.
  */
 #include "avx_gemm.h"
+#include "avx_isa.h"
 #include "rad_planes.h"
 
 #include <algorithm>
@@ -1210,14 +1211,9 @@ AVX_KERNEL(moe_gemm_q_mod4) { return moe_gemm_impl(a, true, 4); }
 /* ------------------------------------------------------------------ moe_gather */
 /* y[t] = sum over the token's slots of expert_w[t, j] * y_expert[position of (t, j)], summed in
  * ascending slot j (see the file header). The inverse permutation is built once per batch. */
-AVX_KERNEL(moe_gather) {
-    /* NOT `rad_args_have(a, 6)`: the required operands are not a prefix -- the shared pair at 3
-     * and 4 is a NULL SLOTS form for a layer whose shared arm runs beside the block, and the
-     * prefix test reads a legal unfolded call as a missing operand. */
+static int moe_gather_impl(const RadArgs* a, bool given) {
     if (!a || !a->t || a->n_t < 6 || !rad_args_have(a, 3) || !rad_arg_in(a, 5)) return RAD_E_INVAL;
     const RadTensor *ye = &a->t[0], *ew = &a->t[1], *sorted = &a->t[2], *Y = &a->t[5];
-    /* Optional shared-expert fold: y = narrow(shared * act(gate)) + narrow(gathered). Both
-     * operands or neither, as in libref. */
     if (!ye->data || !ew->data || !sorted->data || !Y->data) return RAD_E_INVAL;
     const RadTensor *sh = rad_arg_in(a, 3), *sg = rad_arg_in(a, 4);
     if ((sh != nullptr) != (sg != nullptr)) return RAD_E_INVAL;
@@ -1231,18 +1227,18 @@ AVX_KERNEL(moe_gather) {
     const int64_t T = M * top_k;
     if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
 
-    int32_t* inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
-    for (int64_t i = 0; i < T; ++i) inv[i] = -1;
-    for (int64_t i = 0; i < T; ++i) {
-        const int64_t f = ldi(sorted, offlin(sorted, i));
-        if (f >= 0 && f < T) inv[f] = (int32_t)i;
+    int32_t* inv = nullptr;
+    if (!given) {
+        inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
+        for (int64_t i = 0; i < T; ++i) inv[i] = -1;
+        for (int64_t i = 0; i < T; ++i) {
+            const int64_t f = ldi(sorted, offlin(sorted, i));
+            if (f >= 0 && f < T) inv[f] = (int32_t)i;
+        }
     }
 
     const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : n;
     const int64_t ye_cs = ye->rank >= 2 ? ye->stride[ye->rank - 1] : 1;
-    /* libref's Y addressing for the fold: stride[rank-2] / stride[rank-1], rather than out_row's
-     * rowoff/laststride. They agree for rank-2 [M, n]; this matches the reference for higher
-     * ranks too. */
     const int64_t y_rs = Y->rank >= 2 ? Y->stride[Y->rank - 2] : n;
     const int64_t y_cs = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
 
@@ -1252,15 +1248,17 @@ AVX_KERNEL(moe_gather) {
         float* row = scratch_f32_b((size_t)n);
         for (int64_t c = 0; c < n; ++c) acc[c] = 0.0f;
         for (int64_t j = 0; j < top_k; ++j) {
-            const int32_t i = inv[t * top_k + j];
+            const int64_t i = given
+                ? ldi(sorted, offlin(sorted, t * top_k + j))
+                : (int64_t)inv[t * top_k + j];
             if (i < 0) continue;
             const float w = ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew));
             const float* v;
             if (ye_cs == 1) {
-                v = row_f32_in(ye->dtype, byte_at(ye->data, ye->dtype, (int64_t)i * ye_rs), row, n);
+                v = row_f32_in(ye->dtype, byte_at(ye->data, ye->dtype, i * ye_rs), row, n);
             } else {
                 for (int64_t c = 0; c < n; ++c)
-                    row[c] = rad_load_f32(ye->data, ye->dtype, (int64_t)i * ye_rs + c * ye_cs);
+                    row[c] = rad_load_f32(ye->data, ye->dtype, i * ye_rs + c * ye_cs);
                 v = row;
             }
             const vf vw = vf_set1(w);
@@ -1273,9 +1271,6 @@ AVX_KERNEL(moe_gather) {
             out_row(Y, rowoff(Y, t, n), n, acc);
             continue;
         }
-        /* The unfused pair's roundings, in libref's order: store the gathered row into Y, store
-         * the shared product into Y, store their sum. The per-token gate uses libm's expf, as the
-         * oracle does. */
         const float v0 = ldt(sg, t * laststride(sg));
         const float gate = sig ? 1.0f / (1.0f + sc_exp(-v0)) : v0;
         const int64_t shb = rowoff(sh, t, n), shs = laststride(sh);
@@ -1288,6 +1283,48 @@ AVX_KERNEL(moe_gather) {
         }
     }
     return RAD_OK;
+}
+
+AVX_KERNEL(moe_gather) {
+    return moe_gather_impl(a, false);
+}
+
+AVX_KERNEL(moe_gather_inv) {
+    return moe_gather_impl(a, true);
+}
+
+AVX_KERNEL(moe_gather_inv_i8g) {
+    if (!a || !a->t || a->n_t < 6 || !rad_args_have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *ye = &a->t[0], *ew = &a->t[1], *inv = &a->t[2];
+    const RadTensor *q8 = &a->t[3], *s8 = &a->t[4], *Y = &a->t[5];
+    const int64_t n = p_int(a, "n", 0), top_k = p_int(a, "top_k", 0), g = p_int(a, "group", 0);
+    if (n <= 0 || top_k <= 0 || g <= 0 || n % g != 0) return RAD_E_SHAPE;
+    const int64_t M = numel(Y) / n;
+    if (M <= 0 || numel(q8) < M * n || numel(s8) < M * (n / g)) return RAD_E_SHAPE;
+
+    RadTensor gt[6] = { *ye, *ew, *inv, RadTensor{}, RadTensor{}, *Y };
+    const char* dt = p_str(a, "dtype", "bf16");
+    RadParam gp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "top_k", RAD_P_INT, top_k, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs ga{};
+    ga.t = gt; ga.n_t = 6; ga.p = gp; ga.n_p = 4; ga.world_size = a->world_size;
+    int rc = moe_gather_impl(&ga, true);
+    if (rc != RAD_OK) return rc;
+
+    RadTensor qt[3] = { *Y, *q8, *s8 };
+    RadParam qp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "group", RAD_P_INT, g, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs qa{};
+    qa.t = qt; qa.n_t = 3; qa.p = qp; qa.n_p = 4; qa.world_size = a->world_size;
+    return avx_table_live()->had_quant_act_i8g(&qa, nullptr);
 }
 
 /* ------------------------------------------------------------------ logit_rerank */

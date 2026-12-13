@@ -338,11 +338,14 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     const RadTensor* out       = t_in(a, 9);
     const int64_t ratio = p_int(a, "ratio", 0);
     const int64_t anchor = p_int(a, "anchor", 0);
+    const int64_t row_tail = p_int(a, "row_tail", 0);
     if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out) return RAD_E_INVAL;
     if (ratio > 0 && (!comp_kv || !comp_bt)) return RAD_E_INVAL;
     const bool comp = ratio > 0;
 
-    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) || raw_kv->dtype != q->dtype ||
+    const bool raw_i8 = raw_kv->dtype == (uint32_t)RAD_I8;
+    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) ||
+        (!raw_i8 && raw_kv->dtype != q->dtype) ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
     if ((comp && !is_idt(comp_bt->dtype)) || !is_idt(raw_bt->dtype) ||
@@ -371,9 +374,10 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     if (comp && !parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
     const int64_t comp_pages = comp ? comp_kv->shape[0] : 0;
 
+    const int64_t min_raw_d = raw_i8 ? (D + 4) : D;
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
-        raw_kv->shape[2] != bs || raw_kv->shape[3] < D ||
-        raw_kv->stride[3] != 1 || raw_kv->stride[2] < D ||
+        raw_kv->shape[2] != bs || raw_kv->shape[3] < min_raw_d ||
+        raw_kv->stride[3] != 1 || raw_kv->stride[2] < min_raw_d ||
         raw_kv->stride[0] < bs * raw_kv->stride[2])
         return RAD_E_SHAPE;
     const int64_t raw_pages = raw_kv->shape[0];
@@ -384,7 +388,10 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     const int64_t seqs = numel(cu) - 1;
     for (int64_t s = 0; s < seqs; ++s)
         if (cu_at(cu, s) > cu_at(cu, s + 1)) return RAD_E_SHAPE;
-    if (cu_at(cu, 0) != 0 || cu_at(cu, seqs) < M) return RAD_E_SHAPE;
+    if (positions->rank != 1 || numel(positions) < M) return RAD_E_SHAPE;
+    const int64_t row_off = row_tail ? (numel(positions) - M) : 0;
+    if (row_off < 0) return RAD_E_SHAPE;
+    if (cu_at(cu, 0) != 0 || cu_at(cu, seqs) < row_off + M) return RAD_E_SHAPE;
 
     if (comp && (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
                  comp_bt->stride[1] < 1 ||
@@ -397,7 +404,6 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     const int64_t cbt_rs = comp ? comp_bt->stride[0] : 0, cbt_cs = comp ? comp_bt->stride[1] : 0;
     const int64_t raw_blocks  = raw_bt->shape[1],  rbt_rs = raw_bt->stride[0],  rbt_cs = raw_bt->stride[1];
 
-    if (positions->rank != 1 || numel(positions) < M) return RAD_E_SHAPE;
     if (numel(sinks) < heads) return RAD_E_SHAPE;
     if (raw_used && (raw_used->rank != 1 || numel(raw_used) < seqs)) return RAD_E_SHAPE;
     const int64_t sink_ds = laststride(sinks);
@@ -407,7 +413,7 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     if (raw_used)
         for (int64_t s = 0; s < seqs; ++s) {
             const int64_t t0 = cu_at(cu, s), t1 = cu_at(cu, s + 1);
-            if (t1 <= t0 || t0 >= M) continue;
+            if (t1 <= t0 || t0 >= row_off + M) continue;
             const int64_t p0 = ld_int(positions->dtype, positions->data, offlin(positions, t0));
             raw_first[(size_t)s] =
                 p0 + (t1 - t0) - ld_int(raw_used->dtype, raw_used->data, offlin(raw_used, s));
@@ -416,8 +422,9 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     REF_PAR_FOR(M * heads * D * 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
         const int64_t r = rh / heads;
+        const int64_t gr = r + row_off;
         const int64_t h = rh % heads;
-        const int64_t s = seq_of(cu, seqs, r);
+        const int64_t s = seq_of(cu, seqs, gr);
         const int64_t obase = r * o_rs + h * o_hs;
         if (s < 0) {
             for (int64_t d = 0; d < D; ++d) stt(out, obase + d, 0.0f);
@@ -428,8 +435,8 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             return ld_int(positions->dtype, positions->data, offlin(positions, row));
         };
         /* The lower bound's position (the anchor in block form) and the upper one's. */
-        const int64_t pos   = anchor ? pos_at(cu_at(cu, s)) : pos_at(r);
-        const int64_t end   = anchor ? pos_at(std::min<int64_t>(cu_at(cu, s + 1), M) - 1) : pos;
+        const int64_t pos   = anchor ? pos_at(cu_at(cu, s)) : pos_at(gr);
+        const int64_t end   = anchor ? pos_at(std::min<int64_t>(cu_at(cu, s + 1), row_off + M) - 1) : pos;
         const int64_t first = raw_first[(size_t)s];
         const int64_t n_c   = pos >= 0 && comp ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
         const int64_t w_lo  = pos >= 0 ? std::max<int64_t>({ 0, pos - win + 1, first }) : 0;
@@ -458,13 +465,20 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         }
         const size_t n_comp_vis = kv_off.size();
 
+        auto raw_at = [&](int64_t kb, int64_t d) {
+            if (!raw_i8) return ldt(raw_kv, kb + d);
+            const uint8_t* row = (const uint8_t*)raw_kv->data + kb;
+            uint16_t sh = 0;
+            std::memcpy(&sh, row + D + (d >= D / 2 ? 2 : 0), 2);
+            return (float)((const int8_t*)row)[d] * f16_to_f32(sh);
+        };
         for (int64_t t = w_lo; t < w_hi; ++t) {
             const int64_t j = t - first;
             const int64_t p = ld_int(raw_bt->dtype, raw_bt->data, s * rbt_rs + (j / bs) * rbt_cs);
             if (p < 0 || p >= raw_pages) continue;
             const int64_t kb = p * raw_ps + (j % bs) * raw_ts;
             float dot = 0.0f;
-            for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * ldt(raw_kv, kb + d);
+            for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * raw_at(kb, d);
             const float sc = dot * scale;
             if (sc > mx) mx = sc;
             kv_off.push_back(kb);
@@ -490,7 +504,7 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             const float w = ref_exp(scores[k] - mx);
             den += w;
             const int64_t kb = kv_off[k];
-            for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * ldt(raw_kv, kb + d);
+            for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * raw_at(kb, d);
         }
         const float inv_den = 1.0f / den;
         for (int64_t d = 0; d < D; ++d)

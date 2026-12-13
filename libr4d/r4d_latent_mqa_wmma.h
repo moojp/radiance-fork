@@ -125,7 +125,7 @@ __device__ __forceinline__ uint32_t lmqa_i8x2_bf16(uint32_t w) {
 }
 
 template <class Src, int HEADS, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */,
-          bool I8_KV = false>
+          bool I8_KV = false, bool RAW_I8 = false>
 __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename Src::Meta M) {
     using G = Geo<HEADS, ROPE>;
     constexpr int kWaves = G::kWaves, kThreads = G::kThreads;
@@ -218,6 +218,9 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                     } else if (ch == 0) {
                         ksb = vsb = 0.0f;
                     }
+                } else if constexpr (RAW_I8) {
+                    oka[j] = k < total && src.load8(M, k, ch, pa[j]);
+                    okb[j] = (k + 1) < total && src.load8(M, k + 1, ch, pb[j]);
                 } else {
                     const uint16_t* ra = k < total ? (const uint16_t*)src.key(M, k) : nullptr;
                     const uint16_t* rb = k + 1 < total ? (const uint16_t*)src.key(M, k + 1) : nullptr;
@@ -234,7 +237,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
     unsigned char* vb = (unsigned char*)s_vt;
     if (nkt > 0) fetch(0);
     for (int kt = 0; kt < nkt; ++kt) {
-        __syncthreads();                             /* the previous tile is consumed */
+        lds_barrier();                               /* the previous tile is consumed */
 #pragma unroll
         for (int j = 0; j < IPT; ++j) {
             const int idx = tid + j * kThreads;
@@ -260,10 +263,19 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                     unsigned d[8];
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
-                        d[2 * q]     = lmqa_f16_bits(__uint_as_float(ia[q] << 16)) |
-                                       lmqa_f16_bits(__uint_as_float(ib[q] << 16)) << 16;
-                        d[2 * q + 1] = lmqa_f16_bits(__uint_as_float(ia[q] & 0xffff0000u)) |
-                                       lmqa_f16_bits(__uint_as_float(ib[q] & 0xffff0000u)) << 16;
+                        if constexpr (I8_KV) {
+                            /* i8 values in [-128, 127] are exact in both bf16 and f16. */
+                            d[2 * q] = __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(
+                                __uint_as_float(ia[q] << 16), __uint_as_float(ib[q] << 16)));
+                            d[2 * q + 1] = __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(
+                                __uint_as_float(ia[q] & 0xffff0000u),
+                                __uint_as_float(ib[q] & 0xffff0000u)));
+                        } else {
+                            d[2 * q]     = lmqa_f16_bits(__uint_as_float(ia[q] << 16)) |
+                                           lmqa_f16_bits(__uint_as_float(ib[q] << 16)) << 16;
+                            d[2 * q + 1] = lmqa_f16_bits(__uint_as_float(ia[q] & 0xffff0000u)) |
+                                           lmqa_f16_bits(__uint_as_float(ib[q] & 0xffff0000u)) << 16;
+                        }
                     }
                     const int rot = 2 * ((lane >> 3) & 3);
                     unsigned* col = (unsigned*)(vb + (ch * 8) * kVS) + kp;
@@ -277,7 +289,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                 }
             }
         }
-        __syncthreads();
+        lds_barrier();
         if (kt + 1 < nkt) fetch(kt + 1);
 
         /* ---- S^T partial over this wave's slice */
@@ -322,10 +334,10 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                 sacc = lmqa_wmma_bf16(__builtin_bit_cast(v8s_t, *(const uint4*)kr), qf[QC - 1], sacc);
             }
         }
-        if constexpr (kAliasKX) __syncthreads();      /* s_kx.k is dead across all waves */
+        if constexpr (kAliasKX) lds_barrier();       /* s_kx.k is dead across all waves */
         s_kx.x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
         s_kx.x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
-        __syncthreads();
+        lds_barrier();
         float tot[8];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {

@@ -425,6 +425,61 @@ int ref_had_quant_act_i8g(const RadArgs* a, RadStream) {
     return had_quant_act_q8(a, 127.0f, 128);
 }
 
+/* --------------------------------------------------------------- gated_had_quant_i8g */
+/* Fused gated activation (silu, sigmoid, or situ) -> bf16 round -> width-128 Hadamard -> int8
+ * group quantisation (128 or 256, or any power of two <= REF_HAD_MAX), byte-identical to the
+ * product written to `out_bf16` (optional) followed by had_quant_act_i8g. */
+int ref_gated_had_quant_i8g(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    const RadTensor* ob = t_in(a, 3);
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t g = p_int(a, "group", 0);
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
+    if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    const int64_t rw = g > 128 ? 128 : g;
+    const int64_t ngrp = n / g;
+    const int64_t rows = numel(gu) / (2 * n);
+    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(rows * n * 8)
+    for (int64_t r = 0; r < rows; ++r) {
+        float buf[REF_HAD_MAX];
+        std::vector<float> prod((size_t)n);
+        const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
+        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+        const int64_t obs = ob ? laststride(ob) : 1;
+        for (int64_t i = 0; i < n; ++i) {
+            const float gt = ldt(gu, gb + i * gs);
+            const float up = ldt(gu, gb + (n + i) * gs);
+            const float v = (act == 2)
+                ? act_situ_gate(gt, gcap) * act_situ_up(up, ucap)
+                : ((act == 1 ? act_sigmoid(gt) : act_silu(gt)) * up);
+            const uint16_t h = f32_to_bf16(v);
+            const float hf = bf16_to_f32(h);
+            if (ob) stt(ob, obb + i * obs, hf);
+            prod[(size_t)i] = hf;
+        }
+        const int64_t qb = rowoff(q, r, n), qs = laststride(q);
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0 = gi * g;
+            for (int64_t i = 0; i < g; ++i) buf[i] = prod[(size_t)(k0 + i)];
+            for (int64_t b = 0; b < g; b += rw) fwht(buf + b, rw);
+            const float sc = q8_group([&](int64_t i) { return buf[i]; }, g, 127.0f, q,
+                                      qb + k0 * qs, qs);
+            stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
+        }
+    }
+    return RAD_OK;
+}
+
 
 /* ---------------------------------------------------------------- the Gram accumulator
  *

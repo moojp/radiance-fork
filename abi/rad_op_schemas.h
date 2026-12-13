@@ -142,7 +142,7 @@ static const RadParamSpec kRadSp_99[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I
 static const RadParamSpec kRadSp_100[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_101[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_IO("vsep"), RAD_SP_F("scale"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_102[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("lowrank"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("inject"), RAD_SP_IO("group"), RAD_SP_IO("rotate"), RAD_SP_SO("mix") };
-static const RadParamSpec kRadSp_103[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("latent_dim"), RAD_SP_I("ratio"), RAD_SP_I("window"), RAD_SP_I("block_size"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_IO("anchor") };
+static const RadParamSpec kRadSp_103[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("latent_dim"), RAD_SP_I("ratio"), RAD_SP_I("window"), RAD_SP_I("block_size"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_IO("anchor"), RAD_SP_IO("row_tail") };
 static const RadParamSpec kRadSp_104[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("ratio"), RAD_SP_I("rotary_dim"), RAD_SP_IO("rotary_offset"), RAD_SP_IO("block_size"), RAD_SP_F("eps"), RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_S("dtype"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"), RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude") };
 static const RadParamSpec kRadSp_105[] = { RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_106[] = { RAD_SP_I("M"), RAD_SP_I("cin"), RAD_SP_I("k"), RAD_SP_I("stride"), RAD_SP_S("pad"), RAD_SP_I("up"), RAD_SP_S("dtype") };
@@ -187,6 +187,7 @@ static const RadParamSpec kRadSp_144[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_145[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("latent_dim"), RAD_SP_I("rope_dim"), RAD_SP_I("block_size"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_SO("kv_dtype") };
 static const RadParamSpec kRadSp_146[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("latent_dim"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_IO("w_stride"), RAD_SP_IO("w_offset") };
 static const RadParamSpec kRadSp_147[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("top_k"), RAD_SP_S("dtype"), RAD_SP_SO("act") };
+static const RadParamSpec kRadSp_moe_gather_q8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("top_k"), RAD_SP_S("dtype"), RAD_SP_I("group") };
 static const RadParamSpec kRadSp_148[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_S("a_order"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_149[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_S("a_order"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_150[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("N_odd"), RAD_SP_IO("K_odd"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_IO("dot_wide") };
@@ -342,6 +343,7 @@ static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
+static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("step"), RAD_SP_I("steps"), RAD_SP_I("top_k"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_I("N"), RAD_SP_IO("vocab_off"), RAD_SP_IO("anchor_stride"), RAD_SP_S("dtype"), RAD_SP_IO("form"), RAD_SP_IO("succ_sharded") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -509,6 +511,7 @@ static const RadOperandSpec kRadSo_162[] = { RAD_SO_IN("q"), RAD_SO_INO("q_rope"
 static const RadOperandSpec kRadSo_163[] = { RAD_SO_IN("q"), RAD_SO_INO("q_rope"), RAD_SO_IN("kv"), RAD_SO_IN("slots"), RAD_SO_IN("length"), RAD_SO_WGTO("sinks"), RAD_SO_OUT("out") };
 static const RadOperandSpec kRadSo_164[] = { RAD_SO_IN("y_expert"), RAD_SO_IN("expert_w"), RAD_SO_IN("sorted_tok"), RAD_SO_INO("shared"), RAD_SO_INO("shared_gate"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_165[] = { RAD_SO_IN("y_expert"), RAD_SO_IN("expert_w"), RAD_SO_IN("inverse"), RAD_SO_INO("shared"), RAD_SO_INO("shared_gate"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_moe_gather_inv_q8[] = { RAD_SO_IN("y_expert"), RAD_SO_IN("expert_w"), RAD_SO_IN("inverse"), RAD_SO_OUT("q8"), RAD_SO_OUT("q8_scale"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_166[] = { RAD_SO_IN("a"), RAD_SO_WTAB("w"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_167[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_WTAB("w_odd"), RAD_SO_WTAB("w_odd_scale"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
 static const RadOperandSpec kRadSo_168[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_WTAB("w_1"), RAD_SO_WTAB("w_1_scale"), RAD_SO_WTAB("w_2"), RAD_SO_WTAB("w_2_scale"), RAD_SO_WTAB("w_3"), RAD_SO_WTAB("w_3_scale"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
@@ -683,6 +686,48 @@ static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis")
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
+static const RadOperandSpec kRadSo_339[] = { RAD_SO_IN("logits"), RAD_SO_IN("anchor"), RAD_SO_INO("prev"), RAD_SO_WGT("pred"), RAD_SO_WGT("succ"), RAD_SO_WGTO("mm_r"), RAD_SO_WGTO("mm_t"), RAD_SO_OUT("idx"), RAD_SO_OUT("val"), RAD_SO_OUTO("pairs") };
+
+
+/* ---- radmath Multi-Kernel Fusion device-only op parameter & operand specs ---- */
+static const RadParamSpec kRadSp_mf_irope_vp[] = {
+    RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("rank"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_kv_nrs[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("block_size"), RAD_SP_F("eps"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_q_nr[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_F("eps"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_vha_hq[] = {
+    RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("rank"),
+    RAD_SP_I("group"), RAD_SP_S("dtype")
+};
+
+static const RadOperandSpec kRadSo_mf_irope_vp[] = {
+    RAD_SO_IO("x"), RAD_SO_IN("positions"), RAD_SO_WGT("u"), RAD_SO_OUT("part")
+};
+static const RadOperandSpec kRadSo_mf_kv_nrs[] = {
+    RAD_SO_IN("kv_tmp"), RAD_SO_WGT("w_norm"), RAD_SO_IN("positions"),
+    RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache")
+};
+static const RadOperandSpec kRadSo_mf_q_nr[] = {
+    RAD_SO_IN("q_raw"), RAD_SO_IN("positions"), RAD_SO_OUT("q_out")
+};
+static const RadOperandSpec kRadSo_mf_vha_gate_hq[] = {
+    RAD_SO_IN("x"), RAD_SO_WGT("v"), RAD_SO_IN("part"), RAD_SO_IN("gate"),
+    RAD_SO_OUT("q"), RAD_SO_OUT("scale")
+};
+static const RadOperandSpec kRadSo_mf_vha_hq[] = {
+    RAD_SO_IN("x"), RAD_SO_WGT("v"), RAD_SO_IN("part"),
+    RAD_SO_OUT("q"), RAD_SO_OUT("scale")
+};
 
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
@@ -777,6 +822,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "dsa_token_score", RAD_SCH_ARR(kRadSp_56), RAD_SCH_ARR(kRadSo_60), "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates." },
     { "dsa_token_select", RAD_SCH_ARR(kRadSp_57), RAD_SCH_ARR(kRadSo_61), "Deterministic top-topk remote token selection union local sliding window to physical slots." },
     { "dspark_walk_step", RAD_SCH_ARR(kRadSp_58), RAD_SCH_ARR(kRadSo_62), "One step of DSpark's greedy Markov walk over the whole vocabulary, on one rank's vocabulary shard [vocab_off, vocab_off + N): step l's predecessor is the max of step l-1's gathered keys `prev` (16-byte slots, the u64 key first: an f32 [M, 4 * world] plane; the anchor at l = 0), written to tokens[s][l-1]; every column's score logits[s * steps + l][j] + sum_r pred[prev][r] * succ[vocab_off + j][r] (fma, r ascending) is keyed (ordered score bits << 32 | ~id: ties to the lower id, NaN never) and the shard's best max-ed into keys[s] (the u64 of a 16-byte slot, an f32 [M, 4] plane, zeroed before). step = steps only merges the last token. `form` (default 0) picks how a block reads succ (1: through LDS as whole lines); the bits are the same." },
+    { "dspark_walk_topk", RAD_SCH_ARR(kRadSp_303), RAD_SCH_ARR(kRadSo_339), "One step of DSpark's Markov walk returning the top-top_k (<= 8) descending global vocabulary ids `idx`, exact f32 scores `val`, and optional packed [M, top_k, 2] `pairs` over shard [vocab_off, vocab_off + N): predecessor is anchor[s * anchor_stride] at step 0 and prev[s] for step > 0; exact FMA score acc = fma(pred[prev][r], succ[v][r], acc) for r = 0..R-1 plus logits plus optional multimax; -0.0f compares equal to +0.0f on ties (breaking to lower global id) while preserving exact float bits; NaN never chosen; unfilled slots are id -1 and -INFINITY." },
     { "elu", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "y = x >= 0 ? x : expm1(x), alpha 1." },
     { "embed_attn", RAD_SCH_ARR(kRadSp_59), RAD_SCH_ARR(kRadSo_14), "Whole noncausal segments with QK, scaled scores and probabilities rounded to activation dtype." },
     { "embed_lookup", RAD_SCH_ARR(kRadSp_60), RAD_SCH_ARR(kRadSo_63), "A gather from wte[n_vocab, n_embd]. A negative token id writes a zero row (padding); an id at or above n_vocab fails the launch. `mult`, when given, multiplies every gathered row and the product is rounded once to x's dtype (Gemma's sqrt(hidden)); absent it is a plain copy." },
@@ -870,6 +916,9 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "hc_write_read", RAD_SCH_ARR(kRadSp_102), RAD_SCH_ARR(kRadSo_295), "The previous connection's write fused in front of this connection's read: h[s] += inj_prev[s] * x for each stream (hc_write, with `x` on entry holding the previous block's output y), then hc_read of the updated h, its outputs as hc_read's (`x` on exit is the block input). Same parameters and weights as hc_read." },
     { "hca_attn", RAD_SCH_ARR(kRadSp_103), RAD_SCH_ARR(kRadSo_116), "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a per-head softmax denominator sink. Without `raw_used`, raw token t of sequence s is at raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys up to its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t <= e, a and e the positions of its first and last rows (a block drafter's non-causal block)." },
     { "hca_compress", RAD_SCH_ARR(kRadSp_104), RAD_SCH_ARR(kRadSo_117), "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, rotary_offset + rotary_dim) at block position `pos`." },
+    { "hca_irope_vha_partial", RAD_SCH_ARR(kRadSp_mf_irope_vp), RAD_SCH_ARR(kRadSo_mf_irope_vp), "ERNIE-5.5 device-only 2-op fusion: inverse GPT-J YaRN RoPE on [448, 512) in-place + vha_postmix_partial f32." },
+    { "hca_kv_norm_rope_store", RAD_SCH_ARR(kRadSp_mf_kv_nrs), RAD_SCH_ARR(kRadSo_mf_kv_nrs), "ERNIE-5.5 device-only 3-op fusion: rmsnorm(512) + GPT-J YaRN RoPE [448, 512) + paged bf16 kv_store." },
+    { "hca_q_norm_rope", RAD_SCH_ARR(kRadSp_mf_q_nr), RAD_SCH_ARR(kRadSo_mf_q_nr), "ERNIE-5.5 device-only 2-op fusion: per-head weightless rmsnorm_p(512) + shared-angle GPT-J YaRN RoPE [448, 512)." },
     { "head_gate", RAD_SCH_ARR(kRadSp_105), RAD_SCH_ARR(kRadSo_118), "x = rd(x rd(2 rd(sigmoid(g)))) per head: LTX-2's gated attention output." },
     { "idx_pool_gated", RAD_SCH_ARR(kRadSp_277), RAD_SCH_ARR(kRadSo_313), "The compressed indexer's group key (Hy4-Flash). Per group of `ratio` token keys, in f32: val_s = wv x_s; gat_s = wg x_s + ape[s]; softmax over the slots per channel; y = sum_s val_s p_s; z = round(gain * (y * rsqrt(mean y^2 + eps))); then the last `rotary_dim` channels rotated as adjacent pairs at the group's first position (mode gptj, or imrope_gptj with `sections`, pos [3, W]) and rounded again. Written to cache[page[w]] and/or out[w]." },
     { "idx_pool_gated_fp8", RAD_SCH_ARR(kRadSp_277), RAD_SCH_ARR(kRadSo_314), "idx_pool_gated's group key kept in f32 (no rounding after the norm or the rotation), then quantised with ascending-stride Walsh-Hadamard transform times n^-0.5, E4M3 codes at scale 2^ceil(log2(max(amax, 1e-4) / 448)), nearest even. Written to the packed u8 cache page (dsa_pool's [pages, 1, 4, 34]: 128 codes, f32 scale at byte 128; n 128) and/or q [W, n] E4M3 with scale [W, 1] f32." },
@@ -949,6 +998,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "moe_bias_add", RAD_SCH_ARR(kRadSp_252), RAD_SCH_ARR(kRadSo_285), "y[r,:] += bias[e,:] in place for expert-sorted rows [expert_offset[e], expert_offset[e+1])." },
     { "moe_gather", RAD_SCH_ARR(kRadSp_147), RAD_SCH_ARR(kRadSo_164), "Scatters the sorted expert output back and weights it. The sum over a token's slots runs in ASCENDING SLOT order, which is what makes it reproducible." },
     { "moe_gather_inv", RAD_SCH_ARR(kRadSp_147), RAD_SCH_ARR(kRadSo_165), "`moe_gather` reading the slot table `moe_scatter_inv` wrote instead of rebuilding it from `sorted_tok`: the same sums in ascending slot order, the same bytes." },
+    { "moe_gather_inv_i8g", RAD_SCH_ARR(kRadSp_moe_gather_q8), RAD_SCH_ARR(kRadSo_moe_gather_inv_q8), "`moe_gather_inv`, also writing the rotated int8 codes `q8` and their scales `q8_scale` of the row it sums: the same 128-wide rotation, the same amax over each `group`-wide block, the same scale and rounding." },
     { "moe_gemm", RAD_SCH_ARR(kRadSp_148), RAD_SCH_ARR(kRadSo_166), "y[i] = a[row(i)] @ w[e]^T in SORTED order, e being the expert whose offset range contains i. `a_order` picks row(i): \\\"token\\\" gathers a[sorted_tok[i] / top_k] from an activation with one row per token, \\\"sorted\\\" reads row i of one that is already in the scatter's order. `w` is a WEIGHT TABLE of n_expert entries, each [N, K] -- a layer's experts are separate movement units, so base-plus-stride describes only the case where none was offloaded." },
     { "moe_gemm_ggml", RAD_SCH_ARR(kRadSp_149), RAD_SCH_ARR(kRadSo_166), "moe_gemm with each expert's weight in llama.cpp's blocks of GGUF type `type`: y[i] = a[row(i)] . w[e]^T in sorted order, row(i) per `a_order` as moe_gemm, a dropped slot a row of zeros. `w` is a WEIGHT TABLE of n_expert entries, each read as gemm_nt_ggml reads its weight (native blocks, or the float [N, K] logical form), so each output row equals gemm_nt_ggml's for its row and expert." },
     { "moe_gemm_q", RAD_SCH_ARR(kRadSp_150), RAD_SCH_ARR(kRadSo_167), "moe_gemm with quantised operands, `a_order` included: an activation scale stream per row per group of K -- with a row for every row `a` has -- and one weight scale plane per expert shaped [ceil(N/group), ceil(K/group)]. The group sub-sum is accumulated from the raw codes and scaled once, exactly as `gemm_nt_q` does. The experts are two tables by parity: `w` the even ones at [N, K], `w_odd` the odd ones at [N_odd, K_odd], expert e at entry e/2. The output is max(N, N_odd) wide in `parts` stacked parts, and a narrower class fills each part's leading columns and zeros the rest." },
@@ -1108,6 +1158,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "timestep_embed_f64", RAD_SCH_ARR(kRadSp_226), RAD_SCH_ARR(kRadSo_255), "sinusoidal embedding of unscaled timesteps, with f64 frequencies and trigonometry, f32 output." },
     { "to_rgba8", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "decoded pixels in [-1, 1] to bytes as diffusers' postprocess makes them: round(clamp(bf16(bf16(clamp(x) / 2) + 0.5), 0, 1) * 255), u8 out." },
     { "token_map", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_256), "mapped[m] = table[ids[m]], -1 for an id outside [0, n_vocab): ids through an id table." },
+    { "vha_finish_gate_had_quant_i8g", RAD_SCH_ARR(kRadSp_mf_vha_hq), RAD_SCH_ARR(kRadSo_mf_vha_gate_hq), "ERNIE-5.5 DSA device-only 3-op fusion: vha_postmix_finish + bf16-rounded sigmoid gate mul + width-128 Hadamard int8 group-256 quant." },
+    { "vha_finish_had_quant_i8g", RAD_SCH_ARR(kRadSp_mf_vha_hq), RAD_SCH_ARR(kRadSo_mf_vha_hq), "ERNIE-5.5 HCA device-only 2-op fusion: vha_postmix_finish + width-128 Hadamard int8 group-256 quant without intermediate VRAM buffer." },
     { "vha_postmix", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_257), "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + v[i] . u[j]) * x[m, j, d] accumulated in f32." },
     { "vha_postmix_finish", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_289), "Second half of the head-range value-head mix: out[m, i, d] = x[m, i, d] + sum_r v[i, r] * part[m, r, d] in f32 over the all-reduced f32 partial." },
     { "vha_postmix_partial", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_288), "First half of the head-range value-head mix: part[m, r, d] = sum_j u[j, r] * x[m, j, d] in f32 over this rank's heads." },

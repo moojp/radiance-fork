@@ -88,7 +88,8 @@ static inline int block_bound(BoundRule r, int mb, int npw) {
  * is the same quantity as kSplitTarget in the fp8 kernel's `narrow_ksplit`. */
 enum { kFlatTileTarget = 128 };
 
-static inline int pick_sk(long long n_tiles, long long K, long long unit, int wv, int bound) {
+static inline int pick_sk(long long n_tiles, long long K, long long unit, int wv, int bound,
+                          int target = kFlatTileTarget) {
     /* The top entry is the largest split an untuned shape gets. 20 divides K = 5120 and is the
      * fastest legal split there on the GDN a|b projection; 32 is left out on purpose (legal at
      * K = 5120 but slower). `cap` keeps the block within its bound (wv = 2 cannot reach 20). */
@@ -98,7 +99,7 @@ static inline int pick_sk(long long n_tiles, long long K, long long unit, int wv
     for (int s : ladder) {
         if (s > cap || unit <= 0 || (K % ((long long)s * unit))) continue;
         best = s;
-        if (n_tiles > 0 && n_tiles * s >= (long long)kFlatTileTarget) return s;
+        if (n_tiles > 0 && n_tiles * s >= (long long)target) return s;
     }
     return best;
 }
@@ -121,15 +122,12 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
     out->mb  = c->mb  > 0 ? c->mb : (int)((M + 15) / 16);
     if (out->mb < 1) out->mb = 1;
     if (out->mb > 4) out->mb = 4;
-    /* In the decode band (M <= 64, four row tiles) the grid is the cost, not the weight: at
-     * N = 48, MB = ceil(M/16) gives a three-block grid on a 32-WGP part. MB = 1 is fastest at
-     * every decode (N, M) these callers run despite re-reading the weight. Prefill (hundreds of
-     * row tiles) is excluded by the bound.
-     *
-     * BR_FLAT only: its bound ignores MB, so the split is unchanged and every output element keeps
-     * the same accumulation order, hence the same bits. Under BR_W2A8 or BR_MBNPW, MB would move
-     * the split. */
-    if (c->mb <= 0 && br == BR_FLAT && ((M + 15) / 16) <= 4) out->mb = 1;
+    /* In the decode band (M <= 64, four row tiles) narrow projections (e.g. N = 48 GDN gates)
+     * are grid-bound so MB = 1 fills the machine, whereas wide BF16 projections (N >= 512, e.g.
+     * ERNIE attn_comp_proj 1024x4096) already supply >= 32 N-tiles and keeping MB = ceil(M/16)
+     * avoids re-reading the 8 MiB weight 2x-4x at M = 17..64 (bit-identical). */
+    if (c->mb <= 0 && br == BR_FLAT && ((M + 15) / 16) <= 4 && (n_tiles <= 0 || n_tiles < 32))
+        out->mb = 1;
     /* Also past the decode band when N is narrow. Above 64 rows, N >= 128 goes to the tiled row
      * (r4d_gemm_bf16_nt_tiled.hip); what stays here are narrow projections (GDN a|b at 48, a
      * shared-expert gate at 1) whose weight is small against the activation. At K = 2560,
@@ -163,7 +161,12 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
     if (sk_pin && (out->wv * sk_pin * 32 > bound ||
                    (unit > 0 && (K % ((long long)sk_pin * unit)))))
         sk_pin = 0;
-    out->sk  = c->sk > 0 ? c->sk : (sk_pin ? sk_pin : pick_sk(n_tiles, K, unit, out->wv, bound));
+    /* Wide BF16 decode projections (N >= 512, K >= 2048, M <= 64) are HBM-bandwidth bound and need
+     * ~512 waves on a 64-CU part (SK = 8 at N=1024, M<=16; SK = 4 at M=17..64) rather than 128. */
+    const int sk_target = (br == BR_FLAT && n_tiles >= 32 && K >= 2048 && M <= 64)
+                              ? (out->mb <= 1 ? 512 : 256)
+                              : (int)kFlatTileTarget;
+    out->sk  = c->sk > 0 ? c->sk : (sk_pin ? sk_pin : pick_sk(n_tiles, K, unit, out->wv, bound, sk_target));
     /* A named split that overruns the bound is refused, so the tuner never records the candidate
      * and the selector cannot hand a cached name to a shape whose MB has grown. */
     if (out->wv * out->sk * 32 > bound) return R4D_NO(RAD_E_UNSUPPORTED);

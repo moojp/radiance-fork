@@ -325,6 +325,11 @@ std::vector<Case> build_cases() {
                                     HI("group", group), HS("dtype", "bf16"), HF("wadd", 0) });
         add("gated_quant_fp8",    { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16"), HS("act", "silu") });
+        add("gated_had_quant_i8g", { HI("M", 5), HI("n", 256), HI("group", group),
+                                     HS("dtype", "bf16"), HS("act", "silu") });
+        add("gated_had_quant_i8g", { HI("M", 5), HI("n", 512), HI("group", group),
+                                     HS("dtype", "bf16"), HS("act", "situ"),
+                                     HF("gate_cap", 4.0), HF("up_cap", 25.0) });
     }
     /* The fp8 fusions off the grid: a row the group does not divide (260 = 4 x 64 + 4, so the last
      * scale covers four values), f32 activations (still narrowed to bf16), and the other gate and
@@ -848,6 +853,13 @@ std::vector<Case> build_cases() {
          * present; this case uses sigmoid, the one above "none". */
         add("moe_gather",  { HI("M", 9), HI("n", 128), HI("top_k", 2), HS("dtype", dt),
                              HS("act", "sigmoid") });
+        add("moe_gather_inv", { HI("M", 9), HI("n", 128), HI("top_k", 2), HS("dtype", dt) });
+        add("moe_gather_inv", { HI("M", 9), HI("n", 128), HI("top_k", 2), HS("dtype", dt),
+                                HS("act", "sigmoid") });
+        add("moe_gather_inv_i8g", { HI("M", 4), HI("n", 256), HI("top_k", 16), HI("group", 128),
+                                    HS("dtype", dt) });
+        add("moe_gather_inv_i8g", { HI("M", 4), HI("n", 256), HI("top_k", 16), HI("group", 256),
+                                    HS("dtype", dt) });
         add("row_topk",    { HI("M", 5), HI("N", 97), HI("R", 4), HI("vocab_off", 0),
                              HS("dtype", dt) });
         add("row_topk_merge", { HI("M", 5), HI("R", 4), HI("world_size", 2), HS("dtype", dt) });

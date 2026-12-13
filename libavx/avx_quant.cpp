@@ -606,6 +606,57 @@ AVX_KERNEL(had_quant_act_i8g) {
     return had_quant_q8(a, 127.0f, 128);
 }
 
+/* --------------------------------------------------------------- gated_had_quant_i8g */
+AVX_KERNEL(gated_had_quant_i8g) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    const RadTensor* ob = rad_arg_in(a, 3);
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t g = p_int(a, "group", 0);
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
+    if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    const int64_t rw = g > 128 ? 128 : g;
+    const int64_t ngrp = n / g;
+    const int64_t rows = numel(gu) / (2 * n);
+    if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* gbuf  = scratch_f32((size_t)(2 * n));
+        float* out   = scratch_f32_b((size_t)n);
+        float* tmp   = scratch_f32_c((size_t)n);
+        const float* gv = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, gbuf);
+        const float* uv = gv + n;
+        if (act != 2) {
+            gate_bf16(gv, uv, out, n, act, tmp);
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                const float gt = gv[i];
+                const float ga_ = gcap > 0 ? gcap * std::tanh(gt / gcap) : gt;
+                const float ua_ = ucap > 0 ? ucap * std::tanh(uv[i] / ucap) : uv[i];
+                out[i] = ga_ * (1.0f / (1.0f + std::exp(-gt))) * ua_;
+            }
+            narrow_bf16(out, n, tmp);
+        }
+        if (ob) out_row(ob, rowoff(ob, r, n), n, out);
+        fwht_row(out, n, rw);
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            float sc;
+            fp8_group(out, tmp, gi * g, gi * g + g, &sc, 127.0f);
+            stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
+        }
+        out_row(q, rowoff(q, r, n), n, tmp);
+    }
+    return RAD_OK;
+}
+
 /* ---------------------------------------------------------------- the Gram accumulator
  *
  * h[k1][k2] += sum over rows of x[m][k1] * x[m][k2], where x is the dequantised E4M3 input, or a

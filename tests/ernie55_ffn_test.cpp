@@ -94,14 +94,14 @@ struct DenseRig {
     Input in{};
     ErnieDense::Wire w{};
     ErnieDense blk{};
-    int declare(RadBuilder* b, const Geom& geom) {
+    int declare(RadBuilder* b, const Geom& geom, bool calib_ff = false) {
         g = geom;
         RAD_ARCH_TRY(in.declare(b, nm, g));
         w.in = in.act;
         w.out = in.out;
-        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &w));
+        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &w, calib_ff));
         RAD_ARCH_TRY(in.declare_ops(b, g));
-        return blk.declare(b, nm, g, 0, w, "model.layers.0.mlp");
+        return blk.declare(b, nm, g, 0, w, "model.layers.0.mlp", calib_ff);
     }
 };
 struct MoeRig {
@@ -112,13 +112,14 @@ struct MoeRig {
     ErnieMoe::Wire w{};
     std::vector<ErnieMoe> layers;
     int declare(RadBuilder* b, const Geom& geom, int n = 1, int64_t rows = 0, int reduce = -1,
-                bool expert_iqr = false, bool probe = false) {
+                bool expert_iqr = false, bool probe = false, bool calib_sff = false) {
         g = geom;
         cfg.n_expert = S::kExperts / g.world;
         cfg.expert_base = (int64_t)g.rank * cfg.n_expert;
         cfg.reduce = reduce < 0 ? g.world > 1 : reduce != 0;
         cfg.rows = rows;
         cfg.expert_iqr = expert_iqr;
+        cfg.calib_sff = calib_sff;
         if (probe)
             RAD_ARCH_TRY(ErnieMoe::probe_format(b, nm, g, 1,
                                                 nm.ckpt("model.layers.1.block_sparse_moe"), &cfg));
@@ -135,6 +136,54 @@ struct MoeRig {
         return RAD_OK;
     }
 };
+
+static std::vector<bool> haz_sim_unordered(const RadBuilder& b, const RadCtx& c) {
+    auto op_sets = [&](size_t idx, std::vector<rad_buf>* rd, std::vector<rad_buf>* wr) {
+        const RecIssue& is = c.issues[idx];
+        const RecOp* o = b.op_of(is.op);
+        if (!o) return;
+        for (const RadOperand& od : is.opd) {
+            if (od.kind != RAD_OPK_BUF || !od.handle) continue;
+            const bool r = std::find(o->reads.begin(), o->reads.end(), od.handle) != o->reads.end();
+            const bool w = std::find(o->writes.begin(), o->writes.end(), od.handle) != o->writes.end();
+            if (r || !w) rd->push_back(od.handle);
+            if (w || !r) wr->push_back(od.handle);
+        }
+    };
+    auto conflict = [](const std::vector<rad_buf>& a, const std::vector<rad_buf>& d) {
+        for (rad_buf x : a)
+            if (std::find(d.begin(), d.end(), x) != d.end()) return true;
+        return false;
+    };
+    std::vector<bool> unord(c.issues.size(), false);
+    std::vector<size_t> infl;
+    int run = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        std::vector<rad_buf> rd, wr;
+        op_sets(i, &rd, &wr);
+        bool ok = i > 0 && run < 6;
+        if (ok) {
+            for (size_t f : infl) {
+                std::vector<rad_buf> frd, fwr;
+                op_sets(f, &frd, &fwr);
+                if (conflict(rd, fwr) || conflict(wr, frd) || conflict(wr, fwr)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        unord[i] = ok;
+        if (ok) {
+            infl.push_back(i);
+            ++run;
+        } else {
+            infl.clear();
+            infl.push_back(i);
+            run = 0;
+        }
+    }
+    return unord;
+}
 
 const DenseRig* g_dense = nullptr;
 const MoeRig* g_moe = nullptr;
@@ -486,10 +535,31 @@ TEST(ernie_moe_steps_in_declaration_order_and_lint_clean) {
             CHECK_EQ(count_issued(got, "router_ernie_topk"), fused ? 0 : 2);
             CHECK_EQ(count_issued(got, "moe_scatter"), fused ? 0 : (int)(2 * passes));
             if (rows == 0 && !fused) {
-                std::vector<std::string> decl;
-                for (const std::string& n : op_names(b))
-                    if (n != "router_ernie_topk_scatter") decl.push_back(n);
-                CHECK_EQ(join(got), join(decl));
+                /* Single-pass steps interleave shared.act (behind routed gate_up) and
+                 * shared.down (behind routed down) unordered inside MoeQ::pass over concurrent
+                 * private buffers. */
+                const auto unord = haz_sim_unordered(b, *v[0]);
+                const std::vector<std::string> side_want = {
+                    "rmsnorm", "had_quant_act_i8g",
+                    "gemm_nt_f32", "router_ernie_topk", "gemm_nt_q", "gemm_nt_q", "quant_act_fp8",
+                    "moe_scatter", "moe_gemm_q", "gated_had_quant_i8g", "situ_mul", "quant_act_fp8",
+                    "moe_gemm_q", "gemm_nt_q", "moe_gather", "rmsnorm_had_quant_i8g", "gemm_nt_q", "add",
+                    "gemm_nt_f32", "router_ernie_topk", "gemm_nt_q", "gemm_nt_q", "quant_act_fp8",
+                    "moe_scatter", "moe_gemm_q", "gated_had_quant_i8g", "situ_mul", "quant_act_fp8",
+                    "moe_gemm_q", "gemm_nt_q", "moe_gather", "rmsnorm_had_quant_i8g", "gemm_nt_q", "add"
+                };
+                CHECK_EQ(join(got), join(side_want));
+                int sh_act_unord = 0, sh_dn_unord = 0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    if (got[i] == "gated_had_quant_i8g" && unord[i]) ++sh_act_unord;
+                    if (i > 0 && got[i] == "gemm_nt_q" && got[i - 1] == "moe_gemm_q" && unord[i])
+                        ++sh_dn_unord;
+                }
+                CHECK_EQ(sh_act_unord, 2);
+                CHECK_EQ(sh_dn_unord, 2);
+                for (rad_buf sb : { r.w.sgu, r.w.sout, r.w.sff.q8, r.w.sff.s8 })
+                    CHECK(std::find(b.concurrent.begin(), b.concurrent.end(), sb) !=
+                          b.concurrent.end());
             }
         }
     }
@@ -520,11 +590,16 @@ TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
                     auto v = run_passes(b, moe_step, { k.get() }, rank, world);
                     CHECK_PASSES(b, v);
                     const std::vector<std::string> got = issued_ops(b, *v[0]);
-                    CHECK_EQ(count_issued(got, "all_reduce"), reduce);
+                    const bool fused = reduce && world == 4 && k->b.n_tok <= 64;
+                    CHECK_EQ(count_issued(got, "all_reduce"), fused ? 0 : reduce);
+                    CHECK_EQ(count_issued(got, "ar_rmsnorm_had_quant_i8g"), fused ? 1 : 0);
                     if (reduce) {
-                        const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
+                        const char* rop = fused ? "ar_rmsnorm_had_quant_i8g" : "all_reduce";
+                        const auto at = std::find(got.begin(), got.end(), rop) - got.begin();
+                        REQUIRE(at > 0 && (size_t)at + 1 < got.size());
                         CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
-                        CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm_had_quant_i8g"));
+                        CHECK_EQ(got[(size_t)at + 1],
+                                 std::string(fused ? "gemm_nt_q" : "rmsnorm_had_quant_i8g"));
                     }
                 }
             }
@@ -757,6 +832,127 @@ TEST(ernie_moe_declares_and_steps_iqr_v4_experts) {
     for (const auto& k : step_kits(b)) {
         auto v = run_passes(b, moe_step, { k.get() });
         CHECK_PASSES(b, v);
+    }
+}
+
+TEST(ernie_situ_gated_had_quant_omits_ff_bf16_unless_calib_or_refused) {
+    /* Normal IQ8R serve omits ernie_dense.ff and ernie_moe.shared_ff bf16 buffers completely. */
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        DenseRig dr;
+        REQUIRE_EQ(dr.declare(&b, ernie_geom()), RAD_OK);
+        CHECK(find_b(b, "ernie_dense.ff") == nullptr);
+        CHECK_EQ(dr.w.ff.x, (rad_buf)0);
+        const RecOp* gq = find_op(b, "gated_had_quant_i8g");
+        REQUIRE(gq != nullptr);
+        CHECK_EQ(gq->writes.size(), (size_t)2);
+    }
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, ernie_geom(), 2), RAD_OK);
+        CHECK(find_b(b, "ernie_moe.shared_ff") == nullptr);
+        CHECK_EQ(mr.w.sff.x, (rad_buf)0);
+        const RecOp* gq = find_op(b, "gated_had_quant_i8g");
+        REQUIRE(gq != nullptr);
+        CHECK_EQ(gq->writes.size(), (size_t)2);
+    }
+    /* When calibration records Hessians (calib_ff / calib_sff), ff.x and sff.x stay declared & written. */
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        DenseRig dr;
+        REQUIRE_EQ(dr.declare(&b, ernie_geom(), true), RAD_OK);
+        CHECK(find_b(b, "ernie_dense.ff") != nullptr);
+        CHECK_EQ(find_op(b, "gated_had_quant_i8g")->writes.size(), (size_t)3);
+    }
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, ernie_geom(), 2, 0, -1, false, false, true), RAD_OK);
+        CHECK(find_b(b, "ernie_moe.shared_ff") != nullptr);
+        CHECK_EQ(find_op(b, "gated_had_quant_i8g")->writes.size(), (size_t)3);
+        CHECK(!mr.layers[0].shared_side_ok);
+    }
+    /* When gated_had_quant_i8g is refused at resolve time, MoE lazily allocates shared_ff once across layers. */
+    {
+        RadBuilder rb;
+        rb.refuse.insert("gated_had_quant_i8g");
+        ernie_encs(rb);
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&rb, ernie_geom(), 2), RAD_OK);
+        CHECK(find_b(rb, "ernie_moe.shared_ff") != nullptr);
+        for (const RecOp& o : rb.ops)
+            if (o.op == "gated_had_quant_i8g") CHECK(!o.resolved);
+        CHECK(count_op(rb, "situ_mul") >= 4);
+        g_moe = &mr;
+        for (const auto& k : step_kits(rb)) {
+            auto v = run_passes(rb, moe_step, { k.get() });
+            CHECK_PASSES(rb, v);
+            CHECK_EQ(count_issued(issued_ops(rb, *v[0]), "gated_had_quant_i8g"), 0);
+        }
+    }
+}
+
+TEST(ernie_moe_router_y_and_logits_stay_live_past_shared_and_lat_q) {
+    auto has_read = [](const RecOp* o, rad_buf buf) {
+        return o && buf && std::find(o->reads.begin(), o->reads.end(), buf) != o->reads.end();
+    };
+    /* 1. BF16 router (!router_direct_bf16): w.logits is kept live across lat_q.op and shared.down.op. */
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, ernie_geom(), 1), RAD_OK);
+        const ErnieMoe& m = mr.layers[0];
+        CHECK(!m.router_iq8r);
+        CHECK(!m.router_direct_bf16);
+        CHECK(!m.split_proj);
+        REQUIRE(m.w.logits != 0);
+        const RecOp* lq = b.op_of(m.lat_q.op);
+        const RecOp* sd = b.op_of(m.shared.down.op);
+        CHECK(has_read(lq, m.w.logits));
+        CHECK(has_read(sd, m.w.logits));
+    }
+    /* 2. IQ8R router without bf16 router_ernie_topk, AND split_proj_ok with unresolved all_gather:
+     * decl_fc1() precedes decl_shared() while split_proj stays false, so BOTH router_y and
+     * logits must stay attached to shared.down.op (after lat_q.op). */
+    {
+        struct EnvGuard {
+            const char* prev = nullptr;
+            EnvGuard() {
+                prev = std::getenv("RADIANCE_ERNIE_SPLIT_PROJ");
+                setenv("RADIANCE_ERNIE_SPLIT_PROJ", "1", 1);
+            }
+            ~EnvGuard() {
+                if (prev) setenv("RADIANCE_ERNIE_SPLIT_PROJ", prev, 1);
+                else unsetenv("RADIANCE_ERNIE_SPLIT_PROJ");
+            }
+        } guard;
+        RadBuilder b;
+        ernie_encs(b);
+        b.encs.push_back({ "ernie_router", rad_enc_iq8r() });
+        b.refuse_dtype.insert({ "router_ernie_topk", "bf16" });
+        b.refuse.insert("all_gather");
+        Geom g = ernie_geom(4, 0, 256);
+        g.attn_world = 4;
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, g, 1), RAD_OK);
+        const ErnieMoe& m = mr.layers[0];
+        CHECK(m.router_iq8r);
+        CHECK(!m.router_direct_bf16);
+        CHECK(!m.split_proj);
+        REQUIRE(m.w.router_y != 0 && m.w.logits != 0);
+        CHECK(m.shared.down.op > m.lat_q.op);
+        const RecOp* lq = b.op_of(m.lat_q.op);
+        const RecOp* sd = b.op_of(m.shared.down.op);
+        CHECK(has_read(lq, m.w.router_y));
+        CHECK(has_read(lq, m.w.logits));
+        CHECK(has_read(sd, m.w.router_y));
+        CHECK(has_read(sd, m.w.logits));
     }
 }
 
