@@ -559,8 +559,6 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     const int  nslots     = (world == 2) ? 2 : 2 * world;
     const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
 
-    char handle[RAD_AR_SYM(AR_HANDLE_BYTES)];
-    int  hlen = 0;
     long sc = 0, fl = 0, sq = 0, lp = 0;
     int  dev = 0;
 
@@ -584,12 +582,12 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             fl = RAD_AR_FN(ar_host_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes);
             in->my_flags = fl;
         } else {
-            sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, handle, &hlen);
+            sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, nullptr, nullptr);
             in->my_scratch = sc;
-            fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
+            fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, nullptr, nullptr);
             in->my_flags = fl;
         }
-        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, handle, &hlen);
+        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, nullptr, nullptr);
         in->my_seq = sq);
 
 #if RAD_AR_EXTENDED
@@ -601,7 +599,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     long stg = 0;
     if (host && world == 2) {
         RAD_AR_TRY("ar_ipc_alloc(stage)",
-            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, handle, &hlen);
+            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, nullptr, nullptr);
             in->my_stage = stg);
     }
 
@@ -614,7 +612,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     if (in->dtype != 2) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096, 0,
-                                  handle, &hlen);
+                                  nullptr, nullptr);
             in->locpack = lp);
     }
 
