@@ -149,6 +149,7 @@ struct Encoder {
     rad_buf b_h = 0, b_gu = 0, b_u = 0, b_tmp = 0, b_qkv = 0, b_att = 0;
     rad_buf b_pc1 = 0, b_glu = 0, b_dw = 0, b_pos = 0, b_out = 0;
     rad_buf b_cu = 0, b_cuk = 0;
+    mutable int32_t cuk_host[2] = { 0, 0 };
     rad_buf b_bridge = 0;
     rad_op  op_norm = 0, op_bridge = 0;
 
@@ -445,8 +446,9 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_norm, Rn, brows(b_x, Rn), RAD_W(w_norm), brows(b_out, Rn));
     RAD_ISSUE_N(c, op_bridge, Rn, brows(b_out, Rn), RAD_W(w_bridge), brows(b_bridge, Rn));
 
-    const int32_t cuk[2] = { 0, (int32_t)Rn };
-    if (void* dst = rad_buf_ptr(c, b_cuk)) rad_memcpy_async(dst, cuk, sizeof cuk, rad_stream(c));
+    cuk_host[1] = (int32_t)Rn;
+    if (void* dst = rad_buf_ptr(c, b_cuk))
+        rad_memcpy_async(dst, cuk_host, sizeof cuk_host, rad_stream(c));
 }
 
 static Encoder g_enc[MAX_SLOTS];
