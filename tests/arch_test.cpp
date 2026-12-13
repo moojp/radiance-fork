@@ -20190,3 +20190,46 @@ TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
             ideo_run_passes(b, rank, world);
         }
 }
+
+/* mtp-draft-head-q2 controls whether qwen4exp_fp8 declares the 2-bit MTP draft head: `on` keeps
+ * it when present, `auto` skips it only for unsharded multi-rank vocabularies (e.g. tp=3 at
+ * 248320 rows) while preserving sharded TP and single-rank runs, and `off` always falls back to
+ * lm_head. Disabled Q2 cleanly refuses --draft-coupling on. */
+TEST(qwen4exp_mtp_draft_head_q2_option) {
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    REQUIRE(rad_enc_valid(&u2));
+
+    auto run_case = [&](int world, const char* opt_val, int draft_coupling,
+                        bool expect_q2, int expect_rc) {
+        RadModelMeta meta = qwen4exp_meta();
+        RadParam opt{};
+        opt.key  = "mtp-draft-head-q2";
+        opt.kind = RAD_P_STR;
+        opt.sval = opt_val;
+        if (opt_val) {
+            meta.options   = &opt;
+            meta.n_options = 1;
+        }
+        RadBuildCtx ctx = qwen4exp_ctx(/*rank=*/0, world, /*max_tok=*/64,
+                                       /*max_seqs=*/2, /*max_spec=*/3, /*max_ctx=*/4096);
+        ctx.draft_coupling = draft_coupling;
+        RadBuilder b;
+        b.encs = { { "draft_head", u2 } };
+        const int rc = qwen4exp_fp8::declare(&b, &meta, &ctx);
+        REQUIRE_EQ(rc, expect_rc);
+        if (rc != RAD_OK) return;
+        CHECK(find_b(b, "mtp_hout") != nullptr);
+        CHECK_EQ(find_b(b, "mtp_dlog") != nullptr, expect_q2);
+        CHECK_EQ(find_b(b, "mtp_didx") != nullptr, expect_q2);
+    };
+
+    run_case(3, nullptr, 0, true,  RAD_OK);             /* default ("on") keeps Q2 at tp=3 */
+    run_case(3, "on",    0, true,  RAD_OK);
+    run_case(3, "auto",  0, false, RAD_OK);             /* tp=3 unsharded skips Q2 under auto */
+    run_case(2, "auto",  0, true,  RAD_OK);             /* tp=2 sharded keeps Q2 under auto */
+    run_case(1, "auto",  0, true,  RAD_OK);             /* tp=1 keeps Q2 under auto */
+    run_case(1, "off",   0, false, RAD_OK);             /* off skips Q2 at tp=1 */
+    run_case(3, "auto",  1, false, RAD_E_UNSUPPORTED);  /* coupling refused cleanly */
+    run_case(1, "off",   1, false, RAD_E_UNSUPPORTED);
+}
