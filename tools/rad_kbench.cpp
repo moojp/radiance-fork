@@ -3083,12 +3083,22 @@ int main(int argc, char** argv) {
                              * layout, as it would at load. A recording keeps the skip: replay
                              * hands the reference decoded tensors only. */
                             RadLayout olay{};
-                            if (recording || !oracle ||
-                                kf_lay_weight(oracle->info, g.params(), g.n_params(), (int)k,
-                                              kop[k], pl, &olay, &ref_out[k]) != RAD_OK) {
+                            const int orc =
+                                recording || !oracle
+                                    ? RAD_E_UNSUPPORTED
+                                    : kf_lay_weight(oracle->info, g.params(), g.n_params(),
+                                                    (int)k, kop[k], pl, &olay, &ref_out[k]);
+                            if (orc != RAD_OK) {
+                                const std::string lay_why =
+                                    recording ? "a recording hands the reference decoded "
+                                                "tensors only"
+                                    : !oracle ? "no oracle exists for it"
+                                              : std::string(oracle->info->name) +
+                                                    " cannot lay it out: " + rad_strerror(orc);
                                 skipped_ops[o.op + "  ('" + wi->source + "' as " +
                                             enc_name(wi->enc) + " does not make the operand '" +
-                                            opd_name + "' the reference reads: " + why + ")"]++;
+                                            opd_name + "' the reference reads: " + why + "; " +
+                                            lay_why + ")"]++;
                                 unusable = true;
                                 break;
                             }
