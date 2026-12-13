@@ -568,10 +568,25 @@ struct Trunk {
  * `rmsnorm_ihc_junction` launch when supported. `tail` false stops behind ihc_post (an Engram sits
  * in front of the next layer and writes h between); `next` the head's collapse makes the last one
  * end in the final norm. Disabled during calibration runs (hooks inspect intermediates). */
+/* The four-rank twin (ar_rmsnorm_ihc_junction_4rank) fuses [add_bf16 +] exact all_reduce +
+ * rmsnorm_ihc_junction into one chained kernel at decode heights (kjRows4 = 8 keeps single-stream
+ * depth-5..7 verify fused without hurting multi-sequence c=2..16). RADIANCE_HY4_JUNCTION_TP4=0/1
+ * overrides the threshold. */
+enum { kjRows4 = 8 };
+inline int64_t junction_ar_rows(int world, int64_t max_tok) {
+    if (world != 4) return 0;
+    const char* e = std::getenv("RADIANCE_HY4_JUNCTION_TP4");
+    if (e && *e) {
+        if (std::strcmp(e, "0") == 0) return 0;
+        return max_tok < 64 ? max_tok : 64;
+    }
+    return kjRows4 < max_tok ? kjRows4 : max_tok;
+}
+
 struct Junction {
-    rad_op op = 0;
+    rad_op op = 0, op_ar = 0;
     rad_op op_add = 0, op_reduce = 0;   /* the chain's add and all_reduce, for TP > 1 */
-    int64_t n = 0, hc = 0, hc_n = 0;
+    int64_t ar_rows = 0, n = 0, hc = 0, hc_n = 0;
     int world = 1;
     bool tail = true;
     rad_buf a = 0, b = 0, post = 0, h = 0, xn = 0, y = 0, x = 0;
@@ -615,6 +630,20 @@ struct Junction {
         }
         if (y) wr.push_back(y);
         if (x) wr.push_back(x);
+        const int64_t jrows = junction_ar_rows(world, T);
+        if (jrows > 0 && rad_op_declared(bl, "ar_rmsnorm_ihc_junction")) {
+            ar_rows = jrows;
+            std::vector<RadParam> pa = ps;
+            pa[0] = RAD_RANGE("M", 1, ar_rows);
+            pa.push_back(RAD_INT("world_size", world));
+            const rad_op oa = rad_decl_op_optional(bl, "ar_rmsnorm_ihc_junction", pa.data(),
+                                                   (int)pa.size(), ws.data(), (int)ws.size());
+            if (oa) {
+                rad_op_reads(bl, oa, rd.data(), (int)rd.size());
+                rad_op_writes(bl, oa, wr.data(), (int)wr.size());
+                op_ar = oa;
+            }
+        }
         if (rad_op_declared(bl, "rmsnorm_ihc_junction")) {
             const rad_op o = rad_decl_op_optional(bl, "rmsnorm_ihc_junction", ps.data(),
                                                   (int)ps.size(), ws.data(), (int)ws.size());
@@ -624,7 +653,8 @@ struct Junction {
                 op = o;
             }
         }
-        if (world > 1 && !op_reduce) op = 0;
+        if (!op) op_ar = 0;
+        if (world > 1 && !op_ar && !op_reduce) op = 0;
         if (op && qc) {
             codes.q8 = pair->q8;
             codes.s8 = pair->s8;
@@ -643,6 +673,7 @@ struct Junction {
                         x ? brows(x, T) : RAD_NONE, codes.q8 ? brows(codes.q8, T) : RAD_NONE,
                         codes.s8 ? brows(codes.s8, T) : RAD_NONE);
         };
+        if (op_ar && T <= ar_rows) { issue(op_ar, B); return; }
         if (world > 1) {
             if (b) RAD_ISSUE_N(c, op_add, T, brows(a, T), brows(b, T), brows(a, T));
             issue_all_reduce(c, op_reduce, a, T, n);

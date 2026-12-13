@@ -1075,9 +1075,15 @@ int sink_body(const RadArgs* a, RadStream stream) {
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
     const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
+    /* Parallel chained merge_sink<r4dchain> (rows * heads blocks) beats serial 16-head last-block
+     * reduction by -1.6 to -1.9 ms/step on Hy4Flash TP4 (bit-identical). Opt-in via RADIANCE_MLA_SINK_LR=1. */
+    static const bool env_lr = []() -> bool {
+        const char* s = std::getenv("RADIANCE_MLA_SINK_LR");
+        return s && !std::strcmp(s, "1");
+    }();
     unsigned* ctr = nullptr;
     bool last_reduce = false;
-    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+    if (env_lr && splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
         ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
                                (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
         last_reduce = ctr != nullptr;

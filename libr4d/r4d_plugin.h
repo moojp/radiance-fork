@@ -1073,6 +1073,7 @@ int r4d_rad_ihc_pre(const RadArgs*, RadStream);
 int r4d_rad_ihc_post(const RadArgs*, RadStream);
 int r4d_rad_gate_mul(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_ihc_junction(const RadArgs*, RadStream);
+int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_fp8(const RadArgs*, RadStream);
 int r4d_rad_idx_pool_gated_i8(const RadArgs*, RadStream);

@@ -105,8 +105,8 @@ extern "C" int rad_glm_swiglu_quant_launch(const RadArgs* a, RadStream stream) {
     /* A wave a group, at most eight a block: the width does not change the bits (no cross-wave
      * reduction, and the rotation is wave-local). */
     const uint32_t thr = (ngrp < 8u ? ngrp : 8u) * kWave;
-    /* Chained at the decode width only (RadKernelChainFn), as libr4d's quantisers are. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.M <= 64;
+    /* Chained at the decode width (including routed MoE rows M * top_k up to 1024). */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.M <= 1024;
 #define GLM_SQ(SUB_)                                                                               \
     R4D_EMIT(stream, (chain ? r4dchain_glm_swiglu_clamped_had_quant<SUB_>                          \
                             : swiglu_clamped_had_quant_kernel<SUB_>), dim3((uint32_t)c.M), dim3(thr), 0, \

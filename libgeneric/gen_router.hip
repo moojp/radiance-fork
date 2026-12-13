@@ -135,32 +135,71 @@ __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long
     return b;
 }
 
+__device__ __forceinline__ uint32_t router_rank_u32(float rank) {
+    if (rank != rank) return 0u;
+    uint32_t u = __float_as_uint(rank);
+    if (u == 0x80000000u) u = 0;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ uint32_t router_wave_max_u32(uint32_t b) {
+    uint32_t o;
+    o = (uint32_t)__shfl_xor((int)b, 16, 32); b = b > o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 8, 32);  b = b > o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 4, 32);  b = b > o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 2, 32);  b = b > o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 1, 32);  b = b > o ? b : o;
+    return b;
+}
+
+__device__ __forceinline__ uint32_t router_wave_min_u32(uint32_t b) {
+    uint32_t o;
+    o = (uint32_t)__shfl_xor((int)b, 16, 32); b = b < o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 8, 32);  b = b < o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 4, 32);  b = b < o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 2, 32);  b = b < o ? b : o;
+    o = (uint32_t)__shfl_xor((int)b, 1, 32);  b = b < o ? b : o;
+    return b;
+}
+
 template <int OWN>
-__device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
-                                                  float* weights, long lp, long bp, long ip,
-                                                  long wp, int r, int ne, int k, int norm,
-                                                  float factor, int lane) {
+__device__ __forceinline__ int router_sigmoid_row_bias(const float* logits, const float (&b)[OWN],
+                                                       int* ids, float* weights, long lp, long ip,
+                                                       long wp, int r, int ne, int k, int norm,
+                                                       float factor, int lane) {
     float p[OWN];
-    unsigned long long key[OWN];
+    uint32_t rk[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         p[i] = 1.0f / (1.0f + expf(-logits[(long)r * lp + s]));
-        key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
+        rk[i] = e < ne ? router_rank_u32(p[i] + b[i]) : 0u;
     }
-    unsigned long long below = ~0ull, mine = 0;
+    int mine_e = 0;
     for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0;
+        uint32_t lmax = 0u;
+        int lidx = 0;
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
-            const unsigned long long c = key[i] < below ? key[i] : 0ull;
-            best = c > best ? c : best;
+            if (rk[i] > lmax) {
+                lmax = rk[i];
+                lidx = i;
+            }
         }
-        best = router_wave_max(best);
-        if (lane == j) mine = best;
-        below = best;
+        const uint32_t best = router_wave_max_u32(lmax);
+        uint32_t win_e = 0u;
+        if (best != 0u) {
+            const uint32_t cand_e = (lmax == best) ? (uint32_t)(lane + 32 * lidx) : 0xFFFFFFFFu;
+            win_e = router_wave_min_u32(cand_e);
+            if ((win_e & 31u) == (uint32_t)lane) {
+#pragma unroll
+                for (int i = 0; i < OWN; ++i)
+                    if (i == lidx) rk[i] = 0u;
+            }
+        }
+        if (lane == j) mine_e = (int)win_e;
     }
-    const int e = mine ? (int)~(uint32_t)mine : 0;
+    const int e = mine_e;
     float chosen = 0;
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
@@ -175,6 +214,21 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         weights[(long)r * wp + lane] = chosen * mult;
     }
     return e;
+}
+
+template <int OWN>
+__device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
+                                                  float* weights, long lp, long bp, long ip,
+                                                  long wp, int r, int ne, int k, int norm,
+                                                  float factor, int lane) {
+    float b[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i, s = e < ne ? e : 0;
+        b[i] = bias[(long)s * bp];
+    }
+    return router_sigmoid_row_bias<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k, norm, factor,
+                                        lane);
 }
 
 template <int OWN>
@@ -279,13 +333,21 @@ __global__ void __launch_bounds__(NW * 32)
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp, int m,
                                   int ne, int n_local, int k, int norm, float factor, int base,
                                   Protect prot) {
-    if (CH::on) gen_chain_wait();
     __shared__ ScatterLds<NW> sl;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
+    float b[OWN];
+    if (wave < m) {
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const int e = lane + 32 * i, s = e < ne ? e : 0;
+            b[i] = bias[(long)s * bp];
+        }
+    }
+    if (CH::on) gen_chain_wait();
     for (int r = wave; r < m; r += (int)NW) {
-        const int e = router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k,
-                                              norm, factor, lane) - base;
+        const int e = router_sigmoid_row_bias<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k,
+                                                   norm, factor, lane) - base;
         if (lane < k)
             sl.e[r * k + lane] =
                 e >= 0 && e < n_local ? sort_place(e, (uint32_t)n_local, prot) : -1;

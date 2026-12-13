@@ -557,6 +557,7 @@ Independent hyper-connections, absorbed and dense sink attention, compressed gat
 | `qsa_norm_work_pool_tail_i8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
 | `qsa_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout? |
 | `rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `dtype` `group`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
+| `ar_rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `world_size` `dtype` `group`/opt `overlap`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
 
 ## Adding an Op
 

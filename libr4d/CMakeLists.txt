@@ -217,6 +217,7 @@ set(R4D_UNITS
   "r4d_qsa_work_pool_tail_bf16|"
   "r4d_engram_bf16|"
   "r4d_ihc_bf16|"
+  "r4d_ar_ihc_junction|"
   "r4d_dfly|"
   "r4d_idx_util|"
 )

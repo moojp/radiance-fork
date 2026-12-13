@@ -1251,7 +1251,7 @@ int64_t stuck_ms() {
  * argument slot (read for the kernel's whole run) needs. Consecutive unbarred dispatches (both
  * tape overlaps and chained launches) are capped at kChainUnbarredMax, so the margin is that run
  * plus two. */
-constexpr uint32_t kChainUnbarredMax = 64;
+constexpr uint32_t kChainUnbarredMax = 1024;
 constexpr uint64_t kReserveMargin = (uint64_t)kChainUnbarredMax + 2;
 
 /* The wait for room in a full ring sleeps rather than spins. A full queue holds thousands of
