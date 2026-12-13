@@ -822,9 +822,15 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
     }
     if (mode != 2 && head_dim % 32) return -2;
     if (mode == 1 && head_dim % 64) return -2;
-    if (mode == 0 && (rot / 2) % 32) return -2;
     QkBlocks b{};
     bool any = false;
+    int pm = 0;
+    if (mode == 0 && (rot / 2) % 32) {
+        b.n = 1;
+        b.sec[0] = (int)(rot / 2);
+        any = true;
+        pm = 3;
+    }
     if (mode == 2) {
         if (!blk || blk->n <= 0 || blk->n > 8) return -2;
         b = *blk;
@@ -837,7 +843,7 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
         if (2 * total != rot) return -2;
         if (head_dim % 32) any = true;
     }
-    if (any) return launch_any((const void*)pos, (uint32_t)rot, b, (uint32_t)pplane, 0, pos_f32);
+    if (any) return launch_any((const void*)pos, (uint32_t)rot, b, (uint32_t)pplane, pm, pos_f32);
 #define GEN_QN(MD)                                                                              \
     hipLaunchKernelGGL(qk_norm_rope_kernel<MD>, dim3((uint32_t)M), dim3(kQkThreads), 0,         \
                        (hipStream_t)stream, (uint16_t*)qkv, (const void*)pos, (const void*)qw,  \
