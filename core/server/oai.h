@@ -145,6 +145,8 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    /* Resolved per-request reasoning_effort (e.g. "low", "medium", "high"), empty if unset. */
+    std::string reasoning_effort;
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
@@ -185,7 +187,11 @@ struct OaiRequest {
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
-    int  n_choices() const { return (int)prompts.size() * n; }
+    int64_t n_choices() const {
+        if (n <= 0 || prompts.empty()) return 0;
+        if ((uint64_t)prompts.size() > (uint64_t)INT64_MAX / (uint64_t)n) return INT64_MAX;
+        return (int64_t)prompts.size() * (int64_t)n;
+    }
 };
 
 /* The most questions one System One or Mica request may carry. Each question is a prompt of its
@@ -206,6 +212,8 @@ struct OaiLimits {
     /* The most any request may generate; a larger max_tokens is clamped, not refused. 0 = none. */
     int64_t     max_tokens_cap = 0;
     int         max_n = 8;
+    /* Maximum batch size accepted before per-item tokenization/decoding (0 = uncapped). */
+    int64_t     max_batch = 0;
     /* How many stop strings a request may send, and how long each may be. */
     int64_t     max_stops = 64;
     int64_t     max_stop_bytes = 4096;
@@ -251,6 +259,9 @@ struct OaiLimits {
      * leaves no answer. Applied only to a request that names no budget, and only where the
      * reply's reasoning block can be counted. */
     int64_t     default_thinking_budget = -1;
+
+    /* Body-token bounds keyed by the effective effort, after reasoning_effort_map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
 
     /* The sampler a request that sends no sampler fields is served with, field by field.
      *
@@ -328,11 +339,17 @@ std::string off_efforts_note(const std::vector<std::string>& template_off);
 ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, int rs,
                           const std::string& why);
 
+/* Reject tool_calls[].{function.,}arguments and tool-role content strings that nest past
+ * kJsonMaxDepth before handing messages to the chat template layer. */
+int check_template_json(const Json& msg, const std::string& role, ApiError* err);
+
 /* True when `v` is legal for the sampler field a request spells `field`; otherwise `why` states
  * the legal set as a 400 would. The same table checks requests and the command-line flag that
  * sets the field's default, so an accepted default is always servable. A field with no bounds
  * takes any value. */
 bool sampler_value_ok(const char* field, double v, std::string* why);
+
+class DocReader;   /* documents.h */
 
 struct OaiDeps {
     ITokenizer*       tok = nullptr;
@@ -340,6 +357,7 @@ struct OaiDeps {
     IGrammarCompiler* grammar = nullptr;
     IMultimodal*      mm = nullptr;
     IEmbedder*        embed = nullptr;
+    DocReader*        docs = nullptr;   /* file parts; null refuses them */
 };
 
 /* The request-key policy (oai.cpp, key vetting) as lists, so a test can cover every key. */
@@ -652,6 +670,7 @@ public:
     std::string first_chunk() override;
     std::string started() override;
     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+    std::string error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) override;
 
     /* llama.cpp's `timings_per_token`: the timings the next chunks carry beside `choices`, as the
      * final chunk does. Invalid timings carry nothing. */

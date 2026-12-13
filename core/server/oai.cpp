@@ -1,9 +1,10 @@
 #include "oai_priv.h"
+#include "documents.h"
 #include "http.h"
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
-#include "server/nemotron35.h"
+#include "server/adapters/nemotron35.h"
 
 #include "util/json.h"
 #include "util/rowpool.h"
@@ -34,19 +35,39 @@ std::string json_dump(const json& j) { return j.dump(); }
 
 std::string random_id(const char* prefix) {
     static thread_local std::mt19937_64 rng{std::random_device{}()};
-    static const char* hex = "0123456789abcdef";
     uint64_t a = rng(), b = rng();
     std::string s = prefix;
-    for (int i = 0; i < 16; ++i) s.push_back(hex[(a >> (i * 4)) & 0xF]);
-    for (int i = 0; i < 8; ++i)  s.push_back(hex[(b >> (i * 4)) & 0xF]);
+    for (int i = 0; i < 16; ++i) s.push_back(kHexDigits[(a >> (i * 4)) & 0xF]);
+    for (int i = 0; i < 8; ++i)  s.push_back(kHexDigits[(b >> (i * 4)) & 0xF]);
     return s;
 }
 
 std::string replace_all(std::string s, const std::string& from, const std::string& to) {
     if (from.empty()) return s;
-    for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size()))
-        s.replace(at, from.size(), to);
-    return s;
+    size_t at = s.find(from);
+    if (at == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    size_t pos = 0;
+    for (; at != std::string::npos; at = s.find(from, pos)) {
+        out.append(s, pos, at - pos);
+        out.append(to);
+        pos = at + from.size();
+    }
+    out.append(s, pos, s.size() - pos);
+    return out;
+}
+
+static bool batch_within_limit(size_t count, int64_t mul, const OaiLimits& lim,
+                               const char* field, ApiError* err) {
+    if (lim.max_batch <= 0) return true;
+    const int64_t m = mul > 1 ? mul : 1;
+    if (count <= (size_t)(lim.max_batch / m)) return true;
+    *err = err_bad(field, "batch of " + std::to_string(count) +
+                              (m > 1 ? " x n=" + std::to_string(m) : std::string()) +
+                              " exceeds this server's admission limit (at most " +
+                              std::to_string(lim.max_batch) + "); split it");
+    return false;
 }
 
 static const char kB64[] =
@@ -557,11 +578,12 @@ const SamplerRange kSamplerRanges[] = {
     { "typical_p",          0.0,  1.0,  true,  "must be in (0, 1]" },
     { "presence_penalty",   -2.0, 2.0,  false, nullptr },
     { "frequency_penalty",  -2.0, 2.0,  false, nullptr },
-    { "repetition_penalty", 0.0,  kInf, true,  "must be > 0" },
+    { "repetition_penalty", 1e-6, 1e6,  false, "must be > 0" },
     { "repeat_last_n",      -1.0, kInf, false, "must be >= -1" },
     { "xtc_probability",    0.0,  1.0,  false, nullptr },
     { "xtc_threshold",      0.0,  1.0,  false, nullptr },
-    { "dry_base",           1.0,  kInf, false, "must be >= 1" },
+    { "dry_multiplier",     -1e6, 1e6,  false, "must be finite and in [-1e6, 1e6]" },
+    { "dry_base",           1.0,  1e6,  false, "must be >= 1" },
     { "dry_allowed_length", 1.0,  kInf, false, "must be >= 1" },
     { "dry_penalty_last_n", -1.0, kInf, false, "must be >= -1" },
 };
@@ -763,7 +785,7 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
         !si("repeat_last_n", &r->sp.penalty_last_n) ||
         !sf("xtc_probability", &r->sp.xtc_probability) ||
         !sf("xtc_threshold", &r->sp.xtc_threshold) ||
-        !sf("dry_multiplier", &r->sp.dry_multiplier, /*check=*/false) ||
+        !sf("dry_multiplier", &r->sp.dry_multiplier) ||
         !sf("dry_base", &r->sp.dry_base) ||
         !si("dry_allowed_length", &r->sp.dry_allowed_length) ||
         !si("dry_penalty_last_n", &r->sp.dry_penalty_last_n))
@@ -1212,7 +1234,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
 }
 
 static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          ApiError* err) {
+                          std::string* effective_effort, ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1224,10 +1246,17 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
 
     if (has_kw) {
         for (auto it = kw->begin(); it != kw->end(); ++it) {
+            const std::string& k = it.key();
+            if (k == "messages" || k == "tools" || k == "bos_token" || k == "eos_token" ||
+                k == "strftime_now" || k == "raise_exception") {
+                *err = err_bad("chat_template_kwargs." + k,
+                               "reserved template variable cannot be overridden");
+                return RAD_E_INVAL;
+            }
             /* dump(), not get<string>(): the template context takes JSON, so strings stay
              * quoted. See ChatRenderOptions. */
-            opt->template_kwargs[it.key()] = it.value().dump();
-            if (it.key() == "enable_thinking") {
+            opt->template_kwargs[k] = it.value().dump();
+            if (k == "enable_thinking") {
                 if (!it.value().is_boolean()) {
                     *err = err_bad("chat_template_kwargs.enable_thinking", "expected a boolean");
                     return RAD_E_INVAL;
@@ -1328,6 +1357,12 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
+    }
+    effective_effort->clear();
+    if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
+        bool over = false, deep = false;
+        const json v = parse_json_bounded(it->second, 0, &over, &deep);
+        if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
     }
     return RAD_OK;
 }
@@ -1511,19 +1546,29 @@ static bool json_text_too_deep(const std::string& s) {
 /* Strings the chat template parses as JSON are depth-bounded like the body (parse_json_bounded).
  * Tool-call arguments and tool-message content arrive as strings; the template layer parses and
  * re-serialises them recursively, so a string of brackets could overflow the worker's stack. */
-static int check_template_json(const json& msg, const std::string& role, ApiError* err) {
-    /* Whatever the role: the chat lift reads tool_calls on any message, and parses their
+int check_template_json(const json& msg, const std::string& role, ApiError* err) {
+    /* Whatever the role: the chat lift reads tool_calls on any message (both standard
+     * tc.function.arguments and flat tc.arguments promoted by alias_reasoning), and parses their
      * arguments text recursively. */
     auto tcs = msg.find("tool_calls");
     if (tcs != msg.end() && tcs->is_array()) {
         for (const auto& tc : *tcs) {
             if (!tc.is_object()) continue;
             auto fn = tc.find("function");
-            if (fn == tc.end() || !fn->is_object()) continue;
-            auto args = fn->find("arguments");
-            if (args != fn->end() && args->is_string() &&
-                json_text_too_deep(args->get_ref<const std::string&>())) {
-                *err = err_bad("messages[].tool_calls[].function.arguments",
+            if (fn != tc.end() && fn->is_object()) {
+                auto args = fn->find("arguments");
+                if (args != fn->end() && args->is_string() &&
+                    json_text_too_deep(args->get_ref<const std::string&>())) {
+                    *err = err_bad("messages[].tool_calls[].function.arguments",
+                                   "nests more than " + std::to_string(kJsonMaxDepth) +
+                                       " levels deep");
+                    return RAD_E_INVAL;
+                }
+            }
+            auto flat_args = tc.find("arguments");
+            if (flat_args != tc.end() && flat_args->is_string() &&
+                json_text_too_deep(flat_args->get_ref<const std::string&>())) {
+                *err = err_bad("messages[].tool_calls[].arguments",
                                "nests more than " + std::to_string(kJsonMaxDepth) +
                                    " levels deep");
                 return RAD_E_INVAL;
@@ -1622,10 +1667,37 @@ static int read_media_part(const json& part, const std::string& type, const std:
     return 0;
 }
 
-/* Whether any string in `v` (a key or a value, the media parts' own markers aside) contains
- * RAD_MEDIA_MARKER. Iterative: the tree is up to kJsonMaxDepth deep. */
-static bool spells_media_marker(const json& v) {
-    std::vector<const json*> todo = { &v };
+/* Whether any string in `v` (a key or a value) contains RAD_MEDIA_MARKER. Iterative: the tree is
+ * up to kJsonMaxDepth deep. When `allow_content_markers` is true (`v` is lowered `messages`), only
+ * exact 2-key `{"type":"media_marker","text":RAD_MEDIA_MARKER}` direct elements of a message's
+ * `content` array are skipped; caller-supplied objects anywhere else are never exempted. */
+static bool spells_media_marker(const json& v, bool allow_content_markers = false) {
+    auto is_lowered_marker = [](const json& e) {
+        if (!e.is_object() || e.size() != 2) return false;
+        auto t = e.find("type"), x = e.find("text");
+        return t != e.end() && x != e.end() && t->is_string() && x->is_string() &&
+               t->get_ref<const std::string&>() == "media_marker" &&
+               x->get_ref<const std::string&>() == RAD_MEDIA_MARKER;
+    };
+    std::vector<const json*> todo;
+    if (allow_content_markers && v.is_array()) {
+        for (const json& msg : v) {
+            if (!msg.is_object()) { todo.push_back(&msg); continue; }
+            for (auto it = msg.begin(); it != msg.end(); ++it) {
+                if (it.key().find(RAD_MEDIA_MARKER) != std::string::npos) return true;
+                if (it.key() == "content" && it.value().is_array()) {
+                    for (const json& part : it.value()) {
+                        if (is_lowered_marker(part)) continue;
+                        todo.push_back(&part);
+                    }
+                } else {
+                    todo.push_back(&it.value());
+                }
+            }
+        }
+    } else {
+        todo.push_back(&v);
+    }
     while (!todo.empty()) {
         const json* j = todo.back();
         todo.pop_back();
@@ -1633,8 +1705,6 @@ static bool spells_media_marker(const json& v) {
             if (j->get_ref<const std::string&>().find(RAD_MEDIA_MARKER) != std::string::npos)
                 return true;
         } else if (j->is_object()) {
-            auto t = j->find("type");
-            if (t != j->end() && *t == "media_marker") continue;
             for (auto it = j->begin(); it != j->end(); ++it) {
                 if (it.key().find(RAD_MEDIA_MARKER) != std::string::npos) return true;
                 todo.push_back(&it.value());
@@ -1654,6 +1724,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
 
+    /* Files (documents.h): a page's picture goes in only where a picture part would. */
+    const bool doc_pictures = lim.allow_image && d.mm && d.mm->accepts(MediaKind::Image);
+    int64_t doc_pages_left = d.docs ? d.docs->options().max_pages : 0;
+    int n_docs = 0;
+
     for (auto& msg : messages) {
         if (!msg.is_object()) { *err = err_bad("messages[]", "expected an object"); return RAD_E_INVAL; }
         std::string role;
@@ -1672,10 +1747,12 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
 
         auto cit = msg.find("content");
         if (cit == msg.end() || cit->is_null()) {
-            if (role == "assistant" && msg.contains("tool_calls")) continue;
+            if (role == "assistant") {
+                if (!msg.contains("tool_calls")) msg["content"] = "";
+                continue;
+            }
             *err = err_bad("messages[].content",
-                           "required for every message except an assistant message that carries "
-                           "tool_calls");
+                           "required for every message except an assistant message");
             return RAD_E_INVAL;
         }
         if (cit->is_string()) continue;
@@ -1684,7 +1761,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             return RAD_E_INVAL;
         }
 
-        for (auto& part : *cit) {
+        /* A file part becomes several parts (documents.h); they are spliced in after the walk, so
+         * its indices stay put, and its pictures' bytes join `media` in order as it goes. */
+        std::vector<std::pair<size_t, json>> docs;
+        for (size_t pi = 0; pi < cit->size(); ++pi) {
+            json& part = cit->at(pi);
             std::string type;
             auto tit = part.find("type");
             if (tit == part.end() || !tit->is_string()) {
@@ -1692,6 +1773,14 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                 return RAD_E_INVAL;
             }
             type = tit->get<std::string>();
+
+            if (is_document_part(type)) {
+                json rep = json::array();
+                RAD_TRY(expand_document(part, type, "messages[].content[]", d.docs, doc_pictures,
+                                        &doc_pages_left, &n_docs, &rep, media, err));
+                docs.emplace_back(pi, std::move(rep));
+                continue;
+            }
 
             if (type == "text" || type == "input_text" || type == "output_text") {
                 if (!part.contains("text") || !part.at("text").is_string()) {
@@ -1720,12 +1809,7 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                 if (mr < 0) return mr;
                 if (mr > 0) {
                     media->emplace_back(kind, std::move(bytes));
-                    part.erase(type == "input_audio" ? "input_audio"
-                               : type == "audio_url" ? "audio_url"
-                               : (type == "image_url" || type == "input_image") ? "image_url"
-                                                                                : "video_url");
-                    part["type"] = "media_marker";
-                    part["text"] = RAD_MEDIA_MARKER;
+                    part = json{ { "type", "media_marker" }, { "text", RAD_MEDIA_MARKER } };
                     continue;
                 }
             }
@@ -1733,11 +1817,24 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                            "unsupported content part type \"" + type + "\"");
             return RAD_E_INVAL;
         }
+        if (!docs.empty()) {
+            json spliced = json::array();
+            size_t next = 0;
+            for (size_t pi = 0; pi < cit->size(); ++pi) {
+                if (next < docs.size() && docs[next].first == pi) {
+                    for (json& p : docs[next].second) spliced.push_back(std::move(p));
+                    ++next;
+                } else {
+                    spliced.push_back(std::move(cit->at(pi)));
+                }
+            }
+            *cit = std::move(spliced);
+        }
     }
     /* Beside media, text that spells the marker would be taken for a media part's place in the
      * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
      * no media the marker is plain text. */
-    if (!media->empty() && spells_media_marker(messages)) {
+    if (!media->empty() && spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "
                                        "part, in a request that carries media");
@@ -1900,7 +1997,8 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  * A budget on an unknown span is a 400 naming why, not unbounded reasoning. The deployment's
  * default applies only where the span is known. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
-                                 const ChatRender& render, SamplingParams* sp, ApiError* err) {
+                                 const ChatRender& render, const std::string& effective_effort,
+                                 SamplingParams* sp, ApiError* err) {
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -1928,6 +2026,14 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
         }
     }
     sp->reasoning = span;
+
+    ThinkingTokenRange range;
+    bool has_range = false;
+    if (auto it = lim.reasoning_effort_budgets.find(effective_effort);
+        !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
+        range = it->second;
+        has_range = true;
+    }
 
     int64_t budget = -1;
     const char* named = nullptr;
@@ -1971,26 +2077,52 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             named = g.name;
         }
     }
-    if (!named) {
-        if (span.known()) sp->thinking_budget = (int32_t)lim.default_thinking_budget;
-        return RAD_OK;
+    int64_t minimum = range.min_tokens;
+    const char* min_named = nullptr;
+    if (auto ro = b.find("reasoning"); ro != b.end() && ro->is_object()) {
+        auto it = ro->find("min_tokens");
+        if (it != ro->end() && !it->is_null()) {
+            if (!get_int(*ro, "min_tokens", &minimum, err)) return RAD_E_INVAL;
+            if (minimum < 0 || minimum > INT32_MAX) {
+                *err = err_bad("reasoning.min_tokens", "must be between 0 and 2147483647");
+                return RAD_E_INVAL;
+            }
+            min_named = "reasoning.min_tokens";
+        }
     }
-    if (budget < 0) return RAD_OK;
+    if (!named)
+        budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+    if (budget > INT32_MAX) {
+        *err = err_bad(named ? named : "reasoning.max_tokens",
+                       "must be at most 2147483647");
+        return RAD_E_INVAL;
+    }
+    if (budget >= 0 && minimum > budget) {
+        *err = err_bad(min_named ? min_named : named ? named : "reasoning",
+                       "minimum thinking tokens cannot exceed the maximum");
+        return RAD_E_INVAL;
+    }
+    if (minimum == 0 && budget < 0) return RAD_OK;
+    std::string configured = "reasoning-effort-budgets." + effective_effort;
+    const char* field = min_named ? min_named : named ? named : configured.c_str();
+    /* Deployment defaults are conditional on a countable block, as the existing maximum is. */
+    if (!span.known() && !min_named && !named) return RAD_OK;
     if (!span.known()) {
         std::string why;
         if (render.think_close.empty())
-            why = "this model's chat template has no reasoning block to hold a budget on";
+            why = "this model's chat template has no reasoning block to hold bounds on";
         else if (n_close != 1)
             why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and a budget is held by forcing that end "
+                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
                   "as one token";
         else
             why = "this reply has to open its own reasoning block, and the opener `" +
                   render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
                   "start with a lone control token, so the block cannot be found by token";
-        *err = err_unsupported(named, why);
+        *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }
+    sp->thinking_min_tokens = (int32_t)minimum;
     sp->thinking_budget = (int32_t)budget;
     return RAD_OK;
 }
@@ -2380,13 +2512,32 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     opt.grammar     = out->sp.grammar;
     opt.json_schema = schema_json;
 
-    RAD_TRY(parse_thinking(b, lim, &opt, err));
+    std::string effective_effort;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
+    out->reasoning_effort = effective_effort;
+    if (out->reasoning_effort.empty()) {
+        if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
+            bool over = false, deep = false;
+            const json v = parse_json_bounded(it->second, 0, &over, &deep);
+            if (!over && !deep && v.is_string()) out->reasoning_effort = v.get<std::string>();
+        }
+    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
 
     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
     RAD_TRY(lower_content_parts(messages, d, lim, &media, err));
+    if (!media.empty() && (spells_media_marker(tools) ||
+                           (b.contains("chat_template_kwargs") &&
+                            spells_media_marker(b["chat_template_kwargs"])))) {
+        *err = err_bad("tools", std::string("tools or chat_template_kwargs contains \"") +
+                                    RAD_MEDIA_MARKER +
+                                    "\", which this server reserves for the place of a media part, "
+                                    "in a request that carries media");
+        return RAD_E_INVAL;
+    }
+    opt.split_media = !media.empty();
 
     ChatRender render;
     std::string why;
@@ -2419,7 +2570,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
+    out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
+                                      out->sp.reasoning.known();
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */
@@ -2484,6 +2638,20 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
+    if (out->sp.thinking_min_tokens > 0) {
+        /* The body minimum still needs its closer and at least one answer token. A reply that has
+         * to open its own block also spends the opener (and, on Inkling, its frame) here. */
+        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
+        if (out->max_tokens < need) {
+            *err = err_bad("reasoning.min_tokens",
+                           "the request permits " + std::to_string(out->max_tokens) +
+                           " output tokens, but this minimum needs at least " +
+                           std::to_string(need) + " including a close and answer token");
+            return RAD_E_INVAL;
+        }
+    }
     out->prompts.push_back(std::move(p));
     return RAD_OK;
 }
@@ -2609,6 +2777,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     } else if (pit->is_array()) {
         if (pit->empty()) { *err = err_bad("prompt", "must not be empty"); return RAD_E_INVAL; }
         if (pit->front().is_string()) {
+            if (!batch_within_limit(pit->size(), out->n, lim, "prompt", err)) return RAD_E_INVAL;
             for (const auto& s : *pit) {
                 if (!s.is_string()) {
                     *err = err_bad("prompt", "a prompt array must be all strings or all tokens");
@@ -2619,6 +2788,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
         } else if (pit->front().is_number_integer()) {
             RAD_TRY(push_ids(*pit));
         } else if (pit->front().is_array()) {
+            if (!batch_within_limit(pit->size(), out->n, lim, "prompt", err)) return RAD_E_INVAL;
             for (const auto& a : *pit) {
                 if (!a.is_array()) {
                     *err = err_bad("prompt", "a batch of token arrays must be all arrays");
@@ -2880,6 +3050,7 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
         RAD_TRY(lower_content_parts(messages, d, lim, &media, err));
         ChatRenderOptions opt;
         opt.add_generation_prompt = false;
+        opt.split_media = !media.empty();
         ChatRender render;
         std::string why;
         if (tpl->apply(messages, json::array(), opt, &render, &why) < 0 || render.prompt.empty()) {
@@ -2887,7 +3058,8 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
                                            (why.empty() ? std::string() : ": " + why));
             return RAD_E_INVAL;
         }
-        return embedding_input(render.prompt, media, d, out->image_tokens, out, err);
+        RAD_TRY(embedding_input(render.prompt, media, d, out->image_tokens, out, err));
+        return finish_inputs();
     }
 
     auto it = b.find("input");
@@ -2971,6 +3143,7 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
             RAD_TRY(push_parts(*it, err));
         } else {
             /* A batch: each element is one input (a string, a token array or content parts). */
+            if (!batch_within_limit(it->size(), 1, lim, "input", err)) return RAD_E_INVAL;
             for (const auto& el : *it) {
                 if (el.is_string()) {
                     RAD_TRY(push_text(el.get<std::string>()));
@@ -2998,9 +3171,18 @@ static bool qwen3_rerank_meta(const RadModelMeta* meta) {
            !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
 }
 
+/* A ModernBERT cross-encoder: a sequence classifier of one logit that its conversion declared a
+ * reranker (--set retrieval.type=rerank). Never inferred from the architecture: a single-label
+ * classifier is not a reranker, and stays on /classify. */
+static bool modernbert_rerank_meta(const RadModelMeta* meta) {
+    return meta && meta->arch_id && !std::strcmp(meta->arch_id, "modernbert") &&
+           !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
+}
+
 bool is_reranker(const IEmbedder* embed) {
     return embed && (nemotron35_rerank_meta(embed->metadata()) ||
-                     qwen3_rerank_meta(embed->metadata()));
+                     qwen3_rerank_meta(embed->metadata()) ||
+                     (modernbert_rerank_meta(embed->metadata()) && embed->dim() == 1));
 }
 
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -3012,6 +3194,14 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
+    const bool xenc = modernbert_rerank_meta(d.embed->metadata());
+    /* A pair ends on the tokenizer's EOS. Refuse containers whose tokenizer names none upfront. */
+    if (xenc && (!d.tok || d.tok->eos() < 0)) {
+        *err = err_not_implemented("this ModernBERT reranker's tokenizer names no EOS token, and a "
+                                   "query-document pair ends on one (tokenizer_config.json's "
+                                   "eos_token)");
+        return RAD_E_UNSUPPORTED;
+    }
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
             it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
@@ -3043,7 +3233,8 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         *err = err_bad("documents", "expected a nonempty array of strings or content objects");
         return RAD_E_INVAL;
     }
-    const int64_t model_cap = qwen3 ? d.embed->metadata()->n_ctx_train : 32768;
+    if (!batch_within_limit(b["documents"].size(), 1, lim, "documents", err)) return RAD_E_INVAL;
+    const int64_t model_cap = qwen3 || xenc ? d.embed->metadata()->n_ctx_train : 32768;
     int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, model_cap) : model_cap;
     if (d.embed->max_input() > 0)
         cap = std::min(cap, d.embed->max_input());
@@ -3065,20 +3256,45 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         }
         const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
                                            {{"role", "document"}, {"content", content}}});
-        if (qwen3) {
+        if (xenc) {
+            if (!doc.is_string()) {
+                *err = err_bad("documents", "a cross-encoder reranks text strings");
+                return RAD_E_INVAL;
+            }
+            /* The tokenizer's pair template: <bos> query <eos> document <eos>. Encode untrusted
+             * query and document text with parse_special=false so control tokens cannot be injected. */
+            PromptInput p;
+            p.tokens = d.tok->encode(b["query"].get<std::string>(), true, /*parse_special=*/false);
+            const std::vector<int32_t> dt =
+                d.tok->encode(doc.get<std::string>(), false, /*parse_special=*/false);
+            p.tokens.insert(p.tokens.end(), dt.begin(), dt.end());
+            p.tokens.push_back(d.tok->eos());
+            out->prompts.push_back(std::move(p));
+        } else if (qwen3) {
             if (!doc.is_string()) {
                 *err = err_bad("documents", "Qwen3 reranking requires text strings");
                 return RAD_E_INVAL;
             }
             if (!d.tok) return RAD_E_INVAL;
+            const std::string query_s = b["query"].get<std::string>();
+            const std::string doc_s = doc.get<std::string>();
             PromptInput p;
+            std::vector<std::pair<size_t, size_t>> spans;
+            auto append_untrusted = [&](const std::string& s) {
+                const size_t lo = p.text.size();
+                p.text += s;
+                if (p.text.size() > lo) spans.push_back({ lo, p.text.size() });
+            };
             p.text = "<|im_start|>system\nJudge whether the Document meets the requirements based on "
                      "the Query and the Instruct provided. Note that the answer can only be \"yes\" "
-                     "or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: " + instruction +
-                     "\n<Query>: " + b["query"].get<std::string>() + "\n<Document>: " +
-                     doc.get<std::string>() +
-                     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-            p.tokens = d.tok->encode(p.text, false, /*parse_special=*/true);
+                     "or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: ";
+            append_untrusted(instruction);
+            p.text += "\n<Query>: ";
+            append_untrusted(query_s);
+            p.text += "\n<Document>: ";
+            append_untrusted(doc_s);
+            p.text += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            p.tokens = d.tok->encode_no_special_spans(p.text, false, spans);
             out->prompts.push_back(std::move(p));
         } else {
             RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
@@ -3460,9 +3676,10 @@ int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiL
     std::vector<json> items;
     if (it->is_string() || (it->is_array() && !it->empty() && it->front().is_number_integer()))
         items.push_back(*it);
-    else if (it->is_array() && !it->empty())
+    else if (it->is_array() && !it->empty()) {
+        if (!batch_within_limit(it->size(), 1, lim, "input", err)) return RAD_E_INVAL;
         for (const auto& t : *it) items.push_back(t);
-    else {
+    } else {
         *err = err_bad("input", kForms);
         return RAD_E_INVAL;
     }
@@ -3863,6 +4080,15 @@ std::string ChatDeltaStream::final_chunk(Finish f, const TimingsOut& t, const Us
     out += chunk(json::object(), legacy_ && a == Finish::ToolCalls ? "function_call"
                                                                    : finish_reason_oai(a), &t);
     return out;
+}
+
+std::string ChatDeltaStream::error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) {
+    /* Before any token is sent (e.g. eviction or failure during prefill), emit only the SSE error
+     * frame so proxies and strict OpenAI clients see a clean zero-token failure rather than a
+     * synthetic assistant message with finish_reason:"error". Once partial content has gone out,
+     * close the open choice with finish_reason:"error" before the error event. */
+    if (!role_sent_) return sse_error(e);
+    return final_chunk(Finish::Error, t, u) + sse_error(e);
 }
 
 

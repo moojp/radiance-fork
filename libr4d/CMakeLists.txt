@@ -108,6 +108,10 @@ set(R4D_UNITS
   # Vision tower ops: layer norm, the learned-grid position embedding, and the biased GEMM with
   # activation and residual fused into its store.
   "r4d_vit_bf16|"
+  # The rotary and the attention of segments of at most 8 rows in one launch (a flow head's).
+  "r4d_attn_dense_rope_h64|"
+  # A causal window of at most 93 keys at head_dim 64, staged in LDS, no split (Ming's vocoder).
+  "r4d_attn_window_small_h64|"
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
@@ -162,8 +166,10 @@ set(R4D_UNITS
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
   "r4d_fused_quant|"
+  "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
+  "r4d_qsa_work_bkey_tail_bf16|"
   "r4d_model_bf16|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
   "r4d_rmsnorm_quant_i8|"
@@ -202,6 +208,17 @@ set(R4D_UNITS
   # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
   # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
+  # Hy4Flash RDNA4 kernels
+  "r4d_mla_sink|"
+  "r4d_mla_kv_bf16|"
+  "r4d_attn_kv_sink_h256|"
+  "r4d_idx_pool_gated_f32|"
+  "r4d_idx_score_bf16|"
+  "r4d_qsa_work_pool_tail_bf16|"
+  "r4d_engram_bf16|"
+  "r4d_ihc_bf16|"
+  "r4d_dfly|"
+  "r4d_idx_util|"
 )
 
 set(R4D_SRC "")

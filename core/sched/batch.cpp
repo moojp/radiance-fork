@@ -147,6 +147,10 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each sequence's words for the plugin, carved only when the program declared a bound. */
     pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
     pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    static_assert(sizeof(AdvCvecInit) % sizeof(int32_t) == 0, "AdvCvecInit must be int32-aligned");
+    pair(&s.h_cvec_init, &s.d_cvec_init,
+         proj_on_handle_ != RAD_NULL_HANDLE
+             ? S * (int64_t)(sizeof(AdvCvecInit) / sizeof(int32_t)) : 0);
     /* Host-only (derived metadata is copied into the planned arena), but carved on both sides to
      * keep device offsets equal to host offsets. */
     {
@@ -419,6 +423,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     /* ------------------------------------------------------------ derived buffers */
     derived_.clear();
     derived_bytes_ = 0;
+    proj_on_handle_ = RAD_NULL_HANDLE;
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -455,6 +460,8 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+            proj_on_handle_ = d.handle;
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -693,16 +700,23 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
+                                  int32_t ckpt_cut) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
+    in.cvec_cast = cvec_cast_;
+    in.step = step;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -734,6 +748,10 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
             last_fn = d.fn_index;
             last_grp = d.conv_grp;
             last = &d;
+        }
+
+        if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
+            if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
 
         /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
@@ -1136,7 +1154,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector):
          * bit 0 is pass 1 (row 0), bit 1 is pass 2 (row 1, stacked second slot). */
-        if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
+        if (cvec_cast_ && cvec_cast_->enabled) {
+            if (cvec_cast_entry_active(e, *cvec_cast_)) cvec_rows |= 1;
+            if (s.h_cvec_init) {
+                AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
+                if (plan.draft_pass == 0 && !e.dev && e.produces_token)
+                    cvec_fill_init(e, *cvec_cast_, &ci[i]);
+                else
+                    ci[i] = AdvCvecInit{};
+            }
+        } else if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
             cvec_rows |= 1;
             if (e.req->cvec_on2) cvec_rows |= 2;
         }
@@ -1370,10 +1397,19 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
      * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
+    auto drain_staged_ranks = [&](size_t upto) {
+        int sync_err = RAD_OK;
+        for (size_t i = 0; i < upto; ++i) {
+            const int st = rad_stream_sync(ranks_[i].stream);
+            if (st < 0 && sync_err == RAD_OK) sync_err = st;
+        }
+        if (sync_err < 0) fatal("step staging failed without proven completion");
+    };
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
+            if (r > 0) drain_staged_ranks(r);
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return fail(st, 0, "step slab upload failed");
@@ -1381,7 +1417,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_cut); st < 0) {
+        drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
     }
@@ -1531,6 +1568,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (const int st = rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream); st < 0) {
             RAD_ERR("step batch: could not record rank %zu's staging event", r);
             ev_free_.push_back(ev);
+            drain_staged_ranks(ranks_.size());
             return fail(st, 0, "staging event record failed");
         }
     }
@@ -1585,6 +1623,14 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     if (mm_on_) {
         a.rope_off   = off(s.d_rope);
         a.rope_pitch = (int32_t)last_n_tok_;
+    }
+    if (cvec_cast_ && cvec_cast_->enabled) {
+        if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
+            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
+            a.proj_on = static_cast<int32_t*>(
+                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        }
     }
     return a;
 }

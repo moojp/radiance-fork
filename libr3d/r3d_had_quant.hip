@@ -161,7 +161,7 @@ __global__ __launch_bounds__(kWave) R3D_WAVES(8) void had_quant_wave_i8g_kernel(
     const uint16_t* __restrict__ in, uint16_t* __restrict__ yo, uint8_t* __restrict__ q,
     float* __restrict__ s, uint32_t n, uint32_t ngrp, uint32_t in_ld, uint32_t y_ld)
 {
-    const uint32_t g = blockIdx.x, row = blockIdx.y, lane = threadIdx.x & 31;
+    const uint32_t row = blockIdx.x, g = blockIdx.y, lane = threadIdx.x & 31;
     const uint16_t* gr = in + (size_t)row * in_ld;
     const uint16_t* ur = gr + n;
     uint8_t* qr        = q + (size_t)row * n;
@@ -325,13 +325,21 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
         if (y->rank >= 2 && y->shape[1] > n) y_ld = (uint32_t)y->shape[1];
     }
 
+    if constexpr (Fmt == HadOutFmt::I8) {
+        if (r3d_getf(a, "gate_cap", 0.0) != 0.0 || r3d_getf(a, "up_cap", 0.0) != 0.0)
+            return R3D_NO(RAD_E_UNSUPPORTED);
+    }
     const char* act = r3d_gets(a, "act");
-    const long long mode = act && 0 == std::strcmp(act, "sigmoid") ? 1 : 0;
+    long long mode = 0;
+    if (act && *act) {
+        if (0 == std::strcmp(act, "sigmoid")) mode = 1;
+        else if (0 != std::strcmp(act, "silu")) return R3D_NO(RAD_E_UNSUPPORTED);
+    }
     const uint32_t gu_ld = (uint32_t)(gu->rank >= 2 ? gu->shape[1] : gu->stride[0]);
     if constexpr (Fmt == HadOutFmt::I8) {
         if (grp == 256) {
             if (!r3d_contig(q) || !r3d_contig(sc)) return R3D_NO(RAD_E_STRIDE);
-            dim3 g2((unsigned)(n / 256), (unsigned)M), b2(kWave);
+            dim3 g2((unsigned)M, (unsigned)(n / 256)), b2(kWave);
             if (mode == 0)
                 R3D_KLAUNCH(R3D_KNAME((had_quant_wave_i8g_kernel<HadGateMode::Fused, 0, 2>)),
                             g2, b2, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
@@ -342,7 +350,7 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
                             g2, b2, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                             (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                             (float*)r3d_wp(sc), (uint32_t)n, (uint32_t)(n / 256), gu_ld, y_ld);
-            return (int)hipGetLastError();
+            return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
         }
     }
     dim3 grid((unsigned)M), blk(kThreads);
@@ -356,7 +364,7 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
                     grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                     (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                     (float*)r3d_wp(sc), (uint32_t)n, gu_ld, y_ld);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
@@ -393,7 +401,7 @@ int r3d_rad_had_quant_act_fp8(const RadArgs* a, RadStream s)
     R3D_KLAUNCH(R3D_KNAME((had_quant_single_kernel<HadOutFmt::Fp8, HadGateMode::None, 0>)),
                 grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(x), (uint16_t*)nullptr,
                 (uint8_t*)r3d_wp(q), (float*)r3d_wp(sc), (uint32_t)K, (uint32_t)K, 0u);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
@@ -413,7 +421,7 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
     const long long G = K / grp;
     if (M <= 0 || r3d_numel(q) < M * K || r3d_numel(sc) < M * G) return R3D_NO(RAD_E_SHAPE);
 
-    dim3 grid((unsigned)G, (unsigned)M), blk(kWave);
+    dim3 grid((unsigned)M, (unsigned)G), blk(kWave);
     if (grp == 256)
         R3D_KLAUNCH(R3D_KNAME((had_quant_wave_i8g_kernel<HadGateMode::None, 0, 2>)), grid, blk,
                     (hipStream_t)s, (const uint16_t*)r3d_p(x), (uint16_t*)nullptr,
@@ -424,12 +432,13 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
                     (hipStream_t)s, (const uint16_t*)r3d_p(x), (uint16_t*)nullptr,
                     (uint8_t*)r3d_wp(q), (float*)r3d_wp(sc), (uint32_t)K, (uint32_t)G,
                     (uint32_t)K, 0u);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 4) return R3D_NO(RAD_E_INVAL);
+    if (r3d_geti_or(a, "x_groups", 1) != 1) return R3D_NO(RAD_E_UNSUPPORTED);
     const RadTensor* g = r3d_opt(a, 0), *x = r3d_opt(a, 1), *q = r3d_opt(a, 2), *sc = r3d_opt(a, 3);
     const RadTensor* y = r3d_has(r3d_opt(a, 4)) ? r3d_opt(a, 4) : nullptr;
     if (!r3d_p(g) || !r3d_p(x) || !r3d_wp(q) || !r3d_wp(sc)) return R3D_NO(RAD_E_INVAL);
@@ -482,7 +491,7 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s)
 #undef GHQ3
 #undef GHQC
 #undef GHQ
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

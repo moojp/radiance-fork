@@ -208,10 +208,11 @@ struct MoverRig {
         if (st < 0) return st;
         st = rad_stream_create(&s, 0);
         if (st < 0) return st;
-        return m.bind_compute_stream(s);
+        return m.bind_compute_stream(s, 0);
     }
 
     ~MoverRig() {
+        (void)m.detach_compute();
         if (m.transfer_stream()) rad_stream_sync(m.transfer_stream());
         if (s) {
             rad_stream_sync(s);
@@ -591,6 +592,18 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     const int64_t fsv = file_stage_vram(wf);
     CHECK(fsv >= p.file_stage_vram);
     CHECK(fsv < expert_vram_floor(wf, 0));
+    CHECK_EQ(wf.experts_no_file, (int64_t)0);
+    CHECK_EQ(expert_vram_floor_disk(wf, 0), fsv);
+    /* Non-file-direct experts (e.g. relayout-free codebook/sharded weights) cannot spill to the
+     * file tier, so expert_vram_floor_disk preserves the VRAM floor they need above host_room. */
+    {
+        WeightFootprint nf = wf;
+        nf.experts_no_file = nf.experts;
+        CHECK_EQ(expert_vram_floor_disk(nf, 0), expert_vram_floor(nf, 0));
+        const int64_t half_host = nf.experts / 2;
+        CHECK_EQ(expert_vram_floor_disk(nf, half_host), expert_vram_floor(nf, half_host));
+        CHECK(expert_vram_floor_disk(nf, half_host) > fsv);
+    }
     Config c_min = c;
     c_min.vram_weights_mib = (wf.statics + fsv + MiB - 1) / MiB;
     Plan p_min;
@@ -1915,12 +1928,21 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     const int32_t hot = hf.unit_of_expert(4);
     const rad_weight hw = hf.plan.units[(size_t)hot].weights.front();
     void* before = m.residency()->lookup(hw)->ptr;
     const uint32_t gen_before = m.residency()->lookup(hw)->generation;
+    /* The bytes, not only the bookkeeping, arrive: a pattern in the pooled copy must read back from
+     * the promoted slot through the card, where a DMA copy that bypasses the L2 would leave the
+     * slot's previous bytes visible without its system-scope acquire. */
+    REQUIRE(h.tier(hot) == Tier::HostPinned);
+    if (!rad::device_is_host() && rad_xp_supported(0)) CHECK(m.dma_active());
+    constexpr int64_t kCheck = 64 << 10;
+    std::vector<uint8_t> want((size_t)kCheck);
+    for (int64_t i = 0; i < kCheck; ++i) want[(size_t)i] = (uint8_t)(i * 31 + 7);
+    std::memcpy(before, want.data(), (size_t)kCheck);
 
     /* Every pooled expert is wanted. Each iteration is a whole dispatch (retire, observe, decide,
      * issue), as a real caller runs it; slot supply only turns over if all four repeat.
@@ -1969,6 +1991,88 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
     }
     for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) CHECK(!h.busy(u));
 
+    uint8_t* got = (uint8_t*)rad_dev_alloc(kCheck, RAD_MEM_HOST_PINNED);
+    REQUIRE(got != nullptr);
+    std::memset(got, 0, (size_t)kCheck);
+    CHECK_OK(rad_memcpy_async(got, m.residency()->lookup(hw)->ptr, kCheck, compute));
+    CHECK_OK(rad_stream_sync(compute));
+    CHECK_EQ(std::memcmp(got, want.data(), (size_t)kCheck), 0);
+    rad_dev_free(got, RAD_MEM_HOST_PINNED);
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+}
+
+/* Teardown with copies still in flight: the mover is detached right after it issues a dispatch's
+ * swaps, before any has landed, as an engine teardown or rank rebuild would find it. The detach
+ * must drain them (including DMA copies no stream carries) before the compute stream goes, and the
+ * memory they write is then freed with nothing left to land in it. */
+TEST(a_mover_detached_with_copies_in_flight_drains_them_first) {
+    for (int round = 0; round < 4; ++round) {
+        HeatFixture hf;
+        HeatEngine h;
+        HeatParams hp;
+        CHECK_OK(h.init(hf.plan, hp));
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute, 0));
+        ComputeWork work;
+        const int32_t ids[4] = {4, 5, 6, 7};
+        const int32_t counts[4] = {10, 10, 10, 10};
+        bool issued = false;
+        for (int d = 0; d < 64 && !issued; ++d) {
+            CHECK_OK(m.begin_dispatch(d, &h));
+            work.run(compute);
+            h.observe_ids(0, ids, counts, 4);
+            std::vector<Swap> sw;
+            CHECK_OK(h.step(&sw));
+            for (const Swap& s : sw) m.issue(s, &h);
+            if (!sw.empty()) {
+                CHECK_OK(m.begin_dispatch(d + 1, &h));   /* sends the swaps' copies */
+                issued = true;
+            }
+        }
+        CHECK(issued);
+        CHECK_OK(m.detach_compute());
+        CHECK(!m.shares_compute_stream());
+        rad_stream_destroy(compute);
+    }
+}
+
+/* Unissued copies queued by issue() (sitting in move_segs_ without a subsequent flush) must be
+ * dropped on teardown rather than issued into memory that may already be released. */
+TEST(a_mover_destroyed_with_queued_moves_drops_them_without_copying) {
+    HeatFixture hf;
+    HeatEngine h;
+    HeatParams hp;
+    CHECK_OK(h.init(hf.plan, hp));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    ComputeWork work;
+    {
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        CHECK_OK(m.bind_compute_stream(compute, 0));
+        const int32_t ids[4] = {4, 5, 6, 7};
+        const int32_t counts[4] = {10, 10, 10, 10};
+        bool queued = false;
+        for (int d = 0; d < 64 && !queued; ++d) {
+            CHECK_OK(m.begin_dispatch(d, &h));
+            work.run(compute);
+            h.observe_ids(0, ids, counts, 4);
+            std::vector<Swap> sw;
+            CHECK_OK(h.step(&sw));
+            for (const Swap& s : sw) m.issue(s, &h);
+            if (!sw.empty()) queued = true;   /* leave copies queued in move_segs_, unissued */
+        }
+        CHECK(queued);
+        /* ~Mover() runs here with move_segs_ non-empty; must drop them instead of flushing. */
+    }
+    CHECK_OK(rad_stream_sync(compute));
     rad_stream_destroy(compute);
 }
 
@@ -2037,12 +2141,15 @@ struct LoanRig {
         if (adaptive) mc.turnover_floor = floor;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
-        RAD_TRY(m.bind_compute_stream(compute));
+        RAD_TRY(m.bind_compute_stream(compute, 0));
         RAD_TRY(m.lend_from(Mover::kLendKV, loan.strips));
         planned = resident_count(h, hf.plan);
         return RAD_OK;
     }
-    ~LoanRig() { if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); } }
+    ~LoanRig() {
+        (void)m.detach_compute();
+        if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); }
+    }
 
     /* One dispatch as the engine runs it: retire, the step's work, then the loan's fill. */
     int dispatch() {
@@ -2639,7 +2746,7 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     /* Each staged unit's pool address before staging. Staging republishes it into a slab slot,
      * so a changed pointer shows a unit landed without exposing the mover's slot table. */
@@ -2691,6 +2798,7 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
     CHECK(m.stats().starved_slab >= 1);
     CHECK((int64_t)p.prefetch.size() > RAD_PLACE_STAGE_RING);
 
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -2705,7 +2813,7 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
     CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     std::vector<int32_t> units, pooled;
     for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) {
@@ -2775,6 +2883,7 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
             CHECK(m.residency()->lookup(w)->ptr == before[w]);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     rad_event_destroy(done);
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -2912,6 +3021,30 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK_OK(st.end_pass(compute));
     CHECK(at_home(p1));
     CHECK_EQ(m.stats().stage_layers, (uint64_t)2);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+
+    /* A looped trunk starts a layer again after the next one: its copies were given back, so the
+     * pass asks for the op tables to be refreshed before the layer reads, and stages nothing. */
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(st.before_op(2, compute, &resync));
+    CHECK_OK(st.after_op(2, compute));
+    CHECK_OK(st.before_op(4, compute, &resync));      /* moe1: layer 0 home, nothing staged */
+    CHECK(!resync);
+    CHECK(at_home(p0));
+    CHECK_OK(st.after_op(4, compute));
+    CHECK_OK(st.before_op(2, compute, &resync));      /* moe0 again */
+    CHECK(resync);
+    CHECK(at_home(p0));
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(2, compute));
+    CHECK_OK(st.before_op(4, compute, &resync));      /* moe1 again: still at its copies */
+    CHECK(!resync);
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(4, compute));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
 
     /* A pass that ends after its first op leaves nothing published at a copy. */
@@ -3416,7 +3549,8 @@ TEST(a_mapped_unit_that_cannot_be_read_in_place_is_counted_once) {
     cfg.vram_weights_mib = 8;
     Plan plan;
     PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
-    (void)Planner(in).plan(&plan);
+    CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+    CHECK(!plan.fits());
     CHECK(plan.weight[a].tier == Tier::Mapped);
     REQUIRE_EQ(plan.unfit.size(), (size_t)1);
     CHECK_EQ(plan.unfit[0].count, 1ll);
@@ -3506,6 +3640,18 @@ TEST(the_placement_flags_find_their_tables_by_what_reads_them) {
     CHECK(!is_embedding_table(f.prog, 4));                 /* the head */
     CHECK(is_ngram_table(f.prog, 5));
     CHECK(!is_ngram_table(f.prog, 1));
+
+    /* A GGML-coded table has its own gather, and moves with the others. */
+    Fixture g;
+    const rad_weight e = g.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("embed_lookup_ggml", {e}, false);
+    const rad_weight h = g.weight("output.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("logits_gemm", {h}, false);
+    CHECK(is_embedding_table(g.prog, e));
+    CHECK(!is_embedding_table(g.prog, h));
+    weight_footprint(g.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB);
+    CHECK_EQ(fp.hosted, 1 * MiB);
 
     /* A head tied to the table: one weight read by both the lookup and the logits GEMM. */
     Fixture t;
@@ -4164,12 +4310,12 @@ struct TwoLayers {
     Fixture f;
     Plan plan;
     HeatEngine h;
-    int build(int res0, int res1) {
+    int build(int res0, int res1, HeatParams hp = HeatParams{}) {
         build_moe_grid(f, 2, 8, 1 * MiB);
         Config c = make_config("expert_tiered", 12, 64);
         PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
         RAD_TRY(Planner(in).plan(&plan));
-        RAD_TRY(h.init(plan, HeatParams{}));
+        RAD_TRY(h.init(plan, hp));
         /* Residency as asked: the first `res` experts of each layer. */
         for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
             const MoveUnit& mu = plan.units[(size_t)u];
@@ -4263,7 +4409,7 @@ TEST(a_cold_fill_spreads_the_loan_over_the_layers) {
     REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
     RadStream compute = nullptr;
     REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
     Loan loan;
     CHECK_OK(m.lend_from(Mover::kLendKV, loan.strips));
     const std::vector<int> before = residents_per_layer(plan, 4);
@@ -4306,6 +4452,7 @@ TEST(a_cold_fill_spreads_the_loan_over_the_layers) {
     CHECK_EQ(after[0] + after[1] + after[2] + after[3], planned + (int)expect);
     CHECK(spread(after) <= 1);
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -4382,7 +4529,7 @@ TEST(a_mover_gives_back_every_event_and_device_byte) {
             REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
             RadStream compute = nullptr;
             REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-            CHECK_OK(m.bind_compute_stream(compute));
+            CHECK_OK(m.bind_compute_stream(compute, 0));
             CHECK(rad_dev_live_events() > events0);
             ComputeWork work;
             for (int d = 0; d < 20; ++d) {
@@ -4392,6 +4539,7 @@ TEST(a_mover_gives_back_every_event_and_device_byte) {
             }
             CHECK(m.stats().prefetched > 0);
             CHECK_OK(rad_stream_sync(compute));
+            (void)m.detach_compute();
             rad_stream_destroy(compute);
         }
         {
@@ -4936,7 +5084,7 @@ TEST(the_file_stager_relayouts_multi_plane_weights_across_windows) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     SharedCounts counts(4);
     FileStager fs;
     CHECK_OK(fs.init(f.prog, p, &m, &SharedCounts::get, &counts));
@@ -4996,6 +5144,7 @@ TEST(the_file_stager_relayouts_multi_plane_weights_across_windows) {
     CHECK_EQ(m.stats().ssd_reads, (uint64_t)10);
 
     rad_stream_sync(m.transfer_stream());
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5042,7 +5191,7 @@ TEST(file_relayout_start_stage_prefetch) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     CHECK_OK(m.begin_dispatch(1, nullptr));
     CHECK_OK(m.prefetch_to_op(1));
     CHECK(m.stats().ssd_reads > 0);
@@ -5051,6 +5200,7 @@ TEST(file_relayout_start_stage_prefetch) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5098,7 +5248,7 @@ TEST(file_relayout_deposit_eviction_and_prefetch_stage) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     HeatEngine h;
     CHECK_OK(h.init(p, HeatParams{}));
     REQUIRE(h.enabled());
@@ -5158,6 +5308,7 @@ TEST(file_relayout_deposit_eviction_and_prefetch_stage) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -5189,10 +5340,8 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
     }
     {
         DirectFile probe;
-        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
-            return;
-        }
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0)
+            SKIP("the working directory has no O_DIRECT");
     }
 
     Config c = base_config();
@@ -5222,7 +5371,7 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
     REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
     RadStream compute = nullptr;
     REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     /* Populate the HostPinned layer's home buffer and record initial residency pointers. */
     std::vector<void*> home(f.prog.weights.size(), nullptr);
@@ -5298,6 +5447,7 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
 
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5418,7 +5568,7 @@ TEST(layer_stager_does_not_alias_dynamic_slab_slots) {
     REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
     RadStream compute = nullptr;
     REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     /* Fill every unit with a distinct byte tag. */
     auto write_unit = [&](rad_weight w, uint8_t tag) {
@@ -5505,6 +5655,7 @@ TEST(layer_stager_does_not_alias_dynamic_slab_slots) {
         CHECK_EQ(readback.back(), want);
     }
 
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5557,7 +5708,7 @@ TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
     REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
     RadStream compute = nullptr;
     REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     void* const home_w0 = m.residency()->lookup(w0)->ptr;
     REQUIRE(home_w0 != nullptr);
@@ -5582,6 +5733,7 @@ TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
 
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5657,7 +5809,7 @@ TEST(mover_uses_spare_host_pool_room_for_free_donor_slots) {
     REQUIRE(h.tier(vram_u) == Tier::VRAM && h.tier(host_u) != Tier::VRAM);
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
     CHECK_OK(m.begin_dispatch(0, &h));
     h.set_busy(host_u, true);
     h.set_busy(vram_u, true);
@@ -5670,6 +5822,7 @@ TEST(mover_uses_spare_host_pool_room_for_free_donor_slots) {
         CHECK_OK(m.begin_dispatch(d, &h));
     }
     CHECK_EQ(m.stats().demotions, (uint64_t)1);
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -5690,6 +5843,83 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
     REQUIRE(!sw.empty());
     CHECK_EQ(sw[0].promote, s.promote);
     CHECK_EQ(sw[0].demote, s.demote);
+}
+
+TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
+    /* Both layers start at 4 residents (mean 4.0, floor_frac 0.50 -> floor 2).
+     * Even with moves_per_step=8 and all 4 residents of layer 0 at heat 0.0 against 4 hot off-device
+     * units in layer 1, step() must demote at most 2 from layer 0 (leaving 2 >= floor), and a
+     * second step() while those 2 are still busy/in-flight must demote 0 more from layer 0. */
+    TwoLayers t;
+    HeatParams hp;
+    hp.layer_floor_frac = 0.50f;
+    hp.moves_per_step = 8;
+    REQUIRE_EQ(t.build(4, 4, hp), RAD_OK);
+    for (int e = 0; e < 4; ++e) {
+        t.heat(0, e, 0.0f);
+        t.heat(1, e, 10.0f);
+        t.heat(1, 4 + e, 10.0f);
+    }
+    std::vector<Swap> sw1;
+    CHECK_OK(t.h.step(&sw1));
+    CHECK_EQ(sw1.size(), (size_t)2);
+    std::vector<Swap> sw2;
+    CHECK_OK(t.h.step(&sw2));
+    CHECK_EQ(sw2.size(), (size_t)0);
+}
+
+TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
+    /* A widened host-only weight pinned to Tier::Mapped cannot be read in place from the container.
+     * Even under expert_tiered (whose two-pass fill resets its own spill misfits), pin_mapped's
+     * unfit entry must be preserved and Planner::plan() must fail with RAD_E_UNSUPPORTED rather
+     * than returning RAD_OK and failing later in the loader. */
+    {
+        Fixture f;
+        const rad_weight hc_norm = f.weight("blk.0.ffn_hc_norm.weight", 1 * MiB,
+                                            RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.prog.weights[hc_norm].widen = true;
+        f.host_op("hc_write_read", { hc_norm });
+        for (int e = 0; e < 4; ++e) {
+            const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 2 * MiB,
+                                           RAD_ACCESS_CONDITIONAL, 0, e);
+            f.op("moe", { ew }, /*host_kernel=*/false);
+        }
+
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 16;
+        cfg.host_pool_mib = 16;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        CHECK_EQ(Planner(in).plan(&plan), RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(plan.weight[hc_norm].tier == Tier::Mapped);
+        REQUIRE_EQ(plan.unfit.size(), (size_t)1);
+        CHECK(has(plan.unfit[0].what, "blk.*.ffn_hc_norm.weight"));
+    }
+
+    /* An op mixing a mapped host-only weight with a device weight also fails plan() with
+     * RAD_E_UNSUPPORTED (via enforce_op_site_agreement's note). */
+    {
+        Fixture f;
+        const rad_weight mapped = f.weight("blk.0.mapped.weight", 1 * MiB,
+                                           RAD_ACCESS_PER_TOKEN, -1, -1);
+        const rad_weight dev = f.weight("blk.0.dev.weight", 1 * MiB,
+                                        RAD_ACCESS_PER_TOKEN, -1, -1);
+        f.host_op("host_only", { mapped });
+        f.op("mixed", { mapped, dev }, /*host_kernel=*/false);
+
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.vram_weights_mib = 8;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = Planner(in).plan(&plan); });
+        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+        CHECK(!plan.fits());
+        CHECK(has(err, "mixes a mapped weight"));
+    }
 }
 
 RAD_TEST_MAIN()

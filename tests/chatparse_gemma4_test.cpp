@@ -22,7 +22,7 @@
 #include "rad_builder.h"
 #include "sample/gbnf.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -313,6 +313,7 @@ TEST(every_truncation_of_a_rendered_reply_keeps_the_contract) {
  * Replies as the model writes them, including ways it leaves its format. Each reads as stated,
  * streams under the contract, and where `oracle` is set matches llama.cpp's parser byte for byte. */
 
+namespace {
 struct Call { std::string name, args; bool closed = true; };
 struct Shape {
     const char* what;
@@ -323,6 +324,7 @@ struct Shape {
     bool strict;
     bool oracle;          /* llama.cpp's parser reads it the same */
 };
+}  // namespace
 
 static std::vector<Shape> shapes() {
     const std::string ls = G("bash", "command:" + S("ls"));
@@ -491,6 +493,21 @@ TEST(what_gemma_writes_reads_as_decided) {
                 ::radtest::fail(__FILE__, __LINE__, tag + "\n  arguments are no JSON");
         streams(*p, s.reply, s.what);
     }
+}
+
+/* Gemma 4's reasoning sits between calls (ChatFormat::reasoning_anywhere), so a call written
+ * inside an open thought is a call at once, whatever follows it, as before: the parser holds
+ * nothing (ReplyParser::holds_calls_in_reasoning) and the lazy grammar sees the thought. */
+TEST(a_call_inside_an_open_thought_is_read_at_once) {
+    std::shared_ptr<const ReplyParser> p = parser(kOn);
+    REQUIRE(p != nullptr);
+    CHECK(!p->holds_calls_in_reasoning());
+    const std::string ls = G("bash", "command:" + S("ls"));
+    const std::string text = "<|channel>thought\nList it.\n" + ls + "Then more.<channel|>Done.";
+    const ReplyMessage m = parse(*p, text);
+    CHECK_EQ(m.calls.size(), (size_t)1);
+    if (!m.calls.empty()) CHECK_EQ(m.calls[0].name, std::string("bash"));
+    streams(*p, text, "a call inside an open thought");
 }
 
 /* Where the reply is within the format, llama.cpp's Gemma 4 parser (run on generation prompt and

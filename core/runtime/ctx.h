@@ -289,6 +289,8 @@ public:
     /* The lane subsequent issues launch on, and its stream. Lane 0 is `stream_`. See lane1_ for
      * the constraints on a second lane. */
     RadStream       cur_stream() const { return lane_ ? lane1_ : stream_; }
+    /* Where the second lane's stream is kept: null until an architecture first asks for it. */
+    RadStream const* lane1_slot() const { return &lane1_; }
     int             lane()       const { return lane_; }
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */
@@ -592,8 +594,27 @@ private:
      *
      * Not while recording: there a refresh is host work the tape names (kTapeTable) and replays
      * per table, and a gathered dispatch would land on the tape as a packet. */
-    WtabPatch wtab_acc_;
+    /* Host-side batch alongside a WtabPatch so `WeightTable::cur` is committed only once the GPU
+     * patch dispatch succeeds, and rolled back to `WeightTable::pend` if dispatch fails. Stores
+     * stable `wtabs_` indices (not pointers) because `wtabs_` can grow during an op's operands. */
+    struct WtabBatch {
+        WtabPatch patch;
+        size_t    slot[kWtabPatch] = {};
+        int64_t   ent[kWtabPatch] = {};
+        void commit(std::vector<WeightTable>& wtabs) {
+            for (uint32_t i = 0; i < patch.n; ++i)
+                wtabs[slot[i]].cur[(size_t)ent[i]] = patch.val[i];
+            patch.n = 0;
+        }
+        void rollback(std::vector<WeightTable>& wtabs) {
+            for (uint32_t i = 0; i < patch.n; ++i)
+                if (!wtabs[slot[i]].full) wtabs[slot[i]].pend.push_back((int32_t)ent[i]);
+            patch.n = 0;
+        }
+    };
+    WtabBatch wtab_acc_;
     bool      wtab_gather_ = false;
+    int  wtab_dispatch(WtabBatch& b);
     int  wtab_flush();
     /* ------------------------------------------------------------------ recorded passes
      *

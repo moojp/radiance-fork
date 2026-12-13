@@ -16,6 +16,7 @@
 #include "fleet/config.h"
 #include "fleet/policy.h"
 #include "plugin/registry.h"
+#include "util/json.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -59,6 +60,21 @@ TEST(one_model_is_an_engine_config) {
     CHECK_EQ(m.cfg.served_model_name, "qwen");
     CHECK_EQ(m.cfg.given.at("--tp"), "models.qwen.tp");
     CHECK_EQ(m.cfg.given.at("--served-model-name"), "models.qwen");
+}
+
+TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload("models:\n  video:\n    model: /models/video.rad\n"
+                     "    capabilities:\n      video_generation: true\n"
+                     "      video_max_frames: 345\n      video_max_ref_videos: 0\n"
+                     "  unknown:\n    model: /models/unknown.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    const Json caps = Json::parse(fc.models[0].capabilities);
+    CHECK(caps["video_generation"].is_boolean() && caps["video_generation"].get<bool>());
+    CHECK_EQ(caps["video_max_frames"].get<int64_t>(), 345);
+    CHECK_EQ(caps["video_max_ref_videos"].get<int64_t>(), 0);
+    CHECK(fc.models[1].capabilities.empty());
+    CHECK(refused("models: {a: {model: /a.rad, capabilities: true}}\n"));
 }
 
 TEST(server_and_memory_keys_reach_every_model) {
@@ -145,6 +161,9 @@ TEST(structured_values_are_spelled_for_their_flag) {
                   "    chat-template-kwargs: {enable_thinking: false, style: \"terse\"}\n"
                   "    lora: {sql: /a/sql, chat: /a/chat}\n"
                   "    reasoning-effort-map: {minimal: low}\n"
+                  "    reasoning-effort-budgets:\n"
+                  "      low: {min-tokens: 32, max-tokens: 256}\n"
+                  "      high: {min-tokens: 128}\n"
                   "    temp: 0.7\n", &fc), RAD_OK);
     const Config& c = fc.models[0].cfg;
     CHECK(c.weights_disk_tier);
@@ -154,6 +173,10 @@ TEST(structured_values_are_spelled_for_their_flag) {
     REQUIRE_EQ(c.lora.adapters.size(), 2u);
     CHECK_EQ(c.lora.adapters[0].first, "sql");
     CHECK_EQ(c.reasoning_effort_map.at("minimal"), "low");
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
     CHECK(c.sample_temp > 0.69f && c.sample_temp < 0.71f);
 }
 
@@ -330,6 +353,32 @@ TEST(fleet_keys_on_a_model) {
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
 }
 
+/* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a
+ * model or a virtual id, outside the engine's flag list so a change to it reconfigures nothing. */
+TEST(metadata_is_carried_as_json) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      display_name: Qwen 27B\n"
+                   "      rank: 2\n      hidden: false\n      tags: [chat, coding]\n"
+                   "      speed: {tok_s: 1.5}\n      note: \"10\"\n"
+                   "  plain: {model: /m/p.rad, metadata: {}}\n"
+                   "  coding: {pool: [q, plain], metadata: {display_name: Coding}}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].metadata, "{\"display_name\":\"Qwen 27B\",\"rank\":2,\"hidden\":false,"
+                                    "\"tags\":[\"chat\",\"coding\"],\"speed\":{\"tok_s\":1.5},\"note\":\"10\"}");
+    CHECK_EQ(fc.models[1].metadata, "");                        /* empty: no field on the card */
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (!fc.virtuals.empty()) CHECK_EQ(fc.virtuals[0].metadata, "{\"display_name\":\"Coding\"}");
+
+    fleet::FleetConfig a, b;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, metadata: {tier: fast}}\n", &a), RAD_OK);
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, metadata: {tier: slow}}\n", &b), RAD_OK);
+    CHECK(a.models[0].args == b.models[0].args);
+
+    CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: fast}\n"));
+    CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: [fast]}\n"));
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      tier: a\n      tier: b\n"));
+    CHECK(refused("defaults: {metadata: {tier: fast}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
  * the engine's flag list, so two entries that differ only in them configure the same engine. */
 TEST(a_model_names_the_cards_it_may_use) {
@@ -440,6 +489,18 @@ TEST(a_control_vector_variant_under_defaults_reaches_every_model) {
     CHECK_EQ(fc.models[1].cfg.control_vector_variant, "uncensored");
     CHECK_EQ(fc.models[1].cfg.given.at("--control-vector-variant"),
              "defaults.control-vector-variant");
+}
+
+/* One model names its vector file and another discovers: the key is per model like any other, and
+ * a named file turns that model's feature on with the default off while its sibling stays off. */
+TEST(control_vector_file_is_per_model) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a:\n    model: /m/a.rad\n    control-vector-file: /v/a.gguf\n"
+                   "  b:\n    model: /m/b.rad\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.control_vector_file, "/v/a.gguf");
+    CHECK_EQ(fc.models[0].cfg.control_vector, "off");
+    CHECK(fc.models[1].cfg.control_vector_file.empty());
+    CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
 }
 
 TEST(anchors_and_merge_keys) {
@@ -606,6 +667,15 @@ TEST(a_pooled_entry_is_a_virtual_id_not_a_model) {
     CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
                    "  one: {pool: [a, b]}\n  two: {pool: [b, a]}\n", &o), RAD_OK);
     CHECK_EQ(o.virtuals.size(), 2u);
+    /* pool-spill is off unless set, and belongs to a pool alone. */
+    CHECK_EQ(v.spill, 0);
+    fleet::FleetConfig sp;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  v: {pool: [a, b], pool-spill: 2}\n", &sp), RAD_OK);
+    if (!sp.virtuals.empty()) CHECK_EQ(sp.virtuals[0].spill, 2);
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pool-spill: 2}\n"));
+    CHECK(refused("defaults: {pool-spill: 2}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], pool-spill: -1}\n"));
 }
 
 TEST(virtual_ids_that_could_never_route_are_refused) {
@@ -643,6 +713,64 @@ TEST(virtual_ids_that_could_never_route_are_refused) {
      * alias for its name, and a model cannot take a virtual id's name for an alias. */
     CHECK(refused("models:\n  a: {model: /m/a.rad, aliases: [x]}\n  x: {pool: [a]}\n"));
     CHECK(refused("models:\n  x: {pool: [a]}\n  a: {model: /m/a.rad, aliases: [x]}\n"));
+}
+
+TEST(a_virtual_id_may_balance_its_pool) {
+    /* Off unless asked: a pool is a preference order. */
+    fleet::FleetConfig plain;
+    CHECK_EQ(yload(kPair, &plain), RAD_OK);
+    if (plain.virtuals.size() == 1) CHECK(!plain.virtuals[0].balance);
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/a.rad, cards: [1]}\n"
+                   "  v: {pool: [a, b], balance: true, aliases: [w]}\n", &fc),
+             RAD_OK);
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (fc.virtuals.size() == 1) {
+        CHECK(fc.virtuals[0].balance);
+        CHECK(fc.virtuals[0].members == std::vector<std::string>({"a", "b"}));
+    }
+    /* A boolean, beside a pool only: not on a model, not a default. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], balance: maybe}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, balance: true}\n"));
+    CHECK(refused("defaults: {balance: true}\nmodels:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"));
+}
+
+TEST(preload_controls_startup_loading_per_model_and_via_defaults) {
+    using P = fleet::ModelEntry::Preload;
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("models:\n  solo: {model: /m/a.rad}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        CHECK(fc.models[0].preload == P::Auto);
+        CHECK(fc.models[0].preloads(1));
+        CHECK(!fc.models[0].preloads(2));
+    }
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("models:\n  solo: {model: /m/a.rad, preload: false}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        CHECK(fc.models[0].preload == P::No);
+        CHECK(!fc.models[0].preloads(1));
+    }
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("defaults: {preload: false}\nmodels:\n"
+                       "  a: {model: /m/a.rad}\n"
+                       "  b: {model: /m/b.rad, preload: true}\n"
+                       "  c: {model: /m/c.rad, preload: auto}\n"
+                       "  d: {model: /m/d.rad, pin: true}\n", &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 4u);
+        CHECK(fc.models[0].preload == P::No);
+        CHECK(!fc.models[0].preloads(4));
+        CHECK(fc.models[1].preload == P::Yes);
+        CHECK(fc.models[1].preloads(4));
+        CHECK(fc.models[2].preload == P::Auto);
+        CHECK(!fc.models[2].preloads(4));
+        CHECK(fc.models[3].preload == P::No);
+        CHECK(fc.models[3].preloads(4));  /* pin always preloads */
+    }
+    CHECK(refused("models:\n  a: {model: /m/a.rad, preload: maybe}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], preload: true}\n"));
 }
 
 TEST(plan_room_keep_fixed_tiebreak_and_flex_claim_boundaries) {
@@ -932,8 +1060,8 @@ TEST(shared_registries_isolate_tune_cache_per_device) {
     const std::string gkey = base.resolve("t_tune", wide, RAD_DOMAIN_DEVICE).geom_key;
     REQUIRE(!gkey.empty());
 
-    char tmpl[] = "/tmp/radtest_het_tune_XXXXXX";
-    char* tmp_root = mkdtemp(tmpl);
+    std::string tmpl = radtest::tmpdir() + "/radtest_het_tune_XXXXXX";
+    char* tmp_root = mkdtemp(tmpl.data());
     REQUIRE(tmp_root != nullptr);
     const std::string tmp_home(tmp_root);
 
@@ -1049,6 +1177,41 @@ TEST(dp_prefill_virtual_pool_fleet_config_parses_and_rejects_self) {
         "  dec:\n"
         "    model: /tmp/dec.rad\n"
         "    prefill-model: bad-pool\n"));
+}
+
+TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
+    /* Exponential alias chain inside anchored blocks must be refused before expansion. */
+    CHECK(refused(
+        "x-a: &a [1, 1, 1, 1]\n"
+        "x-b: &b [*a, *a, *a, *a]\n"
+        "models:\n"
+        "  m: {model: /m/a.rad}\n"));
+
+    /* Deeply nested metadata mapping (> 64 levels) must be refused cleanly without stack overflow. */
+    std::string deep = "models:\n  m:\n    model: /m/a.rad\n    metadata: ";
+    for (int i = 0; i < 80; ++i) deep += "{a: ";
+    deep += "1";
+    for (int i = 0; i < 80; ++i) deep += "}";
+    deep += "\n";
+    CHECK(refused(deep));
+
+    /* Non-finite numeric values like inf / nan must be rejected by Reader::number(). */
+    CHECK(refused("models:\n  m:\n    model: /m/a.rad\n    flex: {kv: {weight: inf}}\n"));
+    CHECK(refused("models:\n  m:\n    model: /m/a.rad\n    flex: {kv: {weight: nan}}\n"));
+
+    /* flex.experts min-mib > max-mib must be refused even when max-mib is 0. */
+    CHECK(refused("models:\n  m:\n    model: /m/a.rad\n    flex: {experts: {min-mib: 4096, max-mib: 0}}\n"));
+
+    /* Memory budget flags must reject values that would overflow int64_t bytes when shifted. */
+    CHECK(refused("models:\n  m:\n    model: /m/a.rad\n    gpu-memory-mib: 17592186044416\n"));
+    CHECK(refused("models:\n  m:\n    model: /m/a.rad\n    host-headroom-mib: 17592186044416\n"));
+
+    /* Unquoted YAML integers above LLONG_MAX fall back to double (not string) after strtoll ERANGE. */
+    rad::fleet::FleetConfig fc_big;
+    CHECK_EQ(yload("models:\n  m:\n    model: /m/a.rad\n    metadata: {big: 10000000000000000000}\n", &fc_big), RAD_OK);
+    REQUIRE_EQ(fc_big.models.size(), (size_t)1);
+    const rad::Json meta = rad::Json::parse(fc_big.models[0].metadata);
+    CHECK(meta.at("big").is_number_float());
 }
 
 RAD_TEST_MAIN()

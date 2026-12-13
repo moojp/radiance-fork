@@ -14,8 +14,8 @@
  *      at its own step.
  *
  * A request is admitted once it can get lanes for every image and KV for every conditioning
- * sequence. Admission is in order: a request that does not fit blocks those behind it, so a large
- * request is not starved by a stream of small ones.
+ * sequence. Admission is in order, higher `priority` first and then by arrival: a request that does
+ * not fit blocks those behind it, so a large request is not starved by a stream of small ones.
  *
  * Staging is one device region per rank plus one pinned host region with the same layout. Every
  * pass is synchronised before the next is built (Engine::gen_loop), so one host region suffices:
@@ -73,6 +73,13 @@ struct ImagePass {
     int32_t  lora_slot = -1;      /* every image of a pass runs with the same adapters */
 };
 }  /* namespace detail */
+
+/* The reference pictures a request at the model's own guidance can bring within --max-model-len
+ * `max_ctx`, at most `d.max_refs`. A request's conditioning branches hold the KV cache at once,
+ * which keeps two --max-model-len sequences for them (Engine's KV floor for a generator); each
+ * picture takes up to its `ref_area` in rows, beside 1024 rows of prompt. The joint layout keeps
+ * no cache, so its bound stays the declared one. */
+int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx);
 
 class Driver final
     : public DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N> {

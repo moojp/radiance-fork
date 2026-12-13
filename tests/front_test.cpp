@@ -14,6 +14,8 @@
 #include "server/front.h"
 
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <ctime>
 #include <algorithm>
 #include <mutex>
@@ -177,6 +179,62 @@ TEST(guarded_routes_are_the_local_operator_ones) {
     q.path = "/sessions/a/b";                              CHECK(!f.guarded_route(q));
 }
 
+TEST(a_generator_lists_its_adapter_files_without_waking) {
+    const std::string dir = radtest::make_tmp_dir("front_loras");
+    std::filesystem::create_directories(dir + "/style");
+    for (const char* f : {"/detail.safetensors", "/style/ink.safetensors", "/notes.txt"})
+        std::ofstream(dir + f) << "x";
+    /* Each adapter's own facts beside it: one well formed, one not, and `named` without. */
+    std::ofstream(dir + "/detail.metadata.json") << R"({"model_name":"Detail","base_model":"SDXL 1.0","notes":"x"})";
+    std::ofstream(dir + "/style/ink.metadata.json") << "{not json";
+    LoraConfig lora;
+    lora.dir = dir;
+    lora.adapters = {{"named", "/elsewhere/named.safetensors"}};
+    Fixture model(Fixture::Tweak{[dir](ServerOptions& options, Deps&) {
+        options.gen_loras = [dir] {
+            return std::map<std::string, std::string>{{"open", dir + "/detail.safetensors"}};
+        };
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("painter", {}, 20, false, {}, false, 0, false, R"({"image_generation":true})", lora);
+    front.add("writer", {}, 20, false, {}, false, 0, false, R"({"chat":true})", lora);
+    int demanded = 0;
+    front.set_demand([&](const std::string&) { ++demanded; });
+    const auto list = [&front](const std::string& model) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/v1/loras";
+        q.query["model"] = model;
+        return front.forward(std::move(q));
+    };
+    for (bool parked : {false, true}) {
+        front.set_parked("painter", parked);
+        const auto cold = list("painter");
+        REQUIRE_EQ(cold.status, 200);
+        const json data = json::parse(cold.body)["data"];
+        REQUIRE_EQ(data.size(), (size_t)3);
+        CHECK_EQ(data[0]["id"], "detail");
+        CHECK_EQ(data[1]["id"], "named");
+        CHECK_EQ(data[2]["id"], "style/ink");
+        CHECK_EQ(data[0]["object"], "lora");
+        CHECK_EQ(data[0]["metadata"].dump(),
+                 R"({"model_name":"Detail","base_model":"SDXL 1.0","notes":"x"})");
+        CHECK(!data[1].contains("metadata"));
+        CHECK(!data[2].contains("metadata"));
+    }
+    CHECK_EQ(demanded, 0);
+    /* A model not known to generate is asked, as a loaded one would answer for itself. */
+    list("writer");
+    CHECK(demanded > 0);
+    front.set_parked("painter", false);
+    front.attach("painter", {}, model.srv.get());
+    const auto open = list("painter");
+    REQUIRE_EQ(open.status, 200);
+    const json opened = json::parse(open.body)["data"][0];
+    CHECK_EQ(opened["id"], "open");
+    CHECK_EQ(opened["metadata"]["model_name"], "Detail");
+}
+
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
     Front f(TransportOptions{}, 0);
     f.add("test-model", {}, 20, false);
@@ -305,6 +363,27 @@ TEST(a_finished_job_is_answered_by_its_id_with_no_model) {
     CHECK(f.kept_job(q) == nullptr);
 }
 
+/* A job id with no model is asked only of the model holding it: any other would refuse it, and
+ * log and count the refusal, on every poll. */
+TEST(a_job_id_is_asked_only_of_the_model_holding_it) {
+    Fixture model;
+    Front f(TransportOptions{}, 0);
+    f.add("test-model", {}, 100, false);
+    f.attach("test-model", {}, model.srv.get());
+    const auto refusals = [&] {
+        const std::string m = model.get("/metrics").body;
+        const size_t at = m.find("class=\"5xx\"} ");
+        return m.substr(at, m.find('\n', at) - at);
+    };
+    const std::string before = refusals();
+    HttpRequest q;
+    q.method = "GET";
+    q.path = "/v1/videos/video_a";
+    CHECK_EQ(f.forward(q).status, 404);
+    CHECK_EQ(refusals(), before);
+    CHECK(f.detach("test-model", 1000));
+}
+
 TEST(kept_jobs_expire_and_the_oldest_go_past_the_count) {
     Front f(TransportOptions{}, 0);
     const int64_t now = (int64_t)std::time(nullptr);
@@ -343,6 +422,46 @@ TEST(metrics_from_several_models_declare_each_family_once) {
              "rad_step_seconds_sum{model_name=\"a\"} 0.05\n");
 }
 
+
+TEST(model_cards_report_declared_and_learnt_capabilities_without_waking_models) {
+    Fixture model;
+    DemandLog demand;
+    LoopbackFront lf;
+    Front& front = lf.front;
+    demand.wire(front);
+    const json configured = {{"video_generation", true}, {"video_max_frames", 345}};
+    front.add("test-model", {"alias"}, 100, false, {}, false, 0, false, configured.dump());
+    front.add("pool", {}, 100, false, {"test-model"});
+    front.add("unknown", {}, 100, false);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto check_cold = [&](const json& expected) {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : {"test-model", "alias", "pool"}) {
+            const json* card = find_card(data, id);
+            REQUIRE(card);
+            CHECK_EQ(card->value("state", ""), "cold");
+            CHECK(card->contains("capabilities") && (*card)["capabilities"] == expected);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json one = json::parse(detail->body);
+            CHECK(one.contains("capabilities") && one["capabilities"] == expected);
+        }
+        const json* unknown = find_card(data, "unknown");
+        REQUIRE(unknown);
+        CHECK(!unknown->contains("capabilities"));
+        CHECK(demand.empty());
+    };
+    check_cold(configured);
+    front.attach("test-model", {"alias"}, model.srv.get());
+    REQUIRE(front.detach("test-model", 100));
+    check_cold(json::parse(model.srv->capabilities_json()));
+    const json replacement = {{"embedding", true}};
+    front.update("test-model", {"alias"}, 100, false, false, 0, replacement.dump(), true);
+    check_cold(replacement);
+}
 
 /* Exercise the public routes: both cards and collection reads retain the server while they
  * inspect it, but only a request for work changes its idle clock and use count. */
@@ -389,6 +508,106 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.uses, before.uses + 1);
     CHECK(after_work.last_used_ns >= before.last_used_ns);
     CHECK_EQ(after_work.leases, 0);
+}
+
+TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
+    FakeImageGen image;
+    image.inf.max_refs = 0;
+    image.inf.max_tokens = 768;
+    Fixture model(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "painter";
+        d.images = &image;
+    }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demands;
+    demands.wire(front);
+    front.add("painter", {}, 100, false);
+    front.add("gallery", {"gallery-alias"}, 100, false, {"painter"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    auto check = [&](const char* state, const json& expected) {
+        const auto listing = client.Get("/v1/models");
+        REQUIRE(listing && listing->status == 200);
+        const json data = json::parse(listing->body)["data"];
+        for (const char* id : {"painter", "gallery", "gallery-alias"}) {
+            const json* listed = find_card(data, id);
+            REQUIRE(listed);
+            CHECK_EQ(listed->value("state", ""), state);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json card = json::parse(detail->body);
+            for (const json* item : {listed, &card}) {
+                CHECK_EQ(item->contains("capabilities"), !expected.is_null());
+                if (!expected.is_null()) CHECK(item->at("capabilities") == expected);
+            }
+        }
+        CHECK(demands.empty());
+        CHECK_EQ(front.activity("painter").uses, 0);
+    };
+    check("cold", nullptr);
+    front.attach("painter", {}, model.srv.get());
+    const json caps = json::parse(model.srv->capabilities_json());
+    CHECK(caps.value("image_generation", false));
+    check("resident", caps);
+    REQUIRE(front.detach("painter", 0));
+    front.set_parked("painter", true);
+    check("parked", caps);
+    front.set_parked("painter", false);
+    check("cold", caps);
+}
+
+/* A model's configured context is on its card before it loads, so a client sizes a session
+ * without waking it; an open engine's own card still says what it serves. */
+TEST(a_card_reports_the_configured_context_without_an_engine) {
+    Fixture chat(Fixture::Tweak{[](ServerOptions& o, Deps&) {
+        o.model_id = "chat";
+        o.max_ctx = 32768;
+    }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("chat", {}, 100, false, {}, false, 65536);
+    front.add("long", {"long-alias"}, 100, false, {}, false, 131072);
+    front.add("trained", {}, 100, false);
+    front.add("pool", {}, 100, false, {"long", "trained"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    auto listed = [&](const char* id) {
+        const auto r = client.Get("/v1/models");
+        CHECK(r && r->status == 200);
+        if (!r || r->status != 200) return json::object();
+        const json data = json::parse(r->body)["data"];
+        const json* card = find_card(data, id);
+        CHECK(card != nullptr);
+        return card ? *card : json::object();
+    };
+    auto single = [&](const char* id) {
+        const auto r = client.Get(std::string("/v1/models/") + id);
+        CHECK(r && r->status == 200);
+        return r && r->status == 200 ? json::parse(r->body) : json::object();
+    };
+    for (const char* id : { "long", "long-alias", "pool" }) {
+        CHECK_EQ(listed(id).value("max_model_len", 0), 131072);
+        CHECK_EQ(single(id).value("max_model_len", 0), 131072);
+    }
+    CHECK(!listed("trained").contains("max_model_len"));
+    CHECK(!single("trained").contains("max_model_len"));
+    CHECK_EQ(listed("chat").value("max_model_len", 0), 65536);
+
+    front.set_parked("long", true);
+    CHECK_EQ(listed("long").value("state", ""), "parked");
+    CHECK_EQ(single("long").value("max_model_len", 0), 131072);
+    front.update("long", {"long-alias"}, 100, false, false, 8192);
+    CHECK_EQ(listed("long").value("max_model_len", 0), 8192);
+
+    front.attach("chat", {}, chat.srv.get());
+    CHECK_EQ(listed("chat").value("max_model_len", 0), 32768);
+    CHECK_EQ(single("chat").value("max_model_len", 0), 32768);
+    CHECK(demanded.empty());
 }
 
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
@@ -497,6 +716,66 @@ TEST(a_virtual_id_routes_to_the_resident_member) {
     if (!demanded.empty()) CHECK_EQ(demanded.front_or_empty(), "flashnext");
 }
 
+/* metadata (add, update) rides every card of the name and its aliases, from the entry and not the
+ * engine, so cold and resident cards carry the same; a name without it has no field. */
+TEST(cards_carry_the_operator_metadata) {
+    Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    const std::string md = "{\"display_name\":\"Qwen\",\"tags\":[\"chat\"]}";
+    front.add("qwen", {"chat"}, 300, false, {}, false, 0, false, {}, {}, md);
+    front.add("plain", {}, 300, false);
+    front.add("coding", {}, 300, false, {"qwen"}, false, 0, false, {}, {},
+              "{\"display_name\":\"Coding\"}");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    const json want = json::parse(md);
+
+    auto check_cards = [&] {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list != nullptr);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : { "qwen", "chat" }) {
+            const json* c = find_card(data, id);
+            CHECK(c != nullptr);
+            if (c) CHECK_EQ((*c)["metadata"], want);
+        }
+        const json* coding = find_card(data, "coding");
+        CHECK(coding != nullptr);
+        if (coding) CHECK_EQ((*coding)["metadata"].value("display_name", ""), "Coding");
+        const json* plain = find_card(data, "plain");
+        CHECK(plain != nullptr);
+        if (plain) CHECK(!plain->contains("metadata"));
+        for (const char* path : { "/v1/models/qwen", "/v1/models/chat" }) {
+            const auto one = client.Get(path);
+            CHECK(one != nullptr);
+            if (!one) continue;
+            const json j = json::parse(one->body, nullptr, false);
+            CHECK_EQ(j.value("id", ""), "qwen");
+            CHECK_EQ(j["metadata"], want);
+        }
+        if (const auto one = client.Get("/v1/models/coding"))
+            CHECK_EQ(json::parse(one->body)["metadata"].value("display_name", ""), "Coding");
+        else CHECK(false);
+        if (const auto one = client.Get("/v1/models/plain"))
+            CHECK(!json::parse(one->body).contains("metadata"));
+        else CHECK(false);
+    };
+    check_cards();   /* cold */
+    front.attach("qwen", {"chat"}, qwen.srv.get());
+    check_cards();   /* resident */
+
+    /* A reload restates it: the new value from then on, and none once it is gone. */
+    front.update("qwen", {"chat"}, 300, false, false, 0, {}, false, {}, "{\"tier\":\"fast\"}");
+    if (const auto one = client.Get("/v1/models/chat"))
+        CHECK_EQ(json::parse(one->body)["metadata"], json::parse("{\"tier\":\"fast\"}"));
+    else CHECK(false);
+    front.update("qwen", {"chat"}, 300, false);
+    if (const auto one = client.Get("/v1/models/qwen"))
+        CHECK(!json::parse(one->body).contains("metadata"));
+    else CHECK(false);
+}
+
 /* The pool is a preference order: its front answers among co-resident members, demand steps
  * over a failed preference whose retry is pending, and an all-failed pool refuses by its front. */
 TEST(a_virtual_id_follows_the_pool_preference_order) {
@@ -552,6 +831,52 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
     CHECK(demanded.empty());
 }
 
+/* With balance, co-resident members share the load: a request goes to the open member with the
+ * fewest responses in flight, so a second copy of a model on another card takes requests while the
+ * first is busy; on a tie (an idle pool) the front of the pool still answers. */
+TEST(a_balanced_virtual_id_routes_to_its_least_busy_open_member) {
+    Fixture gpu0(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "embed-gpu0"; }});
+    Fixture gpu1(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "embed-gpu1"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    front.add("embed-gpu0", {}, 300, false);
+    front.add("embed-gpu1", {}, 300, false);
+    front.add("embed", {}, 300, false, {"embed-gpu0", "embed-gpu1"}, false, 0, /*balance=*/true);
+    front.add("embed-ordered", {}, 300, false, {"embed-gpu0", "embed-gpu1"});
+    REQUIRE(lf.start());
+    front.attach("embed-gpu0", {}, gpu0.srv.get());
+    front.attach("embed-gpu1", {}, gpu1.srv.get());
+    auto answered_by = [&](httplib::Client& c) {
+        auto r = c.Post("/v1/completions", comp_body("embed"), "application/json");
+        return r && r->status == 200 ? json::parse(r->body, nullptr, false).value("model", "")
+                                     : std::string("(failed)");
+    };
+
+    /* Idle: the front of the pool answers. */
+    httplib::Client client = lf.client(10);
+    CHECK_EQ(answered_by(client), "embed-gpu0");
+
+    /* A request that never finishes holds gpu0 (its client gives up after a second): the next
+     * request goes to gpu1, which is idle. A pool without balance still routes to its front,
+     * busy or not (a virtual id's activity is the member it routes to). */
+    gpu0.sched.reply = "abcdefgh";
+    gpu0.sched.hang = true;
+    std::thread holder([&] {
+        httplib::Client c = lf.client(1);
+        (void)answered_by(c);
+    });
+    REQUIRE(eventually([&] { return front.activity("embed-gpu0").leases == 1; }));
+    CHECK_EQ(front.activity("embed").leases, 0);
+    CHECK_EQ(front.activity("embed-ordered").leases, 1);
+    CHECK_EQ(answered_by(client), "embed-gpu1");
+    holder.join();
+
+    /* Both idle again: back to the front. */
+    REQUIRE(eventually([&] { return front.activity("embed-gpu0").leases == 0; }));
+    gpu0.sched.hang = false;
+    CHECK_EQ(answered_by(client), "embed-gpu0");
+}
+
 /* A request that joined a member loading follows the handover: whichever member opens first
  * answers it (§8.5), and it is never left waiting on the one that lost the race. */
 TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
@@ -588,6 +913,127 @@ TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
         CHECK_EQ(answer->status, 200);
         CHECK_EQ(json::parse(answer->body, nullptr, false).value("model", ""), "qwen");
     }
+}
+
+/* With nothing open, a pool asks for the first member the fleet says has room beside busy
+ * work (set_room), else -- room unknown, the default -- for the first, as before. A
+ * low-priority request does not ask by room. */
+TEST(a_cold_pool_asks_for_the_first_member_with_room) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("fast", {}, 100, false);
+    front.add("one", {}, 100, false);
+    front.add("klein", {}, 100, false, {"fast", "one"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    auto ask = [&](const std::string& body) {
+        demanded.clear();
+        const auto r = client.Post("/v1/completions", body, "application/json");
+        CHECK(r != nullptr);
+        if (r) CHECK_EQ(r->status, 503);
+        return demanded.front_or_empty();
+    };
+    CHECK_EQ(ask(comp_body("klein")), "fast");
+    front.set_room("one", true);
+    CHECK_EQ(ask(comp_body("klein")), "one");
+    CHECK_EQ(ask(R"({"model":"klein","prompt":"hello","max_tokens":2,"priority":-1})"), "fast");
+    front.set_room("fast", true);
+    CHECK_EQ(ask(comp_body("klein")), "fast");
+}
+
+/* pool-spill: an open member holding that many requests sends new ones to a member that has
+ * room (and answers them there once it opens); without room, or for a low-priority request, or
+ * with spill off, they stay on the open member. Nothing in flight moves. */
+TEST(a_busy_pool_member_spills_to_a_member_with_room) {
+    Fixture fast(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "fast"; }});
+    Fixture one(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "one"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("fast", {}, 100, false);
+    front.add("one", {}, 100, false);
+    front.add("klein", {}, 100, false, {"fast", "one"});
+    front.set_spill("klein", 1);
+    front.add("plain", {}, 100, false, {"fast", "one"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    auto served = [&](const std::string& body) {
+        demanded.clear();
+        const auto r = client.Post("/v1/completions", body, "application/json");
+        CHECK(r != nullptr);
+        if (!r || r->status != 200) return std::string();
+        return json::parse(r->body, nullptr, false).value("model", std::string());
+    };
+    front.attach("fast", {}, fast.srv.get());
+    front.set_room("one", true);
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* idle: no spill */
+
+    std::shared_ptr<void> busy;
+    REQUIRE(front.partner("fast", &busy) == fast.srv.get());
+    CHECK_EQ(served(comp_body("klein")), "");       /* spilled to one: cold, so it waits */
+    CHECK_EQ(demanded.front_or_empty(), "one");
+    CHECK_EQ(served(comp_body("plain")), "fast");   /* spill off: as before */
+    CHECK_EQ(served(R"({"model":"klein","prompt":"hello","max_tokens":2,"priority":-1})"), "fast");
+    CHECK(demanded.empty());
+    front.set_room("one", false);
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* no room beside busy work: stays */
+
+    front.attach("one", {}, one.srv.get());
+    CHECK_EQ(served(comp_body("klein")), "one");    /* open below the threshold */
+    busy.reset();
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* the preferred member is free again */
+    if (const auto cards = client.Get("/v1/models")) {
+        const json data = json::parse(cards->body)["data"];
+        const json* k = find_card(data, "klein");
+        CHECK(k != nullptr);
+        if (k) CHECK(k->value("pool", json()) == json::array({"fast", "one"}));
+    } else CHECK(false);
+}
+
+/* What a request asks of a pool member, and whether a member's card takes it: a limit the card
+ * does not state takes anything. */
+TEST(a_pool_request_fits_by_the_member_card) {
+    HttpRequest q;
+    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3})";
+    const Front::Ask a = Front::read_ask(q);
+    CHECK_EQ(a.width, 2048);
+    CHECK_EQ(a.height, 2048);
+    CHECK_EQ(a.refs, 4);
+    CHECK(a.loras);
+    CHECK(a.low);
+    HttpRequest form;
+    form.form = { FormPart{ "image[]", "", "", "x" }, FormPart{ "image[]", "", "", "y" },
+                  FormPart{ "seconds", "", "", "8" } };
+    const Front::Ask f = Front::read_ask(form);
+    CHECK_EQ(f.refs, 2);
+    CHECK_EQ(f.seconds, 8.0);
+    CHECK(!f.low);
+
+    CHECK(Front::fits("", a));
+    CHECK(Front::fits(R"({"chat":true})", a));
+    const std::string small = R"({"image_generation":true,"image_edit":true,"image_max_output_pixels":1806336,"image_max_ref_images":3})";
+    const std::string large = R"({"image_generation":true,"image_edit":true,"image_max_output_pixels":4194304,"image_max_ref_images":4})";
+    CHECK(!Front::fits(small, a));
+    CHECK(Front::fits(large, a));
+    CHECK(!Front::fits(R"({"image_generation":true,"image_edit":false})", a));
+    CHECK(!Front::fits(R"({"loras":false})", a));
+    const std::string video = R"({"video_max_frames":121,"video_fps_num":24,"video_fps_den":1})";
+    CHECK(!Front::fits(video, f));
+    Front::Ask shorter = f;
+    shorter.seconds = 5;
+    CHECK(Front::fits(video, shorter));
+
+    /* A pool's card states the widest limits among its members, and why it refuses. */
+    const json pool = json::parse(Front::pool_caps(small, {small, large, ""}));
+    CHECK_EQ(pool.value("image_max_ref_images", 0), 4);
+    CHECK_EQ(pool.value("image_max_output_pixels", 0), 4194304);
+    CHECK(!json::parse(Front::pool_caps(small, {small, R"({"image_generation":true})"})).contains("image_max_ref_images"));
+    Front::Ask five = a;
+    five.refs = 5;
+    CHECK_EQ(Front::misfit(pool.dump(), five), "takes at most 4 pictures a request");
 }
 
 /* A reload that drops a virtual id removes the name while a request still waits through it:
@@ -930,6 +1376,416 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     /* Active DP pool members must record uses/last_used_ns so idle-park sees handoff traffic. */
     CHECK(front.activity("pre0").uses >= 2);
     CHECK(front.activity("pre1").uses >= 2);
+}
+
+TEST(non_streaming_lease_aborts_promptly_when_client_disconnects) {
+    Front front(TransportOptions{}, 0);
+    front.add("cold-m", {}, 30000, false);
+    std::atomic<int> demands{0};
+    front.set_demand([&](const std::string&) { demands.fetch_add(1); });
+
+    std::atomic<bool> gone{false};
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"cold-m","prompt":"hi","max_tokens":4})";
+    req.closed = [&gone] { return gone.load(std::memory_order_acquire); };
+
+    HttpResponse res;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread caller([&] { res = front.forward(std::move(req)); });
+    REQUIRE(eventually([&] { return front.activity("cold-m").waiting == 1; }));
+    gone.store(true, std::memory_order_release);
+    caller.join();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    CHECK_EQ(res.status, 499);
+    CHECK_EQ(front.activity("cold-m").waiting, 0);
+    CHECK(elapsed_ms < 2000);
+}
+
+TEST(virtual_pool_prefers_parked_member_over_cold_member) {
+    Front front(TransportOptions{}, 0);
+    front.add("m-cold", {}, 500, false);
+    front.add("m-parked", {}, 500, false);
+    front.set_parked("m-parked", true);
+    front.add("pool", {}, 500, false, {"m-cold", "m-parked"});
+
+    std::string demanded;
+    std::mutex mu;
+    front.set_demand([&](const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (demanded.empty()) demanded = name;
+    });
+
+    std::atomic<bool> gone{false};
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"pool","prompt":"hi","max_tokens":4})";
+    req.closed = [&gone] { return gone.load(std::memory_order_acquire); };
+
+    std::thread caller([&] { (void)front.forward(std::move(req)); });
+    REQUIRE(eventually([&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return !demanded.empty();
+    }));
+    gone.store(true, std::memory_order_release);
+    caller.join();
+    CHECK_EQ(demanded, "m-parked");
+}
+
+TEST(prefix_cache_save_does_not_wake_cold_model) {
+    Front front(TransportOptions{}, 0);
+    front.add("cold-m", {}, 500, false);
+    std::atomic<int> demands{0};
+    front.set_demand([&](const std::string&) { demands.fetch_add(1); });
+
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/admin/prefix-cache/save";
+    req.body = R"({"model":"cold-m"})";
+    const HttpResponse res = front.forward(std::move(req));
+    CHECK_EQ(res.status, 409);
+    CHECK_EQ(demands.load(), 0);
+}
+
+TEST(health_is_200_for_a_cold_optional_solo_model) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("solo", {}, 500, /*required=*/false);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    const auto overall = client.Get("/health");
+    REQUIRE(overall != nullptr);
+    CHECK_EQ(overall->status, 200);
+    const json oj = json::parse(overall->body);
+    CHECK_EQ(oj.value("status", ""), "ok");
+    CHECK_EQ(oj["models"].value("solo", ""), "cold");
+
+    const auto one = client.Get("/health?model=solo");
+    REQUIRE(one != nullptr);
+    CHECK_EQ(one->status, 503);
+    CHECK_EQ(json::parse(one->body).value("status", ""), "cold");
+    CHECK(demanded.empty());
+}
+
+TEST(removing_virtual_id_with_abort_waiters_returns_404_immediately) {
+    Front front(TransportOptions{}, 0);
+    front.add("cold-m", {}, 30000, false);
+    front.add("pool", {}, 30000, false, { "cold-m" });
+    front.set_demand([](const std::string&) {});
+
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"pool","prompt":"hi","max_tokens":4})";
+    HttpResponse res;
+    std::thread caller([&] { res = front.forward(std::move(req)); });
+    REQUIRE(eventually([&] { return front.activity("pool").waiting == 1; }));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    front.remove("pool", /*abort_waiters=*/true);
+    caller.join();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK_EQ(res.status, 404);
+    CHECK(ms < 2000);
+}
+
+TEST(cold_loras_handles_non_boolean_capabilities_and_kept_job_validates_route_and_method) {
+    Front front(TransportOptions{}, 0);
+    LoraConfig lc;
+    lc.adapters.push_back({ "a", "/tmp/nonexistent.safetensors" });
+    front.add("m", {}, 500, false, {}, false, 0, false, R"({"image_generation":"yes","video_generation":1})", lc);
+    /* Non-boolean capability values must not throw rad::Json::exception. */
+    CHECK(!front.cold_loras("m").has_value());
+
+    const int64_t later = (int64_t)std::time(nullptr) + 600;
+    auto ok = [](const HttpRequest&) { return HttpResponse::json_body(200, R"({"ok":true})"); };
+    front.keep_job("shape_1", later, 8, ok, "/status/");
+    front.keep_job("video_1", later, 8, ok, "/v1/videos/");
+
+    /* Cross-endpoint and wrong-method probes must not match or delete kept jobs. */
+    HttpRequest bad_del;
+    bad_del.method = "DELETE";
+    bad_del.path = "/status/shape_1";
+    CHECK(!front.kept_job(bad_del));
+    HttpRequest cross;
+    cross.method = "GET";
+    cross.path = "/v1/videos/shape_1";
+    CHECK(!front.kept_job(cross));
+    HttpRequest cross2;
+    cross2.method = "GET";
+    cross2.path = "/status/video_1";
+    CHECK(!front.kept_job(cross2));
+    HttpRequest bogus_sub;
+    bogus_sub.method = "GET";
+    bogus_sub.path = "/v1/videos/video_1/bogus";
+    CHECK(!front.kept_job(bogus_sub));
+
+    /* Shape must still exist after the rejected DELETE /status/shape_1. */
+    HttpRequest good_shape;
+    good_shape.method = "GET";
+    good_shape.path = "/status/shape_1";
+    CHECK(front.kept_job(good_shape) != nullptr);
+    /* Video GET and DELETE work on /v1/videos/video_1 only. */
+    HttpRequest good_vid;
+    good_vid.method = "GET";
+    good_vid.path = "/v1/videos/video_1/content";
+    CHECK(front.kept_job(good_vid) != nullptr);
+    HttpRequest del_vid;
+    del_vid.method = "DELETE";
+    del_vid.path = "/v1/videos/video_1";
+    CHECK(front.kept_job(del_vid) != nullptr);
+    CHECK(!front.kept_job(good_vid));
+}
+
+TEST(audit26_front_partner_cancel_sse_sanitize_and_virtual_promotion) {
+    /* 1. partner_candidates() unblocks promptly on cancel() and on begin_stop() rather than
+     * waiting out the full load timeout. */
+    {
+        Front front(TransportOptions{}, 0);
+        front.add("cold-pre", {}, 30000, false);
+        front.set_demand([](const std::string&) {});
+
+        std::atomic<bool> cancel{false};
+        std::vector<Front::PartnerCandidate> cands;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread waiter([&] {
+            front.partner_candidates("cold-pre", &cands, [&] { return cancel.load(); });
+        });
+        REQUIRE(eventually([&] { return front.activity("cold-pre").waiting == 1; }));
+        cancel.store(true);
+        waiter.join();
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(cands.empty());
+        CHECK(ms < 2000);
+
+        /* And begin_stop() unblocks an uncancelled partner_candidates() call immediately. */
+        const auto t1 = std::chrono::steady_clock::now();
+        std::thread waiter2([&] { front.partner_candidates("cold-pre", &cands); });
+        REQUIRE(eventually([&] { return front.activity("cold-pre").waiting == 1; }));
+        front.begin_stop();
+        waiter2.join();
+        const auto ms2 =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        CHECK(cands.empty());
+        CHECK(ms2 < 2000);
+    }
+
+    /* 2. forward_waiting() strips CR/LF from model suffix so SSE comments cannot inject events. */
+    {
+        Front front(TransportOptions{}, /*keepalive_ms=*/20);
+        front.add("cold-m", {}, 5000, false);
+        front.set_demand([](const std::string&) {});
+
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = R"({"model":"cold-m:x\ndata: {\"injected\":true}","prompt":"hi","stream":true})";
+        HttpResponse res = front.forward(std::move(req));
+        CHECK_EQ(res.status, 200);
+        REQUIRE(res.streaming());
+        std::string chunk;
+        REQUIRE(res.next(chunk));
+        CHECK(chunk.starts_with(": loading model "));
+        CHECK(chunk.find("\ndata: {\"injected\"") == std::string::npos);
+        CHECK(chunk.find('\n') == chunk.size() - 2);
+        front.begin_stop();
+        while (res.next(chunk)) {}
+    }
+
+    /* 3. Hot reload promoting an ordinary Cold model into a virtual pool wakes waiters and routes
+     * them to the open pool member instead of hanging until load_timeout_ms. */
+    {
+        Front front(TransportOptions{}, 0);
+        FakeScheduler sched;
+        FakeTokenizer tok;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        ServerOptions so;
+        so.model_id = "member-b";
+        Server srv(d, so);
+        front.add("member-b", {}, 5000, false);
+        front.attach("member-b", {}, &srv);
+        front.add("foo", {}, 30000, false);
+        front.set_demand([](const std::string&) {});
+
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = R"({"model":"foo","prompt":"hi","max_tokens":2})";
+        HttpResponse res;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread caller([&] { res = front.forward(std::move(req)); });
+        REQUIRE(eventually([&] { return front.activity("foo").waiting == 1; }));
+
+        /* Promote "foo" to a virtual pool backed by already-open "member-b". */
+        front.add("foo", {}, 30000, false, { "member-b" });
+        caller.join();
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK_EQ(res.status, 200);
+        CHECK(ms < 3000);
+        CHECK_EQ(front.activity("foo").waiting, 0);
+        CHECK_EQ(front.activity("member-b").waiting, 0);
+        front.detach("member-b", 1000);
+    }
+}
+
+TEST(front_rejects_invalid_utf8_virtual_model_suffix_without_throwing) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions so;
+    so.model_id = "member-a";
+    Server srv(d, so);
+    front.add("member-a", {}, 5000, false);
+    front.attach("member-a", {}, &srv);
+    front.add("virt", {}, 5000, false, { "member-a" });
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    const auto r_health = client.Get("/health?model=virt:%ff");
+    REQUIRE(r_health != nullptr);
+    CHECK_EQ(r_health->status, 404);
+
+    const auto r_models = client.Get("/v1/models/virt:%ff");
+    REQUIRE(r_models != nullptr);
+    CHECK_EQ(r_models->status, 404);
+
+    const std::string bad_body =
+        std::string(R"({"model":"virt:)") + "\xff" + R"(","prompt":"hi","max_tokens":2})";
+    const auto r_post = client.Post("/v1/completions", bad_body, "application/json");
+    REQUIRE(r_post != nullptr);
+    CHECK_EQ(r_post->status, 404);
+
+    front.detach("member-a", 1000);
+}
+
+TEST(virtual_to_ordinary_hot_reload_does_not_double_count_waiters) {
+    Front front(TransportOptions{}, 0);
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions so;
+    so.model_id = "pool";
+    Server srv(d, so);
+    front.add("member-a", {}, 30000, false);
+    front.add("pool", {}, 30000, false, { "member-a" });
+    front.set_demand([](const std::string&) {});
+
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"pool","prompt":"hi","max_tokens":2})";
+    HttpResponse res;
+    std::thread caller([&] { res = front.forward(std::move(req)); });
+    REQUIRE(eventually([&] { return front.activity("member-a").waiting == 1; }));
+
+    /* Hot-reload "pool" from a virtual pool into an ordinary model while the request is waiting. */
+    front.add("pool", {}, 30000, false);
+    REQUIRE(eventually([&] { return front.activity("member-a").waiting == 0; }));
+    CHECK_EQ(front.activity("pool").waiting, 1);
+
+    /* Attach an engine to the now-ordinary "pool" model and confirm clean completion. */
+    front.attach("pool", {}, &srv);
+    caller.join();
+    CHECK_EQ(res.status, 200);
+    CHECK_EQ(front.activity("pool").waiting, 0);
+    CHECK_EQ(front.activity("member-a").waiting, 0);
+    front.detach("pool", 1000);
+}
+
+/* Audit 51 (50857d73): forward_waiting() SSE wait must honor req.closed and wake immediately
+ * when the client disconnects while waiting for a cold model load, dropping waiting back to 0. */
+TEST(forward_waiting_sse_wakes_immediately_when_client_disconnects) {
+    Front front(TransportOptions{}, /*keepalive_ms=*/20);
+    front.add("cold-sse", {}, /*load_timeout_ms=*/30000, false);
+    front.set_demand([](const std::string&) {});
+
+    std::atomic<bool> gone{ false };
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"cold-sse","prompt":"hi","stream":true})";
+    req.closed = [&] { return gone.load(std::memory_order_acquire); };
+
+    HttpResponse res = front.forward(std::move(req));
+    REQUIRE_EQ(res.status, 200);
+    REQUIRE(res.streaming());
+    std::string chunk;
+    REQUIRE(res.next(chunk));
+    CHECK(chunk.starts_with(": loading model "));
+
+    /* Drain remaining chunks on a thread, then flip req.closed -> must finish well under 30s! */
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread reader([&] {
+        std::string c;
+        while (res.next(c)) {}
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    gone.store(true, std::memory_order_release);
+    reader.join();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 2000);
+    CHECK_EQ(front.activity("cold-sse").waiting, 0);
+}
+
+/* A refusal while a stream waits for its model is the error event the endpoint's own stream ends
+ * in: a typed `error` event for images, a bare data event for completions. */
+TEST(a_refusal_during_a_load_wait_streams_as_the_endpoints_error) {
+    for (const char* path : { "/v1/images/generations", "/v1/images/generations/",
+                              "/v1/responses", "/v1/completions" }) {
+        Front front(TransportOptions{}, /*keepalive_ms=*/20);
+        front.add("cold-err", {}, 30000, false);
+        front.set_demand([](const std::string&) {});
+        HttpRequest req;
+        req.method = "POST";
+        req.path = path;
+        req.body = R"({"model":"cold-err","prompt":"x","stream":true})";
+        HttpResponse res = front.forward(std::move(req));
+        REQUIRE(res.streaming());
+        std::string chunk, last;
+        REQUIRE(res.next(chunk));
+        CHECK(chunk.starts_with(": loading model "));
+        front.begin_stop();
+        while (res.next(chunk)) last = chunk;
+        if (std::string(path) == "/v1/completions") {
+            CHECK(last.starts_with("data: {\"error\":{"));
+        } else {
+            CHECK(last.starts_with("event: error\ndata: {\"type\":\"error\",\"error\":{"));
+        }
+    }
+}
+
+TEST(read_ask_ignores_null_image_and_pool_caps_merges_ref_limit_when_widening_edit) {
+    HttpRequest q;
+    q.body = R"({"model":"pool","prompt":"cat","image":null,"images":null})";
+    CHECK_EQ(Front::read_ask(q).refs, (int64_t)0);
+
+    const std::string merged = Front::pool_caps(
+        R"({"image_generation":true,"image_edit":false})",
+        { R"({"image_generation":true,"image_edit":false})",
+          R"({"image_generation":true,"image_edit":true,"image_max_ref_images":2})" });
+    const json c = json::parse(merged);
+    CHECK(c.value("image_edit", false));
+    REQUIRE(c.contains("image_max_ref_images"));
+    CHECK_EQ(c["image_max_ref_images"].get<int>(), 2);
 }
 
 RAD_TEST_MAIN()

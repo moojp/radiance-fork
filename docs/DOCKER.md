@@ -9,8 +9,8 @@ compiler or FFmpeg.
 The image is published as [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance),
 with its kernels built for RDNA4 (`gfx1201` & `gfx12-generic`, `libr4d`), RDNA3 (`gfx11-generic`,
 `libr3d`), Strix Halo (`gfx1151`, `libhalo`) and the shared hardware-neutral fallback (`libgeneric`):
-`docker pull stilldeadcode/radiance`. Build it yourself with `-t` for other cards (`gfx906` for
-`libv20`, `gfx908` for `libcdna`) or another commit. The examples below use `radiance`, the tag a
+`docker pull stilldeadcode/radiance`. Build it yourself with `-t` for other cards (`gfx10-3-generic`
+for `libr2d`, `gfx906` for `libv20`, `gfx908` for `libcdna`) or another commit. The examples below use `radiance`, the tag a
 local build gets; with the published image, write `stilldeadcode/radiance` instead.
 
 Besides radiance (Apache-2.0, `/opt/radiance/share/doc/radiance/`), the image holds glibc,
@@ -142,8 +142,9 @@ image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`
 
 ## Compose
 
-`deploy/compose/` has three compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
-`tp2.yaml` for two, and `tp4.yaml` for four — each paired with a `.radiance.yaml` file beside it
+`deploy/compose/` has four compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
+`tp2.yaml` for two, `tp4.yaml` for four, and `unified-128.yaml` for 128 GiB unified-memory Strix
+Halo systems — each paired with a `.radiance.yaml` file beside it
 (and a tailored `seccomp-radiance.json` profile). Each runs one container behind one port and
 brings a model onto the cards when a request names it, parking or unloading others to make room
 ([`docs/MULTIMODEL.md`](MULTIMODEL.md));

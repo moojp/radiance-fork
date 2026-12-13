@@ -34,6 +34,11 @@ struct RadMtpCoupleProposeCall {
     int64_t        vocab;
     int64_t        ld_idx, ld_val, ld_draw, st_round, st_row;
     int            round;
+    float          q_temp = 1.0f;    /* Q = softmax(score / q_temp); 1 = the shortlist's own law */
+    int32_t*       tokens = nullptr; /* [M] or [M, 1] optional OUT: column k of proposal tokens */
+    int32_t*       prev   = nullptr; /* [M] or [M, 1] optional OUT: next round's prev token */
+    int64_t        ld_tok  = 0;
+    int64_t        ld_prev = 0;
 };
 
 /* The verify's operands: the sampler's own candidate plane, its parameter rows, the bound state
@@ -88,8 +93,8 @@ int rad_dflash_couple_args(const RadArgs*, RadDflashCoupleCall*);
 /* The geometry/validation the shape hooks and the arg readers share. `op` 0 proposes, 1 verifies. */
 int rad_couple_validate(const RadArgs*, int op, int64_t* M, int64_t* vocab, int64_t* n_cand);
 
-/* The op set. Three schemas, three device rows and three host-reference rows; row/schema index 2 is
- * dflash_couple_propose. */
+/* The op set. Four schemas, four device rows and four host-reference rows; row/schema index 2 is
+ * dflash_couple_propose, index 3 is mtp_trav_verify. */
 #define RAD_SPECHUB_N_OPS 4
 int rad_spechub_schema_count();
 const RadOpSchema* rad_spechub_schema_at(int i);
@@ -117,8 +122,14 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
     for (int i = 0; i < 8; ++i) s.ids[i] = -1;
     if (s.draw.mode == 1) {
         s.status = -1;
+        const float* val = c.val + row * c.ld_val;
+        float kv[8];
+        if (c.q_temp != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+            val = kv;
+        }
         if (s.draw.card == c.card[row] &&
-            rad_mtp_couple_build_q(idx, c.val + row * c.ld_val, c.vocab, &s)) {
+            rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
             const double u = rad_spechub_uniform(s.draw.seed, s.draw.base,
                                                  RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)c.round);
             s.x = s.ids[rad_mtp_couple_pick(s, u)];
@@ -130,9 +141,11 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
         }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
+    if (c.tokens) c.tokens[row * c.ld_tok] = s.x;
+    if (c.prev)   c.prev[row * c.ld_prev]  = s.x;
 }
 
-/* --draft-verify block (abi/rad_mtp_block.h). The sampler marks the chain rows of a request it
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The sampler marks the chain rows of a request it
  * verifies as one block by `blk` = the block's length g (the rows 0 .. g-1 bound to rounds 1 .. g,
  * consecutive); the row of round 1 decides the whole block and writes the tokens of rows 0 .. tau,
  * the other rows do nothing (their tokens are written by it). Row i of the block is admitted only
@@ -197,7 +210,7 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_verify_row(const RadMtpCoupleVe
         return;
     }
     int32_t out = -1;
-    /* A RheoSampling node (state.scheme, abi/rad_mtp_rrs.h): the greedy multi-draft verifier. */
+    /* A RheoSampling node (state.scheme, plugin/spechub/rad_mtp_rrs.h): the greedy multi-draft verifier. */
     if (s.scheme != 0) {
         if (rad_mtp_rrs_decide_rheo(s, c.idx + row * c.ld[0], c.val + row * c.ld[1], c.n_cand, c.vocab,
                                     p.seed, p.pos, &out))

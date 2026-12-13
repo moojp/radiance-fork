@@ -6,6 +6,7 @@
 #include <mutex>
 
 #ifdef RAD_HAVE_FFMPEG
+#include "mm/aac_track.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -22,6 +23,7 @@ namespace mm {
 
 struct Mp4Writer::Impl {};
 Mp4Writer::Mp4Writer() = default;
+Mp4Writer::Mp4Writer(std::shared_ptr<const AacTrack>) {}
 Mp4Writer::~Mp4Writer() = default;
 static int no_ffmpeg(std::string* why) {
     if (why) *why = "this build has no libavcodec, so it writes no video";
@@ -70,20 +72,27 @@ int mem_write(void* op, WriteBuf buf, int n) {
 int64_t mem_seek(void* op, int64_t off, int whence) {
     MemFile* f = static_cast<MemFile*>(op);
     const int64_t size = (int64_t)f->data.size();
+    int64_t next = 0;
     switch (whence & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE: return size;
-    case SEEK_SET: f->pos = off; break;
-    case SEEK_CUR: f->pos += off; break;
-    case SEEK_END: f->pos = size + off; break;
+    case SEEK_SET: next = off; break;
+    case SEEK_CUR:
+        if (__builtin_add_overflow(f->pos, off, &next)) return AVERROR(EINVAL);
+        break;
+    case SEEK_END:
+        if (__builtin_add_overflow(size, off, &next)) return AVERROR(EINVAL);
+        break;
     default: return AVERROR(EINVAL);
     }
-    return f->pos < 0 ? AVERROR(EINVAL) : f->pos;
+    if (next < 0) return AVERROR(EINVAL);
+    f->pos = next;
+    return f->pos;
 }
 
 int mem_read(void* op, uint8_t* buf, int n) {
     MemReader* r = static_cast<MemReader*>(op);
     const int64_t size = (int64_t)r->f->data.size();
-    if (r->pos >= size) return AVERROR_EOF;
+    if (r->pos < 0 || r->pos >= size) return AVERROR_EOF;
     const int k = (int)std::min<int64_t>(n, size - r->pos);
     std::memcpy(buf, r->f->data.data() + r->pos, (size_t)k);
     r->pos += k;
@@ -93,14 +102,17 @@ int mem_read(void* op, uint8_t* buf, int n) {
 int64_t mem_read_seek(void* op, int64_t off, int whence) {
     MemReader* r = static_cast<MemReader*>(op);
     const int64_t size = (int64_t)r->f->data.size();
+    int64_t next = 0;
     switch (whence & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE: return size;
-    case SEEK_SET: r->pos = off; break;
-    case SEEK_CUR: r->pos += off; break;
-    case SEEK_END: r->pos = size + off; break;
+    case SEEK_SET: next = off; break;
+    case SEEK_CUR: next = r->pos + off; break;
+    case SEEK_END: next = size + off; break;
     default: return AVERROR(EINVAL);
     }
-    return r->pos < 0 ? AVERROR(EINVAL) : r->pos;
+    if (next < 0 || next > size) return AVERROR(EINVAL);
+    r->pos = next;
+    return r->pos;
 }
 
 constexpr int kIoBuf = 1 << 16;
@@ -114,6 +126,7 @@ std::string av_why(const char* what, int e) {
 }  /* namespace */
 
 struct Mp4Writer::Impl {
+    std::shared_ptr<const AacTrack> soundtrack;
     MemFile          file;
     AVFormatContext* oc = nullptr;
     AVCodecContext*  vc = nullptr;
@@ -191,7 +204,10 @@ static int close_reader(AVFormatContext*, AVIOContext* pb) {
     return 0;
 }
 
-Mp4Writer::Mp4Writer() : p_(std::make_unique<Impl>()) {}
+Mp4Writer::Mp4Writer() : Mp4Writer(nullptr) {}
+Mp4Writer::Mp4Writer(std::shared_ptr<const AacTrack> soundtrack) : p_(std::make_unique<Impl>()) {
+    p_->soundtrack = std::move(soundtrack);
+}
 Mp4Writer::~Mp4Writer() = default;
 
 int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_den,
@@ -237,6 +253,14 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
         return RAD_E_UNSUPPORTED;
     }
     venc_name_ = vcodec->name;
+    if (p.soundtrack && channels) {
+        if (why) *why = "cannot mix encoded and generated soundtracks";
+        return RAD_E_INVAL;
+    }
+    if (p.soundtrack && p.soundtrack->index == 0) {
+        p.as = avformat_new_stream(p.oc, nullptr);
+        if (!p.as) return RAD_E_NOMEM;
+    }
     p.vs = avformat_new_stream(p.oc, nullptr);
     p.vc = avcodec_alloc_context3(vcodec);
     if (!p.vs || !p.vc) {
@@ -248,7 +272,7 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
     p.vc->pix_fmt = AV_PIX_FMT_YUV420P;
     p.vc->time_base = AVRational{ (int)fps_den, (int)fps_num };
     p.vc->framerate = AVRational{ (int)fps_num, (int)fps_den };
-    p.vc->gop_size = (int)std::max<int64_t>(1, 2 * fps_num / fps_den);
+    p.vc->gop_size = (int)std::clamp<int64_t>(2 * (int64_t)fps_num / fps_den, 1, 600);
     p.vc->colorspace = AVCOL_SPC_BT709;
     p.vc->color_primaries = AVCOL_PRI_BT709;
     p.vc->color_trc = AVCOL_TRC_BT709;
@@ -287,6 +311,14 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
                              sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16);
 
     /* ---- audio */
+    if (p.soundtrack) {
+        if (!p.as) p.as = avformat_new_stream(p.oc, nullptr);
+        if (!p.as || avcodec_parameters_copy(p.as->codecpar, p.soundtrack->codec) < 0 ||
+            av_dict_copy(&p.as->metadata, p.soundtrack->metadata, 0) < 0) return RAD_E_NOMEM;
+        p.as->disposition = p.soundtrack->disposition;
+        p.as->time_base = {1, p.soundtrack->codec->sample_rate};
+        p.oc->max_interleave_delta = 0;
+    }
     if (channels > 0) {
         const AVCodec* acodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
         if (!acodec) {
@@ -320,6 +352,7 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
 
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "movflags", "+faststart", 0);
+    if (p.soundtrack) av_dict_set_int(&opts, "movie_timescale", p.soundtrack->movie_timescale, 0);
     e = avformat_write_header(p.oc, &opts);
     av_dict_free(&opts);
     if (e < 0) {
@@ -408,6 +441,19 @@ int Mp4Writer::finish(std::string* out, std::string* why) {
         }
         avcodec_send_frame(p.ac, nullptr);
         RAD_TRY(p.drain(p.ac, p.as, why));
+    }
+    if (p.soundtrack) {
+        for (const auto* source : p.soundtrack->packets) {
+            if (av_packet_ref(p.pkt, source) < 0) return RAD_E_NOMEM;
+            p.pkt->stream_index = p.as->index;
+            p.pkt->pos = -1;
+            av_packet_rescale_ts(p.pkt, {1, p.soundtrack->codec->sample_rate}, p.as->time_base);
+            const int status = av_interleaved_write_frame(p.oc, p.pkt);
+            if (status < 0) {
+                if (why) *why = av_why("muxing the original AAC packet", status);
+                return RAD_E_INVAL;
+            }
+        }
     }
     avcodec_send_frame(p.vc, nullptr);
     RAD_TRY(p.drain(p.vc, p.vs, why));

@@ -114,9 +114,10 @@ AVX_KERNEL(head_gate) {
 
 /* ------------------------------------------------------------------ ltx_guide */
 AVX_KERNEL(ltx_guide) {
-    if (a->n_t < 8) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
     const RadTensor *Vc = &a->t[0], *Vu = rad_arg_in(a, 1), *Vs = rad_arg_in(a, 2);
     const RadTensor *Vm = rad_arg_in(a, 3), *Sc = &a->t[4], *Sh = &a->t[5], *X = &a->t[7];
+    if (!Vc->data || !Sc->data || !Sh->data || !X->data) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0 || numel(Sc) < 4 || numel(Sh) < 2) return RAD_E_SHAPE;
     const int64_t rows = rows_of(X, n);
@@ -248,7 +249,9 @@ AVX_KERNEL(s2d3d) {
         return RAD_E_SHAPE;
     const int64_t T = at_i(G, 0), H = at_i(G, 1), W = at_i(G, 2), P = C * st * sh * sw;
     const int64_t Tv = T + tpre;
-    if (T <= 0 || Tv % st || H % sh || W % sw || (mode == 1 && P % grp)) return RAD_E_SHAPE;
+    if (T <= 0 || H <= 0 || W <= 0 || tpre > T || Tv % st || H % sh || W % sw ||
+        (mode == 1 && P % grp))
+        return RAD_E_SHAPE;
     const int64_t To = Tv / st, Ho = H / sh, Wo = W / sw, Co = mode == 1 ? P / grp : P;
     if (rows_of(X, C) < T * H * W || rows_of(Y, Co) < To * Ho * Wo) return RAD_E_SHAPE;
     const int64_t xs = laststride(X), ys = laststride(Y);

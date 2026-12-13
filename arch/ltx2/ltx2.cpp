@@ -1610,6 +1610,8 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.vup.resize(nup);
     for (size_t i = 0; i < nup; ++i) {
         VUp& U = m.vup[i];
+        if ((int64_t)uf[i] < 1 || (int64_t)boc[i] < 1 || (int64_t)lpb[i] < 0)
+            return RAD_E_INVAL;
         U.cout = (int64_t)boc[i] / (int64_t)uf[i];
         U.cin = C;
         if (!sts[i]) {
@@ -2049,6 +2051,7 @@ static int voc_declare(RadBuilder* b, const RadModelMeta* meta, Model& m, Voc& V
         if (!add_cu(f)) return RAD_E_INVAL;
     }
     audio_codec::BigVganLayout lay{};
+    lay.src_names = true;  /* 2.4.1's names, the checkpoint's own: what every baked container holds */
     RAD_ARCH_TRY(V.bv.declare(b, nm, lay, dn, src, 2 * kMel, hidden, 2, mel_frames(m.maxA) * mult,
                               rates, ks, rk, in, cu, kGrpVoc));
     V.wav = V.bv.wav;
@@ -3584,6 +3587,10 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
 
     /* ---- the evaluations: a term is on for either modality, each modality weighs its own */
     const float* gs = V->guidance_h;
+    if (!gs) {
+        rad_step_fail(c, "ltx2: step missing host guidance table");
+        return;
+    }
     const bool cfg = gs[kGsV] != 1.0f || gs[kGsA] != 1.0f;
     const bool stg = gs[kStgV] != 0.0f || gs[kStgA] != 0.0f;
     const bool iso = gs[kMsV] != 1.0f || gs[kMsA] != 1.0f;

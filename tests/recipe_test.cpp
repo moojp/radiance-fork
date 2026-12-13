@@ -59,6 +59,196 @@ TEST(a_command_line_rule_goes_ahead_of_the_file) {
     CHECK_EQ(r.match("blk.0.attn_q.weight")->origin, std::string("file:1"));
 }
 
+/* A `rank:LO-HI` rule matches by an expert's place in an order the recipe is given -- a
+ * radiance-expert-stats JSON's decode counts -- not by its name. What has no place matches none:
+ * no order, no id in the name, or an expert the order leaves out. Any number of ranges over any
+ * parts of the order is an array; the rest of the recipe decides what no range covers. */
+TEST(a_rank_range_is_read_where_it_is_written) {
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("rank:1-50     iq4_rv4\n"
+                          "rank:-128--1   iq3_rv4\n"
+                          "rank:*         rtn codes=i8\n",
+                          "tiered", &why),
+               RAD_OK);
+    REQUIRE_EQ(r.rules().size(), (size_t)3);
+    CHECK_EQ(r.rules()[0].pattern, std::string("rank:1-50"));
+    CHECK_EQ(r.rules()[2].quantizer, std::string("rtn"));
+    CHECK(r.text().find("rank:-128--1") != std::string::npos);   /* recorded as it was written */
+    for (const char* bad : { "rank:", "rank:x", "rank:50-1", "rank:-5-3", "rank:0-9", "rank:1-",
+                             "rank:1-50x", "rank:--", "rank:-1--10", "rank:+1-5", "rank:1-+5",
+                             "rank:1-9999999999999999999999" })
+        CHECK_EQ(r.add_text(std::string(bad) + " rtn\n", "b", &why), RAD_E_FORMAT);
+    REQUIRE_EQ(r.add_flag("rank:1-3=iq2_rv4:codes=i2", &why), RAD_OK);
+    CHECK_EQ(r.rules().back().pattern, std::string("rank:1-3"));
+    CHECK_EQ(r.rules().back().quantizer, std::string("iq2_rv4"));
+    CHECK_EQ(r.add_flag("rank:7-2=rtn", &why), RAD_E_FORMAT);
+}
+
+TEST(rank_rules_match_the_place_in_the_order_the_recipe_was_given) {
+    /* Twelve experts, hottest first: the order. A rank is a place in it. */
+    const int hot[12] = { 7, 2, 9, 0, 11, 1, 4, 6, 10, 3, 8, 5 };
+    std::vector<int32_t> rank_of(12, 0);
+    for (int i = 0; i < 12; ++i) rank_of[hot[i]] = i + 1;
+    rank_of[4] = 0;                        /* the stats file leaves one expert unranked */
+    CHECK_EQ(recipe_rank_expert("blk.7.ffn_gate_up_exps.123.weight"), 123LL);
+    CHECK_EQ(recipe_rank_expert("ffn_down_exps.0.weight"), 0LL);
+    CHECK_EQ(recipe_rank_expert("blk.7.ffn_down.weight"), -1LL);
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("rank:1-3      iq4_rv4\n"
+                          "rank:-4--1    iq2_rv4\n"
+                          "*             rtn codes=i8\n",
+                          "t", &why),
+               RAD_OK);
+    auto q = [&](const std::string& n) {
+        const RecipeRule* m = r.match(n);
+        return m ? m->quantizer : std::string("<none>");
+    };
+    /* With no order given, no rank rule matches: the blanket rule decides everything. */
+    CHECK_EQ(q("blk.2.ffn_gate_up_exps.7.weight"), std::string("rtn"));
+    r.set_ranks(rank_of);
+    /* Places, not names: the three hottest experts match the head range, in both of the shapes
+     * an MoE weight comes named, and the coldest four match the range read from the end. */
+    for (int e : { 7, 2, 9 }) {
+        CHECK_EQ(q("blk.2.ffn_gate_up_exps." + std::to_string(e) + ".weight"),
+                 std::string("iq4_rv4"));
+        CHECK_EQ(q("ffn_down_exps." + std::to_string(e) + ".weight"), std::string("iq4_rv4"));
+    }
+    for (int e : { 10, 3, 8, 5 })
+        CHECK_EQ(q("blk.0.ffn_down_exps." + std::to_string(e) + ".weight"),
+                 std::string("iq2_rv4"));
+    for (int e : { 0, 11, 1, 6 })
+        CHECK_EQ(q("blk.0.ffn_down_exps." + std::to_string(e) + ".weight"), std::string("rtn"));
+    CHECK_EQ(q("blk.0.ffn_down_exps.4.weight"), std::string("rtn"));   /* unranked */
+    /* And no weight but a routed expert's can be decided by a rank rule: no id, a shared
+     * expert, a dense weight, a non-numeric id. */
+    for (const char* n : { "blk.7.ffn_down.weight", "blk.7.ffn_gate_up_exps.weight",
+                           "blk.7.ffn_shared_experts.gate_proj.weight", "output.weight",
+                           "blk.7.ffn_gate_up_exps.x.weight" })
+        CHECK_EQ(q(n), std::string("rtn"));
+}
+
+/* The order, built from the traffic itself rather than handed in. Two rules the hand-built
+ * order above cannot enforce: the drafter's layers are not the trunk's traffic (their shares
+ * would re-rank the order by what a block draft head routes), and EVERY expert of the model is
+ * in the order when any traffic exists -- what an order left out matches no rank: rule and
+ * silently takes the recipe's fallback, which is the HIGHER rate when the ranges price down.
+ * Zero-traffic experts are the coldest thing a model has, so they sit at the tail. */
+TEST(the_traffic_order_ranks_every_expert_and_skips_the_drafter) {
+    /* Six trunk experts (layers 0..1 = the trunk, n_trunk = 2), one draft layer. */
+    const std::vector<RadFileProfile> traffic = {
+        { 0, 3, 0.4f, 0 }, { 1, 3, 0.3f, 0 },   /* expert 3 is the hottest: summed 0.7 */
+        { 0, 1, 0.2f, 0 }, { 1, 1, 0.1f, 0 },   /* expert 1: 0.3 */
+        { 0, 5, 0.05f, 0 },                     /* expert 5: 0.05 */
+        { 2, 9, 9.0f, 0 },                      /* the drafter's own: no trunk share */
+    };
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("rank:1-2    iq4_rv4\n"
+                          "rank:-3--1  iq2_rv4\n"
+                          "*           rtn codes=i8\n",
+                          "t", &why),
+               RAD_OK);
+    auto q = [&](const std::string& n) {
+        const RecipeRule* m = r.match(n);
+        return m ? m->quantizer : std::string("<none>");
+    };
+    int32_t best = -1;
+    CHECK_EQ(r.set_ranks_from_traffic(traffic, 2, 6, &best), (int64_t)6);   /* all six */
+    CHECK_EQ(best, 3);
+    /* 3, 1, 5 by heat, then the three experts the stats never saw, by id: 0, 2, 4. Those
+     * three are the coldest tail and take the negative range -- NOT the fallback. */
+    for (int e : { 3, 1 }) CHECK_EQ(q("blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight"),
+                                     std::string("iq4_rv4"));
+    for (int e : { 0, 2, 4 }) CHECK_EQ(q("blk.1.ffn_down_exps." + std::to_string(e) + ".weight"),
+                                       std::string("iq2_rv4"));
+    CHECK_EQ(q("blk.1.ffn_down_exps.5.weight"), std::string("rtn"));   /* rank 3, middle */
+    /* The draft head contributed nothing: expert 9 is not in the trunk's order at all, and its
+     * 9.0 share did not dethrone the trunk's hottest. */
+    CHECK_EQ(q("blk.2.ffn_gate_up_exps.9.weight"), std::string("rtn"));
+    /* Without the draft filter its share counts and widens the order to ten. */
+    int32_t b2 = -1;
+    CHECK_EQ(r.set_ranks_from_traffic(traffic, 0, 6, &b2), (int64_t)10);
+    CHECK_EQ(b2, 9);
+    /* Traffic of zero everywhere is no order: an order of nothing must not silently price the
+     * whole model into the ranges. */
+    Recipe z;
+    REQUIRE_EQ(z.add_text("rank:1-2 iq4_rv4\n", "z", &why), RAD_OK);
+    CHECK_EQ(z.set_ranks_from_traffic({}, 0, 6), (int64_t)0);
+    const RecipeRule* zm = z.match("blk.0.ffn_down_exps.0.weight");
+    CHECK(zm == nullptr);
+}
+
+/* One expert's gate_up and down weights share its rank but never their options, so a rank rule
+ * takes an optional third field: the name must match the glob too. */
+TEST(a_rank_rule_with_a_glob_wants_the_place_and_the_projection) {
+    std::vector<int32_t> rank_of = { 3, 1, 4, 2 };   /* expert 1 hottest, then 3, 0, 2 */
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("rank:1-2:blk.*.ffn_gate_up_exps.*.weight  trellis_a\n"
+                          "rank:1-2:blk.*.ffn_down_exps.*.weight      trellis_b\n"
+                          "rank:1-2                                     both\n"
+                          "rank:*:*                                   any\n",
+                          "q", &why),
+               RAD_OK);
+    r.set_ranks(rank_of);
+    auto q = [&](const std::string& n) {
+        const RecipeRule* m = r.match(n);
+        return m ? m->quantizer : std::string("<none>");
+    };
+    /* In range: each projection takes its own rule; outside both globs, the bare range. */
+    CHECK_EQ(q("blk.9.ffn_gate_up_exps.1.weight"), std::string("trellis_a"));
+    CHECK_EQ(q("blk.9.ffn_down_exps.3.weight"), std::string("trellis_b"));
+    CHECK_EQ(q("dspark.blk.9.ffn_gate_up_exps.1.weight"), std::string("both"));
+    /* Out of range, the qualified rules are silent and rank:* (globbed to any name) decides. */
+    CHECK_EQ(q("blk.9.ffn_gate_up_exps.2.weight"), std::string("any"));
+    /* A drafter arm can be kept out of the tiering entirely: name it first, unqualified. */
+    Recipe d;
+    REQUIRE_EQ(d.add_text("dspark.*_exps.*.weight                           draft_rtn\n"
+                          "rank:1-2:blk.*.ffn_gate_up_exps.*.weight        trellis_a\n"
+                          "blk.*.ffn_gate_up_exps.*.weight                 house\n",
+                          "d", &why),
+               RAD_OK);
+    d.set_ranks(rank_of);
+    CHECK_EQ(d.match("dspark.blk.1.ffn_gate_up_exps.1.weight")->quantizer,
+             std::string("draft_rtn"));
+    CHECK_EQ(d.match("blk.1.ffn_gate_up_exps.1.weight")->quantizer, std::string("trellis_a"));
+    CHECK_EQ(d.match("blk.1.ffn_gate_up_exps.2.weight")->quantizer, std::string("house"));
+    /* The shape is still refused where it is read. */
+    for (const char* bad : { "rank:1-2:", "rank:*:", "rank::-1", "rank:x:y" })
+        CHECK_EQ(d.add_text(std::string(bad) + " rtn\n", "b", &why), RAD_E_FORMAT);
+}
+
+TEST(the_recipes_own_order_decides_between_a_rank_rule_and_a_name_rule) {
+    std::vector<int32_t> rank_of = { 5, 1, 4, 2 };   /* expert 1 is the hottest, 3 the second */
+    Recipe a, b;
+    std::string why;
+    REQUIRE_EQ(a.add_text("rank:1-2  iq3_rv4\n"
+                          "blk.9.*   bf16\n",
+                          "a", &why),
+               RAD_OK);
+    REQUIRE_EQ(b.add_text("blk.9.*   bf16\n"
+                          "rank:1-2  iq3_rv4\n",
+                          "b", &why),
+               RAD_OK);
+    a.set_ranks(rank_of);
+    b.set_ranks(rank_of);
+    /* First match, as ever: the rank rule leads in `a`, so layer 9's own rule does not reach it. */
+    CHECK_EQ(a.match("blk.9.ffn_down_exps.1.weight")->quantizer, std::string("iq3_rv4"));
+    CHECK_EQ(b.match("blk.9.ffn_down_exps.1.weight")->quantizer, std::string("bf16"));
+    CHECK_EQ(a.match("blk.9.ffn_down_exps.0.weight")->quantizer, std::string("bf16"));
+    /* rank:* is the whole order: everything ranked matches (the unranked branch of rank_match is
+     * pinned by rank_rules_match_the_place... above). */
+    Recipe s;
+    REQUIRE_EQ(s.add_text("rank:*  iq3_rv4\n", "s", &why), RAD_OK);
+    std::vector<int32_t> with_zero = { 0, 3, 0, 2 };
+    s.set_ranks(with_zero);
+    CHECK(s.match("blk.1.ffn_gate_up_exps.1.weight") != nullptr);
+    CHECK(s.match("blk.1.ffn_gate_up_exps.3.weight") != nullptr);
+    CHECK(s.match("blk.1.attn_q.weight") == nullptr);
+}
+
 TEST(comments_and_blank_lines_are_not_rules_and_a_bad_line_is_named) {
     Recipe r;
     std::string why;
@@ -819,6 +1009,101 @@ TEST(the_raon1mini_dflash2_recipes_decide_the_trunk_and_the_drafter) {
     CHECK(has_opt(dh, "codes", "i8"));
 
     for (const char* n : kept) CHECK(r.match(n) == nullptr);
+}
+
+/* The self-calibrated Qwen4-35B-A3B IQ5R / IQ6R + DFlash2 recipes: every routed expert a GPTQ-fitted
+ * MAD trellis at u5 or u6, except IQ6R's 38 high-energy experts, which stay BF16; the trunk rotated
+ * int8; the PLE n-gram table, hyper-connections, router and vision tower BF16; no FP8 anywhere. */
+TEST(the_qwen4_35b_a3b_iq5r_and_iq6r_df2_recipes_decide_the_model_they_were_written_for) {
+    struct V { const char* file; const char* codes; const char* gain; bool protects; };
+    for (const V& v : { V{ "qwen4-35b-a3b-iq5r-df2.recipe", "u5", "1.16", false },
+                        V{ "qwen4-35b-a3b-iq6r-df2.recipe", "u6", "1.24", true } }) {
+        Recipe r;
+        REQUIRE(load_shipped(v.file, &r, "CALIB", "/tmp/qwen4-calib"));
+        const std::initializer_list<OptPair> trellis = {
+            { "codes", v.codes }, { "tcq", "16" }, { "tcq_code", "mad" }, { "tcq_rows", "128" },
+            { "tcq_gain", v.gain }, { "transform", "fwht128" }, { "calib", "/tmp/qwen4-calib" } };
+        check_rules(r, { "blk.0.ffn_gate_up_exps.0.weight", "blk.39.ffn_gate_up_exps.255.weight",
+                         "blk.0.ffn_down_exps.0.weight", "blk.39.ffn_down_exps.255.weight",
+                         "blk.1.ffn_down_exps.119.weight" }, "gptq", trellis);
+        const std::initializer_list<const char*> outliers = {
+            "blk.1.ffn_gate_up_exps.118.weight", "blk.1.ffn_down_exps.47.weight",
+            "blk.39.ffn_down_exps.204.weight" };
+        if (v.protects)
+            check_rules(r, outliers, "cast", { { "dtype", "bf16" } });
+        else
+            check_rules(r, outliers, "gptq", trellis);
+
+        check_rules(r, { "blk.3.attn_qg.weight", "blk.3.attn_k.weight", "blk.3.attn_output.weight",
+                         "blk.0.ssm_inz.weight", "blk.0.ssm_out.weight",
+                         "blk.7.ffn_gate_up_shexp.weight" }, "gptq",
+                    { { "codes", "i8" }, { "group", "128" }, { "transform", "fwht128" },
+                      { "calib", "/tmp/qwen4-calib" } });
+        check_rule(r, "output.weight", "gptq", { { "codes", "i8" }, { "calib", "/tmp/qwen4-calib" } });
+        CHECK(!has_key(r.match("output.weight"), "transform"));
+        check_rules(r, { "blk.7.ffn_down_shexp.weight", "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                         "blk.40.attn_qg.weight", "blk.40.ffn_gate_up_exps.3.weight", "dflash.fc.weight",
+                         "dflash.blk.0.attn_q.weight", "dflash.blk.4.ffn_down.weight" }, "rtn",
+                    { { "codes", "i8" }, { "transform", "fwht128" } });
+        check_rules(r, { "blk.1.ple_ngram.weight", "blk.5.attn_hc_down.weight", "blk.5.ffn_hc_up.weight" },
+                    "cast", { { "dtype", "bf16" } });
+        check_kept(r, { "blk.5.ffn_gate_inp.weight", "blk.5.attn_hc_inject.weight",
+                        "blk.5.attn_hc_norm.weight", "token_embd.weight", "v.blk.0.fc1.weight",
+                        "v.merger.fc1.weight" });
+        for (const RecipeRule& rule : r.rules())
+            for (const auto& [k, val] : rule.options)
+                CHECK(val.rfind("fp8", 0) != 0);
+    }
+}
+
+TEST(spark_iq8r_recipes_allocate_the_quality_and_full_variants_explicitly) {
+    const char* projections[] = {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_up", "ffn_down"};
+    Recipe keep12, full;
+    REQUIRE(load_shipped("spark-x26-4b-iq8r-keep12.recipe", &keep12, "CALIB", "/test/spark-grams"));
+    REQUIRE(load_shipped("spark-x26-4b-iq8r.recipe", &full, "CALIB", "/test/spark-grams"));
+    const std::initializer_list<OptPair> cal = {
+        { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" }, { "clamp", "sym" },
+        { "rule", "search" }, { "transform", "fwht128" }, { "calib", "/test/spark-grams" } };
+    const std::initializer_list<OptPair> uncal = {
+        { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" }, { "clamp", "sym" },
+        { "rule", "search" } };
+
+    for (int layer = 0; layer < 36; ++layer) {
+        for (const char* projection : projections) {
+            const std::string name = "blk." + std::to_string(layer) + "." + projection + ".weight";
+            if (layer < 12) CHECK(keep12.match(name) == nullptr);
+            else check_rule(keep12, name.c_str(), "gptq", cal);
+            check_rule(full, name.c_str(), "gptq", cal);
+        }
+    }
+    check_rule(keep12, "output.weight", "rtn", uncal);
+    CHECK(!has_key(keep12.match("output.weight"), "transform"));
+    CHECK(!has_key(keep12.match("output.weight"), "calib"));
+    check_rule(full, "output.weight", "rtn", uncal);
+    CHECK(!has_key(full.match("output.weight"), "transform"));
+    CHECK(!has_key(full.match("output.weight"), "calib"));
+    check_kept(keep12, { "blk.0.attn_gate.weight", "token_embd.weight" });
+    check_kept(full, { "blk.35.input_norm.weight" });
+}
+
+TEST(set_ranks_from_traffic_skips_negative_expert_indices) {
+    Recipe r;
+    std::string err;
+    REQUIRE_EQ(r.add_text("rank:1-1  iq4_rv4\n"
+                          "blk.*.ffn_gate_up_exps.*.weight  iq3_rv4\n", "test", &err), RAD_OK);
+    int32_t best = -1;
+    const std::vector<RadFileProfile> traffic = {
+        { 0, -1, 0.9f },
+        { 0, 1, 0.7f },
+        { 0, 0, 0.2f },
+    };
+    CHECK_EQ(r.set_ranks_from_traffic(traffic, 1, 2, &best), (int64_t)2);
+    CHECK_EQ(best, 1);
+    const RecipeRule* m1 = r.match("blk.0.ffn_gate_up_exps.1.weight");
+    const RecipeRule* m0 = r.match("blk.0.ffn_gate_up_exps.0.weight");
+    REQUIRE(m1 != nullptr && m0 != nullptr);
+    CHECK_EQ(m1->quantizer, std::string("iq4_rv4"));
+    CHECK_EQ(m0->quantizer, std::string("iq3_rv4"));
 }
 
 RAD_TEST_MAIN()

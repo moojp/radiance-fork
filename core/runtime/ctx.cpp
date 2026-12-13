@@ -80,7 +80,10 @@ void Ctx::shutdown() {
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
-     * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands. */
+     * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands.
+     * Drain any in-flight KV stage DMA list before the final stream sync and before the host
+     * mirror or pool memory is freed. */
+    kvstage_shutdown(this);
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
 
@@ -1030,11 +1033,11 @@ int Ctx::lane_join(int from, int to) {
  * field added to RadBatch changes its size: decide whether the key must read it, then update the
  * size here. The ABI-35 host mirrors are used by issue-time split selection; unsupported dynamic
  * geometries fail closed via the pass-key contract, while Qwen keys its full-group maximum in the
- * architecture callback. `agen_b`, `vgen_b` and `sgen_b` are set only on generator passes, which are
- * never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
+ * architecture callback. `agen_b`, `vgen_b`, `sgen_b` and `filt_b` are set only on generator
+ * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 544,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1558,13 +1561,14 @@ int Ctx::run_pass(const RadBatch* b) {
         if (!record_pass(b, key, &fresh)) return RAD_OK;
         std::string why;
         if (!tapes_agree(*t, fresh, &why)) {
+            const int64_t plays = t->plays;
             tape_drop(*t);
             *t = std::move(fresh);
             t->used = ++tape_clock_;
             step_fail_ = fmt("rank %d: draft pass %d at %lld tokens issued differently from its "
                              "recording after %lld plays, so the pass depends on something the "
                              "recording's key does not carry: %s", rank_, b->draft_pass,
-                             (long long)b->n_tok, (long long)t->plays, why.c_str());
+                             (long long)b->n_tok, (long long)plays, why.c_str());
             RAD_ERR("%s", step_fail_.c_str());
             step_status_ = RAD_E_STATE;
             return RAD_E_STATE;
@@ -1632,10 +1636,11 @@ int Ctx::run_step(const RadBatch* b) {
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 
-    /* Join lane 1 back into lane 0 before the step ends only when lane 1 has unjoined work:
-     * skips 2 cross-queue barriers on every single-lane pass (e.g. prefill). */
+    /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
+     * pass errored mid-way (e.g. a recorded play_pass() failing before setting lane1_used_), so
+     * lane 1 never outlives staged weights or step teardown. */
     lane_ = 0;
-    if (lane1_pending_ || lane1_used_) {
+    if (lane1_pending_ || lane1_used_ || (lane1_ && step_status_ < 0)) {
         const int lj = lane_join(1, 0);   /* no-op when lane 1 is unbuilt */
         if (lj < 0 && step_status_ >= 0) step_status_ = lj;
     }
@@ -1646,6 +1651,9 @@ int Ctx::run_step(const RadBatch* b) {
         if (se < 0 && step_status_ >= 0) step_status_ = se;
         staging_ = false;
     }
+    /* Drain any trailing pipelined KV stage list onto the compute stream (including on step
+     * error), so no SDMA copy outlives the step or races teardown. */
+    kvstage_drain(this);
     {
         const int rf = route_flush();
         if (rf < 0 && step_status_ >= 0) step_status_ = rf;

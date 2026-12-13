@@ -28,6 +28,7 @@
 #include "gen/gen.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
+#include "text/tokenizer.h"
 #include "mm/processor.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
@@ -47,7 +48,7 @@ namespace server {
 namespace {
 
 /* The largest picture a request may upload, before any resize. */
-constexpr int64_t kMaxSourcePixels = (int64_t)1 << 26;
+/* Reference image pixel cap is shared in media_req.h (kMaxSourcePixels). */
 
 /* Below this alpha a pixel counts as transparent, both in a mask and when deciding whether a
  * picture has transparency. A threshold, not 255, because a decoder's alpha on an opaque picture is
@@ -63,6 +64,7 @@ struct ImgReq {
     int32_t     sampler = 0, scheduler = 0;
     bool        seed_given = false;
     uint64_t    seed = 0;
+    int32_t     priority = 0;
     std::string background = "auto", format = "png", quality = "auto";
     int32_t     compression = -1;
     bool        stream = false;
@@ -75,7 +77,7 @@ struct ImgReq {
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
-                                  "output_compression", "width", "height" };
+                                  "output_compression", "width", "height", "priority" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
     if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
         return form_to_double(v);
@@ -141,6 +143,7 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
 }  /* namespace */
 
 HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+    if (deps_.filter) return handle_filter(req, edit);
     if (!deps_.images || !deps_.tok)
         return error_response(err_not_implemented(
             "the images API requires an image generation model; this one generates text"),
@@ -159,11 +162,22 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (!req.form.empty()) {
         for (const FormPart& p : req.form) {
             if (p.name == "image" || p.name == "image[]") {
+                if (!edit)
+                    return error_response(err_bad("image", "pictures go to /v1/images/edits"),
+                                          req.peer);
+                if ((int64_t)files.size() >= info.max_refs)
+                    return error_response(err_bad("image", "at most " + std::to_string(info.max_refs) +
+                                                               " pictures"), req.peer);
                 files.emplace_back(p.data.begin(), p.data.end());
             } else if (p.name == "mask") {
+                if (!edit)
+                    return error_response(err_bad("image", "pictures go to /v1/images/edits"),
+                                          req.peer);
                 mask_bytes.assign(p.data.begin(), p.data.end());
                 have_mask = true;
             } else {
+                if (utf8_valid_prefix(p.data) != p.data.size())
+                    return error_response(err_bad(p.name, "expected valid UTF-8"), req.peer);
                 body[p.name] = form_value(p.name, p.data);
             }
         }
@@ -171,36 +185,55 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         ApiError err;
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
+        if (!edit && (has_nonnull(body, "images") || has_nonnull(body, "image") ||
+                      has_nonnull(body, "mask")))
+            return error_response(err_bad("image", "pictures go to /v1/images/edits"), req.peer);
         /* An edit's pictures as JSON: `images: [{image_url: "data:..."}]` and `mask: {image_url}`
          * (the newer API form), or `image` as one data URL or a list. */
         for (const char* key : { "images", "image" }) {
-            if (!body.contains(key)) continue;
-            const json v = body[key];
-            body.erase(key);
-            std::vector<json> list;
-            if (v.is_array()) list.assign(v.begin(), v.end());
-            else list.push_back(v);
-            for (const json& e : list) {
-                std::string u;
-                if (!extract_image_url(e, &u))
-                    return error_response(err_bad(key, "a picture is a data: URL, or an object "
-                                                       "with an image_url"), req.peer);
-                std::vector<uint8_t> bytes;
-                ApiError err;
-                if (decode_media_url(u, key, &bytes, &err) < 0) return error_response(err, req.peer);
-                files.push_back(std::move(bytes));
+            auto it = body.find(key);
+            if (it == body.end()) continue;
+            if (it->is_null()) {
+                body.erase(it);
+                continue;
             }
+            const json& v = *it;
+            const size_t count = v.is_array() ? v.size() : 1;
+            if ((int64_t)(files.size() + count) > info.max_refs)
+                return error_response(err_bad("image", "at most " + std::to_string(info.max_refs) +
+                                                           " pictures"), req.peer);
+            auto decode_one = [&](const json& e) -> bool {
+                std::string u;
+                if (!extract_image_url(e, &u)) {
+                    err = err_bad(key, "a picture is a data: URL, or an object with an image_url");
+                    return false;
+                }
+                std::vector<uint8_t> bytes;
+                if (decode_media_url(u, key, &bytes, &err) < 0) return false;
+                files.push_back(std::move(bytes));
+                return true;
+            };
+            if (v.is_array()) {
+                for (const json& e : v)
+                    if (!decode_one(e)) return error_response(err, req.peer);
+            } else {
+                if (!decode_one(v)) return error_response(err, req.peer);
+            }
+            body.erase(it);
         }
-        if (body.contains("mask")) {
-            std::string u;
-            if (!extract_image_url(body["mask"], &u))
-                return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
-                                                      "an image_url"), req.peer);
-            body.erase("mask");
-            ApiError err;
-            if (decode_media_url(u, "mask", &mask_bytes, &err) < 0)
-                return error_response(err, req.peer);
-            have_mask = true;
+        if (auto mit = body.find("mask"); mit != body.end()) {
+            if (mit->is_null()) {
+                body.erase(mit);
+            } else {
+                std::string u;
+                if (!extract_image_url(*mit, &u))
+                    return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
+                                                          "an image_url"), req.peer);
+                body.erase(mit);
+                if (decode_media_url(u, "mask", &mask_bytes, &err) < 0)
+                    return error_response(err, req.peer);
+                have_mask = true;
+            }
         }
     }
 
@@ -212,7 +245,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill" }, ep, &verr))
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -273,18 +306,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                                     "webp"), req.peer);
     if (r.background == "transparent" && info.pixel_channels < 4)
         return error_response(err_bad("background", "this model makes opaque images"), req.peer);
-    if (num("output_compression", 0, 100, &v) < 0)
+    if (const int c = num("output_compression", 0, 100, &v); c < 0)
         return error_response(err_bad("output_compression", "expected an integer in 0..100"),
                               req.peer);
-    if (body.contains("output_compression")) r.compression = (int32_t)v;
+    else if (c > 0) r.compression = (int32_t)v;
     if (body.contains("stream") && !body["stream"].is_null()) {
         if (!body["stream"].is_boolean())
             return error_response(err_bad("stream", "expected a boolean"), req.peer);
         r.stream = body["stream"].get<bool>();
     }
-    if (num("partial_images", 0, 3, &v) < 0)
+    if (const int c = num("partial_images", 0, 3, &v); c < 0)
         return error_response(err_bad("partial_images", "expected an integer in 0..3"), req.peer);
-    if (body.contains("partial_images")) r.previews = (int32_t)v;
+    else if (c > 0) r.previews = (int32_t)v;
     if (r.previews > 0 && !r.stream)
         return error_response(err_bad("partial_images", "partial images are sent on a stream; "
                                                         "set stream"), req.peer);
@@ -297,8 +330,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     /* The step count: the request's, or what its quality asks for, or the model's. */
     int64_t steps = 0;
-    if (num("num_inference_steps", 1, 200, &steps) < 0)
-        return error_response(err_bad("num_inference_steps", "expected an integer in 1..200"),
+    if (num("num_inference_steps", 1, ImageGenInfo::max_steps, &steps) < 0)
+        return error_response(err_bad("num_inference_steps",
+                                      "expected an integer in 1.." +
+                                          std::to_string(ImageGenInfo::max_steps)),
                               req.peer);
     if (info.fixed_schedule) {
         if (steps != 0 && steps != info.fixed_steps)
@@ -353,6 +388,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.seed = (uint64_t)body["seed"].get<int64_t>();
         r.seed_given = body["seed"].is_number_unsigned() || body["seed"].get<int64_t>() != -1;
     }
+    v = 0;
+    if (num("priority", INT32_MIN, INT32_MAX, &v) < 0)
+        return error_response(err_bad("priority", "expected a 32-bit signed integer"), req.peer);
+    r.priority = (int32_t)v;
     /* The conditioning at the plugin's fixed rebalance gains (Krea 2: its text taps). true or
      * "legacy" ConditioningKrea2Rebalance's defaults; "balanced", "detail", "subtle" the
      * comfyui-krea2-conditioning presets at the taps' RMS, on a model that declares presets
@@ -383,9 +422,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     if (str("negative_prompt", &r.negative) < 0)
         return error_response(err_bad("negative_prompt", "expected a string"), req.peer);
-    /* The scale in the model card's terms: off at 0 for a card that states it as
-     * cond + s (cond - uncond), at 1 for uncond + s (cond - uncond). */
-    const double cfg_off = info.cfg_original ? 0.0 : 1.0;
+    const double cfg_off = info.cfg_off();
     const char* cfg_key = body.contains("guidance_scale") && !body["guidance_scale"].is_null()
                               ? "guidance_scale" : "true_cfg_scale";
     const bool cfg_given = body.contains(cfg_key) && !body[cfg_key].is_null();
@@ -436,8 +473,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output || info.vit_ref_area > 0)
-                return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
+            if (!(info.cond_opts & RAD_GEN_COND_INPAINT))
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                    ? "masks are not supported for instruction edits"
+                    : "this model does not support masked edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
                                       &r.mask, &why) < 0)
@@ -479,19 +518,21 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.w = (int32_t)bw;
         r.h = (int32_t)bh;
     } else if (size != "auto") {
-        int a = 0, b = 0;
-        char x = 0;
-        if (std::sscanf(size.c_str(), "%d%c%d", &a, &x, &b) != 3 || x != 'x' || a <= 0 || b <= 0)
-            return error_response(err_bad("size", "expected \"WxH\" or \"auto\""), req.peer);
-        r.w = a;
-        r.h = b;
+        long long a = 0, b = 0;
+        char x = 0, extra = 0;
+        if (std::sscanf(size.c_str(), "%lld%c%lld%c", &a, &x, &b, &extra) != 3 || x != 'x' ||
+            a < 1 || a > 16384 || b < 1 || b > 16384)
+            return error_response(err_bad("size", "expected \"WxH\" (each side 1..16384) or \"auto\""),
+                                  req.peer);
+        r.w = (int32_t)a;
+        r.h = (int32_t)b;
     } else if (edit) {
         const mm::FrameRGBA& last = r.images.back();
         dims_for((double)info.default_width * info.default_height,
                  (double)last.w / (double)last.h, mult, &r.w, &r.h);
         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
          * deployment limit. Trim the longer side by grid units so auto remains usable. */
-        const int64_t max_pixels = info.max_tokens * info.latent_scale * info.latent_scale;
+        const int64_t max_pixels = info.max_output_pixels();
         if ((int64_t)r.w * r.h > max_pixels) {
             int32_t& longer = r.w >= r.h ? r.w : r.h;
             const int32_t shorter = std::min(r.w, r.h);
@@ -510,7 +551,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if ((r.w / ls) * (r.h / ls) > info.max_tokens)
         return error_response(err_bad("size", std::to_string(r.w) + "x" + std::to_string(r.h) +
                                                   " is larger than this model makes (" +
-                                                  std::to_string(info.max_tokens * ls * ls) +
+                                                  std::to_string(info.max_output_pixels()) +
                                                   " pixels)"), req.peer);
     if (!r.seed_given) {
         /* 53 bits: the seed is returned for reuse, and JavaScript reads JSON numbers as doubles,
@@ -528,8 +569,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->sampler = r.sampler;
     g->scheduler = r.scheduler;
     g->seed = r.seed;
+    g->priority = r.priority;
     g->previews = r.previews;
-    g->cond_opts = r.rebalance;
+    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
     if (body.contains("ref_boost")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("ref_boost", "this model has no reference boost"),
@@ -625,10 +667,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             } else {
                 rs = f;
             }
-            const int32_t cw = rs.w / mult * mult, ch = rs.h / mult * mult;
+            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
+            const int32_t cw = rs.w / rm * rm, ch = rs.h / rm * rm;
             if (cw <= 0 || ch <= 0)
                 return error_response(err_bad("image", "a picture must be at least " +
-                                                           std::to_string(mult) + " pixels a side"),
+                                                           std::to_string(rm) + " pixels a side"),
                                       req.peer);
             if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch);
         } else {
@@ -692,9 +735,6 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                         "\": it names a picture this request did not upload");
             return RAD_E_INVAL;
         }
-        std::string text = r.background == "transparent" && !info.tmpl_transparent.empty()
-                               ? replace_all(info.tmpl_transparent, "{prompt}", prompt)
-                               : prompt;
         std::string tmpl = edit && !outfill.w ? info.tmpl_edit : info.tmpl_text;
         if (edit) {
             std::string imgs;
@@ -705,18 +745,46 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             }
             tmpl = replace_all(tmpl, "{images}", imgs);
         }
-        const std::string rendered = replace_all(tmpl, "{prompt}", text);
-        /* Tokenised around the markers, each marker replaced by its picture's token run: the
-         * chat path's tokenize_with_media, with the pictures already processed. */
+        if (r.background == "transparent" && !info.tmpl_transparent.empty())
+            tmpl = replace_all(tmpl, "{prompt}", info.tmpl_transparent);
+        /* Tokenised around the media markers, each marker replaced by its picture's token run.
+         * User prompt spans substituted for {prompt} are recorded in `no_special_spans` so
+         * control tokens inside prompt/negative_prompt are encoded literally while preserving
+         * exact tokenization across template boundaries. */
         auto pm = std::make_shared<mm::PromptMedia>();
+        static constexpr char kPromptSlot[] = "{prompt}";
+        static constexpr size_t kPromptSlotLen = sizeof(kPromptSlot) - 1;
+        const size_t kMarkerLen = std::strlen(RAD_MEDIA_MARKER);
         size_t pos = 0, mi = 0;
         for (;;) {
-            const size_t at = rendered.find(RAD_MEDIA_MARKER, pos);
-            const std::string seg = rendered.substr(pos, at == std::string::npos ? std::string::npos
-                                                                                 : at - pos);
-            if (!seg.empty()) {
-                auto ids = deps_.tok->encode(seg, false, /*parse_special=*/true);
-                out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
+            const size_t at = tmpl.find(RAD_MEDIA_MARKER, pos);
+            const std::string raw = tmpl.substr(pos, at == std::string::npos ? std::string::npos
+                                                                             : at - pos);
+            if (!raw.empty()) {
+                std::string seg;
+                seg.reserve(raw.size() + prompt.size());
+                std::vector<std::pair<size_t, size_t>> spans;
+                size_t p = 0;
+                for (;;) {
+                    const size_t hp = raw.find(kPromptSlot, p);
+                    if (hp == std::string::npos) {
+                        seg.append(raw, p, std::string::npos);
+                        break;
+                    }
+                    seg.append(raw, p, hp - p);
+                    if (!prompt.empty()) {
+                        const size_t s0 = seg.size();
+                        seg.append(prompt);
+                        spans.emplace_back(s0, seg.size());
+                    }
+                    p = hp + kPromptSlotLen;
+                }
+                if (!seg.empty()) {
+                    auto ids = spans.empty()
+                        ? deps_.tok->encode(seg, false, /*parse_special=*/true)
+                        : deps_.tok->encode_no_special_spans(seg, false, spans);
+                    out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
+                }
             }
             if (at == std::string::npos) break;
             if (mi >= items.size()) {
@@ -732,7 +800,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             pl.tok = (int32_t)out->tokens.size();
             out->tokens.insert(out->tokens.end(), pl.item->expand.begin(), pl.item->expand.end());
             pm->items.push_back(std::move(pl));
-            pos = at + std::strlen(RAD_MEDIA_MARKER);
+            pos = at + kMarkerLen;
         }
         if (!pm->items.empty()) {
             pm->layout();
@@ -803,39 +871,60 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (auto no = admit(1, req.peer)) return *no;
     AdmissionGuard admission(this);
 
+    std::shared_ptr<gen::Ticket> ticket = g->ticket;
+
     /* ---- the adapters' slot, held until the request is done */
-    std::string lora_note;
-    if (!loras.empty()) {
-        std::string why;
-        std::unique_lock lock(image_adapter_mutex_);
-        const auto turn = image_adapter_waiters_.insert(image_adapter_waiters_.end(), 0);
-        auto finish_turn = [&](Server*) {
-            if (!lock.owns_lock()) lock.lock();
-            image_adapter_waiters_.erase(turn);
-            image_adapter_turn_.notify_all();
-        };
-        std::unique_ptr<Server, decltype(finish_turn)> waiting(this, finish_turn);
-        int s;
-        for (;;) {
-            if (req.peer_gone()) return client_closed();
-            if (stopping_.load()) return error_response(err_overloaded("server stopping"), req.peer);
-            if (turn == image_adapter_waiters_.begin()) {
+    struct AdapterTurn {
+        Server* s;
+        std::list<int>::iterator at;
+        AdapterTurn(Server* srv, int priority) : s(srv) {
+            std::lock_guard lock(s->image_adapter_mutex_);
+            auto pos = s->image_adapter_waiters_.begin();
+            while (pos != s->image_adapter_waiters_.end() && *pos >= priority) ++pos;
+            at = s->image_adapter_waiters_.insert(pos, priority);
+        }
+        ~AdapterTurn() {
+            std::lock_guard lock(s->image_adapter_mutex_);
+            s->image_adapter_waiters_.erase(at);
+            s->image_adapter_turn_.notify_all();
+        }
+        /* The slot, tried by the head of the line only; RAD_E_FULL after a short wait otherwise. */
+        int take(const std::vector<std::pair<std::string, double>>& loras, gen::Request* g,
+                 std::string* why) {
+            std::unique_lock lock(s->image_adapter_mutex_);
+            if (at == s->image_adapter_waiters_.begin()) {
                 lock.unlock();
-                s = opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &lora_note, &why);
+                std::string note;
+                const int st = s->opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &note, why);
+                if (st != RAD_E_FULL) return st;
                 lock.lock();
-                if (s != RAD_E_FULL) break;
             }
             // Slot retirement happens in the generator, independently of the HTTP response.
-            image_adapter_turn_.wait_for(lock, std::chrono::milliseconds(50));
+            s->image_adapter_turn_.wait_for(lock, std::chrono::milliseconds(50));
+            return RAD_E_FULL;
         }
-        if (s < 0) {
-            return error_response(err_lora_acquire(s, why), req.peer);
-        }
+    };
+    /* A streamed request still in line when its stream would start waits in the stream. */
+    struct Pending {
+        std::unique_ptr<AdapterTurn>    turn;
+        std::unique_ptr<gen::Request>   g;
+    };
+    auto pending = std::make_shared<Pending>();
+    if (!loras.empty()) {
+        auto turn = std::make_unique<AdapterTurn>(this, r.priority);
+        std::string why;
+        int s;
+        do {
+            if (req.peer_gone()) return client_closed();
+            if (stopping_.load()) return error_response(err_overloaded("server stopping"), req.peer);
+            s = turn->take(loras, g.get(), &why);
+        } while (s == RAD_E_FULL && !r.stream);
+        if (s == RAD_E_FULL) *pending = { std::move(turn), std::move(g) };
+        else if (s < 0) return error_response(err_lora_acquire(s, why), req.peer);
     }
 
     /* ---- queued */
-    std::shared_ptr<gen::Ticket> ticket = g->ticket;
-    {
+    if (!pending->g) {
         std::string why;
         const int s = deps_.images->submit(std::move(g), &why);
         if (s < 0) {
@@ -848,7 +937,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     std::string lora_s;
     for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
     RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
-             r.h, r.n, r.steps, (unsigned long long)r.seed, r.has_neg ? " guided" : "",
+             r.h, r.n, r.steps > 0 ? r.steps : (int)info.default_steps,
+             (unsigned long long)r.seed, r.has_neg ? " guided" : "",
              r.has_mask ? " masked" : "", r.stream ? " streamed" : "", lora_s.c_str());
 
     /* ---- one finished picture to a file */
@@ -965,6 +1055,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                   [](const gen::Image& a, const gen::Image& b) { return a.index < b.index; });
         json out;
         out["created"] = created;
+        /* The model that made them, spelled as chat's `model` is: the name the request reached
+         * this server by (a pool's member, §8.5), else the server's own. */
+        const auto named = body.find("model");
+        out["model"] = named != body.end() && named->is_string() && *named != ""
+                           ? named->get<std::string>() : opt_.model_id;
         json data = json::array();
         for (gen::Image& im : done) {
             std::string b64, why;
@@ -996,9 +1091,32 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto finished = std::make_shared<bool>(false);
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
+    auto closed = req.closed;
     res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
-                finished, released](std::string& chunk) mutable -> bool {
+                finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
         if (*finished) return false;
+        if (pending->g) {
+            chunk.clear();
+            if (closed && closed()) {
+                pending->turn.reset();
+                pending->g.reset();
+                *finished = true;
+                if (!*released) { *released = true; release(1); }
+                return false;
+            }
+            std::string why;
+            int s = RAD_E_STATE;
+            if (stopping_.load()) why = "the server is shutting down";
+            else s = pending->turn->take(loras, pending->g.get(), &why);
+            if (s == RAD_E_FULL) return true;
+            pending->turn.reset();
+            if (s >= 0) s = deps_.images->submit(std::move(pending->g), &why);
+            if (s >= 0) return true;
+            *finished = true;
+            if (!*released) { *released = true; release(1); }
+            chunk = sse_error_event("error", s, why, rad_strerror(s));
+            return true;
+        }
         gen::Image im;
         bool to = false;
         if (ticket->next(&im, 100, &to)) {
@@ -1022,7 +1140,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             chunk = sse_typed_event(ev);
             return true;
         }
-        if (to) { chunk.clear(); return !stopping_.load(); }
+        if (to) {
+            chunk.clear();
+            if (!stopping_.load()) return true;
+            ticket->cancel.store(true);
+            *finished = true;
+            if (!*released) { *released = true; release(1); }
+            chunk = sse_error_event("error", RAD_E_STATE, "the server is shutting down");
+            return true;
+        }
         *finished = true;
         if (!*released) { *released = true; release(1); }
         if (ticket->status() < 0) {
@@ -1033,7 +1159,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         chunk.clear();
         return false;
     };
-    res.on_close = [this, ticket, released, finished](bool ok) {
+    res.on_close = [this, ticket, released, finished, pending](bool ok) {
+        pending->turn.reset();
         if (!ok || !*finished) ticket->cancel.store(true);
         if (!*released) { *released = true; release(1); }
     };

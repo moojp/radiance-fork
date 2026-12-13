@@ -407,7 +407,22 @@ static inline long long gen_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        if (t->rank == 2) return t->stride[0];
+        /* For rank >= 3, rows are folded over dims [0 .. rank-2]; outer strides must be uniform
+         * with respect to the row pitch stride[rank-2]. */
+        long long pitch = t->stride[t->rank - 2];
+        if (t->shape[t->rank - 2] == 1) {
+            /* Find the innermost non-unit outer dim for the row stride. */
+            for (int i = (int)t->rank - 3; i >= 0; --i) {
+                if (t->shape[i] != 1) { pitch = t->stride[i]; break; }
+            }
+        }
+        long long acc = pitch;
+        for (int i = (int)t->rank - 2; i >= 0; --i) {
+            if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+            acc *= t->shape[i];
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -420,10 +435,6 @@ inline int gen_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
                     uint32_t shared_bytes, const A&... args) {
     static_assert(sizeof...(P) == sizeof...(A),
                   "a kernel argument list must match the kernel's parameter list");
-#ifdef R4D_EMU_HOST
-    (void)stream;
-    return emu_emit("gen_emit", kernel, grid, block, (size_t)shared_bytes, static_cast<P>(args)...);
-#else
     const void* func = (const void*)kernel;
     std::tuple<P...> vals(static_cast<P>(args)...);
     void* params[sizeof...(P) + 1];
@@ -434,7 +445,6 @@ inline int gen_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     params[sizeof...(P)] = nullptr;
     return hipLaunchKernel(func, grid, block, params, shared_bytes,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-#endif
 }
 
 #define GEN_KNAME(...) __VA_ARGS__

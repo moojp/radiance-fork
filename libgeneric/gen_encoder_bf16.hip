@@ -337,10 +337,16 @@ __global__ __launch_bounds__(kQkThreads) void qk_norm_rope_any_kernel(
 template <bool COLS>
 __global__ __launch_bounds__(kThreads) void pool_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t k, float mult,
-    uint32_t x_ld, uint32_t y_ld, uint32_t M) {
-    const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+    uint32_t x_ld, uint32_t y_ld, uint32_t M, uint32_t nblk_c, uint32_t grid_r) {
+    /* 1D flattened grid (nblk_c * grid_r): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM
+     * omits the 16-bit mask when blockIdx.z is unused and upper bits from trap/CWSR state can leak
+     * into `r`). */
+    const uint32_t bid = blockIdx.x;
+    const uint32_t r0  = bid / nblk_c;
+    const uint32_t bx  = bid - r0 * nblk_c;
+    const uint32_t i   = bx * kThreads + threadIdx.x;
     if (i >= (COLS ? n / k : n)) return;
-    for (uint32_t r = blockIdx.y; r < M; r += gridDim.y) {
+    for (uint32_t r = r0; r < M; r += grid_r) {
         float acc = 0.0f;
         for (uint32_t j = 0; j < k; ++j) {
             const size_t idx = COLS ? (size_t)r * x_ld + (size_t)i * k + j
@@ -437,6 +443,7 @@ __global__ __launch_bounds__(kThreads) void clamp_kernel(
 
 struct ConvGeom {
     int W, cin, cout, kh, kw, st, pad, cdiv, vst, Wo, S;
+    int sw;     /* the width's stride: `stride_w`, else `stride` */
     int tl;     /* the weight is [cout, cin, kw, kh]: time last */
     int gelu;   /* the epilogue's activation */
 };
@@ -498,7 +505,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_kernel(
             if (valid && valid[(size_t)tg * g.vst] == 0) continue;
             const uint16_t* xr = x + (size_t)tg * x_ld;
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xr + (size_t)wi * g.cin;
                 const uint16_t* wv = w + conv_w(g, co, 0, i, j);
@@ -523,7 +530,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_unfold_kernel(
         int ci, i, j;
         if (g.tl) { i = k % g.kh; j = (k / g.kh) % g.kw; ci = k / (g.kh * g.kw); }
         else      { j = k % g.kw; i = (k / g.kw) % g.kh; ci = k / (g.kh * g.kw); }
-        const int ti = to * g.st - g.pad + i, wi = wo * g.st - g.pad + j;
+        const int ti = to * g.st - g.pad + i, wi = wo * g.sw - g.pad + j;
         uint16_t v = 0;
         if (ti >= 0 && ti < T && wi >= 0 && wi < g.W) {
             const int tg = t0 + ti;
@@ -572,7 +579,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
             const int wo = e / g.cout, co = e % g.cout;
             float a = acc[q];
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xs + wi * g.cin;
                 const uint16_t* wv = ws + (size_t)j * g.cin * g.cout + co;
@@ -844,13 +851,22 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
     return hip_rc();
 }
 
+static inline uint32_t flat_grid_rows(uint32_t nblk_c, int rows) {
+    const uint32_t r = grid_rows(rows);
+    const uint32_t cap = 0x7fffffffu / nblk_c;
+    return r < cap ? r : cap;
+}
+
 extern "C" int gen_pool_rows_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
                                   int y_ld, long stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0) return -2;
-    hipLaunchKernelGGL(pool_kernel<false>, row_grid(n, rows), dim3(kThreads), 0,
+    const uint32_t nblk_c = ((uint32_t)n + kThreads - 1) / kThreads;
+    const uint32_t grid_r = flat_grid_rows(nblk_c, rows);
+    hipLaunchKernelGGL(pool_kernel<false>, dim3(nblk_c * grid_r), dim3(kThreads), 0,
                        (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)y, (uint32_t)n,
-                       (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows);
+                       (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows,
+                       nblk_c, grid_r);
     return hip_rc();
 }
 
@@ -858,9 +874,12 @@ extern "C" int gen_pool_cols_bf16(long x, long y, int rows, int n, int k, float 
                                   int y_ld, long stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0 || n % k) return -2;
-    hipLaunchKernelGGL(pool_kernel<true>, row_grid(n / k, rows), dim3(kThreads), 0,
+    const uint32_t nblk_c = ((uint32_t)(n / k) + kThreads - 1) / kThreads;
+    const uint32_t grid_r = flat_grid_rows(nblk_c, rows);
+    hipLaunchKernelGGL(pool_kernel<true>, dim3(nblk_c * grid_r), dim3(kThreads), 0,
                        (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)y, (uint32_t)n,
-                       (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows);
+                       (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)rows,
+                       nblk_c, grid_r);
     return hip_rc();
 }
 
@@ -1029,6 +1048,7 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
     g->kh   = (int)gen_geti_or(a, "kh", 0);
     g->kw   = (int)gen_geti_or(a, "kw", 0);
     g->st   = (int)gen_geti_or(a, "stride", 1);
+    g->sw   = (int)gen_geti_or(a, "stride_w", g->st);
     g->pad  = (int)gen_geti_or(a, "pad", 0);
     g->cdiv = (int)gen_geti_or(a, "cu_div", 1);
     g->vst  = (int)gen_geti_or(a, "valid_stride", 1);
@@ -1040,9 +1060,9 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
         if (!g->gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     }
     if (g->W <= 0 || g->cin <= 0 || g->cout <= 0 || g->kh <= 0 || g->kw <= 0 || g->st <= 0 ||
-        g->pad < 0 || g->cdiv <= 0 || g->vst <= 0)
+        g->sw <= 0 || g->pad < 0 || g->cdiv <= 0 || g->vst <= 0)
         return RAD_E_SHAPE;
-    g->Wo = (g->W + 2 * g->pad - g->kw) / g->st + 1;
+    g->Wo = (g->W + 2 * g->pad - g->kw) / g->sw + 1;
     g->S  = (int)(gen_numel(cu) - 1);
     return g->Wo > 0 ? RAD_OK : RAD_E_SHAPE;
 }
@@ -1177,6 +1197,10 @@ extern "C" int gen_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
     else if (mode && !std::strcmp(mode, "imrope")) md = 4;
     else if (mode && !std::strcmp(mode, "axial")) md = 5;
     else if (mode && std::strcmp(mode, "neox")) return GEN_NO(RAD_E_UNSUPPORTED);
+    /* imrope over one position a row ([M], or [1, M]): its three components are that position,
+     * so it is neox on imrope's one ladder, as libref reduces it (a text-only pass through
+     * Qwen3-VL: Krea 2's, Qwen-Image's and FLUX.3's text encoders). */
+    if (md == 4 && pos && (pos->rank < 2 || pos->shape[0] == 1)) md = 0;
     /* Any head_dim in the section modes (qk_norm_rope_any_kernel); the others need multiples of 32. */
     if (rot > 0 && md < 2 && hd % 32) return GEN_NO(RAD_E_SHAPE);
     QkBlocks blk{};

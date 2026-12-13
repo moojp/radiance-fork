@@ -1146,11 +1146,7 @@ template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
     if (CH::on) r4d_chain_wait();
-#ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
-    uint8_t* const gg_smem = (uint8_t*)emu_dyn_lds();
-#else
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
-#endif
     __shared__ int s_nlive;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     gg_load_table<T>(gg_smem);
@@ -3827,8 +3823,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     const long long tb = gg_r16(gg_tab_bytes(ty));
     const long long tokens = a_sorted ? (T + top_k - 1) / top_k : AR;
     const long long L = ne < T ? ne : T;       /* experts that can have rows */
-    /* The row's `chain` parameter (RadKernelChainFn): the decode band's kernels in their chained forms. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(tokens);
+    /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
+     * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or

@@ -14,10 +14,10 @@ build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
 
 The [IQR-V4 recipe](../data/recipes/qwen4-35b-a3b-iqr-v4.recipe) uses four-bit trellis codes for routed gate/up projections and the W4NL codebook for their down projections. The MTP layer is block 40. The HC up projection uses 64-column groups, and the PLE table uses the scalar from Qwen’s [35B FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/7e689cc8aa1658cac9c3186dacd502852f312385).
 
-Collect BF16-domain Grams from the same checkpoint. The [calibration script](../scripts/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
+Collect BF16-domain Grams from the same checkpoint. The [calibration script](../scripts/experiments/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
 
 ```sh
-python scripts/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
+python scripts/experiments/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
     --sequences 32 --length 256 --batch-size 2 --threads 16
 ```
 
@@ -64,6 +64,32 @@ build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
 ```
 
 A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).
+
+## Self-calibrated IQ5R & IQ6R with a BF16 PLE table
+
+[IQ5R](../data/recipes/qwen4-35b-a3b-iq5r-df2.recipe) and [IQ6R](../data/recipes/qwen4-35b-a3b-iq6r-df2.recipe)
+quantise the routed experts as 5- or 6-bit trellis codes (GPTQ with one Gram a down-projection expert).
+They keep the PLE n-gram table, router and hyper-connections in BF16, and bundle the DFlash2 drafter.
+The Grams were recorded on the BF16 model over its own replies to public prompts, and are published at
+[gostar77/qwen4-35b-a3b-hessians](https://huggingface.co/gostar77/qwen4-35b-a3b-hessians). IQ6R also
+keeps 38 high-energy experts in BF16. Built containers:
+[gostar77/qwen4-35b-a3b-iq5r-df2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq5r-df2) (63.31 GiB) and
+[gostar77/qwen4-35b-a3b-iq6r-df2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq6r-df2) (67.19 GiB).
+
+The measurements below are KL against the BF16 container on 223 held-out documents (651,762
+positions, radiance 2.6.0). "Stable" positions are those the int8-KV control moves by less than 0.01.
+
+| Candidate | Mean KL | Median KL | Top-1 | Stable-position mean KL |
+|---|---:|---:|---:|---:|
+| IQ6R | 0.1566 | 0.00403 | 91.15 % | 0.01386 |
+| IQ5R | 0.1648 | 0.00470 | 90.75 % | 0.01495 |
+| IQ8R (data-free) | 0.1689 | 0.00448 | 90.77 % | 0.01443 |
+| BF16 weights, int8 KV | 0.1366 | 0.00309 | 91.95 % | 0.00146 |
+
+Over long sequences the model amplifies any perturbation. BF16 weights with only the KV cache in int8
+already reach a mean KL of 0.137, so compare quants by median, tail, top-1 or stable-position KL
+rather than mean KL alone. Measured per band of four layers, expert sensitivity differs by less than
+4×, so uniform widths beat whole-bit mixed allocations at the same size.
 
 ## Calibrated community builds
 

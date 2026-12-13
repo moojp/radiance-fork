@@ -109,7 +109,7 @@
  * or plain bf16, per tensor, mixed in one graph (trunk_form): the quantiser
  * prices widths per projection, so the form is learned at the probe before the activations are
  * declared. Each rotated tensor is one stored weight declared as the form's views
- * (LinearFP8's i8a8h branch, arch/common/rad_fp8.h): the codes (and the auxiliary plane, one
+ * (LinearFP8's i8a8h branch, arch/common/rad_linear.h): the codes (and the auxiliary plane, one
  * view) at the weight's extents, and the scale beside them -- the bf16 plane at [N][K / group],
  * the two levels as one view at the weight's extents the kernel's layout combines, or the row
  * factors as "scale,scale.col" -- served by `gemm_nt_q` at i8a8h reading the input's rotated
@@ -464,7 +464,7 @@ static rad_op decl_full_rope(RadBuilder* b, const Kind& k, int64_t rows, int64_t
 
 /* ============================================================== the drafter */
 
-/* z-lab's DFlash drafter (arch/common/rad_gemma4_dflash.h), past the trunk's layers, reading the
+/* z-lab's DFlash drafter (arch/common/rad_block_dflash1.h), past the trunk's layers, reading the
  * taps the trunk copies into `dflash_src` and the trunk's tied table. */
 static int declare_dflash(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                           Model& m, int base_layer) {
@@ -566,7 +566,7 @@ static int layer_expert_format(RadBuilder* b, Names& nm, int64_t l, int64_t base
 }
 
 /* The stored form of one trunk linear (IQR TRUNK, the file header): 0 is plain bf16 (today's
- * gemm_nt), else the W8hForm code (arch/common/rad_fp8.h) of a weight served by gemm_nt_q at
+ * gemm_nt), else the W8hForm code (arch/common/rad_linear.h) of a weight served by gemm_nt_q at
  * i8a8h over the input's rotated int8 codes -- the IQ8R grid (I8: i8 codes rotated by the
  * 128-wide Hadamard with a bf16 scale a [1 x 128], or the two-level form at twice the scale
  * group), its narrower widths (Signed i2 .. i7, Zero, the codebook Table and the vector Grid),
@@ -983,6 +983,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t qs = m.ks.q(), kvs = m.ks.kv_dim(), qf = m.kf.q(), kvf = m.kf.kv_dim();
     m.b_x    = decl_b(b, nm.f("x"),     RAD_BF16, {T, E});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_h    = decl_b(b, nm.f("h"),     RAD_BF16, {T, E});
     m.b_o    = decl_b(b, nm.f("o"),     RAD_BF16, {T, E});
     m.b_qkv  = decl_b(b, nm.f("qkv_s"), RAD_BF16, {T, qs + 2 * kvs});
@@ -1030,7 +1031,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         m.b_sorted = decl_b(b, nm.f("moe_sorted"), RAD_I32,  {P * K});
         m.b_eoff   = decl_b(b, nm.f("moe_eoff"),   RAD_I32,  {m.n_local + 1});
-        m.b_ecnt   = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,  {m.n_local});
+        m.b_ecnt   = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,  {m.n_local}, RAD_BUF_PERSIST);
         m.b_egu    = decl_b(b, nm.f("moe_egu"),    RAD_BF16, {P * K, 2 * m.n_ffe});
         m.b_eact   = decl_b(b, nm.f("moe_eact"),   RAD_BF16, {P * K, m.n_ffe});
         if (m.n_dn_q > 0) {
@@ -1109,7 +1110,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                   {in}, {out});
     };
     /* A trunk GEMM over the rotated int8 pair (IQR TRUNK): gemm_nt_q at i8a8h, the pattern in
-     * LinearFP8's i8a8h branch (arch/common/rad_fp8.h) -- the weight's two views, and the codes
+     * LinearFP8's i8a8h branch (arch/common/rad_linear.h) -- the weight's two views, and the codes
      * plus one f32 scale a (row, g8) the producer wrote beside the bf16 plane; w_rb on a trellis
      * of several rows a scale (tcq_rb). */
     auto gemm_h8 = [&](int64_t rows, int64_t N, int64_t K, int64_t g8, int64_t w_rb,
@@ -1228,7 +1229,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const RadWeightGroup gl = grp_layer(li);
         auto src = [&](const char* s) { return nm.ckpt("%s.layers.%lld.%s", L, ll, s); };
         /* The trunk linear's weight handles (IQR TRUNK): plain bf16 as today, or the rotated
-         * weight's views of one stored weight (LinearFP8's i8a8h branch, arch/common/rad_fp8.h) --
+         * weight's views of one stored weight (LinearFP8's i8a8h branch, arch/common/rad_linear.h) --
          * the codes (and the form's auxiliary plane, one view) at the weight's extents, and the
          * scale beside them: a bf16 plane at [N][K / group], the two levels as one view at the
          * weight's extents the kernel's layout combines, or the row factor's "scale,scale.col" --
@@ -1761,7 +1762,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                {m.b_x}, {m.b_x});
         }
         RAD_ARCH_TRY(y.proj.declare(b, nm.f("blk.%lld.proj", ll), g, l, ctx->cvec, m.b_proj_on,
-                                    m.b_x, 1));
+                                    m.b_x, 1, 0, row_gates));
         n_joins += (y.op_join_a || y.op_join_r ? 1 : 0) + (y.op_join_f ? 1 : 0);
         n_route += y.op_join_r ? 1 : 0;
 
@@ -2578,14 +2579,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     (void)dflash_probe(meta, out);
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     return RAD_OK;
 }
 
 /* ============================================================== the reply format
  * Gemma 4's thought channel and calls written as a name and one object in Gemma's JSON dialect,
- * shared with gemma4_bf16 (arch/rad_gemma4_chat.h). The container's template lives in the vocab
+ * shared with gemma4_bf16 (arch/common/rad_gemma4_chat.h). The container's template lives in the vocab
  * section, not the metadata, so it is not visible here; this answers for every Gemma 4 container. */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_format(); }
 

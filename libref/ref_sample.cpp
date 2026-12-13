@@ -93,11 +93,17 @@ static inline float cand_max(const RadTensor* ci, const RadTensor* cv, int64_t i
     return mx;
 }
 
+static inline float cand_exp(float v, float mx) {
+    if (std::isnan(v) || !(v > -INFINITY)) return 0.0f;
+    if (std::isinf(mx)) return v == mx ? 1.0f : 0.0f;
+    return ref_exp(v - mx);
+}
+
 static inline float cand_softmax_inv(const RadTensor* ci, const RadTensor* cv, int64_t ib,
                                      int64_t is, int64_t vb, int64_t vs, int64_t n_cand, float mx) {
     float sum = 0.0f;
     for (int64_t i = 0; i < n_cand; ++i)
-        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) sum += ref_exp(ldt(cv, vb + i * vs) - mx);
+        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) sum += cand_exp(ldt(cv, vb + i * vs), mx);
     return sum > 0.0f ? 1.0f / sum : 0.0f;
 }
 
@@ -139,7 +145,10 @@ static inline bool hist_window(const RadSampleParams& sp, int32_t last_n, int64_
 int ref_sample_penalties(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* hist = &a->t[2];
 
     REF_PAR_FOR(M * (n_vocab + hmax))
@@ -211,7 +220,10 @@ static inline float dry_penalty(float multiplier, float base, int64_t e) {
 int ref_sample_dry(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor *hist = &a->t[2], *brk = t_in(a, 3);
     /* The breaker plane matches the history position for position. */
     if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
@@ -294,7 +306,10 @@ int ref_sample_dry(const RadArgs* a, RadStream) {
 int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 4, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     /* One {n, window} pair a row. At least M pairs, so a plane shared by sparser row sets is not
@@ -431,7 +446,10 @@ enum Narrow { NR_TOPP, NR_MINP, NR_TYPICAL, NR_XTC };
 static int narrow(const RadArgs* a, Narrow which) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 3, 0, 1, 2, nullptr, &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
@@ -460,7 +478,7 @@ static int narrow(const RadArgs* a, Narrow which) {
                 if (!live(i)) continue;
                 const float v = ldt(cv, vb + i * vs);
                 if (v == mx) continue;                       /* the max always survives */
-                if (ref_exp(v - mx) < p) drop(i);
+                if (cand_exp(v, mx) < p) drop(i);
             }
             continue;
         }
@@ -478,7 +496,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
                 if (done) { drop(i); continue; }
-                cum += ref_exp(ldt(cv, vb + i * vs) - mx) * inv;
+                cum += cand_exp(ldt(cv, vb + i * vs), mx) * inv;
                 if (cum >= p) done = true;
             }
             continue;
@@ -497,7 +515,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             float H = 0.0f;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
-                q[(size_t)i] = ref_exp(ldt(cv, vb + i * vs) - mx) * inv;
+                q[(size_t)i] = cand_exp(ldt(cv, vb + i * vs), mx) * inv;
                 if (q[(size_t)i] > 0.0f) H -= q[(size_t)i] * ref_log(q[(size_t)i]);
             }
             for (int64_t i = 0; i < n_cand; ++i)
@@ -531,7 +549,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             int64_t last_above = -1, n_above = 0;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
-                if (ref_exp(ldt(cv, vb + i * vs) - mx) * inv >= sp.xtc_threshold) {
+                if (cand_exp(ldt(cv, vb + i * vs), mx) * inv >= sp.xtc_threshold) {
                     last_above = i;
                     ++n_above;
                 }
@@ -540,7 +558,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             if (n_above < 2) continue;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i) || i == last_above) continue;
-                if (ref_exp(ldt(cv, vb + i * vs) - mx) * inv >= sp.xtc_threshold) drop(i);
+                if (cand_exp(ldt(cv, vb + i * vs), mx) * inv >= sp.xtc_threshold) drop(i);
             }
         }
     }
@@ -585,11 +603,51 @@ int ref_sample_mask(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_logit_bias */
+int ref_sample_logit_bias(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor* lg = &a->t[0];
+    const RadTensor* cols = &a->t[1];
+    const RadTensor* boosts = &a->t[2];
+    if ((lg->dtype != RAD_F32 && lg->dtype != RAD_BF16 && lg->dtype != RAD_F16) ||
+        cols->dtype != RAD_I32 || boosts->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t n_vocab = p_int(a, "n_vocab", 0);
+    if (n_vocab <= 0) return RAD_E_SHAPE;
+    int64_t M = 0;
+    if (lg->rank == 2) {
+        if (lg->shape[1] != n_vocab) return RAD_E_SHAPE;
+        M = lg->shape[0];
+    } else if (lg->rank == 1) {
+        if (lg->shape[0] % n_vocab != 0) return RAD_E_SHAPE;
+        M = lg->shape[0] / n_vocab;
+    } else {
+        return RAD_E_SHAPE;
+    }
+    if (M <= 0 || numel(cols) < M || numel(boosts) < M) return RAD_E_SHAPE;
+
+    const int32_t* cp = static_cast<const int32_t*>(cols->data);
+    const float* bp = static_cast<const float*>(boosts->data);
+    const int64_t ls = laststride(lg);
+    for (int64_t m = 0; m < M; ++m) {
+        const int32_t c = cp[m];
+        const float b = bp[m];
+        if (c < 0 || c >= n_vocab || !std::isfinite(b) || b <= 0.0f) continue;
+        const int64_t idx = rowoff(lg, m, n_vocab) + (int64_t)c * ls;
+        const double v = ldt(lg, idx);
+        if (std::isfinite(v)) stt(lg, idx, v + (double)b);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_pick */
 int ref_sample_pick(const RadArgs* a, RadStream) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 4, 0, 1, 2, &a->t[3], &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* tok = &a->t[3];
 
     REF_PAR_FOR(M * n_cand * 4)
@@ -615,8 +673,10 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
             const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
             if (id < 0) continue;
             const float v = ldt(cv, vb + i * vs);
-            if (v > -INFINITY) last = id;
-            cum += ref_exp(v - mx) * inv;
+            const float e = cand_exp(v, mx);
+            if (!(e >= 0.0f)) continue;
+            if (v > -INFINITY && (!std::isinf(mx) || e > 0.0f)) last = id;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
         st_int(tok->dtype, tok->data, offlin(tok, m), chosen >= 0 ? chosen : last);
@@ -640,6 +700,7 @@ int ref_sample_argmax(const RadArgs* a, RadStream) {
         int64_t bi = -1;
         for (int64_t i = 0; i < n_vocab; ++i) {
             const float v = ldt(lg, lb + i * ls);
+            if (std::isnan(v)) continue;
             if (bi < 0 || v > best) { best = v; bi = i; }
         }
         st_int(tok->dtype, tok->data, offlin(tok, m), bi);
@@ -707,7 +768,10 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
 int ref_sample_merge_topk(const RadArgs* a, RadStream) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 4, 2, 3, 1, nullptr, &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* gt = &a->t[0];
     /* Each entry packs a u32 id and an f32 logit in a u32 buffer, so the logit is read by bit
      * pattern (`ldt` would convert 0x40800000 to 1.08e9, not 4.0). */

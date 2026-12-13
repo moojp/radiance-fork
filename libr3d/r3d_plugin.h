@@ -129,6 +129,8 @@ extern "C" {
 
 /* --- r3d_model_bf16.hip --- */
 int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
+/* --- r3d_qk_norm_rope.hip --- */
+int r3d_rad_qk_norm_rope  (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense(const RadArgs* a, RadStream s);
@@ -140,7 +142,7 @@ int halo_rad_lora_shrink_wmma(const RadArgs* a, RadStream s);
 int64_t halo_rad_lora_shrink_wmma_scratch(const RadArgs* a);
 int halo_rad_lora_expand_tiled(const RadArgs* a, RadStream s);
 int halo_rad_lora_expand_mm(const RadArgs* a, RadStream s);
-extern "C" int r3dh_rad_attn_vit(const RadArgs* a, RadStream s);   /* r3dh_attn_vit_h72.hip */
+extern "C" int halo_rad_attn_vit(const RadArgs* a, RadStream s);   /* ../libhalo/halo_attn_vit_h72_bf16.hip */
 
 /* --- r3d_quant_fp8.hip --- */
 int r3d_rad_quant_act_fp8   (const RadArgs* a, RadStream s);
@@ -156,6 +158,7 @@ int r3d_rad_gemm_nt_f16_m16  (const RadArgs* a, RadStream s);
  * codes are read in the container's order; the layout and relayout hooks present the
  * (scale, zero) pair as the rad.planes joined operand, the rule's own form. --- */
 int r3d_rad_gemm_nt_q_w4a16_m64 (const RadArgs* a, RadStream s);
+int64_t r3d_scratch_gemm_nt_q_wa16_m64(const RadArgs* a);
 int r3d_layout_gemm_nt_q_w4a16 (const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                 const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int r3d_relayout_gemm_nt_q_w4a16(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -174,11 +177,11 @@ int r3d_rad_gemm_nt_q_fp8    (const RadArgs* a, RadStream s);
 
 /* --- r3dh_gdn_kkt_solve.hip (libhalo's): the gated-delta-net chunk preamble, the gram and the
  * blocked inverse of I + the strictly lower decayed gram, one 64-chunk a workgroup. --- */
-extern "C" int r3dh_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
 
 /* --- r3dh_gdn_chunk_scan.hip (libhalo's): the gated-delta-net chunked scan, the chunk's output
  * and its closing state, the recurrent state in wave-matrix accumulators. --- */
-extern "C" int r3dh_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
 
 /* --- r3d_gdn_gated_rmsnorm_h128.hip: the gated RMS norm a gated-delta-net layer applies to its
  * own output, one wave per (token, head) row. */
@@ -192,9 +195,9 @@ extern "C" int r3dh_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s);
 
-/* --- r3dh_gemm_nt_bias.hip (libhalo's): the bf16 tiled WMMA GEMM with the bias, activation and
+/* --- ../libhalo/halo_gemm_nt_bias.hip: the bf16 tiled WMMA GEMM with the bias, activation and
  * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
-extern "C" int r3dh_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
 
 /* --- r3dh_rope_axial.hip (libhalo's): rope at mode axial over [C, M] component-major positions. */
 extern "C" int r3dh_rad_rope_axial(const RadArgs* a, RadStream s);
@@ -239,12 +242,12 @@ int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
 /* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip, r3dh_moe_w4_layout.cpp: libhalo's moe_gemm_w4a8i8, renamed. */
 int r3dh_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);
-int r3dh_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const RadTensor* pl, int n, RadLayout* out);
-int r3dh_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                              const int* sel, const RadTensor* pl, int n, void* dst,
                              int64_t dst_bytes);
-int r3dh_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                const int* sel, const void* src, int64_t src_bytes,
                                const RadTensor* pl, int n);
 
@@ -273,6 +276,8 @@ int r3d_rad_moe_gemm_q_mod4(const RadArgs* a, RadStream s);
 /* --- qk_norm_rope_gate{,_kv_store_{bf16,i8}} live in libgeneric/gen_qk_norm_rope_gate.hip. */
 /* --- r3d_prefetch.hip: read a weight's leading bytes into the on-die cache (writes nothing). */
 int r3d_rad_prefetch(const RadArgs* a, RadStream s);
+int r3d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
+                       const RadTensor*, int, RadLayout*);
 
 /* --- r3d_kv_len_trim.hip: per-sequence context lengths less `trim`. */
 
@@ -319,8 +324,36 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 /* --- r3d_gate_had_quant_i8g.hip: act(gate) * x, a 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 
+/* --- r3dh_hc_bf16.hip (libhalo's kernel, r3dh_ renamed): the gated residual's enter, write and
+ * control-vector projection. */
+int r3d_rad_hc_enter(const RadArgs* a, RadStream s);
+int r3d_rad_hc_write(const RadArgs* a, RadStream s);
+int r3d_rad_hc_project(const RadArgs* a, RadStream s);
+/* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
+int halo_rad_qsa_score(const RadArgs* a, RadStream s);
+
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_enter        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_write        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_project      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qsa_score       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_write_read   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* hc_read and mtp_enter, ported from libhalo (r3dh_hc_read.hip, r3dh_mtp_enter.hip), and their
+ * E4M3 weight hooks (r3dh_hc_layout.cpp). */
+int     r3d_rad_hc_read            (const RadArgs* a, RadStream s);
+int     r3d_rad_hc_write_read      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_hc_read_scratch    (const RadArgs* a);
+int     halo_rad_mtp_enter          (const RadArgs* a, RadStream s);
+int64_t halo_rad_mtp_enter_scratch  (const RadArgs* a);
+int halo_rad_layout_hc_e4m3   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int halo_rad_relayout_hc_e4m3 (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int halo_rad_unrelayout_hc_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int halo_rad_layout_mtp_e4m3  (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int halo_rad_relayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int halo_rad_unrelayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int r3d_shape_layernorm       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_add             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -368,6 +401,7 @@ int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdD
 extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8     (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_ghq_i8 (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_ghq_bf16(const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_tree   (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8_tree(const RadParam*, int, int, RadOpdDesc*);
@@ -390,6 +424,61 @@ int r3d_rad_gemm_nt_q_gated  (const RadArgs* a, RadStream s);
 /* --- r3d_attn_decode_h256.hip: the paged split-KV decode at head_dim 256 over the int8 cache. */
 int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
+/* The rotated int4 / int6 caches (kv-cache-dtype i4r, i6r): h256 gqa6 decode at 4-token pages
+ * (r3d_attn_decode_h256.hip) and their store (r3d_kv_store_i4r.hip). */
+int     r3d_rad_attn_decode_h256_gqa6_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_i6r_scratch(const RadArgs* a);
+int     r3d_rad_kv_store_i4r                     (const RadArgs* a, RadStream s);
+int     r3d_rad_qk_norm_rope_gate_kv_store_i4r   (const RadArgs* a, RadStream s);   /* both widths */
+int     r3d_rad_kv_store_streamed_i4r            (const RadArgs* a, RadStream s);   /* both widths */
+int     r3d_rad_qk_norm_rope_gate_kv_store_streamed_i4r(const RadArgs* a, RadStream s);   /* both widths */
+int     r3d_rad_attn_decode_ghq_h256_gqa6_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa6_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa6_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa4_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa4_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_i6r_scratch(const RadArgs* a);
+/* gqa 12 (Flash-Next) over the rotated caches */
+int     r3d_rad_attn_decode_h256_gqa12_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa12_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_i6r_scratch(const RadArgs* a);
 
 /* ...over a tree verify (attn_paged_tree): the ninth operand is spec_parent, causal only. */
 int     r3d_rad_attn_tree_decode_h256_i8        (const RadArgs* a, RadStream s);
@@ -404,6 +493,17 @@ int     r3d_rad_attn_prefill_h256_i8             (const RadArgs* a, RadStream s)
 int64_t r3d_rad_attn_prefill_h256_i8_scratch     (const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa8_i8_scratch(const RadArgs* a);
+
+/* --- 12 queries per KV head over a 4-token page (Qwen3.8 Flash Next), the gqa 8 bodies at that
+     ratio: decode q_len <= 5, prefill causal any q_len. */
+int     r3d_rad_attn_decode_h256_gqa12_i8         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_i8_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa12_bf16       (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_bf16_scratch(const RadArgs* a);
 
 /* --- the bf16-cache forms of the gqa 6 decode and prefill rows (r3d_attn_decode_h256.hip, r3d_attn_prefill_h256.hip). */
 int     r3d_rad_attn_decode_h256_bf16         (const RadArgs* a, RadStream s);
@@ -448,6 +548,23 @@ int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream
 int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch(const RadArgs* a);
+/* gqa 8 over a 4-token page (Qwen4-35B-A3B) */
+int     r3d_rad_attn_decode_h256_gqa8_bs4_i8         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_bs4_bf16       (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token

@@ -30,6 +30,7 @@
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/derive.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
@@ -63,7 +64,8 @@ void sweep_buffers_trim();
 
 class Kld;
 class StallWatch;
-namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
+namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
+                class RestorationDriver; struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -76,6 +78,15 @@ struct VramFacts;   /* mem/vram_budget.h */
 struct WeightFootprint;   /* place/planner.h */
 
 struct EngineMemoryTestAccess;
+
+/* How far start() has come: preparing until the weights are read, reading them, then starting
+ * (the cache, the contexts, the vocabulary) until it serves. `total` is what the read takes from
+ * the container, or hands its workers from a checkpoint, and is 0 until that is known. */
+struct LoadProgress {
+    enum Phase { kPreparing = 0, kReading, kStarting };
+    std::atomic<int>     phase{ kPreparing };
+    std::atomic<int64_t> read{ 0 }, total{ 0 };
+};
 
 class Engine {
 public:
@@ -100,13 +111,21 @@ public:
      * serve(). */
     void set_front(server::Front* front, std::vector<std::string> aliases) {
         front_ = front;
+        set_front_aliases(std::move(aliases));
+    }
+    void set_front_aliases(std::vector<std::string> aliases) {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
         front_aliases_ = std::move(aliases);
     }
     /* Ends serve() behind a front: the model stops taking requests, its in-flight responses are
      * waited for, and serve() returns. Safe from any thread. */
     void request_stop(int64_t drain_ms = 600000) {
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
-        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
     }
     /* The fleet that grants this engine its part of the cards (fleet/broker.h); null splits the
      * cards as a process of one model does. Set before start(). */
@@ -168,7 +187,7 @@ public:
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
-    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_cap_ : 0; }
+    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_pinned_ : 0; }
     /* Runs `fn` on the step loop between steps, with nothing of the engine's in flight on any rank
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
@@ -194,6 +213,7 @@ public:
     int64_t expert_flex_wanted() const { return xflex_want_.load(std::memory_order_acquire); }
     /* True once serve() has attached to its front (or listens): the model takes requests. */
     bool serving() const { return serving_.load(std::memory_order_acquire); }
+    const LoadProgress& load_progress() const { return load_progress_; }
 
     /* --debug-graph and friends: print everything declare and plan learned, without serving. A
      * first-class mode rather than a verbose-flag side effect, so what runs is always visible. */
@@ -337,6 +357,7 @@ private:
     struct ExportEvents {
         std::vector<RadEvent> ev;
         std::vector<int>      dev;
+        bool                  incomplete = false;
         ~ExportEvents();
     };
     /* Prefill-only requests (or intermediate streaming chunks) queued for copy out, oldest first;
@@ -402,7 +423,7 @@ private:
     };
     std::unordered_map<int32_t, P2PSnapPending> p2p_snap_pending_;
     void poll_p2p_snaps_locked();
-    void fence_p2p_snap_locked(int32_t ck_slot);
+    int  fence_p2p_snap_locked(int32_t ck_slot);
     void drain_p2p_snaps();
     bool import_warned_ = false;
     bool import_room_warned_ = false;
@@ -427,6 +448,7 @@ private:
     /* rad_mono_ns at the top of start(), so serve() can report how long bringup took. The same
      * span the startup watch covers (main.cpp creates it here and ends it at the listen). */
     uint64_t              startup_begin_ns_ = 0;
+    LoadProgress          load_progress_;
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;
@@ -462,6 +484,9 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
+     * they are kept as long as the engine. */
+    std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
@@ -512,7 +537,7 @@ public:
      * a structural rank bound above capacity fail; an uncached acquire may wait for its CPU work. */
     int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
-    std::vector<std::string> gen_lora_names() const;
+    std::map<std::string, std::string> gen_loras() const; // Adapter name to file.
     /* Test hook: advance the step-loop epoch when serve() is not running so slot cooling completes. */
     void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
         lora_epoch_.fetch_add(n, std::memory_order_acq_rel);
@@ -694,12 +719,22 @@ private:
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
+    /* Set only by the stepper thread (after step/gen_loop finishes or in fail_loop) right before
+     * barrier_->abort(), so rank threads never exit between the release and join barriers. */
+    std::atomic<bool>             ranks_stopping_{false};
     /* The error the step loop ended on; RAD_OK while running or after a clean stop. Written once
      * by fail_loop(); read by the server watcher to stop HTTP and by serve() to return it. */
     std::atomic<int>              loop_status_{RAD_OK};
     server::Front*                front_ = nullptr;
+    mutable std::mutex            front_aliases_mu_;
     std::vector<std::string>      front_aliases_;
+    std::vector<std::string>      front_aliases_copy() const {
+        std::lock_guard<std::mutex> lk(front_aliases_mu_);
+        return front_aliases_;
+    }
     std::atomic<bool>             stop_requested_{false};
+    std::mutex                    stop_mu_;
+    std::condition_variable       stop_cv_;
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
@@ -730,7 +765,43 @@ private:
     void                          issue_planned_copy(TierPump& P);
     int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
-    server::Server*               srv_ = nullptr;   /* run_server's, while it runs */
+    server::Server*               srv_ = nullptr;   /* run_server's, guarded by srv_mu_ */
+    mutable std::mutex            srv_mu_;
+    std::condition_variable       srv_cv_;
+    int                           srv_users_ = 0;   /* active park/unpark pins on srv_ */
+    bool                          srv_closing_ = false;
+    struct SrvPin {
+        Engine* e = nullptr;
+        server::Server* srv = nullptr;
+        SrvPin() = default;
+        SrvPin(Engine* eng, server::Server* s) : e(eng), srv(s) {}
+        SrvPin(SrvPin&& o) noexcept : e(o.e), srv(o.srv) { o.e = nullptr; o.srv = nullptr; }
+        SrvPin& operator=(SrvPin&& o) noexcept {
+            if (this != &o) { release(); e = o.e; srv = o.srv; o.e = nullptr; o.srv = nullptr; }
+            return *this;
+        }
+        SrvPin(const SrvPin&) = delete;
+        SrvPin& operator=(const SrvPin&) = delete;
+        void release() {
+            if (!e) return;
+            std::lock_guard<std::mutex> lk(e->srv_mu_);
+            if (--e->srv_users_ == 0 && e->srv_closing_) e->srv_cv_.notify_all();
+            e = nullptr;
+            srv = nullptr;
+        }
+        ~SrvPin() { release(); }
+        explicit operator bool() const { return srv != nullptr; }
+    };
+    SrvPin pin_srv() {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        if (!srv_ || srv_closing_) return {};
+        ++srv_users_;
+        return SrvPin(this, srv_);
+    }
+    bool srv_is_closing() const {
+        std::lock_guard<std::mutex> lk(srv_mu_);
+        return srv_closing_;
+    }
     std::atomic<int64_t>          background_jobs_{0};  /* server::Deps::background */
     /* flex_release's handoff to the step loop (flex_service). */
     int64_t                       flex_floor_bytes_ = 0;   /* rank 0's KV backing after the carve */
@@ -785,6 +856,24 @@ private:
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);
     int  issue_scored_rows(Rank& r);
+    /* Sampler </think> logit-bias exit (disabled unless configured in control-vector JSON). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    struct TgatePidSlot {
+        uint64_t req_id = 0;
+        bool     valid  = false;
+        float    prev_e[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES] = {};
+        float    pid_u[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+        float    u_max[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
+    };
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
+    bool think_exit_needs_pid() const;
+    int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
+    void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -896,6 +985,8 @@ private:
     gen::AudioDriver*                 aud_gen_ = nullptr;
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
+    gen::FilterDriver*                flt_gen_ = nullptr;
+    gen::RestorationDriver*           restoration_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them. */
@@ -931,6 +1022,8 @@ private:
     int64_t  couple_rows_ = 0;                       /* the state plane's rows per round */
     RadMtpCoupleDraw*  couple_draw_stage_ = nullptr;   /* pinned [max_seqs] */
     RadMtpCoupleState* couple_readback_  = nullptr;    /* pinned [rounds, couple_rows_] */
+    std::vector<RadEvent> couple_copy_ev_;             /* per-rank H2D copy fence for couple_draw_stage_ */
+    std::vector<uint8_t>  couple_copy_armed_;          /* whether couple_copy_ev_[r] has an in-flight copy */
     std::vector<RadMtpCoupleDraw> couple_by_card_;      /* the plan's draw per card slot */
     RadMtpCoupleState  couple_bound_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     bool couple_evidence_ = false;   /* the completed-verify line was written (once a process) */
@@ -949,6 +1042,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
+     * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
+     * drafts the block produced. */
+    int                        df2_lawless_ = 0;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1077,7 +1174,7 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
-    std::vector<int64_t>   ck_stage_off_, ck_stage_lb_;
+    std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
@@ -1132,6 +1229,9 @@ private:
         int64_t     bytes     = 0;
     };
     int save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why);
+    /* Serialises concurrent HTTP /admin/prefix-cache/save calls outside sched_.hold() so two
+     * writers never collide on the same .tmp file while inference continues uninterrupted. */
+    std::mutex prefix_save_mu_;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover
@@ -1188,7 +1288,7 @@ private:
     int  score_rows(const RadBatch* b, const StepOut& so);
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
-    std::vector<int64_t> kld_vocab0_, kld_width_;   /* per rank read: its logits columns */
+    std::vector<int64_t> kld_vocab0_, kld_width_, kld_pitch_; /* per rank read: logits columns & row stride */
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */
     int  run_calib();
@@ -1225,6 +1325,16 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    CvecCastState                  cvec_cast_;
+    std::vector<ThinkExitRow>      think_exit_rows_;
+    /* Double-buffered pinned host shadow of rank 0's tgate_pid_state so an issued-ahead step
+     * never races with the async D2H copy of the step being collected. */
+    float*                         tgate_pid_host_[2]      = { nullptr, nullptr };
+    int64_t                        tgate_pid_floats_       = 0;
+    int64_t                        tgate_pid_max_slots_    = 0;
+    int                            tgate_pid_wr_           = 0;
+    bool                           tgate_pid_issued_       = false;
+    std::vector<TgatePidSlot>      tgate_pid_slots_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

@@ -30,10 +30,14 @@ extern "C" int rad_event_create_local(RadEvent* out);
  * RAD_EVENT_HOST_WAIT records complete with an interrupt a host thread can block on; without it
  * records complete silently and only a stream can wait on them. rad_event_create is
  * RAD_EVENT_HOST_WAIT, rad_event_create_local is RAD_EVENT_LOCAL alone, and rad_event_sync refuses
- * an event made without RAD_EVENT_HOST_WAIT. */
+ * an event made without RAD_EVENT_HOST_WAIT. RAD_EVENT_ACQUIRE_SYSTEM makes every wait on the
+ * event acquire at system scope, for an event a DMA list completes (rad_event_dma): the engine
+ * writes past the L2, which may still hold the destination's previous bytes, and an agent-scope
+ * acquire would let the waiting stream read them. */
 enum : unsigned {
-    RAD_EVENT_LOCAL     = 1u,
-    RAD_EVENT_HOST_WAIT = 2u,
+    RAD_EVENT_LOCAL          = 1u,
+    RAD_EVENT_HOST_WAIT      = 2u,
+    RAD_EVENT_ACQUIRE_SYSTEM = 4u,
 };
 extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
@@ -110,9 +114,12 @@ extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned fla
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
  * hold itself (rad_link_gate). RAD_COPY_YIELD lists for that card pause between pieces while held.
- * A card's holds alternate on/off in issue order across all its streams; they never nest or
- * overlap. Between the two calls the holding stream must not wait on anything behind a yielding
- * list, or the list and the hold deadlock. A backend without a DMA engine holds nothing.
+ * A stream's holds alternate on/off in issue order; they never nest. When a card is shared across
+ * multiple engines or another stream already holds the card's gate, `on = 1` returns a positive
+ * value (non-error, > 0) meaning the gate was not acquired by this stream and the launch must not
+ * be passed `rad_link_gate`. Between the two calls the holding stream must not wait on anything
+ * behind a yielding list, or the list and the hold deadlock. A backend without a DMA engine holds
+ * nothing.
  *
  * Why: collective peer bytes and stager copies share the inbound link, and the DMA engine takes
  * its share at full rate. A 4 MB all-reduce message takes 165 us alone and 301 us beside a layer's
@@ -155,12 +162,17 @@ extern "C" void* rad_link_gate(RadStream s);
  * (rad_dev_alloc_uncached): the engine writes it and kernels read it, so no cache may hold a
  * slot's previous contents. */
 /* An event a DMA list completes instead of a dispatch. `*word` is its completion word, for
- * rad_xp_list to write 0 to as the list's `done`; the caller arms it with a 1 in stream order (the
+ * rad_xp_list to write 0 to as the list's `done`. It starts at 1, so rad_event_query reports the
+ * event pending until the list has run; the caller still arms it with a 1 in stream order (the
  * weight table's patch dispatch). `rad_event_wait(s, ev)` then holds `s` on the device until the
  * copy has landed. The caller waits for the previous copy before arming the next, so an older 0
  * cannot release a later wait. RAD_E_STATE while a tape records: the caller re-runs it with the
  * tape paused (core/kvstream/stage.cpp). */
 extern "C" int     rad_event_dma(RadEvent ev, RadStream s, uint32_t** word);
+/* For a copy that went elsewhere after rad_event_dma (no list was given the word): completes the
+ * event in stream order on `s`, behind what `s` already holds, and lets its word return to the
+ * signal pool. RAD_E_STATE when no DMA word is outstanding. */
+extern "C" int     rad_event_dma_complete(RadEvent ev, RadStream s);
 extern "C" int     rad_xp_supported(int device);
 extern "C" int     rad_xp_stream_create(RadStream* out);
 extern "C" int     rad_ride(RadStream s, void** token);
@@ -169,6 +181,9 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_NO_WAIT: RAD_E_FULL, with nothing written, when the ring has no room for the
+ * whole list now, instead of waiting on the host for the engine to make room. */
+#define RAD_XP_NO_WAIT  2u
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
@@ -434,6 +449,9 @@ struct DeviceBackend {
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                    int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                    RadStream s);
+    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
+     * table by position leaves it null. */
+    int     (*event_dma_complete)(RadEvent e, RadStream s);
 };
 
 
@@ -571,35 +589,13 @@ public:
     VMem(const VMem&) = delete;
     VMem& operator=(const VMem&) = delete;
     /* Movable, since owners live in vectors. The source is left empty so its destructor does not
-     * unmap the range the destination now owns. */
-    VMem(VMem&& o) noexcept
-        : base_(o.base_), size_(o.size_), committed_(o.committed_), ext_(std::move(o.ext_)),
-          device_(o.device_), copy_(std::move(o.copy_)), parked_(std::move(o.parked_)),
-          discarded_(o.discarded_) {
-        rekey(&o, this);
-        o.base_ = nullptr;
-        o.size_ = o.committed_ = 0;
-        o.ext_.clear();
-        o.copy_ = HostCopy{};
-        o.parked_.clear();
-    }
+     * unmap the range the destination now owns. Moves under g_page_mu so dev_fault_where() never
+     * observes a moved-from or partially moved ext_ vector. */
+    VMem(VMem&& o) noexcept { move_from(o); }
     VMem& operator=(VMem&& o) noexcept {
         if (this != &o) {
             release();
-            base_ = o.base_;
-            size_ = o.size_;
-            committed_ = o.committed_;
-            ext_ = std::move(o.ext_);
-            device_ = o.device_;
-            copy_ = std::move(o.copy_);
-            parked_ = std::move(o.parked_);
-            discarded_ = o.discarded_;
-            rekey(&o, this);
-            o.base_ = nullptr;
-            o.size_ = o.committed_ = 0;
-            o.ext_.clear();
-            o.copy_ = HostCopy{};
-            o.parked_.clear();
+            move_from(o);
         }
         return *this;
     }
@@ -659,6 +655,7 @@ private:
     /* The owner registry follows the object when it moves (reserve() files it under the thread's
      * engine owner). */
     static void rekey(VMem* from, VMem* to);
+    void move_from(VMem& o) noexcept;
     void*   base_ = nullptr;
     int64_t size_ = 0;
     int64_t committed_ = 0;
@@ -863,6 +860,11 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes);
 /* Bytes backed by every VMem in the process, for Engine::start's receipt. VMem commits bypass the
  * rad_dev_alloc ledger, so without this the engine's accounting would miss the elastic pools. */
 int64_t rad_dev_vmem_committed(void);
+
+/* Write and close any buffered RADIANCE_AQL_STAMP timing rows -- the same work that backend's
+ * atexit handler does. std::_Exit() skips atexit handlers, so a process exiting that way calls
+ * this first when it may have stamped. No-op when nothing was stamped; safe twice. */
+void rad_dev_flush_stamps(void);
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed

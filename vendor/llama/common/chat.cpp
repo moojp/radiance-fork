@@ -891,18 +891,19 @@ static std::string common_chat_template_direct_apply_impl(
     auto set_json = [&](const std::string & k, const json & v, bool mark) {
         jinja::global_set_from_json(ctx, k, v, mark);
     };
-    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages, inputs.mark_input);
-    set_json("bos_token", json(tmpl.bos_token()), false);
-    set_json("eos_token", json(tmpl.eos_token()), false);
-    set_json("enable_thinking", json(inputs.enable_thinking), false);
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools, inputs.mark_input);
-    }
     if (inputs.extra_context.is_object()) {
-        // TODO: do we need to merge, or replacing is fine?
         for (const auto & [k, v] : inputs.extra_context.items()) {
             set_json(k, v, inputs.mark_input);
         }
+    }
+    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages, inputs.mark_input);
+    set_json("bos_token", json(tmpl.bos_token()), false);
+    set_json("eos_token", json(tmpl.eos_token()), false);
+    if (!inputs.extra_context.is_object() || !inputs.extra_context.contains("enable_thinking")) {
+        set_json("enable_thinking", json(inputs.enable_thinking), false);
+    }
+    if (tools_override.has_value() || !inputs.tools.empty()) {
+        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools, inputs.mark_input);
     }
     if (additional_context.has_value()) {
         // TODO: merge properly instead of overwriting (matching old behavior)
@@ -2080,19 +2081,38 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 if (!is_required && schema_info.unsatisfiable(param_schema)) {
                     continue;
                 }
-                bool is_string   = schema_info.resolves_to_string(param_schema);
+                // RADIANCE: distinguish pure string, pure non-string/unconstrained, and mixed union schemas.
+                const uint8_t types = schema_info.allowed_types(param_schema);
+                const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+                const bool can_non_string = (types & ~COMMON_SCHEMA_TYPE_STRING) != 0;
 
-                auto arg = p.tool_arg(
-                    p.tool_arg_open(
-                        p.literal(PARAM_START + " name=\"") +
-                        p.tool_arg_name(p.literal(param_name)) +
-                        p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
-                    (is_string
-                         ? p.tool_arg_string_value(p.until(PARAM_END))
-                         : p.tool_arg_json_value(p.schema(p.json(),
-                                                          "tool-" + name + "-arg-" + param_name + "-schema",
-                                                          param_schema, false))) +
-                    p.tool_arg_close(p.literal(PARAM_END)));
+                auto make_arg = [&](const char * str_flag, common_peg_parser val) {
+                    return p.tool_arg(
+                        p.tool_arg_open(
+                            p.literal(PARAM_START + " name=\"") +
+                            p.tool_arg_name(p.literal(param_name)) +
+                            p.literal(std::string("\" string=\"") + str_flag + "\">")) +
+                        val +
+                        p.tool_arg_close(p.literal(PARAM_END)));
+                };
+                auto str_val = [&]() {
+                    return p.tool_arg_string_value(p.until(PARAM_END));
+                };
+                auto json_val = [&]() {
+                    return p.tool_arg_json_value(p.schema(
+                        p.json(), "tool-" + name + "-arg-" + param_name + "-schema",
+                        param_schema, false));
+                };
+
+                common_peg_parser arg = p.choice();
+                if (can_string && !can_non_string) {
+                    arg = make_arg("true", str_val());
+                } else if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+                    arg = make_arg("false", json_val());
+                } else {
+                    arg |= make_arg("true", str_val());
+                    arg |= make_arg("false", json_val());
+                }
 
                 auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
                 if (is_required) {
@@ -2266,10 +2286,13 @@ struct gemma4_model_turn_builder {
         if (curr.contains("content")) {
             const auto & content = curr.at("content");
             if (content.is_string()) {
-                // Try to parse the content as JSON; fall back to raw string
-                try {
-                    response = json::parse(content.get<std::string>());
-                } catch (...) {
+                // Try to parse the content as JSON (depth & value bounded); fall back to raw string
+                bool over = false, deep = false;
+                json parsed = json::parse_bounded(content.get_ref<const std::string &>(),
+                                                  1 << 20, 1024, &over, &deep);
+                if (!parsed.is_discarded() && !over && !deep) {
+                    response = std::move(parsed);
+                } else {
                     response = content;
                 }
             } else {
@@ -2419,7 +2442,17 @@ static void func_args_not_string(json & messages) {
                             continue;
                         }
                         try {
-                            json parsed = json::parse(text);
+                            bool over = false, deep = false;
+                            json parsed = json::parse_bounded(text, 1 << 20, 1024, &over, &deep);
+                            if (over) {
+                                throw std::runtime_error("tool call arguments exceed JSON value budget");
+                            }
+                            if (deep) {
+                                throw std::runtime_error("tool call arguments nest too deeply");
+                            }
+                            if (parsed.is_discarded()) {
+                                throw std::runtime_error("invalid JSON");
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(cache.mu);
                                 if (cache.bytes + text.size() > 8 * 1024 * 1024 ||

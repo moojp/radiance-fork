@@ -160,8 +160,10 @@ static inline int rad_planes_unrelayout(const RadEncoding* enc, const int* sel, 
 
 /* The joined form's header, or null when `base` does not hold one. */
 static inline const RadPlanesHeader* rad_planes_header(const void* base) {
-    const RadPlanesHeader* h = (const RadPlanesHeader*)base;
-    if (!h || h->magic != RAD_PLANES_MAGIC || h->n_planes < 1 ||
+    const RadPlanesHeader* h;
+    if (!base || ((uintptr_t)base & (uintptr_t)(sizeof(int64_t) - 1)) != 0) return 0;
+    h = (const RadPlanesHeader*)base;
+    if (h->magic != RAD_PLANES_MAGIC || h->n_planes < 1 ||
         h->n_planes > RAD_ENC_MAX_PLANES)
         return 0;
     return h;
@@ -179,11 +181,21 @@ static inline const RadPlanesEntry* rad_planes_entry(const void* base, int i) {
 static inline const void* rad_planes_find(const void* base, const char* role,
                                           const RadPlanesEntry** out) {
     const RadPlanesHeader* h = rad_planes_header(base);
+    int64_t hdr_bytes;
     int i;
     if (!h || !role) return 0;
+    hdr_bytes = (int64_t)sizeof(RadPlanesHeader) +
+                (int64_t)h->n_planes * (int64_t)sizeof(RadPlanesEntry);
+    if (h->bytes < hdr_bytes) return 0;
     for (i = 0; i < h->n_planes; ++i) {
         const RadPlanesEntry* e = rad_planes_entry(base, i);
+        if (!e) return 0;
         if (strncmp(e->role, role, RAD_ENC_STR) == 0) {
+            int64_t avail;
+            if (e->offset < hdr_bytes || e->offset > h->bytes) return 0;
+            if (e->rows < 0 || e->row_bytes < 0) return 0;
+            avail = h->bytes - e->offset;
+            if (e->rows > 0 && e->row_bytes > avail / e->rows) return 0;
             if (out) *out = e;
             return (const uint8_t*)base + e->offset;
         }

@@ -6,7 +6,7 @@
 #include "arch_fakes.h"
 #include "plugin_loader.h"
 
-#include "../arch/common/rad_block_ernie_moe.h"
+#include "../arch/ernie55/rad_block_ernie_moe.h"
 
 #include <map>
 
@@ -339,15 +339,34 @@ TEST(ernie_dense_is_iq8r_gate_up_gated_situ_quant_and_iq8r_down) {
         CHECK_PASSES(b, v);
         CHECK_EQ(join(issued_ops(b, *v[0])), join(want));
     }
-    /* When gated_had_quant_iq8r is absent, dense falls back to situ_mul + had_quant_act_i8g. */
-    RadBuilder fb;
-    fb.undeclared.insert("gated_had_quant_iq8r");
-    ernie_encs(fb);
-    DenseRig fr;
-    REQUIRE_EQ(fr.declare(&fb, ernie_geom()), RAD_OK);
-    const std::vector<std::string> fwant = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
-                                             "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
-    CHECK_EQ(join(op_names(fb)), join(fwant));
+    /* When gated_had_quant_i8g is undeclared or fails to resolve at group 256, dense falls back to
+     * situ_mul + had_quant_act_i8g. */
+    {
+        RadBuilder fb;
+        fb.undeclared.insert("gated_had_quant_i8g");
+        ernie_encs(fb);
+        DenseRig fr;
+        REQUIRE_EQ(fr.declare(&fb, ernie_geom()), RAD_OK);
+        const std::vector<std::string> fwant = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
+                                                 "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
+        CHECK_EQ(join(op_names(fb)), join(fwant));
+    }
+    {
+        RadBuilder rb;
+        rb.refuse.insert("gated_had_quant_i8g");
+        ernie_encs(rb);
+        DenseRig rr;
+        REQUIRE_EQ(rr.declare(&rb, ernie_geom()), RAD_OK);
+        g_dense = &rr;
+        auto rkits = step_kits(rb);
+        const std::vector<std::string> rwant = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
+                                                 "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
+        for (const auto& k : rkits) {
+            auto v = run_passes(rb, dense_step, { k.get() });
+            CHECK_PASSES(rb, v);
+            CHECK_EQ(join(issued_ops(rb, *v[0])), join(rwant));
+        }
+    }
 }
 
 TEST(ernie_dense_refuses_without_iq8r_group_and_an_unfit_wire) {
@@ -511,6 +530,32 @@ TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
             }
 }
 
+/* The rates as an architecture that owns its router's order must see them: one group when the
+ * layer serves alike, and a new one the first time either projection's encoding differs -- the
+ * code width among the things that differ. */
+TEST(rate_groups_sees_a_layers_rates_through_its_encodings) {
+    RadBuilder b;
+    Names nm;
+    ernie_encs(b);
+    std::vector<int> grp;
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    REQUIRE_EQ(grp.size(), (size_t)S::kExperts);
+    for (int t : grp) CHECK_EQ(t, 0);
+    const auto u3 = rad_enc_affine(RAD_U3, RAD_BF16, 1, 128);
+    b.encs.insert(b.encs.begin(), { "ffn_gate_up_exps.4.weight", u3 });
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    CHECK_EQ(grp[0], 0);
+    CHECK_EQ(grp[4], 1);                 /* its gate_up reads another width */
+    CHECK_EQ(grp[1], 0);
+    b.encs.insert(b.encs.begin(), { "ffn_down_exps.4.weight", u3 });   /* and now its down too */
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    CHECK_EQ(grp[4], 1);
+    /* With no model behind the builder nothing is a rate: the order built on it is unchanged. */
+    RadBuilder none;
+    CHECK_EQ(MoeQ::rate_groups(&none, nm, 1, S::kExperts, &grp), RAD_OK);
+    for (int t : grp) CHECK_EQ(t, 0);
+}
+
 TEST(ernie_moe_takes_mxfp4_experts_only) {
     {
         RadBuilder b;
@@ -536,12 +581,17 @@ TEST(ernie_ffn_issues_every_op_with_the_operand_count_its_schema_declares) {
         fprintf(stderr, "    no kernel library under $RADIANCE_HOME/kernels; nothing to count\n");
         return;
     }
+    std::set<std::string> op_vocab;
+    for (const auto& [name, _] : lib.ops) op_vocab.insert(name);
     std::set<std::string> uncovered;
     {
         RadBuilder b;
+        b.vocab = &op_vocab;
         ernie_encs(b);
         DenseRig r;
         REQUIRE_EQ(r.declare(&b, ernie_geom()), RAD_OK);
+        if (op_vocab.count("gated_had_quant_i8g"))
+            CHECK(find_op(b, "gated_had_quant_i8g") != nullptr);
         g_dense = &r;
         auto kits = step_kits(b);
         std::vector<const Kit*> ps;
