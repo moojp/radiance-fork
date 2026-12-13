@@ -273,11 +273,11 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     }
 
     auto gs = [&](const char* k) -> const char* { return out->get(k); };
-    /* text_config first, then llm_config, then the top level. */
     auto nested = [&](const char* k) -> const char* {
-        const char* v = gs((std::string("text_config.") + k).c_str());
-        if (!v) v = gs((std::string("llm_config.") + k).c_str());
-        return v ? v : gs(k);
+        for (const char* pre : { "text_config.", "llm_config.", "decoder_config." }) {
+            if (const char* v = gs((std::string(pre) + k).c_str())) return v;
+        }
+        return gs(k);
     };
     auto gi = [&](const char* k, int64_t dflt) -> int64_t {
         const char* v = nested(k);
