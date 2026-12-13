@@ -96,6 +96,8 @@ int cdna_relayout_mtp_fc (const RadParam*, int, int, const RadEncoding*, const i
 }  /* extern "C" */
 int cdna_joined_gemm(const void* x, long long ldx, const void* joined, void* y, long long ldy,
                      int M, int N, int K, int y_f32, RadStream s);
+int cdna_joined_gemm_splitk(const void* x, long long ldx, const void* joined, void* y, long long ldy,
+                            int M, int N, int K, int y_f32, int kz, long long kz_y, RadStream s);
 int cdna_layout_scaled_rows(int operand, int opd_a, int opd_b, const RadEncoding* enc,
                             const int* sel, const RadTensor* planes, int n, RadLayout* out);
 int cdna_relayout_scaled_rows(int operand, int opd_a, int opd_b, const RadEncoding* enc,

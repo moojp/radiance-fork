@@ -55,6 +55,11 @@ struct HeadQ {
     int cdt;                     /* codes dtype: 0 E4M3, 1 int8 */
     int s_row_shift;             /* 0 for per-row (block[0] == 1), 7 for 128-row blocks */
     int s_col_shift;             /* 7 for 128-col groups, 8 for 256-col groups */
+    /* Split K over grid.z (gemm_mfma_kernel, joined weights): slice z reads K [z kz, (z+1) kz) of
+     * the activation and the weights and writes its own partial product kz_y bytes past y. 0: no
+     * split. kz is a multiple of the scale group. */
+    int kz;
+    long long kz_y;
 };
 
 __device__ __forceinline__ bool hq_role_eq(const char* a, const char* b)
@@ -188,6 +193,14 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
     if (WQ && !ALU) cdna_e4m3_f16_init(sTbl, tid, kBlockThreads);
     const uint16_t* const tbl = (WQ && !ALU) ? sTbl : (const uint16_t*)nullptr;
     if (WQ) hq_resolve_dev(h);
+    if (WQ && h.kz > 0) {
+        const long long k0 = (long long)blockIdx.z * h.kz;
+        a += k0;
+        h.codes += k0;
+        h.scale += (k0 >> h.s_col_shift) * (h.sdt == 2 ? 4 : 2);
+        K = h.kz;
+        y = (uint8_t*)y + (long long)blockIdx.z * h.kz_y;
+    }
 
     uint4 ra[NAC];
     uint4 rb[2];                                       /* bf16: 8 weights; WQ: 8 codes in .x/.y */
@@ -495,6 +508,8 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     if (hq) {
         h = *hq;
         if (!h.joined_base && (!h.codes || !h.scale)) return -1;
+        /* A K split runs on the MFMA arm only, in whole 256-wide groups. */
+        if (h.kz && (h.kz < 0 || h.kz % 256 || K % h.kz || M <= kSkinnyArmMax || !YF32)) return -2;
     }
 
     if (M <= kSkinnyArmMax) {
@@ -522,9 +537,10 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
 #undef CDNA_SKINNY
     } else {
         const dim3 block(kBlockThreads);
+        const int zs = (wq && h.kz > 0) ? K / h.kz : 1;
 #define CDNA_MF(BMV, WQV, ALUV)                                                                  \
     do {                                                                                         \
-        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + BMV - 1) / BMV));          \
+        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + BMV - 1) / BMV), (unsigned)zs); \
         CDNA_KLAUNCH(CDNA_KNAME((gemm_mfma_kernel<BMV, YF32, WQV, ALUV>)), grid, block, s, x, w, h, y, \
                      M, N, K, x_ld, y_ld);                                                       \
     } while (0)
@@ -536,7 +552,7 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
         /* The row tile: the smallest that holds M, then halved while the grid leaves the 120 CUs
          * short of blocks (< 2 a CU for 128 -> 64, < 1 a CU for 64 -> 32). SDXL's M 2048, N 1280:
          * 0.140 -> 0.120 ms; its M 154 cross-attention projections: 0.134 -> 0.095 ms. */
-        auto nblk = [&](int b) { return (long long)((N + 127) / 128) * ((M + b - 1) / b); };
+        auto nblk = [&](int b) { return (long long)((N + 127) / 128) * ((M + b - 1) / b) * zs; };
         int bm = M <= 32 ? 32 : M <= 64 ? 64 : 128;
         if (bm == 128 && nblk(128) < 240) bm = 64;
         if (bm == 64 && nblk(64) < 120) bm = 32;
@@ -799,9 +815,20 @@ extern "C" int cdna_rad_logit_rerank(const RadArgs* a, RadStream s)
 int cdna_joined_gemm(const void* x, long long ldx, const void* joined, void* y, long long ldy,
                      int M, int N, int K, int y_f32, RadStream s)
 {
+    return cdna_joined_gemm_splitk(x, ldx, joined, y, ldy, M, N, K, y_f32, 0, 0, s);
+}
+
+/* The same with K split into K / kz slices over grid.z (kz 0: none), slice z's f32 partial
+ * product written kz_y bytes past y: for a narrow N at long K, whose grid is otherwise a few
+ * blocks (hc_read's down product, N 256 at K 8192). */
+int cdna_joined_gemm_splitk(const void* x, long long ldx, const void* joined, void* y, long long ldy,
+                            int M, int N, int K, int y_f32, int kz, long long kz_y, RadStream s)
+{
     HeadQ h;
     std::memset(&h, 0, sizeof h);
     h.joined_base = (const uint8_t*)joined;
+    h.kz = kz;
+    h.kz_y = kz_y;
     const int e = y_f32
         ? gemm_launch<true>((long)(uintptr_t)x, (long)(uintptr_t)joined, (long)(uintptr_t)y, M, N, K,
                             (int)ldx, (int)ldy, 1, 0, 0, (long)(uintptr_t)s, &h, 1)

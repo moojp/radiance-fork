@@ -35,6 +35,9 @@ namespace {
 
 constexpr int kChunkRows = 256;
 constexpr int kMaxHc     = 8;
+/* The general path's down product (N = lowrank, 256, at K = hc n) splits K this many ways over
+ * grid.z: its MFMA grid is otherwise 2 x M / 32 blocks (~1 ms at any M from 32 to 256). */
+constexpr int kDownKs    = 32;
 
 __device__ __forceinline__ uint16_t to_bf16(float f)
 {
@@ -176,12 +179,15 @@ hc_norm_small_kernel(const uint16_t* __restrict__ h, long long hrow, const void*
     }
 }
 
+/* d = bf16(silu(sum of the down product's ks partial slices / hc)), the slices total apart. */
 __global__ void hc_silu_kernel(const float* __restrict__ D, uint16_t* __restrict__ d, int total,
-                               float inv_hc)
+                               float inv_hc, int ks)
 {
     const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= total) return;
-    const float v = D[i] * inv_hc;
+    float t = D[i];
+    for (int z = 1; z < ks; ++z) t += D[(long long)z * total + i];
+    const float v = t * inv_hc;
     d[i] = to_bf16(v * sigm(v));
 }
 
@@ -280,12 +286,12 @@ had_quant_e4m3_kernel(const uint16_t* __restrict__ x, long long xrow, uint8_t* _
 }
 
 
-/* ------------------------------------------------------------------ the decode path (M <= 8)
+/* ------------------------------------------------------------------ the decode path (M <= 16)
  *
  * The general path's two head GEMMs give the low-rank product 16 blocks at decode (N = 256), so
  * small M has its own pair: down + silu with a block per low-rank output over all rows, then up +
  * sigmoid + stream mix with a wave per output column. Joined planes are read in place. */
-constexpr int kHcSmallM = 8;
+constexpr int kHcSmallM = 16;
 
 struct JRows {
     const uint8_t* codes; long long crow;
@@ -347,11 +353,19 @@ hc_down_small_kernel(const uint16_t* __restrict__ N, const uint8_t* __restrict__
                      const float* __restrict__ part, uint16_t* __restrict__ inj, long long inj_ld,
                      int hc)
 {
-    if (inj && blockIdx.x == 0 && (int)threadIdx.x < M * hc) {
+    if (inj && blockIdx.x == 0 && blockIdx.y == 0 && (int)threadIdx.x < M * hc) {
         const int r = (int)threadIdx.x / hc, s2 = (int)threadIdx.x % hc;
         float t = 0.0f;
         for (int c = 0; c < hc; ++c) t += part[((long long)r * hc + c) * hc + s2];
         inj[(long long)r * inj_ld + s2] = to_bf16(2.0f * sigm(t * inv_hc));
+    }
+    /* grid.y takes the rows MT at a time: past 4 rows the prefetching form needs more registers
+     * than an occupancy of 2 allows, and the 2 MiB of weights a chunk rereads stay in L2. */
+    {
+        const int r0 = (int)blockIdx.y * MT;
+        N += (long long)r0 * K;
+        d += (long long)r0 * lr;
+        M -= r0;
     }
     __shared__ float red[MT][4];
     const int tid = (int)threadIdx.x, lane = tid & 63, wv = tid >> 6;
@@ -498,7 +512,7 @@ extern "C" int64_t cdna_rad_hc_read_scratch(const RadArgs* a)
     const long long lr = cdna_geti_or(a, "lowrank", 0);
     if (M <= 0 || n <= 0 || hc <= 0 || lr <= 0) return 0;
     const long long R = M < kChunkRows ? M : kChunkRows;
-    return (int64_t)(align256((size_t)R * hc * n * 2) + align256((size_t)R * lr * 4) +
+    return (int64_t)(align256((size_t)R * hc * n * 2) + align256((size_t)R * lr * 4 * kDownKs) +
                      align256((size_t)R * lr * 2) + align256((size_t)R * hc * n * 4));
 }
 
@@ -549,7 +563,7 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
         if (injw_ld < hn || ir < hc || inj_ld < hc || jr < rows) return CDNA_NO(RAD_E_STRIDE);
     }
     const long long R = rows < kChunkRows ? rows : kChunkRows;
-    const size_t bN = align256((size_t)R * hn * 2), bD = align256((size_t)R * lr * 4),
+    const size_t bN = align256((size_t)R * hn * 2), bD = align256((size_t)R * lr * 4 * kDownKs),
                  bd = align256((size_t)R * lr * 2), bG = align256((size_t)R * hn * 4);
     if (!a->scratch || a->scratch_bytes < (int64_t)(bN + bD + bd + bG)) return CDNA_NO(RAD_E_SCRATCH);
     uint8_t* sp = (uint8_t*)a->scratch;
@@ -567,29 +581,48 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      (const uint16_t*)h->data, hrow, w->data, w->dtype == RAD_F32 ? 1 : 0,
                      injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb, Db, (int)n,
                      (int)hc, eps, wadd);
-        /* Qwen4's shape (hc 4, n 2048) at decode and verify: the latency forms. */
-        const bool q4 = hc == 4 && hn == 4 * 2048 && rows <= 4;
-#define HC_SMALL(MT)                                                                              \
-        do {                                                                                      \
-            if (q4)                                                                               \
-                CDNA_KLAUNCH(CDNA_KNAME((hc_down_small_kernel<MT, 4>)), dim3((unsigned)lr),       \
-                             dim3(256), st, Nb, (const uint8_t*)down->data, db, (int)rows,        \
-                             (int)hn, (int)lr, 1.0f / (float)hc, Db,                              \
-                             injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);             \
-            else                                                                                  \
-                CDNA_KLAUNCH(hc_down_small_kernel<MT>, dim3((unsigned)lr), dim3(256), st, Nb,    \
-                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,        \
-                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld,\
-                             (int)hc);                                                            \
-            CDNA_KLAUNCH(hc_up_mix_small_kernel<MT>, dim3((unsigned)((n + 3) / 4)), dim3(256),    \
-                         st, db, (const uint8_t*)up->data, Nb, (uint16_t*)x->data, xrow,         \
-                         (int)rows, (int)n, (int)hc);                                             \
-        } while (0)
-        if (rows <= 1) HC_SMALL(1);
-        else if (rows <= 2) HC_SMALL(2);
-        else if (rows <= 4) HC_SMALL(4);
-        else HC_SMALL(8);
-#undef HC_SMALL
+        /* Qwen4's shape (hc 4, n 2048) at decode and verify: the latency forms, the down
+         * product 4 rows a grid.y chunk past 4 rows. */
+        const bool q4 = hc == 4 && hn == 4 * 2048;
+        const int dmt = rows <= 1 ? 1 : rows <= 2 ? 2 : 4;
+        const dim3 dgrid((unsigned)lr, (unsigned)((rows + dmt - 1) / dmt));
+        if (q4) {
+            if (dmt == 1)
+                CDNA_KLAUNCH(CDNA_KNAME((hc_down_small_kernel<1, 4>)), dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+            else if (dmt == 2)
+                CDNA_KLAUNCH(CDNA_KNAME((hc_down_small_kernel<2, 4>)), dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+            else
+                CDNA_KLAUNCH(CDNA_KNAME((hc_down_small_kernel<4, 4>)), dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+        } else {
+            if (dmt == 1)
+                CDNA_KLAUNCH(hc_down_small_kernel<1>, dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+            else if (dmt == 2)
+                CDNA_KLAUNCH(hc_down_small_kernel<2>, dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+            else
+                CDNA_KLAUNCH(hc_down_small_kernel<4>, dgrid, dim3(256), st, Nb,
+                             (const uint8_t*)down->data, db, (int)rows, (int)hn, (int)lr,
+                             1.0f / (float)hc, Db, injw ? (uint16_t*)inj->data : nullptr, inj_ld, (int)hc);
+        }
+#define HC_UP(MT)                                                                                 \
+        CDNA_KLAUNCH(hc_up_mix_small_kernel<MT>, dim3((unsigned)((n + 3) / 4)), dim3(256), st, db,\
+                     (const uint8_t*)up->data, Nb, (uint16_t*)x->data, xrow, (int)rows, (int)n,   \
+                     (int)hc)
+        if (rows <= 1) HC_UP(1);
+        else if (rows <= 2) HC_UP(2);
+        else if (rows <= 4) HC_UP(4);
+        else if (rows <= 8) HC_UP(8);
+        else HC_UP(16);
+#undef HC_UP
     }
     for (long long r0 = 0; !small && r0 < rows; r0 += R) {
         const int rc = (int)(rows - r0 < R ? rows - r0 : R);
@@ -598,11 +631,14 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb,
                      inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc,
                      eps, wadd);
-        int e = cdna_joined_gemm(Nb, hn, down->data, Db, lr, rc, (int)lr, (int)hn, 1, s);
-        if (e != RAD_OK) return CDNA_NO(e);
         const int tot = rc * (int)lr;
+        /* Split K when the product takes the MFMA arm (rc > 8) and divides into 256-wide slices. */
+        const int ks = (rc > 8 && hn % (kDownKs * 256) == 0) ? kDownKs : 1;
+        int e = cdna_joined_gemm_splitk(Nb, hn, down->data, Db, lr, rc, (int)lr, (int)hn, 1,
+                                        ks > 1 ? (int)(hn / ks) : 0, (long long)tot * 4, s);
+        if (e != RAD_OK) return CDNA_NO(e);
         CDNA_KLAUNCH(hc_silu_kernel, dim3((unsigned)((tot + 255) / 256)), dim3(256), st, Db, db, tot,
-                     1.0f / (float)hc);
+                     1.0f / (float)hc, ks);
         e = cdna_joined_gemm(db, lr, up->data, Gb, hn, rc, (int)hn, (int)lr, 1, s);
         if (e != RAD_OK) return CDNA_NO(e);
         CDNA_KLAUNCH(hc_mix_kernel, dim3((unsigned)((n + 255) / 256), (unsigned)rc), dim3(256), st,
