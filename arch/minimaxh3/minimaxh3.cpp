@@ -3253,8 +3253,6 @@ static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out) {
     }
 }
 
-/* The conditioning pass: the text encoder, context_embedder and the refiner into the lane's prompt
- * rows, then every step's modulation into the lane's tables. */
 /* The prompt through the text encoder and the token refiner, its rows at `row0` of b_text. */
 static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m, int64_t row0) {
     const Geom& g = m.gt;
@@ -3363,6 +3361,8 @@ static void step_tables(RadCtx* c, const Model& m, int64_t S, const RadOperand& 
     }
 }
 
+/* The conditioning pass: the text encoder, context_embedder and the refiner into the lane's prompt
+ * rows, then every step's modulation into the lane's tables. */
 static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
     const int64_t lane = V->lane, S = V->n_steps;
