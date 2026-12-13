@@ -33,10 +33,13 @@
 namespace {
 
 /* A minimal GGUF writer, just enough for a control vector: the header, a string/int KV table, one
- * F32 one-dimensional tensor per direction, and the data blob at the file's alignment. */
+ * tensor per direction (F32, or F16/BF16 when T::h carries the half-width storage), and the data
+ * blob at the file's alignment. */
 struct GgufWriter {
-    /* `k` > 1 writes the tensor as [n, k] (k directions of n). */
-    struct T { std::string name; std::vector<float> data; int64_t k = 1; };
+    /* `k` > 1 writes the tensor as [n, k] (k directions of n). A non-empty `h` stores the tensor
+     * half-width instead of from `data`, as ggml type `type` (1 F16, 2 BF16). */
+    struct T { std::string name; std::vector<float> data; int64_t k = 1;
+               int type = 0; std::vector<uint16_t> h; };
     std::vector<std::pair<std::string, std::string>> strs;
     std::vector<std::pair<std::string, int32_t>> ints;
     std::vector<T> tensors;
@@ -48,12 +51,21 @@ struct GgufWriter {
         kvs.push_back({ "general.alignment", 4, (double)alignment, {} });
         std::vector<ggufw::GTensor> ts;
         for (const T& t : tensors) {
-            std::vector<uint8_t> bytes(t.data.size() * 4);
-            if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
+            std::vector<uint8_t> bytes;
+            size_t elems = t.data.size();
+            if (!t.h.empty()) {
+                elems = t.h.size();
+                bytes.resize(elems * 2);
+                if (!bytes.empty()) std::memcpy(bytes.data(), t.h.data(), bytes.size());
+            } else {
+                bytes.resize(elems * 4);
+                if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
+            }
             std::vector<uint64_t> ne = t.k > 1
-                ? std::vector<uint64_t>{ (uint64_t)t.data.size() / (uint64_t)t.k, (uint64_t)t.k }
-                : std::vector<uint64_t>{ (uint64_t)t.data.size() };
-            ts.push_back({ t.name, 0, std::move(ne), std::move(bytes) });
+                ? std::vector<uint64_t>{ elems / (uint64_t) t.k, (uint64_t) t.k }
+                : std::vector<uint64_t>{ elems };
+            ts.push_back({ t.name, t.h.empty() ? 0u : (uint32_t) t.type, std::move(ne),
+                           std::move(bytes) });
         }
         ggufw::write_gguf(path, kvs, ts, alignment);
     }
@@ -78,6 +90,53 @@ GgufWriter make_vector(int64_t n, int layers, const char* arch = "controlvector"
         w.tensors.push_back({ "direction." + std::to_string(l), std::move(d) });
     }
     return w;
+}
+
+/* IEEE half bits for v = k/1024, |k| <= 1023. Every such value is exactly representable
+ * (magnitudes in [2^-10, 1), or zero), and these bits are written from the exponent/mantissa
+ * definition -- not from rad_f32_to_f16() -- because a test must not lean on the very
+ * conversion it checks. */
+uint16_t half_of_1024ths(int64_t k) {
+    if (k == 0) return 0;
+    const uint16_t s = k < 0 ? 0x8000u : 0u;
+    const uint64_t a = k < 0 ? (uint64_t) (-k) : (uint64_t) k;
+    int p = 0;                                        /* a's msb position: a < 2^(p+1) */
+    while ((a >> (p + 1)) != 0) ++p;
+    const uint64_t mant = (a - (1ull << p)) << (10 - p);
+    return (uint16_t) (s | ((uint32_t) (p + 5) << 10) | (uint32_t) mant);
+}
+
+/* A package with `layers` rows of n*k values in [0,1), every one exactly k/1024 -- exact in f32
+ * and in f16, so an f32 file and an f16 file of the same rows hold identical values and their
+ * loads must agree bit for bit, with no tolerance anywhere. */
+GgufWriter rows_vector(int64_t n, int layers, int64_t k = 1) {
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.ints.push_back({ "controlvector.layer_count", (int32_t) layers });
+    for (int l = 1; l <= layers; ++l) {
+        std::vector<float> d((size_t) (n * k));
+        for (size_t i = 0; i < d.size(); ++i)
+            d[i] = (float) ((int64_t) ((i * 7 + (size_t) l * 13) % 1024) - 512) / 1024.0f;
+        w.tensors.push_back({ "direction." + std::to_string(l), std::move(d), k });
+    }
+    return w;
+}
+
+/* The same package stored half-width. type 1 (F16) keeps every value exactly; type 2 (BF16)
+ * writes arbitrary bits -- such a file must be refused before its contents are read. */
+GgufWriter to_half_storage(const GgufWriter& w, int type) {
+    GgufWriter o = w;
+    for (auto& t : o.tensors) {
+        t.h.resize(t.data.size());
+        for (size_t i = 0; i < t.data.size(); ++i) {
+            t.h[i] = type == 1
+                ? half_of_1024ths((int64_t) std::llround(t.data[i] * 1024.0))
+                : (uint16_t) (0x3c00u | (i & 0x3ffu));
+        }
+        t.type = type;
+    }
+    return o;
 }
 
 struct Loaded {
@@ -154,6 +213,60 @@ TEST(a_vector_of_the_wrong_width_is_refused) {
     const Loaded l = load(make_vector(2048, 47), 2560, 48, "wrong-width.gguf");
     CHECK(l.rc < 0);
     CHECK(l.err.find("2560") != std::string::npos);
+}
+
+TEST(f16_direction_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The published package's rows stored f16 instead of f32. Both files hold identical values
+     * (every row value is k/1024, exact in f16), so the loads must be bit-identical: the f16
+     * file is exactly as faithful as its own storage, no less. This is the whole contract of
+     * the f16 payload. */
+    const GgufWriter f32w = rows_vector(640, 6);
+    const Loaded a = load(f32w, 640, 7, "twin-f32.gguf");
+    const Loaded b = load(to_half_storage(f32w, 1), 640, 7, "twin-f16.gguf");
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.n_dirs, a.cv.n_dirs);
+    CHECK_EQ(b.cv.rank, a.cv.rank);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+    /* And the rows are the values themselves, so the normalised rows carry unit length. */
+    for (int l = 1; l <= 6; ++l) {
+        double ss = 0.0;
+        for (int64_t i = 0; i < 640; ++i)
+            ss += (double) b.cv.dir[(size_t) (l * 640 + i)] *
+                  (double) b.cv.dir[(size_t) (l * 640 + i)];
+        CHECK_NEAR(std::sqrt(ss), 1.0, 1e-5);
+    }
+}
+
+TEST(f16_per_stream_rows_load_exactly_as_the_f32_file_of_the_same_values) {
+    /* The same through the per-stream loader: [n, 2] rows, the shape every recent package
+     * (hy4, ernie) ships. */
+    const GgufWriter f32w = rows_vector(512, 5, 2);
+    const Loaded a = load(f32w, 512, 6, "twin2d-f32.gguf");
+    const Loaded b = load(to_half_storage(f32w, 1), 512, 6, "twin2d-f16.gguf");
+    CHECK_OK(a.rc);
+    CHECK_OK(b.rc);
+    CHECK_EQ(b.cv.rank, (int64_t) 2);
+    CHECK_EQ(b.cv.rank, a.cv.rank);
+    CHECK(b.cv.dir.size() == a.cv.dir.size());
+    CHECK(std::memcmp(b.cv.dir.data(), a.cv.dir.data(), b.cv.dir.size() * sizeof (float)) == 0);
+    CHECK(std::memcmp(b.cv.scales.data(), a.cv.scales.data(),
+                      b.cv.scales.size() * sizeof (float)) == 0);
+}
+
+TEST(a_direction_stored_in_another_16_bit_format_is_refused) {
+    /* bf16 is the other 16-bit kind a GGUF carries, and the one a caller might mistake for f16.
+     * Directions accept f32 and f16 and nothing else, in both shapes -- a misread basis or
+     * exponent layout would steer the model with noise. */
+    const Loaded one_d = load(to_half_storage(rows_vector(640, 2), 2), 640, 3, "bf16-1d.gguf");
+    CHECK(one_d.rc < 0);
+    CHECK(one_d.err.find("neither F32 nor F16") != std::string::npos);
+    const Loaded two_d = load(to_half_storage(rows_vector(512, 2, 2), 2), 512, 3, "bf16-2d.gguf");
+    CHECK(two_d.rc < 0);
+    CHECK(two_d.err.find("F32 or F16") != std::string::npos);
 }
 
 TEST(a_layer_range_with_a_gap_is_refused) {

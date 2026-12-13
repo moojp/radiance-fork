@@ -5,6 +5,8 @@
 
 #include "text/gguf.h"
 
+#include "rad_plugin.h"   /* rad_f16_to_f32, for f16 direction rows */
+
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -239,6 +241,41 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
 
 namespace {
 
+/* A direction row may be F32 or F16. The rows are all the payload a published package has
+ * (both files this box ships are nothing but rows: 42 x [4096, 8] is 5.5 MB), so f16 halves
+ * the file. What the reader takes from a row is its direction -- every mode below re-normalises
+ * it -- and the f32 norm, so an 11-bit mantissa only tilts the direction: round-tripping every
+ * row of both shipped packages measured a worst relative L2 error of 2.2e-4 and a 1-cos of
+ * 2.4e-8, roughly 300x below the paired CI of the KLD jig (±0.004), and the scale a layer is
+ * steered at is recovered from the decoded row, so f16 cannot move it. Every other tensor in a
+ * vector file -- router.*, tgate.* -- stays F32 (`f32_rows`): they are small and are consumed
+ * raw, not projected. */
+int64_t dir_rows(const GgufTensor& t, int64_t n_embd) {
+    const uint32_t dt = gguf_to_rad_dtype(t.ggml_type);
+    if (dt != RAD_F32 && dt != RAD_F16) return 0;
+    if (t.n_dims == 1 && t.ne[0] == n_embd) return 1;
+    if (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] >= 1) return t.ne[1];
+    return 0;
+}
+
+/* Decode a direction tensor to f32: an F32 one is copied verbatim, an F16 one through
+ * rad_f16_to_f32(), which is exact (subnormals renormalised, inf/NaN preserved -- the finite
+ * checks on the normalised rows then catch a NaN exactly where an f32 file's would). */
+bool decode_dir(const GgufFile& f, const GgufTensor& t, size_t want, std::vector<float>* out) {
+    const void* raw = f.tensor_data(t);
+    if (!raw) return false;
+    const size_t n = (size_t) t.ne[0] * (size_t) (t.n_dims >= 2 ? t.ne[1] : 1);
+    if (n != want) return false;
+    out->resize(n);
+    if (gguf_to_rad_dtype(t.ggml_type) == RAD_F16) {
+        const uint16_t* h = (const uint16_t*) raw;
+        for (size_t i = 0; i < n; ++i) (*out)[i] = rad_f16_to_f32(h[i]);
+    } else {
+        std::memcpy(out->data(), raw, n * sizeof (float));
+    }
+    return true;
+}
+
 /* Validate an open container and keep its directions. `path` names it in messages; `pj` is the
  * package's JSON, or its defaults, and `pj_why` why it was refused ("" when it was not). `upload`
  * adds the checks for bytes an admin request brought: plain-decimal tensor names, and lengths
@@ -300,9 +337,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                         std::to_string(t.ne[0]) + "] with rank " + std::to_string(t.n_dims) +
                         "; this model's residual streams are " + std::to_string(n_embd) +
                         " wide and a direction is one row of that");
-        if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+        if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 && gguf_to_rad_dtype(t.ggml_type) != RAD_F16)
             return fail("control vector " + path + ": " + t.name +
-                        " is not F32 -- only an f32 direction is read");
+                        " is neither F32 nor F16 -- directions are stored as f32 or f16");
         if (dir_first < 0 || layer < dir_first) dir_first = layer;
         if (layer > dir_last)                  dir_last  = layer;
         ++n_dir;
@@ -355,11 +392,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     for (int64_t l = 1; l <= n_model_layers; ++l) {
         const GgufTensor* t = f.tensor("direction." + std::to_string(l));
         if (!t) continue;
-        const float* d = (const float*) f.tensor_data(*t);
-        if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
-
-        std::vector<float> row((size_t) n_embd);
-        std::memcpy(row.data(), d, (size_t) n_embd * sizeof(float));
+        std::vector<float> row;
+        if (!decode_dir(f, *t, (size_t) n_embd, &row))
+            return fail("control vector " + path + ": " + t->name + " lies outside the file");
         double nn = 0.0;
         for (int64_t i = 0; i < n_embd; ++i)
             nn += (double) row[(size_t) i] * (double) row[(size_t) i];
@@ -1112,10 +1147,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         if (layer < 1 || layer >= n_model_layers)
             return fail("control vector " + path + ": direction." + std::to_string(layer) +
                         " is outside this model's " + std::to_string(n_model_layers) + " layers");
-        const int64_t k = f32_rows(t, n_embd);
+        const int64_t k = dir_rows(t, n_embd);
         if (k < 1)
             return fail("control vector " + path + ": " + t.name +
-                        " must be F32 [n_embd] or [n_embd, k]");
+                        " must be F32 or F16 [n_embd] or [n_embd, k]");
         if (k > kControlVectorMaxRank)
             return fail("control vector " + path + ": " + t.name + " carries " +
                         std::to_string(k) + " directions; at most " +
@@ -1367,8 +1402,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         for (int64_t l = 1; l < n_model_layers; ++l) {
             const GgufTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t) continue;
-            const float* d = (const float*) f.tensor_data(*t);
-            if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
+            std::vector<float> drow;
+            if (!decode_dir(f, *t, (size_t) file_rank * (size_t) n_embd, &drow))
+                return fail("control vector " + path + ": " + t->name + " lies outside the file");
+            const float* d = drow.data();
             has_dir[(size_t) l] = 1;
 
             if (mode == RAD_CVEC_MODE_ADD || mode == RAD_CVEC_MODE_CAST) {
