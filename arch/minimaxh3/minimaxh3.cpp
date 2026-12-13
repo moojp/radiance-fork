@@ -3694,6 +3694,35 @@ static void step_audio(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_audio, n));
 }
 
+/* The decoder's ViT over R rows of `tiles` tiles at `x`, its pixels to `out`. */
+static void step_vit(RadCtx* c, const Model& m, const RadOperand& x, const RadOperand& pos,
+                     int64_t R, int64_t tiles, const RadOperand& out) {
+    const int64_t dim = m.vdim;
+    for (const VitBlock& B : m.vit) {
+        RAD_ISSUE_N(c, B.op_n1, R, x, RAD_W(B.w_n1), brows(m.b_vn, R));
+        RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_vn, R), RAD_W(B.w_qkv), RAD_W(B.b_qkv), RAD_NONE,
+                    brows(m.b_vqkv, R));
+        RAD_ISSUE_N(c, B.op_qkr, R, brows(m.b_vqkv, R), pos, RAD_NONE, RAD_NONE);
+        RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_vqkv, 0, dim, R), bcol(m.b_vqkv, dim, dim, R),
+                    bcol(m.b_vqkv, 2 * dim, dim, R), brows(m.b_dcu, tiles + 1),
+                    brows(m.b_vattn, R));
+        RAD_ISSUE_N(c, B.op_o, R, brows(m.b_vattn, R), RAD_W(B.w_o), RAD_W(B.b_o), RAD_NONE,
+                    brows(m.b_vo, R));
+        RAD_ISSUE_N(c, B.op_s1, R, brows(m.b_vo, R), RAD_W(B.s1), brows(m.b_vt, R));
+        RAD_ISSUE_N(c, B.op_r1, R, x, brows(m.b_vt, R), x);
+        RAD_ISSUE_N(c, B.op_n2, R, x, RAD_W(B.w_n2), brows(m.b_vn, R));
+        RAD_ISSUE_N(c, B.op_up, R, brows(m.b_vn, R), RAD_W(B.w_up), RAD_W(B.b_up), RAD_NONE,
+                    brows(m.b_vup, R));
+        RAD_ISSUE_N(c, B.op_act, R, brows(m.b_vup, R), brows(m.b_vact, R));
+        RAD_ISSUE_N(c, B.op_down, R, brows(m.b_vact, R), RAD_W(B.w_down), RAD_W(B.b_down),
+                    RAD_NONE, brows(m.b_vo, R));
+        RAD_ISSUE_N(c, B.op_s2, R, brows(m.b_vo, R), RAD_W(B.s2), brows(m.b_vt, R));
+        RAD_ISSUE_N(c, B.op_r2, R, x, brows(m.b_vt, R), x);
+    }
+    RAD_ISSUE_N(c, m.op_vnorm, R, x, RAD_W(m.w_vno), RAD_W(m.b_vno), brows(m.b_vn, R));
+    RAD_ISSUE_N(c, m.op_vproj, R, brows(m.b_vn, R), RAD_W(m.w_vpo), RAD_W(m.b_vpo), RAD_NONE, out);
+}
+
 /* One chunk of frames: the latents, this rank's tiles through the ViT, every rank's gathered, and
  * the stitch into the chunk's frames. */
 static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
@@ -3722,30 +3751,7 @@ static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
         const RadOperand pos = bcol(m.b_dpos, 0, R, 3);
         RAD_ISSUE_N(c, m.op_dpos, R, pos);
         RAD_ISSUE_N(c, m.op_dcu, mine + 1, brows(m.b_dcu, mine + 1));
-        for (const VitBlock& B : m.vit) {
-            RAD_ISSUE_N(c, B.op_n1, R, x, RAD_W(B.w_n1), brows(m.b_vn, R));
-            RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_vn, R), RAD_W(B.w_qkv), RAD_W(B.b_qkv), RAD_NONE,
-                        brows(m.b_vqkv, R));
-            RAD_ISSUE_N(c, B.op_qkr, R, brows(m.b_vqkv, R), pos, RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_vqkv, 0, dim, R), bcol(m.b_vqkv, dim, dim, R),
-                        bcol(m.b_vqkv, 2 * dim, dim, R), brows(m.b_dcu, mine + 1),
-                        brows(m.b_vattn, R));
-            RAD_ISSUE_N(c, B.op_o, R, brows(m.b_vattn, R), RAD_W(B.w_o), RAD_W(B.b_o), RAD_NONE,
-                        brows(m.b_vo, R));
-            RAD_ISSUE_N(c, B.op_s1, R, brows(m.b_vo, R), RAD_W(B.s1), brows(m.b_vt, R));
-            RAD_ISSUE_N(c, B.op_r1, R, x, brows(m.b_vt, R), x);
-            RAD_ISSUE_N(c, B.op_n2, R, x, RAD_W(B.w_n2), brows(m.b_vn, R));
-            RAD_ISSUE_N(c, B.op_up, R, brows(m.b_vn, R), RAD_W(B.w_up), RAD_W(B.b_up), RAD_NONE,
-                        brows(m.b_vup, R));
-            RAD_ISSUE_N(c, B.op_act, R, brows(m.b_vup, R), brows(m.b_vact, R));
-            RAD_ISSUE_N(c, B.op_down, R, brows(m.b_vact, R), RAD_W(B.w_down), RAD_W(B.b_down),
-                        RAD_NONE, brows(m.b_vo, R));
-            RAD_ISSUE_N(c, B.op_s2, R, brows(m.b_vo, R), RAD_W(B.s2), brows(m.b_vt, R));
-            RAD_ISSUE_N(c, B.op_r2, R, x, brows(m.b_vt, R), x);
-        }
-        RAD_ISSUE_N(c, m.op_vnorm, R, x, RAD_W(m.w_vno), RAD_W(m.b_vno), brows(m.b_vn, R));
-        RAD_ISSUE_N(c, m.op_vproj, R, brows(m.b_vn, R), RAD_W(m.w_vpo), RAD_W(m.b_vpo), RAD_NONE,
-                    brows(m.b_vpix, R));
+        step_vit(c, m, x, pos, R, mine, brows(m.b_vpix, R));
     }
     rad_buf pix = m.b_vpix;
     if (m.W > 1) {
@@ -4327,30 +4333,7 @@ static void step_img_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
         const int64_t n = std::min<int64_t>(kImgDecTiles, mine - a), R = n * P;
         const RadOperand x = brow_slice(m.b_vx, (t0 + a) * P, R, dim);
         const RadOperand pos = bcol_at(m.b_dpos, 1, RB, 0, R, 2);
-        for (const VitBlock& B : m.vit) {
-            RAD_ISSUE_N(c, B.op_n1, R, x, RAD_W(B.w_n1), brows(m.b_vn, R));
-            RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_vn, R), RAD_W(B.w_qkv), RAD_W(B.b_qkv), RAD_NONE,
-                        brows(m.b_vqkv, R));
-            RAD_ISSUE_N(c, B.op_qkr, R, brows(m.b_vqkv, R), pos, RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_vqkv, 0, dim, R), bcol(m.b_vqkv, dim, dim, R),
-                        bcol(m.b_vqkv, 2 * dim, dim, R), brows(m.b_dcu, n + 1),
-                        brows(m.b_vattn, R));
-            RAD_ISSUE_N(c, B.op_o, R, brows(m.b_vattn, R), RAD_W(B.w_o), RAD_W(B.b_o), RAD_NONE,
-                        brows(m.b_vo, R));
-            RAD_ISSUE_N(c, B.op_s1, R, brows(m.b_vo, R), RAD_W(B.s1), brows(m.b_vt, R));
-            RAD_ISSUE_N(c, B.op_r1, R, x, brows(m.b_vt, R), x);
-            RAD_ISSUE_N(c, B.op_n2, R, x, RAD_W(B.w_n2), brows(m.b_vn, R));
-            RAD_ISSUE_N(c, B.op_up, R, brows(m.b_vn, R), RAD_W(B.w_up), RAD_W(B.b_up), RAD_NONE,
-                        brows(m.b_vup, R));
-            RAD_ISSUE_N(c, B.op_act, R, brows(m.b_vup, R), brows(m.b_vact, R));
-            RAD_ISSUE_N(c, B.op_down, R, brows(m.b_vact, R), RAD_W(B.w_down), RAD_W(B.b_down),
-                        RAD_NONE, brows(m.b_vo, R));
-            RAD_ISSUE_N(c, B.op_s2, R, brows(m.b_vo, R), RAD_W(B.s2), brows(m.b_vt, R));
-            RAD_ISSUE_N(c, B.op_r2, R, x, brows(m.b_vt, R), x);
-        }
-        RAD_ISSUE_N(c, m.op_vnorm, R, x, RAD_W(m.w_vno), RAD_W(m.b_vno), brows(m.b_vn, R));
-        RAD_ISSUE_N(c, m.op_vproj, R, brows(m.b_vn, R), RAD_W(m.w_vpo), RAD_W(m.b_vpo), RAD_NONE,
-                    brow_slice(m.b_vpix, a * P, R, px));
+        step_vit(c, m, x, pos, R, n, brow_slice(m.b_vpix, a * P, R, px));
     }
     rad_buf pix = m.b_vpix;
     if (m.W > 1) {
