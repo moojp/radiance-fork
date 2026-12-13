@@ -5,10 +5,10 @@
  * system turn the generator drops; a transparent background is requested in the model's trained
  * wording. Each edit picture is resized to the model's reference area at its own aspect (PIL's
  * premultiplied Lanczos, as diffusers does) and read twice: as RGBA by the generator's encoder,
- * and composited on white by the conditioning network's. A model with a minimum generation area
- * makes a smaller image on a canvas of that area at its aspect and resizes it back. With a mask,
- * the first picture is repainted where the mask is transparent; the rest is restored exactly
- * after decoding.
+ * and composited on white by the conditioning network's; a model may size each copy by its short
+ * edge instead. A model with a minimum generation area makes a smaller image on a canvas of that
+ * area at its aspect and resizes it back. With a mask, the first picture is repainted where the
+ * mask is transparent; the rest is restored exactly after decoding.
  *
  * Extensions, under vLLM-Omni's names: `seed`, `negative_prompt` with `true_cfg_scale`
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
@@ -112,6 +112,20 @@ void canvas_for_area(int32_t w, int32_t h, int64_t min_area, int32_t mult, int32
     *ch = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
 }
 
+/* A picture whose short edge is outside [lo, hi] resized at its aspect so the short edge lands on
+ * the nearer bound, each side rounded as canvas_for_area rounds; the picture's own size when it
+ * is inside (MiniMax-H3-Image's resize_reference_image). */
+void short_edge_dims(int32_t w, int32_t h, int64_t lo, int64_t hi, int32_t mult, int32_t* ow,
+                     int32_t* oh) {
+    const int32_t s = std::min(w, h);
+    *ow = w;
+    *oh = h;
+    if (s >= lo && s <= hi) return;
+    const double k = (double)(s < lo ? lo : hi) / s;
+    *ow = std::max(mult, (int32_t)std::nearbyint(w * k / mult) * mult);
+    *oh = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
+}
+
 /* An image made on a canvas, resized back to the request's w x h (PIL's LANCZOS). */
 void resize_back(gen::Image* im, int32_t w, int32_t h) {
     if (im->ch == 3) {
@@ -145,13 +159,14 @@ gen::Pixels to_pixels(const mm::FrameRGBA& f, int ch) {
     return p;
 }
 
-/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize). */
-mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h) {
+/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize), or with
+ * `top_left` the window at its top-left corner. */
+mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h, bool top_left = false) {
     mm::FrameRGBA o;
     o.w = w;
     o.h = h;
     o.rgba.resize((size_t)w * h * 4);
-    const int32_t x0 = (f.w - w) / 2, y0 = (f.h - h) / 2;
+    const int32_t x0 = top_left ? 0 : (f.w - w) / 2, y0 = top_left ? 0 : (f.h - h) / 2;
     for (int32_t y = 0; y < h; ++y)
         std::memcpy(&o.rgba[(size_t)y * w * 4], &f.rgba[((size_t)(y0 + y) * f.w + x0) * 4],
                     (size_t)w * 4);
@@ -503,7 +518,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         if (have_mask) {
             if (!(info.cond_opts & RAD_GEN_COND_INPAINT))
-                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0 ||
+                                                                  info.vit_short_max > 0
                     ? "masks are not supported for instruction edits"
                     : "this model does not support masked edits"), req.peer);
             std::string why;
@@ -698,24 +714,28 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             const int32_t ch = std::clamp((int32_t)std::lround(rh / scale), 1, f.h);
             if (cw == f.w && ch == f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
             else mm::resize_lanczos_rgba(crop_centre(f, cw, ch), rw, rh, &rs);
-        } else if (info.ref_shrink_only) {
-            /* Shrunk to the reference area only when larger, then cut to the size multiple. */
+        } else if (info.ref_short_max > 0 || info.ref_shrink_only) {
+            /* Sized by its short edge, or shrunk to the reference area only when larger; then cut
+             * to the multiple. */
+            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
             const double area = (double)f.w * f.h;
-            if (area > (double)info.ref_area) {
+            rw = f.w;
+            rh = f.h;
+            if (info.ref_short_max > 0) {
+                short_edge_dims(f.w, f.h, info.ref_short_min, info.ref_short_max, rm, &rw, &rh);
+            } else if (area > (double)info.ref_area) {
                 const double k = std::sqrt((double)info.ref_area / area);
                 rw = std::max<int32_t>(1, (int32_t)(f.w * k));
                 rh = std::max<int32_t>(1, (int32_t)(f.h * k));
-                mm::resize_lanczos_rgba(f, rw, rh, &rs);
-            } else {
-                rs = f;
             }
-            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
+            if (rw != f.w || rh != f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
+            else rs = f;
             const int32_t cw = rs.w / rm * rm, ch = rs.h / rm * rm;
             if (cw <= 0 || ch <= 0)
                 return error_response(err_bad("image", "a picture must be at least " +
                                                            std::to_string(rm) + " pixels a side"),
                                       req.peer);
-            if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch);
+            if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch, info.ref_crop_top_left);
         } else {
             dims_for((double)info.ref_area, (double)f.w / (double)f.h, mult, &rw, &rh);
             mm::resize_lanczos_rgba(f, rw, rh, &rs);
@@ -729,6 +749,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::resize_bilinear_rgba(f, std::max(1, (int32_t)std::lround(f.w * scale)),
                                     std::max(1, (int32_t)std::lround(f.h * scale)), &ground);
             mm::composite_white(ground, &rgb);
+        } else if (info.vit_short_max > 0) {
+            int32_t vw = 0, vh = 0;
+            short_edge_dims(f.w, f.h, info.vit_short_min, info.vit_short_max, mult, &vw, &vh);
+            mm::FrameRGBA vrs;
+            if (vw != f.w || vh != f.h) mm::resize_lanczos_rgba(f, vw, vh, &vrs);
+            else vrs = f;
+            mm::composite_white(vrs, &rgb);
         } else if (info.vit_ref_area > 0) {
             int32_t vw = 0, vh = 0;
             dims_for((double)info.vit_ref_area, (double)f.w / (double)f.h, mult, &vw, &vh);

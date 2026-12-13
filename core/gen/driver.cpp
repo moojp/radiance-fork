@@ -233,6 +233,8 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
     int64_t ref_tok_sum = 0;
     int64_t px = 0;
     const int64_t max_ref_tok = ref_tokens_max(d);
+    /* The vision tower's copy of a picture is sized apart from the generator's. */
+    const bool vit_own = d.vit_ref_area > 0 || d.vit_short_max > 0;
     for (const Pixels& p : r->refs) {
         if (p.w <= 0 || p.h <= 0 || (int64_t)p.w > max_px_ / p.h ||
             (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels)
@@ -241,10 +243,14 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         if (d.ref_latent_scale > 0 && (p.w % d.ref_latent_scale || p.h % d.ref_latent_scale))
             return no("a reference picture's sides must be whole multiples of " +
                       std::to_string(d.ref_latent_scale) + " pixels");
+        if (d.ref_short_max > 0 && (int64_t)p.w * p.h > d.ref_area)
+            return no("a reference picture of " + std::to_string(p.w) + "x" +
+                      std::to_string(p.h) + " is more than the model's " +
+                      std::to_string(d.ref_area) + " pixels");
         if (grounded_joint_ &&
             (p.w % d.latent_scale || p.h % d.latent_scale ||
-             (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
-             (d.vit_ref_area > 0 && ref_tok > max_ref_tok)))
+             (!vit_own && (p.w > r->width || p.h > r->height)) ||
+             (vit_own && ref_tok > max_ref_tok)))
             return no("the reference picture does not fit the latent grid");
         px += (int64_t)p.w * p.h;
         ref_tok_sum += ref_tok;
@@ -258,8 +264,8 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         if (grounded_joint_) {
             const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
             const int64_t txt_cap = decl_.cond_rows -
-                                    decl_.max_refs * (d.vit_ref_area > 0 ? max_ref_tok : decl_.max_tokens);
-            const bool over = d.vit_ref_area > 0
+                                    decl_.max_refs * (vit_own ? max_ref_tok : decl_.max_tokens);
+            const bool over = vit_own
                                   ? (txt_tok <= 0 || txt_tok + ref_tok_sum > decl_.cond_rows ||
                                      (txt_cap > 0 && txt_tok > txt_cap))
                                   : (txt_tok > txt_cap);

@@ -1362,6 +1362,18 @@ typedef struct RadGeneratorDecl {
      * (at least one), and the decoded image is resized back to the request's size (PIL's
      * LANCZOS). 0: every image is made at its request's size. Not with RAD_GEN_COND_INPAINT. */
     int64_t     min_gen_area;
+
+    /* ---- appended with short-edge references */
+    /* With `ref_short_max` > 0, a reference picture is sized by its short edge: kept when that is
+     * in [ref_short_min, ref_short_max], otherwise resized at its aspect (PIL's LANCZOS) so the
+     * short edge lands on the nearer bound, each side rounded to the nearest reference multiple
+     * (at least one), then cut to that multiple. `ref_area` stays the most pixels one may have,
+     * which the core sizes its staging for. `vit_short_*` size the vision tower's copy the same
+     * way, rounded to `size_multiple` and in place of `vit_ref_area`. 0: the area rules above. */
+    int64_t     ref_short_min, ref_short_max;
+    int64_t     vit_short_min, vit_short_max;
+    /* 1: a reference picture is cut to its multiple from the top-left corner; 0: centred. */
+    int32_t     ref_crop_top_left;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */

@@ -1260,4 +1260,42 @@ TEST(a_small_request_is_made_on_a_canvas_and_resized_back) {
     CHECK_EQ(s.last().height, 512);
 }
 
+/* References sized by their short edge: a short one scaled up to the lower bound, a long one down
+ * to the upper, one inside kept and cut to the multiple from its top-left corner; the vision
+ * tower's copy at its exact short edge. */
+TEST(references_are_sized_by_their_short_edge) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.max_refs = 3;
+    s.img.inf.ref_area = 512 * 512;
+    s.img.inf.ref_short_min = 64;
+    s.img.inf.ref_short_max = 128;
+    s.img.inf.vit_short_min = 96;
+    s.img.inf.vit_short_max = 96;
+    s.img.inf.ref_crop_top_left = true;
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "x" }, { "size", "256x256" },
+                                    { "image", json::array({ data_url(png(48, 100, 255, 255)),
+                                                             data_url(png(200, 150, 255, 255)),
+                                                             data_url(png(100, 70, 0, 255)) }) } });
+    REQUIRE_EQ(r.status, 200);
+    const auto& refs = s.last().refs;
+    REQUIRE_EQ(refs.size(), (size_t)3);
+    CHECK_EQ(refs[0].w, 64);
+    CHECK_EQ(refs[0].h, 128);
+    CHECK_EQ(refs[1].w, 160);
+    CHECK_EQ(refs[1].h, 128);
+    CHECK_EQ(refs[2].w, 96);
+    CHECK_EQ(refs[2].h, 64);
+    /* Column 48 is the picture's own: transparent, where a centred cut would read column 50. */
+    CHECK_EQ(refs[2].bf16[(size_t)48 * refs[2].ch + 3], (uint16_t)0xBF80);   /* -1 in bf16 */
+    REQUIRE_EQ(s.img.frames.size(), (size_t)3);
+    CHECK_EQ(s.img.frames[0].first, 96);
+    CHECK_EQ(s.img.frames[0].second, 192);
+    CHECK_EQ(s.img.frames[1].first, 128);
+    CHECK_EQ(s.img.frames[1].second, 96);
+    CHECK_EQ(s.img.frames[2].first, 128);
+    CHECK_EQ(s.img.frames[2].second, 96);
+}
+
 RAD_TEST_MAIN()

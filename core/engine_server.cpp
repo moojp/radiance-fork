@@ -1021,12 +1021,17 @@ int Engine::run_server() {
         // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
-                             gd.vit_ref_area <= 0;
+                             gd.vit_ref_area <= 0 && gd.vit_short_max <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
         in.min_gen_area = gd.min_gen_area;
+        in.ref_short_min = gd.ref_short_min;
+        in.ref_short_max = gd.ref_short_max;
+        in.vit_short_min = gd.vit_short_min;
+        in.vit_short_max = gd.vit_short_max;
+        in.ref_crop_top_left = gd.ref_crop_top_left != 0;
         in.ref_multiple = gd.ref_latent_scale > 0 ? gd.ref_latent_scale : gd.size_multiple;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;

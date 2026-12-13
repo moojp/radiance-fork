@@ -280,10 +280,14 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
 }
 
-/* The generation canvas sits past the generator declaration's 464-byte end at ABI 50. */
-TEST(the_generation_canvas_is_appended_past_the_declarations_end) {
+/* The generation canvas and short-edge reference sizing sit past the generator declaration's
+ * 464-byte end at ABI 50. */
+TEST(the_generation_canvas_and_short_edge_references_are_appended_past_the_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, min_gen_area), (size_t)464);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)472);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_short_min), (size_t)472);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)496);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)504);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)512);
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

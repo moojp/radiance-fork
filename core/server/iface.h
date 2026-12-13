@@ -675,6 +675,9 @@ struct ImageGenInfo {
     /* A request under this many pixels is made on a canvas of this area and resized back
      * (RadGeneratorDecl::min_gen_area); 0: none. */
     int64_t min_gen_area = 0;
+    /* RadGeneratorDecl's short-edge reference sizing: 0 for none. */
+    int64_t ref_short_min = 0, ref_short_max = 0, vit_short_min = 0, vit_short_max = 0;
+    bool    ref_crop_top_left = false;
     /* A prompt of fewer tokens after the drop prefix is padded with `pad_token` up to this many
      * (RadGeneratorDecl::min_tokens); 0: no minimum. */
     int64_t min_tokens = 0;
