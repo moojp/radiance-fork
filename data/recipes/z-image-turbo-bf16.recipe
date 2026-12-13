@@ -1,0 +1,15 @@
+# z-image-turbo-bf16.recipe -- Z-Image-Turbo (or the base Z-Image) at bf16.
+#
+#   rad-convert <Z-Image-Turbo pipeline directory> --recipe data/recipes/z-image-turbo-bf16.recipe \
+#       -o z-image-turbo-bf16.rad
+#
+# The text encoder stays as the release holds it (bf16); its last layer and final norm, which the
+# DiT does not read, are not carried. The release stores the DiT and the VAE f32: the q/k norms
+# stay f32, as the attention kernel reads them, and the rest is cast to bf16, as diffusers runs
+# it. The first matching rule decides.
+
+dit.*.q_norm.weight                  cast dtype=f32
+dit.*.k_norm.weight                  cast dtype=f32
+dit.*                                cast dtype=bf16
+ctx.*                                cast dtype=bf16
+vae.*                                cast dtype=bf16

@@ -1,0 +1,30 @@
+# z-image-turbo-iq8r.recipe -- Z-Image-Turbo (or the base Z-Image) with IQ8R linears.
+#
+#   rad-convert <Z-Image-Turbo pipeline directory> --recipe data/recipes/z-image-turbo-iq8r.recipe \
+#       -o z-image-turbo-iq8r.rad
+#
+# Every linear of the text encoder's language model and of the DiT's blocks (the caption and
+# noise refiners included) becomes rotated int8: codes in -127..127 in the 128-wide Hadamard
+# domain with a u8 scale per [1 x 256] of K under a bf16 scale a row, read at i8a8h against int8
+# activations quantised under the same rotation with one scale per (token, 256). Round to nearest
+# with a scale search; no calibration data is read. The DiT's attention outputs keep one bf16
+# scale a 128 instead: their 3840 columns are 1920 a rank on two cards, which whole 128s tile and
+# whole 256s do not. What stays bf16 is read once a pass or less: the embedding table, the caption
+# and image embedders, the pad tokens, the timestep MLP, the modulations, the output layer and the
+# VAE. The language model's last layer and final norm, which the DiT does not read, are not
+# carried. The release stores the DiT and the VAE f32: the q/k norms stay f32, as the attention
+# kernel reads them, and the rest is cast to bf16. The first matching rule decides.
+
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.*.attn_qkv.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dit.*.ffn_in.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.*.ffn_out.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.*.q_norm.weight                  cast dtype=f32
+dit.*.k_norm.weight                  cast dtype=f32
+dit.*                                cast dtype=bf16
+ctx.*                                cast dtype=bf16
+vae.*                                cast dtype=bf16
