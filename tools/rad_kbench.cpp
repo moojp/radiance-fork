@@ -28,6 +28,7 @@
 #include "kfixture.h"
 #include "opshapes.h"
 #include "format/encoding.h"
+#include "rad_host_common.h"
 
 #include "rad_device.h"
 #include "sample/sampler.h"
@@ -3222,8 +3223,9 @@ int main(int argc, char** argv) {
                  * group-major [K/group][Mpad], not an independent input: the reference removes the
                  * zero point through it while a kernel may fold the zero into its codes and never
                  * read it (libhalo's w2a8), so a drawn one sets the two sides apart by that term.
-                 * A group spans whole 16-column steps, so the step order leaves the sums as
-                 * they are. */
+                 * The sums run over the logical columns, read through the step order where the
+                 * dtype stores `a` in it, as quant_act_i8 sums them: right for a group of any
+                 * width, not only one of whole 16-column steps. */
                 if (!unusable && o.op == "gemm_nt_q" && sh.size() > 5 && !sh[0].absent &&
                     !sh[5].absent && sh[0].dtype == RAD_I8 && sh[0].shape.size() == 2 &&
                     sh[5].dtype == RAD_F32 && sh[5].shape.size() == 2) {
@@ -3231,13 +3233,14 @@ int main(int argc, char** argv) {
                     const int64_t am = sh[0].shape[0], ak = sh[0].shape[1];
                     const int64_t ng = sh[5].shape[0], mpad = sh[5].shape[1];
                     if (g.get_i("group", &grp) && grp > 0 && ng * grp == ak && mpad >= am) {
+                        const bool steps = rad_host::i8_steps_dtype(g.get_s("dtype"));
                         const int8_t* av = (const int8_t*)bufs[0].data();
                         float* s = (float*)bufs[5].data();
                         for (int64_t gi = 0; gi < ng; ++gi)
                             for (int64_t m = 0; m < am; ++m) {
                                 int64_t sum = 0;
                                 for (int64_t c = gi * grp; c < (gi + 1) * grp; ++c)
-                                    sum += av[m * ak + c];
+                                    sum += av[m * ak + (steps ? rad_host::i8_step_pos(c) : c)];
                                 s[gi * mpad + m] = (float)sum;
                             }
                         std::copy(bufs[5].begin(), bufs[5].end(), ref_out[5].begin());
