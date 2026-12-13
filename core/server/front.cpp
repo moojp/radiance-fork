@@ -35,8 +35,9 @@ std::string route_id(const std::string& path) {
     return path.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
 
-HttpResponse refuse(const std::string& path, int status, const char* type, const std::string& msg) {
-    return HttpResponse::json_body(status, error_body(path, status, type, msg));
+HttpResponse refuse(const std::string& path, int status, const char* type, const std::string& msg,
+                    const char* code = nullptr) {
+    return HttpResponse::json_body(status, error_body(path, status, type, msg, code));
 }
 
 /* A chat or completion request's model-free checks (precheck_request), by the route's last
@@ -442,12 +443,14 @@ void Front::set_parked(const std::string& name, bool parked) {
     changed_.notify_all();
 }
 
-void Front::fail(const std::string& name, const std::string& why, int64_t retry_ms) {
+void Front::fail(const std::string& name, const std::string& why, const char* code,
+                 int64_t retry_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             p->state = State::Failed;
             p->why = why;
+            p->code = code;
             p->retry_ns = rad_mono_ns() + (uint64_t)std::max<int64_t>(retry_ms, 0) * 1000000ull;
             p->server = nullptr;
         }
@@ -952,19 +955,24 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     if (t->state == State::Failed) {
         /* The failure prose quotes fetch errors and filesystem paths: operator-facing. A
          * stranger learns the model failed -- that is public anyway -- never why. */
-        *refusal = refuse(path, 503, "service_unavailable",
+        const bool again = t->code != "weights_unavailable" && t->code != "unsupported";
+        *refusal = refuse(path, again ? 503 : 500, again ? "service_unavailable" : "server_error",
                           "model '" + named(t) + "' could not be loaded" +
-                              (operator_ok ? ": " + t->why : std::string()));
+                              (operator_ok ? ": " + t->why : std::string()),
+                          t->code.c_str());
         const uint64_t tr = rad_mono_ns();
-        refusal->set_header("Retry-After",
-                            std::to_string(t->retry_ns > tr ? (t->retry_ns - tr) / 1000000000ull + 1 : 1));
+        if (again)
+            refusal->set_header("Retry-After", std::to_string(t->retry_ns > tr
+                                                                  ? (t->retry_ns - tr) / 1000000000ull + 1
+                                                                  : 1));
         return Got::Refused;
     }
     if (t->state != State::Open) {
         if (std::chrono::steady_clock::now() < limit && !stopping()) return Got::Waiting;
         *refusal = refuse(path, 503, "service_unavailable",
                           "model '" + named(t) + "' is " + state_name(t->state) +
-                              " and did not open within the load timeout; try again");
+                              " and did not open within the load timeout; try again",
+                          "load_timeout");
         refusal->set_header("Retry-After", "5");
         return Got::Refused;
     }

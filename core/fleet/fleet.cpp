@@ -466,7 +466,7 @@ private:
         std::string yield_for;
         uint64_t    yield_ns = 0;         /* when it was last asked to yield */
         int64_t     loads = 0, unloads = 0, failures = 0, parks = 0, restores = 0;
-        std::string error;
+        std::string error, error_code;
         bool        resident = false;    /* serving */
         bool        parked = false;      /* held, with part or all of it off the cards */
         std::map<int, int64_t> out;      /* parked: bytes off each card */
@@ -587,7 +587,7 @@ private:
     /* A model that leaves cards quiet closes their kept queues back to `keep`; the number closed. */
     int    trim_quiet_queues(Model& m, const std::vector<int>& cards, int keep, const char* why);
 
-    void   fail(Model& m, const std::string& why);
+    void   fail(Model& m, const std::string& why, const char* code);
     bool   choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std::string* why);
     /* The cards `m` may be placed on: its own list (models.NAME.cards), else the fleet's
      * auto-placement pool (discrete cards when discrete cards exist, so an iGPU is never auto-
@@ -1796,7 +1796,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     if (m.engine->prepare_unload() < 0) {
         /* All producers are joined, but the device can still read the allocations. Keeping
          * this process serving other engines would conceal a terminal device failure. */
-        front_.fail(m.entry.name, "device streams did not drain during unload", 15000);
+        front_.fail(m.entry.name, "device streams did not drain during unload", "load_failed", 15000);
         fatal("model %s: refusing unsafe unload after producer shutdown; exiting for restart",
               m.entry.name.c_str());
     }
@@ -2363,7 +2363,19 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     return RAD_OK;
 }
 
-void Fleet::fail(Model& m, const std::string& why) {
+/* A failed start's kind (Front::fail): out of room, its weights unreadable, a model this build or
+ * these cards cannot run, or anything else. */
+static const char* load_code(int s) {
+    switch (s) {
+    case RAD_E_NOMEM: case RAD_E_FULL: return "insufficient_memory";
+    case RAD_E_IO: case RAD_E_NOTFOUND: case RAD_E_FORMAT: return "weights_unavailable";
+    case RAD_E_SHAPE: case RAD_E_DTYPE: case RAD_E_NOKERNEL: case RAD_E_NOSCHEMA: case RAD_E_SCHEMA:
+    case RAD_E_ABI: case RAD_E_UNSUPPORTED: return "unsupported";
+    default: return "load_failed";
+    }
+}
+
+void Fleet::fail(Model& m, const std::string& why, const char* code) {
     m.room_retries = 0;
     /* A warm load that finds no room is not a failure: nobody asked for the model yet. */
     if (m.warm.exchange(false)) {
@@ -2379,12 +2391,13 @@ void Fleet::fail(Model& m, const std::string& why) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         m.error = why;
+        m.error_code = code;
         ++m.failures;
         m.resident = false;
         m.cards.clear();
     }
     RAD_ERR("model %s: not loaded: %s", m.entry.name.c_str(), why.c_str());
-    front_.fail(m.entry.name, why, 15000);
+    front_.fail(m.entry.name, why, code, 15000);
 }
 
 bool Fleet::start_op(Model& m, int op) {
@@ -2544,7 +2557,7 @@ void Fleet::restore_op(Model& m) {
         RAD_INFO("model %s: no room to come back on card(s) %s (%s); it loads fresh",
                  m.entry.name.c_str(), cards_str(m.cards).c_str(), why.c_str());
         if (!unload(m, 0, "it could not come back on its cards")) {
-            front_.fail(m.entry.name, "device fence prevents restore reload", 15000);
+            front_.fail(m.entry.name, "device fence prevents restore reload", "load_failed", 15000);
             return;
         }
         room.unlock();
@@ -2573,7 +2586,7 @@ void Fleet::restore_op(Model& m) {
     if (urc < 0) {
         RAD_ERR("model %s: could not come back: %s", m.entry.name.c_str(), w.c_str());
         if (!unload(m, 0, "it could not come back")) {
-            front_.fail(m.entry.name, "device fence prevents restore reload", 15000);
+            front_.fail(m.entry.name, "device fence prevents restore reload", "load_failed", 15000);
             return;
         }
         room.unlock();
@@ -2632,7 +2645,7 @@ void Fleet::load_op(Model& m) {
     cfg.card_headroom_mib = card_headroom_mib_;
     if (cfg.proceed_incompatible) Engine::print_unsupported_banner();
     if (!resolve_hf_model(cfg)) {
-        fail(m, "its repository could not be fetched (see the log)");
+        fail(m, "its repository could not be fetched (see the log)", "weights_unavailable");
         return;
     }
     const InFlight in_flight(loads_in_flight_);
@@ -2670,7 +2683,7 @@ void Fleet::load_op(Model& m) {
     {
         std::unique_lock<std::recursive_mutex> room(room_mu_);
         if (!choose_cards(m, cfg, &chosen, &why)) {
-            fail(m, why);
+            fail(m, why, "unsupported");
             return;
         }
         wait_clock.emplace(m.wait_since_ns);
@@ -2707,7 +2720,7 @@ void Fleet::load_op(Model& m) {
                                       humanb(std::max<int64_t>(free_host, 0)) +
                                       " can be made free above the host's floor";
                 room.unlock();
-                fail(m, w);
+                fail(m, w, "insufficient_memory");
                 return;
             }
             m.pools_held.store(pools);
@@ -2737,7 +2750,7 @@ void Fleet::load_op(Model& m) {
             }
             if (grc < 0 && m.warm.load()) {
                 room.unlock();
-                fail(m, w);
+                fail(m, w, "insufficient_memory");
                 return;
             }
             /* No room found: reserved all the same, since it starts anyway. */
@@ -2805,7 +2818,7 @@ void Fleet::load_op(Model& m) {
             demand(name);
             return;
         }
-        fail(m, std::string("startup failed with ") + rad_strerror(s) + " (see the log)");
+        fail(m, std::string("startup failed with ") + rad_strerror(s) + " (see the log)", load_code(s));
         return;
     }
     m.room_retries = 0;
@@ -2837,7 +2850,7 @@ void Fleet::load_op(Model& m) {
         }
         e.reset();
         front_.detach(name, 0);
-        fail(m, "it stopped before it served (see the log)");
+        fail(m, "it stopped before it served (see the log)", "load_failed");
         return;
     }
     /* What it holds on each card: everything its engine allocated, never below the grant. */
@@ -2853,6 +2866,7 @@ void Fleet::load_op(Model& m) {
         m.on_ns = rad_mono_ns();
         ++m.loads;
         m.error.clear();
+        m.error_code.clear();
         m.resident = true;
         m.parked = false;
         m.out.clear();
@@ -3194,7 +3208,7 @@ void Fleet::reap() {
                 m.in_place = false;
             }
             front_.detach(m.entry.name, 0);
-            fail(m, "it stopped while serving (see the log)");
+            fail(m, "it stopped while serving (see the log)", "load_failed");
         }
         m.op.store(kIdle);
     }
@@ -3508,7 +3522,10 @@ std::string Fleet::describe(const std::string& name) {
         j["unloads"] = m.unloads;
         if (m.load_s > 0) j["load_seconds"] = m.load_s;
         if (m.entry.ttl_ms > 0) j["ttl_seconds"] = (double)m.entry.ttl_ms / 1000.0;
-        if (!m.error.empty()) j["error"] = m.error;
+        if (!m.error.empty()) {
+            j["error"] = m.error;
+            j["error_code"] = m.error_code;
+        }
         return j.dump();
     }
     return "{}";

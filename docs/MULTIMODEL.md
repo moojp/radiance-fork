@@ -11,7 +11,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.
 - **Parking & eviction:** When a requested model needs VRAM held by an idle model, the fleet either **parks** the idle model (moving weights to host RAM or `memory.disk-tier` for fast restore) or **unloads** it.
-- **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving.
+- **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving. A request for a model whose load failed is refused with the failure's kind as the error's `code`: `insufficient_memory`, `load_timeout` or `load_failed` as a 503 with `Retry-After`, since asking again may succeed; `weights_unavailable` or `unsupported` as a 500, since it will not until the operator acts. `GET /admin/fleet` shows the same code as the model's `error_code`.
 - **Hot reload:** Send `SIGHUP` or `POST /admin/reload` to re-read `radiance.yaml` (adding/removing models and updating fleet parameters without restarting the front).
 
 ---

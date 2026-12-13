@@ -299,7 +299,7 @@ const char* anthropic_error_type(int status) {
  * if the JSON layer failed. The message can quote a request's decoded path, so bytes that are not
  * UTF-8 become U+FFFD; a JSON body must be UTF-8 for a client to parse it. */
 std::string error_body(const std::string& path, int status, const char* type,
-                       const std::string& msg) {
+                       const std::string& msg, const char* code) {
     std::string esc;
     for (char c : utf8_sanitize(msg)) {
         if (c == '"' || c == '\\') { esc.push_back('\\'); esc.push_back(c); }
@@ -311,7 +311,7 @@ std::string error_body(const std::string& path, int status, const char* type,
         return std::string("{\"type\":\"error\",\"error\":{\"type\":\"") +
                anthropic_error_type(status) + "\",\"message\":\"" + esc + "\"}}";
     return std::string("{\"error\":{\"message\":\"") + esc + "\",\"type\":\"" + type +
-           "\",\"param\":null,\"code\":null}}";
+           "\",\"param\":null,\"code\":" + (code ? std::string("\"") + code + "\"" : "null") + "}}";
 }
 
 const Router::Route* Router::match(const std::string& method, const std::vector<std::string>& segs,

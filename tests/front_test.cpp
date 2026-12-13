@@ -805,7 +805,7 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
     /* A failed front is not demanded while its retry is pending: the request asks the next
      * preference and waits on it instead. */
     CHECK(front.detach("flashnext", 5000));
-    front.fail("flashnext", "boom", 60000);
+    front.fail("flashnext", "boom", "insufficient_memory", 60000);
     CHECK(front.detach("qwen", 5000));
     demanded.clear();
     r = client.Post("/v1/completions", comp_body("coding"), "application/json");
@@ -819,7 +819,7 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
 
     /* Every preference failed within its window: the refusal names the front of the pool and
      * carries its Retry-After -- demand stays quiet until a retry opens. */
-    front.fail("qwen", "boom", 60000);
+    front.fail("qwen", "boom", "insufficient_memory", 60000);
     demanded.clear();
     r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
@@ -1165,7 +1165,7 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
     LoopbackFront lf(loopback_opts("k"));
     Front& front = lf.front;
     front.add("m", {}, 300, false);
-    front.fail("m", "internal detail", 60000);
+    front.fail("m", "internal detail", "load_failed", 60000);
     front.set_operator_rule([](const HttpRequest& q) {
         return q.authenticated || q.raw_peer.empty();
     });
@@ -1189,6 +1189,35 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
         return local_operator(q, "127.0.0.1", {}, false);
     });
     check_health({ { "Origin", "http://evil.test" } }, nullptr);
+}
+
+/* A failed load's refusal names its kind: one asking again may cure is a 503 with Retry-After, one
+ * it cannot is a 500 without. */
+TEST(a_failed_load_is_refused_with_its_kind) {
+    LoopbackFront lf(loopback_opts("k"));
+    Front& front = lf.front;
+    front.add("busy", {}, 300, false);
+    front.add("gone", {}, 300, false);
+    front.fail("busy", "no room", "insufficient_memory", 60000);
+    front.fail("gone", "no file", "weights_unavailable", 60000);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const httplib::Headers key{ { "Authorization", "Bearer k" } };
+    auto ask = [&](const char* model) {
+        return client.Post("/v1/chat/completions", key,
+                           std::string(R"({"model":")") + model + R"(","messages":[{"role":"user","content":"hi"}]})",
+                           "application/json");
+    };
+    auto r = ask("busy");
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 503);
+    CHECK(r->has_header("Retry-After"));
+    CHECK_EQ(json::parse(r->body)["error"].value("code", ""), std::string("insufficient_memory"));
+    r = ask("gone");
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 500);
+    CHECK(!r->has_header("Retry-After"));
+    CHECK_EQ(json::parse(r->body)["error"].value("code", ""), std::string("weights_unavailable"));
 }
 
 /* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the

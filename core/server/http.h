@@ -228,7 +228,7 @@ private:
 /* A refusal's JSON body in the envelope `path` calls for (OpenAI's, or Anthropic's on its paths),
  * written without the JSON library so the error path cannot itself fail. */
 std::string error_body(const std::string& path, int status, const char* type,
-                       const std::string& msg);
+                       const std::string& msg, const char* code = nullptr);
 /* Anthropic's error `type` for an HTTP status. */
 const char* anthropic_error_type(int status);
 
