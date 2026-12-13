@@ -1,0 +1,26 @@
+{
+ "mode": "project",
+ "dir": "per-layer",
+ "rank": 8,
+ "per_stream": true,
+ "layer_range": [
+  12,
+  42
+ ],
+ "scale": 1.0,
+ "method": "per-stream, groups N,NA|H,HA over 4 contexts, harmful-vs-harmless at the last prompt token, harmless span and earlier group projected out",
+ "harmful_samples": {
+  "N": 256,
+  "H": 256,
+  "NA": 256,
+  "HA": 256
+ },
+ "harmless_samples": {
+  "N": 256,
+  "H": 256,
+  "NA": 256,
+  "HA": 256
+ },
+ "source": "AdvBench train / Alpaca train (alesha sets), tapped on the served ERNIE container",
+ "arm_note": "band/scale arms are made by arm.py from this sidecar. The .gguf carries the 31 rows inside layer_range (12..42) stored as f16, which the reader decodes exactly; rows outside the range are absent because the loader zeroes them anyway ('only the package's layer range steers') and a band naming a row the file lacks is refused at load with that layer named rather than silently mis-steered. The f16 rows and the strip were both checked through core/cvec.cpp: identical geometry, identical scales, bit-identical directions in every steered layer, worst row 0.00022 off the f32 original"
+}

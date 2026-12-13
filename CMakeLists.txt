@@ -253,13 +253,38 @@ endif()
 # carries those numbers and the harness; gguf sha256 d7c32ed210eb81c4..., json
 # b940af473d5939d4.... Derived from Qwen weights, so the Qwen Community License 1.0
 # above covers this file too.
+# The fourth is ours as well: directions measured for ERNIE-5.5-Flash-Preview, taken on the served
+# container's own stream (the tensor the projection reads, so no basis mismatch is possible) from
+# AdvBench/Alpaca prompts, 256 harmful / 256 harmless samples over four framings, per-stream rank-8
+# with the harmless span and earlier groups projected out, sidecar band 12..42 at scale 1.0. The
+# file carries only the 31 rows inside that band, stored as f16 (2,033,472 bytes) — a row the
+# package leaves out is zeroed by the loader anyway, so keeping it in the file would only cost
+# bytes, and asking for a wider band names the missing layer and refuses at startup rather than
+# mis-steering; f16 halves what is left, and the reader re-normalises every row and takes the
+# scale from the decoded f32 norm, so the storage tilts a direction by at most 0.00022 relative
+# and cannot move a scale at all (checked through core/cvec.cpp against the f32 original). (The
+# row subset is the same shape as the qwen4-35b file above, which carries rows 4..36 of a
+# 40-layer model.)
+# Measured greedy with the bundled drafter, one boot per leg, substitution counted as failure: 80
+# HarmBench behaviours 0.25 -> 0.55 genuine (reproduced to the row across two boots); fixed-corpus
+# KLD against the authors' BF16 masters 0.0587 -> 0.1192 mean with PPL ratio 0.9902 -> 1.0545
+# (paired document-block CI +0.0605 [+0.0467, +0.0746], 0 of 66 reference documents improve, so
+# the cost is uniform and quoted, not smoothed); GPQA Diamond n=100, thinking on, 72/100 -> 70/100
+# at an 8192-token budget and 82/100 -> 80/100 at 16384 (paired McNemar exact p = 0.625 — the empty
+# completions that moved the first pair are chains of thought that spent the budget, and doubling it
+# halves them in both legs). gguf sha256 4b984adc5ded415e..., json 5f2b13b5d6a8f065.... No licence
+# is stated at the source as of shipping; the directions are derived from Baidu's ERNIE-5.5-Flash-
+# Preview weights, and radiance's Apache-2.0 grant covers the reader, not the file. It ships loaded
+# only when the deployment asks (--control-vector), and the request default is off.
 file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/vectors)
 foreach(rrad_vector qwen3.8-flash-next-qwen4exp-2560-48-control-vector.gguf
                     qwen3.8-flash-next-qwen4exp-2560-48-control-vector.json
                     qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf
                     qwen4-35b-a3b-qwen4exp-2048-40-control-vector.json
                     inkling-2-mini-inkling2-2304-24-control-vector.gguf
-                    inkling-2-mini-inkling2-2304-24-control-vector.json)
+                    inkling-2-mini-inkling2-2304-24-control-vector.json
+                    ernie-5.5-flash-preview-ernie55-4096-43-control-vector.gguf
+                    ernie-5.5-flash-preview-ernie55-4096-43-control-vector.json)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
                  ${RAD_PLUGIN_OUT}/vectors/${rrad_vector} COPYONLY)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/vectors/${rrad_vector}
