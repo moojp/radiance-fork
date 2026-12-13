@@ -108,7 +108,9 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     {
         /* Create the file and register it as live under one lock. A sweep in another thread of
          * this process (an open_disk on the same dir) takes this lock before it removes a file
-         * with our PID, so it never sees one created but not registered yet, and removes it. */
+         * with our PID, so it cannot find a file created but not yet registered and delete it.
+         * Cost: every open_disk and sweep in the process waits for this creation, up to
+         * kMaxOpenRetries opens, even in another dir; open_disk runs at setup, not per step. */
         std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
         for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
             path = new_ckpt_file(dir);
