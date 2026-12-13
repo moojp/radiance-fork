@@ -52,6 +52,30 @@
  * and v (`to_gate_compress`) gates in an attention over the tiles' means. Everything else is the
  * base model's.
  *
+ * ============================== MINIMAX-H3-IMAGE ==============================
+ *
+ * MiniMax-H3-Image (MiniMaxH3ImageModularPipeline, t2i and edit) is the same text encoder,
+ * refiner and denoiser with an image's sequence [text | reference pictures | image], a fixed
+ * six-step schedule (`pipeline.sample_sigmas`) and no guidance. It is served as an image
+ * generator (rad_declare_generator, the JOINT_STEP layout), one image at a time:
+ *
+ *   Prompt: the user's words alone; an edit's names each picture first, "Picture n: " and its
+ *   vision tokens between their markers, which the tower sees at 1024 x 1024 of area. The vision
+ *   tokens, markers included, are modulated as the image is.
+ *
+ *   References: each picture, at most 2048 x 2048 of area, through the video VAE's encoder over
+ *   one frame (in 256-pixel tiles when larger), the posterior's mean normalised by the image
+ *   VAE's statistics. Each step blends them with the request's noise at 0.999 and modulates them
+ *   at the pinned timestep, as the video's references are.
+ *
+ *   Steps: step i reads its own head, `pdd_proj_out.i`, after norm_out, in place of proj_out:
+ *   x += (sigma_i - sigma_i+1) v. The step index is on the device only, so the step's row of the
+ *   modulation tables, its timestep and its head's output are gathered by it.
+ *
+ *   Decoder: the video decoder's ViT over one frame, 24 layers of 1024, 16 x 16-latent tiles with
+ *   a 2D rotary over row and column, run kImgDecTiles tiles at a time and stitched as the video's
+ *   are.
+ *
  * ============================== LATENT UPSCALING ==============================
  *
  * A container may also carry LBH-123-AI's latent upscaler (LatentResizer3D, the pipeline
@@ -171,6 +195,24 @@ static const int kSegMod[kSegs] = { 1, 2, 0 };
  * soundtrack and video, standalone soundtracks and the two latents in their runs. */
 enum { kMaxSegs = 8 };
 
+/* ---- MiniMax-H3-Image. The prompt's own tokens (the model card truncates there), and a reference
+ * picture's in the prompt: the tower sees it at 1024 x 1024 of area, a token a 32 x 32 square
+ * with the slack of its sides' rounding, and the prompt adds its label and markers. */
+enum { kImgPrompt = 4096, kImgVitSide = 1024,
+       kImgVitTok = kImgVitSide * kImgVitSide / 1024 * 11 / 10, kImgVitRows = kImgVitTok + 16 };
+/* Reference pictures: four by default and the model card's sixteen at most, each shrunk to at
+ * most 2048 x 2048 of area for the VAE. */
+enum { kImgRefs = 4, kImgMaxRefs = 16, kImgRefSide = 2048 };
+/* Images are 2048 x 2048 by default, up to the model card's largest 16 MP size, 5024 x 3360. */
+enum { kImgDefSide = 2048 };
+constexpr int64_t kImgMaxPx = 5024LL * 3360;
+/* Its decoder's 2D tiles: 16 x 16 latents, 4 register tokens and one zero token; and the tiles it
+ * runs at once, which bounds its activations whatever the image's size. */
+enum { kImgPeriod = kTile * kTile + kRegs + 1, kImgDecTiles = 32 };
+/* Its cells of the modulation table: the prompt's, and the vision tokens' and image's at the
+ * step's timestep, and the references' at the pinned one. */
+enum { kImgCells = 3 };
+
 /* ================================================================== geometry, on the host */
 /* diffusers' AutoencoderKLMiniMaxH3._split_tiles in latents: the first latent of each tile across
  * a side of `L` latents. The overlaps start at the minimum and the slack goes to them round-robin,
@@ -271,6 +313,25 @@ static int64_t positions(const RadVideoGeom* g, float* pos, int64_t cap) {
     return p.rows;
 }
 
+/* MiniMax-H3-Image's bounds: the pixels and reference pictures a deployment allows, and a step's
+ * rows, the prompt with every picture's vision tokens, their latents and the image's. */
+static int64_t img_area(int64_t requested) {
+    return requested > 0 ? std::min<int64_t>(requested, kImgMaxPx) : kImgMaxPx;
+}
+static int64_t img_refs(int64_t requested) {
+    return requested > 0 ? std::min<int64_t>(requested, kImgMaxRefs) : (int64_t)kImgRefs;
+}
+static int64_t img_text_rows(int64_t refs) { return kImgPrompt + refs * kImgVitRows; }
+/* A reference picture's latent tokens at most: its area over 32 x 32 and the slack of its sides'
+ * rounding, as the driver bounds it. */
+static int64_t img_ref_tokens() {
+    return (int64_t)kImgRefSide * kImgRefSide / (kMult * kMult) * 11 / 10 + 64;
+}
+static int64_t img_cond_rows(int64_t refs) { return img_text_rows(refs) + refs * img_ref_tokens(); }
+static int64_t img_step_rows(int64_t area, int64_t refs) {
+    return img_cond_rows(refs) + area / (kMult * kMult);
+}
+
 /* A decode pass's rows: every tile of the frame, each kPeriod rows. */
 static int64_t decode_rows(const RadVideoGeom* g) {
     if (!g || g->lat_h < kTile || g->lat_w < kTile) return RAD_E_INVAL;
@@ -368,14 +429,27 @@ enum { kEncSlotRowsV = 82 * (kEncMaxSide / 32) * (kEncMaxSide / 32),
  * distilled release's eight, and of the base model's 49. */
 enum { kUpsRefineDistilled = 3, kUpsRefineBase = 12 };
 
+/* MiniMax-H3-Image's conditioning, kept from its COND pass for the steps: the prompt's rows, the
+ * vision tokens' runs in them, and each reference picture's latent grid (16-pixel latents). */
+struct ImgCond {
+    int64_t n_text = 0;
+    std::vector<Ref2VATagRun> runs;
+    std::vector<Ref2VARef> refs;
+};
+
 struct Model {
     Names nm{""};
     Geom  gt{}, gd{}, gr{};      /* text encoder, DiT (step rows), refiner (prompt rows) */
+    /* MiniMax-H3-Image (an image generator), and the lanes, prompt rows and modulation table cells
+     * a block of a lane it keeps, which are the video's constants otherwise. */
+    bool    image = false;
+    int64_t lanes = kMaxLanes, max_text = kMaxText, segs = kMaxSegs;
     int64_t D = 0, S = kMaxSteps;
     int64_t W = 1, Ws = 0;       /* ranks, and a rank's share of a modality's six vectors */
     int64_t maxV = 0, maxA = 0;  /* a lane's video and soundtrack latent rows */
     int64_t max_area = kMaxArea;
     int64_t tiles = 0, tpr = 0;  /* the most tiles a decode carries, and a rank's share of them */
+    int64_t vdim = 0;            /* the video decoder's width */
     int64_t enc_tiles = 0;      /* reference images have their own bounds */
 
     /* ---- the text encoder */
@@ -553,6 +627,26 @@ struct Model {
     rad_buf b_eh = 0, b_a32a = 0, b_a32b = 0, b_a32c = 0, b_a32d = 0, b_agu = 0, b_agu64 = 0;
     rad_buf b_ax2 = 0, b_amb = 0, b_amb2 = 0;
     rad_buf b_enca = 0;              /* [kEncSlotsA * kEncSlotRowsA, kAudioC] f32 PERSIST */
+
+    /* ---- MiniMax-H3-Image: one lane, its fixed schedule (the terminal 0 left out), and a head a
+     * step in place of proj_out (`pdd_proj_out`), all six run and the step's picked. The step
+     * index is on the device only, so the step's table row, timestep and head are gathered by
+     * it. */
+    std::vector<double> sigmas;
+    int64_t max_refs = 0;
+    int32_t vis_start = 0, vis_end = 0;   /* the vision block's marker tokens */
+    std::vector<rad_weight> w_pdd, b_pdd;
+    std::vector<rad_op>     op_pdd;
+    rad_op  op_gmod = 0, op_gnout = 0, op_gt = 0, op_gpdd = 0, op_ipx = 0, op_irefcp = 0;
+    rad_op  op_irefaug = 0;
+    rad_buf b_tsteps = 0;            /* [S, 1] f32 PERSIST: each step's timestep, 1 - sigma */
+    rad_buf b_tcur = 0, b_modr = 0, b_noutr = 0, b_pdd_out = 0;
+    /* Uploaded each pass: {0, 1}, {0, the prompt's rows}, then the modulation groups' bounds and
+     * cells (i32); the step's positions (f32 [3, rows]); an encode's and a decode's geometry. */
+    rad_buf b_iaux = 0, b_ipos = 0, b_egeom = 0, b_dgeom = 0;
+    rad_buf b_encpx = 0;             /* [kImgRefSide^2, 3] f32: a reference picture's pixels */
+    rad_buf b_irefn = 0;             /* [refs' rows, 96] f32: the references as a step reads them */
+    mutable ImgCond icond;
 };
 
 static Model g_model[MAX_SLOTS];
@@ -608,7 +702,33 @@ static rad_op all_reduce(RadBuilder* b, const Geom& g, rad_buf x, int64_t rows, 
 }
 
 /* ================================================================== check_format */
+/* MiniMax-H3-Image says so in its pipeline's class (modular_model_index.json). */
+static bool is_image(const RadModelMeta* meta) {
+    return !std::strcmp(rad_meta_gets(meta, "pipeline._class_name", ""),
+                        "MiniMaxH3ImageModularPipeline");
+}
+
+static int check_format_image(const RadModelMeta* meta) {
+    const std::vector<double> pl = meta_list(meta, "transformer.patch_size");
+    const std::vector<double> sg = meta_list(meta, "pipeline.sample_sigmas");
+    const double pp = (double)kPatch;
+    const bool patch_ok = pl.size() == 3 && pl[0] == 1.0 && pl[1] == pp && pl[2] == pp;
+    const int64_t heads = rad_meta_geti(meta, "transformer.num_pdd_heads", 0);
+    if (!patch_ok || rad_meta_geti(meta, "transformer.in_channels", 0) != kC ||
+        rad_meta_geti(meta, "transformer.rope_freq_dim", 0) != 16 ||
+        rad_meta_geti(meta, "vae.latent_channels", 0) != kC ||
+        rad_meta_geti(meta, "vae.decoder_num_register_tokens", 0) != kRegs ||
+        heads < 1 || heads > kMaxSteps || (int64_t)sg.size() != heads + 1 || sg.back() != 0.0) {
+        fprintf(stderr, "radiance: minimaxh3: the transformer, VAE or schedule is not MiniMax-H3-"
+                        "Image's (patch 1x2x2, 24 latent channels, a head for each of the "
+                        "pipeline's sample_sigmas but the terminal 0)\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
 static int check_format(const RadModelMeta* meta) {
+    if (is_image(meta)) return check_format_image(meta);
     const char* cls = rad_meta_gets(meta, "pipeline._class_name", "");
     if (std::strcmp(cls, "MiniMaxH3ModularPipeline") != 0 &&
         std::strcmp(cls, "MiniMaxH3Pipeline") != 0) {
@@ -946,10 +1066,15 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             || !m.op_ts2) return RAD_E_INVAL;
     }
 
-    /* The lane's tables, a cell a modulation group, kMaxSegs of them. */
-    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { (int64_t)kMaxLanes * S, L * kMaxSegs * m.Ws },
+    /* An image's steps' timesteps, which its COND pass uploads and its steps pick from. */
+    if (m.image) {
+        m.b_tsteps = decl_b(b, nm.f("lane.tsteps"), RAD_F32, { S, 1 }, RAD_BUF_PERSIST);
+        if (!m.b_tsteps) return RAD_E_INVAL;
+    }
+    /* The lane's tables, a cell a modulation group, m.segs of them. */
+    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { m.lanes * S, L * m.segs * m.Ws },
                      RAD_BUF_PERSIST);
-    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { (int64_t)kMaxLanes * S, kMaxSegs * 2 * D },
+    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { m.lanes * S, m.segs * 2 * D },
                       RAD_BUF_PERSIST);
     const int64_t ada_rows = 6 * D;   /* one modality's six vectors */
     m.dit.resize((size_t)L);
@@ -1046,35 +1171,64 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const double theta = rad_meta_getf(meta, "transformer.rope_theta", 10000.0);
     const int64_t rf = rad_meta_geti(meta, "transformer.rope_freq_dim", 16);
     const int gx = kGrpDit;
-    const int64_t La = (int64_t)kMaxLanes;
+    const int64_t La = m.lanes;
+    const bool video = !m.image;
 
     /* ---- the lanes' latents, and the first step's noise */
     m.b_vstate = decl_b(b, nm.f("lane.video"), RAD_F32, { La * m.maxV, kPatchVals }, RAD_BUF_PERSIST);
-    m.b_astate = decl_b(b, nm.f("lane.audio"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
-    m.b_vx0 = decl_b(b, nm.f("lane.video.x0"), RAD_F32, { La * m.maxV, kPatchVals }, RAD_BUF_PERSIST);
-    m.b_ax0 = decl_b(b, nm.f("lane.audio.x0"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
     m.op_rnd_v = rw(b, RAD_OP(b, "randn_lanes",
                               RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
                                          RAD_INT("stride", m.maxV), RAD_STR("dtype", "f32")),
                               RAD_NOWEIGHTS),
                     { m.b_vstate }, { m.b_vstate });
-    m.op_rnd_a = rw(b, RAD_OP(b, "randn_lanes",
-                              RAD_PARAMS(RAD_RANGE("M", 1, m.maxA), RAD_INT("n", kAudioC),
-                                         RAD_INT("stride", m.maxA), RAD_STR("dtype", "f32")),
-                              RAD_NOWEIGHTS),
-                    { m.b_astate }, { m.b_astate });
+    if (video) {
+        m.b_astate = decl_b(b, nm.f("lane.audio"), RAD_F32, { La * m.maxA, kAudioC },
+                            RAD_BUF_PERSIST);
+        m.b_vx0 = decl_b(b, nm.f("lane.video.x0"), RAD_F32, { La * m.maxV, kPatchVals },
+                         RAD_BUF_PERSIST);
+        m.b_ax0 = decl_b(b, nm.f("lane.audio.x0"), RAD_F32, { La * m.maxA, kAudioC },
+                         RAD_BUF_PERSIST);
+        m.op_rnd_a = rw(b, RAD_OP(b, "randn_lanes",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, m.maxA), RAD_INT("n", kAudioC),
+                                             RAD_INT("stride", m.maxA), RAD_STR("dtype", "f32")),
+                                  RAD_NOWEIGHTS),
+                        { m.b_astate }, { m.b_astate });
+    }
 
-    /* ---- this step's modulation, every rank's share of it */
-    const int64_t row = L * kMaxSegs * m.Ws;
-    m.b_modg = decl_b(b, nm.f("dit.mod"), RAD_BF16, { (int64_t)g.world * L * kMaxSegs, m.Ws });
+    /* ---- this step's modulation, every rank's share of it. An image's step picks its row of
+     * the table (and of norm_out's, and its timestep) by the step on the device first. */
+    const int64_t row = L * m.segs * m.Ws;
+    auto pick = [&](rad_buf src, rad_buf y, int64_t n, const char* dtype) {
+        return rw(b, RAD_OP(b, "lane_gather",
+                            RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", n), RAD_INT("stride", 1),
+                                       RAD_STR("dtype", dtype)),
+                            RAD_NOWEIGHTS),
+                  { src }, { y });
+    };
+    if (m.image) {
+        /* {0, 1}, {0, the prompt's rows}, then the groups' bounds and cells: a picture's label
+         * and vision tokens two groups, the prompt, the references and the image one each. */
+        const int64_t groups = 2 * m.max_refs + 3;
+        m.b_iaux = decl_b(b, nm.f("dit.img_aux"), RAD_I32, { 4 + 2 * groups + 1 }, RAD_BUF_PERSIST);
+        m.b_ipos = decl_b(b, nm.f("dit.img_pos"), RAD_F32, { 3, T }, RAD_BUF_PERSIST);
+        m.b_modr = decl_b(b, nm.f("dit.mod_row"), RAD_BF16, { 1, row });
+        m.b_noutr = decl_b(b, nm.f("dit.nout_row"), RAD_BF16, { 1, m.segs * 2 * D });
+        m.b_tcur = decl_b(b, nm.f("dit.t"), RAD_F32, { 1, 1 });
+        m.op_gmod = pick(m.b_ada, m.b_modr, row, "bf16");
+        m.op_gnout = pick(m.b_nout, m.b_noutr, m.segs * 2 * D, "bf16");
+        m.op_gt = pick(m.b_tsteps, m.b_tcur, 1, "f32");
+        if (!m.op_gmod || !m.op_gnout || !m.op_gt) return RAD_E_INVAL;
+    }
+    const rad_buf mod_src = m.image ? m.b_modr : m.b_ada;
+    m.b_modg = decl_b(b, nm.f("dit.mod"), RAD_BF16, { (int64_t)g.world * L * m.segs, m.Ws });
     if (g.world > 1)
         m.op_modg = rw(b, RAD_OP(b, "all_gather",
                                  RAD_PARAMS(RAD_INT("world_size", g.world),
                                             RAD_RANGE("numel", 1, row), RAD_STR("dtype", "bf16")),
                                  RAD_NOWEIGHTS),
-                       { m.b_ada }, { m.b_modg });
+                       { mod_src }, { m.b_modg });
     else
-        m.op_modg = cast_op(b, 1, row, "bf16", "bf16", m.b_ada, m.b_modg);
+        m.op_modg = cast_op(b, 1, row, "bf16", "bf16", mod_src, m.b_modg);
 
     /* ---- the packed sequence: the lane's prompt rows, the soundtrack's and the video's latents
      * through their f32 projections, rounded to bf16 as the reference packs them */
@@ -1095,18 +1249,20 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return RAD_E_UNSUPPORTED;
     }
     m.op_text = rw(b, RAD_OP(b, "lane_gather",
-                             RAD_PARAMS(RAD_RANGE("M", 1, (int64_t)kMaxText), RAD_INT("n", D),
-                                        RAD_INT("stride", (int64_t)kMaxText),
+                             RAD_PARAMS(RAD_RANGE("M", 1, m.max_text), RAD_INT("n", D),
+                                        RAD_INT("stride", m.max_text),
                                         RAD_STR("dtype", "bf16")),
                              RAD_NOWEIGHTS),
                    { m.b_text }, { m.b_h });
-    m.op_ain = dense_bias(b, nm, "dit.audio_in", "transformer.audio_proj_in", RAD_F32, "f32", D,
-                          kAudioC, m.maxA, m.b_astate, m.b_h, &m.w_ain, &m.b_ain,
-                          RAD_ACCESS_PER_TOKEN, gx);
+    if (video)
+        m.op_ain = dense_bias(b, nm, "dit.audio_in", "transformer.audio_proj_in", RAD_F32, "f32",
+                              D, kAudioC, m.maxA, m.b_astate, m.b_h, &m.w_ain, &m.b_ain,
+                              RAD_ACCESS_PER_TOKEN, gx);
     m.op_vin = dense_bias(b, nm, "dit.video_in", "transformer.proj_in", RAD_F32, "f32", D,
                           kPatchVals, m.maxV, m.b_vstate, m.b_h, &m.w_vin, &m.b_vin,
                           RAD_ACCESS_PER_TOKEN, gx);
-    if (!m.op_rnd_v || !m.op_rnd_a || !m.op_modg || !m.op_text || !m.op_ain || !m.op_vin)
+    if (!m.op_rnd_v || (video && (!m.op_rnd_a || !m.op_ain)) || !m.op_modg || !m.op_text ||
+        !m.op_vin)
         return RAD_E_INVAL;
 
     /* ---- the blocks */
@@ -1301,7 +1457,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                       RAD_INT("gated", 1), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(m.w_no_n));
         if (!op) return RAD_E_INVAL;
-        rad_buf rd[4] = { m.b_ao, m.b_modg, m.b_nout, m.b_h };
+        rad_buf rd[4] = { m.b_ao, m.b_modg, m.image ? m.b_noutr : m.b_nout, m.b_h };
         rad_buf wr[2] = { m.b_hn, m.b_h };
         rad_op_reads(b, op, rd, 4);
         rad_op_writes(b, op, wr, 2);
@@ -1310,6 +1466,37 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_hf = decl_b(b, nm.f("dit.hf"), RAD_F32, { (int64_t)kHeadRows, D });
     m.op_hcast = cast_op(b, (int64_t)kHeadRows, D, "bf16", "f32", m.b_hn, m.b_hf);
     m.b_vel = decl_b(b, nm.f("dit.vel"), RAD_F32, { m.maxV, kPatchVals });
+    if (m.image) {
+        /* Every step's head over the image's rows, a region each, then the step's region. */
+        const int64_t S = m.S;
+        m.b_pdd_out = decl_b(b, nm.f("dit.pdd"), RAD_F32, { S * m.maxV, kPatchVals });
+        m.w_pdd.assign((size_t)S, 0);
+        m.b_pdd.assign((size_t)S, 0);
+        m.op_pdd.assign((size_t)S, 0);
+        for (int64_t k = 0; k < S; ++k) {
+            const int ki = (int)k;
+            m.op_pdd[(size_t)k] = dense_bias(b, nm, nm.f("dit.pdd.%d", ki),
+                                             nm.ckpt("transformer.pdd_proj_out.%d", ki), RAD_F32,
+                                             "f32", kPatchVals, D, kHeadRows, m.b_hf, m.b_pdd_out,
+                                             &m.w_pdd[(size_t)k], &m.b_pdd[(size_t)k],
+                                             RAD_ACCESS_PER_TOKEN, gx);
+            if (!m.op_pdd[(size_t)k]) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_op_reads(b, m.op_pdd[(size_t)k], &m.b_hn, 1));
+        }
+        m.op_gpdd = rw(b, RAD_OP(b, "lane_gather",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
+                                            RAD_INT("stride", m.maxV), RAD_STR("dtype", "f32")),
+                                 RAD_NOWEIGHTS),
+                       { m.b_pdd_out }, { m.b_vel });
+        m.op_ev = rw(b, RAD_OP(b, "flow_x0_step",
+                               RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                     { m.b_vel, m.b_vstate }, { m.b_vstate });
+        if (!m.op_hcast || !m.op_ev || !m.op_gpdd || !m.b_iaux || !m.b_ipos) return RAD_E_INVAL;
+        /* The step's timestep, which the sampler reads through an operand. */
+        return rad_op_reads(b, m.op_ev, &m.b_tcur, 1);
+    }
     m.b_avel = decl_b(b, nm.f("dit.avel"), RAD_F32, { m.maxA, kAudioC });
     m.op_vout = dense_bias(b, nm, "dit.video_out", "transformer.proj_out", RAD_F32, "f32",
                            kPatchVals, D, kHeadRows, m.b_hf, m.b_vel, &m.w_vout, &m.b_vout,
@@ -1432,7 +1619,11 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* A decode pass is one chunk: latent frames [5 c, 5 c + 7) unpatchified out of the lane and
  * denormalised, post_quant_conv and proj_in (f32) over every latent, then this rank's share of the
  * tiles (7 x 16 x 16 latents, its registers and a zero token) through the ViT, its pixels gathered
- * across ranks, and the tiles stitched into the chunk's frames. */
+ * across ranks, and the tiles stitched into the chunk's frames.
+ *
+ * MiniMax-H3-Image's decoder is the same ViT over one frame: 16 x 16-latent tiles with a 2D
+ * rotary (row and column, a quarter of the head each), 24 layers of 1024, a token's
+ * 16 x 16 pixels out, and its tiles run kImgDecTiles at a time. */
 static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     const int64_t dim = rad_meta_geti(meta, "vae.decoder_num_attention_heads", 32) *
@@ -1446,18 +1637,25 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const std::vector<double> mean = meta_list(meta, "vae.latents_mean");
     const std::vector<double> sd = meta_list(meta, "vae.latents_std");
     const int64_t rot = (int64_t)(hd * ratio);
-    const int64_t px = 3 * 4 * kScale * kScale;    /* a token's pixels: 3 colours x 4 frames x 16^2 */
-    if ((int64_t)mean.size() != kC || (int64_t)sd.size() != kC || rot % 6 ||
+    /* A token's pixels: 3 colours x 4 frames x 16^2, or one frame of an image. */
+    const int64_t pt = m.image ? 1 : 4, frames = m.image ? 1 : kDecLat;
+    const int64_t period = m.image ? (int64_t)kImgPeriod : (int64_t)kPeriod;
+    const int64_t axes = m.image ? 2 : 3;
+    const int64_t px = 3 * pt * kScale * kScale;
+    if ((int64_t)mean.size() != kC || (int64_t)sd.size() != kC || rot % (2 * axes) ||
         rad_meta_geti(meta, "vae.decoder_num_register_tokens", 0) != kRegs) {
         fprintf(stderr, "radiance: minimaxh3: the video VAE decoder is not the released ViT\n");
         return RAD_E_UNSUPPORTED;
     }
     m.v_mean = join_list(mean);
     m.v_std = join_list(sd);
+    m.vdim = dim;
     const int64_t maxhw = m.max_area / (kScale * kScale);
-    const int64_t vox = (int64_t)kDecLat * maxhw;
-    const int64_t R = m.tpr * kPeriod;               /* this rank's tile rows */
+    const int64_t vox = frames * maxhw;
+    const int64_t R = m.tpr * period;                /* this rank's tile rows */
     const int64_t RA = (int64_t)m.W * R;             /* every rank's, gathered */
+    /* The rows the blocks run at once: a rank's tiles, or an image's kImgDecTiles of them. */
+    const int64_t RB = m.image ? std::min<int64_t>(m.tpr, kImgDecTiles) * period : R;
     const int gv = kGrpVae;
     const int acc = RAD_ACCESS_PER_TOKEN;
 
@@ -1472,8 +1670,11 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_vox2 = decl_b(b, nm.f("vae.vox2"), RAD_F32, { vox, kC });
     {
         RAD_ARCH_TRY(map_copy(b, nm.f("vae.pqc.weight"), nm.ckpt("vae.post_quant_conv.weight")));
-        m.w_pqc = decl_w(b, nm.f("vae.pqc.weight"), RAD_F32, { kC, kC, 1, 1, 1 }, acc,
-                         RAD_SHARD_NONE, grp_layer(gv));
+        /* An image's post_quant_conv is a 2D convolution. */
+        m.w_pqc = m.image ? decl_w(b, nm.f("vae.pqc.weight"), RAD_F32, { kC, kC, 1, 1 }, acc,
+                                   RAD_SHARD_NONE, grp_layer(gv))
+                          : decl_w(b, nm.f("vae.pqc.weight"), RAD_F32, { kC, kC, 1, 1, 1 }, acc,
+                                   RAD_SHARD_NONE, grp_layer(gv));
         m.b_pqc = wcopy(b, nm.f("vae.pqc.bias"), nm.ckpt("vae.post_quant_conv.bias"), RAD_F32,
                         { kC }, acc, gv);
         if (!m.w_pqc || !m.b_pqc) return RAD_E_INVAL;
@@ -1486,42 +1687,45 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_vpin = decl_b(b, nm.f("vae.pin"), RAD_F32, { vox, dim });
     m.op_vpin = dense_bias(b, nm, "vae.proj_in", "vae.decoder.proj_in", RAD_F32, "f32", dim, kC, vox,
                            m.b_vox2, m.b_vpin, &m.w_vpin2, &m.b_vpin2, acc, gv);
-    m.b_vx = decl_b(b, nm.f("vae.x"), RAD_F32, { (int64_t)m.tiles * kPeriod, dim });
+    m.b_vx = decl_b(b, nm.f("vae.x"), RAD_F32, { (int64_t)m.tiles * period, dim });
     m.w_reg = wcopy(b, nm.f("vae.registers"), nm.ckpt("vae.decoder.register_tokens"), RAD_F32,
                     { 1, kRegs, dim }, acc, gv);
     if (!m.w_reg || !m.op_vpin || !m.op_pqc) return RAD_E_INVAL;
     m.op_tiles = rw(b, RAD_OP(b, "vtile_gather",
-                              RAD_PARAMS(RAD_RANGE("M", 1, (int64_t)m.tiles * kPeriod),
+                              RAD_PARAMS(RAD_RANGE("M", 1, (int64_t)m.tiles * period),
                                          RAD_INT("n", dim), RAD_INT("tile", kTile),
-                                         RAD_INT("overlap", kOverlap), RAD_INT("frames", kDecLat),
-                                         RAD_INT("period", kPeriod), RAD_INT("n_reg", kRegs),
+                                         RAD_INT("overlap", kOverlap), RAD_INT("frames", frames),
+                                         RAD_INT("period", period), RAD_INT("n_reg", kRegs),
                                          RAD_STR("dtype", "f32")),
                               RAD_WEIGHTS(m.w_reg)),
                     { m.b_vpin }, { m.b_vx });
-    m.b_dpos = decl_b(b, nm.f("vae.pos"), RAD_F32, { 3, R });
+    /* (time, row, column) a row; an image's rotary reads the last two. */
+    m.b_dpos = decl_b(b, nm.f("vae.pos"), RAD_F32, { 3, RB });
     m.op_dpos = rw(b, RAD_OP(b, "grid_pos3",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("T", kDecLat),
+                             RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("T", frames),
                                         RAD_INT("H", kTile), RAD_INT("W", kTile),
-                                        RAD_INT("period", kPeriod), RAD_F64("scale", 2.0 * M_PI)),
+                                        RAD_INT("period", period), RAD_F64("scale", 2.0 * M_PI)),
                              RAD_NOWEIGHTS),
                    {}, { m.b_dpos });
-    m.b_dcu = decl_b(b, nm.f("vae.cu"), RAD_I32, { m.tpr + 1 });
+    m.b_dcu = decl_b(b, nm.f("vae.cu"), RAD_I32, { RB / period + 1 });
     m.op_dcu = rw(b, RAD_OP(b, "iota",
-                            RAD_PARAMS(RAD_RANGE("M", 1, m.tpr + 1), RAD_INT("start", 0),
-                                       RAD_INT("step", kPeriod)),
+                            RAD_PARAMS(RAD_RANGE("M", 1, RB / period + 1), RAD_INT("start", 0),
+                                       RAD_INT("step", period)),
                             RAD_NOWEIGHTS),
                   {}, { m.b_dcu });
     if (!m.op_tiles || !m.op_dpos || !m.op_dcu) return RAD_E_INVAL;
 
-    m.b_vn = decl_b(b, nm.f("vae.hn"), RAD_BF16, { R, dim });
-    m.b_vqkv = decl_b(b, nm.f("vae.qkv"), RAD_BF16, { R, 3 * dim });
-    m.b_vattn = decl_b(b, nm.f("vae.attn"), RAD_BF16, { R, dim });
-    m.b_vo = decl_b(b, nm.f("vae.o"), RAD_BF16, { R, dim });
-    m.b_vt = decl_b(b, nm.f("vae.t"), RAD_F32, { R, dim });
-    m.b_vup = decl_b(b, nm.f("vae.up"), RAD_BF16, { R, 2 * ff });
-    m.b_vact = decl_b(b, nm.f("vae.act"), RAD_BF16, { R, ff });
-    const char* sections = nm.f("%lld %lld %lld", (long long)(rot / 6), (long long)(rot / 6),
-                                (long long)(rot / 6));
+    m.b_vn = decl_b(b, nm.f("vae.hn"), RAD_BF16, { RB, dim });
+    m.b_vqkv = decl_b(b, nm.f("vae.qkv"), RAD_BF16, { RB, 3 * dim });
+    m.b_vattn = decl_b(b, nm.f("vae.attn"), RAD_BF16, { RB, dim });
+    m.b_vo = decl_b(b, nm.f("vae.o"), RAD_BF16, { RB, dim });
+    m.b_vt = decl_b(b, nm.f("vae.t"), RAD_F32, { RB, dim });
+    m.b_vup = decl_b(b, nm.f("vae.up"), RAD_BF16, { RB, 2 * ff });
+    m.b_vact = decl_b(b, nm.f("vae.act"), RAD_BF16, { RB, ff });
+    const int64_t sec = rot / (2 * axes);
+    const char* sections = m.image ? nm.f("%lld %lld", (long long)sec, (long long)sec)
+                                   : nm.f("%lld %lld %lld", (long long)sec, (long long)sec,
+                                          (long long)sec);
     m.vit.resize((size_t)nl);
     for (int64_t l = 0; l < nl; ++l) {
         VitBlock& V = m.vit[(size_t)l];
@@ -1565,15 +1769,15 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             return RAD_E_INVAL;
         auto gemm = [&](rad_weight w, rad_weight bias, int64_t N, int64_t K, rad_buf x, rad_buf y) {
             return rw(b, RAD_OP(b, "gemm_nt_bias",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("N", N), RAD_INT("K", K),
                                            RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(w, bias)),
                       { x }, { y });
         };
-        V.op_n1 = rmsnorm_op(b, R, dim, eps, V.w_n1, m.b_vx, m.b_vn);
+        V.op_n1 = rmsnorm_op(b, RB, dim, eps, V.w_n1, m.b_vx, m.b_vn);
         V.op_qkv = gemm(V.w_qkv, V.b_qkv, 3 * dim, dim, m.b_vn, m.b_vqkv);
         V.op_qkr = rw(b, RAD_OP(b, "qk_norm_rope",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("head_dim", hd),
+                                RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("head_dim", hd),
                                            RAD_INT("n_head", dim / hd), RAD_INT("n_head_kv", dim / hd),
                                            RAD_F64("theta", theta), RAD_F64("eps", eps),
                                            RAD_STR("mode", "axial"), RAD_INT("rotary_dim", rot),
@@ -1581,34 +1785,34 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                 RAD_NOWEIGHTS),
                       { m.b_vqkv, m.b_dpos }, { m.b_vqkv });
         V.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("head_dim", hd),
+                                 RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("head_dim", hd),
                                             RAD_INT("gqa", 1), RAD_INT("causal", 0),
                                             RAD_STR("dtype", "bf16"),
                                             RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
-                                            RAD_INT("max_seqlen", kPeriod)),
+                                            RAD_INT("max_seqlen", period)),
                                  RAD_NOWEIGHTS),
                        { m.b_vqkv, m.b_dcu }, { m.b_vattn });
         V.op_o = gemm(V.w_o, V.b_o, dim, dim, m.b_vattn, m.b_vo);
         V.op_s1 = rw(b, RAD_OP(b, "mul_weight",
-                               RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", dim),
+                               RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("n", dim),
                                           RAD_STR("dtype", "f32")),
                                RAD_WEIGHTS(V.s1)),
                      { m.b_vo }, { m.b_vt });
-        V.op_r1 = add_op(b, R, dim, "f32", m.b_vx, m.b_vt, m.b_vx);
-        V.op_n2 = rmsnorm_op(b, R, dim, eps, V.w_n2, m.b_vx, m.b_vn);
+        V.op_r1 = add_op(b, RB, dim, "f32", m.b_vx, m.b_vt, m.b_vx);
+        V.op_n2 = rmsnorm_op(b, RB, dim, eps, V.w_n2, m.b_vx, m.b_vn);
         V.op_up = gemm(V.w_up, V.b_up, 2 * ff, dim, m.b_vn, m.b_vup);
         V.op_act = rw(b, RAD_OP(b, "silu_mul",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", ff),
+                                RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("n", ff),
                                            RAD_STR("dtype", "bf16")),
                                 RAD_NOWEIGHTS),
                       { m.b_vup }, { m.b_vact });
         V.op_down = gemm(V.w_down, V.b_down, dim, ff, m.b_vact, m.b_vo);
         V.op_s2 = rw(b, RAD_OP(b, "mul_weight",
-                               RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", dim),
+                               RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("n", dim),
                                           RAD_STR("dtype", "f32")),
                                RAD_WEIGHTS(V.s2)),
                      { m.b_vo }, { m.b_vt });
-        V.op_r2 = add_op(b, R, dim, "f32", m.b_vx, m.b_vt, m.b_vx);
+        V.op_r2 = add_op(b, RB, dim, "f32", m.b_vx, m.b_vt, m.b_vx);
         if (!V.op_n1 || !V.op_qkv || !V.op_qkr || !V.op_attn || !V.op_o || !V.op_s1 || !V.op_r1 ||
             !V.op_n2 || !V.op_up || !V.op_act || !V.op_down || !V.op_s2 || !V.op_r2)
             return RAD_E_INVAL;
@@ -1619,13 +1823,13 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                     { dim }, acc, gv);
     if (!m.w_vno || !m.b_vno) return RAD_E_INVAL;
     m.op_vnorm = rw(b, RAD_OP(b, "layernorm",
-                              RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", dim), RAD_F64("eps", eps),
+                              RAD_PARAMS(RAD_RANGE("M", 1, RB), RAD_INT("n", dim), RAD_F64("eps", eps),
                                          RAD_STR("dtype", "bf16")),
                               RAD_WEIGHTS(m.w_vno, m.b_vno)),
                     { m.b_vx }, { m.b_vn });
     m.b_vpix = decl_b(b, nm.f("vae.pix"), RAD_BF16, { R, px });
     m.op_vproj = dense_bias(b, nm, "vae.proj_out", "vae.decoder.proj_out", RAD_BF16, "bf16", px, dim,
-                            R, m.b_vn, m.b_vpix, &m.w_vpo, &m.b_vpo, acc, gv);
+                            RB, m.b_vn, m.b_vpix, &m.w_vpo, &m.b_vpo, acc, gv);
     if (!m.op_vnorm || !m.op_vproj) return RAD_E_INVAL;
     if (m.W > 1) {
         m.b_vpix_all = decl_b(b, nm.f("vae.pix_all"), RAD_BF16, { RA, px });
@@ -1635,6 +1839,22 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                     RAD_NOWEIGHTS),
                           { m.b_vpix }, { m.b_vpix_all });
         if (!m.op_vgather) return RAD_E_INVAL;
+    }
+    if (m.image) {
+        /* One frame, its tiles' seams blended; the decode pass's image (image_out). Nothing is
+         * blended across chunks, so the stitch's carried frames are a token row. */
+        m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { 1, 3 }, RAD_BUF_PERSIST);
+        m.b_frames = decl_b(b, nm.f("frames_out"), RAD_U8, { m.max_area, 3 }, RAD_BUF_PERSIST);
+        m.op_stitch = rw(b, RAD_OP(b, "vtile_stitch",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, m.max_area), RAD_INT("tile", kTile),
+                                              RAD_INT("overlap", kOverlap), RAD_INT("scale", kScale),
+                                              RAD_INT("pt", 1), RAD_INT("skip", 0), RAD_INT("keep", 1),
+                                              RAD_INT("blend", 0), RAD_INT("period", period),
+                                              RAD_STR("mean", kPixMean), RAD_STR("std", kPixStd)),
+                                   RAD_NOWEIGHTS),
+                         { m.W > 1 ? m.b_vpix_all : m.b_vpix, m.b_prev },
+                         { m.b_prev, m.b_frames });
+        return m.op_stitch ? RAD_OK : RAD_E_INVAL;
     }
     const int64_t fmax = (int64_t)kFpc + kFtail;
     m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { (int64_t)kMaxLanes * kFtail * m.max_area, 3 },
@@ -1907,7 +2127,8 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
  * the padded samples, then each of the six stages' length as a {0, n} cu. */
 const int kVEncGeomN = 25, kAEncGeomN = 13;
 
-static bool venc_geom(int64_t frames, int64_t h, int64_t w, int32_t* out) {
+static bool venc_geom(int64_t frames, int64_t h, int64_t w, int32_t* out,
+                      int64_t frame_px = (int64_t)kEncOneFrames * kEncMaxSide * kEncMaxSide) {
     /* VAE downscales spatially by kVaeRatio (16) and op_ve_fold packs kPatch x kPatch (2x2)
      * latent patches, so encoded pixel dimensions must be positive multiples of kVaeRatio * kPatch. */
     const int64_t mult = (int64_t)kVaeRatio * kPatch;
@@ -1925,8 +2146,7 @@ static bool venc_geom(int64_t frames, int64_t h, int64_t w, int32_t* out) {
                                  ((kVaeClipLength + 1) / 2 + 1) / 2,
                                  ((kVaeClipLength + 1) / 2 + 1) / 2 };
         for (int i = 0; i < 5; ++i)
-            if (tv[i] * h * w > std::max(tf5[i], (int64_t)kEncOneFrames) *
-                                    (int64_t)kEncMaxSide * kEncMaxSide)
+            if (tv[i] * h * w > std::max(tf5[i] * (int64_t)kEncMaxSide * kEncMaxSide, frame_px))
                 return false;
     }
     const int64_t lat = vae_latent_frames(frames);
@@ -2029,7 +2249,8 @@ static rad_op venc_gn(RadBuilder* b, int64_t M, int64_t n, int64_t G, double eps
 
 /* The video VAE's encoder (AutoencoderKLMiniMaxH3), when the container carries it: pixels in
  * 0..255 normalised to bf16, then the levels a clip at a time, at the geometry `enc_geom_d` gives
- * each pass. */
+ * each pass. MiniMax-H3-Image's is the same encoder over one frame, its pictures in [-1, 1] and
+ * every one larger than a tile encoded a tile at a time, so its levels hold one 256 x 256 frame. */
 static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     /* Whether the container has it, as the vision tower asks (rad_block_vit.h). */
@@ -2080,9 +2301,9 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return wcopy(b, dn, src, RAD_BF16, shape, acc, gv);
     };
     /* Each level's frames, rows and rows a frame: a full clip at 256 x 256, or a frame of the
-     * canvas, whichever is more. */
+     * canvas, whichever is more; an image's one tile. */
     int64_t tf[6], sd[6] = { 1, 1, 1, 1, 1, 1 }, R[6], PF[6];
-    tf[0] = kVaeClipLength;
+    tf[0] = m.image ? 1 : kVaeClipLength;
     for (int i = 1; i < 6; ++i) {
         tf[i] = (tf[i - 1] + (int64_t)tds[i - 1] - 1) / (int64_t)tds[i - 1];
         sd[i] = sd[i - 1] * (int64_t)sds[i - 1];
@@ -2090,22 +2311,32 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t HW = kEncMaxSide * kEncMaxSide;
     for (int i = 0; i < 6; ++i) {
         PF[i] = HW / (sd[i] * sd[i]);
-        R[i] = std::max(tf[i], (int64_t)kEncOneFrames) * PF[i];
+        R[i] = (m.image ? tf[i] : std::max(tf[i], (int64_t)kEncOneFrames)) * PF[i];
     }
     const int64_t Rmax = R[0];
+    /* The moments of a whole canvas, which a tiled encode joins. */
+    const int64_t R5 = m.image ? (int64_t)kImgRefSide * kImgRefSide / (kVaeRatio * kVaeRatio)
+                               : R[5];
 
-    /* Pixels: f32 normalised, then bf16; the statistics every GroupNorm shares. */
+    /* Pixels: f32 normalised, then bf16; the statistics every GroupNorm shares. An image's
+     * pictures come in [-1, 1], (p + 1) / 2 of the 0..1 the statistics are of. */
     std::vector<double> pm(3), pa(3);
     for (int c = 0; c < 3; ++c) {
-        pm[(size_t)c] = 1.0 / (255.0 * kVaePixelStd[c]);
-        pa[(size_t)c] = -kVaePixelMean[c] / kVaePixelStd[c];
+        pm[(size_t)c] = m.image ? 0.5 / kVaePixelStd[c] : 1.0 / (255.0 * kVaePixelStd[c]);
+        pa[(size_t)c] = ((m.image ? 0.5 : 0.0) - kVaePixelMean[c]) / kVaePixelStd[c];
     }
     m.ve_pix_mul = join_list(pm);
     m.ve_pix_add = join_list(pa);
+    /* An image's latents are normalised by its own VAE's statistics (declare_video checks
+     * them). */
+    const std::vector<double> lmean = meta_list(meta, "vae.latents_mean");
+    const std::vector<double> lstd = meta_list(meta, "vae.latents_std");
     std::vector<double> fm(kC), fa(kC);
     for (int64_t c = 0; c < kC; ++c) {
-        fm[(size_t)c] = 1.0 / kVaeLatentsStd[c];
-        fa[(size_t)c] = -kVaeLatentsMean[c] / kVaeLatentsStd[c];
+        const double mu = m.image ? lmean[(size_t)c] : kVaeLatentsMean[c];
+        const double sd_c = m.image ? lstd[(size_t)c] : kVaeLatentsStd[c];
+        fm[(size_t)c] = 1.0 / sd_c;
+        fa[(size_t)c] = -mu / sd_c;
     }
     m.ve_fold_mul = join_list(fm);
     m.ve_fold_add = join_list(fa);
@@ -2121,14 +2352,14 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * tiled pass reruns the whole trunk once a tile while `b_vtile` holds every tile's pixels and
      * `b_eqt` the finished tiles' moments, so both lifetimes must span the trunk's ops (from
      * op_ve_pix's and op_ve_q's use to op_vt_crop and op_vt_join). */
-    m.enc_tiles = max_tiles(kMaxArea);
+    m.enc_tiles = max_tiles(m.image ? (int64_t)kImgRefSide * kImgRefSide : (int64_t)kMaxArea);
     m.b_tplan = decl_b(b, nm.f("venc.tplan"), RAD_I32, { m.enc_tiles, 22 },
                        RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     m.b_vtile = decl_b(b, nm.f("venc.vtile"), RAD_F32,
                        { m.enc_tiles * (int64_t)kEncMaxSide * kEncMaxSide, 3 });
     m.b_eq48 = decl_b(b, nm.f("venc.q48"), RAD_BF16, { R[5], 48 },
                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-    m.b_eq2 = decl_b(b, nm.f("venc.q"), RAD_BF16, { R[5], 48 },
+    m.b_eq2 = decl_b(b, nm.f("venc.q"), RAD_BF16, { R5, 48 },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_eqt = decl_b(b, nm.f("venc.qt"), RAD_BF16, { m.enc_tiles * (int64_t)kTile * kTile, 48 },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
@@ -2248,8 +2479,10 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ve_coutb = wt(nm.f("venc.cout.bias"), nm.ckpt("vae.encoder.conv_out.bias"), { 48 });
     m.op_ve_cout = venc_conv(b, R[5], (int64_t)dims[5], 48, 3, m.ve_coutw, m.ve_coutb,
                              m.v_lv[5].b, 0, m.b_eq48);
-    m.b_evc = decl_b(b, nm.f("lane.evc"), RAD_F32,
-                     { (int64_t)kEncSlotsV * kEncSlotRowsV, kPatchVals }, RAD_BUF_PERSIST);
+    /* The media slots, or an image's references one after another. */
+    const int64_t evc_rows = m.image ? m.max_refs * kImgRefSide * kImgRefSide / (kMult * kMult)
+                                     : (int64_t)kEncSlotsV * kEncSlotRowsV;
+    m.b_evc = decl_b(b, nm.f("lane.evc"), RAD_F32, { evc_rows, kPatchVals }, RAD_BUF_PERSIST);
     m.op_ve_fold = rw(b, RAD_OP(b, "patch_fold",
                                 RAD_PARAMS(RAD_RANGE("M", 1, kEncSlotRowsV), RAD_INT("C", kC),
                                            RAD_INT("pt", 1), RAD_INT("ph", kPatch),
@@ -2262,13 +2495,37 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* ComfyUI blends every visual condition's latents with noise, a r + (1 - a) z at a = 0.999
      * (_cond_video_rows); its audio conditions take none. z is stream 2 of the request's seed,
      * restarted at each item, as ComfyUI reseeds each. */
-    m.op_eaug = rw(b, RAD_OP(b, "cond_aug",
-                             RAD_PARAMS(RAD_RANGE("M", 1, kEncSlotRowsV), RAD_INT("n", kPatchVals),
-                                        RAD_INT("stream", 2), RAD_F64("aug", 0.999),
-                                        RAD_STR("dtype", "f32")),
-                             RAD_NOWEIGHTS),
-                   { m.b_evc }, { m.b_evc });
-    if (!m.op_ve_nout || !m.op_ve_cout || !m.op_ve_q || !m.op_ve_fold || !m.op_eaug)
+    auto cond_aug = [&](int64_t rows, rad_buf x) {
+        return rw(b, RAD_OP(b, "cond_aug",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", kPatchVals),
+                                       RAD_INT("stream", 2), RAD_F64("aug", 0.999),
+                                       RAD_STR("dtype", "f32")),
+                            RAD_NOWEIGHTS),
+                  { x }, { x });
+    };
+    if (m.image) {
+        /* A picture's pixels to f32 for the crop; and at each step the references' latents
+         * blended with the request's noise, the same noise every step (the reference draws it
+         * once). */
+        const int64_t px = (int64_t)kImgRefSide * kImgRefSide;
+        m.b_encpx = decl_b(b, nm.f("venc.ipx"), RAD_F32, { px, 3 });
+        m.op_ipx = rw(b, RAD_OP(b, "cast",
+                                RAD_PARAMS(RAD_RANGE("M", 1, px), RAD_INT("n", 3),
+                                           RAD_STR("from", "bf16"), RAD_STR("to", "f32")),
+                                RAD_NOWEIGHTS),
+                      {}, { m.b_encpx });
+        m.b_irefn = decl_b(b, nm.f("dit.refs"), RAD_F32, { evc_rows, kPatchVals });
+        m.op_irefcp = cast_op(b, evc_rows, kPatchVals, "f32", "f32", m.b_evc, m.b_irefn);
+        m.op_irefaug = cond_aug(evc_rows, m.b_irefn);
+        if (!m.op_ipx || !m.op_irefcp || !m.op_irefaug) return RAD_E_INVAL;
+        /* Both are issued before readers declared ahead of them: a picture's pixels before the
+         * trunk's first op, the blended references before the step's input projection. */
+        RAD_ARCH_TRY(rad_op_reads(b, m.op_ve_pix, &m.b_encpx, 1));
+        RAD_ARCH_TRY(rad_op_reads(b, m.op_vin, &m.b_irefn, 1));
+    } else {
+        m.op_eaug = cond_aug(kEncSlotRowsV, m.b_evc);
+    }
+    if (!m.op_ve_nout || !m.op_ve_cout || !m.op_ve_q || !m.op_ve_fold || (!m.image && !m.op_eaug))
         return RAD_E_INVAL;
     /* The tiled encode's ops, declared last: b_vtile and b_eqt then live across the whole trunk,
      * which the tiled pass runs once a tile, so no trunk buffer shares their bytes. */
@@ -2284,8 +2541,9 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                            RAD_INT("ratio", kVaeRatio), RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
                      {}, { m.b_vtile });
+    if (m.image) RAD_ARCH_TRY(rad_op_reads(b, m.op_vt_crop, &m.b_encpx, 1));
     m.op_vt_join = rw(b, RAD_OP(b, "vtile_join",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R[5]), RAD_INT("tile", kTile),
+                                RAD_PARAMS(RAD_RANGE("M", 1, R5), RAD_INT("tile", kTile),
                                            RAD_INT("overlap", kOverlap), RAD_INT("n", 48),
                                            RAD_STR("dtype", "bf16")),
                                 RAD_NOWEIGHTS),
@@ -2597,15 +2855,70 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 }
 
 /* ================================================================== declare */
+/* MiniMax-H3-Image's generator, after its parts: the uploaded geometries, and what the core
+ * drives. The prompt is the user's own words (no template); an edit's names each picture before
+ * it, its vision tokens between the markers, as the reference writes it. Its references are
+ * shrunk to 2048 x 2048 of area for the VAE and seen by the tower at 1024 x 1024. */
+static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                         Model& m) {
+    Names& nm = m.nm;
+    const int64_t refs = m.venc && m.media ? m.max_refs : 0;
+    m.b_egeom = decl_b(b, nm.f("venc.img_geom"), RAD_I32, { std::max<int64_t>(refs, 1), kVEncGeomN },
+                       RAD_BUF_PERSIST);
+    m.b_dgeom = decl_b(b, nm.f("vae.img_geom"), RAD_I32, { 8 }, RAD_BUF_PERSIST);
+    if (!m.b_egeom || !m.b_dgeom) return RAD_E_INVAL;
+    if (!ctx->shape_probe) {
+        RadGeneratorDecl d{};
+        d.name = "minimax-h3-image";
+        d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        d.tmpl_text = "{prompt}";
+        d.tmpl_edit = "{images}{prompt}";
+        d.tmpl_image = "Picture {n}: {image}";
+        d.tmpl_image_sep = "";
+        d.drop_prefix = "";
+        d.latent_channels = kPatchVals;
+        d.latent_scale = kMult;
+        d.size_multiple = kMult;
+        d.pixel_channels = 3;
+        d.slot_rows = 1;
+        d.max_tokens = m.maxV;
+        d.max_refs = refs;
+        d.ref_area = (int64_t)kImgRefSide * kImgRefSide;
+        d.ref_shrink_only = 1;
+        d.vit_ref_area = (int64_t)kImgVitSide * kImgVitSide;
+        const int64_t side = std::min<int64_t>(
+            kImgDefSide, (int64_t)std::sqrt((double)m.max_area) / kMult * kMult);
+        d.default_width = side;
+        d.default_height = side;
+        d.default_steps = m.S;
+        d.n_sigmas = (int32_t)m.S;
+        d.sigmas = m.sigmas.data();
+        d.shift = 1.0;
+        d.default_cfg = 1.0;
+        d.max_lanes = m.lanes;
+        d.image_out = m.b_frames;
+        d.cond_rows = img_cond_rows(refs);
+        d.rope_hw_scale = 1.0;
+        RAD_ARCH_TRY(rad_declare_generator(b, &d));
+    }
+    rad_note(b, "rank %d/%d: MiniMax-H3-Image -- text encoder %lld layers, refiner 2 and DiT %lld "
+                "blocks, %lld steps of their own heads, %lld reference pictures, image decoder "
+                "%lld tiles at most (%lld a rank)",
+             m.gt.rank, m.gt.world, (long long)m.gt.n_layer, (long long)m.gd.n_layer,
+             (long long)m.S, (long long)refs, (long long)m.tiles, (long long)m.tpr);
+    return RAD_OK;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
-    m.max_area = video_area(ctx->gen_max_pixels);
+    m.image = is_image(meta);
+    m.max_area = m.image ? img_area(ctx->gen_max_pixels) : video_area(ctx->gen_max_pixels);
     if (m.max_area < kMinSide * kMinSide) {
-        fprintf(stderr, "radiance: minimaxh3: the video pixel limit must allow a %dx%d frame\n",
+        fprintf(stderr, "radiance: minimaxh3: the pixel limit must allow a %dx%d frame\n",
                 kMinSide, kMinSide);
         return RAD_E_INVAL;
     }
@@ -2618,8 +2931,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "layer %d, and it has %lld layers\n", kTextLayers, (long long)m.gt.n_layer);
         return RAD_E_INVAL;
     }
+    /* An image keeps one request's state: its prompt with every picture's vision tokens, its
+     * fixed schedule (the terminal 0 left out) and the table's cells it reads. */
+    if (m.image) {
+        const std::vector<double> sg = meta_list(meta, "pipeline.sample_sigmas");
+        m.sigmas.assign(sg.begin(), sg.end() - 1);
+        m.S = (int64_t)m.sigmas.size();
+        m.lanes = 1;
+        m.segs = kImgCells;
+        m.max_refs = img_refs(ctx->gen_max_refs);
+        m.max_text = img_text_rows(m.max_refs);
+        m.vis_start = (int32_t)rad_meta_geti(meta, "vision_start_token_id", -1);
+        m.vis_end = (int32_t)rad_meta_geti(meta, "vision_end_token_id", -1);
+    }
     m.gt.n_layer = kTextLayers;
-    m.gt.max_tok = kMaxText;
+    m.gt.max_tok = m.max_text;
     m.W = m.gt.world;
 
     /* ---- the DiT's geometry, off the transformer's own config */
@@ -2703,9 +3029,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
     m.gr = gd;
-    m.gr.max_tok = kMaxText;
-    m.maxV = max_video_rows(m.max_area);
-    m.maxA = kAudioCh * max_audio();
+    m.gr.max_tok = m.max_text;
+    m.maxV = m.image ? m.max_area / (kMult * kMult) : max_video_rows(m.max_area);
+    m.maxA = m.image ? 0 : kAudioCh * max_audio();
     m.tiles = max_tiles(m.max_area);
     m.tpr = (m.tiles + m.W - 1) / m.W;
     if (gd.n_layer >= kGrpAda - kGrpDit - 1 || gd.n_layer > kGrpVae - kGrpAda ||
@@ -2713,20 +3039,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: minimaxh3: the networks are too deep for the weight groups\n");
         return RAD_E_UNSUPPORTED;
     }
-    /* The driver checks the full decode row count, even though each rank issues only its share. */
-    const int64_t decode_max_rows = m.tiles * kPeriod;
-    const int64_t min_step_rows = max_step_rows(m.max_area, kMinChunks);
-    if (ctx->max_tok < min_step_rows || ctx->max_tok < decode_max_rows) {
-        fprintf(stderr, "radiance: minimaxh3: a pass carries %lld rows; the shortest video's step "
-                        "needs up to %lld and a decode up to %lld\n", (long long)ctx->max_tok,
-                (long long)min_step_rows, (long long)decode_max_rows);
-        return RAD_E_INVAL;
-    }
-    /* An explicit row cap can shorten the video while keeping enough room for every canvas.
-     * Keep the original bounds for codecs and reference buffers. References consume the
-     * remaining step rows and the driver checks the complete packed sequence per request. */
     int64_t max_chunks = kMaxChunks;
-    while (max_step_rows(m.max_area, max_chunks) > ctx->max_tok) --max_chunks;
+    if (m.image) {
+        const int64_t need = img_step_rows(m.max_area, m.max_refs);
+        if (ctx->max_tok < need) {
+            fprintf(stderr, "radiance: minimaxh3: a pass carries %lld rows; the largest image's "
+                            "step with %lld pictures needs up to %lld\n", (long long)ctx->max_tok,
+                    (long long)m.max_refs, (long long)need);
+            return RAD_E_INVAL;
+        }
+    } else {
+        /* The driver checks the full decode row count, even though each rank issues only its
+         * share. */
+        const int64_t decode_max_rows = m.tiles * kPeriod;
+        const int64_t min_step_rows = max_step_rows(m.max_area, kMinChunks);
+        if (ctx->max_tok < min_step_rows || ctx->max_tok < decode_max_rows) {
+            fprintf(stderr, "radiance: minimaxh3: a pass carries %lld rows; the shortest video's "
+                            "step needs up to %lld and a decode up to %lld\n",
+                    (long long)ctx->max_tok, (long long)min_step_rows, (long long)decode_max_rows);
+            return RAD_E_INVAL;
+        }
+        /* An explicit row cap can shorten the video while keeping enough room for every canvas.
+         * Keep the original bounds for codecs and reference buffers. References consume the
+         * remaining step rows and the driver checks the complete packed sequence per request. */
+        while (max_step_rows(m.max_area, max_chunks) > ctx->max_tok) --max_chunks;
+    }
 
     /* The vision tower, when the checkpoint or container has its weights: every MiniMax-H3 config
      * names one. */
@@ -2736,9 +3073,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         m.media = m.tv.on;
     }
+    if (m.image && m.media && (m.vis_start < 0 || m.vis_end < 0)) {
+        fprintf(stderr, "radiance: minimaxh3: the text encoder's config names no "
+                        "vision_start_token_id and vision_end_token_id\n");
+        return RAD_E_INVAL;
+    }
 
     /* ---- in issue order: the conditioning pass, the step, the soundtrack, the frames */
-    m.b_text = decl_b(b, nm.f("lane.text"), RAD_BF16, { (int64_t)kMaxLanes * kMaxText, m.D },
+    m.b_text = decl_b(b, nm.f("lane.text"), RAD_BF16, { m.lanes * m.max_text, m.D },
                       RAD_BUF_PERSIST);
     RAD_ARCH_TRY(declare_lora_names(b, m));
     RAD_ARCH_TRY(declare_te(b, meta, m));
@@ -2750,10 +3092,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "int8 container (data/recipes/minimax-h3-i8.recipe)\n");
         return RAD_E_UNSUPPORTED;
     }
-    RAD_ARCH_TRY(declare_ups(b, meta, m));
-    RAD_ARCH_TRY(declare_audio(b, meta, m));
+    if (!m.image) {
+        RAD_ARCH_TRY(declare_ups(b, meta, m));
+        RAD_ARCH_TRY(declare_audio(b, meta, m));
+    }
     RAD_ARCH_TRY(declare_video(b, meta, m));
     RAD_ARCH_TRY(declare_venc(b, meta, m));
+    if (m.image) return declare_image(b, meta, ctx, m);
     RAD_ARCH_TRY(declare_aenc(b, meta, m));
 
     if (!ctx->shape_probe) {
@@ -2910,10 +3255,10 @@ static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out) {
 
 /* The conditioning pass: the text encoder, context_embedder and the refiner into the lane's prompt
  * rows, then every step's modulation into the lane's tables. */
-static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
-    const RadVideoGenBatch* V = batch->vgen_b;
+/* The prompt through the text encoder and the token refiner, its rows at `row0` of b_text. */
+static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m, int64_t row0) {
     const Geom& g = m.gt;
-    const int64_t T = batch->n_tok, lane = V->lane, S = V->n_steps;
+    const int64_t T = batch->n_tok;
     const int64_t nmm = batch->n_mm_rows;
     if (m.media && batch->enc_n_patch > 0) m.tv.step(c, batch);
     m.te_buf.step_embed(c, batch->token_ids, T);
@@ -2956,28 +3301,29 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
         RAD_ISSUE_N(c, R.op_add2, T, brows(m.b_rh, T), brows(m.b_rao, T), brows(m.b_rh, T));
     }
     RAD_ISSUE_N(c, m.op_fn, T, brows(m.b_rh, T), RAD_W(m.w_fn),
-                brow_slice(m.b_text, lane * kMaxText, T, D));
+                brow_slice(m.b_text, row0, T, D));
+}
 
-    /* ---- every step's timestep embedding, the four blocks of declare_tables. At its own rows:
-     * QuantAct::step bands by the rows it is issued for. */
-    const int64_t fd = 256, td = m.temb_w, TT = 4 * S;
+/* Every step's timestep embedding, the four blocks of declare_tables, then the modulation table:
+ * block l, cell e from its modality's projection of its timestep's rows (`cell`, each its
+ * projection and its block of embeddings), at the table's column block (l, e), every step's row
+ * at the table's full width, m.segs cells a block, from row `base`. The embeddings at their own
+ * rows: QuantAct::step bands by the rows it is issued for. */
+static void step_tables(RadCtx* c, const Model& m, int64_t S, const RadOperand& tv,
+                        const RadOperand& ta, const std::vector<std::pair<int, int64_t>>& cell,
+                        int64_t base) {
+    const int64_t D = m.D, fd = 256, td = m.temb_w, TT = 4 * S;
     if (m.curve > 0) {
         /* The table is operand 2, after the output. */
-        RAD_ISSUE_N(c, m.op_temb, S, praw(V->t_video, RAD_F32, S),
-                    brow_slice(m.b_temb, 0, S, td), RAD_W(m.w_ttable));
-        RAD_ISSUE_N(c, m.op_temb, S, praw(V->t_audio, RAD_F32, S),
-                    brow_slice(m.b_temb, S, S, td), RAD_W(m.w_ttable));
-        RAD_ISSUE_N(c, m.op_temb_pv, S, praw(V->t_video, RAD_F32, S),
-                    brow_slice(m.b_temb, 2 * S, S, td), RAD_W(m.w_ttable));
-        RAD_ISSUE_N(c, m.op_temb_pa, S, praw(V->t_audio, RAD_F32, S),
-                    brow_slice(m.b_temb, 3 * S, S, td), RAD_W(m.w_ttable));
+        RAD_ISSUE_N(c, m.op_temb, S, tv, brow_slice(m.b_temb, 0, S, td), RAD_W(m.w_ttable));
+        RAD_ISSUE_N(c, m.op_temb, S, ta, brow_slice(m.b_temb, S, S, td), RAD_W(m.w_ttable));
+        RAD_ISSUE_N(c, m.op_temb_pv, S, tv, brow_slice(m.b_temb, 2 * S, S, td), RAD_W(m.w_ttable));
+        RAD_ISSUE_N(c, m.op_temb_pa, S, ta, brow_slice(m.b_temb, 3 * S, S, td), RAD_W(m.w_ttable));
     } else {
-        RAD_ISSUE_N(c, m.op_temb, S, praw(V->t_video, RAD_F32, S), brow_slice(m.b_tproj, 0, S, fd));
-        RAD_ISSUE_N(c, m.op_temb, S, praw(V->t_audio, RAD_F32, S), brow_slice(m.b_tproj, S, S, fd));
-        RAD_ISSUE_N(c, m.op_temb_pv, S, praw(V->t_video, RAD_F32, S),
-                    brow_slice(m.b_tproj, 2 * S, S, fd));
-        RAD_ISSUE_N(c, m.op_temb_pa, S, praw(V->t_audio, RAD_F32, S),
-                    brow_slice(m.b_tproj, 3 * S, S, fd));
+        RAD_ISSUE_N(c, m.op_temb, S, tv, brow_slice(m.b_tproj, 0, S, fd));
+        RAD_ISSUE_N(c, m.op_temb, S, ta, brow_slice(m.b_tproj, S, S, fd));
+        RAD_ISSUE_N(c, m.op_temb_pv, S, tv, brow_slice(m.b_tproj, 2 * S, S, fd));
+        RAD_ISSUE_N(c, m.op_temb_pa, S, ta, brow_slice(m.b_tproj, 3 * S, S, fd));
         RAD_ISSUE_N(c, m.op_t1, TT, brows(m.b_tproj, TT), RAD_W(m.w_t1), RAD_W(m.b_t1), RAD_NONE,
                     brows(m.b_te1, TT));
         RAD_ISSUE_N(c, m.op_ts, TT, brows(m.b_te1, TT), brows(m.b_te1s, TT));
@@ -2988,37 +3334,14 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
                     brows(m.a_temb.cs(), TT));
     }
 
-    /* ---- the modulation table: block l, cell e from its modality's projection of its
-     * timestep's rows, at the table's column block (l, e). A request with references has a cell
-     * for each distinct modulation its groups read (rad_ref2va_pack.h); every step's row is laid
-     * at the table's full width, kMaxSegs cells a block. */
-    const int64_t L = m.gd.n_layer, base = lane * m.S;
-    std::vector<std::pair<int, int64_t>> cell;
-    if (V->ref_tab) {
-        Ref2VAPack p;
-        Ref2VAModGroups grp;
-        if (!ref_pack_of(&V->geom, V->ref_tab, &p, false)) {
-            rad_step_fail(c, "minimaxh3: a reference table the pack refuses");
-            return;
-        }
-        ref2va_mod_groups(p, S, ref_pads_of(V->ref_tab), &grp);
-        for (size_t i = 0; i < grp.md.size(); ++i) cell.emplace_back(grp.md[i], grp.r0[i]);
-    } else {
-        for (int e = 0; e < kSegs; ++e)
-            cell.emplace_back(kSegMod[e], e == kSegAudio ? S : 0);
-    }
-    const int64_t ncell = (int64_t)cell.size();
-    if (ncell > kMaxSegs) {
-        rad_step_fail(c, "minimaxh3: the references read more modulations than the table holds");
-        return;
-    }
+    const int64_t L = m.gd.n_layer, ncell = (int64_t)cell.size();
     for (int64_t l = 0; l < L; ++l) {
         const DitBlock& B = m.dit[(size_t)l];
         for (int64_t e = 0; e < ncell; ++e) {
             const int md = cell[(size_t)e].first;
             const int64_t r0 = cell[(size_t)e].second;
             const RadOperand out =
-                bcol_at(m.b_ada, base, L * kMaxSegs * m.Ws, (l * kMaxSegs + e) * m.Ws, m.Ws, S);
+                bcol_at(m.b_ada, base, L * m.segs * m.Ws, (l * m.segs + e) * m.Ws, m.Ws, S);
             if (m.curve > 0) {
                 RAD_ISSUE_N(c, B.op_ada[md], S, brow_slice(m.a_temb.x, r0, S, td),
                             RAD_W(B.ada_w[md]), RAD_W(B.ada_b[md]), RAD_NONE, out);
@@ -3036,132 +3359,64 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     for (int64_t e = 0; e < ncell; ++e) {
         const int64_t r0 = cell[(size_t)e].second;
         RAD_ISSUE_N(c, m.op_no, S, brow_slice(m.a_temb.x, r0, S, td), RAD_W(m.w_no), RAD_W(m.b_no),
-                    RAD_NONE, bcol_at(m.b_nout, base, (int64_t)kMaxSegs * 2 * D, e * 2 * D, 2 * D, S));
+                    RAD_NONE, bcol_at(m.b_nout, base, m.segs * 2 * D, e * 2 * D, 2 * D, S));
     }
 }
 
-/* One denoising step of the lane: the packed sequence, the blocks, the heads and both Euler
- * steps. */
-static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
+static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
+    const int64_t lane = V->lane, S = V->n_steps;
+    step_prompt(c, batch, m, lane * m.max_text);
+
+    /* A request with references has a cell for each distinct modulation its groups read
+     * (rad_ref2va_pack.h). */
+    std::vector<std::pair<int, int64_t>> cell;
+    if (V->ref_tab) {
+        Ref2VAPack p;
+        Ref2VAModGroups grp;
+        if (!ref_pack_of(&V->geom, V->ref_tab, &p, false)) {
+            rad_step_fail(c, "minimaxh3: a reference table the pack refuses");
+            return;
+        }
+        ref2va_mod_groups(p, S, ref_pads_of(V->ref_tab), &grp);
+        for (size_t i = 0; i < grp.md.size(); ++i) cell.emplace_back(grp.md[i], grp.r0[i]);
+    } else {
+        for (int e = 0; e < kSegs; ++e)
+            cell.emplace_back(kSegMod[e], e == kSegAudio ? S : 0);
+    }
+    if ((int64_t)cell.size() > m.segs) {
+        rad_step_fail(c, "minimaxh3: the references read more modulations than the table holds");
+        return;
+    }
+    step_tables(c, m, S, praw(V->t_video, RAD_F32, S), praw(V->t_audio, RAD_F32, S), cell,
+                lane * m.S);
+}
+
+/* A step's sequence as the blocks take it: its rows and rotary positions; the attention's one
+ * sequence (`cu`) and, with sparse attention, its segments and geometry; the modulation groups'
+ * bounds, the cell each reads (none: a cell a group) and the cells; and the latent the sampler
+ * steps, its cell and rows, where the halves are cut. */
+struct DitSeq {
+    int64_t R = 0, ncell = 0, vcell = 0, vseg = 0, vrows = 0;
+    RadOperand pos = RAD_NONE, cu = RAD_NONE, mod_segs = RAD_NONE, mod_col = RAD_NONE,
+               segs = RAD_NONE, geom = RAD_NONE;
+    bool vsa = false;
+};
+
+/* The blocks over a step's packed sequence in b_h, then norm_out's modulated norm into b_hn with
+ * the step's row of its table (`nout`, a cell's 2 D a row). */
+static void step_blocks(RadCtx* c, const Model& m, const DitSeq& q, const RadOperand& nout) {
     const Geom& g = m.gd;
-    const int64_t R = batch->n_tok, lane = V->lane, nt = V->geom.n_text;
-    const int64_t arows = (int64_t)kAudioCh * V->geom.n_audio;
-    const int64_t D = m.D, qd = g.q_dim(), L = g.n_layer, La = kMaxLanes;
-    const RadOperand lane_d = praw(V->lane_d, RAD_I32, 1);
-
-    /* With references the sequence is the pack's: the reference blocks between the prompt and
-     * the two latents, which stay last, and the modulation in groups (rad_ref2va_pack.h). */
-    Ref2VAPack pk;
-    Ref2VAModGroups grp;
-    int64_t ng = kSegs, ncell = kSegs, nfine = kSegs;
-    int64_t vrows = R - nt - arows, aseg = nt, vseg = nt + arows;
-    if (V->ref_tab) {
-        if (!ref_pack_of(&V->geom, V->ref_tab, &pk, false) || pk.rows != R) {
-            rad_step_fail(c, "minimaxh3: a step whose reference table is not its sequence");
-            return;
-        }
-        ref2va_mod_groups(pk, m.S, ref_pads_of(V->ref_tab), &grp);
-        ng = (int64_t)grp.col.size();
-        ncell = (int64_t)grp.md.size();
-        if (ncell > kMaxSegs) {
-            rad_step_fail(c, "minimaxh3: the references read more modulations than the table holds");
-            return;
-        }
-        nfine = (int64_t)pk.segs.size();
-        const Ref2VASeg& vid = pk.segs.back();
-        vrows = vid.end - vid.start;
-        aseg = pk.segs[pk.segs.size() - 2].start;
-        vseg = vid.start;
-    }
-    const bool use_vsa = m.vsa && R >= m.vsa_min_rows;
-    if (use_vsa) {
-        int64_t prefix = 0;
-        if (V->ref_tab) {
-            for (const Ref2VASeg& s : pk.segs)
-                if (s.start < vseg) prefix += vsa_prefix_tiles(s.end - s.start);
-        } else {
-            prefix = vsa_prefix_tiles(nt) + vsa_prefix_tiles(arows);
-        }
-        const int64_t video = vsa_video_tiles(V->geom.lat_frames, V->geom.lat_h / kPatch,
-                                              V->geom.lat_w / kPatch);
-        if (prefix + video > m.vsa_tiles || vsa_keep(m.vsa_sparsity, video) > m.vsa_k) {
-            rad_step_fail(c, "minimaxh3: packed sequence exceeds sparse attention tile capacity");
-            return;
-        }
-    }
-
-    if (V->step == 0) {
-        RAD_ISSUE_N(c, m.op_rnd_v, vrows, praw(V->first_d, RAD_I32, 1), praw(V->seed, RAD_U32, 2),
-                    lane_d, praw(V->lat_cu, RAD_I32, 2), brows(m.b_vstate, La * m.maxV));
-        RAD_ISSUE_N(c, m.op_rnd_a, arows, praw(V->first_d, RAD_I32, 1),
-                    praw(V->seed + 2, RAD_U32, 2), lane_d, praw(V->lat_cu + 2, RAD_I32, 2),
-                    brows(m.b_astate, La * m.maxA));
-    }
-    /* The whole row whatever the groups: the gather's kernel is specialised to the width it was
-     * declared at. */
-    const int64_t row = L * kMaxSegs * m.Ws, ti = lane * m.S + V->step;
-    if (g.world > 1)
-        RAD_ISSUE_N(c, m.op_modg, row, brow_slice(m.b_ada, ti, 1, row),
-                    brows(m.b_modg, (int64_t)g.world * L * kMaxSegs));
-    else
-        RAD_ISSUE_N(c, m.op_modg, 1, brow_slice(m.b_ada, ti, 1, row),
-                    RAD_P_T2(rad_buf_ptr(c, m.b_modg), RAD_BF16, 1, row));
-
-    RAD_ISSUE_N(c, m.op_text, nt, brows(m.b_text, La * kMaxText), lane_d,
-                praw(V->seg_cu, RAD_I32, 2), brows(m.b_h, nt));
-    /* The two latents, through their input projections. */
-    RAD_ISSUE_N(c, m.op_ain, arows, brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
-                RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE, brow_slice(m.b_h, aseg, arows, D));
-    RAD_ISSUE_N(c, m.op_vin, vrows, brow_slice(m.b_vstate, lane * m.maxV, vrows, kPatchVals),
-                RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE, brow_slice(m.b_h, vseg, vrows, D));
-    /* Then each keyframe's and reference's block, through the same projection from the rows its
-     * encode pass wrote. */
-    if (V->ref_tab) {
-        std::vector<RefPart> parts;
-        ref_parts(V->ref_tab, &parts);
-        size_t pi = 0;
-        for (const Ref2VASeg& s : pk.segs) {
-            if (s.update || s.kind == kR2VText) continue;
-            const bool aud = ref2va_is_audio(s.kind) != 0;
-            const int64_t n = s.end - s.start;
-            if (pi >= parts.size() || parts[pi].row < 0 || (parts[pi].audio == 1) != aud) {
-                rad_step_fail(c, "minimaxh3: a reference block with no encoded latents");
-                return;
-            }
-            const int64_t row = parts[pi++].row;
-            /* A soundtrack's slot holds a channel every kEncSlotRowsA / kAudioCh rows (step_aenc)
-             * and its segment the channels one after the other, n / 2 latents each: a song
-             * guide's are the encoded song's first, cut where the video ends. */
-            if (aud)
-                for (int64_t ch = 0, t = n / kAudioCh; ch < kAudioCh; ++ch)
-                    RAD_ISSUE_N(c, m.op_ain, t,
-                                brow_slice(m.b_enca,
-                                           row + ch * ((int64_t)kEncSlotRowsA / kAudioCh), t,
-                                           kAudioC),
-                                RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE,
-                                brow_slice(m.b_h, s.start + ch * t, t, D));
-            else
-                RAD_ISSUE_N(c, m.op_vin, n, brow_slice(m.b_evc, row, n, kPatchVals),
-                            RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE,
-                            brow_slice(m.b_h, s.start, n, D));
-        }
-    }
-
-    const RadOperand segs = praw(V->seg_cu, RAD_I32, nfine + 1);
-    /* The attention takes the segments, the modulated norms the modulation groups and, with
-     * references, the cell each group reads (mod_cu's tail). */
-    const RadOperand mod_segs = praw(V->mod_cu, RAD_I32, ng + 1);
-    const RadOperand mod_col = V->ref_tab ? praw(V->mod_cu + ng + 1, RAD_I32, ng) : RAD_NONE;
-    const int64_t vcell = V->ref_tab ? grp.col.back() : kSegs - 1;
-    const RadOperand geom = praw(V->geom_d, RAD_I32, RAD_VGEOM_N);
-    const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
-    const RadOperand pos = praw2(V->pos, RAD_F32, 3, R);
+    const int64_t R = q.R, D = m.D, qd = g.q_dim(), L = g.n_layer, ncell = q.ncell;
+    const int64_t vcell = q.vcell, vseg = q.vseg, vrows = q.vrows;
+    const bool use_vsa = q.vsa;
+    const RadOperand &segs = q.segs, &mod_segs = q.mod_segs, &mod_col = q.mod_col,
+                     &geom = q.geom, &cu = q.cu, &pos = q.pos;
     /* Chunk k of block l's six, for every group: on rank k / (6 / world), at its column. */
     const int64_t per = 6 / g.world, nD = D / RAD_SCALE_GROUP;
     auto mod = [&](int64_t l, int k, int chunks) {
         const int64_t r = k / per;
-        return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs, m.Ws, (k % per) * D, chunks * D,
+        return bcol_at(m.b_modg, r * L * m.segs + l * m.segs, m.Ws, (k % per) * D, chunks * D,
                        ncell);
     };
     /* Two halves of the rows with more than one rank. Everything between two attentions is
@@ -3179,7 +3434,7 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     auto modh = [&](int h, int64_t l, int k, int chunks) {
         if (h == 0) return mod(l, k, chunks);
         const int64_t r = k / per;
-        return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs + vcell, m.Ws, (k % per) * D,
+        return bcol_at(m.b_modg, r * L * m.segs + l * m.segs + vcell, m.Ws, (k % per) * D,
                        chunks * D, 1);
     };
     /* A half's partial sums across the ranks, kArRows rows a message, on lane 1 when split. */
@@ -3252,12 +3507,137 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
         }
     }
     wait_ar();
-    /* Row (lane, step) of the table, kMaxSegs cells of 2 D. */
+    RAD_ISSUE_N(c, m.op_nout, R, brows(m.b_ao, R), mod(L - 1, 5, 1), nout, RAD_W(m.w_no_n),
+                mod_segs, brows(m.b_h, R), brows(m.b_hn, R), mod_col);
+}
+
+/* One denoising step of the lane: the packed sequence, the blocks, the heads and both Euler
+ * steps. */
+static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadVideoGenBatch* V = batch->vgen_b;
+    const Geom& g = m.gd;
+    const int64_t R = batch->n_tok, lane = V->lane, nt = V->geom.n_text;
+    const int64_t arows = (int64_t)kAudioCh * V->geom.n_audio;
+    const int64_t D = m.D, L = g.n_layer, La = kMaxLanes;
+    const RadOperand lane_d = praw(V->lane_d, RAD_I32, 1);
+
+    /* With references the sequence is the pack's: the reference blocks between the prompt and
+     * the two latents, which stay last, and the modulation in groups (rad_ref2va_pack.h). */
+    Ref2VAPack pk;
+    Ref2VAModGroups grp;
+    int64_t ng = kSegs, ncell = kSegs, nfine = kSegs;
+    int64_t vrows = R - nt - arows, aseg = nt, vseg = nt + arows;
+    if (V->ref_tab) {
+        if (!ref_pack_of(&V->geom, V->ref_tab, &pk, false) || pk.rows != R) {
+            rad_step_fail(c, "minimaxh3: a step whose reference table is not its sequence");
+            return;
+        }
+        ref2va_mod_groups(pk, m.S, ref_pads_of(V->ref_tab), &grp);
+        ng = (int64_t)grp.col.size();
+        ncell = (int64_t)grp.md.size();
+        if (ncell > m.segs) {
+            rad_step_fail(c, "minimaxh3: the references read more modulations than the table holds");
+            return;
+        }
+        nfine = (int64_t)pk.segs.size();
+        const Ref2VASeg& vid = pk.segs.back();
+        vrows = vid.end - vid.start;
+        aseg = pk.segs[pk.segs.size() - 2].start;
+        vseg = vid.start;
+    }
+    const bool use_vsa = m.vsa && R >= m.vsa_min_rows;
+    if (use_vsa) {
+        int64_t prefix = 0;
+        if (V->ref_tab) {
+            for (const Ref2VASeg& s : pk.segs)
+                if (s.start < vseg) prefix += vsa_prefix_tiles(s.end - s.start);
+        } else {
+            prefix = vsa_prefix_tiles(nt) + vsa_prefix_tiles(arows);
+        }
+        const int64_t video = vsa_video_tiles(V->geom.lat_frames, V->geom.lat_h / kPatch,
+                                              V->geom.lat_w / kPatch);
+        if (prefix + video > m.vsa_tiles || vsa_keep(m.vsa_sparsity, video) > m.vsa_k) {
+            rad_step_fail(c, "minimaxh3: packed sequence exceeds sparse attention tile capacity");
+            return;
+        }
+    }
+
+    if (V->step == 0) {
+        RAD_ISSUE_N(c, m.op_rnd_v, vrows, praw(V->first_d, RAD_I32, 1), praw(V->seed, RAD_U32, 2),
+                    lane_d, praw(V->lat_cu, RAD_I32, 2), brows(m.b_vstate, La * m.maxV));
+        RAD_ISSUE_N(c, m.op_rnd_a, arows, praw(V->first_d, RAD_I32, 1),
+                    praw(V->seed + 2, RAD_U32, 2), lane_d, praw(V->lat_cu + 2, RAD_I32, 2),
+                    brows(m.b_astate, La * m.maxA));
+    }
+    /* The whole row whatever the groups: the gather's kernel is specialised to the width it was
+     * declared at. */
+    const int64_t row = L * m.segs * m.Ws, ti = lane * m.S + V->step;
+    if (g.world > 1)
+        RAD_ISSUE_N(c, m.op_modg, row, brow_slice(m.b_ada, ti, 1, row),
+                    brows(m.b_modg, (int64_t)g.world * L * m.segs));
+    else
+        RAD_ISSUE_N(c, m.op_modg, 1, brow_slice(m.b_ada, ti, 1, row),
+                    RAD_P_T2(rad_buf_ptr(c, m.b_modg), RAD_BF16, 1, row));
+
+    RAD_ISSUE_N(c, m.op_text, nt, brows(m.b_text, La * kMaxText), lane_d,
+                praw(V->seg_cu, RAD_I32, 2), brows(m.b_h, nt));
+    /* The two latents, through their input projections. */
+    RAD_ISSUE_N(c, m.op_ain, arows, brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
+                RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE, brow_slice(m.b_h, aseg, arows, D));
+    RAD_ISSUE_N(c, m.op_vin, vrows, brow_slice(m.b_vstate, lane * m.maxV, vrows, kPatchVals),
+                RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE, brow_slice(m.b_h, vseg, vrows, D));
+    /* Then each keyframe's and reference's block, through the same projection from the rows its
+     * encode pass wrote. */
+    if (V->ref_tab) {
+        std::vector<RefPart> parts;
+        ref_parts(V->ref_tab, &parts);
+        size_t pi = 0;
+        for (const Ref2VASeg& s : pk.segs) {
+            if (s.update || s.kind == kR2VText) continue;
+            const bool aud = ref2va_is_audio(s.kind) != 0;
+            const int64_t n = s.end - s.start;
+            if (pi >= parts.size() || parts[pi].row < 0 || (parts[pi].audio == 1) != aud) {
+                rad_step_fail(c, "minimaxh3: a reference block with no encoded latents");
+                return;
+            }
+            const int64_t row = parts[pi++].row;
+            /* A soundtrack's slot holds a channel every kEncSlotRowsA / kAudioCh rows (step_aenc)
+             * and its segment the channels one after the other, n / 2 latents each: a song
+             * guide's are the encoded song's first, cut where the video ends. */
+            if (aud)
+                for (int64_t ch = 0, t = n / kAudioCh; ch < kAudioCh; ++ch)
+                    RAD_ISSUE_N(c, m.op_ain, t,
+                                brow_slice(m.b_enca,
+                                           row + ch * ((int64_t)kEncSlotRowsA / kAudioCh), t,
+                                           kAudioC),
+                                RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE,
+                                brow_slice(m.b_h, s.start + ch * t, t, D));
+            else
+                RAD_ISSUE_N(c, m.op_vin, n, brow_slice(m.b_evc, row, n, kPatchVals),
+                            RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE,
+                            brow_slice(m.b_h, s.start, n, D));
+        }
+    }
+
+    DitSeq q;
+    q.R = R;
+    q.ncell = ncell;
+    q.vcell = V->ref_tab ? grp.col.back() : kSegs - 1;
+    q.vseg = vseg;
+    q.vrows = vrows;
+    q.pos = praw2(V->pos, RAD_F32, 3, R);
+    q.cu = praw(batch->cu_seqlens, RAD_I32, 2);
+    /* The attention takes the segments, the modulated norms the modulation groups and, with
+     * references, the cell each group reads (mod_cu's tail). */
+    q.mod_segs = praw(V->mod_cu, RAD_I32, ng + 1);
+    q.mod_col = V->ref_tab ? praw(V->mod_cu + ng + 1, RAD_I32, ng) : RAD_NONE;
+    q.segs = praw(V->seg_cu, RAD_I32, nfine + 1);
+    q.geom = praw(V->geom_d, RAD_I32, RAD_VGEOM_N);
+    q.vsa = use_vsa;
+    /* Row (lane, step) of the table, m.segs cells of 2 D. */
     const char* nout = (const char*)rad_buf_ptr(c, m.b_nout) +
-                       (lane * m.S + V->step) * (int64_t)kMaxSegs * 2 * D * (int64_t)sizeof(uint16_t);
-    RAD_ISSUE_N(c, m.op_nout, R, brows(m.b_ao, R), mod(L - 1, 5, 1),
-                RAD_P_T2(nout, RAD_BF16, ncell, 2 * D), RAD_W(m.w_no_n), mod_segs, brows(m.b_h, R),
-                brows(m.b_hn, R), mod_col);
+                       (lane * m.S + V->step) * m.segs * 2 * D * (int64_t)sizeof(uint16_t);
+    step_blocks(c, m, q, RAD_P_T2(nout, RAD_BF16, ncell, 2 * D));
 
     /* The heads, in f32 over parts of the rows. */
     auto heads = [&](rad_op op, rad_weight w, rad_weight bias, int64_t first, int64_t n, int64_t nout_c,
@@ -3320,7 +3700,7 @@ static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
     const int64_t lane = V->lane, lh = V->geom.lat_h, lw = V->geom.lat_w;
     const int64_t ppf = (lh / kPatch) * (lw / kPatch), vox = (int64_t)kDecLat * lh * lw;
-    const int64_t dim = 2048, px = 3 * 4 * kScale * kScale;
+    const int64_t dim = m.vdim, px = 3 * 4 * kScale * kScale;
     const int64_t nt = tiles_of(lh, lw), tpr = (nt + m.W - 1) / m.W;
     const int64_t t0 = (int64_t)m.gt.rank * tpr;
     const int64_t mine = std::max<int64_t>(0, std::min<int64_t>(tpr, nt - t0));
@@ -3509,9 +3889,9 @@ static void step_venc_volume(RadCtx* c, const Model& m, const int32_t* geom, int
 /* A picture larger than a tile, encoded as ComfyUI's vae.py tiled_encode does: overlapping tiles,
  * each through the trunk alone (GroupNorm sees only its tile), and each tile's moments blended
  * with its unblended top and left neighbours into the canvas (vtile_join). A tile's geometries are
- * its row of b_tplan, which vtile_plan writes as vae.py splits. Returns the slot row past the
- * media's latents. */
-static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model& m,
+ * its row of b_tplan, which vtile_plan writes as vae.py splits. `pixels` are the picture's f32
+ * [H W, 3]. Returns the slot row past the media's latents. */
+static int64_t step_venc_tiled(RadCtx* c, const Model& m, const RadOperand& pixels,
                                const int32_t* gd, int64_t H, int64_t W, int64_t ppc, int64_t row0) {
     const int64_t lat_h = H / kVaeRatio, lat_w = W / kVaeRatio;
     const std::vector<int64_t> ty = tile_starts(lat_h), tx = tile_starts(lat_w);
@@ -3536,8 +3916,7 @@ static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model
             smom += ny * nx;
         }
     RAD_ISSUE_N(c, m.op_vt_plan, nt, praw(gd, RAD_I32, 3), brows(m.b_tplan, nt));
-    RAD_ISSUE_N(c, m.op_vt_crop, spx, praw2(V->enc_pixels, RAD_F32, H * W, 3),
-                praw(gd, RAD_I32, 3), brows(m.b_vtile, spx));
+    RAD_ISSUE_N(c, m.op_vt_crop, spx, pixels, praw(gd, RAD_I32, 3), brows(m.b_vtile, spx));
     const int32_t* tp = static_cast<const int32_t*>(rad_buf_ptr(c, m.b_tplan));
     for (size_t t = 0; t < tl.size(); ++t) {
         const Tile& T = tl[t];
@@ -3592,7 +3971,8 @@ static void step_venc(RadCtx* c, const RadBatch* batch, const Model& m) {
      * encodes; a clip never does, since venc_geom bounds its sides to kEncMaxSide. */
     const bool tiled = V->enc_frames == 1 && (H / kVaeRatio > kTile || W / kVaeRatio > kTile);
     if (tiled)
-        frow = step_venc_tiled(c, V, m, gd, H, W, ppc, row0);
+        frow = step_venc_tiled(c, m, praw2(V->enc_pixels, RAD_F32, H * W, 3), gd, H, W, ppc,
+                               row0);
     else
     for (int64_t cc = 0; cc < n_clips; ++cc) {
         const bool last = cc == n_clips - 1;
@@ -3718,8 +4098,287 @@ static void step_aenc(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
 }
 
+/* ================================================================== MiniMax-H3-Image's passes */
+/* An image step's sequence, [prompt | references | image] at its latent grid, and its modulation
+ * groups: the prompt's, its vision tokens' (the video projection on the step's timestep), the
+ * references' at the pin and the image's; false for a conditioning the pack refuses. */
+static bool img_pack(const ImgCond& ic, int64_t lat_h, int64_t lat_w, int64_t S, Ref2VAPack* p,
+                     Ref2VAModGroups* grp, bool positions) {
+    const Ref2VAGeom g{ 1, (int)lat_h, (int)lat_w, 0 };
+    if (ref2va_build((int)ic.n_text, g, {}, ic.refs, p, positions) != 0) return false;
+    ref2va_mod_groups(*p, S, ic.runs, grp);
+    return true;
+}
+
+/* Host values to a persistent buffer, before the ops that read them are issued. */
+static bool upload(RadCtx* c, rad_buf b, const void* src, int64_t bytes) {
+    void* dst = rad_buf_ptr(c, b);
+    return bytes <= 0 || (dst && rad_memcpy_async(dst, src, bytes, rad_stream(c)) >= 0);
+}
+
+/* The conditioning: the prompt's rows, every step's modulation from its timestep 1 - sigma, and
+ * each reference picture's latents, one after another in b_evc, as the posterior's mean. */
+static void step_img_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadGenBatch* G = batch->gen_b;
+    const int64_t T = batch->n_tok, S = m.S, n_px = G->n_px;
+    if (G->branch != 0) {
+        rad_step_fail(c, "minimaxh3: MiniMax-H3-Image is distilled to run without guidance");
+        return;
+    }
+    if (T < 1 || T > m.max_text || (n_px ? G->seg_h[1] : G->rows) != T ||
+        n_px > (m.venc && m.media ? m.max_refs : 0)) {
+        rad_step_fail(c, "minimaxh3: a conditioning longer than the prompt rows, or pictures "
+                         "past the references the model was declared for");
+        return;
+    }
+    ImgCond ic;
+    ic.n_text = T;
+    /* A picture's vision tokens, its markers included, read the video's modulation. */
+    for (int64_t i = 0, start = -1; G->tokens_h && i < T; ++i) {
+        if (G->tokens_h[i] == m.vis_start) start = i;
+        if (G->tokens_h[i] == m.vis_end && start >= 0) {
+            ic.runs.push_back({ start, i + 1, 0 });
+            start = -1;
+        }
+    }
+    std::vector<int32_t> geom((size_t)(n_px * kVEncGeomN));
+    int64_t ref_rows = 0;
+    for (int64_t i = 0; i < n_px; ++i) {
+        const int64_t h = G->px_h[3 * i + 1], w = G->px_h[3 * i + 2];
+        if (!venc_geom(1, h, w, geom.data() + i * kVEncGeomN, (int64_t)kImgRefSide * kImgRefSide)) {
+            rad_step_fail(c, "minimaxh3: a reference picture the image encoder does not take");
+            return;
+        }
+        ic.refs.push_back({ kR2VRefImage, (int)(h / kVaeRatio), (int)(w / kVaeRatio), 1, 0 });
+        ref_rows += (h / kMult) * (w / kMult);
+    }
+    Ref2VAPack p;
+    Ref2VAModGroups grp;
+    if (T + ref_rows != G->rows || !img_pack(ic, kPatch, kPatch, S, &p, &grp, false) ||
+        (int64_t)grp.md.size() > m.segs) {
+        rad_step_fail(c, "minimaxh3: a conditioning whose rows are not its prompt and pictures");
+        return;
+    }
+    std::vector<float> t((size_t)S);
+    for (int64_t k = 0; k < S; ++k) t[(size_t)k] = 1.0f - (float)m.sigmas[(size_t)k];
+    const bool ok = upload(c, m.b_tsteps, t.data(), S * (int64_t)sizeof(float)) &&
+                    upload(c, m.b_egeom, geom.data(), (int64_t)geom.size() * sizeof(int32_t));
+    rad_stream_sync(rad_stream(c));
+    if (!ok) {
+        rad_step_fail(c, "minimaxh3: failed uploading the conditioning's timesteps");
+        return;
+    }
+
+    step_prompt(c, batch, m, 0);
+    std::vector<std::pair<int, int64_t>> cell;
+    for (size_t i = 0; i < grp.md.size(); ++i) cell.emplace_back(grp.md[i], grp.r0[i]);
+    step_tables(c, m, S, brows(m.b_tsteps, S), brows(m.b_tsteps, S), cell, 0);
+
+    const int32_t* gd = static_cast<const int32_t*>(rad_buf_ptr(c, m.b_egeom));
+    for (int64_t i = 0, row = 0; i < n_px; ++i, gd += kVEncGeomN) {
+        const int64_t h = G->px_h[3 * i + 1], w = G->px_h[3 * i + 2];
+        const int64_t ppc = (h / kMult) * (w / kMult), lat = (h / kVaeRatio) * (w / kVaeRatio);
+        const auto* px = static_cast<const uint16_t*>(G->px) + 3LL * G->px_h[3 * i];
+        RAD_ISSUE_N(c, m.op_ipx, h * w, praw2(px, RAD_BF16, h * w, 3), brows(m.b_encpx, h * w));
+        if (h / kVaeRatio > kTile || w / kVaeRatio > kTile) {
+            row = step_venc_tiled(c, m, brows(m.b_encpx, h * w), gd, h, w, ppc, row);
+            continue;
+        }
+        step_venc_volume(c, m, gd, 1, h, w, brows(m.b_encpx, h * w), brows(m.b_eq2, lat));
+        RAD_ISSUE_N(c, m.op_ve_fold, ppc, bcol(m.b_eq2, 0, kC, lat), praw(gd + 18, RAD_I32, 3),
+                    brow_slice(m.b_evc, row, ppc, kPatchVals));
+        row += ppc;
+    }
+    m.icond = std::move(ic);
+}
+
+/* One step: the packed sequence, the blocks, every step's head over the image's rows and the
+ * step's picked, and the Euler step. The references' latents are blended with the request's
+ * noise again each step, the same noise each time. */
+static void step_img_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadGenBatch* G = batch->gen_b;
+    const ImgCond& ic = m.icond;
+    const Geom& g = m.gd;
+    const int64_t R = batch->n_tok, D = m.D, L = g.n_layer, S = m.S, nt = ic.n_text;
+    if (batch->n_seq != 1 || G->entry_h[3] != 0) {
+        rad_step_fail(c, "minimaxh3: MiniMax-H3-Image steps one image at a time, unguided");
+        return;
+    }
+    const int64_t H = G->entry_h[1], W = G->entry_h[2], lh = H / kScale, lw = W / kScale;
+    const int64_t nimg = (H / kMult) * (W / kMult);
+    if (H < kMinSide || W < kMinSide || tiles_of(lh, lw) > m.tiles) {
+        rad_step_fail(c, "minimaxh3: an image smaller than a decoder tile, or of more tiles than "
+                         "the decoder was declared for");
+        return;
+    }
+    Ref2VAPack pk;
+    Ref2VAModGroups grp;
+    if (!img_pack(ic, lh, lw, S, &pk, &grp, true) || pk.rows != R ||
+        G->entry_h[0] + nimg != R || (int64_t)grp.md.size() > m.segs) {
+        rad_step_fail(c, "minimaxh3: a step whose sequence is not its conditioning's");
+        return;
+    }
+    const int64_t ng = (int64_t)grp.col.size(), ncell = (int64_t)grp.md.size();
+    const int64_t vseg = pk.segs.back().start, nref = vseg - nt;
+    std::vector<int32_t> aux = { 0, 1, 0, (int32_t)nt };
+    for (int64_t b : grp.bound) aux.push_back((int32_t)b);
+    for (int col : grp.col) aux.push_back(col);
+    const bool ok = upload(c, m.b_iaux, aux.data(), (int64_t)aux.size() * sizeof(int32_t)) &&
+                    upload(c, m.b_ipos, pk.pos.data(), (int64_t)pk.pos.size() * sizeof(float));
+    rad_stream_sync(rad_stream(c));
+    if (!ok) {
+        rad_step_fail(c, "minimaxh3: failed uploading the step's sequence");
+        return;
+    }
+    const int32_t* ad = static_cast<const int32_t*>(rad_buf_ptr(c, m.b_iaux));
+    const RadOperand step = praw(G->step, RAD_I32, 1), one = praw(ad, RAD_I32, 2);
+
+    RAD_ISSUE_N(c, m.op_rnd_v, nimg, praw(G->flags, RAD_I32, 1), praw(G->seed, RAD_U32, 2),
+                praw(G->lane, RAD_I32, 1), praw(G->img_cu, RAD_I32, 2), brows(m.b_vstate, m.maxV));
+    RAD_ISSUE_N(c, m.op_gt, 1, brows(m.b_tsteps, S), step, one, brows(m.b_tcur, 1));
+    RAD_ISSUE_N(c, m.op_gmod, 1, brows(m.b_ada, S), step, one, brows(m.b_modr, 1));
+    RAD_ISSUE_N(c, m.op_gnout, 1, brows(m.b_nout, S), step, one, brows(m.b_noutr, 1));
+    const int64_t row = L * m.segs * m.Ws;
+    if (g.world > 1)
+        RAD_ISSUE_N(c, m.op_modg, row, brows(m.b_modr, 1),
+                    brows(m.b_modg, (int64_t)g.world * L * m.segs));
+    else
+        RAD_ISSUE_N(c, m.op_modg, 1, brows(m.b_modr, 1),
+                    RAD_P_T2(rad_buf_ptr(c, m.b_modg), RAD_BF16, 1, row));
+
+    RAD_ISSUE_N(c, m.op_text, nt, brows(m.b_text, m.max_text), praw(ad, RAD_I32, 1),
+                praw(ad + 2, RAD_I32, 2), brows(m.b_h, nt));
+    if (nref > 0) {
+        RAD_ISSUE_N(c, m.op_irefcp, nref, brows(m.b_evc, nref), brows(m.b_irefn, nref));
+        RAD_ISSUE_N(c, m.op_irefaug, nref, praw(G->seed, RAD_U32, 2), brows(m.b_irefn, nref));
+        RAD_ISSUE_N(c, m.op_vin, nref, brows(m.b_irefn, nref), RAD_W(m.w_vin), RAD_W(m.b_vin),
+                    RAD_NONE, brow_slice(m.b_h, nt, nref, D));
+    }
+    RAD_ISSUE_N(c, m.op_vin, nimg, brows(m.b_vstate, nimg), RAD_W(m.w_vin), RAD_W(m.b_vin),
+                RAD_NONE, brow_slice(m.b_h, vseg, nimg, D));
+
+    DitSeq q;
+    q.R = R;
+    q.ncell = ncell;
+    q.vcell = grp.col.back();
+    q.vseg = vseg;
+    q.vrows = nimg;
+    q.pos = praw2(static_cast<const float*>(rad_buf_ptr(c, m.b_ipos)), RAD_F32, 3, R);
+    q.cu = praw(batch->cu_seqlens, RAD_I32, 2);
+    q.mod_segs = praw(ad + 4, RAD_I32, ng + 1);
+    q.mod_col = praw(ad + 5 + ng, RAD_I32, ng);
+    step_blocks(c, m, q, RAD_P_T2(rad_buf_ptr(c, m.b_noutr), RAD_BF16, ncell, 2 * D));
+
+    for (int64_t r0 = 0; r0 < nimg; r0 += kHeadRows) {
+        const int64_t k = std::min<int64_t>(kHeadRows, nimg - r0);
+        RAD_ISSUE_N(c, m.op_hcast, k, brow_slice(m.b_hn, vseg + r0, k, D), brows(m.b_hf, k));
+        for (int64_t s = 0; s < S; ++s)
+            RAD_ISSUE_N(c, m.op_pdd[(size_t)s], k, brows(m.b_hf, k), RAD_W(m.w_pdd[(size_t)s]),
+                        RAD_W(m.b_pdd[(size_t)s]), RAD_NONE,
+                        brow_slice(m.b_pdd_out, s * m.maxV + r0, k, kPatchVals));
+    }
+    RAD_ISSUE_N(c, m.op_gpdd, nimg, brows(m.b_pdd_out, S * m.maxV), step,
+                praw(G->img_cu, RAD_I32, 2), brows(m.b_vel, nimg));
+    RAD_ISSUE_N(c, m.op_ev, nimg, brows(m.b_vel, nimg), brows(m.b_tcur, 1),
+                praw(G->sigma, RAD_F32, 1), praw(G->sigma_next, RAD_F32, 1),
+                brows(m.b_vstate, nimg));
+}
+
+/* The image: its latents unpatchified and denormalised, post_quant_conv and proj_in, this rank's
+ * tiles through the ViT kImgDecTiles at a time, every rank's gathered, and the stitch. */
+static void step_img_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadGenBatch* G = batch->gen_b;
+    const int64_t H = G->dec_height, W = G->dec_width, lh = H / kScale, lw = W / kScale;
+    const int64_t nt = tiles_of(lh, lw);
+    if (G->dec_lane != 0 || H < kMinSide || W < kMinSide || nt > m.tiles) {
+        rad_step_fail(c, "minimaxh3: a decode of an image the decoder was not declared for");
+        return;
+    }
+    const int64_t vox = lh * lw, dim = m.vdim, px = 3 * kScale * kScale, P = kImgPeriod;
+    const int64_t tpr = (nt + m.W - 1) / m.W, t0 = (int64_t)m.gt.rank * tpr;
+    const int64_t mine = std::max<int64_t>(0, std::min<int64_t>(tpr, nt - t0));
+    const int64_t RB = std::min<int64_t>(m.tpr, kImgDecTiles) * P;
+    /* In patches (frames, rows, columns), then in latents (frames, rows, columns, first, last). */
+    const int32_t geom[8] = { 1, (int32_t)(lh / kPatch), (int32_t)(lw / kPatch), 1, (int32_t)lh,
+                              (int32_t)lw, 1, 1 };
+    const bool ok = upload(c, m.b_dgeom, geom, sizeof geom);
+    rad_stream_sync(rad_stream(c));
+    if (!ok) {
+        rad_step_fail(c, "minimaxh3: failed uploading the decode's geometry");
+        return;
+    }
+    const int32_t* dg = static_cast<const int32_t*>(rad_buf_ptr(c, m.b_dgeom));
+
+    RAD_ISSUE_N(c, m.op_unfold, vox, brows(m.b_vstate, vox / (kPatch * kPatch)),
+                praw(dg, RAD_I32, 3), brows(m.b_vox, vox));
+    RAD_ISSUE_N(c, m.op_pqc, vox, brows(m.b_vox, vox), RAD_W(m.w_pqc), RAD_W(m.b_pqc), RAD_NONE,
+                brows(m.b_vox2, vox));
+    RAD_ISSUE_N(c, m.op_vpin, vox, brows(m.b_vox2, vox), RAD_W(m.w_vpin2), RAD_W(m.b_vpin2),
+                RAD_NONE, brows(m.b_vpin, vox));
+    RAD_ISSUE_N(c, m.op_tiles, nt * P, brows(m.b_vpin, vox), RAD_W(m.w_reg), praw(dg + 3, RAD_I32, 3),
+                brows(m.b_vx, nt * P));
+    if (mine > 0) {
+        /* Every tile's positions are the same: the first run's serve the rest. */
+        const int64_t n0 = std::min<int64_t>(mine, kImgDecTiles);
+        RAD_ISSUE_N(c, m.op_dpos, n0 * P, bcol(m.b_dpos, 0, n0 * P, 3));
+        RAD_ISSUE_N(c, m.op_dcu, n0 + 1, brows(m.b_dcu, n0 + 1));
+    }
+    for (int64_t a = 0; a < mine; a += kImgDecTiles) {
+        const int64_t n = std::min<int64_t>(kImgDecTiles, mine - a), R = n * P;
+        const RadOperand x = brow_slice(m.b_vx, (t0 + a) * P, R, dim);
+        const RadOperand pos = bcol_at(m.b_dpos, 1, RB, 0, R, 2);
+        for (const VitBlock& B : m.vit) {
+            RAD_ISSUE_N(c, B.op_n1, R, x, RAD_W(B.w_n1), brows(m.b_vn, R));
+            RAD_ISSUE_N(c, B.op_qkv, R, brows(m.b_vn, R), RAD_W(B.w_qkv), RAD_W(B.b_qkv), RAD_NONE,
+                        brows(m.b_vqkv, R));
+            RAD_ISSUE_N(c, B.op_qkr, R, brows(m.b_vqkv, R), pos, RAD_NONE, RAD_NONE);
+            RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_vqkv, 0, dim, R), bcol(m.b_vqkv, dim, dim, R),
+                        bcol(m.b_vqkv, 2 * dim, dim, R), brows(m.b_dcu, n + 1),
+                        brows(m.b_vattn, R));
+            RAD_ISSUE_N(c, B.op_o, R, brows(m.b_vattn, R), RAD_W(B.w_o), RAD_W(B.b_o), RAD_NONE,
+                        brows(m.b_vo, R));
+            RAD_ISSUE_N(c, B.op_s1, R, brows(m.b_vo, R), RAD_W(B.s1), brows(m.b_vt, R));
+            RAD_ISSUE_N(c, B.op_r1, R, x, brows(m.b_vt, R), x);
+            RAD_ISSUE_N(c, B.op_n2, R, x, RAD_W(B.w_n2), brows(m.b_vn, R));
+            RAD_ISSUE_N(c, B.op_up, R, brows(m.b_vn, R), RAD_W(B.w_up), RAD_W(B.b_up), RAD_NONE,
+                        brows(m.b_vup, R));
+            RAD_ISSUE_N(c, B.op_act, R, brows(m.b_vup, R), brows(m.b_vact, R));
+            RAD_ISSUE_N(c, B.op_down, R, brows(m.b_vact, R), RAD_W(B.w_down), RAD_W(B.b_down),
+                        RAD_NONE, brows(m.b_vo, R));
+            RAD_ISSUE_N(c, B.op_s2, R, brows(m.b_vo, R), RAD_W(B.s2), brows(m.b_vt, R));
+            RAD_ISSUE_N(c, B.op_r2, R, x, brows(m.b_vt, R), x);
+        }
+        RAD_ISSUE_N(c, m.op_vnorm, R, x, RAD_W(m.w_vno), RAD_W(m.b_vno), brows(m.b_vn, R));
+        RAD_ISSUE_N(c, m.op_vproj, R, brows(m.b_vn, R), RAD_W(m.w_vpo), RAD_W(m.b_vpo), RAD_NONE,
+                    brow_slice(m.b_vpix, a * P, R, px));
+    }
+    rad_buf pix = m.b_vpix;
+    if (m.W > 1) {
+        RAD_ISSUE_N(c, m.op_vgather, tpr * P * px, brows(m.b_vpix, tpr * P),
+                    brows(m.b_vpix_all, m.W * tpr * P));
+        pix = m.b_vpix_all;
+    }
+    RAD_ISSUE_N(c, m.op_stitch, H * W, brows(pix, nt * P), praw(dg + 3, RAD_I32, 5),
+                brows(m.b_prev, 1), brows(m.b_frames, H * W));
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
+    if (m.image) {
+        if (!batch->gen || !batch->gen_b) {
+            rad_step_fail(c, "minimaxh3: MiniMax-H3-Image is an image generator and runs its "
+                             "generator passes only");
+            return;
+        }
+        switch (batch->gen) {
+        case RAD_GEN_PASS_COND:    step_img_cond(c, batch, m); return;
+        case RAD_GEN_PASS_DENOISE: step_img_denoise(c, batch, m); return;
+        case RAD_GEN_PASS_DECODE:  step_img_decode(c, batch, m); return;
+        default:
+            rad_step_fail(c, "minimaxh3: a generator pass of a kind this plugin does not know");
+        }
+        return;
+    }
     if (!batch->gen || !batch->vgen_b) {
         rad_step_fail(c, "minimaxh3 is a video generator and runs its generator passes only");
         return;
@@ -3760,9 +4419,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 /* ================================================================== the probe */
 /* The rows of the largest pass: a step of the longest video at the largest size, or a decode of
- * the most tiles. */
+ * the most tiles; an image's step at its largest size with every reference picture, and the
+ * tower's patches for them. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    if (is_image(meta)) {
+        const int64_t area = img_area(out->gen_max_pixels), refs = img_refs(out->gen_max_refs);
+        if (area < kMinSide * kMinSide) return RAD_E_INVAL;
+        out->gen_rows = img_step_rows(area, refs);
+        out->gen_patches = refs * 4 * kImgVitTok;
+        return RAD_OK;
+    }
     const int64_t area = video_area(out->gen_max_pixels);
     if (area < kMinSide * kMinSide) return RAD_E_INVAL;
     out->gen_rows = std::max<int64_t>(max_step_rows(area), max_tiles(area) * kPeriod);
@@ -3776,11 +4443,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(minimaxh3)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(minimaxh3, "minimaxh3", "", "0.1.0",
-                "MiniMax-H3 (t2va, i2va, l2va, fl2va, ref2va): Qwen3-VL-32B conditioning, a 33B "
-                "single-stream diffusion transformer over text, soundtrack and video, a tiled ViT "
-                "video decoder, a BigVGAN audio decoder and the VAEs' encoders; block-fp8 or "
-                "int8 linears")
+RAD_ARCH_PLUGIN_CLAIMS(minimaxh3, "0.1.0",
+                       "MiniMax-H3 (t2va, i2va, l2va, fl2va, ref2va): Qwen3-VL-32B conditioning, a "
+                       "33B single-stream diffusion transformer over text, soundtrack and video, a "
+                       "tiled ViT video decoder, a BigVGAN audio decoder and the VAEs' encoders; "
+                       "MiniMax-H3-Image (t2i, edit) on the same transformer with a step's own "
+                       "head and a 2D ViT decoder; block-fp8 or int8 linears",
+                       { "minimaxh3", "", 0, 0 },
+                       { "minimaxh3image", "", 0, 0 })
 
 extern "C" int64_t rad_arch_video_positions(int which, const RadVideoGeom* g, float* pos,
                                             int64_t cap) {
