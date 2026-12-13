@@ -646,16 +646,11 @@ void Builder::resolve_bands(OpInfo& oi) {
                 continue;
             }
 
-            /* Scratch sized at r.geom, the frozen geometry the band was selected at. RadArgs
-             * carries no tensors: a scratch hook depends only on geometry, so it can run at
-             * declare. */
+            /* Scratch sized at r.geom plus the plugin's resolved `option.<key>` parameters, the
+             * same options init_instance() delivers. RadArgs carries no tensors, so scratch can run
+             * at declare. */
             if (r.row->info && r.row->info->scratch) {
-                RadArgs a{};
-                a.p          = r.geom.params();
-                a.n_p        = r.geom.n_params();
-                a.rank       = prog_.ctx.rank;
-                a.world_size = prog_.ctx.world_size;
-                int64_t s = r.row->info->scratch(&a);
+                int64_t s = reg_.scratch_size(r, prog_.ctx.rank, prog_.ctx.world_size);
                 if (s < 0)
                     err(RAD_E_SCRATCH, "%s: kernel %s refused to size its scratch for %s: %s",
                         oi.op.c_str(), r.row->info->name, r.geom.str().c_str(),

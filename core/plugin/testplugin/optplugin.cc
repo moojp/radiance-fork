@@ -66,6 +66,15 @@ int o_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
     return RAD_OK;
 }
 void o_fini(void* inst) { std::free(inst); }
+int64_t o_scratch(const RadArgs* a) {
+    if (!a) return RAD_E_INVAL;
+    for (int i = 0; i < a->n_p; ++i) {
+        if (a->p[i].key && std::strcmp(a->p[i].key, RAD_OPTION_PARAM_PREFIX "block-rows") == 0 &&
+            a->p[i].kind == RAD_P_INT)
+            return a->p[i].ival * 16;
+    }
+    return 0;
+}
 int o_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_E_UNSUPPORTED; }
 
 const char* const kVerifyValues[] = { "auto", "on", "off" };
@@ -86,7 +95,7 @@ const RadOpSchema    kSchemas[] = {
 const RadKernelInfo kKernels[] = {
     { .name = "t_opt_row", .op = "t_opt", .family = "test", .computes = "nothing",
       .shape = "any", .dtypes = "any", .domain = RAD_DOMAIN_DEVICE, .priority = 1,
-      .init = o_init, .fini = o_fini, .launch = o_launch },
+      .init = o_init, .fini = o_fini, .launch = o_launch, .scratch = o_scratch },
 };
 #if defined(OPT_NOOPEN)
 const RadPluginInfo kInfo = { RAD_PLUGIN_KERNEL, "radtest_opts_noopen", "0.1",

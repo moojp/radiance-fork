@@ -442,6 +442,25 @@ TEST(a_kernels_init_gets_each_engines_own_resolved_options) {
     CHECK_EQ(instance_saw(*c), "verify=auto;enabled=1;block-rows=64;scale=0.5;label=plain");
 }
 
+TEST(a_kernels_scratch_hook_gets_its_resolved_options) {
+    Registry r;
+    REQUIRE_OK(r.load_dir(opts_dir(), {}));
+    Geometry g;
+    g.set_i("M", 1);
+    std::vector<Band> b = r.build_bands("t_opt", "", 0, 0, g);
+    REQUIRE_EQ(b.size(), size_t{ 1 });
+    CHECK_EQ(r.scratch_size(b[0].dom[RAD_DOMAIN_DEVICE], 0, 1), int64_t{ 64 * 16 });
+
+    std::unique_ptr<Registry> custom = r.share();
+    PluginOptionSettings s;
+    s["radtest_opts"]["block-rows"] =
+        setting("128", "f.yaml:3", "models.m.plugin-options.radtest_opts.block-rows", true);
+    custom->set_plugin_options(resolved_for(*custom, s));
+    std::vector<Band> b2 = custom->build_bands("t_opt", "", 0, 0, g);
+    REQUIRE_EQ(b2.size(), size_t{ 1 });
+    CHECK_EQ(custom->scratch_size(b2[0].dom[RAD_DOMAIN_DEVICE], 0, 1), int64_t{ 128 * 16 });
+}
+
 TEST(an_architecture_plugins_probe_reads_its_options_from_the_meta) {
     Registry r;
     REQUIRE_OK(r.load_dir(archopts_dir(), {}));

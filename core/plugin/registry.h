@@ -355,6 +355,10 @@ public:
      * rank and world size, off the hot path: e.g. libr4d's all-reduce sets up peer signal buffers
      * and IPC handles here. A negative return aborts startup; the caller names the kernel. */
     int  init_instance(Resolved& r, int rank, int world_size);
+    /* Calls scratch() on a resolved row with the frozen geometry plus this engine's resolved
+     * `option.<key>` parameters (the same options init_instance delivers). Returns 0 when the
+     * kernel has no scratch hook, or the hook's byte count / negative RAD_E_* status. */
+    int64_t scratch_size(const Resolved& r, int rank, int world_size);
     /* The resolved options init_instance hands each kernel plugin, as `option.<key>` parameters
      * (rad_abi.h). Set once per engine before its first init_instance; unset, every plugin gets
      * its declared defaults, which is what a tool that runs no model delivers. */
@@ -450,6 +454,7 @@ private:
     bool probe_plugin_device_(const Plugin& p, int device, std::string* why) const;
     void rebuild_device_filter_(bool log_absent);
     void record_(const std::string& op, int domain, const Geometry& g, const SelectionTrace& t);
+    std::shared_ptr<const ResolvedPluginOptions> resolved_options_();
     void err_(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 
     mutable std::mutex           mu_;
