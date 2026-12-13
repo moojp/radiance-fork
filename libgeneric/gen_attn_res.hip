@@ -34,6 +34,9 @@ constexpr int kVec8Elem   = 2;    /* 2 * 8 * 256 = 4096 */
 
 __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

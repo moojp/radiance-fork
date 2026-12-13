@@ -34,6 +34,11 @@ inline int r4d_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     std::tuple<P...> vals(static_cast<P>(args)...);
     void* params[sizeof...(P) + 1];
     std::apply([&](P&... v) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clear_padding)
+        (__builtin_clear_padding(&v), ...);
+#endif
+#endif
         int i = 0;
         ((params[i++] = (void*)&v), ...);
     }, vals);
