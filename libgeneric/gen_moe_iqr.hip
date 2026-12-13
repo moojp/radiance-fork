@@ -209,12 +209,42 @@ __device__ __forceinline__ uint32_t weight_word(const uint32_t (&own)[2 * B],
            (uint32_t)w3 << 24;
 }
 
-/* The lane's sixteen weight words of one unit into dst[Q * 32]. */
-template <uint32_t B, uint32_t L, uint32_t... Q>
-__device__ __forceinline__ void unit_words(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
-                                           uint32_t A, uint32_t Bc, uint32_t* dst,
+/* The lane's weight words of tile rows O + Q of one unit into dst[(O + Q) * 32]. */
+template <uint32_t B, uint32_t L, uint32_t O, uint32_t... Q>
+__device__ __forceinline__ void unit_words(const uint32_t (&own)[2 * B],
+                                           const uint32_t (&up)[2 * B], uint32_t A, uint32_t Bc,
+                                           uint32_t* dst,
                                            std::integer_sequence<uint32_t, Q...>) {
-    ((dst[Q * 32] = weight_word<B, L, Q>(own, up, A, Bc)), ...);
+    ((dst[(O + Q) * 32] = weight_word<B, L, O + Q>(own, up, A, Bc)), ...);
+}
+
+using Rows16 = std::make_integer_sequence<uint32_t, 16>;
+using Rows8 = std::make_integer_sequence<uint32_t, 8>;
+
+/* One step of the halving sum: of the 2H values a lane holds, it keeps the half its lane bit
+ * selects and adds the partner's copy of that half (lane ^ M), which the partner sends. */
+template <int H, int M>
+__device__ __forceinline__ void halve(const float (&v)[2 * H], float (&o)[H], bool hi) {
+#pragma unroll
+    for (int i = 0; i < H; ++i) {
+        const float keep = hi ? v[H + i] : v[i];
+        const float send = hi ? v[i] : v[H + i];
+        o[i] = keep + __shfl_xor(send, M, 32);
+    }
+}
+
+/* The 32-lane sums of a lane's sixteen values: value q's sum lands in the two lanes whose bits
+ * 4..1 spell q (returned in q). The pairs it adds are gen_wave_sum32's (lane ^ 16, ^ 8, ^ 4, ^ 2,
+ * ^ 1, in that order), so each sum is the bits gen_wave_sum32 gives every lane, for 16
+ * shuffles instead of 80. */
+__device__ __forceinline__ float sum16x32(const float (&v)[16], int lane, int& q) {
+    float a8[8], a4[4], a2[2], a1[1];
+    halve<8, 16>(v, a8, (lane & 16) != 0);
+    halve<4, 8>(a8, a4, (lane & 8) != 0);
+    halve<2, 4>(a4, a2, (lane & 4) != 0);
+    halve<1, 2>(a2, a1, (lane & 2) != 0);
+    q = (lane >> 1) & 15;
+    return a1[0] + __shfl_xor(a1[0], 1, 32);
 }
 
 /* R sorted rows a workgroup, each group its own 16-row weight tile, the unit decoded in registers
@@ -351,7 +381,10 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
  * takes its kGRows rows of the run through those blocks with one dot4 per four (weight, row)
  * products. Each lane's int32 dot of four columns, its f32 accumulation over the 128-K blocks in
  * order, the 32-lane sum and the row scale are the ones moe_iqr_kernel does, so every output is
- * bit-identical to it; only the decode is shared, by kGBlock rows instead of R. */
+ * bit-identical to it; only the decode is shared, by kGBlock rows instead of R. The sixteen sums
+ * of a row are formed together by halving (sum16x32: the same pairs, 16 shuffles, not 80), which
+ * matters where K is small (the down projection's 512) and a run's fixed cost is a large part of
+ * it. */
 template <uint32_t B, uint32_t L>
 __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_grouped_kernel(MoeP P) {
     __shared__ uint32_t wl[kGroups][16][32];   /* a slab of the tile: [block][tile row][lane] */
@@ -435,18 +468,35 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_grouped_kernel(MoeP P
             for (int q = 0; q < 16; ++q) acc[r][q] = 0.0f;
 
         for (int s0 = 0; s0 < nkb; s0 += kGroups) {
-            const int kbd = s0 + grp;
-            if (kbd < nkb) {
+            const int ns = nkb - s0 < kGroups ? nkb - s0 : kGroups;
+            /* A slab of up to kGroups / 2 blocks (K <= 512, or a short last slab) leaves half the
+             * groups idle through the decode; at 2- and 3-bit codes two groups then share a block,
+             * each half of its tile rows. Not at 4 to 7 bits: the second decode body pushes those
+             * past 128 VGPRs on gfx906 and spills. */
+            const bool split = B <= 3 && 2 * ns <= kGroups;
+            const int kbl = split ? grp >> 1 : grp;
+            if (kbl < ns) {
+                const int kbd = s0 + kbl;
                 uint32_t own[2 * B], up[2 * B];
-                const uint32_t* po = (const uint32_t*)(W + ((size_t)rt * nkb + kbd) * ub + lane * seg);
-                const uint32_t* pu = (const uint32_t*)(W + ((size_t)rp * nkb + kbd) * ub + lane * seg);
+                const uint32_t* po =
+                    (const uint32_t*)(W + ((size_t)rt * nkb + kbd) * ub + lane * seg);
+                const uint32_t* pu =
+                    (const uint32_t*)(W + ((size_t)rp * nkb + kbd) * ub + lane * seg);
 #pragma unroll
                 for (uint32_t d = 0; d < 2 * B; ++d) { own[d] = po[d]; up[d] = pu[d]; }
-                unit_words<B, L>(own, up, A, Bc, &wl[grp][0][lane],
-                                 std::make_integer_sequence<uint32_t, 16>{});
+                uint32_t* dst = &wl[kbl][0][lane];
+                if constexpr (B <= 3) {
+                    if (!split)
+                        unit_words<B, L, 0>(own, up, A, Bc, dst, Rows16{});
+                    else if ((grp & 1) == 0)
+                        unit_words<B, L, 0>(own, up, A, Bc, dst, Rows8{});
+                    else
+                        unit_words<B, L, 8>(own, up, A, Bc, dst, Rows8{});
+                } else {
+                    unit_words<B, L, 0>(own, up, A, Bc, dst, Rows16{});
+                }
             }
             __syncthreads();
-            const int ns = nkb - s0 < kGroups ? nkb - s0 : kGroups;
             if (any) {
                 for (int kl = 0; kl < ns; ++kl) {
                     const int kb = s0 + kl;
@@ -482,12 +532,10 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_grouped_kernel(MoeP P
          * the two groups of a 64-lane wave never diverge around one. */
 #pragma unroll
         for (int r = 0; r < kGRows; ++r) {
-            uint16_t* yr = P.y + (i0 + r) * P.y_ld + ncol;
-#pragma unroll
-            for (int q = 0; q < 16; ++q) {
-                const float sum = gen_wave_sum32(acc[r][q]);
-                if (on[r] && lane == q) yr[q] = gen_f2bf(__fmul_rn(sum, rs[wr0 + q]));
-            }
+            int q;
+            const float sum = sum16x32(acc[r], lane, q);
+            if (on[r] && (lane & 1) == 0)
+                P.y[(i0 + r) * P.y_ld + ncol + q] = gen_f2bf(__fmul_rn(sum, rs[wr0 + q]));
         }
         c = c1;
     }
