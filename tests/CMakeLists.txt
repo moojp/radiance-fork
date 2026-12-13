@@ -721,6 +721,11 @@ if(TARGET quant_ggml_gpu_test)
 endif()
 if(RAD_HIP_FOUND)
   foreach(n device_test mem_test runtime_test quant_tcq_gpu_test glm_device_test quant_ggml_gpu_test)
+    # glm_device_test compares the GLM plugin's device rows with libr4d's, both built for gfx12 only;
+    # elsewhere its library is missing and RAD_TEST_STRICT fails it.
+    if(n STREQUAL "glm_device_test" AND NOT TARGET libr4d)
+      continue()
+    endif()
     if(TARGET ${n})
       add_test(NAME ${n}_card COMMAND ${n} -perf_)
       set_tests_properties(${n}_card PROPERTIES
