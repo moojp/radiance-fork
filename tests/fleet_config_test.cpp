@@ -77,6 +77,22 @@ TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
     CHECK(refused("models: {a: {model: /a.rad, capabilities: true}}\n"));
 }
 
+/* keep-token is a per-model list, like lora: the OCR model's table tokens, not the chat model's. */
+TEST(keep_token_is_a_per_model_list) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  ocr:\n    model: /m/o.rad\n    keep-token: [\"<td>\", \"</td>\", \"<tr>\", \"</tr>\"]\n"
+                  "  chat:\n    model: /m/c.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    for (const fleet::ModelEntry& m : fc.models) {
+        if (m.name == "ocr") {
+            REQUIRE_EQ(m.cfg.keep_tokens.size(), 4u);
+            CHECK_EQ(m.cfg.keep_tokens[3], "</tr>");
+        } else {
+            CHECK(m.cfg.keep_tokens.empty());
+        }
+    }
+}
+
 TEST(server_and_memory_keys_reach_every_model) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("server:\n  host: \"::\"\n  port: 8123\n  log: debug\n  allow-host: [a.example, b.example]\n"

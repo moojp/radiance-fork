@@ -147,6 +147,15 @@ TEST(allow_host_repeats_and_refuses_the_empty_name) {
     CHECK(c.allow_hosts[0] == "box" && c.allow_hosts[1] == "box.example");
 }
 
+/* --keep-token repeats, and an empty one is refused: it names no token. */
+TEST(keep_token_repeats_and_refuses_the_empty_token) {
+    CHECK_EQ(parse_fresh({ "--keep-token", "" }), RAD_E_INVAL);
+    Config c;
+    CHECK_EQ(parse({ "--keep-token", "<td>", "--keep-token", "</td>" }, &c), 0);
+    REQUIRE(c.keep_tokens.size() == 2);
+    CHECK(c.keep_tokens[0] == "<td>" && c.keep_tokens[1] == "</td>");
+}
+
 /* --trusted-proxy repeats: the sockets inside these networks may name the client behind them
  * for the log. Anything but a numeric network with a prefix is refused at startup, because a
  * typo there silently unvouches a proxy -- the server would keep answering through it and log
@@ -731,6 +740,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
+        { "--keep-token", { "<td>" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },

@@ -159,6 +159,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
+| `keep-token` | none | Control tokens chat replies keep as text instead of dropping, e.g. `["<td>", "</td>", "<tr>", "</tr>"]` for Unlimited-OCR's tables (its reference code decodes with `skip_special_tokens=False`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
 | `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as pages printed from the web often do; in `stream` order the cells of one row can land lines apart |

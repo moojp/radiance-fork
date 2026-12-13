@@ -1511,6 +1511,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    reasoning_effort here",
                 [](const char*, const char* v, Config* c, ParseCtx*) { return parse_template_kwargs(v, &c->chat_template_kwargs); },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
+        opt_custom("--keep-token", "TOKEN",
+                "a control token chat replies keep as text instead of dropping (as\n"
+                "                                    skip_special_tokens=False would, for this token only); repeatable",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!*v) { RAD_ERR("--keep-token takes a non-empty token"); return false; }
+                    c->keep_tokens.emplace_back(v); return true;
+                },
+                [](const Config& c) { return joined_vec(c.keep_tokens, "none"); }),
         opt_str_enum("--reasoning-format", "MODE",
                 "auto (default): a reasoning block comes back as reasoning_content.\n"
                 "                                    none: it stays inline in content",

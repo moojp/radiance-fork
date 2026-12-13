@@ -845,6 +845,40 @@ static std::shared_ptr<Vocab> gemma_vocab() {
     return v->load(std::move(vb)) >= 0 ? v : nullptr;
 }
 
+/* --keep-token: a control token the format does not name is dropped from a reply until the
+ * deployment keeps it (Unlimited-OCR's <td>/<tr>, which its own code decodes with
+ * skip_special_tokens=False). A spelling that is no token, or a normal token, is skipped. */
+TEST(the_chat_bridge_keeps_the_tokens_it_is_told_to) {
+    std::shared_ptr<Vocab> v = gemma_vocab();
+    REQUIRE(v != nullptr);
+    const std::string K = "<tool_response|>";   /* control, id 7 */
+    server::ChatTemplateBridge br;
+    CHECK_OK(br.init(*v, rad::arch::gemma4_chat_format(), "gemma4_bf16"));
+    server::ChatRenderOptions opt;
+    opt.enable_thinking = false;
+    const json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    std::string why;
+
+    server::ChatRender before;
+    REQUIRE_EQ(br.apply(msgs, json::array(), opt, &before, &why), RAD_OK);
+    REQUIRE(std::find(before.preserved_tokens.begin(), before.preserved_tokens.end(), K) ==
+            before.preserved_tokens.end());
+    {
+        Detokenizer d(v, {}, false, before.preserved_tokens);
+        std::string text = d.push(3) + d.push(7) + d.push(3) + d.flush();
+        CHECK_EQ(text, std::string("aa"));
+    }
+
+    CHECK_EQ(br.set_keep_tokens(*v, { K, "a", "<no such token>", K }), (size_t)1);
+    server::ChatRender after;
+    REQUIRE_EQ(br.apply(msgs, json::array(), opt, &after, &why), RAD_OK);
+    CHECK_EQ(std::count(after.preserved_tokens.begin(), after.preserved_tokens.end(), K), 1);
+    CHECK_EQ(after.preserved_tokens.size(), before.preserved_tokens.size() + 1);
+    Detokenizer d(v, {}, false, after.preserved_tokens);
+    std::string text = d.push(3) + d.push(7) + d.push(3) + d.flush();
+    CHECK_EQ(text, std::string("a<tool_response|>a"));
+}
+
 TEST(the_chat_bridge_serves_gemma_from_its_declaration) {
     std::shared_ptr<Vocab> v = gemma_vocab();
     REQUIRE(v != nullptr);

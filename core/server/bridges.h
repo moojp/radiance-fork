@@ -524,6 +524,33 @@ public:
      *
      * `declared` is the architecture plugin's reply format (rad_arch_chat_format), or null to
      * derive it from the template. A declaration the parser cannot run is refused at startup. */
+    /* --keep-token: control tokens every chat reply renders as text. A spelling that is not one
+     * token of this vocabulary, or one the decoder already keeps, is named and skipped. Call
+     * before serving. Returns how many were taken. */
+    size_t set_keep_tokens(const Vocab& v, const std::vector<std::string>& toks) {
+        keep_.clear();
+        for (const std::string& t : toks) {
+            const int32_t id = v.find(t);
+            if (id < 0) {
+                RAD_WARN("--keep-token %s: not a token of this model's vocabulary; ignored", t.c_str());
+                continue;
+            }
+            const uint8_t ty = v.type(id);
+            if (ty != RAD_TT_CONTROL && ty != RAD_TT_UNKNOWN) {
+                RAD_WARN("--keep-token %s: token %d is not a control token, replies keep it already",
+                         t.c_str(), (int)id);
+                continue;
+            }
+            if (std::find(keep_.begin(), keep_.end(), t) == keep_.end()) keep_.push_back(t);
+        }
+        if (!keep_.empty()) {
+            std::string names;
+            for (const std::string& t : keep_) names += (names.empty() ? "" : " ") + t;
+            RAD_INFO("chat: replies keep %zu control token(s) as text: %s", keep_.size(), names.c_str());
+        }
+        return keep_.size();
+    }
+
     int init(const Vocab& v, const RadChatFormat* declared = nullptr,
              const std::string& plugin = std::string()) {
         const int st = t_.load_from_vocab(v);
@@ -665,6 +692,10 @@ public:
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        for (const std::string& k : keep_)
+            if (std::find(out->preserved_tokens.begin(), out->preserved_tokens.end(), k) ==
+                out->preserved_tokens.end())
+                out->preserved_tokens.push_back(k);
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
@@ -832,6 +863,7 @@ private:
     std::vector<std::string> terminators_;
     std::shared_ptr<const ReplyFormat> fmt_;
     bool declared_ = false;
+    std::vector<std::string> keep_;   /* --keep-token */
     std::string tool_refusal_;
     mutable std::mutex built_mu_;
     mutable BuiltMap   built_;
