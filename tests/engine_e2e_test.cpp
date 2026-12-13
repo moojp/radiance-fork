@@ -4286,6 +4286,52 @@ void check_qwen3_conversion(const char* kernels, const std::vector<std::string>&
 }
 }
 
+/* The FFN runs over a step's rows in chunks (qwen3_embed's plugin option ffn-chunk), so at 2
+ * tokens a batch's rows cross several chunk boundaries, one chunk ends part-full, and an input
+ * straddles two chunks. Every vector must equal the whole step's (ffn-chunk 0), for the bf16 FFN
+ * and for the IQ8R one, whose product codes are chunk-sized too. */
+void check_qwen3_ffn_chunks(const char* kernels, const std::vector<std::string>& env, bool ffn_iq8r) {
+    tiny::TempDir d("qwen3_embed_chunk");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false, true, false));
+    const std::string converted = d / "embedding.rad";
+    std::vector<std::string> convert = {RAD_E2E_CONVERT, d.path, "-o", converted};
+    if (ffn_iq8r)
+        convert.insert(convert.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-ffn-iq8r-rtn.recipe",
+            "--set", "quantization_config.quant_method=w8a8",
+            "--set", "quantization_config.fmt=ffn_fwht128"});
+    std::string log;
+    REQUIRE_EQ(tiny::run(convert, engine_env(), &log), 0);
+    const json input = {{"input", {"A", "ABCD", "ZC", "ABCDZ", std::string(63, 'Z')}}};
+    std::vector<std::vector<float>> got[2];
+    for (int k = 0; k < 2; ++k) {
+        Server s;
+        REQUIRE(s.start_yaml(std::string(
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: \"") + kernels + "\",\n"
+            "         debug-accept-reference-kernels: true}\n"
+            "models:\n"
+            "  e: {model: " + converted + ", max-num-seqs: 8, max-num-batched-tokens: 2048,\n"
+            "      max-model-len: 1024, plugin-options: {qwen3_embed: {ffn-chunk: " +
+            (k ? "2" : "0") + "}}}\n", env));
+        int status = 0;
+        const auto batch = post(s.port, "/v1/embeddings", input, &status);
+        REQUIRE_EQ(status, 200);
+        REQUIRE_EQ(batch["data"].size(), input["input"].size());
+        for (const auto& e : batch["data"]) got[k].push_back(e["embedding"].get<std::vector<float>>());
+        CHECK(s.output().find(k ? "ffn-chunk=2" : "ffn-chunk=0") != std::string::npos);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+    for (size_t i = 0; i < got[0].size(); ++i) {
+        REQUIRE_EQ(got[1][i].size(), got[0][i].size());
+        for (size_t j = 0; j < got[0][i].size(); ++j) CHECK_NEAR(got[1][i][j], got[0][i][j], 1e-5);
+    }
+}
+
+TEST(qwen3_embedding_ffn_chunks_match_the_whole_step) {
+    for (const char* kernels : host_kernels())
+        for (bool ffn_iq8r : {false, true}) check_qwen3_ffn_chunks(kernels, {}, ffn_iq8r);
+}
+
 TEST(qwen3_retrieval_ffn_iq8r_matches_bf16_on_host) {
     check_qwen3_conversion("libref", {}, true);
 }
@@ -4297,7 +4343,11 @@ TEST(qwen3_retrieval_gpu_matches_host) {
     const std::vector<std::string> gpu_env = {
         std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
     check_qwen3_conversion(kernels, gpu_env, false);
-    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) check_qwen3_conversion(kernels, gpu_env, true);
+    check_qwen3_ffn_chunks(kernels, gpu_env, false);
+    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) {
+        check_qwen3_conversion(kernels, gpu_env, true);
+        check_qwen3_ffn_chunks(kernels, gpu_env, true);
+    }
 }
 
 TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {

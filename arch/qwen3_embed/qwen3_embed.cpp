@@ -2,6 +2,7 @@
  * two-row vocabulary head. Whole sequences share one prefill, without KV.
  * The endpoint normalises embeddings; rerank scores are already probabilities. */
 #include <arch/rad_linear.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -9,6 +10,13 @@
 namespace qwen3_embed {
 using namespace rad::arch;
 constexpr char kQuantIq8r[] = "w8a8_ffn_fwht128";
+// The FFN runs over a step's rows in chunks of at most this many tokens. Its buffers (gate_up at
+// 2 * n_ff a row, the product at n_ff, and the product's int8 codes) are the largest part of the
+// arena, so sizing them by the chunk rather than by max_tok is what lets a whole 32K input fit a
+// small card. A step at or under the chunk runs as before. The plugin option ffn-chunk sets it per
+// deployment, since the right size depends on the card's memory as much as on the model; 0 runs
+// the whole step at once.
+constexpr int64_t kFfnChunk = 8192;
 
 struct Layer {
     rad_weight norm = 0, ff_norm = 0, qkv = 0, qnorm = 0, knorm = 0, out = 0;
@@ -21,6 +29,7 @@ struct Model {
     bool rerank = false;
     ActQ ff_input, ff_product;
     rad_buf x = 0, h = 0, qkv = 0, a = 0, o = 0, gu = 0, ff = 0;
+    int64_t ffn_rows = 0;   /* rows of gu, ff and ff_product: ffn-chunk (0: max_tok), at most max_tok */
     rad_buf final = 0, last = 0, logits = 0, probs = 0, pooled = 0;
     rad_weight tok = 0, norm = 0, head = 0;
     rad_op embed = 0, final_norm = 0, gather = 0, project = 0, softmax = 0, cast = 0;
@@ -71,18 +80,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.n_head_kv <= 0 || g.n_head % g.n_head_kv || g.head_dim % 2) return RAD_E_INVAL;
     Names nm(ctx->scope), src(rerank ? "model" : "");
     const int64_t T = g.max_tok, S = g.max_seqs, E = g.n_embd, Q = g.q_dim(), K = g.kv_dim(), F = g.n_ff;
+    const int64_t chunk = rad_param_geti(meta->options, meta->n_options, "ffn-chunk", kFfnChunk);
+    if (chunk < 0) {
+        std::fprintf(stderr, "radiance: qwen3 retrieval: ffn-chunk is %lld; it takes 0 (the whole "
+                             "step) or a token count\n", (long long)chunk);
+        return RAD_E_INVAL;
+    }
+    const int64_t C = m.ffn_rows = chunk ? std::min(T, chunk) : T;
     m.x = decl_b(b, nm.f("x"), RAD_BF16, {T, E});
     m.h = decl_b(b, nm.f("h"), RAD_BF16, {T, E});
     m.qkv = decl_b(b, nm.f("qkv"), RAD_BF16, {T, Q + 2 * K});
     m.a = decl_b(b, nm.f("attn"), RAD_BF16, {T, Q});
     m.o = decl_b(b, nm.f("o"), RAD_BF16, {T, E});
-    m.gu = decl_b(b, nm.f("gate_up"), RAD_BF16, {T, 2 * F});
-    m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {T, F});
+    m.gu = decl_b(b, nm.f("gate_up"), RAD_BF16, {C, 2 * F});
+    m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {C, F});
     m.ff_input.x = m.h;
     m.ff_product.x = m.ff;
     if (ffn_iq8r) {
         RAD_ARCH_TRY(m.ff_input.declare_qs(b, nm, g, "ff_input", E, T, true, false));
-        RAD_ARCH_TRY(m.ff_product.declare_qs(b, nm, g, "ff_product", F, T, true, false));
+        RAD_ARCH_TRY(m.ff_product.declare_qs(b, nm, g, "ff_product", F, C, true, false));
     }
     // Store final states starting at row 1: cu[s+1] then directly indexes the last
     // token. Row 0 is never read. This avoids a host readback or an index kernel.
@@ -116,10 +132,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return RAD_E_UNSUPPORTED;
             }
         }
-        return linear.declare(b, nm, g, base, n, k, RAD_SHARD_NONE, group, sources, input, output);
+        return linear.declare(b, nm, g, base, n, k, RAD_SHARD_NONE, group, sources, input, output, C);
     };
-    auto unary = [&](const char* op, int64_t n) {
-        return RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", n),
+    auto unary = [&](const char* op, int64_t n, int64_t rows) {
+        return RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                       RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS);
     };
     m.tok = weight(nm.f("token_embd.weight"), src.f("embed_tokens.weight"), {g.n_vocab, E}, grp_model());
@@ -155,17 +171,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_INT("max_seqlen", std::min(T, g.max_ctx)), RAD_STR("dtype", "bf16"),
             RAD_F64("scale", 1.0 / std::sqrt(double(g.head_dim)))), RAD_NOWEIGHTS), {m.qkv}, {m.a});
         l.output = rw(b, gemm(E, Q, l.out), {m.a}, {m.o});
-        l.add = rw(b, unary("add", E), {m.x, m.o}, {m.x});
+        l.add = rw(b, unary("add", E, T), {m.x, m.o}, {m.x});
         l.pre_ff = rw(b, rms(l.ff_norm), {m.x}, {m.h});
         RAD_ARCH_TRY(ffn_linear(l.gate_up, nm.f("blk.%d.gate_up", i), 2 * F, E, group,
             {src.f("layers.%d.mlp.gate_proj.weight", i), src.f("layers.%d.mlp.up_proj.weight", i)},
             m.ff_input, m.gu));
         // Transformers rounds SiLU before the product with up.
-        l.silu = rw(b, unary("silu", F), {m.gu}, {m.gu});
-        l.mul = rw(b, unary("mul", F), {m.gu}, {m.ff});
+        l.silu = rw(b, unary("silu", F, C), {m.gu}, {m.gu});
+        l.mul = rw(b, unary("mul", F, C), {m.gu}, {m.ff});
         RAD_ARCH_TRY(ffn_linear(l.down, nm.f("blk.%d.ffn_down", i), E, F, group,
             {src.f("layers.%d.mlp.down_proj.weight", i)}, m.ff_product, m.o));
-        l.add_ff = rw(b, unary("add", E), {m.x, m.o}, {m.x});
+        l.add_ff = rw(b, unary("add", E, T), {m.x, m.o}, {m.x});
     }
     m.final_norm = rw(b, rms(m.norm), {m.x}, {m.final});
     m.gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, S),
@@ -244,10 +260,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE(c, l.output, brows(m.a, T), RAD_W(l.out), brows(m.o, T));
         RAD_ISSUE(c, l.add, brows(m.x, T), brows(m.o, T), brows(m.x, T));
         RAD_ISSUE(c, l.pre_ff, brows(m.x, T), RAD_W(l.ff_norm), brows(m.h, T));
-        l.gate_up.step(c, m.ff_input, m.gu, T);
-        RAD_ISSUE(c, l.silu, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, 0, g.n_ff, T));
-        RAD_ISSUE(c, l.mul, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, g.n_ff, g.n_ff, T), brows(m.ff, T));
-        l.down.step(c, m.ff_product, m.o, T);
+        // Rows [r0, r0 + n) of h through gate_up, SiLU and the product into chunk-sized buffers,
+        // then down into the same rows of o; the residual add below covers the whole step.
+        for (int64_t r0 = 0; r0 < T; r0 += m.ffn_rows) {
+            const int64_t n = std::min(m.ffn_rows, T - r0);
+            l.gate_up.step(c, m.ff_input, m.gu, T, r0, n, 0);
+            RAD_ISSUE_N(c, l.silu, n, bcol(m.gu, 0, g.n_ff, n), bcol(m.gu, 0, g.n_ff, n));
+            RAD_ISSUE_N(c, l.mul, n, bcol(m.gu, 0, g.n_ff, n), bcol(m.gu, g.n_ff, g.n_ff, n), brows(m.ff, n));
+            l.down.step(c, m.ff_product, m.o, n, 0, n, r0);
+        }
         RAD_ISSUE(c, l.add_ff, brows(m.x, T), brows(m.o, T), brows(m.x, T));
     }
     RAD_ISSUE_N(c, m.final_norm, T, brows(m.x, T), RAD_W(m.norm), brow_slice(m.final, 1, T, E));
@@ -264,6 +285,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_MULTI_INSTANCE()
+static const RadOptionSpec kOptions[] = {
+    { "ffn-chunk", RAD_OPT_INT, "8192", nullptr, 0,
+      "tokens the FFN runs at a time within a step; its buffers are sized by it, 0 = the whole step" },
+};
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 RAD_ARCH_PLUGIN_CLAIMS(qwen3_embed, "0.1.0",
                        "Qwen3 BF16 and FFN IQ8R text embeddings and reranking, TP1",
                        { "qwen3", "",                       0, 0 },
