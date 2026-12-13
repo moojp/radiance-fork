@@ -4074,8 +4074,28 @@ TEST(qwen4exp_cast_pid_pipelines_pure_prefill_and_serializes_decode) {
         CHECK_EQ(pid_ops, 0);
     }
 
-    /* A pure prefill step with control_vector enabled (e.g. preempted output re-prefill or tail
-     * chunk) serializes so hc_token_gate_pid sees the full batch. */
+    /* A prompt tail prefill chunk with only CAST router active (bit 2: phase == 1, no phase >= 2
+     * steering rows) stays on the 2-lane pipelined path and skips token-gate steering launches. */
+    {
+        auto k = kit(b, {}, { 4096 }, 0);
+        k->b.phase          = RAD_PHASE_PREFILL;
+        k->b.n_tok_decode   = 0;
+        k->b.control_vector = 4;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0, eval_ops = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid")  ++pid_ops;
+            if (o && o->op == "hc_token_gate_eval") ++eval_ops;
+        }
+        CHECK(lane1 > 0);
+        CHECK_EQ(pid_ops, 0);
+        CHECK_EQ(eval_ops, 0);
+    }
+
+    /* A pure prefill step with steering enabled (bit 0: e.g. preempted output re-prefill)
+     * serializes so hc_token_gate_pid sees the full batch. */
     {
         auto k = kit(b, {}, { 4096 }, 0);
         k->b.phase          = RAD_PHASE_PREFILL;

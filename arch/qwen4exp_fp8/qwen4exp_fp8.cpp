@@ -2271,8 +2271,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
     const bool pid_serial =
-        m.cvec_has_pid &&
-        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
+        m.cvec_has_pid && (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
+                           (batch->control_vector & 1) != 0);
     if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
     else                                step_serial(c, batch, m, pcu);
 

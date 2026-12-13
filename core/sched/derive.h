@@ -64,6 +64,7 @@ void                 cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t
                                         bool skip_answer_on_tools = false);
 std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st, int32_t step = -1);
 int32_t              cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st);
+int32_t              cvec_cast_entry_mask(const StepEntry& e, const CvecCastState& st);
 bool                 cvec_cast_entry_active(const StepEntry& e, const CvecCastState& st);
 void                 cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* out);
 

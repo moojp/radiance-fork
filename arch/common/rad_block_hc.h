@@ -560,7 +560,7 @@ struct HcCastRoute {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 5)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(rtbl, RAD_F32, rtbl_elems),
@@ -634,7 +634,7 @@ struct HcCastAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * hc * n),
@@ -727,7 +727,7 @@ struct HcTokenGateEval {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(gtbl, RAD_F32, gtbl_elems),
@@ -783,7 +783,7 @@ struct HcTokenGatePid {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(row_gates, r0, rows, n_gates),
                     praw(pid_cfg, RAD_F32, n_gates * 5),
@@ -865,7 +865,7 @@ struct HcTokenGateAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_gates * hc * n),
@@ -943,7 +943,7 @@ struct HcCastTgateAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * hc * n),

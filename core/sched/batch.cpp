@@ -1153,9 +1153,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector):
-         * bit 0 is pass 1 (row 0), bit 1 is pass 2 (row 1, stacked second slot). */
+         * bit 0 is pass 1 / CAST steering (phase >= 2), bit 1 is pass 2 (stacked second slot),
+         * and bit 2 is CAST prompt-end router read (phase == 1). */
         if (cvec_cast_ && cvec_cast_->enabled) {
-            if (cvec_cast_entry_active(e, *cvec_cast_)) cvec_rows |= 1;
+            cvec_rows |= cvec_cast_entry_mask(e, *cvec_cast_);
             if (s.h_cvec_init) {
                 AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
                 if (plan.draft_pass == 0 && !e.dev && e.produces_token)
