@@ -242,6 +242,32 @@ struct FleetMemoryTestAccess {
     }
 };
 
+struct FleetWaitOrderTestAccess {
+    /* Two loads waiting for host memory that cannot both fit would wait for each other: the
+     * later one ends its start, to start again, and the earlier one keeps waiting. */
+    static void later_host_wait_gives_way() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
+                         "wait-order.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        Fleet::Model* a = fleet.find("a");
+        Fleet::Model* b = fleet.find("b");
+        REQUIRE(a != nullptr && b != nullptr);
+        a->wait_since_ns.store(1);
+        a->waiting_host.store(true);
+        b->wait_since_ns.store(2);
+        CHECK(fleet.host_wait_ahead(*b));
+        CHECK(!fleet.host_wait_ahead(*a));
+        constexpr int64_t too_much = (int64_t)1 << 60;
+        CHECK(!fleet.load_host_room(*b, too_much, 0, /*reserve=*/true));
+        CHECK(b->room_retry.load());
+        CHECK_EQ(b->pools_held.load(), 0);
+        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        a->waiting_host.store(false);
+        CHECK(!fleet.host_wait_ahead(*b));
+    }
+};
+
 struct FleetReloadTestAccess {
     static void reload_restates_metadata() {
         const std::string path = radtest::tmp_path("fleet-reload-metadata.yaml");
@@ -665,6 +691,9 @@ TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
 }
 TEST(reload_restates_metadata) {
     rad::fleet::FleetReloadTestAccess::reload_restates_metadata();
+}
+TEST(later_host_wait_gives_way_to_earlier) {
+    rad::fleet::FleetWaitOrderTestAccess::later_host_wait_gives_way();
 }
 TEST(swap_hold_off_by_default) { rad::fleet::FleetSwapHoldTestAccess::off_by_default(); }
 TEST(swap_hold_keeps_busy_model_until_idle_or_limit) { rad::fleet::FleetSwapHoldTestAccess::holds_busy_until_idle_or_limit(); }

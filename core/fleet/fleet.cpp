@@ -390,6 +390,7 @@ private:
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
+    friend struct FleetWaitOrderTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */
@@ -576,6 +577,7 @@ private:
     bool   load_host_room(Model& m, int64_t need, int64_t own = 0, bool reserve = false);
     bool   loading_beside(const Model& m);
     bool   alone_on_host(const Model& m);
+    bool   host_wait_ahead(const Model& m);
     int64_t host_held();
     int64_t host_room();
     void   join_spill(Model& m);
@@ -2017,8 +2019,24 @@ bool Fleet::alone_on_host(const Model& m) {
     return true;
 }
 
+/* Another load, begun before this one, waits for host memory: neither can take room from the
+ * other while both are in flight, so the later one gives way. */
+bool Fleet::host_wait_ahead(const Model& m) {
+    std::lock_guard<std::recursive_mutex> room(room_mu_);
+    const uint64_t mine = m.wait_since_ns.load();
+    for (auto& o : models_) {
+        if (o.get() == &m || !o->waiting_host.load()) continue;
+        const uint64_t since = o->wait_since_ns.load();
+        if (mine == 0 || since < mine || (since == mine && std::less<const Model*>()(o.get(), &m)))
+            return true;
+    }
+    return false;
+}
+
 /* Room to pin `need` during a load. As in the load's first wait, beside another load in flight
- * parked and idle models go only after ten seconds, once a load counted twice has passed. */
+ * parked and idle models go only after ten seconds, once a load counted twice has passed. A load
+ * that has to wait while an earlier one waits ends its start instead, and starts again once that
+ * one is in. */
 bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     // A new pool must reserve the room in the same critical section that found it. A check
     // of already reserved pools (own) does not count them a second time.
@@ -2050,9 +2068,15 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     /* Holding no VRAM it can wait as long as for VRAM. Past its grant, a minute at most: it holds its
      * VRAM here, which what pins the memory may be waiting for, and the failed start lets go of it. */
     const int64_t tries = warm ? 1 : own == 0 ? std::max<int64_t>(fc_.load_timeout_ms / 200, 300) : 300;
-    const Raised flag(m.waiting_host);
     const WaitClock wait_clock(m.wait_since_ns);
+    const Raised flag(m.waiting_host);
     for (int64_t i = 0; i < tries && !ok && !g_stop.load(); ++i) {
+        if (!warm && host_wait_ahead(m)) {
+            RAD_INFO("model %s: an earlier load waits for host memory; this one starts again once "
+                     "that one is in", m.entry.name.c_str());
+            m.room_retry.store(true);
+            break;
+        }
         /* As in load_op: without a load in flight beside this one the figure is exact, and parked
          * and idle models give their host memory at once. */
         const bool exact = !warm && !loading_beside(m);
@@ -2706,7 +2730,9 @@ void Fleet::load_op(Model& m) {
              * reservation and the pools it has already pinned), so the room is waited for, for as
              * long as VRAM's: a model at work holds its memory until its work ends. This comes before
              * any VRAM is reserved: a load holding VRAM while it waits for host memory, and a parked
-             * model pinning that memory while it waits for that VRAM, would wait for each other. */
+             * model pinning that memory while it waits for that VRAM, would wait for each other.
+             * Beside a load waiting for host memory it does not start either: two that cannot
+             * both fit would wait for each other until both time out. */
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
@@ -2718,7 +2744,7 @@ void Fleet::load_op(Model& m) {
                 (void)make_host_room(pools, &m, !warm, !warm && (exact || i >= 50),
                                      !warm && (i >= 150 || (exact && i >= 10)));
                 free_host = host_available() - host_reserve_.load() - kHostFloor;
-                if (free_host >= pools || g_stop.load() || warm) break;
+                if ((free_host >= pools && !host_wait_ahead(m)) || g_stop.load() || warm) break;
                 /* Every other model is unloaded: the host has no more to give. */
                 if (exact && i >= 10 && alone_on_host(m)) break;
                 room.unlock();
