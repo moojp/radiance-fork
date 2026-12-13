@@ -102,6 +102,8 @@ struct Dit {
         RAD_ARCH_TRY(a_h.declare_qs(b, nm, g, "dit.h", kWidth, stream));
         RAD_ARCH_TRY(a_o.declare_qs(b, nm, g, "dit.restored", kWidth, stream));
         RAD_ARCH_TRY(a_f.declare_qs(b, nm, g, "dit.ffn", kFf, stream));
+        rope = weight(b, "dit.rope.table", "rope.table", RAD_F32, {kTableRows, kAxisRot + 2}, grp_model());
+        if (!rope) return RAD_E_INVAL;
         for (int m = 0; m < 2; ++m) RAD_ARCH_TRY(declare_layout(b, nm, m));
         RAD_ARCH_TRY(declare_input(b, x_t, lq));
         for (int i = 0; i < kBlocks; ++i) RAD_ARCH_TRY(declare_block(b, nm, i));
@@ -217,10 +219,6 @@ private:
         l.text_cu = decl_b(b, nm.f("dit.windows%d.text_cu", m), RAD_I32, {kText + 1}, RAD_BUF_PERSIST);
         l.coef = decl_b(b, nm.f("dit.windows%d.rotary", m), RAD_F32, {stream, kHeadDim});
         if (!l.joint || !l.cu || !l.restore || !l.text_cu || !l.coef) return RAD_E_INVAL;
-        if (!rope) {
-            rope = weight(b, "dit.rope.table", "rope.table", RAD_F32, {kTableRows, kAxisRot + 2}, grp_model());
-            if (!rope) return RAD_E_INVAL;
-        }
         for (int a = 0; a < 3; ++a) {
             l.coef_op[a] = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, stream),
                               RAD_INT("n", kAxisRot + 2), RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),

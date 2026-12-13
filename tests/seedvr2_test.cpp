@@ -147,6 +147,30 @@ TEST(seedvr2_runs_a_pass_with_the_last_blocks_text_left_out) {
     }
 }
 
+TEST(seedvr2_declared_again_takes_every_handle_from_the_new_builder) {
+    /* The engine may declare a slot's model again on a fresh builder; a handle kept from the first
+     * build names some other weight in the second. */
+    Fixture f;
+    REQUIRE_OK(f.declare(rad_enc_plain(RAD_BF16)));
+    f.b = RadBuilder{};
+    f.nm = Names{};
+    REQUIRE_OK(f.declare(rad_enc_plain(RAD_BF16)));
+    RadBatch batch{};
+    RadCtx run{};
+    run.b = &f.b;
+    run.batch = &batch;
+    run.capture_copies = true;
+    REQUIRE_OK(f.dit.step(&run, { 1, 4, 4 }));
+    REQUIRE(run.step_fail.empty());
+    int gathers = 0;
+    for (const auto& issue : run.issues)
+        if (f.b.op_of(issue.op)->op == "gather_rows" && issue.opd[0].kind == RAD_OPK_WEIGHT) {
+            ++gathers;
+            CHECK_EQ(f.b.weights[issue.opd[0].handle - 1].name, std::string("dit.rope.table"));
+        }
+    CHECK_EQ(gathers, 6);   /* three axes for each of the two window layouts */
+}
+
 TEST(seedvr2_windows_cover_every_row_once_and_copy_the_text_into_each) {
     for (const bool shifted : { false, true })
         for (const std::array<int32_t, 3> grid : { std::array<int32_t, 3>{ 1, 64, 64 },
