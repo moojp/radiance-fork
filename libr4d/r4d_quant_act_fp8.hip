@@ -68,6 +68,7 @@ __device__ __forceinline__ void quant_act_fp8_body(
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const size_t xrow = (size_t)row * x_ld;
     const size_t qrow = (size_t)row * q_ld;
+    const bool x_vec_al = (((uintptr_t)(x + xrow) & 7u) == 0u);
 
     for (uint32_t kb = wave; kb < nkb; kb += kWaves) {
         float v[SUB][4];
@@ -75,10 +76,18 @@ __device__ __forceinline__ void quant_act_fp8_body(
 #pragma unroll
         for (uint32_t h = 0; h < SUB; ++h) {
             const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
+            if (x_vec_al && c0 + 4u <= K) {
+                const uint2 xv = *reinterpret_cast<const uint2*>(x + xrow + c0);
+                v[h][0] = __uint_as_float((xv.x & 0xFFFFu) << 16);
+                v[h][1] = __uint_as_float(xv.x & 0xFFFF0000u);
+                v[h][2] = __uint_as_float((xv.y & 0xFFFFu) << 16);
+                v[h][3] = __uint_as_float(xv.y & 0xFFFF0000u);
+            } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = c0 + (uint32_t)j;
-                v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t c = c0 + (uint32_t)j;
+                    v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+                }
             }
             // The rotated launcher requires K % 128 == 0: a partial block would rotate real values
             // with padding zeros, and the weight has no matching block.
@@ -209,8 +218,8 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
     const int grp = g32 ? 32 : (wide ? 2 * (int)kGroup : (int)kGroup);
     const int nkb = (K + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    /* The chained form at decode heights, where the row resolved with `chain`. */
-    const bool ch = chain && M <= 64;
+    /* The chained form at decode heights (and PLE batches up to 512 rows). */
+    const bool ch = chain && M <= 512;
 #define R4D_QA(ROT_, I8_, SUB_, UE_)                                                           \
     (ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<ROT_, I8_, SUB_, UE_>), dim3((uint32_t)M),  \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
