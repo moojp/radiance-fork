@@ -11,7 +11,8 @@
  *                  128-group) and the same codes of x's 128-wide unnormalised Hadamard rotation.
  *   hc_write_read  hc_write with the previous block's gains, then hc_read of the updated stream.
  *
- * The oracle is libref/ref_hc.cpp. Three launches a read, none of which needs a wave width:
+ * The oracle is libref/ref_hc.cpp. None of the launches needs a wave width. Past kSmallM rows
+ * (prefill), three a read:
  *
  *   norm  one workgroup a row. The previous write (hc_write_read) is applied in place, then each
  *         stream's sum of squares is accumulated in double (as the reference does), N goes to
@@ -21,6 +22,21 @@
  *   mix   one thread a channel, a workgroup a 128-channel group of up to four rows: the up
  *         product, the gated mean, and both twins, which close inside the block because a group
  *         is the block's own 128 channels.
+ *
+ * Those shapes are a decode step's worst case: at M = 1 the norm is one workgroup, the down
+ * product lowrank / 8 and the mix n / 128 (1, 32 and 16 at Qwen4-Exp's n = 2048, lowrank 256),
+ * and the mix's threads each walk their own mixing-matrix row four bytes at a time, 272 bytes
+ * apart from their neighbours'. On a 60-CU Vega 20 that read was half of a decode step's device
+ * time. Up to kSmallM rows a read is four launches shaped for the matrices instead of the rows:
+ *
+ *   norm   one workgroup a (stream, row): the same loops and reduction tree, so h and N are the
+ *          bytes the one-a-row kernel writes.
+ *   down   the lowrank outputs and the hc inject gates as one product over N: four 32-lane
+ *          groups an output, each a quarter of K sixteen values a lane (one 16-byte load of
+ *          E4M3 codes, two of bf16), the quarters summed in a fixed order in LDS.
+ *   gate   sigmoid(W_up @ d) for every (stream, channel), a 32-lane group a mixing-matrix row
+ *          read along the row, stored as the bf16 the mean rounds it to.
+ *   mix    the large-M mix with the gates read instead of computed: the mean and both twins.
  *
  * The mixing matrices are bf16 [rows, K] or, at `mix` e4m3, the stored rows libr4d and libhalo
  * read (kernelcommon/rad_gpu_hc_fp8.h: K E4M3 codes, K/G f32 scales, padded to 16 bytes), laid
@@ -46,6 +62,10 @@ constexpr int kDownRows = 4;      /* rows a block shares each weight load across
 constexpr int kMixThr = 128;      /* one channel a thread: one 128-group a block */
 constexpr int kMixRows = 4;
 constexpr int kMaxLowrank = 512;
+constexpr long kSmallM = 32;      /* rows up to which a read takes the decode-shaped launches */
+constexpr int kSplitThr = 256;    /* down and gate: eight 32-lane groups */
+constexpr int kSplitK = 4;        /* down: groups an output, each a quarter of K */
+constexpr int kGateRows = 4;      /* gate: mixing-matrix rows a group */
 
 __device__ __forceinline__ float hc_sigmoid(float v) {
     return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-v)));
@@ -89,6 +109,7 @@ struct ReadP {
     void* rq; float* rs;         /* rotated twin, or null */
     uint16_t* N;                 /* scratch [M, hc*n] */
     float* d;                    /* scratch [M, lr] */
+    uint16_t* G;                 /* scratch [M, hc*n]: the gates, up to kSmallM rows */
     long M, n, hn;
     int hc, lr;
     float eps, wadd;
@@ -232,7 +253,8 @@ __device__ __forceinline__ void hc_q8_group(const float* v, int t, float* red, v
     if (t == 0) s[soff] = sc;
 }
 
-template <bool E4M3>
+/* PRE: the gates were computed by hc_gate_kernel (up to kSmallM rows); the mean reads them. */
+template <bool E4M3, bool PRE>
 __global__ __launch_bounds__(kMixThr) void hc_mix_kernel(ReadP P) {
     __shared__ float dl[kMixRows][kMaxLowrank];
     __shared__ float xv[kMixThr];
@@ -241,15 +263,26 @@ __global__ __launch_bounds__(kMixThr) void hc_mix_kernel(ReadP P) {
     const long g = blockIdx.x, i = g * kMixThr + t;
     const long m0 = (long)blockIdx.y * kMixRows;
     const int rows = (int)((P.M - m0) < kMixRows ? (P.M - m0) : kMixRows);
-    for (int r = 0; r < rows; ++r)
-        for (int j = t; j < P.lr; j += kMixThr) dl[r][j] = P.d[(m0 + r) * P.lr + j];
-    __syncthreads();
+    if constexpr (!PRE) {
+        for (int r = 0; r < rows; ++r)
+            for (int j = t; j < P.lr; j += kMixThr) dl[r][j] = P.d[(m0 + r) * P.lr + j];
+        __syncthreads();
+    }
 
     float acc[kMixRows];
 #pragma unroll
     for (int r = 0; r < kMixRows; ++r) acc[r] = 0.0f;
     for (int c = 0; c < P.hc; ++c) {
         const long row = (long)c * P.n + i;
+        if constexpr (PRE) {
+#pragma unroll
+            for (int r = 0; r < kMixRows; ++r) {
+                if (r >= rows) break;
+                const float nv = gen_bf2f(P.N[(m0 + r) * P.hn + row]);
+                acc[r] = __fadd_rn(acc[r], __fmul_rn(gen_bf2f(P.G[(m0 + r) * P.hn + row]), nv));
+            }
+            continue;
+        }
         float gv[kMixRows];
 #pragma unroll
         for (int r = 0; r < kMixRows; ++r) gv[r] = 0.0f;
@@ -296,7 +329,175 @@ __global__ __launch_bounds__(kMixThr) void hc_mix_kernel(ReadP P) {
     }
 }
 
+/* ------------------------------------------------------------------ hc_read up to kSmallM rows */
+
+/* hc_norm_kernel's work for one stream of one row: grid (hc, M). Each stream's write, sum of
+ * squares and N touch only that stream's n values, so the streams are independent; the loops
+ * and the reduction tree are the one-a-row kernel's, so the bytes are too. */
+__global__ __launch_bounds__(kNormThr) void hc_norm_stream_kernel(ReadP P) {
+    __shared__ double red_d[kNormThr];
+    __shared__ float scl;
+    const int c = (int)blockIdx.x;
+    const long m = blockIdx.y;
+    const int tid = threadIdx.x;
+    uint16_t* hs = P.h + m * P.hn + (long)c * P.n;
+    uint16_t* Ns = P.N + m * P.hn + (long)c * P.n;
+
+    if (P.inj_prev) {
+        const uint16_t* yr = P.x + m * P.n;
+        const float g = gen_bf2f(P.inj_prev[m * P.hc + c]);
+        for (long i = tid; i < P.n; i += kNormThr)
+            hs[i] = gen_f2bf(__fadd_rn(gen_bf2f(hs[i]), __fmul_rn(g, gen_bf2f(yr[i]))));
+        __syncthreads();
+    }
+
+    double ss = 0.0;
+    for (long i = tid; i < P.n; i += kNormThr) {
+        const double v = (double)gen_bf2f(hs[i]);
+        ss += v * v;
+    }
+    red_d[tid] = ss;
+    __syncthreads();
+    for (int o = kNormThr / 2; o > 0; o >>= 1) {
+        if (tid < o) red_d[tid] += red_d[tid + o];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float ms = (float)(red_d[0] / (double)P.n);
+        scl = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ms, P.eps)));
+    }
+    __syncthreads();
+    const float sc = scl;
+    const float* wc = P.w + (long)c * P.n;
+    for (long i = tid; i < P.n; i += kNormThr)
+        Ns[i] = gen_f2bf(__fmul_rn(__fmul_rn(gen_bf2f(hs[i]), sc), __fadd_rn(wc[i], P.wadd)));
+}
+
+/* Sixteen bf16 values from a 32-byte-aligned address. */
+__device__ __forceinline__ void bf16x16(const uint16_t* p, float o[16]) {
+    const uint4 a = *(const uint4*)p, b = *(const uint4*)(p + 8);
+    const uint32_t w[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+#pragma unroll
+    for (int t = 0; t < 8; ++t) { o[2 * t] = bf16w_lo(w[t]); o[2 * t + 1] = bf16w_hi(w[t]); }
+}
+
+/* Outputs j < lr are d (W_down's row j), j >= lr the inject gate of stream j - lr (W_inj's row,
+ * always bf16). Grid ((outputs + 1) / 2, row blocks of kDownRows): a workgroup's eight groups are
+ * two outputs x kSplitK quarters, and a 64-lane wave holds two groups of one output, so the
+ * output kind never diverges inside a wave (lr is a multiple of 4). Quarter s of a group reads
+ * the 512-value steps s, s + 4, ... of the row, lane l sixteen values at 16 l of the step; a
+ * step's sixteen E4M3 codes share one scale (G = 128). */
+template <bool E4M3>
+__global__ __launch_bounds__(kSplitThr) void hc_down_split_kernel(ReadP P) {
+    __shared__ float part[kSplitThr / 32][kDownRows];
+    const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
+    const int s = grp % kSplitK;
+    const long j = (long)blockIdx.x * (kSplitThr / 32 / kSplitK) + grp / kSplitK;
+    const long m0 = (long)blockIdx.y * kDownRows;
+    const long nout = P.lr + (P.injw ? P.hc : 0);
+    const bool live = j < nout;
+    const bool is_inj = j >= P.lr;
+    float acc[kDownRows];
+#pragma unroll
+    for (int r = 0; r < kDownRows; ++r) acc[r] = 0.0f;
+    if (live) {
+        for (long k = ((long)s * 32 + lane) * 16; k < P.hn; k += (long)kSplitK * 512) {
+            float w[16];
+            if (is_inj) {
+                bf16x16(P.injw + (j - P.lr) * P.hn + k, w);
+            } else if constexpr (E4M3) {
+                const uint8_t* row = (const uint8_t*)P.down + j * P.down_rb;
+                const uint4 c = *(const uint4*)(row + k);
+                const float sc = ((const float*)(row + P.hn))[k / rad_gpu_hc8::kDownGroup];
+                const uint32_t cw[4] = { c.x, c.y, c.z, c.w };
+#pragma unroll
+                for (int t = 0; t < 16; ++t)
+                    w[t] = __fmul_rn(gen_e4m3_to_f32((cw[t >> 2] >> (8 * (t & 3))) & 0xffu), sc);
+            } else {
+                bf16x16((const uint16_t*)P.down + j * P.hn + k, w);
+            }
+#pragma unroll
+            for (int r = 0; r < kDownRows; ++r) {
+                if (m0 + r >= P.M) break;
+                float nn[16];
+                bf16x16(P.N + (m0 + r) * P.hn + k, nn);
+#pragma unroll
+                for (int t = 0; t < 16; ++t) acc[r] = __fadd_rn(acc[r], __fmul_rn(nn[t], w[t]));
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kDownRows; ++r) {
+        const float v = gen_wave_sum32(acc[r]);
+        if (lane == 0) part[grp][r] = v;
+    }
+    __syncthreads();
+    if (!live || s != 0 || lane >= kDownRows) return;
+    const int r = lane;
+    const long m = m0 + r;
+    if (m >= P.M) return;
+    float v = part[grp][r];
+#pragma unroll
+    for (int q = 1; q < kSplitK; ++q) v = __fadd_rn(v, part[grp + q][r]);
+    const float a = __fdiv_rn(v, (float)P.hc);
+    if (is_inj)
+        P.inj[m * P.hc + (j - P.lr)] = gen_f2bf(__fmul_rn(2.0f, hc_sigmoid(a)));
+    else
+        P.d[m * P.lr + j] = hc_bfr(__fmul_rn(a, hc_sigmoid(a)));
+}
+
+/* G[m, row] = bf16(sigmoid(W_up[row] . d[m])) for every row (stream c, channel i) = c * n + i.
+ * Grid (hn / (8 * kGateRows), row blocks of kMixRows): a group takes kGateRows consecutive rows,
+ * lanes along the row four values at a time, so a group reads 128 contiguous bytes of E4M3 codes
+ * a step (one scale each: the up group is a multiple of 16). */
+template <bool E4M3>
+__global__ __launch_bounds__(kSplitThr) void hc_gate_kernel(ReadP P) {
+    __shared__ float dl[kMixRows][kMaxLowrank];
+    const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
+    const long m0 = (long)blockIdx.y * kMixRows;
+    const int rows = (int)((P.M - m0) < kMixRows ? (P.M - m0) : kMixRows);
+    for (int r = 0; r < rows; ++r)
+        for (int jj = threadIdx.x; jj < P.lr; jj += kSplitThr) dl[r][jj] = P.d[(m0 + r) * P.lr + jj];
+    __syncthreads();
+
+    const long row0 = ((long)blockIdx.x * (kSplitThr / 32) + grp) * kGateRows;
+    float gv[kGateRows][kMixRows];
+#pragma unroll
+    for (int u = 0; u < kGateRows; ++u)
+#pragma unroll
+        for (int r = 0; r < kMixRows; ++r) gv[u][r] = 0.0f;
+    for (int jj = lane * 4; jj < P.lr; jj += 128) {
+#pragma unroll
+        for (int u = 0; u < kGateRows; ++u) {
+            float w[4];
+            mix4<E4M3>(P.up, P.up_rb, row0 + u, P.lr, jj, P.up_g, w);
+#pragma unroll
+            for (int r = 0; r < kMixRows; ++r) {
+                if (r >= rows) break;
+#pragma unroll
+                for (int t = 0; t < 4; ++t)
+                    gv[u][r] = __fadd_rn(gv[u][r], __fmul_rn(dl[r][jj + t], w[t]));
+            }
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < kGateRows; ++u)
+#pragma unroll
+        for (int r = 0; r < kMixRows; ++r) {
+            if (r >= rows) break;
+            const float v = gen_wave_sum32(gv[u][r]);
+            if (lane == u * kMixRows + r)
+                P.G[(m0 + r) * P.hn + row0 + u] = gen_f2bf(hc_sigmoid(v));
+        }
+}
+
 int64_t align256(int64_t v) { return (v + 255) & ~(int64_t)255; }
+
+/* Scratch at M rows: N, then d, then (up to kSmallM rows) the gates. */
+int64_t read_scratch(long long M, long long hn, long long lr) {
+    const long long Ms = M < kSmallM ? M : kSmallM;
+    return align256(M * hn * 2) + align256(M * lr * 4) + Ms * hn * 2;
+}
 
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
 
@@ -384,22 +585,43 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
         P.rq = rq->data; P.rs = (float*)rs->data; P.rq_i8 = rq->dtype == RAD_I8;
     }
 
-    const int64_t needN = align256(M * hn * 2), need = needN + M * lr * 4;
-    if (!a->scratch || a->scratch_bytes < need) return GEN_NO(RAD_E_INVAL);
+    const int64_t needN = align256(M * hn * 2), needD = align256(M * lr * 4);
+    if (!a->scratch || a->scratch_bytes < read_scratch(M, hn, lr)) return GEN_NO(RAD_E_INVAL);
     P.N = (uint16_t*)a->scratch;
     P.d = (float*)((char*)a->scratch + needN);
+    P.G = (uint16_t*)((char*)a->scratch + needN + needD);
     if (M > 0x7fffffffLL) return GEN_NO(RAD_E_SHAPE);
 
     hipStream_t st = (hipStream_t)stream;
+    const unsigned rb_down = (unsigned)((M + kDownRows - 1) / kDownRows);
+    const unsigned rb_mix = (unsigned)((M + kMixRows - 1) / kMixRows);
+    const dim3 gm((unsigned)(n / kMixThr), rb_mix);
+    if (M <= kSmallM) {
+        /* hn is a multiple of 8 * kGateRows and of 16 (n is of 128). */
+        const long long nout = lr + (injw ? hc : 0);
+        const int per = kSplitThr / 32 / kSplitK;
+        const dim3 gn((unsigned)hc, (unsigned)M);
+        const dim3 gd((unsigned)((nout + per - 1) / per), rb_down);
+        const dim3 gg((unsigned)(hn / ((kSplitThr / 32) * kGateRows)), rb_mix);
+        GEN_KLAUNCH(GEN_KNAME(hc_norm_stream_kernel), gn, dim3(kNormThr), st, P);
+        if (e4m3) {
+            GEN_KLAUNCH(GEN_KNAME(hc_down_split_kernel<true>), gd, dim3(kSplitThr), st, P);
+            GEN_KLAUNCH(GEN_KNAME(hc_gate_kernel<true>), gg, dim3(kSplitThr), st, P);
+        } else {
+            GEN_KLAUNCH(GEN_KNAME(hc_down_split_kernel<false>), gd, dim3(kSplitThr), st, P);
+            GEN_KLAUNCH(GEN_KNAME(hc_gate_kernel<false>), gg, dim3(kSplitThr), st, P);
+        }
+        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, true>), gm, dim3(kMixThr), st, P);
+        return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    }
     GEN_KLAUNCH(GEN_KNAME(hc_norm_kernel), dim3((unsigned)M), dim3(kNormThr), st, P);
-    const dim3 gd((unsigned)((lr + 7) / 8), (unsigned)((M + kDownRows - 1) / kDownRows));
-    const dim3 gm((unsigned)(n / kMixThr), (unsigned)((M + kMixRows - 1) / kMixRows));
+    const dim3 gd((unsigned)((lr + 7) / 8), rb_down);
     if (e4m3) {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true>), gd, dim3(kDownThr), st, P);
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true>), gm, dim3(kMixThr), st, P);
+        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true, false>), gm, dim3(kMixThr), st, P);
     } else {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<false>), gd, dim3(kDownThr), st, P);
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false>), gm, dim3(kMixThr), st, P);
+        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false>), gm, dim3(kMixThr), st, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
 }
@@ -457,5 +679,5 @@ extern "C" int64_t gen_rad_hc_read_scratch(const RadArgs* a) {
     long long M = gen_geti_or(a, "M", 0);
     if (M <= 0 && a->n_t > 0 && n > 0 && hc > 0) M = gen_numel(&a->t[0]) / (hc * n);
     if (n <= 0 || hc <= 0 || lr <= 0 || M <= 0) return 0;
-    return align256(M * hc * n * 2) + M * lr * 4;
+    return read_scratch(M, hc * n, lr);
 }
