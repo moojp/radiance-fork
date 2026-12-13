@@ -138,21 +138,13 @@ void check_state_eq(const Buf& a, const Buf& b, int m) {
  * OUT_OF_RESOURCES once HSA_NO_SCRATCH_RECLAIM keeps the scratch resident. So the code object is
  * pinned: the workgroup kernel keeps a small private segment (the serial helper that needs the big
  * one is a kernel of its own). Runs without a card: it reads the plugin's own code object. */
-TEST(the_verify_kernels_ask_for_little_scratch) {
-    FILE* f = std::fopen(RAD_SPECHUB_LIB, "rb");
-    if (!f) ARTIFACT_MISSING(RAD_SPECHUB_LIB);
-    std::vector<unsigned char> img;
-    unsigned char buf[65536];
-    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) img.insert(img.end(), buf, buf + n);
-    std::fclose(f);
-    static const char kMagic[] = "__CLANG_OFFLOAD_BUNDLE__";
-    auto at = std::search(img.begin(), img.end(), kMagic, kMagic + sizeof kMagic - 1);
-    if (at == img.end()) SKIP("no device code in the plugin");
+static void check_verify_scratch(const unsigned char* bundle, const std::string& arch) {
+    fprintf(stderr, "  %s\n", arch.c_str());
     const void* co = nullptr;
     size_t cosz = 0;
     std::string why;
-    REQUIRE(rad::aql::bundle_code_object(&*at, { "hipv4-amdgcn-amd-amdhsa--gfx1201", "hip-amdgcn-amd-amdhsa--gfx1201",
-                                                 "amdgcn-amd-amdhsa--gfx1201" }, &co, &cosz, &why));
+    REQUIRE(rad::aql::bundle_code_object(bundle, { "hipv4-amdgcn-amd-amdhsa--" + arch, "hip-amdgcn-amd-amdhsa--" + arch,
+                                                 "amdgcn-amd-amdhsa--" + arch }, &co, &cosz, &why));
     std::vector<rad::aql::KernelMeta> ks;
     REQUIRE(rad::aql::code_object_kernels(co, cosz, &ks, &why));
     int seen = 0, seen_trav = 0;
@@ -171,8 +163,33 @@ TEST(the_verify_kernels_ask_for_little_scratch) {
         CHECK(k.private_size <= 256u);
         fprintf(stderr, "  couple_verify private segment %u bytes\n", (unsigned)k.private_size);
     }
-    CHECK_EQ(seen, 1);
-    CHECK_EQ(seen_trav, 1);
+    /* How many instances a build carries depends on its architecture (written for one each; gfx1103
+     * adds R4dUnchained ones): each is held to the bound above, and at least one must exist. */
+    CHECK(seen >= 1);
+    CHECK(seen_trav >= 1);
+}
+
+TEST(the_verify_kernels_ask_for_little_scratch) {
+    FILE* f = std::fopen(RAD_SPECHUB_LIB, "rb");
+    if (!f) ARTIFACT_MISSING(RAD_SPECHUB_LIB);
+    std::vector<unsigned char> img;
+    unsigned char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) img.insert(img.end(), buf, buf + n);
+    std::fclose(f);
+    static const char kMagic[] = "__CLANG_OFFLOAD_BUNDLE__";
+    auto at = std::search(img.begin(), img.end(), kMagic, kMagic + sizeof kMagic - 1);
+    if (at == img.end()) SKIP("no device code in the plugin");
+#ifndef RAD_SPECHUB_ARCHS
+    SKIP("the build does not say which architectures spechub was built for");
+#else
+    /* Every architecture the plugin was built for, as CMake records them: no card is needed, and a
+     * build for several cards checks each one's code object. */
+    for (std::string s = RAD_SPECHUB_ARCHS; !s.empty();) {
+        const size_t c = s.find(',');
+        check_verify_scratch(&*at, s.substr(0, c));
+        s = c == std::string::npos ? "" : s.substr(c + 1);
+    }
+#endif
 }
 
 TEST(the_device_verify_row_agrees_with_the_host_row) {

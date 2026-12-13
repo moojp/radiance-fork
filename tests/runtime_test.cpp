@@ -2767,6 +2767,9 @@ TEST(the_prefill_geometry_key_reuses_equal_grids_and_separates_changed_grids) {
     rad_op op = loose_op(f);
     attach_host_row(f, op, k_host_read, "host_read");
     CHECK_OK(f.start(nullptr, false, false, test_prefill_geometry_key));
+    /* The splits below are worked out for 32 WGPs (the host backend's count, and RDNA4's); the
+     * pass key follows the card's own count, so on another card the expected splits differ. */
+    if (rad_ctx_wgp_count((RadCtx*)&f.ctx) != 32) SKIP("the expected splits assume 32 WGPs");
 
     RadKVGroupBatch kv{};
     kv.group = 3;

@@ -788,6 +788,12 @@ if(TARGET spechub)
     target_compile_definitions(spechub_device_test PRIVATE
       RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
     add_dependencies(spechub_device_test spechub)
+    # spechub_device_test checks the code object of every architecture the plugin was built for.
+    get_target_property(_spechub_archs spechub HIP_ARCHITECTURES)
+    if(_spechub_archs)
+      string(JOIN "," _spechub_archs ${_spechub_archs})
+      target_compile_definitions(spechub_device_test PRIVATE RAD_SPECHUB_ARCHS="${_spechub_archs}")
+    endif()
   endif()
   # sample_test (in rad_suite_gbnf) needs spechub's host verify row for its coupling case.
   add_dependencies(rad_suite_gbnf spechub)
