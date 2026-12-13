@@ -2195,6 +2195,13 @@ typedef struct RadArchProbe {
     /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
      * shape generator from `gen_rows` (a tile's pixels). It keeps no KV. */
     int32_t gen_filter;
+
+    /* ---- appended after ABI 50: the release assigns the number (rad_abi.h) */
+    /* Nonzero for a model that answers a request in one step with no KV cache (a pooled output,
+     * such as a forced aligner reading a whole clip and its words): the rows its longest request
+     * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
+     * not refused for a step sized for chunked prompts; an operator-given value is kept. */
+    int64_t step_rows;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

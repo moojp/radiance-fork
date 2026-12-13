@@ -240,7 +240,8 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
+    CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
@@ -250,6 +251,15 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(sizeof(RadBatch), (size_t)552);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
+}
+
+/* Forced alignment: RadAudioFormat's three fields sit past its old end (n_languages), so an
+ * engine reads them only from a plugin whose struct_size covers them. */
+TEST(the_alignment_fields_are_appended_past_the_audio_formats_end) {
+    CHECK(offsetof(RadAudioFormat, align_prompt) >=
+          offsetof(RadAudioFormat, n_languages) + sizeof(uint32_t));
+    CHECK(offsetof(RadAudioFormat, align_marker) > offsetof(RadAudioFormat, align_prompt));
+    CHECK(offsetof(RadAudioFormat, align_unit_ms) > offsetof(RadAudioFormat, align_marker));
 }
 
 /* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past

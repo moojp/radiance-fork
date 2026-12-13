@@ -1478,6 +1478,12 @@ int Engine::declare() {
     {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
+        if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
+            cfg_.max_tok = pb.step_rows;
+            decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
+                   "a single-pass model: its longest request is one step");
+        }
         if (pb.gen_rows > 0 && pb.gen_audio) {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
