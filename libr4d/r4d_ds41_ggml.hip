@@ -3992,6 +3992,10 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         const bool bf = tokens >= 2 && xbf >= 2;
         long long xb = room > 0 ? room / ((bf ? 2 : 4) * K) : 0;
         if (xb > T) xb = T;
+        /* One token of IQ3_XXS: where two staged rows leave the LDS small enough for two blocks a
+         * CU, stage two (the 2304-wide down projection: six rows staged take a CU's LDS for one
+         * block, and two blocks a CU are the faster there). A 5120-wide row fits once and is left. */
+        if (ty == GG_IQ3_XXS && tokens <= 1 && xb > 2 && tb + meta + 2 * 4 * K <= kMdLds / 2) xb = 2;
         /* The I-quants' chunk buffers (md_step_stg): RPW rows of 4 blocks a wave, 16 waves. */
         const long long uk_ = K / gt->qk * (gt->qk == 256 ? 8 : 1);
         const bool iq = ty == GG_IQ1_S || ty == GG_IQ2_XXS;
