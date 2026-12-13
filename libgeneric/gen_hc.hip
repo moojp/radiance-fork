@@ -55,7 +55,11 @@
 #include "rad_host_common.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <optional>
 
 namespace {
 
@@ -538,6 +542,92 @@ int64_t read_scratch(long long M, long long hn, long long lr) {
 
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
 
+/* RADIANCE_HC_SPLIT_TIMING=1: a diagnostic, off by default. --profile-ops times hc_read as one op;
+ * this times a prefill read's three launches (norm, down, mix) apart, with an event before the
+ * norm and after each launch, a wait for the last, and a cumulative line on stderr every
+ * kSplitEvery reads per device and once at exit. Decode-shaped reads (M <= kSmallM) are not
+ * timed. The wait serialises the host with the device, so run it with --profile-ops (which
+ * already turns recorded passes off and synchronises) and read only the split, never the step
+ * time. A read issued while its stream is being captured is not timed. Unset, or any other
+ * value, the launches are exactly those below and nothing else is touched.
+ * shortcut: an environment gate, a measurement aid; remove it once the split is known. */
+constexpr int kSplitDevices = 16;
+constexpr long long kSplitEvery = 80;
+
+bool split_timing_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HC_SPLIT_TIMING");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+struct SplitAcc {
+    std::mutex mu;
+    hipEvent_t ev[4] = {};
+    bool ready = false;
+    long long reads = 0;
+    long long rows = 0;
+    double ms[3] = {0.0, 0.0, 0.0};
+};
+SplitAcc g_split[kSplitDevices];
+
+void split_report(int dev, const SplitAcc& a, const char* when) {
+    if (a.reads <= 0) return;
+    const double r = (double)a.reads;
+    std::fprintf(stderr,
+                 "[hc_read split] device %d %s: %lld prefill reads, %.1f rows/read; "
+                 "norm %.3f ms (%.1f us/read), down %.3f ms (%.1f us/read), "
+                 "mix %.3f ms (%.1f us/read)\n",
+                 dev, when, a.reads, (double)a.rows / r, a.ms[0], a.ms[0] * 1000.0 / r, a.ms[1],
+                 a.ms[1] * 1000.0 / r, a.ms[2], a.ms[2] * 1000.0 / r);
+}
+
+struct SplitAtExit {
+    ~SplitAtExit() {
+        for (int d = 0; d < kSplitDevices; ++d) split_report(d, g_split[d], "total");
+    }
+};
+SplitAtExit g_split_at_exit;
+
+/* One timed read: holds its device's accumulator from the first event to the last. */
+struct SplitScope {
+    SplitAcc* acc = nullptr;
+    int dev = 0;
+    hipStream_t st = nullptr;
+    std::unique_lock<std::mutex> lock;
+
+    explicit SplitScope(hipStream_t s) : st(s) {
+#ifndef __HIP_CPU_RT__
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) return;
+#endif
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kSplitDevices) return;
+        SplitAcc& a = g_split[dev];
+        lock = std::unique_lock<std::mutex>(a.mu);
+        if (!a.ready) {
+            for (int i = 0; i < 4; ++i)
+                if (hipEventCreate(&a.ev[i]) != hipSuccess) return;
+            a.ready = true;
+        }
+        if (hipEventRecord(a.ev[0], st) != hipSuccess) return;
+        acc = &a;
+    }
+    void mark(int i) {
+        if (acc && hipEventRecord(acc->ev[i], st) != hipSuccess) acc = nullptr;
+    }
+    void finish(long long M) {
+        if (!acc || hipEventSynchronize(acc->ev[3]) != hipSuccess) return;
+        float t[3] = {};
+        for (int i = 0; i < 3; ++i)
+            if (hipEventElapsedTime(&t[i], acc->ev[i], acc->ev[i + 1]) != hipSuccess) return;
+        for (int i = 0; i < 3; ++i) acc->ms[i] += (double)t[i];
+        acc->reads += 1;
+        acc->rows += M;
+        if (acc->reads % kSplitEvery == 0) split_report(dev, *acc, "so far");
+    }
+};
+
 int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     if (a->n_t < (fused ? 12 : 6)) return GEN_NO(RAD_E_INVAL);
     const RadTensor* h = &a->t[0];
@@ -654,13 +744,17 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     }
     /* Past kSmallM rows: kPrefillRows rows share each mixing-matrix load in down and mix. */
     const unsigned rb_pf = (unsigned)((M + kPrefillRows - 1) / kPrefillRows);
+    std::optional<SplitScope> tm;
+    if (split_timing_on()) tm.emplace(st);
     GEN_KLAUNCH(GEN_KNAME(hc_norm_kernel), dim3((unsigned)M), dim3(kNormThr), st, P);
+    if (tm) tm->mark(1);
     const dim3 gd((unsigned)((lr + 8 * kDownOuts - 1) / (8 * kDownOuts)), rb_pf);
     const dim3 gp((unsigned)(n / kMixThr), rb_pf);
     const bool narrow = lr <= kMaxLowrank / 2;
     if (e4m3) {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true, kPrefillRows, kDownOuts>), gd, dim3(kDownThr),
                     st, P);
+        if (tm) tm->mark(2);
         if (narrow)
             GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true, false, kPrefillRows, kMaxLowrank / 2>), gp,
                         dim3(kMixThr), st, P);
@@ -670,6 +764,7 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     } else {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<false, kPrefillRows, kDownOuts>), gd, dim3(kDownThr),
                     st, P);
+        if (tm) tm->mark(2);
         if (narrow)
             GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false, kPrefillRows, kMaxLowrank / 2>), gp,
                         dim3(kMixThr), st, P);
@@ -677,7 +772,14 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
             GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false, kPrefillRows, kMaxLowrank>), gp,
                         dim3(kMixThr), st, P);
     }
-    return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    const int rc = hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    if (tm) {
+        /* The read's own status is taken first; a timing failure only drops this sample. */
+        tm->mark(3);
+        tm->finish(M);
+        (void)hipGetLastError();
+    }
+    return rc;
 }
 
 }  // namespace
