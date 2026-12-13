@@ -1,0 +1,46 @@
+# minimax-h3-image-i8.recipe -- MiniMax-H3-Image with every quantised linear int8, as
+# minimax-h3-i8.recipe makes MiniMax-H3: IQ8R for the text encoder, the token refiner and the
+# modulation projections, unrotated int8 with a bf16 scale per (row, 128) for the DiT's four
+# per-token linears. Round to nearest; no calibration data is read.
+#
+#   rad-convert <MiniMax-H3-Image pipeline directory> \
+#       --recipe data/recipes/minimax-h3-image-i8.recipe -o minimax-h3-image-i8.rad
+#
+# The release ships its diffusers models beside the original layout, so the directory is put
+# together from it: modular_model_index.json (not model_index.json), transformer/ from
+# transformer_diffusers/, vae/ from vae_diffusers/, text_encoder/, processor/ and scheduler/.
+# text_encoder/ holds the same files as MiniMax-H3's, so a copy of either serves. The original
+# layout's transformer/, vae/, pdd_config.json and pdd_fused_heads.safetensors are not read: the
+# steps' heads are transformer_diffusers/'s pdd_proj_out.
+#
+# What keeps the checkpoint's precision is read once a step or less: context_embedder and
+# norm_out (bf16), the timestep MLP, proj_in and the six steps' heads (f32), every norm and bias.
+# The image decoder's linears are cast to bf16 from the checkpoint's f32; its norms, layer
+# scales, biases and register tokens stay f32. The encoder reference pictures go through is the
+# encoder half of vae/ and converts with the rest.
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_norm.weight            cast dtype=f32
+te.blk.*.ffn_norm.weight             cast dtype=f32
+ref.blk.*.attn_qkv.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.attn_output.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.ffn_gate_up.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.ffn_down.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.attn_qkv.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.attn_output.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_gate_up.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_down.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ada*.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+vae.blk.*.attn_qkv.weight            cast dtype=bf16
+vae.blk.*.attn_out.weight            cast dtype=bf16
+vae.blk.*.ffn_up.weight              cast dtype=bf16
+vae.blk.*.ffn_down.weight            cast dtype=bf16
+vae.proj_out.*                       cast dtype=bf16
+# The encoder's 3x3x3 convolutions are bf16, as the implicit-GEMM kernel reads them; conv_in and
+# the 1x1x1 shortcut and quant convolutions read their f32 weights as they are.
+venc.l*.b*.c1w                       cast dtype=bf16
+venc.l*.b*.c2w                       cast dtype=bf16
+venc.l*.dnw                          cast dtype=bf16
+venc.cout.weight                     cast dtype=bf16
