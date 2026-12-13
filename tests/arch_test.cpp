@@ -15120,10 +15120,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0x7b72d46cd288d87full);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0xa0348bae0667b8e1ull);
+            nullptr, 3, { "ar_hc_write" }, 0x5c32c7b8925caea2ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -15135,7 +15135,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0x7b72d46cd288d87full);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -16008,6 +16008,23 @@ TEST(qwen4exp_skips_hc_write_read_when_no_plugin_declares_it) {
     }
 }
 
+/* Without hc_write_read (RADIANCE_HC_WRITE_READ=0 or non-RDNA4) and without a trailing MTP head,
+ * b_inj and b_inj2 must remain live across the last layer's sub-blocks rather than aliasing
+ * sub-block scratch buffers that are declared after hc_mix / hc_ffn. */
+TEST(qwen4exp_b_inj_does_not_alias_subblock_without_wread) {
+    MetaKV mk = q4_small();
+    RadModelMeta meta = *mk.meta();
+    meta.n_layers = 4;  /* layer 3 is the only full-attention layer */
+    RadBuilder b;
+    b.undeclared.insert("hc_write_read");
+    b.undeclared.insert("hc_write_gather");
+    RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    const auto k = kit(b, { 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+}
+
 /* What each plugin's probe tells the engine before declare: a drafter's depth (an MTP head's
  * operating point, a block drafter's trained block, fixed), an encoder's pooling window and audio
  * budget, a generator's widest pass. */
@@ -16875,11 +16892,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0xe821b4eb8f11bf4full, 0xf82671c90eebeaa0ull },
-        { "qwen4exp_fp8", 2, 0, 0xd33c4716b4e66579ull, 0x2eb67fcc4952049dull },
-        { "qwen4exp_fp8", 2, 1, 0x869d2933d359cd12ull, 0x60bdc7ce8738b29bull },
-        { "qwen4exp_fp8", 4, 0, 0xc95d2a19444d00efull, 0xbf0a79a2efce2af9ull },
-        { "qwen4exp_fp8", 4, 3, 0xbe2aaa5bda9a7945ull, 0xd6548131665ff679ull },
+        { "qwen4exp_fp8", 1, 0, 0x9fd9c9182c4fd58cull, 0xf82671c90eebeaa0ull },
+        { "qwen4exp_fp8", 2, 0, 0x8421581d5b16353aull, 0x2eb67fcc4952049dull },
+        { "qwen4exp_fp8", 2, 1, 0x8239af3ab2c85191ull, 0x60bdc7ce8738b29bull },
+        { "qwen4exp_fp8", 4, 0, 0x95013d7d96129facull, 0xbf0a79a2efce2af9ull },
+        { "qwen4exp_fp8", 4, 3, 0xeb73c2e539131686ull, 0xd6548131665ff679ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
