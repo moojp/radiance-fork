@@ -1175,6 +1175,20 @@ TEST(name_map_and_notes_survive_the_plugin) {
     CHECK_EQ(b.program().notes[0], std::string("48 layers, gqa 8"));
 }
 
+/* Host-only engines may still load GPU plugins. Their schemas survive, but a device-only
+ * fusion must not hide the architecture's existing unfused path. */
+TEST(a_host_only_builder_skips_device_only_ops_but_keeps_their_schemas) {
+    Registry reg;
+    reg.set_no_device_code(true);
+    if (load(reg, { "radtest_base" }) < 0) ARTIFACT_MISSING("the test plugins in " + kernels_dir());
+    Builder b(reg, make_meta(), make_ctx());
+
+    CHECK(reg.schema("t_tie") != nullptr);
+    CHECK_EQ(rad_op_declared(&b, "t_tie"), 0);   /* device rows only */
+    CHECK_EQ(rad_op_declared(&b, "t_gemm"), 1);  /* also has a host row */
+    CHECK_EQ(b.status(), RAD_OK);
+}
+
 TEST(the_c_surface_drives_the_builder) {
     NEED_PLUGIN(reg)
     RadModelMeta meta = make_meta();

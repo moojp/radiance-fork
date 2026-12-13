@@ -947,10 +947,9 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 int Builder::op_declared(const char* op) const {
     if (kvstream_op_gated(prog_.ctx, op)) return 0; /* kvstream_op_gated */
     if (!op || !reg_.schema(op)) return 0;
-    /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
-     * fused-op schema even though none of its device rows can run on this engine's card. Only
-     * report an op as declared when at least one row survives this registry's device filter. */
-    if (reg_.code_device() >= 0) {
+    /* A host-only engine drops device rows at load. A heterogeneous fleet filters them per
+     * engine. Both retain schemas, so an optional fusion needs a surviving row as well. */
+    if (reg_.no_device_code() || reg_.code_device() >= 0) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
     }
