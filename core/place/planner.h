@@ -28,6 +28,7 @@
 #include "../rad_core.h"
 #include "rad_format.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -83,11 +84,12 @@ struct MoveUnit {
                                   * copy, so its demotion is a drop. Unfunded units keep full
                                   * residency but demote the classic way (D2H, donor first). */
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
-    bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
-                                  * the encoder tower's or the draft head's experts' */
+    bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's
+                                  * or the draft head's experts' */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
-     * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
+     * it: the mapped tier (which --vision-tower-placement ram puts the towers on) and
+     * --embedding-placement ram. */
     bool preplaced() const { return tier == Tier::Mapped || host_forced; }
     const char* reason = "fits in vram";   /* a fixed string for the report */
 
@@ -235,9 +237,12 @@ public:
     int64_t vram_budget = 0, host_budget = 0;
     int64_t file_stage_reserve = 0;
     int64_t file_windows = 0;          /* the read windows' part of it */
-    /* --embedding-placement ram and --vision-tower-placement ram: host-pool bytes each flag's units
-     * took before any strategy ran, reported apart from the pooled units. `forced_host_used` is
-     * both flags' weight bytes, as the tier totals count them; the pooled figures exclude it. */
+    /* --embedding-placement ram and --draft-expert-placement host: host-pool bytes each flag's
+     * units took before any strategy ran, reported apart from the pooled units. `forced_host_used`
+     * is those units' weight bytes, as the tier totals count them; the pooled figures exclude it.
+     * --vision-tower-placement ram: the towers' weight bytes, on the mapped tier and in no pool,
+     * pinned at load once a process for every rank and model that holds the same (mem/
+     * tower_share.h). */
     int64_t embedding_host_bytes = 0;
     int64_t tower_host_bytes = 0;
     int64_t draft_host_bytes = 0;
@@ -336,7 +341,7 @@ private:
     void build_units(const Program& prog, Plan* p);
     int  pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
-    int  pin_towers(const Config& cfg, Plan* p) const;
+    int  pin_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
     void pin_hot(const Config& cfg, Plan* p) const;
     void build_classes(Plan* p);
@@ -401,6 +406,8 @@ struct WeightFootprint {
     /* The part of `tower` that is also `embedding`: a tower's model-level table read once a
      * request and only by embed_lookup (Gemma 4's patch-position tables). See tower_pin_bytes. */
     int64_t tower_lookup = 0;
+    /* The weights of `tower` and of `tower_lookup`. See tower_pin_weights. */
+    std::vector<rad_weight> tower_weights, tower_lookup_weights;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;
@@ -417,11 +424,23 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
                       bool file_relayout = true);
 
 /* The bytes --vision-tower-placement ram moves off one rank's card. With the embedding in RAM,
- * pin_embedding pins the towers' lookup tables first and pin_towers skips them, so they count
+ * pin_embedding pins the towers' lookup tables and pin_towers leaves them to it, so they count
  * once, with the embedding; a split that takes both `embedding` and `tower` out of the statics
  * comes up short by those tables. */
 inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
     return embedding == TablePlacement::Ram ? wf.tower - wf.tower_lookup : wf.tower;
+}
+
+/* The weights tower_pin_bytes counts: the units pin_towers maps. */
+inline std::vector<rad_weight> tower_pin_weights(const WeightFootprint& wf,
+                                                 TablePlacement embedding) {
+    if (embedding != TablePlacement::Ram) return wf.tower_weights;
+    std::vector<rad_weight> out;
+    for (rad_weight w : wf.tower_weights)
+        if (std::find(wf.tower_lookup_weights.begin(), wf.tower_lookup_weights.end(), w) ==
+            wf.tower_lookup_weights.end())
+            out.push_back(w);
+    return out;
 }
 
 /* Pinned staging the file tier takes out of --host-pool-mib before any unit is placed:

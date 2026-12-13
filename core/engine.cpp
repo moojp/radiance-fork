@@ -1225,6 +1225,11 @@ Engine::~Engine() {
         table_files_.clear();
         for (void* p : card_copies_) rad_dev_free(p, RAD_MEM_HOST_MAPPED);
         card_copies_.clear();
+        {
+            std::lock_guard<std::mutex> lk(towers_mu_);
+            for (TowerHold& h : towers_) tower_share_release(&h);
+            towers_.clear();
+        }
     }
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();

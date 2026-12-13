@@ -841,8 +841,10 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_custom("--vision-tower-placement", "WHERE",
                 "vram (default) | ram: where the encoder towers live (the\n"
                 "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory beside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache",
+                "                                    memory outside --host-pool-mib, read over the link once an\n"
+                "                                    image, and gives their VRAM to the KV cache. Ranks and\n"
+                "                                    models of one process whose towers hold the same bytes\n"
+                "                                    share one copy",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
                     if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {

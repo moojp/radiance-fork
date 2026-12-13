@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
+#include "mem/tower_share.h"
 #include "mem/parcel.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
@@ -134,10 +135,12 @@ public:
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
-     * host tier, as configured, and a prefill end's handoff pool as opened. */
+     * host tier, as configured, a prefill end's handoff pool as opened, and the encoder towers no
+     * other engine holds (what unloading it frees). */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
+                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_ + tower_share_freed_by(towers_);
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -636,6 +639,19 @@ private:
     std::vector<TableCopy> table_files_;
     std::vector<const void*> table_file_src_;   /* the container address each of table_files_ replaces */
     int table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** out, std::string* why);
+    /* --vision-tower-placement ram (mem/tower_share.h). `tower_source`: the container to name the
+     * towers `ws` by, or null where some come from elsewhere and cannot be shared. `tower_need`:
+     * what every rank's towers (footprints `wfs`, the embedding at `emb`) would pin that this
+     * process does not hold yet, each distinct allocation once. `hold_towers`: hold them for the
+     * load, giving each rank's tower weights their address and whether this load fills it.
+     * `withdraw_tower_fills`: give up those this load has not filled. The holds, released in
+     * ~Engine, are read by host_pinned_bytes from the fleet's thread, hence the lock. */
+    const RadFile* tower_source(const Program& prog, const std::vector<rad_weight>& ws) const;
+    int tower_need(const std::vector<WeightFootprint>& wfs, TablePlacement emb, int64_t* need);
+    int hold_towers(std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>>* at);
+    void withdraw_tower_fills();
+    mutable std::mutex     towers_mu_;
+    std::vector<TowerHold> towers_;
     /* --expert-profile: the decode ranking loaded once, before any rank declares, handed to the
      * plugin (rad_expert_profile) and to every rank's planner in place of the container's
      * activation profile. */

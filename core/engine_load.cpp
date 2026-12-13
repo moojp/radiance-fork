@@ -1731,8 +1731,20 @@ int Engine::load_weights() {
     std::vector<StagedWeight> staged;
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
+    /* --vision-tower-placement ram: each rank's tower weights' addresses in the allocations this
+     * process pins once for every rank and model that holds them, and whether this load fills
+     * them. One it fills is ready once the sweep is done; a load that fails first withdraws it, so
+     * an engine waiting for it starts over rather than wait for this one's teardown. */
+    std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>> tower_at(ranks_.size());
+    struct Withdraw {
+        Engine& e;
+        ~Withdraw() { e.withdraw_tower_fills(); }
+    } withdraw{ *this };
+    if (cfg_.tower_resolved == TablePlacement::Ram) RAD_TRY(hold_towers(&tower_at));
+
     /* ============================================================== the walk */
-    for (auto& r : ranks_) {
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
         RAD_TRY(rad_dev_set(r->device));
@@ -1834,14 +1846,33 @@ int Engine::load_weights() {
             w.file_offset = w.file_plane_offset[0];
             const bool direct = weight_file_direct(w, cfg_.tp);
             const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
-            if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
+            /* An encoder tower's weight (Planner::pin_towers; besides it, pin_mapped puts only the
+             * n-gram copy at the device zero-copy site of the mapped tier): published at its place
+             * in the towers' memory, and loaded there like a pool slot where this load fills it. */
+            uint8_t* tower_dst = nullptr;
+            if (w.tier == Tier::Mapped && w.site == Site::DeviceZeroCopy &&
+                !is_ngram_table(r->program, (rad_weight)i)) {
+                const auto t = tower_at[ri].find((rad_weight)i);
+                if (t == tower_at[ri].end()) {
+                    RAD_ERR("rank %d: '%s' was mapped as an encoder tower's weight and has no "
+                            "place in the towers' memory", r->index, w.name.c_str());
+                    return RAD_E_STATE;
+                }
+                void* on_card = rad_dev_device_ptr(t->second.first);
+                w.ptr = on_card ? on_card : t->second.first;
+                w.host_ptr = t->second.first;
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+                if (!t->second.second) continue;
+                tower_dst = t->second.first;
+            }
+            if (!tower_dst && se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
                         "weight is loaded into a pool", r->index, w.name.c_str(), side_->path(),
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped && (!direct || !e)) ||
+            if ((w.tier == Tier::Mapped && !tower_dst && (!direct || !e)) ||
                 (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
@@ -1870,7 +1901,7 @@ int Engine::load_weights() {
              * engine's life (core/format/radfile.cpp), and the sweep never reads these bytes.
              * Publish through the residency table too, not only WeightInfo::ptr, because
              * Ctx::resolve_weight reads the table whenever a mover exists. */
-            if (w.tier == Tier::Mapped) {
+            if (w.tier == Tier::Mapped && !tower_dst) {
                 const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
                 const int64_t n = (int64_t)p0.bytes;
                 if (n != w.stored_bytes) {
@@ -1953,25 +1984,29 @@ int Engine::load_weights() {
                 continue;
             }
 
-            const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
-            if (!slot || !slot->ptr) {
-                /* A file-tier unit has no address until the mover stages it (spec §5.4). */
-                if (w.tier == Tier::SSD) continue;
-                RAD_ERR("rank %d: '%s' has no address after mover init", r->index, w.name.c_str());
-                return RAD_E_STATE;
+            uint8_t* dst = tower_dst;
+            if (!dst) {
+                const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
+                if (!slot || !slot->ptr) {
+                    /* A file-tier unit has no address until the mover stages it (spec §5.4). */
+                    if (w.tier == Tier::SSD) continue;
+                    RAD_ERR("rank %d: '%s' has no address after mover init", r->index,
+                            w.name.c_str());
+                    return RAD_E_STATE;
+                }
+                /* The address must also land on WeightInfo: with everything in VRAM, Ctx has no
+                 * residency table and Ctx::resolve_weight reads WeightInfo::ptr
+                 * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first
+                 * runs after this, in Ctx::init. */
+                w.ptr = slot->ptr;
+                dst = (uint8_t*)slot->ptr;
             }
-
-            /* The address must also land on WeightInfo: with everything in VRAM, Ctx has no
-             * residency table and Ctx::resolve_weight reads WeightInfo::ptr
-             * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first runs
-             * after this, in Ctx::init. */
-            w.ptr = slot->ptr;
 
             /* Host-pool destinations stay a memcpy. The pool is pinned and device-mapped
              * (core/mem/pools.cpp), but an async host-to-host copy on this stack is the same memcpy
              * behind a stream, not a DMA, so streaming it would not overlap it with reads. */
             const bool dev = w.tier == Tier::VRAM;
-            if (dev && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
+            if (dev && !dst_fits(dst, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
 
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
@@ -1992,7 +2027,7 @@ int Engine::load_weights() {
                 sw.prog = &r->program;
                 sw.wi = i;
                 sw.device = r->device;
-                sw.dst = (uint8_t*)slot->ptr;
+                sw.dst = dst;
                 sw.dev = dev;
                 total += sw.lay_out_planes(sh, w.n_sel);
                 if (w.identity && !w.widen && !w.narrow &&
@@ -2024,7 +2059,7 @@ int Engine::load_weights() {
             }
 
             RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
-                                          (uint8_t*)slot->ptr, dev, runs, staged, &total));
+                                          dst, dev, runs, staged, &total));
             ++n_loaded;
         }
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
@@ -2088,6 +2123,10 @@ int Engine::load_weights() {
     const int pool_st = pool.finish();
     RAD_TRY(sw_st);
     RAD_TRY(pool_st);
+    {
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        for (TowerHold& h : towers_) tower_share_ready(&h);
+    }
     load_progress_.phase = LoadProgress::kStarting;
     if (!staged.empty() && file_)
         RAD_INFO("load: %zu weight(s), %s of planes, rearranged for their kernels by %d worker(s) "

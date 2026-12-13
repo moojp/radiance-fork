@@ -3857,6 +3857,12 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     CHECK_EQ(fp.tower, 1 * MiB + 3 * 2 * MiB + 1 * MiB + 1 * MiB);  /* stem, blocks, merger, pos */
     CHECK_EQ(fp.tower_lookup, 1 * MiB);
     CHECK_EQ(tower_pin_bytes(fp, TablePlacement::Vram), fp.tower);
+    /* The weights the load pins for the towers: the lookup table goes with the embedding. */
+    const std::vector<rad_weight> tw_vram = tower_pin_weights(fp, TablePlacement::Vram),
+                                  tw_ram = tower_pin_weights(fp, TablePlacement::Ram);
+    CHECK_EQ(tw_ram.size() + 1, tw_vram.size());
+    CHECK(std::find(tw_vram.begin(), tw_vram.end(), pos) != tw_vram.end());
+    CHECK(std::find(tw_ram.begin(), tw_ram.end(), pos) == tw_ram.end());
 
     const int64_t emb = fp.embedding, towers = tower_pin_bytes(fp, TablePlacement::Ram);
     Config cfg = make_config("auto", (fp.statics - emb - towers) / MiB);       /* the layers and the head */
@@ -3865,7 +3871,6 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     cfg.embedding_resolved = TablePlacement::Ram;
     cfg.embedding_host_mib = emb / MiB;
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = towers / MiB;
     Plan plan;
     CHECK_OK(run_plan(f.prog, cfg, &plan));
     CHECK(plan.strategy == Strategy::AllVram);
@@ -3890,21 +3895,21 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     vc.embedding_placement = TablePlacement::Vram;
     vc.embedding_resolved = TablePlacement::Vram;
     vc.tower_resolved = TablePlacement::Ram;
-    vc.tower_host_mib = whole / MiB;
     Plan plan3;
     PlannerInput vin{&f.prog, &vc, 0, 1, nullptr, 0};
     CHECK_OK(Planner(vin).plan(&plan3));
     CHECK(plan3.strategy == Strategy::AllVram);
-    CHECK(plan3.weight[pos].tier == Tier::HostPinned);
+    CHECK(plan3.weight[pos].tier == Tier::Mapped);
     CHECK_EQ(plan3.embedding_host_bytes, 0ll);
     CHECK_EQ(plan3.tower_host_bytes, whole);
     CHECK_EQ(plan3.host_budget, 0ll);
 }
 
-/* --vision-tower-placement ram: every tower unit goes to the pinned pool, read in place, before
- * any strategy runs, so a weights budget sized for the text model alone still plans and keeps the
- * text model on the card. Vram keeps the tower with the other weights. */
-TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
+/* --vision-tower-placement ram: every tower unit goes to the mapped tier, read in place from the
+ * memory the load pins once a process, before any strategy runs, so a weights budget sized for the
+ * text model alone still plans and keeps the text model on the card, and the host pool is not
+ * touched. Vram keeps the tower with the other weights. */
+TEST(tower_ram_maps_every_tower_unit_and_costs_no_vram_or_pool) {
     Fixture f;
     build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
     const size_t first_tower = f.prog.weights.size();
@@ -3912,7 +3917,6 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     Config cfg = make_config("all_vram", 10);          /* exactly the text model: layers, embedding and head */
     cfg.host_pool_mib = 0;
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = 8;             /* the resolver's room beside the pool */
     Plan plan;
     CHECK_OK(run_plan(f.prog, cfg, &plan));
     for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
@@ -3920,19 +3924,19 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
             CHECK(plan.weight[w].tier == Tier::VRAM);
             continue;
         }
-        CHECK(plan.weight[w].tier == Tier::HostPinned);
+        CHECK(plan.weight[w].tier == Tier::Mapped);
         CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
         const MoveUnit& mu = plan.units[(size_t)plan.weight[w].unit];
         CHECK(!mu.movable);
         CHECK(mu.preplaced());
+        CHECK_EQ(mu.slab_class, -1);
     }
     CHECK_EQ(plan.tower_host_bytes, 8 * MiB);
-    CHECK_EQ(plan.forced_host_used, 8 * MiB);
+    CHECK_EQ(plan.forced_host_used, 0ll);
     CHECK_EQ(plan.host_budget, 0ll);
     CHECK(plan.report(f.prog).find("--vision-tower-placement ram") != std::string::npos);
 
     cfg.tower_resolved = TablePlacement::Vram;
-    cfg.tower_host_mib = 0;
     cfg.vram_weights_mib = 18;
     Plan plan2;
     CHECK_OK(run_plan(f.prog, cfg, &plan2));
@@ -3941,21 +3945,13 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
-/* A tower too large for its room is refused, and so is ram for a program with no tower (the
- * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
-TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
-    Fixture f;
-    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
-    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+/* Ram for a program with no tower is refused (the resolver only picks Ram when the footprint
+ * found one, so that is a wiring fault). */
+TEST(tower_ram_refuses_a_program_with_no_tower) {
     Config cfg = make_config("all_vram", 10, 0);
     cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = 7;
-    Plan plan;
-    CHECK_EQ(run_plan(f.prog, cfg, &plan), RAD_E_NOMEM);
-
     Fixture t;
     build_dense_lookup(t, /*layers=*/2, /*per_layer=*/4 * MiB);
-    cfg.tower_host_mib = 8;
     Plan plan2;
     PlannerInput tin{&t.prog, &cfg, 0, 1, nullptr, 0};
     CHECK_EQ(Planner(tin).plan(&plan2), RAD_E_STATE);

@@ -332,10 +332,6 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
-        if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
-            advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
-        }
         const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
@@ -511,6 +507,129 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
     return RAD_OK;
 }
 
+const RadFile* Engine::tower_source(const Program& prog, const std::vector<rad_weight>& ws) const {
+    if (!file_) return nullptr;
+    if (side_)
+        for (rad_weight w : ws)
+            if (side_->find(prog.weights[w].source)) return nullptr;
+    return file_.get();
+}
+
+int Engine::tower_need(const std::vector<WeightFootprint>& wfs, TablePlacement emb,
+                       int64_t* need) {
+    *need = 0;
+    std::set<std::string> seen;
+    for (size_t i = 0; i < ranks_.size() && i < wfs.size(); ++i) {
+        const Rank& r = *ranks_[i];
+        const std::vector<rad_weight> ws = tower_pin_weights(wfs[i], emb);
+        std::vector<TowerLayout> lays;
+        std::string why;
+        if (const int st = tower_layouts(r.program, ws, tower_source(r.program, ws), cfg_.tp,
+                                         r.index, &lays, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: rank %d: %s", r.index, why.c_str());
+            return st;
+        }
+        for (const TowerLayout& l : lays)
+            if (l.id.empty() || (seen.insert(l.id).second && !tower_share_held(l.id)))
+                *need += align_up(l.bytes, (int64_t)2 << 20);
+    }
+    return RAD_OK;
+}
+
+/* Every rank's towers, each distinct allocation held once and in id order: an engine waits for
+ * another's fill only of an id past every one it fills itself, so two engines loading at once
+ * cannot each wait for the other. The container bytes an allocation is made from are hashed
+ * before it is looked up, so one of another content is never read. */
+int Engine::hold_towers(std::vector<std::map<rad_weight, std::pair<uint8_t*, bool>>>* at) {
+    at->assign(ranks_.size(), {});
+    /* A distinct allocation, and each rank that reads it with its own weights' places in it: the
+     * same id lays the same weights out alike, whatever their handles in each rank's program. */
+    struct Want {
+        TowerLayout lay;
+        std::vector<std::pair<size_t, std::vector<std::pair<rad_weight, int64_t>>>> ranks;
+    };
+    std::vector<Want> wants;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        const Rank& r = *ranks_[i];
+        WeightFootprint f;
+        weight_footprint(r.program, &f, TablePlacement::Vram, TablePlacement::Disk,
+                         device_is_host(), file_ != nullptr);
+        const std::vector<rad_weight> ws = tower_pin_weights(f, cfg_.embedding_resolved);
+        std::vector<TowerLayout> lays;
+        std::string why;
+        if (const int st = tower_layouts(r.program, ws, tower_source(r.program, ws), cfg_.tp,
+                                         r.index, &lays, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: rank %d: %s", r.index, why.c_str());
+            return st;
+        }
+        for (TowerLayout& l : lays) {
+            auto same = std::find_if(wants.begin(), wants.end(), [&](const Want& w) {
+                return !l.id.empty() && w.lay.id == l.id;
+            });
+            if (same == wants.end()) {
+                wants.push_back(Want{ l, {} });
+                same = wants.end() - 1;
+            }
+            same->ranks.push_back({ i, std::move(l.at) });
+        }
+    }
+    std::sort(wants.begin(), wants.end(),
+              [](const Want& a, const Want& b) { return a.lay.id < b.lay.id; });
+    for (Want& w : wants) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t digest = w.lay.id.empty() ? 0 : tower_digest(w.lay.planes);
+        const double hashed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!tower_share_held(w.lay.id, digest)) {
+            if (tower_share_held(w.lay.id))
+                RAD_WARN("--vision-tower-placement ram: another model of this process holds encoder "
+                         "towers laid out like these and made of other bytes, so this one pins its "
+                         "own (%s)", humanb(w.lay.bytes).c_str());
+            std::string room;
+            if (!lockable_room(align_up(w.lay.bytes, (int64_t)2 << 20), 0, host_margin_bytes(),
+                               false, &room)) {
+                RAD_ERR("--vision-tower-placement ram: the encoder towers (%s) cannot be pinned: "
+                        "%s", humanb(w.lay.bytes).c_str(), room.c_str());
+                return RAD_E_NOMEM;
+            }
+        }
+        TowerHold h;
+        std::string why;
+        if (const int st = tower_share_acquire(w.lay.id, digest, w.lay.bytes, &h, &why);
+            st != RAD_OK) {
+            RAD_ERR("--vision-tower-placement ram: the encoder towers: %s", why.c_str());
+            return st;
+        }
+        int64_t planes = 0;
+        for (const auto& p : w.lay.planes) planes += p.second;
+        const std::string how =
+            w.lay.id.empty() ? std::string("this engine's own (not all read from the container)")
+            : fmt("%s (%s of planes hashed in %.1f s)",
+                  h.fill ? "filled by this load" : "already held by another model of this process",
+                  humanb(planes).c_str(), hashed);
+        RAD_INFO("placement: encoder towers, %s pinned for %zu rank(s), %s",
+                 humanb(h.bytes).c_str(), w.ranks.size(), how.c_str());
+        /* Ranks that share it read it; the first fills it where this load does. */
+        for (size_t k = 0; k < w.ranks.size(); ++k)
+            for (const auto& [wt, off] : w.ranks[k].second)
+                (*at)[w.ranks[k].first][wt] = { h.base + off, h.fill && k == 0 };
+        std::lock_guard<std::mutex> lk(towers_mu_);
+        towers_.push_back(h);
+    }
+    return RAD_OK;
+}
+
+void Engine::withdraw_tower_fills() {
+    std::lock_guard<std::mutex> lk(towers_mu_);
+    for (auto it = towers_.begin(); it != towers_.end();) {
+        if (!it->fill) { ++it; continue; }
+        tower_share_release(&*it);
+        it = towers_.erase(it);
+    }
+}
+
 /* --ngram-placement disk=DIR: the container's [src, src + n) at file offset `foff` read from its own
  * file, DIR/ngram-<id>.bin (the table's bytes and nothing else, the id table_share_id's: the
  * container's path, size and mtime and the table's place in it). The first start fills it from the
@@ -571,8 +690,8 @@ bool Engine::ngram_gather_to_host() {
  * the host lacks memory) the default falls back to the card with a reason, while an explicit `ram`
  * stops the server. There is no disk tier: the lookup writes device-domain activations.
  *
- * Encoder towers: Vram by default; Ram pins them beside the pool (Config::tower_host_mib), read
- * over the link once per image.
+ * Encoder towers: Vram by default; Ram pins them outside every pool, once a process for every rank
+ * and model that holds the same (mem/tower_share.h), read over the link once per image.
  *
  * N-gram table: Vram where a device kernel gathers it and it fits; Ram as a copy (pinned for the
  * device kernel, or locked for the host gather); Disk in the container, read by the host gather.
@@ -634,16 +753,18 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
-    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
-     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
-     * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
-     * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
-     * the split in Engine::plan all read that figure. */
+    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. A rank
+     * reads the tower weights every rank holds whole and its share of those tensor parallelism
+     * cuts, and the pin is what the process does not hold yet (tower_need). Decided before the
+     * n-gram table, whose tests need the final statics and the memory still to be pinned. A
+     * rank's tower bytes leave out the lookup tables the embedding pins (tower_pin_bytes); the
+     * card test below and the split in Engine::plan read that figure. */
     std::vector<int64_t> tower_bytes;
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
     const TablePlacement tw = cfg_.tower_placement;
+    int64_t tw_pin = 0;
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
             if (cfg_.mm_max_patches == 0)
@@ -655,24 +776,23 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
-        if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
+        RAD_TRY(tower_need(wfs, emb, &tw_pin));
+        if (!lockable_room(tw_pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, %s to pin) cannot "
+                    "be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
+                    humanb(tw_pin).c_str(), why.c_str());
             return RAD_E_NOMEM;
         }
     }
     cfg_.tower_resolved = tw;
-    cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
     const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+                          cfg_.prefix_cache_mib * MiB + host_late + tw_pin;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -824,12 +944,16 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (tower_max > 0)
         RAD_INFO("placement: encoder towers (%s a rank) %s%s", humanb(tower_max).c_str(),
                  table_placement_name(tw),
-                 tw == TablePlacement::Ram ? ": pinned in host memory, read over the link once an "
-                                             "image, their VRAM the KV cache's"
+                 tw == TablePlacement::Ram ? ": pinned in host memory once for every rank and model "
+                                             "that holds them, read over the link once an image, "
+                                             "their VRAM the KV cache's"
                                            : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
-           tower_max > 0 ? fmt("the towers are %s a rank", humanb(tower_max).c_str())
-                         : std::string("this server declares no encoder tower"));
+           tower_max == 0 ? std::string("this server declares no encoder tower")
+           : tw == TablePlacement::Ram
+               ? fmt("the towers are %s a rank, %s of them not yet pinned in this process",
+                     humanb(tower_max).c_str(), humanb(tw_pin).c_str())
+               : fmt("the towers are %s a rank", humanb(tower_max).c_str()));
     has_ngram_ = ngram_bytes > 0;
     decide("--ngram-placement", ngram_bytes > 0 ? table_placement_name(ng) : "n/a",
            ngram_bytes > 0 ? fmt("the table is %s: %s", humanb(ngram_bytes).c_str(), ng_why.c_str())
@@ -2582,13 +2706,17 @@ int Engine::plan() {
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
                                  handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
+            /* The towers pin what this process does not hold yet, which depends on whether the
+             * embedding takes their lookup tables. */
+            int64_t tw_pin[2] = { 0, 0 };
+            if (cfg_.tower_placement == TablePlacement::Ram) {
+                RAD_TRY(tower_need(wfs, TablePlacement::Vram, &tw_pin[0]));
+                RAD_TRY(tower_need(wfs, TablePlacement::Ram, &tw_pin[1]));
+            }
             auto pin_for = [&](bool emb) {
-                const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
-                int64_t pin = late;
-                for (size_t i = 0; i < wfs.size(); ++i) {
-                    if (emb) pin += emb_bytes[i];
-                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
-                }
+                int64_t pin = late + tw_pin[emb ? 1 : 0];
+                if (emb)
+                    for (size_t i = 0; i < wfs.size(); ++i) pin += emb_bytes[i];
                 return pin;
             };
             const bool emb_wanted = emb_first == TablePlacement::Ram;
