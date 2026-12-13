@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_GROUPED_TESTS)
@@ -935,6 +935,20 @@ if(RAD_HIP_FOUND AND TARGET libcdna)
            COMMAND cdna_w4a8_device_test ${RAD_PLUGIN_OUT}/kernels/libcdna.so
                    ${RAD_PLUGIN_OUT}/kernels/libref.so)
   set_tests_properties(cdna_w4a8_device_test_card PROPERTIES
+    LABELS gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+
+  # libcdna's moe_gemm_iqr rows (IQ4R-V4's routed experts) against double sums: the gemv runs, the
+  # MFMA tile, both activation orders, a_group 256, two to six bits and four classes.
+  add_executable(cdna_moe_iqr_device_test ${CMAKE_CURRENT_SOURCE_DIR}/cdna_moe_iqr_device_test.cpp)
+  set_target_properties(cdna_moe_iqr_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(cdna_moe_iqr_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(cdna_moe_iqr_device_test libcdna)
+  add_test(NAME cdna_moe_iqr_device_test_card
+           COMMAND cdna_moe_iqr_device_test ${RAD_PLUGIN_OUT}/kernels/libcdna.so)
+  set_tests_properties(cdna_moe_iqr_device_test_card PROPERTIES
     LABELS gpu
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}

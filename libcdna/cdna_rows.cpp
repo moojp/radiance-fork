@@ -350,6 +350,12 @@ static const RadConstraint cGemvSmallN[] = { C_IN("dtype", "bf16"), C_LE("N", 4)
 static const RadConstraint cRouterGemm[] = { C_IN("dtype", "bf16"), C_LE("n_expert", 512), C_LE("top_k", 32), C_DIV("K", 8) };
 static const RadConstraint cHcRead[]   = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("lowrank", 32), C_DIV("n", 16) };
 static const RadConstraint cMtpEnter[] = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("n", 32) };
+/* IQR experts (IQ4R-V4's gate_up): every class at one geometry, one part. */
+static const RadConstraint cMoeIqr[] = {
+    C_IN("dtype", "i8a8h"), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1),
+    C_LE("n_expert", 1024), C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("a_order", "token sorted")
+};
 static const RadConstraint cMoeW4nl[] = { C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_DIV("K", 128), C_IN("a_order", "token sorted") };
 static const RadConstraint cQsaScore[]   = { C_IN("dtype", "bf16"), C_LE("n", 128), C_DIV("n", 2) };
 static const RadConstraint cFiltElem[]   = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
@@ -872,6 +878,26 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeW4nl), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_w4nl, cdna_rad_moe_gemm_w4nl_scratch,
       cdna_layout_moe_cb, cdna_relayout_moe_cb, nullptr, cdna_unrelayout_moe_cb },
+    { "moe_gemm_iqr", "moe_gemm_q", "moe",
+      "grouped GEMM over the expert-sorted rows, each expert an IQR-V3/V4 computed trellis "
+      "(tcq_code=mad) decoded where it is read (the gemm_nt_q_iqr kernels): runs of up to four rows "
+      "dot each decoded value's hash with the activation (T <= 64), longer runs take the 128-row "
+      "MFMA 16x16x16i8 tile with the run's rows gathered",
+      "N a multiple of 16 and of the trellis run, K a multiple of 128, at most 1024 experts, every "
+      "class at one N and K, one part",
+      "i8 activation with an f32 scale per (row, 128 or 256 of K); each expert's trellis codes (2 to "
+      "7 bits, L 16) under one f32 scale a row and an f32 factor a 128-K block; bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gemm_iqr, cdna_rad_moe_gemm_iqr_scratch,
+      cdna_layout_moe_iqr, cdna_relayout_moe_iqr, nullptr, cdna_unrelayout_moe_iqr },
+    { "moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
+      "moe_gemm_iqr over four classes of experts by number mod 4: the same kernels, each run "
+      "reading its class's table",
+      "as moe_gemm_iqr, every class",
+      "as moe_gemm_iqr",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gemm_iqr_mod4, cdna_rad_moe_gemm_iqr_scratch,
+      cdna_layout_moe_iqr_mod4, cdna_relayout_moe_iqr_mod4, nullptr, cdna_unrelayout_moe_iqr_mod4 },
 };
 
 #undef CDNA_ATTN_ROWS

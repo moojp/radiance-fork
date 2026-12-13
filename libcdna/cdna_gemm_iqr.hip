@@ -1372,3 +1372,589 @@ extern "C" int cdna_rad_gemm_nt_q_gated_iqr(const RadArgs* a, RadStream stream)
     aq.scratch = nullptr; aq.scratch_bytes = 0;
     return cdna_rad_gated_had_quant_i8g(&aq, stream);
 }
+
+/* ===================================================================== moe_gemm_q: IQR experts
+ *
+ * moe_gemm_q at i8a8h over routed experts stored as IQR-V4 weights (IQ4R-V4's gate_up: a computed
+ * trellis under one f32 scale a row, "scale.col" a 128-K block): every expert's table entry is the
+ * dense gemm_nt_q_iqr form above, laid out by the same hooks at the class's N and K, so the decode
+ * is the dense kernels'. The sorted rows are cut into runs of one expert (a run map built by one
+ * small launch in the op's scratch), and every launch takes one path for all of its runs, so a
+ * token's output does not depend on how many other rows route to its expert:
+ *
+ *   gemv (T <= 64, decode and MTP verify): a block a (16-row tile, run of up to four rows), eight
+ *       half-waves splitting K by units, the dense GEMV's lane dots.
+ *   mfma (prefill): a block a (128-row tile, run of up to BM rows), the dense MFMA tile with the
+ *       run's activation rows gathered through `sorted`.
+ *
+ * Operands as every moe_gemm_q (r4d_moe.hip): [0] a [1] a_scale [2] w [3] w_scale [4] sorted
+ * [5] off, then the odd class's tables [6] [7] and y [8]; under four classes (moe_gemm_q_mod4)
+ * [6] .. [11] and y [12]. Expert e is entry e >> cshift of class e & (classes - 1). Rows past
+ * off[n_expert], and rows whose slot is negative, are zeros. */
+namespace {
+
+constexpr int kMoeBandRows = 64;     /* T at most this: the gemv path */
+constexpr int kMoeMaxExpert = 1024;  /* the map kernel's one block */
+
+struct MoeIqrArgs {
+    const int8_t* A; const float* As;
+    const uint8_t* const* W[4]; const uint8_t* const* S[4];
+    const int32_t* sorted; const int32_t* off;
+    uint16_t* Y; const uint32_t* map;
+    int T, N, K, run_tiles, cshift, ash, a_sorted, top_k, ne;
+    long long lda, ldas, ldy;
+};
+
+long long moe_map_cap(long long T, long long ne, long long chunk) {
+    return std::min(ne, T) + T / chunk + 1;
+}
+int64_t moe_map_bytes(long long cap) { return (int64_t)(1 + 2 * cap) * 4; }
+
+/* The run map: map[0] the run count, then (expert, first sorted row) a run, `chunk` rows at most.
+ * One block of 256 threads, four consecutive experts a thread. */
+constexpr int kMapThreads = 256, kMapPer = kMoeMaxExpert / kMapThreads;
+__global__ void __launch_bounds__(kMapThreads)
+moe_iqr_map_kernel(const int32_t* __restrict__ off, int ne, int T, int chunk, uint32_t* __restrict__ map,
+                   uint16_t* __restrict__ zY, long long zldy, int zN)
+{
+    __shared__ int wsum[kMapThreads / 64];
+    const int t = (int)threadIdx.x, lane = t & 63, w = t >> 6;
+    if (blockIdx.x > 0) {   /* the further blocks: rows past the last expert's range are zeros */
+        for (int i = max(0, off[ne]) + (int)blockIdx.x - 1; i < T; i += (int)gridDim.x - 1)
+            for (int n = t; n < zN; n += kMapThreads) zY[(long long)i * zldy + n] = 0;
+        return;
+    }
+    int r0[kMapPer], cn[kMapPer], n = 0;
+#pragma unroll
+    for (int q = 0; q < kMapPer; ++q) {
+        const int e = t * kMapPer + q;
+        int a = 0, b = 0;
+        if (e < ne) { a = min(off[e], T); b = min(off[e + 1], T); }
+        r0[q] = a;
+        cn[q] = b > a ? (b - a + chunk - 1) / chunk : 0;
+        n += cn[q];
+    }
+    int inc = n;
+#pragma unroll
+    for (int o = 1; o < 64; o <<= 1) {
+        const int v = __shfl_up(inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 63) wsum[w] = inc;
+    __syncthreads();
+    int base = inc - n;
+    for (int i = 0; i < w; ++i) base += wsum[i];
+#pragma unroll
+    for (int q = 0; q < kMapPer; ++q)
+        for (int j = 0; j < cn[q]; ++j, ++base) {
+            map[1 + 2 * base] = (uint32_t)(t * kMapPer + q);
+            map[2 + 2 * base] = (uint32_t)(r0[q] + j * chunk);
+        }
+    if (t == kMapThreads - 1) {
+        int tot = 0;
+        for (int i = 0; i < kMapThreads / 64; ++i) tot += wsum[i];
+        map[0] = (uint32_t)tot;
+    }
+}
+
+
+/* Expert e's buffers: entry e >> cshift of its class's tables, picked without indexing the
+ * argument struct at run time (which would copy it to scratch). */
+__device__ __forceinline__ void moe_expert(const MoeIqrArgs& x, int e, const uint8_t** W, const uint8_t** S) {
+    const int cls = e & ((1 << x.cshift) - 1), j = e >> x.cshift;
+    const uint8_t* const* tw = cls == 0 ? x.W[0] : cls == 1 ? x.W[1] : cls == 2 ? x.W[2] : x.W[3];
+    const uint8_t* const* ts = cls == 0 ? x.S[0] : cls == 1 ? x.S[1] : cls == 2 ? x.S[2] : x.S[3];
+    *W = tw[j];
+    *S = ts[j];
+}
+
+/* The run's rows: its activation row (gathered by slot unless sorted) and whether it is live. */
+__device__ __forceinline__ int moe_tok(const MoeIqrArgs& x, int sr, bool* live) {
+    if (x.a_sorted) { *live = true; return sr; }
+    const int f = x.sorted[sr];
+    *live = f >= 0;
+    return f >= 0 ? f / x.top_k : 0;
+}
+
+/* A block's eight half-waves: KS of them split a 16-row tile's K by units, 8 / KS tiles a block.
+ * MT rows a run at most (the map's chunk): every run of the launch the same arithmetic, so a row's
+ * bits do not depend on MT. */
+template <int B, int L, int MT, int KS>
+__global__ void __launch_bounds__(kNT)
+moe_iqr_gemv_kernel(MoeIqrArgs x)
+{
+    constexpr int TPB = 8 / KS;
+    __shared__ float red[8][16][MT];
+    const int tid = (int)threadIdx.x;
+    const int hw = tid >> 5, l = tid & 31;
+    const int ti = hw / KS, kph = hw % KS;
+    const int64_t rt = (int64_t)blockIdx.x * TPB + ti;
+    int e, rs, nrows;
+    if constexpr (MT == 1) {
+        /* one row a run: the block's row is blockIdx.y, its expert the last whose offset is at or
+         * below it (a search of off), and a row past off[n_expert] a dropped slot: zeros */
+        rs = (int)blockIdx.y;
+        int lo = 0, hi = x.ne;   /* the first k in [0, ne] with off[k] > rs */
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (x.off[mid] > rs) hi = mid; else lo = mid + 1;
+        }
+        if (lo == 0 || x.off[lo] <= rs) {
+            if (tid < TPB * 16) x.Y[(long long)rs * x.ldy + (int64_t)blockIdx.x * TPB * 16 + tid] = 0;
+            return;
+        }
+        e = lo - 1;
+        nrows = 1;
+    } else {
+        const uint32_t run = blockIdx.y;
+        if (run >= x.map[0]) return;
+        e = (int)x.map[1 + 2 * run];
+        rs = (int)x.map[2 + 2 * run];
+        nrows = min(min(x.off[e + 1], x.T), rs + MT) - rs;
+    }
+    const uint8_t* W;
+    const uint8_t* S;
+    moe_expert(x, e, &W, &S);
+    const int nkb = x.K / 128;
+    const int64_t ua_t = unit_above(rt, x.run_tiles);
+    const uint32_t* ab = (const uint32_t*)(W + aux_off(B, x.N, x.K));
+    const uint32_t a24 = ab[0] & 0xFFFFFFu, bc = ab[1];
+    const float* rsc = (const float*)S;
+    const float* cf = (const float*)(S + cf_off(x.N));
+
+    const int8_t* arow[MT];
+    const float* srow[MT];
+    bool live[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        bool lv = false;
+        const int tk = m < nrows ? moe_tok(x, rs + m, &lv) : 0;
+        live[m] = m < nrows && lv;
+        arow[m] = x.A + (long long)tk * x.lda;
+        srow[m] = x.As + (long long)tk * x.ldas;
+    }
+
+    float acc[16][MT];
+#pragma unroll
+    for (int q = 0; q < 16; ++q)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[q][m] = 0.0f;
+
+    /* the next unit's loads go out before this one's decode */
+    uint32_t dn[2 * B], pn[4], avn[MT];
+    float fsn[MT];
+    auto fetch = [&](int kb) {
+        load_unit<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, dn, pn);
+        const float cfk = cf[kb];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            avn[m] = live[m] ? *(const uint32_t*)(arow[m] + kb * 128 + 4 * l) : 0u;
+            fsn[m] = live[m] ? srow[m][kb >> x.ash] * cfk : 0.0f;
+        }
+    };
+    if (kph < nkb) fetch(kph);
+    for (int kb = kph; kb < nkb; kb += KS) {
+        uint32_t d[2 * B], p[4], av[MT];
+        float fs[MT];
+#pragma unroll
+        for (int i = 0; i < 2 * B; ++i) d[i] = dn[i];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) p[i] = pn[i];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) { av[m] = avn[m]; fs[m] = fsn[m]; }
+        if (kb + KS < nkb) fetch(kb + KS);
+        int sd[16][MT];
+        lane_dots<B, L, MT>(d, p, a24, bc, av, sd);
+#pragma unroll
+        for (int q = 0; q < 16; ++q)
+#pragma unroll
+            for (int m = 0; m < MT; ++m) acc[q][m] += (float)sd[q][m] * fs[m];
+    }
+#pragma unroll
+    for (int q = 0; q < 16; ++q)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[q][m] = cdna_xor_sum<32>(acc[q][m]);
+    if (l == 0) {
+#pragma unroll
+        for (int q = 0; q < 16; ++q)
+#pragma unroll
+            for (int m = 0; m < MT; ++m) red[hw][q][m] = acc[q][m];
+    }
+    __syncthreads();
+    if (tid < TPB * 16 * MT) {
+        const int t2 = tid / (16 * MT), q = (tid / MT) % 16, m = tid % MT;
+        if (m < nrows) {
+            float v = 0.0f;
+#pragma unroll
+            for (int h = 0; h < KS; ++h) v += red[t2 * KS + h][q][m];
+            const int64_t n = ((int64_t)blockIdx.x * TPB + t2) * 16 + q;
+            bool lv = false;
+            (void)moe_tok(x, rs + m, &lv);
+            v = lv ? v * rsc[n] : 0.0f;
+            x.Y[(long long)(rs + m) * x.ldy + n] = f32_to_bf16(v);
+        }
+    }
+}
+
+/* The dense MFMA tile (iqr_mfma_kernel, kRowF32, no split K) over one run's rows. */
+template <int B, int L, int BM>
+__global__ void __launch_bounds__(kNT)
+moe_iqr_mfma_kernel(MoeIqrArgs x)
+{
+    constexpr int BN = 128, LDSW = 128 + 16;
+    constexpr int TM = BM / 16;
+    constexpr int NA = BM * 8 / kNT > 0 ? BM * 8 / kNT : 1;
+    __shared__ __align__(16) int8_t sA[BM * LDSW];
+    __shared__ __align__(16) int8_t sB[BN * LDSW];
+    __shared__ float sAs[BM], sBs[BN];
+
+    const uint32_t run = blockIdx.y;
+    if (run >= x.map[0]) return;
+    const int e = (int)x.map[1 + 2 * run], rs = (int)x.map[2 + 2 * run];
+    const int re = min(min(x.off[e + 1], x.T), rs + BM);
+    const int nrows = re - rs;
+    const uint8_t* W;
+    const uint8_t* S;
+    moe_expert(x, e, &W, &S);
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 63, wid = tid >> 6;
+    const int r = lane & 15, g = lane >> 4;
+    const int bn0 = (int)blockIdx.x * BN;
+    const int nkb = x.K / 128;
+    const int u = tid >> 5, l = tid & 31;
+    const int64_t rt = bn0 / 16 + u;
+    const int64_t ua_t = unit_above(rt, x.run_tiles);
+    const uint32_t* ab = (const uint32_t*)(W + aux_off(B, x.N, x.K));
+    const uint32_t a24 = ab[0] & 0xFFFFFFu, bc = ab[1];
+    const float* rsc = (const float*)S;
+    const float* cf = (const float*)(S + cf_off(x.N));
+
+    /* this thread's activation chunks' rows, and (tid < BM) its scale row */
+    const int8_t* arow[NA];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) {
+        const int idx = i * kNT + tid, row = idx >> 3;
+        bool lv = false;
+        const int tk = (idx < BM * 8 && row < nrows) ? moe_tok(x, rs + row, &lv) : 0;
+        arow[i] = (idx < BM * 8 && row < nrows && lv) ? x.A + (long long)tk * x.lda : nullptr;
+    }
+    const float* srow = nullptr;
+    bool mylive = false;
+    if (tid < BM && tid < nrows) {
+        const int tk = moe_tok(x, rs + tid, &mylive);
+        if (mylive) srow = x.As + (long long)tk * x.ldas;
+    }
+
+    uint32_t d[2 * B], p[4];
+    uint4 ra[NA];
+    float spa = 0.0f, spb = 0.0f;
+    auto gload = [&](int kb) {
+        load_unit<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, d, p);
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int c = (i * kNT + tid) & 7;
+            ra[i] = arow[i] ? *(const uint4*)(arow[i] + kb * 128 + c * 16) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < BM) spa = srow ? srow[kb >> x.ash] : 0.0f;
+        if (tid < BN) spb = cf[kb];
+    };
+    auto sstore = [&]() {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int idx = i * kNT + tid;
+            if (idx < BM * 8) *(uint4*)(&sA[(idx >> 3) * LDSW + (idx & 7) * 16]) = ra[i];
+        }
+        uint32_t vv[16];
+#pragma unroll
+        for (int q = 0; q < 16; ++q) vv[q] = 0u;
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) {
+            const uint32_t ce = cont_of<B>(p, e4);
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                const int v = mad_val(mad_hash(cbits<B>(d, ce, e4, (15 - q) * B, L), a24, bc));
+                vv[q] |= ((uint32_t)v & 0xFFu) << (8 * e4);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < 16; ++q) *(uint32_t*)(sB + (u * 16 + q) * LDSW + 4 * l) = vv[q];
+        if (tid < BM) sAs[tid] = spa;
+        if (tid < BN) sBs[tid] = spb;
+    };
+
+    v4float acc[TM][2];
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+        for (int tn = 0; tn < 2; ++tn) acc[tm][tn] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    gload(0);
+    for (int kb = 0; kb < nkb; ++kb) {
+        __syncthreads();
+        sstore();
+        __syncthreads();
+        if (kb + 1 < nkb) gload(kb + 1);
+        v4int gacc[TM][2];
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < 2; ++tn) gacc[tm][tn] = { 0, 0, 0, 0 };
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            int4 bf[2];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+                bf[t] = *(const int4*)(sB + (wid * 32 + t * 16 + r) * LDSW + kh * 64 + 16 * g);
+            int4 af[TM];
+#pragma unroll
+            for (int t = 0; t < TM; ++t) af[t] = *(const int4*)(&sA[(t * 16 + r) * LDSW + kh * 64 + 16 * g]);
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                    for (int tn = 0; tn < 2; ++tn) gacc[tm][tn] = mfma_i8(af[tm][s4], bf[tn][s4], gacc[tm][tn]);
+        }
+        float bs[2];
+#pragma unroll
+        for (int tn = 0; tn < 2; ++tn) bs[tn] = sBs[wid * 32 + tn * 16 + r];
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) {
+                const float as = sAs[tm * 16 + 4 * g + e4];
+#pragma unroll
+                for (int tn = 0; tn < 2; ++tn)
+                    acc[tm][tn][e4] = acc[tm][tn][e4] + (float)gacc[tm][tn][e4] * (as * bs[tn]);
+            }
+    }
+
+#pragma unroll
+    for (int tn = 0; tn < 2; ++tn) {
+        const int n = bn0 + wid * 32 + tn * 16 + r;
+        const float rsn = rsc[n];
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) {
+                const int m = tm * 16 + 4 * g + e4;
+                if (m >= nrows) continue;
+                /* a dead row's activation and scale are zero: its sum is zero */
+                x.Y[(long long)(rs + m) * x.ldy + n] = f32_to_bf16(acc[tm][tn][e4] * rsn);
+            }
+    }
+}
+
+template <int B, int L>
+int moe_launch_form(const MoeIqrArgs& x, hipStream_t s, long long cap, int bm)
+{
+    if (bm <= 0) {
+        /* -bm: the rows a run (1, 2 or 4); KS half-waves a tile's K, at most its units */
+        const int mt = -bm, nkb = x.K / 128;
+        const int ks = nkb >= 8 ? 8 : nkb >= 4 ? 4 : nkb >= 2 ? 2 : 1;
+        if (x.N % (16 * (8 / ks))) return CDNA_NO(RAD_E_SHAPE);
+        const dim3 grid((unsigned)(x.N / (16 * (8 / ks))), (unsigned)cap);
+#define MOE_GV(MTV, KSV) CDNA_KLAUNCH(CDNA_KNAME((moe_iqr_gemv_kernel<B, L, MTV, KSV>)), grid, dim3(kNT), s, x)
+#define MOE_GK(MTV) do { if (ks == 8) MOE_GV(MTV, 8); else if (ks == 4) MOE_GV(MTV, 4);              \
+                         else if (ks == 2) MOE_GV(MTV, 2); else MOE_GV(MTV, 1); } while (0)
+        if (mt == 1) MOE_GK(1);
+        else if (mt == 2) MOE_GK(2);
+        else MOE_GK(4);
+#undef MOE_GK
+#undef MOE_GV
+    } else {
+        const dim3 grid((unsigned)(x.N / 128), (unsigned)cap);
+        if (bm == 16) CDNA_KLAUNCH(CDNA_KNAME((moe_iqr_mfma_kernel<B, L, 16>)), grid, dim3(kNT), s, x);
+        else if (bm == 32) CDNA_KLAUNCH(CDNA_KNAME((moe_iqr_mfma_kernel<B, L, 32>)), grid, dim3(kNT), s, x);
+        else CDNA_KLAUNCH(CDNA_KNAME((moe_iqr_mfma_kernel<B, L, 64>)), grid, dim3(kNT), s, x);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+int moe_launch(const Form& f, const MoeIqrArgs& x, hipStream_t s, long long cap, int bm)
+{
+#define MOE_F(BV, LV) \
+    if (f.bits == BV && f.L == LV) return moe_launch_form<BV, LV>(x, s, cap, bm);
+    MOE_F(2, 15) MOE_F(2, 16) MOE_F(3, 16) MOE_F(4, 16) MOE_F(5, 16) MOE_F(6, 16) MOE_F(7, 16)
+#undef MOE_F
+    return CDNA_NO(RAD_E_DTYPE);
+}
+
+/* The path and run length of a launch: the gemv's four rows in the decode band; past it the MFMA
+ * tile at the experts' mean run rounded up to 16 rows (at most 64). */
+int moe_bm(long long T, long long ne, long long N) {
+    if (T <= kMoeBandRows || N % 128) {
+        /* the gemv: a run's rows by the mean run (a decode step's runs are one row) */
+        const long long mean = (T + std::min(ne, T) - 1) / std::min(ne, T);
+        return mean <= 1 ? -1 : mean <= 2 ? -2 : -4;
+    }
+    const long long mean = (T + std::min(ne, T) - 1) / std::min(ne, T);
+    return mean <= 16 ? 16 : mean <= 32 ? 32 : 64;
+}
+
+int moe_iqr_entry(const RadArgs* a, RadStream stream, int ncls)
+{
+    const RadTensor* Aq = cdna_opt(a, 0);
+    const RadTensor* As = cdna_opt(a, 1);
+    const RadTensor* so = cdna_opt(a, 4);
+    const RadTensor* off = cdna_opt(a, 5);
+    const RadTensor* Wc[4] = { cdna_opt(a, 2), cdna_opt(a, 6), ncls == 4 ? cdna_opt(a, 8) : nullptr,
+                               ncls == 4 ? cdna_opt(a, 10) : nullptr };
+    const RadTensor* Sc[4] = { cdna_opt(a, 3), cdna_opt(a, 7), ncls == 4 ? cdna_opt(a, 9) : nullptr,
+                               ncls == 4 ? cdna_opt(a, 11) : nullptr };
+    const RadTensor* Y = cdna_opt(a, ncls == 4 ? 12 : 8);
+    if (!Aq || !As || !so || !off || !Y || !Aq->data || !As->data || !so->data || !off->data || !Y->data)
+        return CDNA_NO(RAD_E_INVAL);
+    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Y->dtype != RAD_BF16 || so->dtype != RAD_I32 ||
+        off->dtype != RAD_I32)
+        return CDNA_NO(RAD_E_DTYPE);
+    const char* dt = cdna_gets(a, "dtype");
+    if (!dt || std::strcmp(dt, "i8a8h") != 0) return CDNA_NO(RAD_E_DTYPE);
+    const long long N = cdna_geti_or(a, "N", 0), K = cdna_geti_or(a, "K", 0);
+    const long long ne = cdna_geti_or(a, "n_expert", 0), top_k = cdna_geti_or(a, "top_k", 0);
+    /* every class at the first's geometry, one part */
+    static const char* const kNk[4][2] = { { "N", "K" }, { "N_1", "K_1" }, { "N_2", "K_2" }, { "N_3", "K_3" } };
+    for (int q = 1; q < ncls; ++q)
+        if (cdna_geti_or(a, ncls == 4 ? kNk[q][0] : "N_odd", N) != N ||
+            cdna_geti_or(a, ncls == 4 ? kNk[q][1] : "K_odd", K) != K)
+            return CDNA_NO(RAD_E_SHAPE);
+    /* `parts` (a fused gate_up's two halves): with every class at one width each part's output
+     * columns are its own rows, so the product is the unparted one as long as a part is whole
+     * 16-row tiles and whole trellis runs (checked below with the form) */
+    const long long parts = cdna_geti_or(a, "parts", 1);
+    if (parts < 1 || parts > 255) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (cdna_geti_or(a, "group", 128) != 128) return CDNA_NO(RAD_E_SHAPE);
+    const long long ag = cdna_geti_or(a, "a_group", 128);
+    if (ag != 128 && ag != 256) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (N <= 0 || N % 16 || K <= 0 || K % ag || ne <= 0 || ne > kMoeMaxExpert || top_k <= 0)
+        return CDNA_NO(RAD_E_SHAPE);
+
+    const uint32_t wdt = Wc[0] ? Wc[0]->dtype : 0u;
+    if ((wdt & ~kWordMask) != kDtW) return CDNA_NO(RAD_E_DTYPE);
+    const Form f = form_of(wdt & kWordMask);
+    if (f.scale != kRowF32 || !built(f)) return CDNA_NO(RAD_E_DTYPE);
+    if (N % (parts * 16) || (N / parts) % (1ll << f.lrun)) return CDNA_NO(RAD_E_SHAPE);
+
+    MoeIqrArgs x{};
+    for (int q = 0; q < 4; ++q) {
+        const int qq = q < ncls ? q : 0;
+        const long long cnt = (ne + ncls - 1 - qq) / ncls;
+        if (!Wc[qq] || !Sc[qq]) return CDNA_NO(RAD_E_INVAL);
+        if (Wc[qq]->dtype != wdt || Sc[qq]->dtype != (kDtS | (wdt & kWordMask))) return CDNA_NO(RAD_E_DTYPE);
+        /* pointer tables, one entry an expert */
+        if (Wc[qq]->rank < 1 || Wc[qq]->stride[0] != 0 || Sc[qq]->stride[0] != 0 ||
+            Wc[qq]->shape[0] < cnt || Sc[qq]->shape[0] < cnt || (cnt > 0 && (!Wc[qq]->data || !Sc[qq]->data)))
+            return CDNA_NO(RAD_E_STRIDE);
+        x.W[q] = (const uint8_t* const*)Wc[qq]->data;
+        x.S[q] = (const uint8_t* const*)Sc[qq]->data;
+    }
+    const char* ord = cdna_gets(a, "a_order");
+    const bool a_sorted = ord && std::strcmp(ord, "sorted") == 0;
+    if (ord && !a_sorted && std::strcmp(ord, "token") != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
+    long long T = 0, AR = 0, asr = 0;
+    const long long ldy = cdna_rows_pitch(Y, N, &T);
+    const long long lda = cdna_rows_pitch(Aq, K, &AR);
+    const long long ldas = cdna_rows_pitch(As, K / ag, &asr);
+    if (ldy < N || lda < K || ldas < K / ag || T <= 0 || asr < AR) return CDNA_NO(RAD_E_STRIDE);
+    if (lda % 16 || !cdna_aligned(Aq->data, 16)) return CDNA_NO(RAD_E_ALIGN);
+    if (cdna_numel(so) < T || cdna_numel(off) < ne + 1 || T > 0x7fffffff) return CDNA_NO(RAD_E_SHAPE);
+    if (a_sorted ? AR < T : AR < (T + top_k - 1) / top_k) return CDNA_NO(RAD_E_SHAPE);
+
+    const int bm = moe_bm(T, ne, N);
+    const long long cap = moe_map_cap(T, ne, bm > 0 ? bm : -bm);
+    if (!a->scratch || a->scratch_bytes < moe_map_bytes(cap)) return CDNA_NO(RAD_E_SCRATCH);
+    uint32_t* map = (uint32_t*)a->scratch;
+    hipStream_t st = (hipStream_t)(uintptr_t)stream;
+
+    x.A = (const int8_t*)Aq->data;
+    x.As = (const float*)As->data;
+    x.sorted = (const int32_t*)so->data;
+    x.off = (const int32_t*)off->data;
+    x.Y = (uint16_t*)Y->data;
+    x.map = map;
+    x.T = (int)T; x.N = (int)N; x.K = (int)K;
+    x.run_tiles = (int)((1ll << f.lrun) / 16);
+    x.cshift = ncls == 4 ? 2 : 1;
+    x.ash = ag == 256 ? 1 : 0;
+    x.a_sorted = a_sorted ? 1 : 0;
+    x.top_k = (int)top_k;
+    x.ne = (int)ne;
+    x.lda = lda; x.ldas = ldas; x.ldy = ldy;
+
+    /* One row a run (a decode step): the gemv finds its rows' experts itself and zeroes the
+     * dropped ones, one launch. Otherwise the run map first, its further blocks zeroing them. */
+    if (bm != -1)
+        CDNA_KLAUNCH(moe_iqr_map_kernel, dim3((unsigned)(1 + std::min<long long>(T, 64))), dim3(kMapThreads), st,
+                     x.off, (int)ne, (int)T, bm > 0 ? bm : -bm, map, x.Y, ldy, (int)N);
+    const int rc = moe_launch(f, x, st, bm == -1 ? T : cap, bm);
+    if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+int64_t moe_iqr_scratch(const RadArgs* a)
+{
+    const long long ne = cdna_geti_or(a, "n_expert", 0), top_k = cdna_geti_or(a, "top_k", 0);
+    const long long M = cdna_geti_or(a, "M", 0);
+    if (ne <= 0 || top_k <= 0 || M <= 0) return 0;
+    return moe_map_bytes(moe_map_cap(M * top_k, ne, 1)) + 256;
+}
+
+/* moe_gemm_q's class operands as the dense GEMM's weight and scale (rad_iqr_layout.h's moe
+ * hooks): w / w_scale at 2 / 3, the odd class at 6 / 7 with N_odd and K_odd, under four classes
+ * 6 .. 11 with N_q and K_q. */
+struct MoeParams { RadParam p[32]; int n = 0, operand = 0; };
+int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
+{
+    if (n_p < 0 || n_p > 32 || (n_p > 0 && !p)) return RAD_E_INVAL;
+    v->n = n_p;
+    v->operand = operand;
+    for (int i = 0; i < n_p; ++i) v->p[i] = p[i];
+    if (operand < 6 || operand > (mod4 ? 11 : 7)) return RAD_OK;
+    static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
+    static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };
+    const int q = (operand - 4) / 2;
+    v->operand = 2 + (operand & 1);
+    const long long nq = rad_param_getdim(p, n_p, mod4 ? kN[q] : "N_odd", -1);
+    const long long kq = rad_param_getdim(p, n_p, mod4 ? kK[q] : "K_odd", -1);
+    for (int i = 0; i < n_p; ++i) {
+        if (!v->p[i].key) continue;
+        if (nq > 0 && std::strcmp(v->p[i].key, "N") == 0) v->p[i].ival = nq;
+        if (kq > 0 && std::strcmp(v->p[i].key, "K") == 0) v->p[i].ival = kq;
+    }
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int cdna_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) { return moe_iqr_entry(a, s, 2); }
+extern "C" int cdna_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) { return moe_iqr_entry(a, s, 4); }
+extern "C" int64_t cdna_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }
+
+#define CDNA_MOE_IQR_HOOKS(name, mod4)                                                            \
+    extern "C" int cdna_layout_##name(const RadParam* p, int n_p, int operand,                    \
+                                      const RadEncoding* enc, const int* sel, const RadTensor* pl,\
+                                      int n, RadLayout* out) {                                    \
+        MoeParams v;                                                                              \
+        const int rc = moe_params(p, n_p, operand, mod4, &v);                                     \
+        return rc != RAD_OK ? rc : cdna_layout_gemm_nt_q_iqr(v.p, v.n, v.operand, enc, sel, pl, n, out); \
+    }                                                                                             \
+    extern "C" int cdna_relayout_##name(const RadParam* p, int n_p, int operand,                  \
+                                        const RadEncoding* enc, const int* sel,                   \
+                                        const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {\
+        MoeParams v;                                                                              \
+        const int rc = moe_params(p, n_p, operand, mod4, &v);                                     \
+        return rc != RAD_OK ? rc                                                                  \
+                            : cdna_relayout_gemm_nt_q_iqr(v.p, v.n, v.operand, enc, sel, pl, n, dst, dst_bytes); \
+    }                                                                                             \
+    extern "C" int cdna_unrelayout_##name(const RadParam* p, int n_p, int operand,                \
+                                          const RadEncoding* enc, const int* sel, const void* src,\
+                                          int64_t src_bytes, const RadTensor* pl, int n) {        \
+        MoeParams v;                                                                              \
+        const int rc = moe_params(p, n_p, operand, mod4, &v);                                     \
+        return rc != RAD_OK ? rc                                                                  \
+                            : cdna_unrelayout_gemm_nt_q_iqr(v.p, v.n, v.operand, enc, sel, src, src_bytes, pl, n); \
+    }
+CDNA_MOE_IQR_HOOKS(moe_iqr, false)
+CDNA_MOE_IQR_HOOKS(moe_iqr_mod4, true)
+#undef CDNA_MOE_IQR_HOOKS

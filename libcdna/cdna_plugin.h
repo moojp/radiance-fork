@@ -183,6 +183,21 @@ int cdna_relayout_gemm_nt_q_iqr   (const RadParam*, int, int, const RadEncoding*
                                    const RadTensor*, int, void*, int64_t);
 int cdna_unrelayout_gemm_nt_q_iqr (const RadParam*, int, int, const RadEncoding*, const int*,
                                    const void*, int64_t, const RadTensor*, int);
+int cdna_rad_moe_gemm_iqr         (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_iqr_mod4    (const RadArgs*, RadStream);
+int64_t cdna_rad_moe_gemm_iqr_scratch(const RadArgs*);
+int cdna_layout_moe_iqr           (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int cdna_relayout_moe_iqr         (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_moe_iqr       (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const void*, int64_t, const RadTensor*, int);
+int cdna_layout_moe_iqr_mod4      (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int cdna_relayout_moe_iqr_mod4    (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_moe_iqr_mod4  (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const void*, int64_t, const RadTensor*, int);
 int cdna_rad_embed_lookup_iqr     (const RadArgs*, RadStream);
 int cdna_layout_embed_iqr         (const RadParam*, int, int, const RadEncoding*, const int*,
                                    const RadTensor*, int, RadLayout*);
