@@ -2042,8 +2042,9 @@ TEST(glm53_v2_expert_parallel_declares_one_expert_window_per_rank) {
     }
 }
 
-/* Protection is a whole-expert pair: both projections of a pair survive beside IQR, but one lone
- * expert leaves an odd parity table, and a half-protected expert mixes encodings in one table. */
+/* Protection is a whole-expert pair: both projections of a pair survive beside IQR. One lone
+ * expert leaves an odd count, which two parity tables cannot split; this rank owns whole experts,
+ * so its layer takes four classes instead. A half-protected expert mixes encodings in one table. */
 TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
     const RadModelMeta meta = glm_meta();
     const int base = 72;                 /* rank 1 of world 4 */
@@ -2127,8 +2128,33 @@ TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
         }
     }
 
-    /* One protected expert leaves 71 regular experts, which cannot form two parity tables. */
-    CHECK_EQ(stderr_of_rc([&] { return declare({ 72 }, { 72 }); }), RAD_E_INVAL);
+    /* One protected expert leaves 71 regular experts, which cannot form two parity tables. The
+     * rank owns whole experts (72 of 288), so the layer takes four whole-width classes instead
+     * (moe_gemm_q_mod4, the first 71 % 4 tables one longer) rather than refusing. */
+    {
+        RadBuilder b;
+        b.kv_block = 4;
+        b.encs = encs_with({ 72 }, { 72 });
+        RadBuildCtx ctx = spec_ctx(1, 4, 0);
+        ctx.max_tok = 256;
+        ctx.max_seqs = 4;
+        ctx.max_ctx = 32768;
+        REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(glm_maps_are_unique(b));
+        CHECK_EQ(glm5next::models[1]->layers[3].moe.n_reg, 71);
+        std::vector<const RecOp*> tables;
+        for (const auto& o : b.ops) {
+            if (o.w.empty()) continue;
+            if (b.weights[(size_t)o.w.front() - 1].name.rfind("blk.3.ffn_", 0) != 0) continue;
+            CHECK(o.op != "moe_gemm_q");
+            if (o.op == "moe_gemm_q_mod4") tables.push_back(&o);
+        }
+        REQUIRE_EQ(tables.size(), (size_t)2);
+        for (const auto* o : tables) {
+            CHECK_EQ(pint(o, "n_expert"), 71);
+            CHECK_EQ(o->w.size(), (size_t)142);
+        }
+    }
     /* Expert 73 has one BF16 projection and one IQR projection: no whole-expert encoding. */
     CHECK_EQ(stderr_of_rc([&] { return declare({ 72, 73 }, { 72 }); }), RAD_E_DTYPE);
 }
