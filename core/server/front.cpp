@@ -746,7 +746,7 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
             }
         }
         if (unlimited || !have_limit) c.erase("image_max_ref_images");
-        else c["image_max_ref_images"] = best;
+        else c["image_max_ref_images"] = (int64_t)best;
     }
     auto seconds = [](const json& j) {
         const double n = j.value("video_fps_num", 0.0), d = j.value("video_fps_den", 0.0);
