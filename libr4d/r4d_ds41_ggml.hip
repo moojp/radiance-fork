@@ -1278,6 +1278,16 @@ constexpr int kMdMaxT = 288;             /* sorted rows a launch: 48 tokens at t
 constexpr int kMdXM = 4;                 /* rows a segment at most (the sums a lane keeps a row) */
 constexpr long long kMdLds = 65536;      /* LDS a block at most */
 
+/* A launch that computes part of some experts (GgMdArgs::part): an entry a sorted row. The row's
+ * work is its expert's weight rows [r0, r1), r0 a multiple of the rows a task takes and r1 one or
+ * N; the row's other outputs are not written. w set: the expert is read there and not from the
+ * rank's table, and a row the routing dropped is live with activation row `tok` (another rank's
+ * expert, some of its rows computed here). */
+struct GgMdPart {
+    const uint8_t* w;
+    int32_t r0, r1, tok, pad;
+};
+
 struct GgMdArgs {
     const uint16_t* x;
     long long x_ld;
@@ -1295,6 +1305,7 @@ struct GgMdArgs {
     int meta_off, x_off;                 /* LDS byte offsets */
     int raw_off, raw_wave;               /* the waves' chunk buffers (md_step_stg), or -1 */
     int xs_off;                          /* the dot path's unit sums of the staged rows (IQ1_S) */
+    const GgMdPart* part;                /* an entry a sorted row, or null: every live row whole */
 };
 
 /* Where a staged row keeps value k in LDS, so that the lanes of a wave (lane = unit mod 32, all
@@ -2238,6 +2249,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
     int* s_lt = s_lr + kMdMaxT;
     int* s_seg = s_lt + kMdMaxT;
     int* s_cnt = s_seg + kMdMaxT + 1;
+    int* s_pq = s_cnt + 3;               /* with A.part: a live row's first task and its tasks */
     /* Scratch of the routing pass, under the activation rows. */
     float* xs = (float*)(gg_smem + A.x_off);
     const uint8_t** s_wt = (const uint8_t**)(gg_smem + A.x_off);
@@ -2245,6 +2257,8 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
     int* s_srt = s_off + ne + 1;
     int* s_le = s_srt + TT;
     int* s_dr = s_le + TT;
+    /* With A.part: a live row's own weights, or null. */
+    const uint8_t** s_pw = s_wt + ne + ((ne + 1 + 3 * TT + 1) >> 1);
 
     if constexpr (DOT) mdd_load_table<T>(gg_smem);
     else gg_load_table<T>(gg_smem);
@@ -2258,12 +2272,21 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         int nl = 0, nd = 0;
         for (int c0 = 0; c0 < TT; c0 += 32) {
             const int i = c0 + lane;
-            int e = 0, tok = -1;
+            int e = 0, tok = -1, q0 = 0, qn = 0;
+            const uint8_t* pw = nullptr;
             if (i < TT) {
                 const int flat = s_srt[i];
                 if (flat >= 0) {
                     tok = A.a_sorted ? i : flat / A.top_k;
                     if (tok >= A.AR) tok = -1;
+                }
+                if (A.part) {
+                    const GgMdPart pt = A.part[i];
+                    pw = pt.w;
+                    if (tok < 0 && pw && pt.tok >= 0 && pt.tok < A.AR) tok = pt.tok;
+                    const int r0 = pt.r0 < 0 ? 0 : pt.r0, r1 = pt.r1 > A.N ? A.N : pt.r1;
+                    q0 = r0 / RPW;
+                    qn = r1 > r0 ? (r1 + RPW - 1) / RPW - q0 : 0;
                 }
                 int lo = 0, hi = ne;          /* libref's search: the last offset <= i */
                 while (lo + 1 < hi) {
@@ -2279,6 +2302,11 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
                 s_lr[p] = i;
                 s_lt[p] = tok;
                 s_le[p] = e;
+                if (A.part) {
+                    s_pw[p] = pw;
+                    s_pq[2 * p] = q0;
+                    s_pq[2 * p + 1] = qn;
+                }
             }
             if (dead) s_dr[nd + __builtin_popcount(bd & lt)] = i;
             nl += __builtin_popcount(bl);
@@ -2300,6 +2328,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
                 const int e = s_le[j];
                 s_seg[p] = j;
                 s_segw[p] = A.wtab ? s_wt[e] : A.w + (long long)e * A.w_es;
+                if (A.part && s_pw[j]) s_segw[p] = s_pw[j];
             }
             ns += __builtin_popcount(sb);
             if (hb) run = c0 + 31 - __builtin_clz(hb);
@@ -2384,10 +2413,22 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         }
         for (int sg = s; sg < s2; ++sg) {
             const long long base = (long long)sg * TPS;
-            const int ta = (int)((wt0 > base ? wt0 : base) - base);
-            const int tc = (int)((wt1 < base + TPS ? wt1 : base + TPS) - base);
+            int ta = (int)((wt0 > base ? wt0 : base) - base);
+            int tc = (int)((wt1 < base + TPS ? wt1 : base + TPS) - base);
             if (ta >= tc) continue;
             const int sj = s_seg[sg], mc = s_seg[sg + 1] - sj;
+            if constexpr (!DOT) {
+                if (A.part) {
+                    /* Part of an expert (a segment is one row here): the row's tasks [q0, q0 + qn) in
+                     * place of all TPS, over the same waves. A wave's share [ta, tc) of TPS scales to
+                     * its share of qn, so the shares still tile the row's tasks; which wave runs a
+                     * task does not enter its sums, so the rows computed have the whole launch's bits. */
+                    const int q0 = s_pq[2 * sj], qn = s_pq[2 * sj + 1];
+                    ta = q0 + (int)((long long)ta * qn / TPS);
+                    tc = q0 + (int)((long long)tc * qn / TPS);
+                    if (ta >= tc) continue;
+                }
+            }
             const uint8_t* wb = md_uniform(s_segw[sg]);
             const float* xr = XMX > 1 ? (const float*)(const void*)((const uint16_t*)(const void*)xs + (long long)(sj - j0) * A.K)
                                       : xs + (long long)(sj - j0) * A.K;
@@ -3905,6 +3946,10 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
                     *Y = r4d_opt(a, 4);
     if (!A_ || !W || !so || !of || !Y || !A_->data || !W->data || !so->data || !of->data || !Y->data)
         return R4D_NO(RAD_E_INVAL);
+    /* An optional sixth operand: the launch computes part of some experts, a GgMdPart a sorted row
+     * (written on the device before the launch). Only the decode kernel with a row a segment takes it. */
+    const RadTensor* P = a->n_t > 5 ? r4d_opt(a, 5) : nullptr;
+    if (P && !P->data) P = nullptr;
     const GgType* gt = gg_type(r4d_gets(a, "type"));
     if (!gt) return R4D_NO(RAD_E_DTYPE);
     const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
@@ -3923,6 +3968,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         !r4d_contig(so) || !r4d_contig(of))
         return R4D_NO(RAD_E_DTYPE);
     if (r4d_numel(so) < T || r4d_numel(of) < ne + 1) return R4D_NO(RAD_E_SHAPE);
+    if (P && (P->dtype != RAD_U8 || !r4d_contig(P) || r4d_numel(P) < T * (long long)sizeof(GgMdPart) ||
+              ((uintptr_t)P->data & 7u)))
+        return R4D_NO(RAD_E_SHAPE);
     if (W->rank != 3 || W->shape[0] < ne || W->shape[1] != N) return R4D_NO(RAD_E_SHAPE);
     const long long rb = K / gt->qk * gt->bb;
     int ty = 0;
@@ -3949,6 +3997,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     /* Chain routed GGML experts only at low decode heights (<= 4 tokens): at higher concurrency
      * their launched-ahead blocks hold compute units needed by wider kernels in front of them. */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && tokens <= 4 && r4d_chain_rows_ok(tokens);
+    if (P && (T > kMdMaxT || ty == GG_IQ1_S || ty == GG_IQ2_XXS)) return R4D_NO(RAD_E_UNSUPPORTED);
     /* The decode kernel (gg_md_kernel) when the routing fits its lists and a row fits LDS (64 KiB). */
     /* The I-quants' dot path: bf16 rows, each with its unit sums for IQ1_S. */
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
@@ -4007,8 +4056,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         }
     }
     if (T <= kMdMaxT) {
-        const long long meta = gg_r16(8LL * kMdMaxT + 4LL * (3 * kMdMaxT + 1 + 3));
-        const long long temp = gg_r16(8 * ne + 4 * (ne + 1) + 12 * T);
+        /* With a part table: two more lists a live row, and its weights among the routing scratch. */
+        const long long meta = gg_r16(8LL * kMdMaxT + 4LL * (3 * kMdMaxT + 1 + 3) + (P ? 8LL * kMdMaxT : 0));
+        const long long temp = gg_r16(8 * ne + 4 * (ne + 1) + 12 * T + (P ? 8 * T + 8 : 0));
         const long long room = kMdLds - tb - meta;
         /* One token: f32 rows (no widening in the loop), a segment a row. More: bf16 rows, up to
          * kMdXM a segment, as many staged together as fit. IQ3_XXS keeps the one-token form at any
@@ -4034,6 +4084,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         }
         const long long xbytes = xb * (bf ? 2 : 4) * K > temp ? xb * (bf ? 2 : 4) * K : temp;
         const bool stg = rbytes && tb + meta + xbytes + rbytes <= kMdLds;
+        if (P && bf) return R4D_NO(RAD_E_UNSUPPORTED);
         if (xb >= 1 && tb + meta + xbytes <= kMdLds) {
             GgMdArgs A{};
             A.x = (const uint16_t*)A_->data; A.x_ld = x_ld;
@@ -4053,6 +4104,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
             A.x_off = (int)(tb + meta);
             A.raw_off = stg ? (int)(tb + meta + xbytes) : -1;
             A.raw_wave = (int)rwave;
+            A.part = P ? (const GgMdPart*)P->data : nullptr;
             const unsigned lds = (unsigned)(tb + meta + xbytes + (stg ? rbytes : 0));
             const int per_cu = (int)(65536 / lds);
             const long long gq = (long long)gg_cu_count() * (per_cu < 1 ? 1 : per_cu);
@@ -4063,6 +4115,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
             return gg_launch_md(s, ty, ukf, xmx, A, grid, lds, chain);
         }
     }
+    if (P) return R4D_NO(RAD_E_UNSUPPORTED);
     if (gemv && tokens <= 16) {
         GgGemvArgs A{};
         A.x = (const uint16_t*)A_->data; A.x_ld = x_ld;
