@@ -4257,8 +4257,12 @@ static void step_img_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     if (nref > 0) {
         RAD_ISSUE_N(c, m.op_irefcp, nref, brows(m.b_evc, nref), brows(m.b_irefn, nref));
         RAD_ISSUE_N(c, m.op_irefaug, nref, praw(G->seed, RAD_U32, 2), brows(m.b_irefn, nref));
-        RAD_ISSUE_N(c, m.op_vin, nref, brows(m.b_irefn, nref), RAD_W(m.w_vin), RAD_W(m.b_vin),
-                    RAD_NONE, brow_slice(m.b_h, nt, nref, D));
+        /* proj_in is declared over an image's rows, which the references may outnumber. */
+        for (int64_t r0 = 0; r0 < nref; r0 += m.maxV) {
+            const int64_t k = std::min<int64_t>(m.maxV, nref - r0);
+            RAD_ISSUE_N(c, m.op_vin, k, brow_slice(m.b_irefn, r0, k, kPatchVals), RAD_W(m.w_vin),
+                        RAD_W(m.b_vin), RAD_NONE, brow_slice(m.b_h, nt + r0, k, D));
+        }
     }
     RAD_ISSUE_N(c, m.op_vin, nimg, brows(m.b_vstate, nimg), RAD_W(m.w_vin), RAD_W(m.b_vin),
                 RAD_NONE, brow_slice(m.b_h, vseg, nimg, D));

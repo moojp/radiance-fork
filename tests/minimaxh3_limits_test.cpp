@@ -540,6 +540,22 @@ MetaKV h3_image_fixture() {
         .set("vision_start_token_id", "151652").set("vision_end_token_id", "151653");
     return meta;
 }
+// Issues past their op's declared range, which the runtime aborts on (core/runtime/issue.cpp).
+size_t issues_past_range(const RadBuilder& builder, const RadCtx& c) {
+    size_t bad = 0;
+    for (const auto& issue : c.issues) {
+        const RecOp* op = builder.op_of(issue.op);
+        const int64_t n = issue.n == RAD_N_BATCH ? c.batch->n_tok : issue.n;
+        if (!op) continue;
+        for (const auto& p : op->p)
+            if (p.kind == RAD_P_RANGE && (n < p.ival || n > p.ihi)) {
+                std::fprintf(stderr, "  %s issued at %lld, declared %lld..%lld\n", op->op.c_str(),
+                             (long long)n, p.ival, p.ihi);
+                ++bad;
+            }
+    }
+    return bad;
+}
 // A missing buffer fails the check and reads as one of no shape.
 const RecBuf* image_buffer(const RadBuilder& builder, const char* name) {
     static const RecBuf missing{};
@@ -706,88 +722,94 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance) {
 }
 
 /* An edit: two reference pictures, one larger than an encoder tile, through the VAE encoder at
- * the conditioning pass, their latents read by every step after the prompt. */
+ * the conditioning pass, their latents read by every step after the prompt; and with images
+ * bounded to fewer rows than the references have. */
 TEST(h3_image_edit_encodes_its_references_and_steps_over_them) {
-    auto meta = h3_image_fixture();
-    meta.set("vision_config.depth", "3").set("vision_config.hidden_size", "128")
-        .set("vision_config.num_heads", "4").set("vision_config.intermediate_size", "256")
-        .set("vision_config.patch_size", "16").set("vision_config.temporal_patch_size", "2")
-        .set("vision_config.in_channels", "3").set("vision_config.spatial_merge_size", "2")
-        .set("vision_config.out_hidden_size", "256")
-        .set("vision_config.num_position_embeddings", "16")
-        .set("vision_config.deepstack_visual_indexes", "0 1 2");
-    RadBuilder builder;
-    h3_encodings(builder);
-    builder.encs.push_back({"v.patch.weight", rad_enc_plain(RAD_BF16)});
-    auto ctx = build_ctx(); ctx.max_tok = 1000000; ctx.max_enc_patches = 4 * 4505;
-    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
-    const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
-    REQUIRE(model.media);
-    REQUIRE(model.venc);
-    CHECK_EQ(builder.generator.max_refs, 4);
+    for (const int64_t max_px : { (int64_t)0, (int64_t)256 * 256 }) {
+        auto meta = h3_image_fixture();
+        meta.set("vision_config.depth", "3").set("vision_config.hidden_size", "128")
+            .set("vision_config.num_heads", "4").set("vision_config.intermediate_size", "256")
+            .set("vision_config.patch_size", "16").set("vision_config.temporal_patch_size", "2")
+            .set("vision_config.in_channels", "3").set("vision_config.spatial_merge_size", "2")
+            .set("vision_config.out_hidden_size", "256")
+            .set("vision_config.num_position_embeddings", "16")
+            .set("vision_config.deepstack_visual_indexes", "0 1 2");
+        RadBuilder builder;
+        h3_encodings(builder);
+        builder.encs.push_back({"v.patch.weight", rad_enc_plain(RAD_BF16)});
+        auto ctx = build_ctx(); ctx.max_tok = 1000000; ctx.max_enc_patches = 4 * 4505;
+        ctx.gen_max_pixels = max_px;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        REQUIRE(model.media);
+        REQUIRE(model.venc);
+        CHECK_EQ(builder.generator.max_refs, 4);
 
-    /* "Picture 1: " <start> pads <end>, twice, then the prompt. */
-    std::vector<int32_t> tokens;
-    for (int pic = 0; pic < 2; ++pic) {
-        tokens.insert(tokens.end(), 4, 7);
-        tokens.push_back(151652);
-        tokens.insert(tokens.end(), 6, 151655);
-        tokens.push_back(151653);
-    }
-    tokens.insert(tokens.end(), 5, 7);
-    const int32_t T = (int32_t)tokens.size();
-    const int32_t refs = (512 / 32) * (512 / 32) + (256 / 32) * (128 / 32);
-    std::vector<int32_t> positions(T), cu = { 0, T }, seg_h = { 0, T, T + refs };
-    for (int32_t i = 0; i < T; ++i) positions[(size_t)i] = i;
-    std::vector<int32_t> px_h = { 0, 512, 512, 512 * 512, 256, 128 };
-    std::vector<uint16_t> px((size_t)3 * (512 * 512 + 256 * 128));
-    RadGenBatch cond{};
-    cond.rows = T + refs; cond.n_seg = 2; cond.seg_h = seg_h.data();
-    cond.n_px = 2; cond.px = px.data(); cond.px_h = px_h.data();
-    cond.tokens_h = tokens.data();
-    RadBatch cb{};
-    cb.gen = RAD_GEN_PASS_COND; cb.gen_b = &cond;
-    cb.n_tok = T; cb.n_seq = 1;
-    cb.token_ids = tokens.data(); cb.positions = positions.data(); cb.cu_seqlens = cu.data();
-    RadCtx c0; c0.b = &builder; c0.batch = &cb;
-    minimaxh3::step(&c0, &cb);
-    REQUIRE(c0.step_fail.empty());
-    const auto& ic = model.icond;
-    REQUIRE_EQ(ic.runs.size(), (size_t)2);
-    CHECK_EQ(ic.runs[1].start, 16);
-    CHECK_EQ(ic.runs[1].end, 24);
-    REQUIRE_EQ(ic.refs.size(), (size_t)2);
-    CHECK_EQ(ic.refs[1].lat_h, 16);
-    CHECK_EQ(ic.refs[1].lat_w, 8);
-    int tiled = 0, folds = 0;
-    for (const auto& issue : c0.issues) {
-        tiled += issue.op == model.op_vt_join;
-        folds += issue.op == model.op_ve_fold;
-    }
-    CHECK_EQ(tiled, 1);
-    CHECK_EQ(folds, 2);
+        /* "Picture 1: " <start> pads <end>, twice, then the prompt. */
+        std::vector<int32_t> tokens;
+        for (int pic = 0; pic < 2; ++pic) {
+            tokens.insert(tokens.end(), 4, 7);
+            tokens.push_back(151652);
+            tokens.insert(tokens.end(), 6, 151655);
+            tokens.push_back(151653);
+        }
+        tokens.insert(tokens.end(), 5, 7);
+        const int32_t T = (int32_t)tokens.size();
+        const int32_t refs = (512 / 32) * (512 / 32) + (256 / 32) * (128 / 32);
+        std::vector<int32_t> positions(T), cu = { 0, T }, seg_h = { 0, T, T + refs };
+        for (int32_t i = 0; i < T; ++i) positions[(size_t)i] = i;
+        std::vector<int32_t> px_h = { 0, 512, 512, 512 * 512, 256, 128 };
+        std::vector<uint16_t> px((size_t)3 * (512 * 512 + 256 * 128));
+        RadGenBatch cond{};
+        cond.rows = T + refs; cond.n_seg = 2; cond.seg_h = seg_h.data();
+        cond.n_px = 2; cond.px = px.data(); cond.px_h = px_h.data();
+        cond.tokens_h = tokens.data();
+        RadBatch cb{};
+        cb.gen = RAD_GEN_PASS_COND; cb.gen_b = &cond;
+        cb.n_tok = T; cb.n_seq = 1;
+        cb.token_ids = tokens.data(); cb.positions = positions.data(); cb.cu_seqlens = cu.data();
+        RadCtx c0; c0.b = &builder; c0.batch = &cb;
+        minimaxh3::step(&c0, &cb);
+        REQUIRE(c0.step_fail.empty());
+        const auto& ic = model.icond;
+        REQUIRE_EQ(ic.runs.size(), (size_t)2);
+        CHECK_EQ(ic.runs[1].start, 16);
+        CHECK_EQ(ic.runs[1].end, 24);
+        REQUIRE_EQ(ic.refs.size(), (size_t)2);
+        CHECK_EQ(ic.refs[1].lat_h, 16);
+        CHECK_EQ(ic.refs[1].lat_w, 8);
+        int tiled = 0, folds = 0;
+        for (const auto& issue : c0.issues) {
+            tiled += issue.op == model.op_vt_join;
+            folds += issue.op == model.op_ve_fold;
+        }
+        CHECK_EQ(tiled, 1);
+        CHECK_EQ(folds, 2);
 
-    const int32_t side = 256, nimg = (side / 32) * (side / 32), R = T + refs + nimg;
-    std::vector<int32_t> entry = { T + refs, side, side, 0 }, lane = { 0 }, flags = { 0 };
-    std::vector<int32_t> step = { 5 }, img_cu = { 0, nimg }, step_cu = { 0, R };
-    std::vector<float> sigma = { 0.232f }, sigma_next = { 0.0f };
-    std::vector<uint32_t> seed = { 1, 0 };
-    RadGenBatch den{};
-    den.entry_h = entry.data(); den.lane = lane.data(); den.lane_dh = lane.data();
-    den.flags = flags.data(); den.step = step.data(); den.img_cu = img_cu.data();
-    den.sigma = sigma.data(); den.sigma_next = sigma_next.data(); den.seed = seed.data();
-    den.n_img = nimg;
-    RadBatch db{};
-    db.gen = RAD_GEN_PASS_DENOISE; db.gen_b = &den;
-    db.n_tok = R; db.n_seq = 1; db.cu_seqlens = step_cu.data();
-    RadCtx c1; c1.b = &builder; c1.batch = &db;
-    minimaxh3::step(&c1, &db);
-    CHECK(c1.step_fail.empty());
-    bool augmented = false;
-    for (const auto& issue : c1.issues)
-        if (issue.op == model.op_irefaug) augmented = issue.n == refs;
-    CHECK(augmented);
-    CHECK_LINT(builder, &c0, &c1);
+        const int32_t side = 256, nimg = (side / 32) * (side / 32), R = T + refs + nimg;
+        std::vector<int32_t> entry = { T + refs, side, side, 0 }, lane = { 0 }, flags = { 0 };
+        std::vector<int32_t> step = { 5 }, img_cu = { 0, nimg }, step_cu = { 0, R };
+        std::vector<float> sigma = { 0.232f }, sigma_next = { 0.0f };
+        std::vector<uint32_t> seed = { 1, 0 };
+        RadGenBatch den{};
+        den.entry_h = entry.data(); den.lane = lane.data(); den.lane_dh = lane.data();
+        den.flags = flags.data(); den.step = step.data(); den.img_cu = img_cu.data();
+        den.sigma = sigma.data(); den.sigma_next = sigma_next.data(); den.seed = seed.data();
+        den.n_img = nimg;
+        RadBatch db{};
+        db.gen = RAD_GEN_PASS_DENOISE; db.gen_b = &den;
+        db.n_tok = R; db.n_seq = 1; db.cu_seqlens = step_cu.data();
+        RadCtx c1; c1.b = &builder; c1.batch = &db;
+        minimaxh3::step(&c1, &db);
+        CHECK(c1.step_fail.empty());
+        bool augmented = false;
+        for (const auto& issue : c1.issues)
+            if (issue.op == model.op_irefaug) augmented = issue.n == refs;
+        CHECK(augmented);
+        if (max_px) CHECK(model.maxV < refs);
+        CHECK_EQ(issues_past_range(builder, c0) + issues_past_range(builder, c1), (size_t)0);
+        CHECK_LINT(builder, &c0, &c1);
+    }
 }
 
 TEST(h3_image_probe_bounds_its_step_and_vision_patches) {
