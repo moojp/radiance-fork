@@ -60,7 +60,7 @@ constexpr int kQT      = 4;               // query rows a workgroup, and the gri
 // max_ctx and would mostly score padding. nc is an upper bound for every query in the chunk;
 // qsa_select applies the exact per-query bound from `pos`.
 template <int VPL, int HEADS>
-__global__ __launch_bounds__(kThreads) void qsa_score_kernel(
+__global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void qsa_score_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,

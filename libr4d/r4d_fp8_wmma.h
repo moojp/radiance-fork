@@ -178,7 +178,19 @@ __device__ __forceinline__ i2v frag(const uint8_t* __restrict__ lds, uint32_t ro
 // The 32 bytes a thread stages, held in registers between the global load and the LDS store.
 // Load and store are split so the next load can be issued before the barrier; as one call, a
 // thread has a single 32-byte request in flight and the K loop becomes a chain of latencies.
-struct Stage8 { uint4 v, w; };
+struct StageU4 {
+    uint32_t x, y, z, w;
+    __host__ __device__ StageU4() = default;
+    __host__ __device__ constexpr StageU4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+        : x(a), y(b), z(c), w(d) {}
+    __host__ __device__ __forceinline__ explicit StageU4(const uint4& u) : x(u.x), y(u.y), z(u.z), w(u.w) {}
+    __host__ __device__ __forceinline__ StageU4& operator=(const uint4& u) {
+        x = u.x; y = u.y; z = u.z; w = u.w;
+        return *this;
+    }
+    __host__ __device__ __forceinline__ operator uint4() const { return make_uint4(x, y, z, w); }
+};
+struct Stage8 { StageU4 v, w; };
 
 // Fragment `t` (bytes 8t) of a 32-byte fragment-order load: 0 and 1 from `v`, 2 and 3 from `w`.
 // `t` is constant after unrolling, so this is a register rename, not a branch.

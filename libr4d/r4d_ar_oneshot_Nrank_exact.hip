@@ -364,21 +364,28 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
 // ar_vsum over words already in registers: own[] in rank order, the same fp32 adds from zero in
 // ascending rank and the same single rounding, so the stored word is ar_vsum's bit for bit.
 template <int WS>
-__device__ __forceinline__ int4 ar_vsum_words(const int4 (&wv)[WS]) {
+__device__ __forceinline__ int4 ar_vsum_words(const R4dArI4 (&wv)[WS]) {
   float acc[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
 #pragma unroll
   for (int r = 0; r < WS; ++r) {
-    const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&wv[r]);
+    const unsigned int wu[4] = {(unsigned int)wv[r].x, (unsigned int)wv[r].y,
+                                (unsigned int)wv[r].z, (unsigned int)wv[r].w};
 #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+    for (int q = 0; q < 4; ++q) {
+      acc[2 * q + 0] += bf2f((unsigned short)(wu[q] & 0xFFFFu));
+      acc[2 * q + 1] += bf2f((unsigned short)(wu[q] >> 16));
+    }
   }
-  int4 o;
-  __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+  unsigned int ou[4];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) r4d_ar_from_f(acc[j], po[j]);
-  return o;
+  for (int q = 0; q < 4; ++q) {
+    const unsigned short lo = f2bf(acc[2 * q + 0]);
+    const unsigned short hi = f2bf(acc[2 * q + 1]);
+    ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
+  }
+  return make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
 }
 
 // The fold and the write behind the handshake, shared by both register kernels: the three peer
@@ -390,13 +397,14 @@ __device__ __forceinline__ void r4d_ar_wide_reg_finish(int4* __restrict__ y4,
                                                        int row, int i0, int n, int hc, long hrow,
                                                        int parity, int rank, int slot_stride16,
                                                        const int4& v, R4dArHcPre& pre) {
-  int4 wv[WS];
+  R4dArI4 wv[WS];
 #pragma unroll
   for (int r = 0; r < WS; ++r)
-    wv[r] = (r == rank) ? v : my_base[((size_t)parity * WS + r) * (size_t)slot_stride16 + k];
+    wv[r] = (r == rank) ? R4dArI4(v)
+                        : R4dArI4(my_base[((size_t)parity * WS + r) * (size_t)slot_stride16 + k]);
   const int4 o = ar_vsum_words<WS>(wv);
   y4[k] = o;
-  r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&o), pre);
+  r4d_ar_hc_write_apply_i4(h, row, i0, n, hc, hrow, o, pre);
 }
 
 template <int WS, class CH>

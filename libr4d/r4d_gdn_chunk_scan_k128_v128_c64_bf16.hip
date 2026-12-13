@@ -87,7 +87,8 @@ template <> struct cs_state<1>     { using T = _Float16; };
 // so the common both-present form has no runtime test). As in libref, no initial state starts from
 // zero and no final state stores nothing.
 template <int SDT, bool H0 = true, bool HT = true>
-__global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
+__global__ __launch_bounds__(NTHR) __attribute__((amdgpu_waves_per_eu(1, 6)))
+void r4d_gdn_chunk_scan_kernel(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ k,
     const unsigned short* __restrict__ v, const unsigned short* __restrict__ Amat,
     const float* __restrict__ gcs, const float* __restrict__ beta,
@@ -117,10 +118,10 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
   const int kt0 = (w >> 1) * 2, vt0 = (w & 1) * 2;           // 2 x 2
 
 #define PFW 8                   // shorts staged per lane per step
-#define PFZERO make_uint4(0u, 0u, 0u, 0u)
+#define PFZERO (r4d_u32x4){0u, 0u, 0u, 0u}
 #define NKB (BT * KD / (NTHR * PFW))
 #define NVB (BT * BV / (NTHR * PFW))
-  uint4 kb[NKB], vb[NVB];
+  r4d_u32x4 kb[NKB], vb[NVB];
   // Staging index, split into a wave-uniform row and a loop-invariant lane column. As
   // `i = tid*4 + u*NTHR*4; r = i>>7` the row looks divergent to LLVM and each load costs ~13
   // instructions of 64-bit address math; readfirstlane makes the row provably uniform (SALU).
@@ -150,11 +151,11 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
     const unsigned short* vb_ = v + ((size_t)pc0 * H + hv) * VD + v0;               \
     _Pragma("unroll") for (int u = 0; u < NKB; ++u) {                                \
       const int r = kr0 + KRU * u;                                                   \
-      kb[u] = r < pnv ? *(const uint4*)(kb_ + (unsigned)(r * (Hg * KD)) + kc) : PFZERO; \
+      kb[u] = r < pnv ? *(const r4d_u32x4*)(kb_ + (unsigned)(r * (Hg * KD)) + kc) : PFZERO; \
     }                                                                                \
     _Pragma("unroll") for (int u = 0; u < NVB; ++u) {                                \
       const int r = vr0 + VRU * u;                                                   \
-      vb[u] = r < pnv ? *(const uint4*)(vb_ + (unsigned)(r * (H * VD)) + vc) : PFZERO; \
+      vb[u] = r < pnv ? *(const r4d_u32x4*)(vb_ + (unsigned)(r * (H * VD)) + vc) : PFZERO; \
     }                                                                                \
   }
 

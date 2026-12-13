@@ -173,6 +173,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // 48-row shape q_len 8 x gqa 6 at NWARPS 3: a further 2-15%). At four or more (NWARPS 1-2, or a
     // bf16 cache) it spills and loses ~10%, so the geometry gates it, not just the flag.
     constexpr int GPREV = ((OPT & O_GPREV) && VREGS <= 3 && !V4) ? 1 : 0;
+    constexpr int VHALF = (NWARPS == 1 && KVP != 0 && TILE == 16 && (HEAD_DIM % 64) == 0 && !V8 && !V4) ? 1 : 0;
+    constexpr int VDIM  = VHALF ? (HEAD_DIM / 2) : HEAD_DIM;
+    constexpr int VCH   = GPREV ? VREGS : (VREGS < 2 ? VREGS : 2);
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = D::GROW;
 
@@ -185,7 +188,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int VSK  = (V4 && TILE == 16 && CTG && NWARPS >= 2) ? 1 : 0;
     constexpr int VSKN = HEAD_DIM / 8 - 1;
     constexpr int VSKX = VSK ? 16 * (VSKN & 3) + 8 * ((VSKN >> 2) & 1) + 128 * (VSKN >> 2) : 0;
-    __shared__ uint16_t sV16[V8 ? 1 : HEAD_DIM * VSTR + VSKX];
+    __shared__ uint16_t sV16[V8 ? 1 : VDIM * VSTR + VSKX];
     /* A code-tile row is 16 keys + 8 padding = 24 bytes (six dwords): the sixteen lanes of a
      * fragment read hit distinct banks, and a lane's eight codes are one aligned 8-byte load. */
     constexpr int VSTR8 = TILE + 8;
@@ -312,7 +315,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0,0,0,0,0,0,0,0};
 
     const int vg = lane >> 3, vj = lane & 7;
-    uint4 vreg[VREGS];
+    r4d_u32x4 vreg[VCH];
 
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as the prefill kernel stages them
     // (r4d_attn_prefill_h256_gqa6.hip: a key pair's 8 dims a thread, two code words and the pair's
@@ -430,56 +433,124 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     };
 
     auto fetchV = [&](int k0, const int* blks) {
-        #pragma unroll
-        for (int r = 0; r < VREGS; ++r) {
-            const int idx = warp + r * NWARPS;
-            if (NTR % NWARPS == 0 || idx < NTR) {
-                constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
-                const int kg = idx / DG, dg = idx - kg * DG;
-                int kk = min(k0 + kg * 8 + vj, ctx - 1);
-                if (WIN && kk < wlo0) kk = wlo0;
-                const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                const size_t o = (size_t)blk * a.kv_block_stride
-                               + (size_t)kvc * a.kv_head_stride
-                               + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
-                const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
-                                    : (const void*)((const uint8_t*)a.kv + o);
-                vreg[r] = __builtin_bit_cast(uint4, load_tr_b128(p));
+        if constexpr (GPREV) {
+            #pragma unroll
+            for (int r = 0; r < VCH; ++r) {
+                const int idx = warp + r * NWARPS;
+                if (NTR % NWARPS == 0 || idx < NTR) {
+                    constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
+                    const int kg = idx / DG, dg = idx - kg * DG;
+                    int kk = min(k0 + kg * 8 + vj, ctx - 1);
+                    if (WIN && kk < wlo0) kk = wlo0;
+                    const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
+                    const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                    const size_t o = (size_t)blk * a.kv_block_stride
+                                   + (size_t)kvc * a.kv_head_stride
+                                   + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                    const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
+                                        : (const void*)((const uint8_t*)a.kv + o);
+                    vreg[r] = __builtin_bit_cast(r4d_u32x4, load_tr_b128(p));
+                }
             }
         }
     };
 
+    auto storeV_item = [&](int idx, const r4d_u32x4& v) {
+        constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
+        const int kg = idx / DG, dg = idx - kg * DG;
+        const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
+        if (KVP) {
+            uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
+            *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
+            *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
+        } else if (V8) {
+            const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
+            const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
+            *(uint2*)&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8] = make_uint2(lo0, lo1);
+            *(uint2*)&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8] = make_uint2(hi0, hi1);
+        } else {
+            const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
+            const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
+            uint32_t wl[4], wh[4];
+            fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
+            fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
+            uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
+            uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
+            *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
+            *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
+            *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
+            *(uint2*)(a1 + 4) = make_uint2(wh[2], wh[3]);
+        }
+    };
+
     auto storeV = [&]() {
-        #pragma unroll
-        for (int r = 0; r < VREGS; ++r) {
-            const int idx = warp + r * NWARPS;
-            if (NTR % NWARPS == 0 || idx < NTR) {
-                constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
-                const int kg = idx / DG, dg = idx - kg * DG;
-                const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                const uint4 v = vreg[r];
-                if (KVP) {
-                    uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
-                    *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
-                    *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(v.z), D::from_bf16w(v.w));
-                } else if (V8) {
-                    const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
-                    const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
-                    *(uint2*)&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8] = make_uint2(lo0, lo1);
-                    *(uint2*)&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8] = make_uint2(hi0, hi1);
-                } else {
-                    const uint32_t lo0 = byte_gather(v.x, v.y, 0), lo1 = byte_gather(v.z, v.w, 0);
-                    const uint32_t hi0 = byte_gather(v.x, v.y, 1), hi1 = byte_gather(v.z, v.w, 1);
-                    uint32_t wl[4], wh[4];
-                    fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
-                    fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
-                    uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
-                    uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
-                    *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
-                    *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
-                    *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
-                    *(uint2*)(a1 + 4) = make_uint2(wh[2], wh[3]);
+        if constexpr (GPREV) {
+            #pragma unroll
+            for (int r = 0; r < VCH; ++r) {
+                const int idx = warp + r * NWARPS;
+                if (NTR % NWARPS == 0 || idx < NTR) storeV_item(idx, vreg[r]);
+            }
+        }
+    };
+
+    auto stageV_chunk = [&](int k0, const int* blks, int half) {
+        if constexpr (VHALF) {
+            constexpr int H_DG = (HEAD_DIM / 32) / 2;
+            const int dg_base = half * H_DG;
+            #pragma unroll 1
+            for (int dl = 0; dl < H_DG; ++dl) {
+                r4d_u32x4 vt[2];
+                #pragma unroll
+                for (int kg = 0; kg < 2; ++kg) {
+                    int kk = min(k0 + kg * 8 + vj, ctx - 1);
+                    if (WIN && kk < wlo0) kk = wlo0;
+                    const int d0 = (dg_base + dl) * 32 + vg * 8;
+                    const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                    const size_t o = (size_t)blk * a.kv_block_stride
+                                   + (size_t)kvc * a.kv_head_stride
+                                   + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                    vt[kg] = __builtin_bit_cast(r4d_u32x4, load_tr_b128((const uint16_t*)a.kv + o));
+                }
+                sched_barrier();
+                #pragma unroll
+                for (int kg = 0; kg < 2; ++kg) {
+                    uint16_t* dst = &sV16[(dl * 32 + vg * 8 + vj) * VSTR + kg * 8];
+                    *(uint2*)(dst)     = make_uint2(D::from_bf16w(vt[kg].x), D::from_bf16w(vt[kg].y));
+                    *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(vt[kg].z), D::from_bf16w(vt[kg].w));
+                }
+            }
+        } else {
+            constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
+            #pragma unroll 1
+            for (int rb = 0; rb < VREGS; rb += VCH) {
+                r4d_u32x4 vt[VCH];
+                #pragma unroll
+                for (int q = 0; q < VCH; ++q) {
+                    const int r = rb + q;
+                    if (r < VREGS) {
+                        const int idx = warp + r * NWARPS;
+                        if (NTR % NWARPS == 0 || idx < NTR) {
+                            const int kg = idx / DG, dg = idx - kg * DG;
+                            int kk = min(k0 + kg * 8 + vj, ctx - 1);
+                            if (WIN && kk < wlo0) kk = wlo0;
+                            const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
+                            const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                            const size_t o = (size_t)blk * a.kv_block_stride
+                                           + (size_t)kvc * a.kv_head_stride
+                                           + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                            const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
+                                                : (const void*)((const uint8_t*)a.kv + o);
+                            vt[q] = __builtin_bit_cast(r4d_u32x4, load_tr_b128(p));
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int q = 0; q < VCH; ++q) {
+                    const int r = rb + q;
+                    if (r < VREGS) {
+                        const int idx = warp + r * NWARPS;
+                        if (NTR % NWARPS == 0 || idx < NTR) storeV_item(idx, vt[q]);
+                    }
                 }
             }
         }
@@ -534,7 +605,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             }
         }
         if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else { if (!GPREV) fetchV(k0, blk); storeV(); }
+        else if constexpr (GPREV) { storeV(); }
+        else { stageV_chunk(k0, blk, 0); }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
 
@@ -552,7 +624,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             // i8 and i4r: the key's one K scale, read once an m-tile.
             const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
             // A fragment's raw K: 8 elements of 1 byte (fp8) or 2 (bf16).
-            typedef typename std::conditional<KVP != 0, uint4, uint2>::type kraw_t;
+            typedef typename std::conditional<KVP != 0, r4d_u32x4, uint2>::type kraw_t;
             kraw_t kraw[KRAW ? NKS : 1];
             if constexpr (KRAW) {
                 #pragma unroll
@@ -578,7 +650,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                         const uint16_t* kp = (const uint16_t*)grow + 16 * t;
                         uint2 l0, h0;
                         if constexpr (KRAW && KVP != 0) {
-                            const uint4 u = kraw[t];
+                            const r4d_u32x4 u = kraw[t];
                             l0 = make_uint2(u.x, u.y);
                             h0 = make_uint2(u.z, u.w);
                         } else {
@@ -690,6 +762,48 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 // plus 32 (G & 1) + 8 ((G >> 1) & 1) + 128 (G >> 1), a compile-time offset below.
                 const uint16_t* vbase = &sV16[c * VSTR + mt * 16] + (CTG ? 8 * h : 0)
                                       + (VSK ? 16 * (c >> 3) : 0);
+                if constexpr (VHALF) {
+                    constexpr int HNKS = NKS / 2;
+                    #pragma unroll
+                    for (int g = 0; g < HNKS; g += PF) {
+                        frag16 vb[PF];
+                        #pragma unroll
+                        for (int j = 0; j < PF; ++j) {
+                            const uint16_t* vp = vbase + (g + j) * 16 * VSTR;
+                            if (CTG) {
+                                const uint4 u = *(const uint4*)vp;
+                                vb[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
+                            } else {
+                                vb[j] = D::mk(*(const uint2*)(vp + 4 * h),
+                                              *(const uint2*)(vp + 8 + 4 * h));
+                            }
+                        }
+                        if (SGB) sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < PF; ++j) acc[g + j] = D::wmma(vb[j], p16, acc[g + j]);
+                    }
+                    if (LDSB) lds_barrier(); else __syncthreads();
+                    stageV_chunk(k0, blk, 1);
+                    if (LDSB) lds_barrier(); else __syncthreads();
+                    #pragma unroll
+                    for (int g = HNKS; g < NKS; g += PF) {
+                        frag16 vb[PF];
+                        #pragma unroll
+                        for (int j = 0; j < PF; ++j) {
+                            const uint16_t* vp = vbase + (g + j - HNKS) * 16 * VSTR;
+                            if (CTG) {
+                                const uint4 u = *(const uint4*)vp;
+                                vb[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
+                            } else {
+                                vb[j] = D::mk(*(const uint2*)(vp + 4 * h),
+                                              *(const uint2*)(vp + 8 + 4 * h));
+                            }
+                        }
+                        if (SGB) sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < PF; ++j) acc[g + j] = D::wmma(vb[j], p16, acc[g + j]);
+                    }
+                } else {
                 #pragma unroll
                 for (int g = 0; g < NKS; g += PF) {
                     frag16 vb[PF];
@@ -714,6 +828,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     if (SGB) sched_barrier();
                     #pragma unroll
                     for (int j = 0; j < PF; ++j) acc[g + j] = D::wmma(vb[j], p16, acc[g + j]);
+                }
                 }
             }
         }
@@ -792,14 +907,14 @@ __device__ __forceinline__ float r4d_gq_clamp(float v) { return fminf(fmaxf(v, -
 // The plain decode kernel, and the chained one (r4dchain*, r4d_chain.h) over the same body.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
          int WIN = 0>
-__global__ __launch_bounds__(NWARPS * 32)
+__global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4d_attn_decode_kernel(const R4DArgs a, int splits)
 {
     r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, splits);
 }
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
          int WIN = 0>
-__global__ __launch_bounds__(NWARPS * 32)
+__global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4dchain_attn_decode(const R4DArgs a, int splits)
 {
     r4d_chain_wait_vec();

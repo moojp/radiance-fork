@@ -1056,9 +1056,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
           const int tok = bos + t;
           float rv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
           if (tid < 64) {
-            const unsigned short* src = o + ((size_t)tok * H + hp + pw) * RU_V + 4 * pl;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) rv[j] = bf2f(src[j]);
+            const uint2 u = *(const uint2*)(o + ((size_t)tok * H + hp + pw) * RU_V + 4 * pl);
+            rv[0] = bf2f((unsigned short)(u.x & 0xFFFFu));
+            rv[1] = bf2f((unsigned short)(u.x >> 16));
+            rv[2] = bf2f((unsigned short)(u.y & 0xFFFFu));
+            rv[3] = bf2f((unsigned short)(u.y >> 16));
             r4d_fwht_wave<128>(rv, pl);
             float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
             m = r4d_wave_max(m);
@@ -1111,7 +1113,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 // its last write.
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG, int SDT, int CV, class CH,
           int TREE = 0>
-__global__ __launch_bounds__(RU_V / VS * 2)
+__global__ __launch_bounds__(RU_V / VS * 2) __attribute__((amdgpu_waves_per_eu(1, 6)))
 void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
 {
   if (CH::on) r4d_chain_wait();

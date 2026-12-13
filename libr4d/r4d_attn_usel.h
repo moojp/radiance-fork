@@ -334,7 +334,7 @@ __device__ __forceinline__ uint32_t r4d_usel_pick(uint4 v, int i) {
  * zeros for them; the other instance serves the tiles without and reads no entry's count. Both
  * are launched over every tile, and a tile is one's or the other's. */
 template <int NWARPS, int GQA, int NS, int HID>
-__global__ __launch_bounds__(NWARPS * 32)
+__global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, 6)))
 void r4d_attn_usel_kernel(const R4DArgs a, const R4DUsel u) {
     constexpr int HEAD_DIM = 256, BS = 4, PF = 2, TILE = 16;
     typedef DT16<1> D;
@@ -649,7 +649,7 @@ void r4d_attn_usel_kernel(const R4DArgs a, const R4DUsel u) {
 /* The decode kernel for the tiles the builder flagged: launch row `blockIdx.z` runs exactly as the
  * decode launch would run it, the others return. */
 template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT>
-__global__ __launch_bounds__(NWARPS * 32)
+__global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4d_attn_decode_usel_fb_kernel(const R4DArgs a, int splits, const int* fb, int group) {
     if (!fb[(int)blockIdx.z / group]) return;
     r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, 0>(a, splits);

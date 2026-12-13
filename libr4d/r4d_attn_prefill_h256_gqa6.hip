@@ -148,7 +148,7 @@ __device__ __forceinline__ void r4d_prefill_store_partial(const R4DArgs& a, int 
 // decode kernel. Keys below the window are masked, and the KV walk starts at the tile holding the
 // workgroup's earliest window token. window <= 0 (or WIN off) is full attention.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
-__global__ __launch_bounds__(NWARPS * 32)
+__global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4d_attn_prefill_kernel(const R4DArgs a)
 {
     constexpr int F16   = (OPT & O_F16)   ? 1 : 0;
@@ -158,7 +158,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int PF    = 1 << ((OPT >> 10) & 3);
     constexpr int SGB   = (OPT & O_SGB) ? 1 : 0;
     constexpr int DOT2  = ((OPT & O_DOT2) && (OPT & O_F16) && !(OPT & O_PV8)) ? 1 : 0;
-    constexpr int BTS   = (OPT & O_BTS)   ? 1 : 0;
+    constexpr int BTS   = ((OPT & O_BTS) && (!KVP || TILE / BS <= 4)) ? 1 : 0;
     constexpr int V4    = ((OPT & O_V4) && !KVP) ? 1 : 0;
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
@@ -176,7 +176,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
-    constexpr int GPREV = ((OPT & O_GPREV) && !V4) ? 1 : 0;
+    constexpr int GPREV = ((OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
@@ -335,7 +335,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     // ---- staging, split into a global fetch (registers) and an LDS store ------------------------
     // The split lets GPREV move the fetch out from between the barriers.
     const int vg = lane >> 3, vj = lane & 7;
-    uint4 kreg[KREGS], vreg[VREGS];
+    r4d_u32x4 kreg[KVP ? 1 : KREGS], vreg[GPREV ? VREGS : 1];
     // i8: the K scale of the key a pass stages.
     uint32_t ksc8[(I8 || I4R) ? KPASS : 1];
 
@@ -469,11 +469,14 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 // only so the load target stays on a valid page.
                 if (blk_c < 0) {
                     if (KVP) {
+                        uint16_t* kd = &sK[key * KSTR + ch * KEL];
                         #pragma unroll
-                        for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
-                            kreg[p * (KEL / 8) + q] = make_uint4(0u, 0u, 0u, 0u);
+                        for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q) {
+                            *(uint2*)(kd + 8 * q)     = make_uint2(0u, 0u);
+                            *(uint2*)(kd + 8 * q + 4) = make_uint2(0u, 0u);
+                        }
                     } else {
-                        kreg[p] = make_uint4(0u, 0u, 0u, 0u);
+                        kreg[p] = (r4d_u32x4){0u, 0u, 0u, 0u};
                         if constexpr (I8) ksc8[p] = 0;
                     }
                     continue;
@@ -482,9 +485,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                                + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                 if (KVP) {
                     const uint16_t* g = (const uint16_t*)a.kv + o + ch * KEL;
+                    uint16_t* kd = &sK[key * KSTR + ch * KEL];
                     #pragma unroll
-                    for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
-                        kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
+                    for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q) {
+                        const r4d_u32x4 r = *(const r4d_u32x4*)(g + 8 * q);
+                        *(uint2*)(kd + 8 * q)     = make_uint2(D::from_bf16w(r.x), D::from_bf16w(r.y));
+                        *(uint2*)(kd + 8 * q + 4) = make_uint2(D::from_bf16w(r.z), D::from_bf16w(r.w));
+                    }
                 } else if (I4R) {
                     // i4r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4) and the
                     // key's scale; i6r: and the chunk's high-pair word (the wide fetch only).
@@ -492,10 +499,10 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     if constexpr (KWIDE) {
                         const uint2 r = *(const uint2*)(rp + ch * 8);
-                        kreg[p] = make_uint4(r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
-                                             0);
+                        kreg[p] = (r4d_u32x4){r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
+                                              0u};
                     } else {
-                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
+                        kreg[p] = (r4d_u32x4){*(const uint32_t*)(rp + ch * 4), 0u, 0u, 0u};
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
                 } else if (I8) {
@@ -503,23 +510,23 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     // key's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     if constexpr (KWIDE) {
-                        kreg[p] = *(const uint4*)(rp + ch * 16);
+                        kreg[p] = *(const r4d_u32x4*)(rp + ch * 16);
                     } else {
                         const uint2 r = *(const uint2*)(rp + ch * 8);
-                        kreg[p] = make_uint4(r.x, r.y, 0, 0);
+                        kreg[p] = (r4d_u32x4){r.x, r.y, 0u, 0u};
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
                 } else if (K6) {
                     // k6_v4: the chunk's sixteen low nibbles, its high-bit word, its group's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     const uint2 lo = *(const uint2*)(rp + ch * 8);
-                    kreg[p] = make_uint4(lo.x, lo.y, *(const uint32_t*)(rp + HEAD_DIM / 2 + ch * 4),
-                                         *(const uint16_t*)(rp + KSOFF + (ch >> 1) * 2));
+                    kreg[p] = (r4d_u32x4){lo.x, lo.y, *(const uint32_t*)(rp + HEAD_DIM / 2 + ch * 4),
+                                          (uint32_t)*(const uint16_t*)(rp + KSOFF + (ch >> 1) * 2)};
                 } else if (KWIDE) {
-                    kreg[p] = *(const uint4*)((const uint8_t*)a.kv + o + ch * 16);
+                    kreg[p] = *(const r4d_u32x4*)((const uint8_t*)a.kv + o + ch * 16);
                 } else {
                     const uint2 r = *(const uint2*)((const uint8_t*)a.kv + o + ch * 8);
-                    kreg[p] = make_uint4(r.x, r.y, 0, 0);
+                    kreg[p] = (r4d_u32x4){r.x, r.y, 0u, 0u};
                 }
             }
         }
@@ -543,13 +550,39 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                                     : (const void*)((const uint8_t*)a.kv + o);
                 // The transpose load is a wave-wide exchange: every lane takes part. A missing
                 // page's key is masked below, so its lane zeroes the loaded value.
-                vreg[r] = __builtin_bit_cast(uint4, load_tr_b128(p));
-                if (blk_c < 0) vreg[r] = make_uint4(0u, 0u, 0u, 0u);
+                r4d_u32x4 vt = __builtin_bit_cast(r4d_u32x4, load_tr_b128(p));
+                if (blk_c < 0) vt = (r4d_u32x4){0u, 0u, 0u, 0u};
+                if constexpr (GPREV) {
+                    vreg[r] = vt;
+                } else if constexpr (KVP) {
+                    uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
+                    *(uint2*)(dst)     = make_uint2(D::from_bf16w(vt.x), D::from_bf16w(vt.y));
+                    *(uint2*)(dst + 4) = make_uint2(D::from_bf16w(vt.z), D::from_bf16w(vt.w));
+                } else {
+                    vreg[0] = vt;
+                    const uint32_t lo0 = byte_gather(vt.x, vt.y, 0), lo1 = byte_gather(vt.z, vt.w, 0);
+                    const uint32_t hi0 = byte_gather(vt.x, vt.y, 1), hi1 = byte_gather(vt.z, vt.w, 1);
+                    if constexpr (PV8) {
+                        *(uint2*)(&sV8[(d0 + 2 * vj)     * VSTR8 + kg * 8]) = make_uint2(lo0, lo1);
+                        *(uint2*)(&sV8[(d0 + 2 * vj + 1) * VSTR8 + kg * 8]) = make_uint2(hi0, hi1);
+                    } else {
+                        uint32_t wl[4], wh[4];
+                        fp8x8_to_16x4w<D>(make_uint2(lo0, lo1), wl);
+                        fp8x8_to_16x4w<D>(make_uint2(hi0, hi1), wh);
+                        uint16_t* a0 = &sV16[(d0 + 2 * vj)     * VSTR + kg * 8];
+                        uint16_t* a1 = &sV16[(d0 + 2 * vj + 1) * VSTR + kg * 8];
+                        *(uint2*)(a0)     = make_uint2(wl[0], wl[1]);
+                        *(uint2*)(a0 + 4) = make_uint2(wl[2], wl[3]);
+                        *(uint2*)(a1)     = make_uint2(wh[0], wh[1]);
+                        *(uint2*)(a1 + 4) = make_uint2(wh[2], wh[3]);
+                    }
+                }
             }
         }
     };
 
     auto storeK = [&]() {
+        if constexpr (KVP) return;
         #pragma unroll
         for (int p = 0; p < KPASS; ++p) {
             const int i = tid + p * NTHR;
@@ -559,7 +592,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 if (KWIDE && key >= TILE) continue;
                 if constexpr (QK8 && K6) {
                     // k6_v4: widen to f16 as below, then round each value once to e4m3
-                    const uint4 r = kreg[p];
+                    const r4d_u32x4 r = kreg[p];
                     #pragma unroll
                     for (int q = 0; q < 2; ++q) {
                         uint32_t w4[4];
@@ -569,28 +602,22 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     }
                     continue;
                 } else if constexpr (QK8) {
-                    *(uint4*)(&sK8[key * KSTR8 + ch * KEL]) = kreg[p];
+                    *(r4d_u32x4*)(&sK8[key * KSTR8 + ch * KEL]) = kreg[p];
                     continue;
                 }
                 uint16_t* kd = &sK[key * KSTR + ch * KEL];
                 #pragma unroll
                 for (int q = 0; q < KEL / 8; ++q) {
                     uint32_t w4[4];
-                    if (KVP) {
-                        const uint4 r = kreg[p * (KEL / 8) + q];
-                        w4[0] = D::from_bf16w(r.x); w4[1] = D::from_bf16w(r.y);
-                        w4[2] = D::from_bf16w(r.z); w4[3] = D::from_bf16w(r.w);
-                    } else {
-                        const uint4 r = kreg[p];
-                        if constexpr (I4R)
-                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
-                                                           ksc8[p] | (ksc8[p] << 16), w4);
-                        else if constexpr (I8)
-                            i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
-                                           ksc8[p] | (ksc8[p] << 16), w4);
-                        else if constexpr (K6) k6x8_to_f16x4w(q ? r.y : r.x, r.z, q, r.w | (r.w << 16), w4);
-                        else fp8x8_to_16x4w<D>(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y), w4);
-                    }
+                    const r4d_u32x4 r = kreg[p];
+                    if constexpr (I4R)
+                        rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
+                                                       ksc8[p] | (ksc8[p] << 16), w4);
+                    else if constexpr (I8)
+                        i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
+                                       ksc8[p] | (ksc8[p] << 16), w4);
+                    else if constexpr (K6) k6x8_to_f16x4w(q ? r.y : r.x, r.z, q, r.w | (r.w << 16), w4);
+                    else fp8x8_to_16x4w<D>(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y), w4);
                     *(uint2*)(kd + 8 * q)     = make_uint2(w4[0], w4[1]);
                     *(uint2*)(kd + 8 * q + 4) = make_uint2(w4[2], w4[3]);
                 }
@@ -599,14 +626,15 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     };
 
     auto storeV = [&]() {
+        if constexpr (!GPREV) return;
         #pragma unroll
-        for (int r = 0; r < VREGS; ++r) {
+        for (int r = 0; r < (GPREV ? VREGS : 1); ++r) {
             const int idx = warp + r * NWARPS;
             if (NTR % NWARPS == 0 || idx < NTR) {
                 constexpr int DG = HEAD_DIM / (KVP ? 32 : 64);
                 const int kg = idx / DG, dg = idx - kg * DG;
                 const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                const uint4 v = vreg[r];
+                const r4d_u32x4 v = vreg[r];
                 if (KVP) {
                     uint16_t* dst = &sV16[(d0 + vj) * VSTR + kg * 8];
                     *(uint2*)(dst)     = make_uint2(D::from_bf16w(v.x), D::from_bf16w(v.y));
