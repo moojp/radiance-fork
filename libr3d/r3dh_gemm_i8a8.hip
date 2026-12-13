@@ -776,16 +776,24 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     const long long g128 = (long long)(N / 128) * ((M + 127) / 128);
     const bool big = g128 >= 32;
     const int bt = big ? 128 : 64;
-    const dim3 grid((unsigned)(N / bt), (unsigned)((M + bt - 1) / bt));
+    // Test 64x128 only on the two IQ8R FFN projections at the large-tile cutoff.
+    bool ffn = false;
+#ifdef R3D_BUILD_TARGET
+    ffn = std::strcmp(R3D_BUILD_TARGET, "gfx1103") == 0 && sb == 256 && big &&
+          ((K == 2048 && N == 12288) || (K == 6144 && N == 2048));
+#endif
+    const int bm = ffn ? 64 : bt;
+    const dim3 grid((unsigned)(N / bt), (unsigned)((M + bm - 1) / bm));
     auto A = (const uint8_t*)a; auto As = (const float*)ascale;
     auto W = (const uint8_t*)wq; auto Ws = (const uint16_t*)ws;
     auto C = (__hip_bfloat16*)c;
     hipStream_t st = (hipStream_t)stream;
-    const bool part = M % bt != 0;
+    const bool part = M % bm != 0;
 #define IT_GO(TM, TN, P, SB) hipLaunchKernelGGL((r3dh_gemm_i8a8_tiled_kernel<TM, TN, P, SB>), \
         grid, dim3(256), 0, st, A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N)
     if (sb == 256) {
-        if (big) { if (part) IT_GO(4, 2, true, 256); else IT_GO(4, 2, false, 256); }
+        if (ffn) { if (part) IT_GO(2, 2, true, 256); else IT_GO(2, 2, false, 256); }
+        else if (big) { if (part) IT_GO(4, 2, true, 256); else IT_GO(4, 2, false, 256); }
         else     { if (part) IT_GO(2, 1, true, 256); else IT_GO(2, 1, false, 256); }
     } else {
         if (big) { if (part) IT_GO(4, 2, true, 128); else IT_GO(4, 2, false, 128); }
