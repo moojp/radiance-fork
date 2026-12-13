@@ -40,7 +40,7 @@ namespace {
 using namespace rad_gpu_iqr;
 
 constexpr int kGroups = 8;            /* weight tiles a workgroup */
-constexpr int kRows = 4;              /* sorted rows a workgroup */
+constexpr int kRows = 4;              /* sorted rows a workgroup, when runs can share a tile */
 
 struct Cls {
     /* Entry j = expert (j << cshift | q): through a device table of pointers when the operand is
@@ -150,17 +150,17 @@ __device__ __forceinline__ RowEx row_expert(const MoeP& P, long i) {
 
 /* acc[r][Q] += the lane's four columns of tile row Q against row r's four activation bytes:
  * four dot4s from the row's -126 * (x0 + x1 + x2 + x3), exact in int32. */
-template <uint32_t B, uint32_t L, uint32_t Q>
+template <uint32_t B, uint32_t L, int R, uint32_t Q>
 __device__ __forceinline__ void row_dot(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
-                                        uint32_t A, uint32_t Bc, const uint32_t (&xr)[kRows][4],
-                                        const int (&corr)[kRows], const float (&sa)[kRows],
-                                        int r0, int r1, float (&acc)[kRows][16]) {
+                                        uint32_t A, uint32_t Bc, const uint32_t (&xr)[R][4],
+                                        const int (&corr)[R], const float (&sa)[R],
+                                        int r0, int r1, float (&acc)[R][16]) {
     const uint32_t h0 = mad_hash(trellis_state<B, L, 0, Q>(own, up), A, Bc);
     const uint32_t h1 = mad_hash(trellis_state<B, L, 1, Q>(own, up), A, Bc);
     const uint32_t h2 = mad_hash(trellis_state<B, L, 2, Q>(own, up), A, Bc);
     const uint32_t h3 = mad_hash(trellis_state<B, L, 3, Q>(own, up), A, Bc);
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
+    for (int r = 0; r < R; ++r) {
         if (r < r0 || r >= r1) continue;
         const int d = dot4_acc(h3, xr[r][3],
                       dot4_acc(h2, xr[r][2], dot4_acc(h1, xr[r][1], dot4_acc(h0, xr[r][0], corr[r]))));
@@ -168,27 +168,31 @@ __device__ __forceinline__ void row_dot(const uint32_t (&own)[2 * B], const uint
     }
 }
 
-template <uint32_t B, uint32_t L, uint32_t... Q>
+template <uint32_t B, uint32_t L, int R, uint32_t... Q>
 __device__ __forceinline__ void tile_dot(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
-                                         uint32_t A, uint32_t Bc, const uint32_t (&xr)[kRows][4],
-                                         const int (&corr)[kRows], const float (&sa)[kRows],
-                                         int r0, int r1, float (&acc)[kRows][16],
+                                         uint32_t A, uint32_t Bc, const uint32_t (&xr)[R][4],
+                                         const int (&corr)[R], const float (&sa)[R],
+                                         int r0, int r1, float (&acc)[R][16],
                                          std::integer_sequence<uint32_t, Q...>) {
-    (row_dot<B, L, Q>(own, up, A, Bc, xr, corr, sa, r0, r1, acc), ...);
+    (row_dot<B, L, R, Q>(own, up, A, Bc, xr, corr, sa, r0, r1, acc), ...);
 }
 
-template <uint32_t B, uint32_t L>
+/* R sorted rows a workgroup. kRows lets a run of rows with one expert share each decoded unit;
+ * 1 is for calls whose rows are mostly one an expert (a decode step: top_k rows a token, each
+ * its own expert), where a four-row workgroup would walk four experts one after another and the
+ * grid would hold a quarter of the workgroups. Each row's sums are the same either way. */
+template <uint32_t B, uint32_t L, int R>
 __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
     const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
-    const long i0 = (long)blockIdx.x * kRows;
+    const long i0 = (long)blockIdx.x * R;
     /* The output tile this group writes: tile ot of the widest class's N columns. */
     const int ot = (int)blockIdx.y * kGroups + grp;
     const int ncol = ot * 16;
 
-    int ex[kRows];
-    long tk[kRows];
+    int ex[R];
+    long tk[R];
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
+    for (int r = 0; r < R; ++r) {
         const RowEx x = row_expert(P, i0 + r);
         ex[r] = x.e;
         tk[r] = x.tok;
@@ -197,7 +201,7 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
     /* Zero rows, and each part's columns past a narrower expert's rows. */
     if (ncol < P.N) {
 #pragma unroll
-        for (int r = 0; r < kRows; ++r) {
+        for (int r = 0; r < R; ++r) {
             if (ex[r] == -2) continue;
             uint16_t* yr = P.y + (i0 + r) * P.y_ld + ncol;
             if (ex[r] == -1) {
@@ -216,14 +220,14 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
 
     /* Each run of rows sharing an expert, in order. ex[] is read through a select so it stays
      * in registers (a runtime index would put it in scratch). */
-    for (int r0 = 0; r0 < kRows;) {
+    for (int r0 = 0; r0 < R;) {
         int e = ex[0];
 #pragma unroll
-        for (int j = 1; j < kRows; ++j) e = r0 == j ? ex[j] : e;
+        for (int j = 1; j < R; ++j) e = r0 == j ? ex[j] : e;
         /* r1: the first row past r0 whose expert differs */
-        int r1 = kRows;
+        int r1 = R;
 #pragma unroll
-        for (int j = kRows - 1; j > 0; --j)
+        for (int j = R - 1; j > 0; --j)
             if (j > r0 && ex[j] != e) r1 = j;
         if (e < 0) { r0 = r1; continue; }
 
@@ -247,9 +251,9 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
         const float* rs = (const float*)S;
         const float* cf = (const float*)(S + cf_off(f, C.n, C.k));
 
-        float acc[kRows][16];
+        float acc[R][16];
 #pragma unroll
-        for (int r = 0; r < kRows; ++r)
+        for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int q = 0; q < 16; ++q) acc[r][q] = 0.0f;
 
@@ -262,13 +266,13 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
 
             /* Each row's four activation bytes of this block and its scale times the block's
              * factor. */
-            uint32_t xr[kRows][4];   /* each activation byte replicated into a word */
-            int corr[kRows];         /* -126 * the four bytes' sum */
-            float sa[kRows];
+            uint32_t xr[R][4];   /* each activation byte replicated into a word */
+            int corr[R];         /* -126 * the four bytes' sum */
+            float sa[R];
             const float f_kb = cf[kb];
             const int kk = kb * 128 + lane * 4;
 #pragma unroll
-            for (int r = 0; r < kRows; ++r) {
+            for (int r = 0; r < R; ++r) {
                 xr[r][0] = xr[r][1] = xr[r][2] = xr[r][3] = 0u;
                 corr[r] = 0;
                 sa[r] = 0.0f;
@@ -283,12 +287,12 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
                                   (int)(int8_t)((aw >> 16) & 0xFFu) + (int)(int8_t)(aw >> 24));
                 sa[r] = __fmul_rn(P.as[t * P.as_ld + (kk >> P.a_shift)], f_kb);
             }
-            tile_dot<B, L>(own, up, A, Bc, xr, corr, sa, r0, r1, acc,
+            tile_dot<B, L, R>(own, up, A, Bc, xr, corr, sa, r0, r1, acc,
                            std::make_integer_sequence<uint32_t, 16>{});
         }
 
 #pragma unroll
-        for (int r = 0; r < kRows; ++r) {
+        for (int r = 0; r < R; ++r) {
             if (r < r0 || r >= r1) continue;
             uint16_t* yr = P.y + (i0 + r) * P.y_ld + ncol;
 #pragma unroll
@@ -420,14 +424,19 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     P.a_shift = a_group == 256 ? 8 : 7;
     P.run_tiles = (int)(run / 16);
 
+    /* Fewer sorted rows than experts: most rows are the only one of their expert, so a row a
+     * workgroup (four times the workgroups, no expert walked serially). */
+    const int rows = T < n_expert ? 1 : kRows;
     const long long tiles = N / 16;
-    const dim3 grid((unsigned)((T + kRows - 1) / kRows), (unsigned)((tiles + kGroups - 1) / kGroups));
+    const dim3 grid((unsigned)((T + rows - 1) / rows), (unsigned)((tiles + kGroups - 1) / kGroups));
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
     const dim3 block(kGroups * 32);
     hipStream_t st = (hipStream_t)stream;
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
-    else if (fm.bits == b_ && fm.L == l_)                                                         \
-        GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_>), grid, block, st, P);
+    else if (fm.bits == b_ && fm.L == l_) {                                                       \
+        if (rows == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);     \
+        else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, kRows>), grid, block, st, P);           \
+    }
     if (false) {}
     GEN_MOEIQR_CASE(2, 16) GEN_MOEIQR_CASE(3, 16) GEN_MOEIQR_CASE(4, 16)
     GEN_MOEIQR_CASE(5, 16) GEN_MOEIQR_CASE(6, 16) GEN_MOEIQR_CASE(7, 16)
