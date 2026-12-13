@@ -18,10 +18,12 @@
  *         stream's sum of squares is accumulated in double (as the reference does), N goes to
  *         scratch rounded to bf16, and the inject gates are reduced from N in the same block.
  *   down  d = N . W_down^T: a 32-lane group a lowrank output, lanes along K four values at a time
- *         (one E4M3 scale group a 128-wide step), four rows a workgroup sharing each weight load.
- *   mix   one thread a channel, a workgroup a 128-channel group of up to four rows: the up
+ *         (one E4M3 scale group a 128-wide step), sixteen rows a workgroup sharing each weight
+ *         load (each row's sum in the same order as with four).
+ *   mix   one thread a channel, a workgroup a 128-channel group of up to sixteen rows: the up
  *         product, the gated mean, and both twins, which close inside the block because a group
- *         is the block's own 128 channels.
+ *         is the block's own 128 channels. Each W_up value a thread decodes serves sixteen rows;
+ *         d sits in LDS as the bf16 it already is (8 KiB at lowrank <= 256).
  *
  * Those shapes are a decode step's worst case: at M = 1 the norm is one workgroup, the down
  * product lowrank / 8 and the mix n / 128 (1, 32 and 16 at Qwen4-Exp's n = 2048, lowrank 256),
@@ -61,6 +63,7 @@ constexpr int kDownThr = 256;     /* eight 32-lane groups: eight lowrank outputs
 constexpr int kDownRows = 4;      /* rows a block shares each weight load across */
 constexpr int kMixThr = 128;      /* one channel a thread: one 128-group a block */
 constexpr int kMixRows = 4;
+constexpr int kPrefillRows = 16;  /* past kSmallM: rows down and mix share each weight load across */
 constexpr int kMaxLowrank = 512;
 constexpr long kSmallM = 32;      /* rows up to which a read takes the decode-shaped launches */
 constexpr int kSplitThr = 256;    /* down and gate: eight 32-lane groups */
@@ -200,20 +203,20 @@ __device__ __forceinline__ void mix4(const void* base, long rb, long r, long K, 
     }
 }
 
-template <bool E4M3>
+template <bool E4M3, int R>
 __global__ __launch_bounds__(kDownThr) void hc_down_kernel(ReadP P) {
     const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
     const long j = (long)blockIdx.x * (kDownThr / 32) + grp;
-    const long m0 = (long)blockIdx.y * kDownRows;
+    const long m0 = (long)blockIdx.y * R;
     if (j >= P.lr) return;
-    float acc[kDownRows];
+    float acc[R];
 #pragma unroll
-    for (int r = 0; r < kDownRows; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
     for (long k = lane * 4; k < P.hn; k += 128) {
         float w[4];
         mix4<E4M3>(P.down, P.down_rb, j, P.hn, k, (int)rad_gpu_hc8::kDownGroup, w);
 #pragma unroll
-        for (int r = 0; r < kDownRows; ++r) {
+        for (int r = 0; r < R; ++r) {
             if (m0 + r >= P.M) break;
             const uint2 nv = *(const uint2*)(P.N + (m0 + r) * P.hn + k);
             const float nn[4] = { bf16w_lo(nv.x), bf16w_hi(nv.x), bf16w_lo(nv.y), bf16w_hi(nv.y) };
@@ -222,7 +225,7 @@ __global__ __launch_bounds__(kDownThr) void hc_down_kernel(ReadP P) {
         }
     }
 #pragma unroll
-    for (int r = 0; r < kDownRows; ++r) {
+    for (int r = 0; r < R; ++r) {
         const float v = gen_wave_sum32(acc[r]);
         if (lane == 0 && m0 + r < P.M) {
             const float a = __fdiv_rn(v, (float)P.hc);
@@ -254,53 +257,61 @@ __device__ __forceinline__ void hc_q8_group(const float* v, int t, float* red, v
 }
 
 /* PRE: the gates were computed by hc_gate_kernel (up to kSmallM rows); the mean reads them. */
-template <bool E4M3, bool PRE>
+/* R rows a workgroup, lowrank up to LRM. d is held in LDS as bf16: down stores it already
+ * rounded to bf16 (hc_bfr), so the halfword is exact, and R = 16 rows at LRM = 256 take 8 KiB. */
+template <bool E4M3, bool PRE, int R, int LRM>
 __global__ __launch_bounds__(kMixThr) void hc_mix_kernel(ReadP P) {
-    __shared__ float dl[kMixRows][kMaxLowrank];
+    __shared__ uint16_t dl[PRE ? 1 : R][PRE ? 1 : LRM];
     __shared__ float xv[kMixThr];
     __shared__ float red[kMixThr];
     const int t = threadIdx.x;
     const long g = blockIdx.x, i = g * kMixThr + t;
-    const long m0 = (long)blockIdx.y * kMixRows;
-    const int rows = (int)((P.M - m0) < kMixRows ? (P.M - m0) : kMixRows);
+    const long m0 = (long)blockIdx.y * R;
+    const int rows = (int)((P.M - m0) < R ? (P.M - m0) : R);
     if constexpr (!PRE) {
         for (int r = 0; r < rows; ++r)
-            for (int j = t; j < P.lr; j += kMixThr) dl[r][j] = P.d[(m0 + r) * P.lr + j];
+            for (int j = t; j < P.lr; j += kMixThr) dl[r][j] = gen_f2bf(P.d[(m0 + r) * P.lr + j]);
         __syncthreads();
     }
 
-    float acc[kMixRows];
+    float acc[R];
 #pragma unroll
-    for (int r = 0; r < kMixRows; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
     for (int c = 0; c < P.hc; ++c) {
         const long row = (long)c * P.n + i;
         if constexpr (PRE) {
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r) {
+            for (int r = 0; r < R; ++r) {
                 if (r >= rows) break;
                 const float nv = gen_bf2f(P.N[(m0 + r) * P.hn + row]);
                 acc[r] = __fadd_rn(acc[r], __fmul_rn(gen_bf2f(P.G[(m0 + r) * P.hn + row]), nv));
             }
             continue;
         }
-        float gv[kMixRows];
+        float gv[R];
 #pragma unroll
-        for (int r = 0; r < kMixRows; ++r) gv[r] = 0.0f;
+        for (int r = 0; r < R; ++r) gv[r] = 0.0f;
         for (int j = 0; j < P.lr; j += 4) {
             float w[4];
             mix4<E4M3>(P.up, P.up_rb, row, P.lr, j, P.up_g, w);
+            /* A guard, not a break: an early exit stops the sixteen-row loop unrolling. */
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r) {
-                if (r >= rows) break;
+            for (int r = 0; r < R; ++r) {
+                if (r < rows) {
+                    const uint2 dv = *(const uint2*)&dl[r][j];
+                    const float dd[4] = { bf16w_lo(dv.x), bf16w_hi(dv.x), bf16w_lo(dv.y),
+                                          bf16w_hi(dv.y) };
 #pragma unroll
-                for (int u = 0; u < 4; ++u) gv[r] = __fadd_rn(gv[r], __fmul_rn(dl[r][j + u], w[u]));
+                    for (int u = 0; u < 4; ++u) gv[r] = __fadd_rn(gv[r], __fmul_rn(dd[u], w[u]));
+                }
             }
         }
 #pragma unroll
-        for (int r = 0; r < kMixRows; ++r) {
-            if (r >= rows) break;
-            const float nv = gen_bf2f(P.N[(m0 + r) * P.hn + row]);
-            acc[r] = __fadd_rn(acc[r], __fmul_rn(hc_bfr(hc_sigmoid(gv[r])), nv));
+        for (int r = 0; r < R; ++r) {
+            if (r < rows) {
+                const float nv = gen_bf2f(P.N[(m0 + r) * P.hn + row]);
+                acc[r] = __fadd_rn(acc[r], __fmul_rn(hc_bfr(hc_sigmoid(gv[r])), nv));
+            }
         }
     }
 
@@ -611,17 +622,31 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
             GEN_KLAUNCH(GEN_KNAME(hc_down_split_kernel<false>), gd, dim3(kSplitThr), st, P);
             GEN_KLAUNCH(GEN_KNAME(hc_gate_kernel<false>), gg, dim3(kSplitThr), st, P);
         }
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, true>), gm, dim3(kMixThr), st, P);
+        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, true, kMixRows, kMaxLowrank>), gm, dim3(kMixThr), st, P);
         return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
     }
+    /* Past kSmallM rows: kPrefillRows rows share each mixing-matrix load in down and mix. */
+    const unsigned rb_pf = (unsigned)((M + kPrefillRows - 1) / kPrefillRows);
     GEN_KLAUNCH(GEN_KNAME(hc_norm_kernel), dim3((unsigned)M), dim3(kNormThr), st, P);
-    const dim3 gd((unsigned)((lr + 7) / 8), rb_down);
+    const dim3 gd((unsigned)((lr + 7) / 8), rb_pf);
+    const dim3 gp((unsigned)(n / kMixThr), rb_pf);
+    const bool narrow = lr <= kMaxLowrank / 2;
     if (e4m3) {
-        GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true>), gd, dim3(kDownThr), st, P);
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true, false>), gm, dim3(kMixThr), st, P);
+        GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true, kPrefillRows>), gd, dim3(kDownThr), st, P);
+        if (narrow)
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true, false, kPrefillRows, kMaxLowrank / 2>), gp,
+                        dim3(kMixThr), st, P);
+        else
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<true, false, kPrefillRows, kMaxLowrank>), gp,
+                        dim3(kMixThr), st, P);
     } else {
-        GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<false>), gd, dim3(kDownThr), st, P);
-        GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false>), gm, dim3(kMixThr), st, P);
+        GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<false, kPrefillRows>), gd, dim3(kDownThr), st, P);
+        if (narrow)
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false, kPrefillRows, kMaxLowrank / 2>), gp,
+                        dim3(kMixThr), st, P);
+        else
+            GEN_KLAUNCH(GEN_KNAME(hc_mix_kernel<false, false, kPrefillRows, kMaxLowrank>), gp,
+                        dim3(kMixThr), st, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
 }
