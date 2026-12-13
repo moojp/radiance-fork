@@ -2261,6 +2261,7 @@ extern "C" int rad_kernel_chain(int i) {
         "situ_mul_bf16",
         "attn_res_mix_bf16",
         "ple_conv_bf16",
+        "ple_conv_bias_bf16",
         "sconv_res_bf16",
         "sconv_res_add_bf16",
         "l2_clip_bf16",
