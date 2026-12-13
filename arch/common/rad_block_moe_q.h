@@ -2788,10 +2788,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
                     brows(w.eoff, ne + 1));
-    if (po) (void)rad_pool_exchange(c_, w.egu, c.n_ff_exp);
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+    /* Behind the shared arm's first stage, which touches neither egu nor the pinned area: the
+     * exchange is a dispatch no op owns, so it and the one behind it are ordered (haz_mark), and
+     * in front it would hold the arm until gate_up ends instead of beside it. */
+    if (po) (void)rad_pool_exchange(c_, w.egu, c.n_ff_exp);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!use_gu_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
