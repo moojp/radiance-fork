@@ -385,20 +385,22 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
     const RadOperand cu    = praw(batch->enc_cu, RAD_I32, S + 1);
     RAD_ISSUE_N(c, op_c0, Pn, frames, RAD_W(s_c0_w), cu, valid, brows(b_s0, (Pn / 2) * w0),
                 RAD_W(s_c0_b));
-    RAD_ISSUE_N(c, op_silu0, (Pn / 2) * w0, brows(b_s0, (Pn / 2) * w0));
+    RAD_ISSUE_N(c, op_silu0, (Pn / 2) * w0, brows(b_s0, (Pn / 2) * w0),
+                brows(b_s0, (Pn / 2) * w0));
     RAD_ISSUE_N(c, op_c1, Pn / 2, brows(b_s0, (Pn / 2) * w0), RAD_W(s_c1_w), cu, valid,
                 brows(b_s1, (Pn / 4) * w1), RAD_W(s_c1_b));
     RAD_ISSUE_N(c, op_p1, (Pn / 4) * w1, brows(b_s1, (Pn / 4) * w1), RAD_W(s_p1_w),
                 RAD_W(s_p1_b), RAD_NONE, brows(b_s2, (Pn / 4) * w1));
-    RAD_ISSUE_N(c, op_silu1, (Pn / 4) * w1, brows(b_s2, (Pn / 4) * w1));
+    RAD_ISSUE_N(c, op_silu1, (Pn / 4) * w1, brows(b_s2, (Pn / 4) * w1),
+                brows(b_s2, (Pn / 4) * w1));
     RAD_ISSUE_N(c, op_c2, Pn / 4, brows(b_s2, (Pn / 4) * w1), RAD_W(s_c2_w), cu, valid,
                 brows(b_s3, Rn * wq), RAD_W(s_c2_b));
     RAD_ISSUE_N(c, op_p2, Rn * wq, brows(b_s3, Rn * wq), RAD_W(s_p2_w), RAD_W(s_p2_b),
                 RAD_NONE, brows(b_s3, Rn * wq));
-    RAD_ISSUE_N(c, op_silu2, Rn * wq, brows(b_s3, Rn * wq));
+    RAD_ISSUE_N(c, op_silu2, Rn * wq, brows(b_s3, Rn * wq), brows(b_s3, Rn * wq));
     RAD_ISSUE_N(c, op_out, Rn, brows(b_s3, Rn * wq), RAD_W(s_out_w), RAD_W(s_out_b), RAD_NONE,
                 brows(b_x, Rn));
-    RAD_ISSUE_N(c, op_pos, Rn, RAD_B(b_pos));
+    RAD_ISSUE_N(c, op_pos, Rn, brows(b_pos, Rn));
 
     for (const Layer& y : L) {
         RAD_ISSUE_N(c, y.ln_ffn1, Rn, brows(b_x, Rn), RAD_W(y.n_ffn1), brows(b_h, Rn));
@@ -412,7 +414,7 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
 
         RAD_ISSUE_N(c, y.ln_att, Rn, brows(b_x, Rn), RAD_W(y.n_att), brows(b_h, Rn));
         RAD_ISSUE_N(c, y.qkv, Rn, brows(b_h, Rn), RAD_W(y.att_qkv), brows(b_qkv, Rn));
-        RAD_ISSUE_N(c, y.qkr, Rn, brows(b_qkv, Rn), RAD_B(b_pos), RAD_W(y.att_qn),
+        RAD_ISSUE_N(c, y.qkr, Rn, brows(b_qkv, Rn), brows(b_pos, Rn), RAD_W(y.att_qn),
                     RAD_W(y.att_kn));
         RAD_ISSUE_N(c, y.attn, Rn, bcol(b_qkv, 0, hidden, Rn), bcol(b_qkv, hidden, hidden, Rn),
                     bcol(b_qkv, 2 * hidden, hidden, Rn), cu, brows(b_att, Rn));
@@ -426,7 +428,7 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
                     brows(b_glu, Rn));
         RAD_ISSUE_N(c, y.dwc, Rn, brows(b_glu, Rn), RAD_W(y.dw), RAD_W(y.dw_b), RAD_NONE,
                     brows(b_dw, Rn));
-        RAD_ISSUE_N(c, y.dsilu, Rn, brows(b_dw, Rn));
+        RAD_ISSUE_N(c, y.dsilu, Rn, brows(b_dw, Rn), brows(b_dw, Rn));
         RAD_ISSUE_N(c, y.c2, Rn, brows(b_dw, Rn), RAD_W(y.pw2), RAD_W(y.pw2_b),
                     brows(b_x, Rn), brows(b_x, Rn));
 
@@ -782,8 +784,7 @@ static const RadAudioFormat* audio_format(const RadModelMeta* meta) {
     if (!Encoder::present(meta)) return nullptr;
     static const RadAudioFormat f = {
         (uint32_t)sizeof(RadAudioFormat),
-        "<|startofcontext|>",
-        "<|startoftranscript|>",
+        nullptr, nullptr,
         "{audio}<|pnc|><|verbatim|>{language}",
         "{language}",
         "",
