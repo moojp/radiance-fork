@@ -33197,7 +33197,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
          * "none" (the gate multiplies as it is -- exact against the host), then "sigmoid" (the
          * ulp-tolerant arm). */
         shapes = { { 8, 256, 2, 10, nullptr, false }, { 40, 512, 4, 6, "none", false },
-                   { 200, 2048, 2, 10, "sigmoid", true } };
+                   { 32, 2048, 4, 8, "none", true }, { 200, 2048, 2, 10, "sigmoid", true } };
     }
     const std::string nm(name);
     for (const Shape& sh : shapes) {

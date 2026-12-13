@@ -1073,23 +1073,26 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
   int nb = (int)nblocks;
   if (nb < 1) nb = 1;
   /* Enough blocks that none spans more than R4D_ARG_ROWS rows: a block of w words touches at most
-   * (w - 1) / wpr + 2 rows. Both ranks compute the same count from the same M and n, as the
-   * per-block handshake requires. */
-  int wmax = (R4D_ARG_ROWS - 2) * wpr + 1;
+   * 2 + (w - 2) / wpr rows (1 for w == 1), which is <= R4D_ARG_ROWS whenever
+   * w <= (R4D_ARG_ROWS - 1) * wpr. Both ranks compute the same count from the same M and n, as
+   * the per-block handshake requires. */
+  int wmax = (R4D_ARG_ROWS - 1) * wpr;
   /* The coded form (r4d_ar_hc_write_coded_kernel) gives a block whole waves' chunks, so its LDS
-   * table bounds a block at the waves within R4D_ARG_ROWS - 2 rows. Rows too short for that to
+   * table bounds a block at the waves within R4D_ARG_ROWS - 1 rows. Rows too short for that to
    * be one wave leave the inverse table (a bound of one word asks for it below), or the plain
    * kernels. */
-  const int wmax_c = ((R4D_ARG_ROWS - 2) * wpr) & ~31;
+  const int wmax_c = ((R4D_ARG_ROWS - 1) * wpr) & ~31;
   bool cod = coded && r4d_ar_coded2_ok(n16, slot_stride16, stage);
   if (cod && wmax_c >= 32) wmax = wmax_c;
   else if (cod && inv != 0 && n16 > nb) wmax = 1;
   else cod = false;
   const int nb_min = (n16 + wmax - 1) / wmax;
   /* Use the inverse table when the LDS table would need more blocks than requested (a prefill
-   * chunk, never a decode step); both ranks decide from the same M and n. The block count stays
-   * the requested one: at a 2048-row chunk, 48, 96 and 192 blocks are no faster than 24. */
-  const bool by_inv = inv != 0 && nb_min > nb;
+   * chunk, never a chained decode step unless nb_min exceeds the flag limit); both ranks decide
+   * from the same M and n. The block count stays the requested one: at a 2048-row chunk, 48, 96
+   * and 192 blocks are no faster than 24. */
+  const int nb_lim = R4D_AR_MAX_BLOCKS < (int)nbw ? R4D_AR_MAX_BLOCKS : (int)nbw;
+  const bool by_inv = inv != 0 && nb_min > nb && (!chain || cod || M > 64 || nb_min > nb_lim);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (cod && nb > n16 / 32) nb = n16 / 32;

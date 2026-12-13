@@ -788,10 +788,12 @@ static void ar_gather_hc_write_wide_launch(
   int nb = (int)nblocks;
   if (nb < 1) nb = R4D_AR_NB_DESIGN;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
-  /* A block of w words starting anywhere touches at most (w - 1) / wpr + 2 rows. */
-  const int wmax = (R4D_ARG_ROWS - 2) * wpr + 1;
+  /* A block of w words starting anywhere touches at most 2 + (w - 2) / wpr rows (1 for w == 1),
+   * which is <= R4D_ARG_ROWS whenever w <= (R4D_ARG_ROWS - 1) * wpr. Keep chained decode steps
+   * on the single-launch LDS-table form whenever nb_min fits the flag table. */
+  const int wmax = (R4D_ARG_ROWS - 1) * wpr;
   const int nb_min = (n16 + wmax - 1) / wmax;
-  const bool by_inv = inv != 0 && nb_min > nb;
+  const bool by_inv = inv != 0 && nb_min > nb && (!chain || M > 64 || nb_min > R4D_AR_WIDE_MAX_BLOCKS);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS)
