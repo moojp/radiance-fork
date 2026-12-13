@@ -234,7 +234,8 @@ target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}"
 target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
 
 # Restrict the experiment to dedicated gfx1103 builds.
-option(R3D_EXPERIMENT_H128_WMMA "Try single-sequence H128 GQA8 WMMA prefill" ON)
+# No output-quality assessment yet; keep this optimization opt-in.
+option(R3D_EXPERIMENT_H128_WMMA "Try single-sequence H128 GQA8 WMMA prefill" OFF)
 if(R3D_EXPERIMENT_H128_WMMA AND R3D_GPU_TARGETS STREQUAL "gfx1103")
   target_compile_definitions(libr3d PRIVATE R3D_EXPERIMENT_H128_WMMA)
 endif()
