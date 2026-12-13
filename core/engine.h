@@ -336,6 +336,7 @@ private:
     /* Per KV group, the ranges a staged pass of the next step copies (kvstream_step_runs), refilled
      * in place each step. */
     std::vector<std::vector<KVStageRun>> stage_runs_;
+    std::vector<std::vector<KVStageRun>> stage_copy_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
     /* ---- disaggregated prefill (docs/DISAGG.md).

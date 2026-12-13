@@ -1635,8 +1635,9 @@ int Engine::prepare_release(const RadBatch* b) {
     /* The stage's ranges for every rank (kvstream/stage.h, "Volume"): the blocks the step's own
      * tables name. Rank 0's allocator hands out the block ids every rank uses, and the ranks are
      * parked, so no allocation races the read. */
-    kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_);
-    kvstream_bound_live(&ranks_[0]->ctx, stage_runs_);
+    kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_,
+                       sched_.step_seq_ctx(b), &stage_copy_runs_);
+    kvstream_bound_live(&ranks_[0]->ctx, stage_runs_, &stage_copy_runs_);
     for (size_t i = 1; i < ranks_.size(); ++i) {
         bool differ = false;
         for (size_t g = 0; g < stage_runs_.size(); ++g) {
@@ -1649,21 +1650,26 @@ int Engine::prepare_release(const RadBatch* b) {
             }
         }
         if (!differ) {
-            kvstream_bound_live(&ranks_[i]->ctx, stage_runs_);
+            kvstream_bound_live(&ranks_[i]->ctx, stage_runs_, &stage_copy_runs_);
         } else {
-            std::vector<std::vector<KVStageRun>> scaled = stage_runs_;
-            for (size_t g = 0; g < scaled.size(); ++g) {
-                const RadKVStream* s0 = ranks_[0]->kv.stream_view((int)g);
-                const RadKVStream* si = ranks_[i]->kv.stream_view((int)g);
-                if (!s0 || !si || s0->block_bytes <= 0 || si->block_bytes <= 0 ||
-                    si->block_bytes == s0->block_bytes)
-                    continue;
-                for (KVStageRun& r : scaled[g]) {
-                    r.off   = (r.off   / s0->block_bytes) * si->block_bytes;
-                    r.bytes = (r.bytes / s0->block_bytes) * si->block_bytes;
+            auto scale_vec = [&](const std::vector<std::vector<KVStageRun>>& src) {
+                std::vector<std::vector<KVStageRun>> scaled = src;
+                for (size_t g = 0; g < scaled.size(); ++g) {
+                    const RadKVStream* s0 = ranks_[0]->kv.stream_view((int)g);
+                    const RadKVStream* si = ranks_[i]->kv.stream_view((int)g);
+                    if (!s0 || !si || s0->block_bytes <= 0 || si->block_bytes <= 0 ||
+                        si->block_bytes == s0->block_bytes)
+                        continue;
+                    for (KVStageRun& r : scaled[g]) {
+                        r.off   = (r.off   / s0->block_bytes) * si->block_bytes;
+                        r.bytes = (r.bytes / s0->block_bytes) * si->block_bytes;
+                    }
                 }
-            }
-            kvstream_bound_live(&ranks_[i]->ctx, scaled);
+                return scaled;
+            };
+            const auto scaled_runs = scale_vec(stage_runs_);
+            const auto scaled_copy = scale_vec(stage_copy_runs_);
+            kvstream_bound_live(&ranks_[i]->ctx, scaled_runs, &scaled_copy);
         }
     }
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
@@ -2491,6 +2497,8 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const StreamRead& p = stream_prev_[i];
         const int64_t dm = r.misses - p.misses;
         ranks_[0]->kv.note_stream_traffic(dm, dm * r.block_bytes);
+        if (dm > 0 && ranks_[0]->kv.stream_past_ring(r.group, b->step & 1))
+            ranks_[0]->kv.break_stream_identity(r.group);
         if (request_end || prefill_done) stream_report(request_end ? "request end" : "prefill complete", r, p);
         if (r.overflow && !p.overflow && !overflowed) {
             overflowed = true;
@@ -4222,6 +4230,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     RAD_TRY(rad_dev_set(ranks_[0]->device));
 
     kv_iface_ = std::make_unique<KVBinding<KVManager>>(&ranks_[0]->kv);
+    ranks_[0]->ctx.set_kv_iface(kv_iface_.get());
     pc_iface_ = std::make_unique<PCBinding<PrefixCache>>(&ranks_[0]->prefix);
     /* The control vector's identity partitions the block cache (PCBinding::salt_id): a request
      * that runs with the projection on never adopts a block or a linear-state snapshot produced
