@@ -161,6 +161,8 @@ struct ServerOptions {
     bool        audio_model = false;
     /* --voice-dir: the voice library of a model that clones a voice (audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model asked for word times (audio_gen.cpp). Empty: none. */
+    std::string aligner;
     /* A video generator (rad_declare_video_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
@@ -479,6 +481,10 @@ private:
     /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
      * generator's refusal (< 0, with *why). */
     int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
+    /* timestamp_granularities: the words of piece `piece` (whose samples the plan holds), timed
+     * by the fleet's aligner and placed in the whole response, appended to *out. */
+    int speech_words(SpeechPlan& p, size_t piece, int64_t rate, int64_t channels,
+                     const std::function<bool()>& closed, json* out, std::string* why);
     HttpResponse stream_speech(std::shared_ptr<SpeechPlan> plan,
                                std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
                                uint64_t seed, bool sse, bool wav);

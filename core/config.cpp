@@ -1400,6 +1400,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
                 "                                    clones it; GET /v1/audio/voices lists them",
                 &Config::voice_dir, "none"),
+        opt_str("--aligner", "NAME",
+                "a speech model's aligner: the fleet model NAME (one that serves\n"
+                "                                    /v1/audio/align) gives a request that sets\n"
+                "                                    timestamp_granularities each word's time in the audio",
+                &Config::aligner, "(none)"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",

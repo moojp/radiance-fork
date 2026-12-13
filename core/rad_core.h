@@ -1624,6 +1624,10 @@ struct Config {
      * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
      * voice from it (server/audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model that aligns this speech model's audio with its input
+     * (RadAudioFormat::align_prompt), asked through the Front when a request sets
+     * `timestamp_granularities` (server/audio_gen.cpp). Empty: such a request is refused. */
+    std::string aligner;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

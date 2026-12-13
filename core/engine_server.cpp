@@ -435,6 +435,12 @@ int Engine::run_server() {
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;
     o.voice_dir = cfg_.voice_dir;
+    o.aligner = cfg_.aligner;
+    if (!o.aligner.empty() && !aud_gen_) {
+        RAD_ERR("--aligner %s: this model makes no speech to align (it declares no audio "
+                "generator)", o.aligner.c_str());
+        return RAD_E_INVAL;
+    }
     if (!o.voice_dir.empty()) {
         std::error_code ec;
         if (!std::filesystem::is_directory(o.voice_dir, ec)) {

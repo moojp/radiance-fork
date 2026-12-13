@@ -989,6 +989,22 @@ int Reader::run(FleetConfig* out) {
                 return fail(doc, "models." + v.name + ".pool names '" + m +
                                  "', which is not a model id");
 
+    /* A speech model's aligner names another model or virtual pool of this fleet. */
+    for (const ModelEntry& e : out->models) {
+        if (e.cfg.aligner.empty()) continue;
+        const ModelEntry* ae = out->find(e.cfg.aligner);
+        bool pool = false;
+        for (const VirtualEntry& v : out->virtuals) {
+            pool = pool || v.name == e.cfg.aligner;
+            for (const std::string& a : v.aliases) pool = pool || a == e.cfg.aligner;
+        }
+        if (!ae && !pool)
+            return fail(doc, "models." + e.name + ".aligner names '" + e.cfg.aligner +
+                             "', which is neither a model id nor a virtual pool");
+        if (ae == &e)
+            return fail(doc, "models." + e.name + ".aligner cannot name itself");
+    }
+
     /* Disaggregated prefill: prefill-model may name another real model or a virtual pool of
      * data-parallel prefill replicas in the same fleet. */
     for (const ModelEntry& e : out->models) {
