@@ -2086,18 +2086,26 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
                                 !warm && (i >= 150 || (exact && i >= 10)), own);
             if (ok) commit_reservation();
         }
-        if (ok || i + 1 >= tries) break;
+        if (ok) break;
+        /* What the checks above see: the host's figure, and the floor with what loads in flight
+         * have counted on, less this load's own part of that. */
+        const std::string avail = humanb(host_available());
+        const std::string kept = humanb(kHostFloor + host_reserve_.load() - own);
+        if (i + 1 >= tries) {
+            RAD_INFO("model %s: %s of host memory to pin could not be made free (%s available, %s of "
+                     "it kept free)", m.entry.name.c_str(), humanb(need).c_str(), avail.c_str(),
+                     kept.c_str());
+            break;
+        }
         if (i == 0)
             RAD_INFO("model %s: waiting for %s of host memory to pin (%s available, %s of it kept "
-                     "free)", m.entry.name.c_str(), humanb(need).c_str(),
-                     humanb(host_available()).c_str(), humanb(kHostFloor).c_str());
+                     "free)", m.entry.name.c_str(), humanb(need).c_str(), avail.c_str(), kept.c_str());
         /* A host that every other model has left has no more to give, and the rest of the load
          * timeout would pass with nothing changing. */
         if ((i >= 150 || (exact && i >= 10)) && alone_on_host(m)) {
             RAD_INFO("model %s: %s of host memory to pin is not there with every other model "
                      "unloaded (%s available, %s of it kept free)", m.entry.name.c_str(),
-                     humanb(need).c_str(), humanb(host_available()).c_str(),
-                     humanb(kHostFloor).c_str());
+                     humanb(need).c_str(), avail.c_str(), kept.c_str());
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));

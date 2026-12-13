@@ -2597,11 +2597,9 @@ int Engine::plan() {
                     cfg_.embedding_placement = TablePlacement::Vram;
                     emb_on_card_why_ = "the host cannot pin it beside what the fleet holds";
                 } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram) {
-                    RAD_ERR("model %s: the tables placed in host memory cannot be pinned: %s of memory "
-                            "is available and the fleet keeps %s free beside them",
-                            cfg_.served_model_name.c_str(),
-                            humanb(meminfo_bytes("MemAvailable")).c_str(),
-                            humanb(broker_->host_margin()).c_str());
+                    /* The fleet's line before this one gives the figures its check saw. */
+                    RAD_ERR("model %s: the tables placed in host memory cannot be pinned beside what "
+                            "the fleet holds", cfg_.served_model_name.c_str());
                     return RAD_E_NOMEM;
                 }
             }
@@ -2636,10 +2634,8 @@ int Engine::plan() {
             }
             /* All that was counted on still has to be there. */
             if (!broker_->host_pools_room()) {
-                RAD_ERR("model %s: the host memory it counted on cannot be pinned: %s of memory is "
-                        "available and the fleet keeps %s free beside it",
-                        cfg_.served_model_name.c_str(), humanb(meminfo_bytes("MemAvailable")).c_str(),
-                        humanb(broker_->host_margin()).c_str());
+                RAD_ERR("model %s: the host memory it counted on cannot be pinned beside what the "
+                        "fleet holds", cfg_.served_model_name.c_str());
                 return RAD_E_NOMEM;
             }
             cfg_.vram_claim = grant;
