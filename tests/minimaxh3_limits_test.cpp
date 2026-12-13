@@ -712,7 +712,15 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance) {
         RadCtx c2; c2.b = &builder; c2.batch = &xb; c2.rank = rank; c2.world = world;
         minimaxh3::step(&c2, &xb);
         CHECK(c2.step_fail.empty());
+        CHECK_EQ(issue_of(builder, c2, "patch_unfold")->opd[0].handle, model.b_vstate);
         CHECK_LINT(builder, &c0, &c1, &c2);
+        /* A preview decodes the step's clean estimate. */
+        dec.dec_preview = 1;
+        RadCtx c3; c3.b = &builder; c3.batch = &xb; c3.rank = rank; c3.world = world;
+        minimaxh3::step(&c3, &xb);
+        CHECK(c3.step_fail.empty());
+        CHECK_EQ(issue_of(builder, c3, "patch_unfold")->opd[0].handle, model.b_lprev);
+        CHECK_LINT(builder, &c0, &c1, &c3);
 
         cond.branch = 1;
         RadCtx guided; guided.b = &builder; guided.batch = &cb; guided.rank = rank; guided.world = world;

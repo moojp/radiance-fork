@@ -639,7 +639,10 @@ struct Model {
     std::vector<rad_op>     op_pdd;
     rad_op  op_gmod = 0, op_gnout = 0, op_gt = 0, op_gpdd = 0, op_ipx = 0, op_irefcp = 0;
     rad_op  op_irefaug = 0;
-    rad_buf b_tsteps = 0;            /* [S, 1] f32 PERSIST: each step's timestep, 1 - sigma */
+    rad_buf b_tsteps = 0;            /* [S + 1, 1] f32 PERSIST: each step's timestep, 1 - sigma,
+                                      * and a 0, the clean estimate's next sigma */
+    rad_buf b_lprev = 0;             /* [maxV, 96] f32 PERSIST: the last step's clean estimate */
+    rad_op  op_lpcp = 0, op_lpx0 = 0;
     rad_buf b_tcur = 0, b_modr = 0, b_noutr = 0, b_pdd_out = 0;
     /* Uploaded each pass: {0, 1}, {0, the prompt's rows}, then the modulation groups' bounds and
      * cells (i32); the step's positions (f32 [3, rows]); an encode's and a decode's geometry. */
@@ -1068,7 +1071,7 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* An image's steps' timesteps, which its COND pass uploads and its steps pick from. */
     if (m.image) {
-        m.b_tsteps = decl_b(b, nm.f("lane.tsteps"), RAD_F32, { S, 1 }, RAD_BUF_PERSIST);
+        m.b_tsteps = decl_b(b, nm.f("lane.tsteps"), RAD_F32, { S + 1, 1 }, RAD_BUF_PERSIST);
         if (!m.b_tsteps) return RAD_E_INVAL;
     }
     /* The lane's tables, a cell a modulation group, m.segs of them. */
@@ -1488,13 +1491,27 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                             RAD_INT("stride", m.maxV), RAD_STR("dtype", "f32")),
                                  RAD_NOWEIGHTS),
                        { m.b_pdd_out }, { m.b_vel });
+        /* The preview (partial_images): the sampler's step to sigma 0 from a copy of the
+         * latent, its clean estimate x + sigma v. */
+        m.b_lprev = decl_b(b, nm.f("lane.preview"), RAD_F32, { m.maxV, kPatchVals },
+                           RAD_BUF_PERSIST);
+        m.op_lpcp = cast_op(b, m.maxV, kPatchVals, "f32", "f32", m.b_vstate, m.b_lprev);
+        m.op_lpx0 = rw(b, RAD_OP(b, "flow_x0_step",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
+                                            RAD_STR("dtype", "f32")),
+                                 RAD_NOWEIGHTS),
+                       { m.b_vel, m.b_lprev }, { m.b_lprev });
         m.op_ev = rw(b, RAD_OP(b, "flow_x0_step",
                                RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
                                           RAD_STR("dtype", "f32")),
                                RAD_NOWEIGHTS),
                      { m.b_vel, m.b_vstate }, { m.b_vstate });
-        if (!m.op_hcast || !m.op_ev || !m.op_gpdd || !m.b_iaux || !m.b_ipos) return RAD_E_INVAL;
+        if (!m.op_hcast || !m.op_ev || !m.op_gpdd || !m.b_iaux || !m.b_ipos || !m.op_lpcp ||
+            !m.op_lpx0)
+            return RAD_E_INVAL;
         /* The step's timestep, which the sampler reads through an operand. */
+        const rad_buf t[2] = { m.b_tcur, m.b_tsteps };
+        RAD_ARCH_TRY(rad_op_reads(b, m.op_lpx0, t, 2));
         return rad_op_reads(b, m.op_ev, &m.b_tcur, 1);
     }
     m.b_avel = decl_b(b, nm.f("dit.avel"), RAD_F32, { m.maxA, kAudioC });
@@ -1667,6 +1684,7 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                           RAD_STR("add", m.v_mean.c_str()), RAD_STR("dtype", "f32")),
                                RAD_NOWEIGHTS),
                      { m.b_vstate }, { m.b_vox });
+    if (m.image) RAD_ARCH_TRY(rad_op_reads(b, m.op_unfold, &m.b_lprev, 1));
     m.b_vox2 = decl_b(b, nm.f("vae.vox2"), RAD_F32, { vox, kC });
     {
         RAD_ARCH_TRY(map_copy(b, nm.f("vae.pqc.weight"), nm.ckpt("vae.post_quant_conv.weight")));
@@ -4165,9 +4183,9 @@ static void step_img_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
         rad_step_fail(c, "minimaxh3: a conditioning whose rows are not its prompt and pictures");
         return;
     }
-    std::vector<float> t((size_t)S);
+    std::vector<float> t((size_t)S + 1, 0.0f);
     for (int64_t k = 0; k < S; ++k) t[(size_t)k] = 1.0f - (float)m.sigmas[(size_t)k];
-    const bool ok = upload(c, m.b_tsteps, t.data(), S * (int64_t)sizeof(float)) &&
+    const bool ok = upload(c, m.b_tsteps, t.data(), (int64_t)t.size() * sizeof(float)) &&
                     upload(c, m.b_egeom, geom.data(), (int64_t)geom.size() * sizeof(int32_t));
     rad_stream_sync(rad_stream(c));
     if (!ok) {
@@ -4199,8 +4217,8 @@ static void step_img_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
 }
 
 /* One step: the packed sequence, the blocks, every step's head over the image's rows and the
- * step's picked, and the Euler step. The references' latents are blended with the request's
- * noise again each step, the same noise each time. */
+ * step's picked, its clean estimate for a preview, and the Euler step. The references' latents
+ * are blended with the request's noise again each step, the same noise each time. */
 static void step_img_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadGenBatch* G = batch->gen_b;
     const ImgCond& ic = m.icond;
@@ -4289,6 +4307,10 @@ static void step_img_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
     RAD_ISSUE_N(c, m.op_gpdd, nimg, brows(m.b_pdd_out, S * m.maxV), step,
                 praw(G->img_cu, RAD_I32, 2), brows(m.b_vel, nimg));
+    RAD_ISSUE_N(c, m.op_lpcp, nimg, brows(m.b_vstate, nimg), brows(m.b_lprev, nimg));
+    RAD_ISSUE_N(c, m.op_lpx0, nimg, brows(m.b_vel, nimg), brows(m.b_tcur, 1),
+                praw(G->sigma, RAD_F32, 1), brow_slice(m.b_tsteps, S, 1, 1),
+                brows(m.b_lprev, nimg));
     RAD_ISSUE_N(c, m.op_ev, nimg, brows(m.b_vel, nimg), brows(m.b_tcur, 1),
                 praw(G->sigma, RAD_F32, 1), praw(G->sigma_next, RAD_F32, 1),
                 brows(m.b_vstate, nimg));
@@ -4319,8 +4341,9 @@ static void step_img_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
     const int32_t* dg = static_cast<const int32_t*>(rad_buf_ptr(c, m.b_dgeom));
 
-    RAD_ISSUE_N(c, m.op_unfold, vox, brows(m.b_vstate, vox / (kPatch * kPatch)),
-                praw(dg, RAD_I32, 3), brows(m.b_vox, vox));
+    const rad_buf lat = G->dec_preview ? m.b_lprev : m.b_vstate;
+    RAD_ISSUE_N(c, m.op_unfold, vox, brows(lat, vox / (kPatch * kPatch)), praw(dg, RAD_I32, 3),
+                brows(m.b_vox, vox));
     RAD_ISSUE_N(c, m.op_pqc, vox, brows(m.b_vox, vox), RAD_W(m.w_pqc), RAD_W(m.b_pqc), RAD_NONE,
                 brows(m.b_vox2, vox));
     RAD_ISSUE_N(c, m.op_vpin, vox, brows(m.b_vox2, vox), RAD_W(m.w_vpin2), RAD_W(m.b_vpin2),
