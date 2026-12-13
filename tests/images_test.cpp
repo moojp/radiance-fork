@@ -1239,4 +1239,25 @@ TEST(null_image_and_mask_fields_on_generations_are_ignored) {
     REQUIRE_EQ(r.status, 200);
 }
 
+/* A model with a minimum generation area makes a small request on a canvas of its aspect, the
+ * sides rounded to the multiple, and answers at the size asked for; a large one as asked. */
+TEST(a_small_request_is_made_on_a_canvas_and_resized_back) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.min_gen_area = 512 * 512;
+    const json answer = s.gen({ { "prompt", "x" }, { "size", "256x128" } });
+    CHECK_EQ(s.last().width, 736);    /* 256 sqrt(8) = 724.1 */
+    CHECK_EQ(s.last().height, 352);   /* 128 sqrt(8) = 362.0 */
+    std::vector<uint8_t> bytes;
+    REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &bytes));
+    mm::FrameRGBA image;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024 * 1024, &image, &why), RAD_OK);
+    CHECK_EQ(image.w, 256);
+    CHECK_EQ(image.h, 128);
+    s.gen({ { "prompt", "x" }, { "size", "512x512" } });
+    CHECK_EQ(s.last().width, 512);
+    CHECK_EQ(s.last().height, 512);
+}
+
 RAD_TEST_MAIN()

@@ -1355,6 +1355,13 @@ typedef struct RadGeneratorDecl {
      * same. A reference's sides are then multiples of it, and its grid in the layout is its
      * size over it. */
     int64_t     ref_latent_scale;
+
+    /* ---- appended with the generation canvas */
+    /* A request for fewer than `min_gen_area` pixels is made on a larger canvas at its aspect,
+     * each side scaled by sqrt(min_gen_area / (w h)) and rounded to the nearest `size_multiple`
+     * (at least one), and the decoded image is resized back to the request's size (PIL's
+     * LANCZOS). 0: every image is made at its request's size. Not with RAD_GEN_COND_INPAINT. */
+    int64_t     min_gen_area;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */

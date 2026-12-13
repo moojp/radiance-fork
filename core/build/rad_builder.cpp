@@ -1645,6 +1645,11 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             (long long)d->default_height, (long long)d->max_lanes);
         return RAD_E_INVAL;
     }
+    if (d->min_gen_area < 0 || (d->min_gen_area > 0 && (d->cond_opts & RAD_GEN_COND_INPAINT))) {
+        err(RAD_E_INVAL, "declare_generator '%s': min_gen_area %lld is negative or with masked "
+                         "edits, which a canvas does not serve", nm, (long long)d->min_gen_area);
+        return RAD_E_INVAL;
+    }
     if (d->train_steps < 0) {
         err(RAD_E_INVAL, "declare_generator '%s': train_steps %d is negative", nm,
             (int)d->train_steps);

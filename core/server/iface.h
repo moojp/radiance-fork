@@ -672,6 +672,9 @@ struct ImageGenInfo {
     /* A reference picture is shrunk to `ref_area` only when larger, then centre-cropped to the
      * size multiple; otherwise resized to `ref_area` at its aspect. */
     bool    ref_shrink_only = false;
+    /* A request under this many pixels is made on a canvas of this area and resized back
+     * (RadGeneratorDecl::min_gen_area); 0: none. */
+    int64_t min_gen_area = 0;
     /* A prompt of fewer tokens after the drop prefix is padded with `pad_token` up to this many
      * (RadGeneratorDecl::min_tokens); 0: no minimum. */
     int64_t min_tokens = 0;

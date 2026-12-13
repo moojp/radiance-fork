@@ -5,8 +5,10 @@
  * system turn the generator drops; a transparent background is requested in the model's trained
  * wording. Each edit picture is resized to the model's reference area at its own aspect (PIL's
  * premultiplied Lanczos, as diffusers does) and read twice: as RGBA by the generator's encoder,
- * and composited on white by the conditioning network's. With a mask, the first picture is
- * repainted where the mask is transparent; the rest is restored exactly after decoding.
+ * and composited on white by the conditioning network's. A model with a minimum generation area
+ * makes a smaller image on a canvas of that area at its aspect and resizes it back. With a mask,
+ * the first picture is repainted where the mask is transparent; the rest is restored exactly
+ * after decoding.
  *
  * Extensions, under vLLM-Omni's names: `seed`, `negative_prompt` with `true_cfg_scale`
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
@@ -98,6 +100,33 @@ void dims_for(double area, double ratio, int32_t mult, int32_t* w, int32_t* h) {
     *h = (int32_t)std::lround(hd / mult) * mult;
     if (*w < mult) *w = mult;
     if (*h < mult) *h = mult;
+}
+
+/* A request under `min_area` pixels on a canvas scaled up at its aspect, each side rounded to the
+ * nearest multiple and at least one (MiniMax-H3-Image's get_canvas_size; Python rounds half to
+ * even, as nearbyint does). */
+void canvas_for_area(int32_t w, int32_t h, int64_t min_area, int32_t mult, int32_t* cw,
+                     int32_t* ch) {
+    const double k = std::max(1.0, std::sqrt((double)min_area / ((double)w * h)));
+    *cw = std::max(mult, (int32_t)std::nearbyint(w * k / mult) * mult);
+    *ch = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
+}
+
+/* An image made on a canvas, resized back to the request's w x h (PIL's LANCZOS). */
+void resize_back(gen::Image* im, int32_t w, int32_t h) {
+    if (im->ch == 3) {
+        const mm::Frame src{ im->w, im->h, std::move(im->px) };
+        mm::Frame out;
+        mm::resize_lanczos_rgb(src, w, h, &out);
+        im->px = std::move(out.rgb);
+    } else {
+        const mm::FrameRGBA src{ im->w, im->h, std::move(im->px) };
+        mm::FrameRGBA out;
+        mm::resize_lanczos_rgba(src, w, h, &out);
+        im->px = std::move(out.rgba);
+    }
+    im->w = w;
+    im->h = h;
 }
 
 /* A picture as the generator's encoder reads it: each channel u -> 2 * (u / 255) - 1 in f32, then
@@ -553,6 +582,19 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                                   " is larger than this model makes (" +
                                                   std::to_string(info.max_output_pixels()) +
                                                   " pixels)"), req.peer);
+    /* A small request is made on a larger canvas and resized back. */
+    int32_t gw = r.w, gh = r.h;
+    if (info.min_gen_area > 0 && (int64_t)r.w * r.h < info.min_gen_area) {
+        canvas_for_area(r.w, r.h, info.min_gen_area, mult, &gw, &gh);
+        if ((gw / ls) * (gh / ls) > info.max_tokens)
+            return error_response(err_bad("size", std::to_string(r.w) + "x" +
+                                                      std::to_string(r.h) + " is made on a " +
+                                                      std::to_string(gw) + "x" +
+                                                      std::to_string(gh) + " canvas, larger "
+                                                      "than this model makes (" +
+                                                      std::to_string(info.max_output_pixels()) +
+                                                      " pixels)"), req.peer);
+    }
     if (!r.seed_given) {
         /* 53 bits: the seed is returned for reuse, and JavaScript reads JSON numbers as doubles,
          * so a wider seed would not round-trip. */
@@ -562,8 +604,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
 
     /* ---- the request: prompts rendered and tokenised, pictures resized */
     auto g = std::make_unique<gen::Request>();
-    g->width = r.w;
-    g->height = r.h;
+    g->width = gw;
+    g->height = gh;
     g->n = r.n;
     g->steps = r.steps;
     g->sampler = r.sampler;
@@ -644,12 +686,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 std::memcpy(placed.rgba.data() + 4 * i, outfill_source.rgb.data() + 3 * i, 3);
             mm::resize_bilinear_rgba(placed, rw, rh, &rs);
         } else if (info.refs_fit_output) {
-            const double sx = (double)r.w / f.w, sy = (double)r.h / f.h;
+            const double sx = (double)gw / f.w, sy = (double)gh / f.h;
             const double fit = std::min(sx, sy);
-            const bool near_match = f.w * fit >= r.w * 0.92 && f.h * fit >= r.h * 0.92;
+            const bool near_match = f.w * fit >= gw * 0.92 && f.h * fit >= gh * 0.92;
             const double scale = near_match ? std::max(sx, sy) : fit;
-            rw = near_match ? r.w : std::clamp((int32_t)(f.w * fit) / mult * mult, (int32_t)mult, r.w);
-            rh = near_match ? r.h : std::clamp((int32_t)(f.h * fit) / mult * mult, (int32_t)mult, r.h);
+            rw = near_match ? gw : std::clamp((int32_t)(f.w * fit) / mult * mult, (int32_t)mult, gw);
+            rh = near_match ? gh : std::clamp((int32_t)(f.h * fit) / mult * mult, (int32_t)mult, gh);
             /* Crop the small remainder before resizing so snapping to the grid does not
              * stretch reference content. Near-matched aspects fill the target grid. */
             const int32_t cw = std::clamp((int32_t)std::lround(rw / scale), 1, f.w);
@@ -946,9 +988,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill,
+    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, out_w = r.w, out_h = r.h,
                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
+        if (im.w != out_w || im.h != out_h) resize_back(&im, out_w, out_h);
         std::vector<uint8_t>& px = im.px;
         const size_t ch = (size_t)im.ch;
         if (!keep_px.empty() && !im.preview)
