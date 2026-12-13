@@ -261,8 +261,18 @@ gemm_i8a8_gemv_sk_kernel(const int8_t* __restrict__ A, const float* __restrict__
 {
     constexpr int KS = 16 / COLS;
     constexpr int PASSES = GROUP / 128;
-    constexpr int CH = MT == 1 ? 8 : MT == 2 ? 4 : 2;   /* groups in flight: ~80-100 VGPRs */
+    /* groups in flight: ~80-100 VGPRs */
+    constexpr int CH = MT == 1 ? 8 : MT == 2 ? 4 : MT <= 8 ? 2 : 1;
     __shared__ float part[KS][COLS][MT];
+    /* grid.y takes the rows MT at a time (M up to 64 at MT 16), each chunk reading the weights
+     * again: still far cheaper than the MFMA tile at these M, whose grid is a few blocks. */
+    {
+        const int r0 = (int)blockIdx.y * MT;
+        A += (long long)r0 * lda;
+        Ascale += (long long)r0 * ldas;
+        Y += (long long)r0 * ldy;
+        M -= r0;
+    }
     const int tid = (int)threadIdx.x;
     const int lg = tid >> 4, klane = tid & 15;
     const int cl = lg % COLS, sl = lg / COLS;
@@ -2171,6 +2181,31 @@ extern "C" int64_t cdna_rad_gemm_nt_q_fp8a8_m16_scratch(const RadArgs* a)
     return 0;
 }
 
+/* The 128x128 LDS tile (gemm_i8a8_t128_kernel, t128db at group 256): prefill's, and the M 17..64
+ * entry's once the split GEMV would read the weights more often than it is worth. Partial row and
+ * column tiles are masked, so any M runs. */
+static bool i8a8_t128_fits(const GemmOps& g)
+{
+    return (g.lda % 16) == 0 && (g.K % 16) == 0 && cdna_aligned(cdna_p(g.a), 16) &&
+           cdna_aligned(cdna_p(g.b), 16);
+}
+
+static int i8a8_t128_launch(const GemmOps& g, const WScaleZero& ws, long long ldas, hipStream_t s)
+{
+    const dim3 grid((unsigned)((g.M + w4t::BM - 1) / w4t::BM), (unsigned)((g.N + w4t::BN - 1) / w4t::BN));
+    if (g.group == 128)
+        CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_t128_kernel<128, 128, 512>)), grid, dim3(512), s,
+                     (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),
+                     (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),
+                     (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc);
+    else
+        CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_t128db_kernel<256>)), grid, dim3(512), s,
+                     (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),
+                     (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),
+                     (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
 extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
 {
     GemmOps g;
@@ -2189,16 +2224,29 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    /* Small N at few rows: split K inside the block until the grid has ~4 blocks a CU. */
-    if (g.M <= 4 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8) &&
-        g.N < 16 * 480) {
+    /* Small N at few rows: split K inside the block until the grid has ~4 blocks a CU. From 5
+     * rows up the plain GEMV and the skinny MFMA tile give a grid of N / 16 or N / 64 blocks
+     * that run the whole K each (124 us at N 2048, K 4096, M 8, against 29 us at M 4), so
+     * every N takes the split there, 16 rows a grid.y chunk up to M 64. */
+    /* Past 16 rows each chunk rereads the weights, and the 128x128 tile wins once there are more
+     * chunks than N affords (MI100, cold weights: 16-row chunk 28 us against the tile's 87 at N
+     * 1024 K 2048; 72 against 175 at N 2048 K 4096; 122 against 91 at N 8192, where the tile already
+     * wins at 8 rows: 114 against 87 at N 12288). */
+    const int chunks = (int)((g.M + 15) / 16);
+    const int max_chunks = g.N <= 1024 ? 3 : g.N < 4096 ? 2 : 1;
+    if (((g.M > 16 && chunks > max_chunks) || (g.M >= 8 && g.N >= 8192)) && i8a8_t128_fits(g))
+        return i8a8_t128_launch(g, ws, ldas, s);
+    if (((g.M <= 4 && g.N < 16 * 480) || (g.M > 4 && g.M <= 64)) && (g.lda % 8) == 0 &&
+        cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
         const long long ng = g.K / g.group;
         /* Measured on the MI100 (cold weights): 4 columns a block (4 K slices) for N 512..2048 at
          * K >= 2048, 8 at N 4096 or at short K; above ~7.7k columns the plain kernel is as fast. */
         int cols = (g.N >= 4096 || ng < 8) ? 8 : 4;
         while (cols < 16 && ng % (16 / cols) != 0) cols *= 2;
         if (cols < 16) {
-            const dim3 grid((unsigned)((g.N + cols - 1) / cols)), block(kBlock);
+            const int mt = g.M <= 1 ? 1 : g.M <= 2 ? 2 : g.M <= 4 ? 4 : g.M <= 8 ? 8 : 16;
+            const dim3 grid((unsigned)((g.N + cols - 1) / cols), (unsigned)((g.M + mt - 1) / mt)),
+                block(kBlock);
 #define LAUNCH_SK(GRPV, MTV, CV)                                                                  \
     CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_gemv_sk_kernel<GRPV, MTV, CV>)), grid, block, s,           \
                  (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                      \
@@ -2215,9 +2263,11 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
     } while (0)
 #define LAUNCH_SK_M(GRPV)                                                                         \
     do {                                                                                          \
-        if (g.M == 1) LAUNCH_SK_C(GRPV, 1);                                                       \
-        else if (g.M == 2) LAUNCH_SK_C(GRPV, 2);                                                  \
-        else LAUNCH_SK_C(GRPV, 4);                                                                \
+        if (mt == 1) LAUNCH_SK_C(GRPV, 1);                                                        \
+        else if (mt == 2) LAUNCH_SK_C(GRPV, 2);                                                   \
+        else if (mt == 4) LAUNCH_SK_C(GRPV, 4);                                                   \
+        else if (mt == 8) LAUNCH_SK_C(GRPV, 8);                                                   \
+        else LAUNCH_SK_C(GRPV, 16);                                                               \
     } while (0)
             if (g.group == 128) LAUNCH_SK_M(128);
             else                LAUNCH_SK_M(256);
@@ -2283,23 +2333,7 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_tiled(const RadArgs* a, RadStream stream)
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
     /* The 128x128 LDS tile for prefill-sized M (the 64x64 one below for the rest and for rows that
      * are not 16-byte aligned); both compute the same bytes. */
-    if (g.M > 64 && (g.lda % 16) == 0 && (g.K % 16) == 0 && cdna_aligned(cdna_p(g.a), 16) &&
-        cdna_aligned(cdna_p(g.b), 16)) {
-        const dim3 grid((unsigned)((g.M + w4t::BM - 1) / w4t::BM), (unsigned)((g.N + w4t::BN - 1) / w4t::BN));
-#define CDNA_I8T(GR)                                                                               \
-        CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_t128_kernel<GR, 128, 512>)), grid, dim3(512), s,       \
-                     (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                   \
-                     (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),                       \
-                     (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc)
-        if (g.group == 128) CDNA_I8T(128);
-        else
-            CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_t128db_kernel<256>)), grid, dim3(512), s,
-                         (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),
-                         (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),
-                         (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc);
-#undef CDNA_I8T
-        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
-    }
+    if (g.M > 64 && i8a8_t128_fits(g)) return i8a8_t128_launch(g, ws, ldas, s);
     const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 63) / 64)), block(kBlock);
     if (g.group == 128)
         CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_tiled_mfma_kernel<128>)), grid, block, s,
