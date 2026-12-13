@@ -3219,32 +3219,28 @@ int main(int argc, char** argv) {
                     t_test[k] = mk(bufs[k]);
                     t_ref[k]  = mk(ref_out[k]);
                 }
-                /* gemm_nt_q's `a_sum` is quant_act_i8's code sums of `a` per `group` columns,
-                 * group-major [K/group][Mpad], not an independent input: the reference removes the
-                 * zero point through it while a kernel may fold the zero into its codes and never
-                 * read it (libhalo's w2a8), so a drawn one sets the two sides apart by that term.
-                 * The sums run over the logical columns, read through the step order where the
-                 * dtype stores `a` in it, as quant_act_i8 sums them: right for a group of any
-                 * width, not only one of whole 16-column steps. */
-                if (!unusable && o.op == "gemm_nt_q" && sh.size() > 5 && !sh[0].absent &&
-                    !sh[5].absent && sh[0].dtype == RAD_I8 && sh[0].shape.size() == 2 &&
-                    sh[5].dtype == RAD_F32 && sh[5].shape.size() == 2) {
+                /* gemm_nt_q's `a_sum` derives from its `a` (kb::a_sum_from_codes); both sides
+                 * read the derived sums. */
+                if (!unusable && o.op == "gemm_nt_q") {
+                    auto opd = [&](const char* name) {
+                        for (size_t j = 0; j < sh.size() && (int)j < o.schema->n_operands; ++j)
+                            if (o.schema->operands[j].name &&
+                                !std::strcmp(o.schema->operands[j].name, name))
+                                return (int)j;
+                        return -1;
+                    };
+                    const int ia = opd("a"), is = opd("a_sum");
                     long long grp = 0;
-                    const int64_t am = sh[0].shape[0], ak = sh[0].shape[1];
-                    const int64_t ng = sh[5].shape[0], mpad = sh[5].shape[1];
-                    if (g.get_i("group", &grp) && grp > 0 && ng * grp == ak && mpad >= am) {
-                        const bool steps = rad_host::i8_steps_dtype(g.get_s("dtype"));
-                        const int8_t* av = (const int8_t*)bufs[0].data();
-                        float* s = (float*)bufs[5].data();
-                        for (int64_t gi = 0; gi < ng; ++gi)
-                            for (int64_t m = 0; m < am; ++m) {
-                                int64_t sum = 0;
-                                for (int64_t c = gi * grp; c < (gi + 1) * grp; ++c)
-                                    sum += av[m * ak + (steps ? rad_host::i8_step_pos(c) : c)];
-                                s[gi * mpad + m] = (float)sum;
-                            }
-                        std::copy(bufs[5].begin(), bufs[5].end(), ref_out[5].begin());
-                    }
+                    if (ia >= 0 && is >= 0 && !sh[ia].absent && !sh[is].absent &&
+                        sh[ia].dtype == RAD_I8 && sh[ia].shape.size() == 2 &&
+                        sh[is].dtype == RAD_F32 && sh[is].shape.size() == 2 &&
+                        g.get_i("group", &grp) &&
+                        kb::a_sum_from_codes((const int8_t*)bufs[ia].data(), sh[ia].shape[0],
+                                             sh[ia].shape[1], grp,
+                                             rad_host::i8_steps_dtype(g.get_s("dtype")),
+                                             (float*)bufs[is].data(), sh[is].shape[0],
+                                             sh[is].shape[1]))
+                        std::copy(bufs[is].begin(), bufs[is].end(), ref_out[is].begin());
                 }
                 draw_t.stop();
                 if (unusable) { ++st.skipped; continue; }

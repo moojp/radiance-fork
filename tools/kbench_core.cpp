@@ -2,6 +2,7 @@
 #include "kbench_core.h"
 #include "format/radfile.h"
 #include "rad_format.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 
 #include <algorithm>
@@ -1138,6 +1139,20 @@ std::string rows_file_name(const std::string& fixture_path, const std::string& l
     const size_t dot = stem.rfind('.');
     if (dot != std::string::npos) stem = stem.substr(0, dot);
     return "kbench_rows_" + stem + "_" + lib + ".txt";
+}
+
+/* ================================================================== derived inputs */
+bool a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
+                      float* a_sum, int64_t n_groups, int64_t mpad) {
+    if (!a || !a_sum || m < 0 || group <= 0 || n_groups * group != k || mpad < m) return false;
+    for (int64_t gi = 0; gi < n_groups; ++gi)
+        for (int64_t r = 0; r < m; ++r) {
+            int64_t sum = 0;
+            for (int64_t c = gi * group; c < (gi + 1) * group; ++c)
+                sum += a[r * k + (steps ? rad_host::i8_step_pos(c) : c)];
+            a_sum[gi * mpad + r] = (float)sum;
+        }
+    return true;
 }
 
 /* ================================================================== synthetic geometry */
