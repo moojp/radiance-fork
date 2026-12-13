@@ -779,7 +779,9 @@ ROW_GGML("avx_logits_gemm_ggml", "logits_gemm_ggml", "vocab",
 ROW_GGML("avx_embed_lookup_ggml", "embed_lookup_ggml", "vocab",
          "embedding gather from llama.cpp native blocks", DT_FLOAT, L(embed_lookup_ggml)),
 #endif  /* AVX_HAVE_GGML: the native-block rows */
-SIMPLE("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather", DT_FLOAT, L(embed_lookup)),
+ROWL("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather",
+     DT_FLOAT ", or a table of E4M3 / int8 codes with a scale plane, joined", L(embed_lookup),
+     host_layout_embed),
 SIMPLE("avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
        "embedding gather from a table's affine planes in place: u4 codes through a 16-entry table "
        "sixteen at a time at AVX-512, every other form element by element",

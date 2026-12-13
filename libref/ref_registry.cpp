@@ -751,8 +751,9 @@ ROW("ref_all_reduce", "all_reduce", "ar", "sum across ranks, f32, ascending rank
 ROW("ref_all_gather", "all_gather", "ar", "gather every rank's shard", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_gather, nullptr),
 
-SIMPLE("ref_embed_lookup", "embed_lookup", "vocab", "embedding gather", DT_FLOAT,
-       ref_embed_lookup),
+ROWL("ref_embed_lookup", "embed_lookup", "vocab", "embedding gather",
+     DT_FLOAT ", or a table of E4M3 / int8 codes with a scale plane, joined",
+     ref_check_dtypes, ref_embed_lookup, rad_host_planes::host_layout_embed),
 SIMPLE("ref_embed_lookup_q", "embed_lookup_q", "vocab", "embedding gather, one scale for the table",
        DT_ANY, ref_embed_lookup_q),
 ROW_OWN("ref_embed_lookup_planes", "embed_lookup_planes", "vocab",

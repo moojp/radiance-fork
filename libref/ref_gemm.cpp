@@ -613,13 +613,20 @@ int ref_logits_gemm(const RadArgs* a, RadStream) {
  *
  * Every row read is multiplied by `factor`: embed_lookup's `mult`, embed_lookup_q's table scale. */
 static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor* wte,
-                        const RadTensor* x, float factor, const RadTensor* row_scale = nullptr) {
+                        const RadTensor* x, float factor, const RadTensor* row_scale = nullptr,
+                        bool allow_joined = false) {
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
     const int64_t n_vocab = p_int(a, "n_vocab", wte->rank >= 2 ? wte->shape[wte->rank - 2] : 0);
     const int64_t voff = p_int(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
     const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    const bool joined = allow_joined && joined_embedding(wte);
+    if (M <= 0 || numel(tok) < M || (!joined && numel(wte) < n_vocab * n_embd)) return RAD_E_SHAPE;
+    ScaledRows table;
+    if (joined) {
+        const int st = scaled_rows(wte, n_vocab, n_embd, &table);
+        if (st != RAD_OK) return st;
+    }
 
     /* Validated before the loop, since an OpenMP body cannot return. The guard keys on holding the
      * whole vocabulary, not on a zero offset: rank 0 of a vocab-parallel split has offset 0, and
@@ -638,15 +645,19 @@ static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor*
         const bool have_row = id >= 0 && id < n_vocab;
         /* A scale a row (Engram's table): the row's own, in f32, before the one rounding. */
         const float f = have_row && row_scale ? ldt(row_scale, offlin(row_scale, id)) : factor;
-        for (int64_t i = 0; i < n_embd; ++i)
-            stt(x, xb + i * xs, have_row ? ldt(wte, id * ws + i * wc) * f : 0.0f);
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float v = 0.0f;
+            if (have_row) v = (joined ? table.at(id, i) : ldt(wte, id * ws + i * wc)) * f;
+            stt(x, xb + i * xs, v);
+        }
     }
     return RAD_OK;
 }
 
 int ref_embed_lookup(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
-    return embed_gather(a, &a->t[0], &a->t[1], &a->t[2], p_f32(a, "mult", 1.0f));
+    return embed_gather(a, &a->t[0], &a->t[1], &a->t[2], p_f32(a, "mult", 1.0f), nullptr,
+                        /*allow_joined=*/true);
 }
 
 /* A gather from a table stored as single-level affine planes, read in place: no relayout, so a

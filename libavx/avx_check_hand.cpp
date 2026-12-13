@@ -3754,6 +3754,17 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
         return p;
     };
 
+    /* Short plain int8 tables have no room for a joined header. */
+    const int8_t plain[] = { -2, 3, 5, -7 };
+    add(hs, "short plain int8 table", "embed_lookup", 0.0).idx({ 1, 0 })
+        .raw(RAD_I8, { 2, 2 }, plain).z(RAD_F32, { 2, 2 })
+        .pi("M", 2).pi("n_vocab", 2).pi("n_embd", 2).ps("dtype", "f32")
+        .with_oracle(2, { 5, -7, -2, 3 }, 0.0);
+    add(hs, "broadcast plain int8 row", "embed_lookup", 0.0).idx({ 3 })
+        .view(RAD_I8, { 4, 2 }, { 0, 1 }, 2, [](int64_t i) { return (float)(i + 1); })
+        .z(RAD_F32, { 1, 2 }).pi("M", 1).pi("n_vocab", 4).pi("n_embd", 2).ps("dtype", "f32")
+        .with_oracle(2, { 1, 2 }, 0.0);
+
     /* ---- the lm head: E4M3 with a bf16 scale per 128 x 128, int8 with one per (row, 128) ---- *
      * N = 200 gives a second, partial block row and K = 320 a partial last column block. M = 9
      * is past every register block's edge and 5 inside it. */
@@ -3795,6 +3806,42 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                 h.oracle_tol = 1e-5;
                 hs.push_back(std::move(h));
             }
+
+        /* Gather from the same encoding. Include padding and both shard boundaries. */
+        for (const char* adt : { "bf16", "f32" }) {
+            const int64_t off = 17, m = 6;
+            const std::vector<int64_t> ids{ -1, off - 1, off, off + N / 2, off + N - 1, off + N };
+            const auto ep = rp({ { "M", m }, { "n_vocab", N }, { "n_embd", K },
+                                 { "vocab_offset", off } }, { { "dtype", adt } });
+            std::vector<uint8_t> bytes;
+            uint32_t dt = 0;
+            std::string err;
+            if (!join_both(ck, "embed_lookup", ep, 1, w, { 0, 1 }, &bytes, &dt, &err)) {
+                broken.why.push_back(std::string("embed_lookup: ") + err);
+                continue;
+            }
+            const uint32_t out = rad_dtype_parse(adt);
+            const float mult = 1.25f;
+            std::vector<float> expected;
+            if (!W.empty()) {
+                for (int64_t id : ids)
+                    for (int64_t k = 0; k < K; ++k) {
+                        const float x = id < off || id >= off + N ? 0.0f
+                                        : W[(size_t)((id - off) * K + k)] * mult;
+                        expected.push_back(out == RAD_BF16 ? rad_bf16_to_f32(rad_f32_to_bf16(x)) : x);
+                    }
+            }
+            const std::string name = std::string(i8 ? "int8" : "fp8") + " joined table, " + adt;
+            add(hs, name, "embed_lookup", 0.0).idx(ids).joined(dt, { N, K }, bytes)
+                .z(out, { m, K }).pi("M", m).pi("n_vocab", N).pi("n_embd", K)
+                .pi("vocab_offset", off).pf("mult", mult).ps("dtype", adt)
+                .with_oracle(2, std::move(expected), 0.0);
+            if (out == RAD_BF16)
+                add(hs, i8 ? "int8 joined table, invalid id" : "fp8 joined table, invalid id",
+                    "embed_lookup", 0.0).idx({ 0, N }).joined(dt, { N, K }, bytes)
+                    .z(out, { 2, K }).pi("M", 2).pi("n_vocab", N).pi("n_embd", K)
+                    .ps("dtype", adt).refuses(RAD_E_INVAL);
+        }
 
         /* logit_rerank over the same head: candidates across both block rows, a pad, and ids
          * outside this rank's rows. */
@@ -4051,7 +4098,7 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
  * compute is RAD_E_DTYPE, and a single plane is stored as it is (RAD_E_UNSUPPORTED). */
 bool planes_refusals(const Check& ck, int* run) {
     struct R { const char* what; const char* op; int opd; std::vector<RadParam> p; RadEncoding e;
-               std::vector<int> sel; int want; };
+               std::vector<int> sel; int want; int64_t rows = 256, cols = 256; };
     std::vector<R> rs;
     auto P = [](std::initializer_list<std::pair<const char*, long long>> ints, const char* dtype) {
         std::vector<RadParam> p;
@@ -4069,6 +4116,15 @@ bool planes_refusals(const Check& ck, int* run) {
     const auto gq = [&](const char* dt) {
         return P({ { "M", 4 }, { "N", 256 }, { "K", 256 }, { "group", 128 } }, dt);
     };
+    rs.push_back({ "a plain bf16 embedding", "embed_lookup", 1, head, rad_enc_plain(RAD_BF16),
+                   { 0 }, RAD_E_UNSUPPORTED });
+    rs.push_back({ "a short joined embedding", "embed_lookup", 1,
+                   P({ { "M", 1 }, { "n_vocab", 2 }, { "n_embd", 2 } }, "f32"),
+                   rad_enc_affine(RAD_I8, RAD_F32, 1, 2), { 0, 1 }, RAD_E_SHAPE, 2, 2 });
+    rs.push_back({ "an int8 embedding under fwht128", "embed_lookup", 1, head,
+                   [] { RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+                        rad_enc_copy_str(e.transform, "fwht128"); return e; }(), { 0, 1 },
+                   RAD_E_DTYPE });
     rs.push_back({ "a u4 head", "logits_gemm", 1, head, rad_enc_affine(RAD_U4, RAD_BF16, 1, 128),
                    { 0, 1 }, RAD_E_DTYPE });
     rs.push_back({ "an fp8 head under fwht128", "logits_gemm", 1, head,
@@ -4091,6 +4147,7 @@ bool planes_refusals(const Check& ck, int* run) {
                    zp(RAD_U4, RAD_U8, 128, nullptr), { 1, 2 }, RAD_E_DTYPE });
     bool ok = true;
     for (R& r : rs) {
+        if (!ck.only_op.empty() && ck.only_op != r.op) continue;
         for (const Lib* lib : { ck.ref, ck.lib }) {
             const RadKernelInfo* k = lib->row(r.op);
             if (!k || !k->layout) {
@@ -4103,7 +4160,7 @@ bool planes_refusals(const Check& ck, int* run) {
             std::vector<RadTensor> t(r.sel.size());
             for (size_t i = 0; i < r.sel.size(); ++i) {
                 int64_t pr = 0, pc = 0;
-                rad_enc_plane_dims(&r.e.plane[r.sel[i]], 256, 256, &pr, &pc);
+                rad_enc_plane_dims(&r.e.plane[r.sel[i]], r.rows, r.cols, &pr, &pc);
                 t[i] = RadTensor{};
                 t[i].dtype = r.e.plane[r.sel[i]].dtype;
                 t[i].rank = 2;
@@ -4955,7 +5012,8 @@ bool hand_cases(const Check& ck) {
         ok = false;
         fails += cf;
     }
-    if (ck.only_op.empty() || ck.only_op == "gemm_nt_q" || ck.only_op == "logits_gemm") {
+    if (ck.only_op.empty() || ck.only_op == "gemm_nt_q" || ck.only_op == "logits_gemm" ||
+        ck.only_op == "embed_lookup") {
         int lay = 0;
         if (!planes_refusals(ck, &lay)) { ok = false; ++fails; }
         run += lay > 0;
