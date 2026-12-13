@@ -29,6 +29,8 @@
 
 namespace rad {
 
+class Geometry;
+
 /* Positions sampled per output operand. Fixed because it is baked into every recorded file. */
 constexpr int KF_SAMPLES = 1024;
 
@@ -226,6 +228,31 @@ int64_t kf_vocab_rows(const std::vector<KfOperand>& opd);
  * call kf_draw_table to learn why). */
 void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t vocab_rows,
              uint64_t seed, std::vector<uint8_t>* out);
+
+/* An input that a model's own op computes from another input is derived from that input, not
+ * drawn: a drawn one sets the reference apart from a kernel that does not read it. Today an
+ * `a_sum` beside an `a` (gemm_nt_q's) is quant_act_i8's code sums of `a`: the reference removes
+ * the zero point through it, while a kernel may fold the zero into its codes and never read it
+ * (libhalo's w2a8). Every drawer -- the recorder, the replay, rad-kbench's model path, rad-tune --
+ * draws operand `from` first and then derives `k` over its drawn bytes, so all of them agree. */
+struct KfDerived {
+    size_t k = 0, from = 0;
+};
+std::vector<KfDerived> kf_derived_inputs(const RadOpSchema* schema,
+                                         const std::vector<KfOperand>& opd);
+
+/* Writes operand `d.k`'s derived values over `out`, its drawn bytes, from operand `d.from`'s
+ * bytes. False, leaving `out` as drawn, when the operands or `g` do not fit the derivation. */
+bool kf_derive(const KfDerived& d, const std::vector<KfOperand>& opd, const Geometry& g,
+               const uint8_t* from, uint8_t* out);
+
+/* quant_act_i8's `a_sum`: the code sums of `a` [m, k] per `group` columns, group-major
+ * [n_groups][mpad] (libref/ref_quant.cpp). With `steps`, `a` is stored in quant_act_i8's step
+ * order (rad_host::i8_step_pos) and the sums run over the logical columns, as quant_act_i8 takes
+ * them, for a group of any width. Rows from m to mpad keep what they held. False, writing
+ * nothing, when the shapes disagree. */
+bool kf_a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
+                         float* a_sum, int64_t n_groups, int64_t mpad);
 
 /* Reduce a widened output to the reference's three quantities; used on the oracle's output when
  * recording and the kernel's when replaying. */

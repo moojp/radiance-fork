@@ -1477,6 +1477,15 @@ bool Replay::draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why
         kf_draw(c.opd, k, c.m, vocab_rows, kf_operand_seed(c.seed, (int)k), bytes.get());
         out.bytes = bytes;
     }
+    /* Inputs derived from others, as the recorder derived them (kf_derive). */
+    const Geometry g = case_geometry(c);
+    for (const KfDerived& d : kf_derived_inputs(reg_->schema(c.op), c.opd)) {
+        const Drawn& src = (*in)[d.from];
+        Drawn& dst = (*in)[d.k];
+        if (!src.bytes || !dst.bytes) continue;
+        auto bytes = std::make_shared<Bytes>(*dst.bytes);
+        if (kf_derive(d, c.opd, g, src.bytes->data(), bytes->data())) dst.bytes = bytes;
+    }
     return true;
 }
 
@@ -3219,29 +3228,12 @@ int main(int argc, char** argv) {
                     t_test[k] = mk(bufs[k]);
                     t_ref[k]  = mk(ref_out[k]);
                 }
-                /* gemm_nt_q's `a_sum` derives from its `a` (kb::a_sum_from_codes); both sides
-                 * read the derived sums. */
-                if (!unusable && o.op == "gemm_nt_q") {
-                    auto opd = [&](const char* name) {
-                        for (size_t j = 0; j < sh.size() && (int)j < o.schema->n_operands; ++j)
-                            if (o.schema->operands[j].name &&
-                                !std::strcmp(o.schema->operands[j].name, name))
-                                return (int)j;
-                        return -1;
-                    };
-                    const int ia = opd("a"), is = opd("a_sum");
-                    long long grp = 0;
-                    if (ia >= 0 && is >= 0 && !sh[ia].absent && !sh[is].absent &&
-                        sh[ia].dtype == RAD_I8 && sh[ia].shape.size() == 2 &&
-                        sh[is].dtype == RAD_F32 && sh[is].shape.size() == 2 &&
-                        g.get_i("group", &grp) &&
-                        kb::a_sum_from_codes((const int8_t*)bufs[ia].data(), sh[ia].shape[0],
-                                             sh[ia].shape[1], grp,
-                                             rad_host::i8_steps_dtype(g.get_s("dtype")),
-                                             (float*)bufs[is].data(), sh[is].shape[0],
-                                             sh[is].shape[1]))
-                        std::copy(bufs[is].begin(), bufs[is].end(), ref_out[is].begin());
-                }
+                /* Inputs derived from others (kf_derive), read alike by both sides. */
+                if (!unusable)
+                    for (const KfDerived& d : kf_derived_inputs(o.schema, kop))
+                        if (kf_derive(d, kop, g, bufs[d.from].data(), bufs[d.k].data()))
+                            std::copy(bufs[d.k].begin(), bufs[d.k].end(),
+                                      ref_out[d.k].begin());
                 draw_t.stop();
                 if (unusable) { ++st.skipped; continue; }
 

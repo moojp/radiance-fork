@@ -6,6 +6,7 @@
 #include "kfixture.h"
 #include "opshapes.h"
 #include "format/encoding.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 #include "rad_sample.h"
 
@@ -297,6 +298,48 @@ int Kfixture::load(const std::string& path) {
     const bool ok = r.ok;
     std::fclose(f);
     return ok ? RAD_OK : RAD_E_FORMAT;
+}
+
+std::vector<KfDerived> kf_derived_inputs(const RadOpSchema* schema,
+                                         const std::vector<KfOperand>& opd) {
+    std::vector<KfDerived> out;
+    if (!schema) return out;
+    auto at = [&](const char* name) -> int {
+        for (int j = 0; j < schema->n_operands && j < (int)opd.size(); ++j)
+            if (schema->operands[j].name && !std::strcmp(schema->operands[j].name, name))
+                return opd[(size_t)j].absent ? -1 : j;
+        return -1;
+    };
+    const int a = at("a"), a_sum = at("a_sum");
+    if (a >= 0 && a_sum >= 0) out.push_back({ (size_t)a_sum, (size_t)a });
+    return out;
+}
+
+bool kf_derive(const KfDerived& d, const std::vector<KfOperand>& opd, const Geometry& g,
+               const uint8_t* from, uint8_t* out) {
+    if (d.k >= opd.size() || d.from >= opd.size() || !from || !out) return false;
+    const KfOperand& a = opd[d.from];
+    const KfOperand& s = opd[d.k];
+    long long group = 0;
+    if (a.dtype != RAD_I8 || a.shape.size() != 2 || s.dtype != RAD_F32 || s.shape.size() != 2 ||
+        !g.get_i("group", &group))
+        return false;
+    return kf_a_sum_from_codes((const int8_t*)from, a.shape[0], a.shape[1], group,
+                               rad_host::i8_steps_dtype(g.get_s("dtype")), (float*)out,
+                               s.shape[0], s.shape[1]);
+}
+
+bool kf_a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
+                         float* a_sum, int64_t n_groups, int64_t mpad) {
+    if (!a || !a_sum || m < 0 || group <= 0 || n_groups * group != k || mpad < m) return false;
+    for (int64_t gi = 0; gi < n_groups; ++gi)
+        for (int64_t r = 0; r < m; ++r) {
+            int64_t sum = 0;
+            for (int64_t c = gi * group; c < (gi + 1) * group; ++c)
+                sum += a[r * k + (steps ? rad_host::i8_step_pos(c) : c)];
+            a_sum[gi * mpad + r] = (float)sum;
+        }
+    return true;
 }
 
 void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t* nonfinite,

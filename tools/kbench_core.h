@@ -444,17 +444,6 @@ Ratchet ratchet(const std::set<std::string>& listed, const std::set<std::string>
 /* The ratchet file name for a fixture and library: kbench_rows_<fixture stem>_<library>.txt. */
 std::string rows_file_name(const std::string& fixture_path, const std::string& lib);
 
-/* ================================================================== derived inputs */
-/* gemm_nt_q's `a_sum` is not an independent input but quant_act_i8's code sums of `a` per `group`
- * columns, group-major [k/group][mpad] (libref/ref_quant.cpp). The reference removes the zero
- * point through it while a kernel may fold the zero into its codes and never read it (libhalo's
- * w2a8), so a drawn one sets the two sides apart by that term. With `steps`, `a` is stored in
- * quant_act_i8's step order (rad_host::i8_step_pos) and the sums run over the logical columns, as
- * quant_act_i8 takes them, for a group of any width. Rows from m to mpad are left as they are.
- * False, writing nothing, when the shapes disagree. */
-bool a_sum_from_codes(const int8_t* a, int64_t m, int64_t k, int64_t group, bool steps,
-                      float* a_sum, int64_t n_groups, int64_t mpad);
-
 /* ================================================================== synthetic geometry */
 /* Moves `g` into a kernel row's constraints where a single parameter can satisfy one: an EQ value,
  * the first IN value, a violated LE or GE edge, the next DIV multiple. Returns true when every
