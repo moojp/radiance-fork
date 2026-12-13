@@ -444,10 +444,12 @@ extern "C" int r4d_rad_conv1d(const RadArgs* a, RadStream s) {
      * two segments is one pass. A STRIDE is the exception, and only a stride: with more than one
      * segment a stride's output rows do not tile the input's, each segment's count rounding down
      * on its own. cu's values are not read here at all; it is a device operand and the kernel is
-     * the only place they are known. */
-    if (padded && (rx + 2 * pp < dil * (k - 1) + 1 ||
-                   ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1 ||
-                   (st > 1 && n_seq != 1)))
+     * the only place they are known.
+     *
+     * An input shorter than the kernel's reach, which PyTorch refuses, gets libref's rows: the
+     * formula's quotient rounds toward zero, so a reach past the padded input by less than a stride
+     * is one row over zeros, and a longer one no row (refused above as ry <= 0). */
+    if (padded && (ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1 || (st > 1 && n_seq != 1)))
         return R4D_NO(RAD_E_SHAPE);
     const uint16_t* bp = b ? (const uint16_t*)b->data : nullptr;
     /* Both kernels read input row row * stride + tap * dil - pad: half the reach a side, all of
