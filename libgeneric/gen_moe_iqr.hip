@@ -19,10 +19,14 @@
  * (weight, row): the masked hash bytes against the activation byte replicated, which is
  * (w + 126) * x, with -126 * x folded in once a row and 128-K block for all sixteen weight rows
  * (v_dot4_i32_i8 on gfx906, v_dot4c on gfx908/gfx103x, v_dot4_i32_iu8 on gfx11/gfx12), plus
- * plain loads and 32-lane xor shuffles. A 32-lane group decodes a unit where it reads it, for each of up
- * to four sorted rows of one expert that share it, and the eight groups of a workgroup take eight
- * 16-row weight tiles. The kernel is instantiated per (code bits, state bits), so every bit
- * position of the decode is a constant and the code words stay in registers. Each (row, 128-K block)
+ * plain loads and 32-lane xor shuffles. Two kernels share that arithmetic. At decode (fewer sorted
+ * rows than experts) a 32-lane group decodes a unit where it reads it, for its one sorted row, and
+ * the eight groups of a workgroup take eight 16-row weight tiles. At prefill a workgroup takes 32
+ * sorted rows and one tile: for each run of those rows with one expert, its groups decode eight
+ * 128-K blocks at a time into LDS as packed int8 words, and every row of the run is taken
+ * through them with one dot4 per four (weight, row) products, so a unit is decoded once for up to
+ * 32 rows. Both are instantiated per (code bits, state bits), so every bit position of the decode
+ * is a constant and the code words stay in registers. Each (row, 128-K block)
  * sum is exact in int32 and folded under the
  * activation's scale times the block's factor in f32; the row's own scale meets the sum at the
  * store. The product agrees with libref to f32 rounding (summation order), not bit for bit.
@@ -39,8 +43,9 @@ namespace {
 
 using namespace rad_gpu_iqr;
 
-constexpr int kGroups = 8;            /* weight tiles a workgroup */
-constexpr int kRows = 4;              /* sorted rows a workgroup, when runs can share a tile */
+constexpr int kGroups = 8;            /* 32-lane groups a workgroup */
+constexpr int kGRows = 4;             /* sorted rows a group in the grouped kernel */
+constexpr int kGBlock = kGroups * kGRows;   /* sorted rows a grouped workgroup */
 
 struct Cls {
     /* Entry j = expert (j << cshift | q): through a device table of pointers when the operand is
@@ -94,6 +99,18 @@ __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
 #else
     return c + (int)(h & 0xFFu) * (int8_t)xr + (int)((h >> 8) & 0xFFu) * (int8_t)(xr >> 8) +
            (int)((h >> 16) & 0xFFu) * (int8_t)(xr >> 16) + (int)(h >> 24) * (int8_t)(xr >> 24);
+#endif
+}
+
+/* c + the four signed bytes of w . the four signed bytes of x, exact in int32. */
+__device__ __forceinline__ int dot4_ss(uint32_t w, uint32_t x, int c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, (int)w, true, (int)x, c, false);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sdot4((int)w, (int)x, c, false);
+#else
+    return c + (int)(int8_t)w * (int8_t)x + (int)(int8_t)(w >> 8) * (int8_t)(x >> 8) +
+           (int)(int8_t)(w >> 16) * (int8_t)(x >> 16) + (int)(int8_t)(w >> 24) * (int8_t)(x >> 24);
 #endif
 }
 
@@ -177,10 +194,33 @@ __device__ __forceinline__ void tile_dot(const uint32_t (&own)[2 * B], const uin
     (row_dot<B, L, R, Q>(own, up, A, Bc, xr, corr, sa, r0, r1, acc), ...);
 }
 
-/* R sorted rows a workgroup. kRows lets a run of rows with one expert share each decoded unit;
- * 1 is for calls whose rows are mostly one an expert (a decode step: top_k rows a token, each
- * its own expert), where a four-row workgroup would walk four experts one after another and the
- * grid would hold a quarter of the workgroups. Each row's sums are the same either way. */
+/* Tile row Q's four int8 weights of the lane's columns, packed low column first: each the
+ * state's hash byte sum less 126 (-126 .. 126), so the dot4 of this word with four activation
+ * bytes is exactly the c + (w + 126) * x - 126 * x of row_dot. */
+template <uint32_t B, uint32_t L, uint32_t Q>
+__device__ __forceinline__ uint32_t weight_word(const uint32_t (&own)[2 * B],
+                                                const uint32_t (&up)[2 * B], uint32_t A,
+                                                uint32_t Bc) {
+    const int w0 = dot4_acc(mad_hash(trellis_state<B, L, 0, Q>(own, up), A, Bc), 0x01010101u, -126);
+    const int w1 = dot4_acc(mad_hash(trellis_state<B, L, 1, Q>(own, up), A, Bc), 0x01010101u, -126);
+    const int w2 = dot4_acc(mad_hash(trellis_state<B, L, 2, Q>(own, up), A, Bc), 0x01010101u, -126);
+    const int w3 = dot4_acc(mad_hash(trellis_state<B, L, 3, Q>(own, up), A, Bc), 0x01010101u, -126);
+    return ((uint32_t)w0 & 0xFFu) | ((uint32_t)w1 & 0xFFu) << 8 | ((uint32_t)w2 & 0xFFu) << 16 |
+           (uint32_t)w3 << 24;
+}
+
+/* The lane's sixteen weight words of one unit into dst[Q * 32]. */
+template <uint32_t B, uint32_t L, uint32_t... Q>
+__device__ __forceinline__ void unit_words(const uint32_t (&own)[2 * B], const uint32_t (&up)[2 * B],
+                                           uint32_t A, uint32_t Bc, uint32_t* dst,
+                                           std::integer_sequence<uint32_t, Q...>) {
+    ((dst[Q * 32] = weight_word<B, L, Q>(own, up, A, Bc)), ...);
+}
+
+/* R sorted rows a workgroup, each group its own 16-row weight tile, the unit decoded in registers
+ * where it is read. The launch uses R = 1, for calls whose rows are mostly one an expert (a decode
+ * step: top_k rows a token, each its own expert); calls with as many rows as experts go to
+ * moe_iqr_grouped_kernel, whose sums are the same. */
 template <uint32_t B, uint32_t L, int R>
 __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
     const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
@@ -305,6 +345,154 @@ __global__ __launch_bounds__(kGroups * 32) void moe_iqr_kernel(MoeP P) {
     }
 }
 
+/* Prefill-shaped calls: kGBlock sorted rows and one 16-row weight tile a workgroup. For each run
+ * of the block's rows that share an expert, the tile is decoded once, kGroups 128-K blocks at a
+ * time (group g decodes block g of the slab into LDS as packed int8 words), and every group then
+ * takes its kGRows rows of the run through those blocks with one dot4 per four (weight, row)
+ * products. Each lane's int32 dot of four columns, its f32 accumulation over the 128-K blocks in
+ * order, the 32-lane sum and the row scale are the ones moe_iqr_kernel does, so every output is
+ * bit-identical to it; only the decode is shared, by kGBlock rows instead of R. */
+template <uint32_t B, uint32_t L>
+__global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_grouped_kernel(MoeP P) {
+    __shared__ uint32_t wl[kGroups][16][32];   /* a slab of the tile: [block][tile row][lane] */
+    __shared__ int sex[kGBlock];               /* each row's expert (row_expert's e) */
+    const int lane = threadIdx.x & 31, grp = threadIdx.x >> 5;
+    const long ib = (long)blockIdx.x * kGBlock;
+    const long i0 = ib + (long)grp * kGRows;
+    const int ncol = (int)blockIdx.y * 16;     /* < P.N: the grid holds N / 16 tiles */
+
+    /* Activation rows as 32 bits (row_expert's tok is a sorted row, under T <= 2^31 - 1, or an
+     * int32 slot over top_k) and the run test against the experts in LDS: the decode runs with
+     * every accumulator live, so registers are short. */
+    int ex[kGRows], tk[kGRows];
+#pragma unroll
+    for (int r = 0; r < kGRows; ++r) {
+        const RowEx x = row_expert(P, i0 + r);
+        ex[r] = x.e;
+        tk[r] = (int)x.tok;
+        if (lane == 0) sex[grp * kGRows + r] = x.e;
+    }
+    /* Zero rows, and each part's columns past a narrower expert's rows. */
+#pragma unroll
+    for (int r = 0; r < kGRows; ++r) {
+        if (ex[r] == -2) continue;
+        uint16_t* yr = P.y + (i0 + r) * P.y_ld + ncol;
+        if (ex[r] == -1) {
+            if (lane < 16) yr[lane] = 0;
+            continue;
+        }
+        const int fc = cls_at(P, ex[r] & ((1 << P.cshift) - 1)).fc;
+        const int j = (ncol + lane) % P.fy;
+        if (lane < 16 && j >= fc) yr[lane] = 0;
+    }
+    __syncthreads();
+
+    constexpr uint32_t seg = 8u * B;             /* a lane segment's bytes */
+    constexpr uint32_t ub = 256u * B;            /* a unit's bytes */
+    const int pp = ncol / P.fy, j0 = ncol - pp * P.fy;
+
+    /* Runs in order; every branch here is uniform over the workgroup (sex, ncol, the class). Rows
+     * of another kind (a zero row, one left alone) inside a run are skipped, not a run break. */
+    for (int c = 0; c < kGBlock;) {
+        while (c < kGBlock && sex[c] < 0) ++c;
+        if (c >= kGBlock) break;
+        const int e = sex[c];
+        int c1 = c + 1;
+        while (c1 < kGBlock && (sex[c1] == e || sex[c1] < 0)) ++c1;
+
+        const Cls C = cls_at(P, e & ((1 << P.cshift) - 1));
+        if (j0 >= C.fc) { c = c1; continue; }    /* zeroed above */
+        const int idx = e >> P.cshift;
+        const uint8_t* W = C.wstr ? (const uint8_t*)C.w + (size_t)idx * (size_t)C.wstr
+                                  : (const uint8_t*)C.w[idx];
+        const uint8_t* S = C.sstr ? (const uint8_t*)C.s + (size_t)idx * (size_t)C.sstr
+                                  : (const uint8_t*)C.s[idx];
+        const int nkb = C.k / 128;
+        const int wr0 = pp * C.fc + j0;          /* a multiple of 16: fc and fy are */
+        const int rt = wr0 / 16;
+        const int rp = rt % P.run_tiles == 0 ? rt + P.run_tiles - 1 : rt - 1;
+
+        const Form f{ kTrellisMad, B, 0, L, 0, kRowF32, 0 };
+        const uint32_t* ab = (const uint32_t*)(W + aux_off(f, C.n, C.k));
+        const uint32_t A = ab[0], Bc = ab[1];
+        const float* rs = (const float*)S;
+        const float* cf = (const float*)(S + cf_off(f, C.n, C.k));
+
+        /* This group's rows of the run (in registers: r is a constant once unrolled). */
+        bool on[kGRows];
+        bool any = false;
+#pragma unroll
+        for (int r = 0; r < kGRows; ++r) {
+            const int rr = grp * kGRows + r;
+            on[r] = rr >= c && rr < c1 && sex[rr] == e;
+            any = any || on[r];
+        }
+
+        float acc[kGRows][16];
+#pragma unroll
+        for (int r = 0; r < kGRows; ++r)
+#pragma unroll
+            for (int q = 0; q < 16; ++q) acc[r][q] = 0.0f;
+
+        for (int s0 = 0; s0 < nkb; s0 += kGroups) {
+            const int kbd = s0 + grp;
+            if (kbd < nkb) {
+                uint32_t own[2 * B], up[2 * B];
+                const uint32_t* po = (const uint32_t*)(W + ((size_t)rt * nkb + kbd) * ub + lane * seg);
+                const uint32_t* pu = (const uint32_t*)(W + ((size_t)rp * nkb + kbd) * ub + lane * seg);
+#pragma unroll
+                for (uint32_t d = 0; d < 2 * B; ++d) { own[d] = po[d]; up[d] = pu[d]; }
+                unit_words<B, L>(own, up, A, Bc, &wl[grp][0][lane],
+                                 std::make_integer_sequence<uint32_t, 16>{});
+            }
+            __syncthreads();
+            const int ns = nkb - s0 < kGroups ? nkb - s0 : kGroups;
+            if (any) {
+                for (int kl = 0; kl < ns; ++kl) {
+                    const int kb = s0 + kl;
+                    const float f_kb = cf[kb];
+                    const int kk = kb * 128 + lane * 4;
+                    uint32_t aw[kGRows];
+                    float sa[kGRows];
+#pragma unroll
+                    for (int r = 0; r < kGRows; ++r) {
+                        aw[r] = 0u;
+                        sa[r] = 0.0f;
+                        if (!on[r]) continue;
+                        const long t = (long)tk[r];
+                        aw[r] = *(const uint32_t*)(P.a + t * P.a_ld + kk);
+                        sa[r] = __fmul_rn(P.as[t * P.as_ld + (kk >> P.a_shift)], f_kb);
+                    }
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        const uint32_t w = wl[kl][q][lane];
+#pragma unroll
+                        for (int r = 0; r < kGRows; ++r) {
+                            if (!on[r]) continue;
+                            const int d = dot4_ss(w, aw[r], 0);
+                            acc[r][q] = __fadd_rn(acc[r][q], __fmul_rn((float)d, sa[r]));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        /* Every group takes part in the shuffles, whether or not it holds a row of the run, so
+         * the two groups of a 64-lane wave never diverge around one. */
+#pragma unroll
+        for (int r = 0; r < kGRows; ++r) {
+            uint16_t* yr = P.y + (i0 + r) * P.y_ld + ncol;
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                const float sum = gen_wave_sum32(acc[r][q]);
+                if (on[r] && lane == q) yr[q] = gen_f2bf(__fmul_rn(sum, rs[wr0 + q]));
+            }
+        }
+        c = c1;
+    }
+}
+
 int launch(const RadArgs* a, RadStream stream, int ncls) {
     const RadTensor* Aq = gen_opt(a, 0);
     const RadTensor* As = gen_opt(a, 1);
@@ -424,18 +612,21 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
     P.a_shift = a_group == 256 ? 8 : 7;
     P.run_tiles = (int)(run / 16);
 
-    /* Fewer sorted rows than experts: most rows are the only one of their expert, so a row a
-     * workgroup (four times the workgroups, no expert walked serially). */
-    const int rows = T < n_expert ? 1 : kRows;
+    /* Fewer sorted rows than experts (a decode step): most rows are the only one of their
+     * expert, so a row a workgroup and each group its own weight tile. Otherwise (prefill) the
+     * grouped kernel: 32 rows and one tile a workgroup, the tile decoded once a run. */
+    const bool grouped = T >= n_expert;
     const long long tiles = N / 16;
-    const dim3 grid((unsigned)((T + rows - 1) / rows), (unsigned)((tiles + kGroups - 1) / kGroups));
+    const dim3 grid = grouped
+        ? dim3((unsigned)((T + kGBlock - 1) / kGBlock), (unsigned)tiles)
+        : dim3((unsigned)T, (unsigned)((tiles + kGroups - 1) / kGroups));
     if (grid.y > 65535) return GEN_NO(RAD_E_SHAPE);
     const dim3 block(kGroups * 32);
     hipStream_t st = (hipStream_t)stream;
 #define GEN_MOEIQR_CASE(b_, l_)                                                                    \
     else if (fm.bits == b_ && fm.L == l_) {                                                       \
-        if (rows == 1) GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);     \
-        else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, kRows>), grid, block, st, P);           \
+        if (grouped) GEN_KLAUNCH(GEN_KNAME(moe_iqr_grouped_kernel<b_, l_>), grid, block, st, P);  \
+        else GEN_KLAUNCH(GEN_KNAME(moe_iqr_kernel<b_, l_, 1>), grid, block, st, P);               \
     }
     if (false) {}
     GEN_MOEIQR_CASE(2, 16) GEN_MOEIQR_CASE(3, 16) GEN_MOEIQR_CASE(4, 16)
