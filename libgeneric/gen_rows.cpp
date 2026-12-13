@@ -2280,6 +2280,7 @@ extern "C" int rad_kernel_chain(int i) {
         "cast_bf16",
         "embed_lookup_bf16",
         "gather_rows_bf16",
+        "gdn_gated_rmsnorm_h128_bf16",
         "gelu_mul_bf16",
         "gemm_nt_f32_bf16",
         "kv_store_bf16",
