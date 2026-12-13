@@ -9,6 +9,9 @@
  * input_audio part. The reference is transformers' modeling_qwen3_asr (5.18) with its
  * Qwen3ASRFeatureExtractor, which core/mm reproduces (AudioFamily::Qwen3ASR).
  *
+ * The same plugin serves Qwen3-ForcedAligner, the family's token classifier over the same
+ * encoder: POST /v1/audio/align (THE ALIGNER, below).
+ *
  * ============================== The shape, at 1.7B ==============================
  *
  *   audio encoder: log-mel [frames, 128], convolved one second (100 frames) at a time: three
@@ -57,6 +60,7 @@
 #include <arch/rad_block_attn_q.h>
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_vit.h>
+#include <rad_align.h>
 
 #include <cmath>
 #include <cstring>
@@ -66,9 +70,21 @@ namespace qwen3asr_bf16 {
 
 using namespace rad::arch;
 
-/* The longest clip one encoder pass carries, in seconds: the reference extractor's own chunk
- * length (`chunk_length`), and the clip the transcription route cuts longer audio into. */
+/* The longest clip one encoder pass carries, in seconds: for the recogniser the reference
+ * extractor's own chunk length (`chunk_length`), the clip the transcription route cuts longer
+ * audio into; for the aligner the five minutes it is released for, which its reference reads in
+ * one pass (the extractor pads to 30 s and does not truncate). */
 constexpr int64_t kPassSeconds = 30;
+constexpr int64_t kAlignPassSeconds = 300;
+
+/* Qwen3-ForcedAligner: the same checkpoint layout under a token classifier (THE ALIGNER, below). */
+static bool is_aligner(const RadModelMeta* m) {
+    return std::strstr(rad_meta_gets(m, "architectures", ""), "ForTokenClassification") != nullptr;
+}
+
+static int64_t pass_seconds(const RadModelMeta* m) {
+    return is_aligner(m) ? kAlignPassSeconds : kPassSeconds;
+}
 
 /* Rows a chunk of `frames` keeps: three convolutions of kernel 3, stride 2, padding 1. */
 static int64_t post_cnn(int64_t frames) {
@@ -101,11 +117,11 @@ struct AudioTower {
         const char* t = rad_meta_gets(m, "audio_config.model_type", "");
         return t && !std::strcmp(t, "qwen3_asr_encoder");
     }
-    /* The frames a pass of kPassSeconds stages: whole seconds of merge x 13 rows each. */
+    /* The frames a pass of pass_seconds stages: whole seconds of merge x 13 rows each. */
     static int64_t frames_for(const RadModelMeta* m) {
         const int64_t nw = rad_meta_geti(m, "audio_config.n_window", 0);
         if (nw <= 0) return 0;
-        return kPassSeconds * kMerge * post_cnn(2 * nw);
+        return pass_seconds(m) * kMerge * post_cnn(2 * nw);
     }
 
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
@@ -335,7 +351,7 @@ struct AudioTower {
                         "rows; %lld frames a pass (%lld s) -> %lld rows of %lld",
                      (long long)C, (long long)nmel, (long long)depth, (long long)H,
                      (long long)heads, (long long)hd, (long long)ffn, (long long)block,
-                     (long long)P, (long long)kPassSeconds, (long long)R, (long long)n_embd);
+                     (long long)P, (long long)pass_seconds(m), (long long)R, (long long)n_embd);
         }
         on = true;
         return RAD_OK;
@@ -413,10 +429,311 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
+/* ============================== THE ALIGNER ==============================
+ *
+ * Qwen3-ForcedAligner (Qwen3ASRForTokenClassification): the recogniser's audio encoder and
+ * projector over a Qwen3 decoder whose last hidden state goes, after the final norm, through a
+ * bias-free `score` linear into timestamp classes, `timestamp_segment_time` ms each. The prompt is
+ * the clip, then each word of the transcript followed by two <timestamp> markers, its start and
+ * its end (the reference's chat template); the answer is the argmax class at every marker. One
+ * forward pass, nothing generated.
+ *
+ * So it is served as an embedding model (rad_declare_pooled): the engine runs a request whole in
+ * one step with no KV cache and no sampler, and the attention is dense and causal over the step's
+ * sequences, as qwen3_embed's is. The server hands the markers' positions as the sequence's words
+ * (abi/rad_align.h); the plugin gathers those rows, scores them in bf16 as the reference's bf16
+ * linear does, and takes each row's argmax with row_topk (ties to the lower class, torch's
+ * argmax). The pooled row is row_topk's (class, logit) pairs, copied byte for byte. */
+struct Aligner {
+    struct Layer {
+        rad_weight norm = 0, ff_norm = 0, qkv = 0, qnorm = 0, knorm = 0, out = 0, gu = 0, down = 0;
+        rad_op pre = 0, project = 0, qk_norm = 0, rotary = 0, attn = 0, output = 0, add = 0;
+        rad_op pre_ff = 0, gate_up = 0, silu = 0, mul = 0, ffn_down = 0, add_ff = 0;
+    };
+    Geom g{};
+    int64_t n_class = 0;
+    rad_buf x = 0, h = 0, qkv = 0, a = 0, o = 0, gu = 0, ff = 0, marks = 0, scores = 0;
+    rad_buf idx = 0, val = 0, pairs = 0, pooled = 0;
+    rad_weight tok = 0, norm = 0, head = 0;
+    rad_op embed = 0, final_norm = 0, gather = 0, project = 0, topk = 0, fill = 0, copy = 0;
+    bool media = false;
+    MediaRows mrows{};
+    AudioTower aud{};
+    std::vector<Layer> layers;
+};
+
+static Aligner g_align[MAX_SLOTS];
+static bool g_aligns[MAX_SLOTS];
+
+static int declare_aligner(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    Aligner& m = g_align[rad_build_slot(ctx)];
+    m = Aligner{};
+    if (ctx->world_size > 1 || ctx->rank || ctx->is_draft) {
+        fprintf(stderr, "radiance: qwen3asr: the forced aligner runs at tensor parallelism 1 and "
+                        "has no drafter\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    Geom& g = m.g;
+    if (!(g.theta > 0.0f)) g.theta = (float)rad_meta_getf(meta, "rope_parameters.rope_theta", 0.0);
+    if (meta->n_expert > 0 || rad_meta_geti(meta, "text_config.use_sliding_window", 0) ||
+        !(g.theta > 0.0f) || g.head_dim <= 0 || g.head_dim % 2 || g.n_head_kv <= 0 ||
+        g.n_head % g.n_head_kv) {
+        fprintf(stderr, "radiance: qwen3asr: the aligner's decoder is not the dense, "
+                        "full-attention Qwen3 this plugin serves\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    Names nm(ctx->scope);
+    const int64_t T = g.max_tok, S = g.max_seqs, E = g.n_embd, Q = g.q_dim(), K = g.kv_dim(),
+                  F = g.n_ff, MK = RAD_ALIGN_MAX_MARKERS, PD = RAD_ALIGN_POOLED;
+    RAD_ARCH_TRY(rad_declare_plugin_words(b, RAD_ALIGN_MAX_WORDS));
+
+    /* ---- weights: the decoder as the recogniser's, with no lm_head; the score head. */
+    const char* pre = "model.language_model";
+    auto weight = [&](const char* dest, const char* src, std::initializer_list<int64_t> shape,
+                      RadWeightGroup group, uint32_t dtype = RAD_BF16) -> rad_weight {
+        if (map_copy(b, dest, src) < 0) return 0;
+        return decl_w(b, dest, dtype, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
+    };
+    RAD_ARCH_TRY(map_copy(b, nm.f("score.weight"), nm.ckpt("score.weight")));
+    int64_t hs[RAD_MAX_RANK] = {};
+    uint32_t hr = 0;
+    RadEncoding he{};
+    if (rad_weight_encoding(b, nm.f("score.weight"), &he, hs, &hr) == RAD_OK && hr == 2 &&
+        hs[1] == E)
+        m.n_class = hs[0];
+    /* row_topk reads a row eight columns at a time. */
+    if (m.n_class <= 0 || m.n_class % 8) {
+        fprintf(stderr, "radiance: qwen3asr: the aligner's score.weight is not [classes, %lld] "
+                        "with a multiple of 8 classes\n", (long long)E);
+        return RAD_E_UNSUPPORTED;
+    }
+    m.head = decl_w(b, nm.f("score.weight"), RAD_BF16, {m.n_class, E}, RAD_ACCESS_PER_TOKEN,
+                    RAD_SHARD_NONE, grp_model());
+    m.tok  = weight(nm.f("token_embd.weight"), nm.ckpt("%s.embed_tokens.weight", pre),
+                    {g.n_vocab, E}, grp_model());
+    m.norm = weight(nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", pre), {E}, grp_model(),
+                    RAD_F32);
+    if (!m.head || !m.tok || !m.norm) return RAD_E_INVAL;
+
+    /* ---- activations. `pairs` is MK rows longer than any step's markers: the last sequence's
+     * pooled row is copied from MK pairs, its own and then filler. */
+    m.x      = decl_b(b, nm.f("x"),       RAD_BF16, {T, E});
+    m.h      = decl_b(b, nm.f("h"),       RAD_BF16, {T, E});
+    m.qkv    = decl_b(b, nm.f("qkv"),     RAD_BF16, {T, Q + 2 * K});
+    m.a      = decl_b(b, nm.f("attn"),    RAD_BF16, {T, Q});
+    m.o      = decl_b(b, nm.f("o"),       RAD_BF16, {T, E});
+    m.gu     = decl_b(b, nm.f("gate_up"), RAD_BF16, {T, 2 * F});
+    m.ff     = decl_b(b, nm.f("ff"),      RAD_BF16, {T, F});
+    m.marks  = decl_b(b, nm.f("marks"),   RAD_BF16, {T, E});
+    m.scores = decl_b(b, nm.f("scores"),  RAD_BF16, {T, m.n_class});
+    m.idx    = decl_b(b, nm.f("class"),   RAD_I32,  {T, 1});
+    m.val    = decl_b(b, nm.f("logit"),   RAD_F32,  {T, 1});
+    m.pairs  = decl_b(b, nm.f("pairs"),   RAD_F32,  {T + MK, 2});
+    m.pooled = decl_b(b, nm.f("pooled"),  RAD_F32,  {S, PD}, RAD_BUF_PERSIST);
+    if (!m.x || !m.h || !m.qkv || !m.a || !m.o || !m.gu || !m.ff || !m.marks || !m.scores ||
+        !m.idx || !m.val || !m.pairs || !m.pooled)
+        return RAD_E_INVAL;
+    RAD_ARCH_TRY(rad_declare_pooled(b, m.pooled));
+
+    auto rms = [&](rad_weight w) {
+        return RAD_OP(b, "rmsnorm", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                      RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")), RAD_WEIGHTS(w));
+    };
+    auto gemm = [&](int64_t n, int64_t k, rad_weight w) {
+        return RAD_OP(b, "gemm_nt", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", n),
+                      RAD_INT("K", k), RAD_STR("dtype", "bf16")), RAD_WEIGHTS(w));
+    };
+    auto unary = [&](const char* op, int64_t n) {
+        return RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", n),
+                      RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS);
+    };
+    m.embed = rw(b, RAD_OP(b, "embed_lookup", RAD_PARAMS(RAD_RANGE("M", 1, T),
+                 RAD_INT("n_embd", E), RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16")),
+                 RAD_WEIGHTS(m.tok)), {}, {m.x});
+    m.media = AudioTower::present(meta) && ctx->max_audio_frames > 0;
+    if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, E, m.x));
+
+    m.layers.resize((size_t)g.n_layer);
+    for (int i = 0; i < (int)g.n_layer; ++i) {
+        Aligner::Layer& l = m.layers[(size_t)i];
+        const RadWeightGroup group = grp_layer(i);
+        const char* lp = "model.language_model.layers";
+        l.norm    = weight(nm.f("blk.%d.attn_norm.weight", i),
+                           nm.ckpt("%s.%d.input_layernorm.weight", lp, i), {E}, group, RAD_F32);
+        l.ff_norm = weight(nm.f("blk.%d.ffn_norm.weight", i),
+                           nm.ckpt("%s.%d.post_attention_layernorm.weight", lp, i), {E}, group,
+                           RAD_F32);
+        l.qnorm   = weight(nm.f("blk.%d.q_norm.weight", i),
+                           nm.ckpt("%s.%d.self_attn.q_norm.weight", lp, i), {g.head_dim}, group,
+                           RAD_F32);
+        l.knorm   = weight(nm.f("blk.%d.k_norm.weight", i),
+                           nm.ckpt("%s.%d.self_attn.k_norm.weight", lp, i), {g.head_dim}, group,
+                           RAD_F32);
+        l.out     = weight(nm.f("blk.%d.attn_o.weight", i),
+                           nm.ckpt("%s.%d.self_attn.o_proj.weight", lp, i), {E, Q}, group);
+        l.down    = weight(nm.f("blk.%d.ffn_down.weight", i),
+                           nm.ckpt("%s.%d.mlp.down_proj.weight", lp, i), {E, F}, group);
+        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.qkv.weight", i),
+            {nm.ckpt("%s.%d.self_attn.q_proj.weight", lp, i),
+             nm.ckpt("%s.%d.self_attn.k_proj.weight", lp, i),
+             nm.ckpt("%s.%d.self_attn.v_proj.weight", lp, i)}, 0));
+        l.qkv = decl_w(b, nm.f("blk.%d.qkv.weight", i), RAD_BF16, {Q + 2 * K, E},
+                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
+        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.gate_up.weight", i),
+            {nm.ckpt("%s.%d.mlp.gate_proj.weight", lp, i),
+             nm.ckpt("%s.%d.mlp.up_proj.weight", lp, i)}, 0));
+        l.gu = decl_w(b, nm.f("blk.%d.gate_up.weight", i), RAD_BF16, {2 * F, E},
+                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
+        if (!l.norm || !l.ff_norm || !l.qnorm || !l.knorm || !l.out || !l.down || !l.qkv || !l.gu)
+            return RAD_E_INVAL;
+        l.pre     = rw(b, rms(l.norm), {m.x}, {m.h});
+        l.project = rw(b, gemm(Q + 2 * K, E, l.qkv), {m.h}, {m.qkv});
+        l.qk_norm = rw(b, RAD_OP(b, "qk_norm_rope", RAD_PARAMS(RAD_RANGE("M", 1, T),
+            RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
+            RAD_INT("n_head_kv", g.n_head_kv), RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+            RAD_INT("rotary_dim", 0)), RAD_WEIGHTS(l.qnorm, l.knorm)), {m.qkv}, {m.qkv});
+        /* Qwen's rotary casts cos/sin and rounds each product before adding (qwen3_embed). */
+        l.rotary  = rw(b, RAD_OP(b, "ministral_rope", RAD_PARAMS(RAD_RANGE("M", 1, T),
+            RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
+            RAD_INT("n_head_kv", g.n_head_kv), RAD_F64("theta", g.theta),
+            RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.qkv}, {m.qkv});
+        l.attn    = rw(b, RAD_OP(b, "attn_dense", RAD_PARAMS(RAD_RANGE("M", 1, T),
+            RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+            RAD_INT("max_seqlen", std::min(T, g.max_ctx)), RAD_STR("dtype", "bf16"),
+            RAD_F64("scale", 1.0 / std::sqrt(double(g.head_dim)))), RAD_NOWEIGHTS),
+            {m.qkv}, {m.a});
+        l.output   = rw(b, gemm(E, Q, l.out), {m.a}, {m.o});
+        l.add      = rw(b, unary("add", E), {m.x, m.o}, {m.x});
+        l.pre_ff   = rw(b, rms(l.ff_norm), {m.x}, {m.h});
+        l.gate_up  = rw(b, gemm(2 * F, E, l.gu), {m.h}, {m.gu});
+        /* Transformers rounds SiLU before the product with up. */
+        l.silu     = rw(b, unary("silu", F), {m.gu}, {m.gu});
+        l.mul      = rw(b, unary("mul", F), {m.gu}, {m.ff});
+        l.ffn_down = rw(b, gemm(E, F, l.down), {m.ff}, {m.o});
+        l.add_ff   = rw(b, unary("add", E), {m.x, m.o}, {m.x});
+    }
+    m.final_norm = rw(b, rms(m.norm), {m.x}, {m.h});
+    /* The markers' rows, consecutive across sequences; a class a row. */
+    m.gather  = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                   RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.h}, {m.marks});
+    m.project = rw(b, gemm(m.n_class, E, m.head), {m.marks}, {m.scores});
+    m.topk    = rw(b, RAD_OP(b, "row_topk", RAD_PARAMS(RAD_RANGE("M", 1, T),
+                   RAD_INT("N", m.n_class), RAD_INT("R", 1), RAD_STR("dtype", "bf16")),
+                   RAD_NOWEIGHTS), {m.scores}, {m.idx, m.val, m.pairs});
+    m.fill    = rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", PD),
+                   RAD_STR("dtype", "f32"), RAD_F64("value", 0.0)), RAD_NOWEIGHTS), {}, {m.pairs});
+    m.copy    = rw(b, RAD_OP(b, "cast", RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", PD),
+                   RAD_STR("from", "f32"), RAD_STR("to", "f32")), RAD_NOWEIGHTS),
+                   {m.pairs}, {m.pooled});
+    if (!m.embed || !m.final_norm || !m.gather || !m.project || !m.topk || !m.fill || !m.copy)
+        return RAD_E_INVAL;
+
+    rad_note(b, "Qwen3-ForcedAligner: %lld decoder layers, hidden %lld, %lld heads over %lld of "
+                "%lld, ffn %lld, theta %g; %lld timestamp classes; at most %d markers a sequence",
+             (long long)g.n_layer, (long long)E, (long long)g.n_head, (long long)g.n_head_kv,
+             (long long)g.head_dim, (long long)F, (double)g.theta, (long long)m.n_class,
+             (int)RAD_ALIGN_MAX_MARKERS);
+    /* The audio tower last, so its activations share the arena with every buffer above. */
+    if (m.media) RAD_ARCH_TRY(m.aud.declare(b, meta, ctx, nm, E, (int)g.n_layer + 64));
+    return RAD_OK;
+}
+
+static void step_aligner(RadCtx* c, const RadBatch* batch) {
+    const Aligner& m = g_align[rad_slot(c)];
+    if (batch->enc) {
+        m.aud.step(c, batch);
+        return;
+    }
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok, S = batch->n_seq, Q = g.q_dim(), K = g.kv_dim(),
+                  E = g.n_embd, F = g.n_ff, MK = RAD_ALIGN_MAX_MARKERS, PD = RAD_ALIGN_POOLED;
+    if (T <= 0 || S <= 0) return;
+    if (batch->phase != RAD_PHASE_PREFILL || T > g.max_tok || S > g.max_seqs ||
+        !batch->token_ids || !batch->positions || !batch->cu_seqlens) {
+        rad_step_fail(c, "qwen3asr aligner: a step that is not whole sequences within the "
+                         "declared bounds");
+        return;
+    }
+    if (!batch->plugin_cu_h || !batch->plugin_words_h || !batch->plugin_words) {
+        rad_step_fail(c, "qwen3asr aligner: the step carries no words; every sequence comes from "
+                         "/v1/audio/align with its markers");
+        return;
+    }
+    /* Each sequence's first row and markers from its words: an embedding input runs whole in one
+     * step, so the sequences' token counts add up to the step's. */
+    std::vector<int64_t> first((size_t)S + 1, 0), mark((size_t)S + 1, 0);
+    for (int64_t s = 0; s < S; ++s) {
+        const int32_t w0 = batch->plugin_cu_h[s], w1 = batch->plugin_cu_h[s + 1];
+        const int32_t* hw = batch->plugin_words_h + w0;
+        const int64_t n = w1 - w0 > RAD_ALIGN_W_K ? hw[RAD_ALIGN_W_N] : -1;
+        const int64_t k = w1 - w0 > RAD_ALIGN_W_K ? hw[RAD_ALIGN_W_K] : -1;
+        bool ok = n > 0 && k >= 1 && k <= MK && w1 - w0 >= RAD_ALIGN_W_MARKERS + k;
+        for (int64_t i = 0; ok && i < k; ++i) {
+            const int32_t at = hw[RAD_ALIGN_W_MARKERS + i];
+            ok = at >= 0 && at < n;
+        }
+        if (!ok) {
+            rad_step_fail(c, "qwen3asr aligner: a sequence's words are not an alignment's markers");
+            return;
+        }
+        first[(size_t)s + 1] = first[(size_t)s] + n;
+        mark[(size_t)s + 1] = mark[(size_t)s] + k;
+    }
+    if (first[(size_t)S] != T) {
+        rad_step_fail(c, "qwen3asr aligner: the words' token counts do not add up to the step's "
+                         "tokens");
+        return;
+    }
+
+    const auto pos = praw(batch->positions, RAD_I32, T);
+    const auto cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
+    RAD_ISSUE(c, m.embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tok), brows(m.x, T));
+    m.mrows.step(c, batch, m.x, T);
+    for (const Aligner::Layer& l : m.layers) {
+        RAD_ISSUE(c, l.pre, brows(m.x, T), RAD_W(l.norm), brows(m.h, T));
+        RAD_ISSUE(c, l.project, brows(m.h, T), RAD_W(l.qkv), brows(m.qkv, T));
+        RAD_ISSUE(c, l.qk_norm, brows(m.qkv, T), RAD_NONE, RAD_W(l.qnorm), RAD_W(l.knorm));
+        RAD_ISSUE(c, l.rotary, brows(m.qkv, T), pos);
+        RAD_ISSUE(c, l.attn, bcol(m.qkv, 0, Q, T), bcol(m.qkv, Q, K, T), bcol(m.qkv, Q + K, K, T),
+                  cu, brows(m.a, T));
+        RAD_ISSUE(c, l.output, brows(m.a, T), RAD_W(l.out), brows(m.o, T));
+        RAD_ISSUE(c, l.add, brows(m.x, T), brows(m.o, T), brows(m.x, T));
+        RAD_ISSUE(c, l.pre_ff, brows(m.x, T), RAD_W(l.ff_norm), brows(m.h, T));
+        RAD_ISSUE(c, l.gate_up, brows(m.h, T), RAD_W(l.gu), brows(m.gu, T));
+        RAD_ISSUE(c, l.silu, bcol(m.gu, 0, F, T), bcol(m.gu, 0, F, T));
+        RAD_ISSUE(c, l.mul, bcol(m.gu, 0, F, T), bcol(m.gu, F, F, T), brows(m.ff, T));
+        RAD_ISSUE(c, l.ffn_down, brows(m.ff, T), RAD_W(l.down), brows(m.o, T));
+        RAD_ISSUE(c, l.add_ff, brows(m.x, T), brows(m.o, T), brows(m.x, T));
+    }
+    RAD_ISSUE(c, m.final_norm, brows(m.x, T), RAD_W(m.norm), brows(m.h, T));
+    for (int64_t s = 0; s < S; ++s) {
+        const int32_t* dw = batch->plugin_words + batch->plugin_cu_h[s];
+        const int64_t r0 = first[(size_t)s], n = first[(size_t)s + 1] - r0;
+        const int64_t k = mark[(size_t)s + 1] - mark[(size_t)s];
+        RAD_ISSUE_N(c, m.gather, k, brow_slice(m.h, r0, n, E),
+                    praw(dw + RAD_ALIGN_W_MARKERS, RAD_I32, k),
+                    brow_slice(m.marks, mark[(size_t)s], k, E));
+    }
+    const int64_t KM = mark[(size_t)S];
+    RAD_ISSUE_N(c, m.project, KM, brows(m.marks, KM), RAD_W(m.head), brows(m.scores, KM));
+    RAD_ISSUE_N(c, m.topk, KM, brows(m.scores, KM), brows(m.idx, KM), brows(m.val, KM),
+                brows(m.pairs, KM));
+    /* Past the last marker's pair, MK filler pairs the last pooled row's copy may read. */
+    RAD_ISSUE_N(c, m.fill, 1, brow_slice(m.pairs, KM, MK, 2));
+    /* Each sequence's pooled row: its k pairs and, past them, the next pairs or filler, which the
+     * server does not read. */
+    for (int64_t s = 0; s < S; ++s)
+        RAD_ISSUE_N(c, m.copy, 1, brow_slice(m.pairs, mark[(size_t)s], MK, 2),
+                    bcol_at(m.pooled, s, PD, 0, PD, 1));
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
+    g_aligns[rad_build_slot(ctx)] = is_aligner(meta);
+    if (g_aligns[rad_build_slot(ctx)]) return declare_aligner(b, meta, ctx);
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
@@ -545,6 +862,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
+    if (g_aligns[rad_slot(c)]) {
+        step_aligner(c, batch);
+        return;
+    }
     Model& m = g_model[rad_slot(c)];
     /* An encoder pass runs the audio tower and nothing else (RadBatch::enc). */
     if (batch->enc) {
@@ -592,8 +913,29 @@ static const char* const kLanguages[] = {
     "tr", "Turkish",    "vi", "Vietnamese",
 };
 
+/* The aligner's languages: the reference processor's FORCED_ALIGNER_LANGUAGES. */
+static const char* const kAlignLanguages[] = {
+    "zh", "Chinese", "yue", "Cantonese", "en", "English",  "de", "German",
+    "es", "Spanish", "fr",  "French",    "it", "Italian",  "pt", "Portuguese",
+    "ru", "Russian", "ko",  "Korean",    "ja", "Japanese",
+};
+
 static const RadAudioFormat* audio_format(const RadModelMeta* meta) {
     if (!AudioTower::present(meta)) return nullptr;
+    /* The aligner transcribes nothing: its turn is the clip and the words with their markers, as
+     * the reference's chat template writes it (no system or user turn around them). */
+    if (is_aligner(meta)) {
+        static RadAudioFormat a{};
+        a.struct_size   = (uint32_t)sizeof(RadAudioFormat);
+        a.audio_open    = "<|audio_start|>";
+        a.audio_close   = "<|audio_end|>";
+        a.languages     = kAlignLanguages;
+        a.n_languages   = (uint32_t)(sizeof(kAlignLanguages) / sizeof(kAlignLanguages[0]) / 2);
+        a.align_prompt  = "{audio}{words}";
+        a.align_marker  = "<timestamp>";
+        a.align_unit_ms = (uint32_t)rad_meta_geti(meta, "timestamp_segment_time", 0);
+        return a.align_unit_ms > 0 ? &a : nullptr;
+    }
     static const RadAudioFormat f = {
         (uint32_t)sizeof(RadAudioFormat),
         "<|audio_start|>",
@@ -614,9 +956,10 @@ static const RadAudioFormat* audio_format(const RadModelMeta* meta) {
 #ifndef RAD_ARCH_NO_EXPORTS
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(qwen3asr_bf16, "qwen3asr", "", "0.1.0",
-                "Qwen3-ASR: a Whisper-style audio encoder over a dense Qwen3 decoder; bf16 weights "
-                "and activations")
+RAD_ARCH_PLUGIN(qwen3asr_bf16, "qwen3asr", "", "0.2.0",
+                "Qwen3-ASR and Qwen3-ForcedAligner: a Whisper-style audio encoder over a dense "
+                "Qwen3 decoder, a recogniser or a timestamp classifier; bf16 weights and "
+                "activations")
 RAD_ARCH_PROBE(qwen3asr_bf16)
 RAD_ARCH_AUDIO_FORMAT(qwen3asr_bf16)
 #endif
