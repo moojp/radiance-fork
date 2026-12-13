@@ -2410,6 +2410,19 @@ typedef struct RadAudioFormat {
      * a request's `language` matches either spelling, and the name is what {language} takes. */
     const char* const* languages;
     uint32_t    n_languages;
+
+    /* ---- appended after ABI 50: the release assigns the number (rad_abi.h) */
+    /* Forced alignment (POST /v1/audio/align), for a model that answers where each word of a
+     * known transcript is spoken rather than writing one. Such a model declares a pooled output
+     * and reads its words as abi/rad_align.h lays them out. `align_prompt` has two slots, {audio}
+     * the clip and {words} the transcript's words, each followed by `align_marker` twice: the
+     * word's start, then its end. The model answers one class a marker, `align_unit_ms`
+     * milliseconds a class. NULL `align_prompt`: this model does not align. A model that aligns
+     * and does not transcribe leaves `transcribe_prompt` NULL; `languages` are then the ones it
+     * aligns. */
+    const char* align_prompt;
+    const char* align_marker;
+    uint32_t    align_unit_ms;
 } RadAudioFormat;
 
 /* Return the format, or NULL when this model serves no speech route. Called once at startup. */
