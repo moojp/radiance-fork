@@ -10,6 +10,7 @@
 #include "kbench_core.h"
 #include "kfixture.h"
 #include "format/radfile.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 
 #include <algorithm>
@@ -661,6 +662,57 @@ TEST(a_rows_file_round_trips_and_ignores_comments) {
     CHECK(!exists);
     CHECK_EQ(kb::rows_file_name("data/kernels_moe.rkb", "libavx"),
              std::string("kbench_rows_kernels_moe_libavx.txt"));
+}
+
+/* ================================================================== derived inputs */
+
+/* A drawn `a_sum` sets the reference apart from a kernel that folds the zero point into its codes,
+ * by exactly the zero-point term; a derived one that sums the wrong columns does the same, more
+ * quietly. The expected sums here come from the logical codes, before quant_act_i8's step order
+ * stores them: a group of whole 16-column steps (128) and one that splits a step (8), whose sums
+ * differ from the stored bytes' sums. Rows past m keep what they held. */
+TEST(a_sum_is_quant_act_i8s_code_sums_over_the_logical_columns) {
+    const int64_t m = 3, k = 256, mpad = 16;
+    std::vector<int8_t> logical((size_t)(m * k)), stored((size_t)(m * k));
+    for (int64_t i = 0; i < m * k; ++i) logical[(size_t)i] = (int8_t)((i * 37 + 11) % 255 - 127);
+    for (int64_t r = 0; r < m; ++r)
+        for (int64_t c = 0; c < k; ++c)
+            stored[(size_t)(r * k + rad_host::i8_step_pos(c))] = logical[(size_t)(r * k + c)];
+    for (int64_t group : { (int64_t)128, (int64_t)8 }) {
+        const int64_t ng = k / group;
+        std::vector<float> got((size_t)(ng * mpad), -1.0f);
+        CHECK(kb::a_sum_from_codes(stored.data(), m, k, group, true, got.data(), ng, mpad));
+        bool step_order_mattered = false;
+        for (int64_t gi = 0; gi < ng; ++gi) {
+            for (int64_t r = 0; r < m; ++r) {
+                int64_t want = 0, as_stored = 0;
+                for (int64_t c = gi * group; c < (gi + 1) * group; ++c) {
+                    want += logical[(size_t)(r * k + c)];
+                    as_stored += stored[(size_t)(r * k + c)];
+                }
+                CHECK_EQ(got[(size_t)(gi * mpad + r)], (float)want);
+                step_order_mattered |= want != as_stored;
+            }
+            for (int64_t r = m; r < mpad; ++r) CHECK_EQ(got[(size_t)(gi * mpad + r)], -1.0f);
+        }
+        CHECK_EQ(step_order_mattered, group == 8);
+    }
+    /* Without the step order the stored columns are the logical ones. */
+    std::vector<float> plain((size_t)(2 * mpad), -1.0f);
+    CHECK(kb::a_sum_from_codes(logical.data(), m, k, 128, false, plain.data(), 2, mpad));
+    int64_t first = 0;
+    for (int64_t c = 0; c < 128; ++c) first += logical[(size_t)c];
+    CHECK_EQ(plain[0], (float)first);
+}
+
+/* Shapes that disagree write nothing: a group count that does not cover k, a pad shorter than m. */
+TEST(a_sum_refuses_shapes_that_disagree) {
+    std::vector<int8_t> a(2 * 256, 1);
+    std::vector<float> s(2 * 16, -1.0f);
+    CHECK(!kb::a_sum_from_codes(a.data(), 2, 256, 128, true, s.data(), 3, 16));
+    CHECK(!kb::a_sum_from_codes(a.data(), 2, 256, 128, true, s.data(), 2, 1));
+    CHECK(!kb::a_sum_from_codes(a.data(), 2, 256, 0, true, s.data(), 2, 16));
+    for (float v : s) CHECK_EQ(v, -1.0f);
 }
 
 /* ================================================================== synthetic geometry */
