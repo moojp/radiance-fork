@@ -565,8 +565,10 @@ static const char* ckpt_name(const char* declared) {
  * (pool, norm, angles, the index key's and the latent's norm/rope/round trip and stores): their
  * declared row range is pinned at m.work, so each keeps the kernel that m.work selects while step()
  * issues them over ceil(T / ratio) + sequences rows, the most work items qsa_work can fill. A row's
- * bytes then don't depend on how many rows run. The index key GEMM is declared unpinned: its split
- * rule follows its rows, so it stays at m.work. */
+ * bytes then don't depend on how many rows run. The index key GEMM is declared unpinned and issued
+ * over the same rows: a bf16 GEMM's rows are byte-identical to one another (one WMMA per 16 K in
+ * ascending order into each of the split's slices, the slices summed in order from zero) and its
+ * split count comes from N and K, not from the rows, so its rows keep their bytes too. */
 static thread_local bool t_pin_rows = false;
 static int64_t m_lo(int64_t rows) { return t_pin_rows ? rows : 1; }
 struct PinRows {
@@ -2770,10 +2772,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
             };
             const auto k_gemm = [&] {
-                /* At m.work: the GEMM's split rule follows its rows. Rows past the work-item bound hold no
-                 * work item, and nothing bounded reads their keys. */
-                const int64_t kr = ctail ? m.work : rows;
-                if (L.src) lin_issue(x, m, L.k_gemm, kr, brows(m.lat, kr), L.ik_w, brows(m.ik, kr));
+                if (L.src) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
             };
             /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
              * round trip (l_f where declared); the index query's (i_f where declared). Each part
