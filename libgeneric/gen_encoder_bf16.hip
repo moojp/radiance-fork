@@ -1321,7 +1321,20 @@ extern "C" int gen_rad_point_fourier(const RadArgs* a, RadStream s) {
 
 /* ------------------------------------------------------------------ casts & unary activations */
 extern "C" int gen_rad_cast_widen(const RadArgs* a, RadStream s) {
-    return rad_unary_dispatch(a, s, RAD_BF16, RAD_F32, gen_widen_bf16_f32);
+    const RadTensor* x = gen_opt(a, 0);
+    const RadTensor* y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    long long M = 0, Mx = 0;
+    const long long y_ld = gen_rows_pitch(y, n, &M);
+    const long long x_ld = gen_rows_pitch(x, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    return enc_status(launch_unary_row<U_WIDEN, uint16_t, float>(
+        gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld, (long)(uintptr_t)s, chain));
 }
 
 extern "C" int gen_rad_cast_f16(const RadArgs* a, RadStream s) {
