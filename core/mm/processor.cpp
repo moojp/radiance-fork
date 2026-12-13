@@ -3766,7 +3766,7 @@ int Processor::audio_cohere(const std::vector<float>& samples, std::shared_ptr<I
     it->valid = (int32_t)real;
     it->rows_h = (int32_t)rows;
     it->rows_w = 1;
-    it->seg_rows = (int32_t)rows;
+    it->seg_rows = 1;
     it->n_seg = rows > 0 ? 1 : 0;
     it->pixels.assign((size_t)(frames * nm), 0);
     for (int64_t t = 0; t < real; ++t) {
