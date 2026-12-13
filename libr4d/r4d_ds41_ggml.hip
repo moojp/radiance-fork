@@ -1683,6 +1683,37 @@ __device__ __forceinline__ void md_task(const uint8_t* wb, long long w_ld, int n
     }
 }
 
+/* The last eight units of four rows in one step, for a row of 32 q + 8 units: md_task runs those
+ * on lanes 0-7 and leaves the other 24 idle, a quarter of a 72-unit row's steps. Here lane 8 q + j
+ * runs unit U0 + j of row n0 + q on that row's sum of lane j, which a lane exchange brings over and
+ * takes back, so each of a row's 32 sums gets the values md_task gives it, in md_task's order, and
+ * r4d_wave_sum then sees them in md_task's lanes: the output is md_task's bit for bit. nr: the rows
+ * there are (2 or 4). The exchanges run with every lane active and are picked by selects, never
+ * under a branch, so no lane reads an inactive partner. */
+__device__ __forceinline__ float md_pick(bool c, float x, float y) { return c ? x : y; }
+template <int T>
+__device__ __forceinline__ void md_tail4(const uint8_t* wb, long long w_ld, int n0, int nr, int N, int U0,
+                                         const float* xs, int K, int lane, const void* tab, float (&a4)[4]) {
+    const int q = lane >> 3;
+    const float m1 = r4d_xor_lane<8>(a4[1]), m2 = r4d_xor_lane<16>(a4[2]);
+    const float m3 = r4d_xor_lane<8>(r4d_xor_lane<16>(a4[3]));
+    float av[1][1];
+    av[0][0] = md_pick(q == 0, a4[0], md_pick(q == 1, m1, md_pick(q == 2, m2, m3)));
+    bool ok[1];
+    ok[0] = q < nr && n0 + q < N;
+    const uint8_t* wr[1];
+    wr[0] = wb + (long long)(ok[0] ? n0 + q : 0) * w_ld;
+    md_step<T, 1, 1, 1, 0>(wr, ok, U0 + (lane & 7), U0 + 8, xs, K, 1, tab, av);
+    const float b = av[0][0];
+    const float b1 = r4d_xor_lane<8>(b), b2 = r4d_xor_lane<16>(b);
+    const float b3 = r4d_xor_lane<8>(r4d_xor_lane<16>(b));
+    const bool lo = lane < 8;
+    a4[0] = md_pick(lo, b, a4[0]);
+    a4[1] = md_pick(lo, b1, a4[1]);
+    a4[2] = md_pick(lo, b2, a4[2]);
+    a4[3] = md_pick(lo, b3, a4[3]);
+}
+
 /* ------------------------------------------------------------------ the I-quants' dot path
  * IQ1_S and IQ2_XXS against the staged bf16 rows by v_dot2_f32_bf16. The grid values (IQ1_S's
  * -1, 0, 1; IQ2_XXS's 8, 25, 43 with the signs xor-ed in) are exact in bf16 and so is every
@@ -2370,6 +2401,36 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
                                                   (const float*)(const void*)(gg_smem + A.xs_off) + (long long)(sj - j0) * (A.K >> 5),
                                                   mc, lane, gg_smem, xbad, s_lr + sj, rr, pr))
                     continue;
+            }
+            if constexpr (!DOT && XMX == 1 && RPW == 2 && T == GG_IQ3_XXS) {
+                if ((UK & 31) == 8) {
+                    /* One token of IQ3_XXS with eight units over a multiple of 32 a row (72: the
+                     * 2304-wide down projection). Two tasks at a time: their rows' whole steps as
+                     * md_task runs them, then the four rows' last units together (md_tail4): 9 unit
+                     * steps for 4 rows where md_task alone takes 12. ta and tc are the wave's. */
+                    const int U0 = UK - 8;
+                    for (int ti = ta; ti < tc; ti += 2) {
+                        const int n0 = ti * 2, nr = ti + 1 < tc ? 4 : 2;
+                        float a4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            if (ti + p >= tc) continue;
+                            float acc[2][1] = {{0.0f}, {0.0f}};
+                            md_task<T, 2, UF, 1>(wb, A.w_ld, n0 + 2 * p, A.N, U0, xr, A.K, mc, lane, gg_smem, wbuf,
+                                                 acc);
+                            a4[2 * p] = acc[0][0];
+                            a4[2 * p + 1] = acc[1][0];
+                        }
+                        md_tail4<T>(wb, A.w_ld, n0, nr, A.N, U0, xr, A.K, lane, gg_smem, a4);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            if (q >= nr || n0 + q >= A.N) continue;
+                            const float v = r4d_wave_sum(a4[q]);
+                            if (lane == 0) gg_put(A.y + (long long)s_lr[sj] * A.y_ld + n0 + q, v);
+                        }
+                    }
+                    continue;
+                }
             }
             for (int ti = ta; ti < tc; ++ti) {
                 const int n0 = ti * RPW;
