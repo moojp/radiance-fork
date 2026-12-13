@@ -3987,15 +3987,18 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         const long long temp = gg_r16(8 * ne + 4 * (ne + 1) + 12 * T);
         const long long room = kMdLds - tb - meta;
         /* One token: f32 rows (no widening in the loop), a segment a row. More: bf16 rows, up to
-         * kMdXM a segment, as many staged together as fit. */
+         * kMdXM a segment, as many staged together as fit. IQ3_XXS keeps the one-token form at any
+         * count: its unit path with f32 rows is the faster up to kMdMaxT rows, also where an expert
+         * has two rows and its weights are then decoded twice. A (weight row, activation row)
+         * pair's sum is md_task's in either form, so the output is bit-identical. */
         const long long xbf = room > 0 ? room / (2 * K) : 0;
-        const bool bf = tokens >= 2 && xbf >= 2;
+        const bool bf = tokens >= 2 && xbf >= 2 && ty != GG_IQ3_XXS;
         long long xb = room > 0 ? room / ((bf ? 2 : 4) * K) : 0;
         if (xb > T) xb = T;
-        /* One token of IQ3_XXS: where two staged rows leave the LDS small enough for two blocks a
-         * CU, stage two (the 2304-wide down projection: six rows staged take a CU's LDS for one
-         * block, and two blocks a CU are the faster there). A 5120-wide row fits once and is left. */
-        if (ty == GG_IQ3_XXS && tokens <= 1 && xb > 2 && tb + meta + 2 * 4 * K <= kMdLds / 2) xb = 2;
+        /* IQ3_XXS: where two staged rows leave the LDS small enough for two blocks a CU, stage two
+         * (the 2304-wide down projection: six rows staged take a CU's LDS for one block, and two
+         * blocks a CU are the faster there). A 5120-wide row fits once and is left. */
+        if (ty == GG_IQ3_XXS && xb > 2 && tb + meta + 2 * 4 * K <= kMdLds / 2) xb = 2;
         /* The I-quants' chunk buffers (md_step_stg): RPW rows of 4 blocks a wave, 16 waves. */
         const long long uk_ = K / gt->qk * (gt->qk == 256 ? 8 : 1);
         const bool iq = ty == GG_IQ1_S || ty == GG_IQ2_XXS;
