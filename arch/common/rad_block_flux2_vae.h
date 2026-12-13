@@ -1,11 +1,13 @@
 /* rad_block_flux2_vae.h -- FLUX.2's VAE decoder as a block. arch/mossimage declares its decoder
  * through it; arch/flux3 declares the same steps inline (flux3.cpp), and could move onto it.
+ * arch/zimage declares FLUX.1's VAE (AutoencoderKL) through flux2_vae_declare_dec alone: the
+ * same block graph, without the BatchNorm and the 2x2 unpack in front of it.
  *
  * `AutoencoderKLFlux2` (diffusers) is not a Wan-style VAE with a residual shortcut: its latent is
  * normalised by a BatchNorm's running statistics over the *packed* width (4 x latent_channels),
  * its decoder unpacks 2x2 to `latent_channels` and then runs ordinary GroupNorm residual blocks
  * with nearest-neighbour upsampling, and an optional 1x1 `post_quant_conv` sits in front of
- * `decoder.conv_in`. Both models in this tree that make pictures with it run the same four steps:
+ * `decoder.conv_in`. A FLUX.2 VAE decodes in four steps, of which FLUX.1's runs only 3 and 4:
  *
  *   1. chan_stats `denorm`   x = rd(rd(x std) + mean), std = sqrt(var + eps), over the packed rows
  *   2. fill + d2s_add        the 2x2 unpack: latent channel 4*co + 2i + j -> pixel (2h+i, 2w+j)
@@ -85,8 +87,9 @@ inline void flux2_vae_issue_in(RadCtx* c, const Flux2VaeIn& in, rad_buf dl, rad_
 }
 
 /* Declares the block graph from `vae.post_quant_conv` on, into `v`, and returns the output image
- * (3 channels at level 0). `ch` is `vae.decoder_block_out_channels` (reversed for the up blocks),
- * `nres` `vae.layers_per_block`, `groups` `vae.norm_num_groups`, `zc` `vae.latent_channels`. */
+ * (3 channels at level 0). `ch` is `vae.decoder_block_out_channels`, else `vae.block_out_channels`
+ * (reversed for the up blocks), `nres` `vae.layers_per_block`, `groups` `vae.norm_num_groups`,
+ * `zc` `vae.latent_channels`. */
 struct Flux2VaeDec {
     VImg       out{};
     rad_op     op_rgb = 0;
@@ -103,17 +106,8 @@ inline int flux2_vae_declare_dec(RadBuilder* b, RadModelMeta const* meta, Names&
     v.down = false;
     v.first_group = first_group;
     v.base_px = NT * 4;
-    std::vector<double> ch;
-    {
-        const char* s = rad_meta_gets(meta, "vae.decoder_block_out_channels", nullptr);
-        while (s && *s) {
-            char* e = nullptr;
-            const double x = std::strtod(s, &e);
-            if (e == s) { ++s; continue; }
-            ch.push_back(x);
-            s = e;
-        }
-    }
+    std::vector<double> ch = meta_list(meta, "vae.decoder_block_out_channels");
+    if (ch.empty()) ch = meta_list(meta, "vae.block_out_channels");
     if (ch.empty()) ch = { 128, 256, 512, 512 };
     const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
     const int64_t groups = rad_meta_geti(meta, "vae.norm_num_groups", 32);
