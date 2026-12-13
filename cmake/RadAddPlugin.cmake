@@ -152,6 +152,15 @@ function(rad_hip_repeatable tgt)
   endif()
 endfunction()
 
+# Uncompressed fat binary: the engine extracts the code object itself (core/device/aql_code.cpp)
+# and rejects a compressed one at first launch. This overrides any toolchain setting: some ROCm
+# toolchains compress offload bundles by default. Every target with HIP sources calls it, the
+# core as much as a plugin (tests/offload_uncompressed_check.cpp checks the built binaries).
+function(rad_hip_uncompressed tgt)
+  target_compile_options(${tgt} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
+  target_link_options(${tgt} PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+endfunction()
+
 # Set a target's HIP architectures and device flags. -ffp-contract=off is mandatory for any
 # quantised cross-rank op: two ranks sum the dequantised products in opposite order, and an FMA on
 # either side makes them differ by ~1 ULP, breaking the replicated-state invariant.
@@ -182,10 +191,7 @@ function(rad_hipify tgt)
     separate_arguments(lvl)
     target_compile_options(${tgt} PRIVATE "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:${cfg}>>:${lvl}>")
   endforeach()
-  # Uncompressed fat binary: the engine extracts the code object itself (core/device/aql_code.cpp)
-  # and rejects a compressed one at first launch. This overrides any toolchain setting.
-  target_compile_options(${tgt} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
-  target_link_options(${tgt} PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+  rad_hip_uncompressed(${tgt})
   target_link_libraries(${tgt} PRIVATE ${RAD_HIP_RUNTIME})
   rad_hip_repeatable(${tgt})
 endfunction()

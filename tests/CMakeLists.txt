@@ -1295,6 +1295,18 @@ add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 
+# Every binary the build wrote carries its GPU code as an uncompressed offload bundle: the engine
+# refuses a compressed one at the kernel's first launch (core/device/aql_code.cpp), and some ROCm
+# toolchains compress by default. Reads only each file's .hip_fatbin section. Not a *_test.cpp:
+# the glob above would also build it as a harness test, and it takes directories, not cases.
+if(RAD_HIP_FOUND)
+  add_executable(offload_uncompressed_check offload_uncompressed_check.cpp)
+  add_test(NAME offload_uncompressed_test
+           COMMAND offload_uncompressed_check ${CMAKE_BINARY_DIR}/bin ${RAD_PLUGIN_OUT})
+  set_tests_properties(offload_uncompressed_test PROPERTIES LABELS "unit" SKIP_RETURN_CODE 77
+                       TIMEOUT ${RAD_TEST_TIMEOUT})
+endif()
+
 # ================================================================== tiers
 #
 # `fast` goes on every test registered above that carries none of slow, gpu, oot, perf, e2e and

@@ -110,6 +110,7 @@ if(RAD_HIP_FOUND)
   list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
   set_target_properties(rad_core PROPERTIES HIP_ARCHITECTURES "${RAD_CORE_GPU_TARGETS}")
   rad_hip_repeatable(rad_core)
+  rad_hip_uncompressed(rad_core)
   # Executables linking the core export the HIP entry points the backend defines, so a dlopen'ed
   # kernel plugin binds to them instead of real HIP (which does not own the queues). aql.cpp checks
   # this at startup and refuses to run without it.
