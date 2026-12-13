@@ -104,12 +104,14 @@ struct Expert {
     std::vector<int8_t> val;      /* [N][K] */
     void* dw = nullptr;
     void* ds = nullptr;
+    size_t wbytes = 0, sbytes = 0;
 };
 
 struct Case {
     int M, N, K, E, top_k, B, run, ag, ncls, drop;
     bool sorted_a;
     int parts = 1;
+    bool stacked = false;   /* the classes as stacked tables (stride[0] the entry), not pointer tables */
 };
 
 struct Tally { int cases = 0, fails = 0; double worst = 0; };
@@ -232,6 +234,8 @@ void run_case(Tally& T, const Row& cd, std::mt19937& rng, const Case& c, bool be
         HC(hipMalloc(&x.ds, bs.size()));
         HC(hipMemcpy(x.dw, bw.data(), bw.size(), hipMemcpyHostToDevice));
         HC(hipMemcpy(x.ds, bs.data(), bs.size(), hipMemcpyHostToDevice));
+        x.wbytes = bw.size();
+        x.sbytes = bs.size();
     }
 
     /* the reference */
@@ -284,11 +288,24 @@ void run_case(Tally& T, const Row& cd, std::mt19937& rng, const Case& c, bool be
     for (int q = 0; q < c.ncls; ++q) {
         std::vector<void*> pw, ps;
         for (int e = q; e < E; e += c.ncls) { pw.push_back(X[(size_t)e].dw); ps.push_back(X[(size_t)e].ds); }
-        void* tw = up(pw.data(), pw.size() * sizeof(void*));
-        void* ts = up(ps.data(), ps.size() * sizeof(void*));
         const int ow = q == 0 ? 2 : 4 + 2 * q;
-        t[(size_t)ow] = mk(tw, wdt, { (int64_t)pw.size(), N, K }); t[(size_t)ow].stride[0] = 0;
-        t[(size_t)ow + 1] = mk(ts, sdt, { (int64_t)ps.size(), N, nkb }); t[(size_t)ow + 1].stride[0] = 0;
+        if (c.stacked) {
+            /* the class's entries back to back, the layout's bytes each */
+            const size_t wb = X[(size_t)q].wbytes, sbb = X[(size_t)q].sbytes;
+            uint8_t* tw = (uint8_t*)up(nullptr, wb * pw.size());
+            uint8_t* ts = (uint8_t*)up(nullptr, sbb * ps.size());
+            for (size_t j = 0; j < pw.size(); ++j) {
+                (void)hipMemcpy(tw + j * wb, pw[j], wb, hipMemcpyDeviceToDevice);
+                (void)hipMemcpy(ts + j * sbb, ps[j], sbb, hipMemcpyDeviceToDevice);
+            }
+            t[(size_t)ow] = mk(tw, wdt, { (int64_t)pw.size(), N, K });
+            t[(size_t)ow + 1] = mk(ts, sdt, { (int64_t)ps.size(), N, nkb });
+        } else {
+            void* tw = up(pw.data(), pw.size() * sizeof(void*));
+            void* ts = up(ps.data(), ps.size() * sizeof(void*));
+            t[(size_t)ow] = mk(tw, wdt, { (int64_t)pw.size(), N, K }); t[(size_t)ow].stride[0] = 0;
+            t[(size_t)ow + 1] = mk(ts, sdt, { (int64_t)ps.size(), N, nkb }); t[(size_t)ow + 1].stride[0] = 0;
+        }
     }
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size(); a.world_size = 1;
@@ -385,6 +402,8 @@ int main(int argc, char** argv) {
         run_case(T, cd, rng, { M, 256, 512, 8, 2, 4, 128, 256, 2, 1, false }, false);      /* a_group 256 */
         run_case(T, cd4, rng, { M, 256, 384, 12, 3, 4, 128, 128, 4, 2, false }, false);    /* four classes */
         run_case(T, cd, rng, { M, 384, 256, 6, 6, 3, 128, 128, 2, 0, true }, false);       /* one row a slot of every expert */
+        run_case(T, cd, rng, { M, 256, 512, 16, 4, 4, 128, 128, 2, 1, false, 2, true }, false);  /* stacked tables */
+        run_case(T, cd4, rng, { M, 256, 384, 12, 3, 5, 128, 128, 4, 0, false, 1, true }, false); /* stacked, four classes */
     }
     std::printf("  moe_gemm_iqr: %d cases, %d failure(s); worst |err|/tol %.3f\n", T.cases, T.fails, T.worst);
     if (g_dev_err) std::printf("  %d device call(s) failed\n", g_dev_err);

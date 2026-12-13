@@ -1399,6 +1399,8 @@ constexpr int kMoeMaxExpert = 1024;  /* the map kernel's one block */
 struct MoeIqrArgs {
     const int8_t* A; const float* As;
     const uint8_t* const* W[4]; const uint8_t* const* S[4];
+    /* The stacked form of a class (W[q] null): entry j at Wb[q] + j wst, Sb[q] + j sst. */
+    const uint8_t* Wb[4]; const uint8_t* Sb[4]; long long wst, sst;
     const int32_t* sorted; const int32_t* off;
     uint16_t* Y; const uint32_t* map;
     int T, N, K, run_tiles, cshift, ash, a_sorted, top_k, ne;
@@ -1464,8 +1466,15 @@ __device__ __forceinline__ void moe_expert(const MoeIqrArgs& x, int e, const uin
     const int cls = e & ((1 << x.cshift) - 1), j = e >> x.cshift;
     const uint8_t* const* tw = cls == 0 ? x.W[0] : cls == 1 ? x.W[1] : cls == 2 ? x.W[2] : x.W[3];
     const uint8_t* const* ts = cls == 0 ? x.S[0] : cls == 1 ? x.S[1] : cls == 2 ? x.S[2] : x.S[3];
-    *W = tw[j];
-    *S = ts[j];
+    if (tw) {
+        *W = tw[j];
+        *S = ts[j];
+    } else {
+        const uint8_t* bw = cls == 0 ? x.Wb[0] : cls == 1 ? x.Wb[1] : cls == 2 ? x.Wb[2] : x.Wb[3];
+        const uint8_t* bs = cls == 0 ? x.Sb[0] : cls == 1 ? x.Sb[1] : cls == 2 ? x.Sb[2] : x.Sb[3];
+        *W = bw + (long long)j * x.wst;
+        *S = bs + (long long)j * x.sst;
+    }
 }
 
 /* The run's rows: its activation row (gathered by slot unless sorted) and whether it is live. */
@@ -1842,13 +1851,23 @@ int moe_iqr_entry(const RadArgs* a, RadStream stream, int ncls)
         const long long cnt = (ne + ncls - 1 - qq) / ncls;
         if (!Wc[qq] || !Sc[qq]) return CDNA_NO(RAD_E_INVAL);
         if (Wc[qq]->dtype != wdt || Sc[qq]->dtype != (kDtS | (wdt & kWordMask))) return CDNA_NO(RAD_E_DTYPE);
-        /* pointer tables, one entry an expert */
-        if (Wc[qq]->rank < 1 || Wc[qq]->stride[0] != 0 || Sc[qq]->stride[0] != 0 ||
-            Wc[qq]->shape[0] < cnt || Sc[qq]->shape[0] < cnt || (cnt > 0 && (!Wc[qq]->data || !Sc[qq]->data)))
+        /* one entry an expert: a device pointer table (stride[0] 0) or the stacked form, its
+         * entries the layout's bytes apart (an RAD_OPD_WTAB may be either, abi/rad_abi.h) */
+        if (Wc[qq]->rank < 1 || Sc[qq]->rank < 1 || Wc[qq]->shape[0] < cnt || Sc[qq]->shape[0] < cnt ||
+            (cnt > 0 && (!Wc[qq]->data || !Sc[qq]->data)))
             return CDNA_NO(RAD_E_STRIDE);
-        x.W[q] = (const uint8_t* const*)Wc[qq]->data;
-        x.S[q] = (const uint8_t* const*)Sc[qq]->data;
+        const bool wtab = Wc[qq]->stride[0] == 0, stab = Sc[qq]->stride[0] == 0;
+        if (wtab != stab) return CDNA_NO(RAD_E_STRIDE);
+        if (wtab) {
+            x.W[q] = (const uint8_t* const*)Wc[qq]->data;
+            x.S[q] = (const uint8_t* const*)Sc[qq]->data;
+        } else {
+            x.Wb[q] = (const uint8_t*)Wc[qq]->data;
+            x.Sb[q] = (const uint8_t*)Sc[qq]->data;
+        }
     }
+    x.wst = weight_bytes(f.bits, N, K);
+    x.sst = scale_bytes(f, N, K);
     const char* ord = cdna_gets(a, "a_order");
     const bool a_sorted = ord && std::strcmp(ord, "sorted") == 0;
     if (ord && !a_sorted && std::strcmp(ord, "token") != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
