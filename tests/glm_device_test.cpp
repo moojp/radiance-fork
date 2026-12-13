@@ -84,14 +84,16 @@ TEST(the_fused_clamped_swiglu_quantiser_is_the_libr4d_chain_byte_for_byte) {
     Plugin r4d, glm;
     const char* pr = lib("RAD_R4D_LIB_OVERRIDE", RAD_R4D_LIB);
     const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
-    if (!r4d.open(pr) || !glm.open(pg))
-        ARTIFACT_MISSING(std::string(pr) + " or " + pg);
+    /* glm first: without gfx12 targets it has no device rows and libr4d is not built at all, so
+     * the case skips as the others do rather than fail on the missing libr4d. */
+    if (!glm.open(pg)) ARTIFACT_MISSING(pg);
     const RadKernelInfo* fused = glm.row("glm_swiglu_clamped_had_quant_i8g");
     const RadKernelInfo* host = glm.row("ref_glm_swiglu_clamped_had_quant_i8g");
+    if (!fused) SKIP("the plugin has no device rows");
+    if (!r4d.open(pr)) ARTIFACT_MISSING(pr);
     const RadKernelInfo* clamp = r4d.row("swiglu_clamped_bf16");
     const RadKernelInfo* q128 = r4d.row("had_quant_act_i8g");
     const RadKernelInfo* q256 = r4d.row("had_quant_act_iq8r");
-    if (!fused) SKIP("the plugin has no device rows");
     REQUIRE(host && clamp && q128 && q256);
     RadStream s{};
     REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
