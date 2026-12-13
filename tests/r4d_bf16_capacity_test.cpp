@@ -10,6 +10,7 @@
 #include "rad_dev_buf.h"
 #include <array>
 #include <climits>
+#include <cmath>
 
 namespace {
 inline RadTensor tensor(void* p, int64_t rows, int64_t cols) {
@@ -207,5 +208,79 @@ TEST(bf16_capacity_invalid_and_multilaunch_chain_fail_before_issue) {
     t[2] = tensor((void*)0x3000, 65, 65536);
     CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE); // W span exceeds u32
     CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+}
+/* DeepSeek V4.1 issues its index key projection over the rows that hold work, so the launch's row
+ * count follows the step. A row's bytes must not follow it: at every band (m16 to 16 rows, m64 to
+ * 64, tiled above) the rows are held to the tiled row's launch over the whole matrix, at dense
+ * inputs whose sums round. The shapes are that projection (128 x 512 over 12K rows) and the
+ * ratio-1 compressor's (512 x 5120). The last launch names another split count and must differ:
+ * equal bytes above are then the kernels' order, not sums that happen to be exact. */
+TEST(bf16_gemm_rows_keep_their_bytes_at_every_row_count_and_in_every_band) {
+    if (!rad_has_device()) SKIP("requires real device");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    struct Shape { int M, N, K; };
+    for (const Shape sh : {Shape{12296, 128, 512}, Shape{2100, 512, 5120}}) {
+        const int M = sh.M, N = sh.N, K = sh.K;
+        std::vector<uint16_t> a((size_t)M * K), w((size_t)N * K);
+        uint32_t seed = 0x9e3779b9u ^ (uint32_t)(N * 131 + K);
+        const auto val = [&seed] {
+            seed = seed * 1664525u + 1013904223u;
+            const uint32_t r = seed >> 8;
+            const float v = std::ldexp(1.0f + (float)(r & 0xffff) / 65536.0f, (int)((r >> 16) % 10) - 6);
+            return rad_f32_to_bf16((r >> 23) & 1 ? -v : v);
+        };
+        for (auto& v : a) v = val();
+        for (auto& v : w) v = val();
+        void* ap = rad_dev_alloc(a.size() * 2, RAD_MEM_DEVICE);
+        void* wp = rad_dev_alloc(w.size() * 2, RAD_MEM_DEVICE);
+        void* yp = rad_dev_alloc((size_t)M * N * 2, RAD_MEM_DEVICE);
+        REQUIRE(ap && wp && yp);
+        REQUIRE_EQ(rad_memcpy_async(ap, a.data(), a.size() * 2, s), RAD_OK);
+        REQUIRE_EQ(rad_memcpy_async(wp, w.data(), w.size() * 2, s), RAD_OK);
+        REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
+        std::vector<uint16_t> ref((size_t)M * N), got(ref.size());
+        const std::vector<uint16_t> poison(ref.size(), 0x7fc1);
+        /* One launch of `row` over the first m rows into a poisoned plane; `sk` 0 is the row's own split. */
+        const auto launch = [&](const char* row, int m, int sk, std::vector<uint16_t>& out) {
+            RadTensor t[] = {tensor(ap, m, K), tensor(wp, N, K), tensor(yp, m, N)};
+            RadParam p[] = {RAD_INT("sk", sk)};
+            RadArgs args{};
+            args.t = t;
+            args.n_t = 3;
+            args.p = p;
+            args.n_p = 1;
+            if (rad_memcpy_async(yp, poison.data(), (size_t)m * N * 2, s) != RAD_OK) return false;
+            if (lib.row_or_throw(row)->launch(&args, s) != RAD_OK) return false;
+            if (rad_memcpy_async(out.data(), yp, (size_t)m * N * 2, s) != RAD_OK) return false;
+            return rad_stream_sync(s) == RAD_OK;
+        };
+        const auto differing = [&](int m) {
+            size_t bad = 0;
+            for (size_t i = 0; i < (size_t)m * N; ++i) bad += got[i] != ref[i];
+            return bad;
+        };
+        REQUIRE(launch("gemm_bf16_nt_tiled", M, 0, ref));
+        CHECK(ref != poison);
+        for (const int m : {1, 2, 3, 15, 16, 17, 33, 64, 65, 129, 1537}) {
+            const char* row = m <= 16   ? "gemm_bf16_nt_m16"
+                              : m <= 64 ? "gemm_bf16_nt_m64"
+                                        : "gemm_bf16_nt_tiled";
+            REQUIRE(launch(row, m, 0, got));
+            const size_t bad = differing(m);
+            fprintf(stderr, "    %s M=%d of %d N=%d K=%d differing=%zu/%zu\n", row, m, M, N, K, bad,
+                    (size_t)m * N);
+            CHECK_EQ(bad, (size_t)0);
+        }
+        REQUIRE(launch("gemm_bf16_nt_m64", 64, 1, got));
+        const size_t moved = differing(64);
+        fprintf(stderr, "    gemm_bf16_nt_m64 M=64 N=%d K=%d sk=1 differing=%zu/%zu\n", N, K, moved,
+                (size_t)64 * N);
+        CHECK(moved > 0);
+        rad_dev_free(ap, RAD_MEM_DEVICE);
+        rad_dev_free(wp, RAD_MEM_DEVICE);
+        rad_dev_free(yp, RAD_MEM_DEVICE);
+    }
 }
 RAD_TEST_MAIN()
