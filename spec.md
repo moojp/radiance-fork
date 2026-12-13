@@ -895,13 +895,25 @@ planner maps:
 - a weight no device kernel can read, run on the host;
 - an n-gram table that `ngram-placement` keeps off the card: `disk` gathers rows on the host from
   the mapping; `ram` copies the table at load into locked or pinned memory that the host gather or
-  the card reads in place.
+  the card reads in place;
+- the encoder towers under `vision-tower-placement: ram`, read in place from pinned memory the load
+  fills in their kernels' layout.
 
-Only an identity-layout weight can be mapped, since the mapping holds the canonical planes (§4.2);
-the file tier has the same rule (§4.3).
+Only an identity-layout weight can be mapped from the container, since the mapping holds the
+canonical planes (§4.2); the file tier has the same rule (§4.3).
 
-`embedding-placement: ram` and `vision-tower-placement: ram` put the token embedding and the
-encoder towers in pinned host memory beside the host pool, read over the link in place.
+`embedding-placement: ram` puts the token embedding in pinned host memory beside the host pool,
+read over the link in place. `vision-tower-placement: ram` pins the encoder towers outside every
+pool, once a process for each distinct content (`core/mem/tower_share.h`): every rank and every
+model of the process whose towers hold the same bytes reads one allocation, which every card maps.
+A rank's towers make up to two allocations, the weights every rank holds whole and this rank's
+shares of the weights tensor parallelism cuts. Each is named by what it holds (the weights'
+entries, encodings, shapes, load form and shares, in sorted order), not by the container or the
+declaration order, and a digest of the container bytes it is made from (this rank's share of each plane) must
+match as well, so a model whose bytes differ pins its own copy. The first holder fills it through its load's sweep; a
+model loading meanwhile waits for that fill, and a load that fails before it completes withdraws
+it. Placement and the fleet charge each allocation once, to the model that pins it; unloading a
+model frees its towers only where no other model still holds them.
 
 ### 5.2 Access classes
 
