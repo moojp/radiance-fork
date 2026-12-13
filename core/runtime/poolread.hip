@@ -43,7 +43,7 @@ __global__ __launch_bounds__(256) void rad_po_plan(const int32_t* __restrict__ i
         if (j >= 0) {
             p.r1 = 2 * n_ff;
             if (s_w[j]) {
-                rad::po_cols(rank, rank, n_ff, &lo, &hi);
+                rad::po_cols(bs, rank, rank, n_ff, &lo, &hi);
                 p.r0 = lo;
                 p.r1 = hi;
                 for (int h = 0; h < 2; ++h)
@@ -56,7 +56,7 @@ __global__ __launch_bounds__(256) void rad_po_plan(const int32_t* __restrict__ i
         part[t] = p;
         s_guest[t] = 0;
         if (s_w[t] && s_own[t] != rank) {
-            rad::po_cols(s_own[t], rank, n_ff, &lo, &hi);
+            rad::po_cols(bs, s_own[t], rank, n_ff, &lo, &hi);
             s_guest[t] = lo < hi;
         }
     }
@@ -68,7 +68,7 @@ __global__ __launch_bounds__(256) void rad_po_plan(const int32_t* __restrict__ i
         for (int i = 0; i < t; ++i) g += s_guest[i];
         const int row = s_live + g;
         if (row < slots) {
-            rad::po_cols(s_own[t], rank, n_ff, &lo, &hi);
+            rad::po_cols(bs, s_own[t], rank, n_ff, &lo, &hi);
             part[row] = rad::PoPart{s_w[t], lo, hi, t / top_k, 0};
             const int i = atomicAdd(&s_send, 1);
             ctl->send[i] = rad::PoXfer{row, t, lo == 0 ? 0 : 1, 0};

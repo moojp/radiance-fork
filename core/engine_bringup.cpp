@@ -3636,7 +3636,7 @@ int Engine::start() {
     /* Pooled reads (core/runtime/poolread.h), at two or three ranks, for a program that plans them
      * (rad_pool_reads), and only where some rank's host pool holds experts: with none no expert
      * can miss, so nothing opens and the step does no pooled work. On every rank or none, since
-     * each layer's exchange needs them all. */
+     * each layer's exchange needs them all. The two ranks with the widest links read. */
     bool po_pool = false;
     if (ranks_[0]->program.pool_reads && (cfg_.tp == 2 || cfg_.tp == 3))
         for (auto& r : ranks_) {
@@ -3644,13 +3644,20 @@ int Engine::start() {
             if (r->mover.pool_ranges(lo, hi, st, kPoMaxPools) > 0) po_pool = true;
         }
     if (po_pool) {
+        double rate[kPoMaxRanks] = {};
+        for (int i = 0; i < cfg_.tp; ++i)
+            rate[i] = po_link_rate("", dev_pci_address(ranks_[(size_t)i]->device));
+        int32_t rd[2];
+        po_pick_readers(rate, cfg_.tp, rd);
+        RAD_INFO("pooled reads: links %.0f / %.0f / %.0f (GT/s x lanes, rank order), ranks %d and %d read",
+                 rate[0], rate[1], rate[2], rd[0], rd[1]);
         PoShared* sh = nullptr;
         bool all = true;
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kPoMaxPools], hi[kPoMaxPools], st[kPoMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kPoMaxPools);
-            if (!r->ctx.po_open(sh, cfg_.tp, lo, hi, n)) { all = false; break; }
+            if (!r->ctx.po_open(sh, cfg_.tp, rd, lo, hi, n)) { all = false; break; }
             if (!sh) sh = r->ctx.po_shared();
         }
         if (!all) {

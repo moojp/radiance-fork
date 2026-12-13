@@ -392,10 +392,11 @@ public:
      * recomputed its experts) and an ERR when the tail switched itself off. */
     void ct_poll();
     /* Pooled reads (poolread.h). po_open at bringup on every rank, rank 0 first with no shared
-     * state and the others with rank 0's po_shared(); all or none (the engine closes them all if
-     * one refuses). po_capture after each step's mover work; po_plan / po_exchange from the
-     * routed block. */
-    bool      po_open(PoShared* sh, int world, const uint64_t* lo, const uint64_t* hi, int n);
+     * state and the others with rank 0's po_shared(), all with the same reading ranks; all or none
+     * (the engine closes them all if one refuses). po_capture after each step's mover work;
+     * po_plan / po_exchange from the routed block. */
+    bool      po_open(PoShared* sh, int world, const int32_t* rd, const uint64_t* lo,
+                      const uint64_t* hi, int n);
     PoShared* po_shared() const;
     void      po_close();
     void      po_capture();

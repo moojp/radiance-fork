@@ -35,9 +35,11 @@ void po_free(PoState& x) {
 }
 }  // namespace
 
-bool Ctx::po_open(PoShared* sh, int world, const uint64_t* lo, const uint64_t* hi, int n) {
+bool Ctx::po_open(PoShared* sh, int world, const int32_t* rd, const uint64_t* lo,
+                  const uint64_t* hi, int n) {
     if (po_) return true;
-    if (device_is_host() || world < 2 || world > kPoMaxRanks || rank_ < 0 || rank_ >= world)
+    if (device_is_host() || world < 2 || world > kPoMaxRanks || rank_ < 0 || rank_ >= world ||
+        !rd || rd[0] < 0 || rd[0] >= rd[1] || rd[1] >= world)
         return false;
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
     (void)sh; (void)lo; (void)hi; (void)n;
@@ -45,6 +47,8 @@ bool Ctx::po_open(PoShared* sh, int world, const uint64_t* lo, const uint64_t* h
 #else
     auto x = std::make_unique<PoState>();
     x->world = world;
+    x->rd[0] = rd[0];
+    x->rd[1] = rd[1];
     for (int i = 0; i < n && x->n_pools < kPoMaxPools; ++i) {
         if (hi[i] <= lo[i]) continue;
         x->lo[x->n_pools] = lo[i];
@@ -79,7 +83,8 @@ bool Ctx::po_open(PoShared* sh, int world, const uint64_t* lo, const uint64_t* h
     }
     x->shadow.assign(kPoTable, nullptr);
     x->layers.resize((size_t)kPoMaxLayers);
-    RAD_INFO("rank %d: pooled reads on over %d ranks (%d pool ranges)", rank_, world, x->n_pools);
+    RAD_INFO("rank %d: pooled reads on over %d ranks (%d pool ranges), ranks %d and %d read", rank_,
+             world, x->n_pools, x->rd[0], x->rd[1]);
     po_ = std::move(x);
     return true;
 #endif
@@ -162,6 +167,8 @@ int Ctx::po_plan(const RadPoolPlan* d) {
         return 0;
     PoBases bs{};
     for (int r = 0; r <= x.world; ++r) bs.b[r] = (int32_t)d->bases[r];
+    bs.rd[0] = x.rd[0];
+    bs.rd[1] = x.rd[1];
     if (bs.b[0] != 0 || bs.b[x.world] != d->n_expert_all ||
         bs.b[rank_] + d->n_expert != bs.b[rank_ + 1])
         return 0;

@@ -26,6 +26,7 @@
 #include "runtime/residency.h"
 #include "runtime/rowprefetch.h"
 #include "runtime/wtab.h"
+#include "runtime/po_state.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -3666,6 +3667,48 @@ TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
     REQUIRE(h != nullptr);
     CHECK_EQ(h[0], 7);
     if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
+}
+
+/* The pooled reads' readers are the two ranks with the widest links: at three ranks the slowest
+ * sits out, the highest of equal slowest ones, so equal or unknown links read at 0 and 1 as the
+ * fixed pair did; at two ranks both read. */
+TEST(pooled_reads_leave_the_slowest_link_out_and_ties_to_the_highest_rank) {
+    const auto pick = [](double a, double b, double c, int world) {
+        const double rate[3] = { a, b, c };
+        int32_t rd[2] = { -1, -1 };
+        rad::po_pick_readers(rate, world, rd);
+        return rd[0] * 10 + rd[1];
+    };
+    CHECK_EQ(pick(256, 128, 256, 3), 2);     /* ranks 0 and 2 */
+    CHECK_EQ(pick(128, 256, 256, 3), 12);
+    CHECK_EQ(pick(256, 256, 128, 3), 1);
+    CHECK_EQ(pick(256, 256, 256, 3), 1);
+    CHECK_EQ(pick(0, 0, 0, 3), 1);
+    CHECK_EQ(pick(128, 128, 256, 3), 2);     /* the higher of the two slowest sits out */
+    CHECK_EQ(pick(64, 256, 0, 2), 1);
+}
+
+/* A card's link rate is GT/s times lanes at the narrowest PCI hop from the root port down, read
+ * from a sysfs tree: a card behind an on-board switch reports its own link at full width, so the
+ * slot shows at the root port. No device in sysfs, or no address, reads 0. */
+TEST(pooled_reads_take_a_cards_link_at_its_narrowest_hop) {
+    const std::string root = radtest::tmpdir() + "/po";
+    const std::string port = root + "/sys/devices/pci0000:00/0000:00:01.2";
+    const std::string card = port + "/0000:06:00.0";
+    std::filesystem::create_directories(card);
+    std::filesystem::create_directories(root + "/sys/bus/pci/devices");
+    const auto put = [](const std::string& dir, const char* speed, const char* width) {
+        std::ofstream(dir + "/current_link_speed") << speed << "\n";
+        std::ofstream(dir + "/current_link_width") << width << "\n";
+    };
+    put(port, "16.0 GT/s PCIe", "8");
+    put(card, "32.0 GT/s PCIe", "16");
+    REQUIRE(::symlink(card.c_str(), (root + "/sys/bus/pci/devices/0000:06:00.0").c_str()) == 0);
+    REQUIRE(::symlink(port.c_str(), (root + "/sys/bus/pci/devices/0000:00:01.2").c_str()) == 0);
+    CHECK_EQ(rad::po_link_rate(root, "0000:06:00.0"), 128.0);
+    CHECK_EQ(rad::po_link_rate(root, "0000:00:01.2"), 128.0);
+    CHECK_EQ(rad::po_link_rate(root, "0000:09:00.0"), 0.0);
+    CHECK_EQ(rad::po_link_rate(root, ""), 0.0);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

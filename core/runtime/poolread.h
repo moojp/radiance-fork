@@ -27,10 +27,11 @@
  *     answer on every rank), helpers copy their guest columns to pinned host scratch and raise a
  *     flag; owners wait for the flags and copy the columns into their own rows. A layer without
  *     one returns at once on every rank.
- * Which ranks read: ranks 0 and 1. A pick owned by one of them is split between it (gate) and the
- * other (up); a pick owned by rank 2 between ranks 0 (gate) and 1 (up), and rank 2 computes none.
- * shortcut: the reading ranks are fixed as 0 and 1 (the deployment puts its x4 card at rank 2);
- * pick them from the links at bringup. */
+ * Which ranks read: the two with the widest links (po_pick_readers, at bringup; at two ranks, both).
+ * A pick owned by one of them is split between it (gate) and the other (up); a pick owned by the
+ * third rank between the lower reader (gate) and the higher (up), and the third computes none.
+ * Measured on three R9700s (two x8, one x4): any two links read at their full rate together, all
+ * three cap at 57 GB/s where the two x8 alone give 55.5, so a third reader would add nothing. */
 #pragma once
 #include <cstdint>
 
@@ -83,14 +84,15 @@ struct PoArea {
 
 struct PoBases {
     int32_t b[kPoMaxRanks + 1];   /* each rank's first expert, then the layer's expert count */
+    int32_t rd[2];                /* the reading ranks, lower first */
 };
 
 /* Columns [*lo, *hi) of a pooled pick's gate_up (2 n_ff wide) that rank `r` computes when rank
  * `o` owns it. */
-PO_HD inline void po_cols(int o, int r, int n_ff, int* lo, int* hi) {
+PO_HD inline void po_cols(const PoBases& bs, int o, int r, int n_ff, int* lo, int* hi) {
     *lo = *hi = 0;
-    const int g = o < 2 ? o : 0;       /* the gate half's rank */
-    const int u = o < 2 ? 1 - o : 1;   /* the up half's rank */
+    const int g = o == bs.rd[1] ? bs.rd[1] : bs.rd[0];   /* the gate half's rank */
+    const int u = o == bs.rd[1] ? bs.rd[0] : bs.rd[1];   /* the up half's rank */
     if (r == g) { *lo = 0; *hi = n_ff; }
     else if (r == u) { *lo = n_ff; *hi = 2 * n_ff; }
 }
