@@ -985,7 +985,10 @@ int Ctx::lane_init() {
         return rc;
     };
     RAD_TRY(rad_dev_set(device_));
-    RAD_TRY(rad_stream_create(&lane1_, 0));
+    /* High priority on the collective overlap lane so small TP all-reduce grids dispatch across
+     * all ranks in lockstep instead of stalling behind thousands of normal-priority compute
+     * workgroups on lane 0 (lane 0 stays normal priority so it never preempts the mover). */
+    RAD_TRY(rad_stream_create(&lane1_, 1));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i) {
