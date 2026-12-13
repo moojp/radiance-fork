@@ -1,6 +1,6 @@
 // r4d_ggml_wmma_device_test.cpp -- gemm_nt_ggml, logits_gemm_ggml and moe_gemm_ggml at decode
 // heights over IQ2_XXS and Q8_0 blocks on the actual card (r4d_ggml_wmma.hip, reached through the
-// rows' own entry).
+// rows' own entry), and over IQ3_XXS blocks, which the rows' decode kernels take.
 //
 // Builds random llama.cpp blocks (the stored form: blocks row after row), runs the rows at M = 1, 8,
 // 17 and 48 and holds the result to a double dequant reference by llama.cpp's formulas at the output
@@ -98,6 +98,42 @@ const uint64_t kGrid[256] = {
     0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
 };
 
+/* llama.cpp's iq3xxs_grid (ggml-common.h): 256 rows of 4 bytes. */
+const uint32_t kGrid3[256] = {
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+};
+
 double h2d(uint16_t h) {
     const int s = h >> 15, e = (h >> 10) & 31, m = h & 1023;
     const double v = e ? std::ldexp(1.0 + m / 1024.0, e - 15) : std::ldexp(m / 1024.0, -14);
@@ -105,13 +141,15 @@ double h2d(uint16_t h) {
 }
 
 /* One weight in the stored form, and its values by llama.cpp's dequant. */
+enum Ty { kQ8, kIq2, kIq3 };
 struct Weight {
-    bool iq2;
-    int N, K;
+    Ty ty;
+    int N, K, bb;   /* bb: bytes a block */
     long long rb;   /* row bytes */
     std::vector<uint8_t> w;
-    Weight(bool iq2_, int N_, int K_, unsigned seed) : iq2(iq2_), N(N_), K(K_) {
-        const int bb = iq2 ? 66 : 34, qk = iq2 ? 256 : 32;
+    Weight(Ty ty_, int N_, int K_, unsigned seed) : ty(ty_), N(N_), K(K_) {
+        const int qk = ty == kQ8 ? 32 : 256;
+        bb = ty == kQ8 ? 34 : ty == kIq2 ? 66 : 98;
         rb = (long long)(K / qk) * bb;
         w.resize((size_t)rb * N);
         std::mt19937 g(seed);
@@ -124,14 +162,24 @@ struct Weight {
                 p[1] = (uint8_t)(d >> 8);
             }
     }
+    const char* name() const { return ty == kQ8 ? "q8_0" : ty == kIq2 ? "iq2_xxs" : "iq3_xxs"; }
     double val(int n, int k) const {
         const uint8_t* r = &w[(size_t)n * rb];
-        if (!iq2) {
+        if (ty == kQ8) {
             const uint8_t* b = r + (size_t)(k / 32) * 34;
             return h2d((uint16_t)(b[0] | (b[1] << 8))) * (double)(int8_t)b[2 + k % 32];
         }
-        const uint8_t* b = r + (size_t)(k / 256) * 66;
+        const uint8_t* b = r + (size_t)(k / 256) * bb;
         const int kk = k % 256, u = kk / 32, G = (kk % 32) / 8, t = kk % 8;
+        if (ty == kIq3) {   /* 64 grid bytes (two a group of 8 values), then a scale and signs word a 32 */
+            uint32_t a;
+            std::memcpy(&a, b + 66 + 4 * u, 4);
+            const double db = h2d((uint16_t)(b[0] | (b[1] << 8))) * (0.5 + (a >> 28)) * 0.5;
+            const int gv = (int)((kGrid3[b[2 + 8 * u + 2 * G + t / 4]] >> (8 * (t % 4))) & 255u);
+            const uint32_t sx = (a >> (7 * G)) & 127u;
+            const uint32_t sg = sx | ((uint32_t)(__builtin_popcount(sx) & 1) << 7);
+            return ((sg >> t) & 1u) ? -db * gv : db * gv;
+        }
         uint32_t a0, a1;
         std::memcpy(&a0, b + 2 + 8 * u, 4);
         std::memcpy(&a1, b + 6 + 8 * u, 4);
@@ -156,7 +204,7 @@ std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::v
     void* dy = d.put(nullptr, (size_t)M * N * ob, s);
     RadTensor t[3] = { rad_tensor_2d(dx, RAD_BF16, M, K), rad_tensor_2d(dw, RAD_U8, N, W.rb),
                        rad_tensor_2d(dy, logits ? RAD_F32 : RAD_BF16, M, N) };
-    std::vector<RadParam> p = { RAD_STR("type", W.iq2 ? "iq2_xxs" : "q8_0"), RAD_INT("M", M) };
+    std::vector<RadParam> p = { RAD_STR("type", W.name()), RAD_INT("M", M) };
     if (logits) { p.push_back(RAD_INT("n_vocab", N)); p.push_back(RAD_INT("n_embd", K)); }
     else { p.push_back(RAD_INT("N", N)); p.push_back(RAD_INT("K", K)); }
     p.push_back(RAD_STR("dtype", "bf16"));
@@ -196,7 +244,7 @@ void check(const Weight& W, const std::vector<uint16_t>& x, const std::vector<ui
             CHECK(std::fabs(g - r) <= 2.0 * eps32 * K * l1 + outr * std::fmax(std::fabs(g), std::fabs(r)) + 1e-30);
         }
     fprintf(stderr, "    %s %s N=%d K=%d M=%d worstRel=%.3g\n", logits ? "logits" : "gemm",
-            W.iq2 ? "iq2_xxs" : "q8_0", N, K, M, worst);
+            W.name(), N, K, M, worst);
 }
 
 std::vector<uint16_t> acts(int M, int K, unsigned seed) {
@@ -220,12 +268,53 @@ void band(const RadKernelInfo* kg, const Weight& W, bool logits, RadStream s) {
     }
 }
 
+/* FNV-1a of an output: a line a launch, so two libraries' runs of one case can be compared. */
+unsigned long long fnv(const void* p, size_t n) {
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t*)p)[i]) * 1099511628211ull;
+    return h;
+}
+
+/* A routed row against row m of its expert's gemm (rows of them): equal, or a line that says how
+ * they differ: how many values, the first and the last, how many of the routed ones are zero (never
+ * written), and whether the row is another token's. `any_nan`: where the gemm's value is a NaN the
+ * routed one has to be a NaN, of any sign and payload; every other value keeps its bits. */
+bool routed_row_is(const uint16_t* yr, const std::vector<uint8_t>& ge, int rows, int N, int m, int i, int e, int k,
+                   int of_e, bool any_nan = false) {
+    const uint8_t* gr = &ge[(size_t)m * N * 2];
+    if (!std::memcmp(yr, gr, (size_t)N * 2)) return true;
+    auto is_nan = [](uint16_t v) { return (v & 0x7fffu) > 0x7f80u; };
+    int bad = 0, first = -1, last = -1, zeros = 0, other = -1;
+    uint16_t g0 = 0;
+    for (int n = 0; n < N; ++n) {
+        uint16_t g;
+        std::memcpy(&g, gr + (size_t)n * 2, 2);
+        if (yr[n] == g || (any_nan && is_nan(yr[n]) && is_nan(g))) continue;
+        if (first < 0) { first = n; g0 = g; }
+        last = n;
+        ++bad;
+        zeros += yr[n] == 0;
+    }
+    if (!bad) return true;
+    for (int q = 0; q < rows; ++q)
+        if (q != m && !std::memcmp(yr, &ge[(size_t)q * N * 2], (size_t)N * 2)) other = q;
+    fprintf(stderr, "    ROW i=%d expert=%d (row %d of its %d) token=%d: %d of %d values differ, n=%d (routed=%04x "
+                    "gemm=%04x) to n=%d, %d of them routed zeros, the gemm's row %d instead\n",
+            i, e, k, of_e, m, bad, N, first, (unsigned)yr[first], (unsigned)g0, last, zeros, other);
+    return false;
+}
+
 /* moe_gemm_ggml over ne IQ2_XXS experts, 8 tokens at top 9 (a speculative verify of depth 7), a
  * dropped slot among them: every output row is the gemm's row for its token and expert, bit for
  * bit, and the dropped slot's row is the gemm's for a row of zeros: zeros, or with `bad` the NaN a
  * zero times an Inf or NaN block scale is. `bad`: such scales in the dropped slot's expert, and 36
- * tokens at top 8 that all take the last expert (three passes of its rows). */
-void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s, int ne = 64, bool bad = false) {
+ * tokens at top 8 that all take the last expert (three passes of its rows). IQ3_XXS: the routed
+ * decode kernel never computes a dropped slot, its row is zeros with any scales; and with `bad` a
+ * row of the expert with such scales is held to the gemm's numbers and to a NaN where the gemm
+ * has one, not to which NaN: the routed kernel and the GEMV do not always write a NaN of the same
+ * sign there, with or without the IQ3_XXS decode paths. */
+void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s, int ne = 64, bool bad = false,
+         Ty ty = kIq2) {
     const int top_k = bad ? 8 : 9, tok = bad ? 36 : 8, T = tok * top_k;
     auto x = acts(tok, K, 0x77u);
     x.resize((size_t)(tok + 1) * K, 0);   /* a last row of zeros: what a dropped slot multiplies */
@@ -249,12 +338,12 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     std::vector<Weight> ex;
     std::vector<uint8_t> all;
     for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0x900u + (unsigned)e);
+        ex.emplace_back(ty, N, K, 0x900u + (unsigned)e);
         if (bad && off[e] <= dropped && dropped < off[e + 1])
             for (int n = 0; n < N; ++n) {
                 if (n % 3 == 0) continue;
                 static const uint16_t nf[] = { 0x7c00, 0xfc00, 0x7e01, 0xfe55 };
-                std::memcpy(&ex.back().w[(size_t)n * ex.back().rb + (size_t)(n % (K / 256)) * 66], &nf[n % 4], 2);
+                std::memcpy(&ex.back().w[(size_t)n * ex.back().rb + (size_t)(n % (K / 256)) * ex.back().bb], &nf[n % 4], 2);
             }
         all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
     }
@@ -275,7 +364,7 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
     of.data = dof; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
     RadTensor t[5] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
-    std::vector<RadParam> p = { RAD_STR("type", "iq2_xxs"), RAD_INT("N", N), RAD_INT("K", K),
+    std::vector<RadParam> p = { RAD_STR("type", ex[0].name()), RAD_INT("N", N), RAD_INT("K", K),
                                 RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
                                 RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
     RadArgs a{};
@@ -299,23 +388,39 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
         REQUIRE_OK(rad_stream_sync(s));
         CHECK(yc == y);
     }
-    int rows = 0;
+    int rows = 0, gdiff = 0;
     for (int e = 0; e < ne; ++e) {
         if (off[e + 1] == off[e]) continue;
         const auto ge = gemm(kg, ex[e], x, tok + 1, false, s);
+        {   /* the reference itself at another row count: the same rows */
+            const auto gt = gemm(kg, ex[e], x, tok, false, s);
+            if (std::memcmp(gt.data(), ge.data(), gt.size()) != 0) {
+                int nb = 0;
+                for (size_t q = 0; q < gt.size(); q += 2) nb += gt[q] != ge[q] || gt[q + 1] != ge[q + 1];
+                fprintf(stderr, "    GEMM expert=%d: its rows at M=%d and at M=%d differ in %d values\n", e, tok, tok + 1, nb);
+                ++gdiff;
+            }
+        }
         for (int i = off[e]; i < off[e + 1]; ++i) {
             const uint16_t* yr = &y[(size_t)i * N];
             if (i == dropped) {
+                const bool zeros = std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; });
+                if (ty == kIq3) {
+                    CHECK(zeros);
+                    continue;
+                }
                 CHECK(std::memcmp(yr, &ge[(size_t)tok * N * 2], (size_t)N * 2) == 0);
-                CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }) == !bad);
+                CHECK(zeros == !bad);
                 continue;
             }
-            CHECK(std::memcmp(yr, &ge[(size_t)(sorted[i] / top_k) * N * 2], (size_t)N * 2) == 0);
+            CHECK(routed_row_is(yr, ge, tok + 1, N, sorted[i] / top_k, i, e, i - off[e], off[e + 1] - off[e],
+                                bad && ty == kIq3));
             ++rows;
         }
     }
-    fprintf(stderr, "    moe iq2_xxs N=%d K=%d, %d experts%s: %d rows equal the gemm's\n", N, K, ne,
-            bad ? ", Inf and NaN scales" : "", rows);
+    CHECK_EQ(gdiff, 0);
+    fprintf(stderr, "    moe %s N=%d K=%d, %d experts%s: %d rows against the gemm's, y=%016llx\n", ex[0].name(), N, K, ne,
+            bad ? ", Inf and NaN scales" : "", rows, fnv(y.data(), y.size() * 2));
 }
 
 /* A decode step's routing as one rank of three sees it: `tok` tokens at top_k over 3 * ne experts,
@@ -324,12 +429,12 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
  * (r4d_ggml_wmma_moe); set or not, every routed row is the gemm's row for its token and expert, bit
  * for bit, plain and chained, so the two grids agree. `hot`: an expert every token routes to (more
  * than 16 rows, two passes); `tok` 0: one token with nothing routed here, which must still finish. */
-void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s) {
+void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s, Ty ty = kIq2) {
     const int ne = 64;
     std::vector<Weight> ex;
     std::vector<uint8_t> all;
     for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0xa00u + (unsigned)e);
+        ex.emplace_back(ty, N, K, 0xa00u + (unsigned)e);
         all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
     }
     const long long rb = ex[0].rb;
@@ -379,7 +484,7 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
         for (int chain = 0; chain < 2; ++chain) {   /* the rows past off[ne] are nobody's: not compared */
             void* dy = d.put(nullptr, (size_t)T * N * 2, s);
             RadTensor t[5] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
-            std::vector<RadParam> p = { RAD_STR("type", "iq2_xxs"), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
+            std::vector<RadParam> p = { RAD_STR("type", ex[0].name()), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
                                         RAD_INT("top_k", top_k), RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
             if (chain) p.push_back(RAD_INT("chain", 1));
             RadArgs a{};
@@ -399,11 +504,11 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
             for (int i = off[e]; i < off[e + 1]; ++i) {
                 const uint16_t* yr = &y[0][(size_t)i * N];
                 if (i == dropped) CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }));
-                else CHECK(std::memcmp(yr, &ge[(size_t)(routed[i] / top_k) * N * 2], (size_t)N * 2) == 0);
+                else CHECK(routed_row_is(yr, ge, tok, N, routed[i] / top_k, i, e, i - off[e], off[e + 1] - off[e]));
             }
         }
-        fprintf(stderr, "    moe rank iq2_xxs N=%d K=%d: %d tokens at top %d, %d of %d slots live, %d rows\n", N, K,
-                cs.tok, top_k, live, T, rows);
+        fprintf(stderr, "    moe rank %s N=%d K=%d: %d tokens at top %d, %d of %d slots live, %d rows, y=%016llx\n", ex[0].name(),
+                N, K, cs.tok, top_k, live, T, rows, fnv(y[0].data(), y[0].size() * 2));
     }
 }
 
@@ -420,14 +525,14 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     RadStreamGuard s;
     /* Nemotron-3.5-Bolt-74B's shapes: the IQ2_XXS shared experts and a short-K expert, the Q8_0
      * latent projections and attention, and a Q8_0 head. */
-    band(g256, Weight(true, 5376, 4096, 1), false, s);
-    band(g256, Weight(true, 4096, 5376, 2), false, s);
-    band(g256, Weight(true, 2560, 1024, 3), false, s);
-    band(g256, Weight(true, 1024, 1536, 4), false, s);
-    band(g32, Weight(false, 1024, 4096, 5), false, s);
-    band(g32, Weight(false, 4096, 1024, 6), false, s);
-    band(g32, Weight(false, 4608, 4096, 7), false, s);
-    band(l32, Weight(false, 8192, 4096, 8), true, s);
+    band(g256, Weight(kIq2, 5376, 4096, 1), false, s);
+    band(g256, Weight(kIq2, 4096, 5376, 2), false, s);
+    band(g256, Weight(kIq2, 2560, 1024, 3), false, s);
+    band(g256, Weight(kIq2, 1024, 1536, 4), false, s);
+    band(g32, Weight(kQ8, 1024, 4096, 5), false, s);
+    band(g32, Weight(kQ8, 4096, 1024, 6), false, s);
+    band(g32, Weight(kQ8, 4608, 4096, 7), false, s);
+    band(l32, Weight(kQ8, 8192, 4096, 8), true, s);
     moe(m256, g256, 1024, 2560, s);
     moe(m256, g256, 2560, 1024, s);
     /* DeepSeek-V4.1-Flash's routed gate_up at decode (288 tile blocks: one row of them walks the
@@ -438,6 +543,28 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     moe_rank(m256, g256, 1024, 2560, s);
     moe_rank(m256, g256, 5120, 2304, s);   /* nine blocks a row: DeepSeek V4's down */
     moe(m256, g256, 64, 512, s, 1000, true);   /* a wave fills several words of the experts' bits */
+}
+
+/* IQ3_XXS has no WMMA form: gemm_nt_ggml's rows are the decode kernel's at every M of the band, and
+ * the routed decode kernel (gg_md_kernel) has to write the same bits for a routed row whatever the
+ * launch holds beside it: one token, a verify pass, the 288 sorted rows it takes at most, a slot
+ * dropped, an expert with Inf and NaN scales (there a NaN for the gemm's NaN, see moe).
+ * DeepSeek-V4.1-Flash's routed projections, gate_up (160 units a row) and down (72), and a short
+ * row. */
+TEST(ggml_iq3_xxs_device_rows_match_the_dequant_and_a_routed_row_is_the_gemm_s) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    auto* g256 = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");
+    auto* m256 = lib.row_or_throw("moe_gemm_ggml_qk256_gemv");
+    RadStreamGuard s;
+    band(g256, Weight(kIq3, 4608, 5120, 9), false, s);
+    band(g256, Weight(kIq3, 5120, 2304, 10), false, s);
+    moe(m256, g256, 5120, 2304, s, 64, false, kIq3);
+    moe(m256, g256, 5120, 2304, s, 64, true, kIq3);
+    moe(m256, g256, 64, 512, s, 1000, true, kIq3);
+    moe_rank(m256, g256, 4608, 5120, s, kIq3);
+    moe_rank(m256, g256, 5120, 2304, s, kIq3);
 }
 
 RAD_TEST_MAIN()
