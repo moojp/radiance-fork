@@ -22,10 +22,13 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include "rad_align.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -895,6 +898,19 @@ int Engine::run_server() {
             for (uint32_t i = 0; afmt->languages && i < afmt->n_languages; ++i)
                 speech_fmt.languages.emplace_back(str(afmt->languages[2 * i]),
                                                   str(afmt->languages[2 * i + 1]));
+            /* Forced alignment, read only from a plugin built with those fields (struct_size). */
+            if (afmt->struct_size >= offsetof(RadAudioFormat, align_unit_ms) + sizeof(uint32_t) &&
+                afmt->align_prompt && *afmt->align_prompt) {
+                if (!embedding_ || pooled_dim_ < RAD_ALIGN_POOLED) {
+                    RAD_ERR("the architecture plugin states an alignment prompt but declares no "
+                            "pooled output of %d values to answer in (rad_declare_pooled, "
+                            "abi/rad_align.h)", (int)RAD_ALIGN_POOLED);
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(one_token(afmt->align_marker, &speech_fmt.align_marker));
+                speech_fmt.align_prompt  = afmt->align_prompt;
+                speech_fmt.align_unit_ms = (int32_t)afmt->align_unit_ms;
+            }
         }
         if (ac.tok_start < 0 || ac.tok_end < 0) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
@@ -928,9 +944,11 @@ int Engine::run_server() {
         mm_bridge = std::make_unique<server::MultimodalBridge>(
             mm_proc.get(), encd.modalities | aend.modalities);
         d.mm = mm_bridge.get();
-        if (speech_fmt.transcribes() && o.allow_audio) {
+        if ((speech_fmt.transcribes() || speech_fmt.aligns()) && o.allow_audio) {
             d.speech = &speech_fmt;
-            RAD_INFO("speech: /v1/audio/transcriptions through '%s', %zu languages",
+            RAD_INFO("speech: %s through '%s', %zu languages",
+                     speech_fmt.transcribes() ? "/v1/audio/transcriptions"
+                                              : "/v1/audio/align",
                      ranks_[0]->program.audio_encoder_name.c_str(), speech_fmt.languages.size());
         }
     }

@@ -55,7 +55,7 @@ set(RAD_SUITE_MISC_TESTS
     spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
     dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
-    speech_stream_test speech_test stream_test transport_test videos_test)
+    speech_align_test speech_stream_test speech_test stream_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS

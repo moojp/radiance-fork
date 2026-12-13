@@ -153,6 +153,7 @@ void Server::register_routes() {
     router_.get ("/status/:uid",     [this](const HttpRequest& q) { return handle_shape_status(q); });
     router_.post("/v1/audio/transcriptions",
                  [this](const HttpRequest& q) { return handle_transcription(q); });
+    router_.post("/v1/audio/align", [this](const HttpRequest& q) { return handle_align(q); });
     /* The same, live over a WebSocket (OpenAI's realtime transcription session). A plain GET
      * there is told what the path wants. */
     router_.socket("/v1/realtime", [this](const HttpRequest& q, WsConn& c) { handle_realtime(q, c); });
@@ -196,6 +197,7 @@ void Server::register_routes() {
     router_.post("/images/generations",  [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_generate); });
     router_.post("/images/edits",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
     router_.post("/audio/transcriptions", [this](const HttpRequest& q) { return handle_transcription(q); });
+    router_.post("/audio/align",         [this](const HttpRequest& q) { return handle_align(q); });
     router_.post("/audio/speech",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
     router_.get ("/audio/voices",        [this](const HttpRequest& q) { return handle_voices(q); });
     router_.get ("/models",              [this](const HttpRequest& q) { return handle_models(q); });

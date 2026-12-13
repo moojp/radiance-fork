@@ -438,6 +438,9 @@ private:
                               const char* object);
     /* OpenAI's /v1/audio/transcriptions, from the model's own RadAudioFormat (speech.cpp). */
     HttpResponse handle_transcription(const HttpRequest& req);
+    /* Where each word of a known transcript is spoken, from an aligner's RadAudioFormat
+     * (speech_align.cpp). */
+    HttpResponse handle_align(const HttpRequest& req);
     /* OpenAI's realtime transcription session over a WebSocket at /v1/realtime: audio streamed
      * in, the transcript streamed out while it is spoken (realtime.cpp). */
     void handle_realtime(const HttpRequest& req, WsConn& ws);

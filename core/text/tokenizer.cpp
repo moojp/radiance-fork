@@ -2109,4 +2109,17 @@ bool utf8_is_single_letter(std::string_view s) {
     return cps.size() == 1 && unicode_cpt_flags_from_cpt(cps[0]).is_letter;
 }
 
+std::vector<Utf8Cp> utf8_codepoints(std::string_view s) {
+    const std::vector<uint32_t> cps = unicode_cpts_from_utf8(std::string(s));
+    std::vector<Utf8Cp> out(cps.size());
+    for (size_t i = 0; i < cps.size(); ++i) {
+        const auto f = unicode_cpt_flags_from_cpt(cps[i]);
+        out[i].cp = cps[i];
+        out[i].text = unicode_cpt_to_utf8(cps[i]);
+        out[i].space = f.is_whitespace || (cps[i] >= 0x1c && cps[i] <= 0x1f);
+        out[i].letter_or_number = f.is_letter || f.is_number;
+    }
+    return out;
+}
+
 }  /* namespace rad */

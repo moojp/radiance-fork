@@ -635,7 +635,14 @@ struct SpeechFormat {
     /* (ISO 639-1 code, the model's name for it) */
     std::vector<std::pair<std::string, std::string>> languages;
 
+    /* Forced alignment (RadAudioFormat::align_prompt): {audio} and {words}, each word followed
+     * by the marker twice (its start, then its end), one class `align_unit_ms` long a marker. */
+    std::string align_prompt;
+    int32_t     align_marker = -1;   /* the marker's one token */
+    int32_t     align_unit_ms = 0;
+
     bool transcribes() const { return !transcribe_prompt.empty(); }
+    bool aligns() const { return !align_prompt.empty() && align_marker >= 0 && align_unit_ms > 0; }
     /* The model's name for `lang`, which may be a code or a name in any case; "" when the model
      * names no such language. */
     std::string language_name(const std::string& lang) const;
