@@ -338,7 +338,6 @@ int gt_convert_run(const GtCodec* row, const GtConvIn* in, const GtConvOut* out,
 struct GtConvertTally {
     uint64_t experts = 0;               /* gt_convert_tally_expert, once an expert */
     uint64_t projections = 0;
-    uint64_t refused = 0;               /* can() said GT_CONV_NONE */
     uint64_t values = 0, scales = 0;
     uint64_t read_bytes = 0, out_bytes = 0;
     uint64_t ns = 0;
@@ -354,7 +353,6 @@ struct GtConvertTally {
 };
 void gt_convert_tally_add(GtConvertTally* t, const GtCodec* row, const GtConvStat& st);
 void gt_convert_tally_expert(GtConvertTally* t);
-void gt_convert_tally_refused(GtConvertTally* t);
 /* "1935 experts (3870 projections) in 20.86 s: 5.68 Gvalues/s, 9.00 GiB written from 4.60 GiB read,
  *  trellis 1938 proj at 5.7 ms (5.7 Gvalues/s), codebook 1932 proj at 9.3 ms (2.4 Gvalues/s)" */
 std::string gt_convert_tally_line(const GtConvertTally* t);

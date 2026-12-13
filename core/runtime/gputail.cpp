@@ -160,7 +160,7 @@ GtParts gt_parts(int64_t n_embd, int64_t fc) {
  * shape -- blk.N.ffn_gate_up_exps.<e>.scale is [rows, n_embd] with 5,376 bytes stored, against the
  * codes' 1,638,912 -- so every dtype-or-shape test either finds the scales where it wants the codes
  * or finds nothing. Finding nothing is how this model was priced: the fallback formula filled in the
- * pure int8 form and charged a 4-bit expert twice its bytes (GPU-TAIL-REPORT.md 5.9.6).
+ * pure int8 form and charged a 4-bit expert twice its bytes (docs/GPU-TAIL.md, "the slab's slot").
  *
  * Only the STORED sizes are reported here; a mirror that copies them verbatim is what a native
  * source does. The decoded destination's sizes are the formula's (gt_parts), which is what the
@@ -342,7 +342,7 @@ int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
  * copies the container's own planes (`GtParts::*_st`), a decoded one lands in the logical int8 form
  * (`GtParts::gu/dn/...`). It used to be the logical form always, which on a 4-bit row allocated
  * twice the bytes the mirror writes -- half a 24 GiB slab empty, and the plan's 10,326 claims
- * refused because 5,161 slots fit (GPU-TAIL-REPORT.md 5.9.6). */
+ * refused because 5,161 slots fit (docs/GPU-TAIL.md, "the slab's slot"). */
 void gt_slot_regions(const GtGeom& g, int64_t region[4], int64_t off4[4]) {
     gt_slot_of(g.cls[0], g.cls[1], g.cls[0], g.cls[1], g.src, region, off4);
 }
@@ -753,52 +753,16 @@ static GtProjForm gt_proj_form(const Program& P, Registry* reg, rad_weight hw, r
         std::string why = weight_refusal(r.info, gg, f.operand, w.enc, w.sel, planes, w.n_sel, w.name);
         if (!why.empty()) return why;
         why = weight_refusal(r.info, gg, f.operand + 1, ws.enc, ws.sel, splanes, ws.n_sel, ws.name);
-        if (env_int("RAD_GT_TRACE", 0) != 0 && r.info && r.info->layout) {
-            /* A hook-bearing row's own verdict on each operand, which `weight_refusal` folds into
-             * one sentence: the status says which check refused (RAD_E_SHAPE means the geometry). */
-            RadLayout lc{}, ls{};
-            const int ac = gt_plane_layout(r.info, gg, f.operand, w, &lc);
-            const int as = gt_plane_layout(r.info, gg, f.operand + 1, ws, &ls);
-            RAD_INFO("gpu tail trace: %s on '%s' operand %d: %s (%s, %lld B); operand %d: %s (%s) "
-                     "[why: %s]", r.info->name, w.name.c_str(), f.operand, rad_strerror(ac),
-                     lc.tag ? lc.tag : "-", (long long)lc.bytes, f.operand + 1, rad_strerror(as),
-                     ls.tag ? ls.tag : "-", why.empty() ? "accepted" : why.c_str());
-        }
         return why;
     };
     SelectionTrace tr;
     f.row = reg->resolve("moe_gemm_q", geom, RAD_DOMAIN_DEVICE, &tr, &accept);
-    const bool trace = env_int("RAD_GT_TRACE", 0) != 0;
-    if (trace) {
-        /* Every candidate and every hook's answer, once a projection: the instrument the operand
-         * question above needs when a model resolves a form nobody expected. */
-        for (const auto& c : tr.candidates)
-            RAD_INFO("gpu tail trace: %s %s prio %d%s%s", c.kernel.c_str(),
-                     c.ok ? "accepts" : "refuses", c.priority, c.ok ? "" : ": ", c.why.c_str());
-        RAD_INFO("gpu tail trace: '%.*s' at %s -> %s%s%s", (int)w.name.size(), w.name.data(),
-                 geom.str().c_str(), f.row.row ? f.row.row->info->name : "none",
-                 tr.reason.empty() ? "" : ": ", tr.reason.c_str());
-    }
     if (!f.row.row) {
         f.why = tr.reason.empty() ? "no moe_gemm_q row answers" : tr.reason;
         return f;
     }
     const int stc = gt_plane_layout(f.row.row->info, geom, f.operand, w, &f.Lc);
     const int sts = gt_plane_layout(f.row.row->info, geom, f.operand + 1, ws, &f.Ls);
-    if (trace) {
-        std::string pl;
-        for (int k = 0; k < w.n_sel; ++k) {
-            char b[160];
-            std::snprintf(b, sizeof b, "%s%s %s %lldx%lld", k ? ", " : "",
-                          w.enc.plane[w.sel[k]].role, rad_dtype_name(w.enc.plane[w.sel[k]].dtype),
-                          (long long)w.sel_rows[k], (long long)w.sel_cols[k]);
-            pl += b;
-        }
-        RAD_INFO("gpu tail trace: operands %d/%d: codes %s (%s, %lld B), scales %s (%s, %lld B); "
-                 "selected: %s", f.operand, f.operand + 1, rad_strerror(stc),
-                 f.Lc.tag ? f.Lc.tag : "-", (long long)f.Lc.bytes, rad_strerror(sts),
-                 f.Ls.tag ? f.Ls.tag : "-", (long long)f.Ls.bytes, pl.c_str());
-    }
     if (stc == RAD_OK && sts == RAD_OK) {
         f.src = GT_SRC_RELAY;
         f.laid = true;
@@ -1094,7 +1058,6 @@ GtOut gt_dispatch(GtState& x) {
      * only when the live set changes (it usually does not). */
     int32_t live[kCtMaxNe];
     int32_t coff[kCtMaxNe + 1];
-    const int64_t cbase = 0;                     /* compact ids start at 0 */
     int64_t nl = 0;
     for (int64_t e = 0; e < n_reg; ++e) {
         const int64_t lo = boff[e], hi = boff[e + 1];
@@ -1120,7 +1083,6 @@ GtOut gt_dispatch(GtState& x) {
     for (int64_t k = nl; k < ne_eff; ++k) coff[k] = (int32_t)ng;
     coff[ne_eff] = (int32_t)ng;
     const int64_t ccnt0 = (ne_eff + 1) / 2, ccnt1 = ne_eff / 2;
-    (void)cbase;
     /* The pass's staged prefix (GtPack, gputail.h): the four regions packed back to back, at the
      * same bases in the pinned staging and on the tail card, so ONE copy moves them. The gather
      * below writes through these pointers, so they are bound from the pass's own counts here. */
@@ -1182,7 +1144,6 @@ GtOut gt_dispatch(GtState& x) {
         c.kgu = k_gu;
         c.kdn = k_dn;
         L.ck.push_back(c);
-        x.live_geom[(size_t)layer] = (int32_t)ne_eff;
         RAD_INFO("rank %d: gpu tail: layer %d resolved a compact row set at n_expert %lld (its own "
                  "row, one per distinct count, never in the steady state again)",
                  x.rank, layer, (long long)ne_eff);
@@ -1223,7 +1184,6 @@ GtOut gt_dispatch(GtState& x) {
                     return gt_fail(RAD_E_DEVICE, "a compact weight table did not reach the tail card");
             x.live_of[(size_t)layer].assign(live, live + nl);
             x.live_ne[(size_t)layer] = (int32_t)ne_eff;
-            ++x.st.tab_rebuilds;
         }
     }
     hmark(1);   /* the compact expert space: its count, the kernel resolution it needs, and the
@@ -1316,10 +1276,10 @@ GtOut gt_dispatch(GtState& x) {
      * plane, after the same publish, which still follows a stream sync. */
     void* const ydst = (void*)(uintptr_t)x.y_out;
     {
-        /* Steady state the down GEMM writes straight into the merge's pinned plane at the tail's
-         * block of rows, so there is no copy between the two cards at all; in CHECK mode nothing was
-         * moved, so it writes the tail card's own buffer and the per-run copies below scatter the
-         * rows into the plane, which is what the merge then compares. */
+        /* Both modes write the tail card's own buffer (`y_out`): the paragraph above is why the
+         * merge's plane is no longer a destination. The bulk copy below then moves the live rows
+         * into the plane -- in CHECK mode nothing is moved and the plane is not written at all,
+         * because there the card computed every row itself and the merge compares its own. */
         RadTensor t[10];
         t[0] = gt_t2(qq, RAD_I8, T, wmax);
         t[1] = gt_t2(qs, RAD_F32, T, nqs);
@@ -1419,11 +1379,9 @@ GtOut gt_dispatch(GtState& x) {
      * (review finding 2). The link side is reported apart, because the decision boundary is about
      * the card's bytes. */
     uint64_t read_bytes = 0;
-    int64_t n_live = 0;
     for (int64_t e = 0; e < n_reg; ++e) {
         const int64_t lo = boff[e], hi = boff[e + 1];
         if (hi <= lo) continue;
-        ++n_live;
         const int64_t fc = (e & 1) ? L.wq1 : L.wq0;
         const GtParts p = gt_parts(n_embd, fc);
         read_bytes += (uint64_t)(p.gu + p.gus + p.dn + p.dns);
@@ -1441,7 +1399,6 @@ GtOut gt_dispatch(GtState& x) {
         x.st.max_plane_row, (uint64_t)(x.check ? brow[ng - 1] : row_off + ng - 1));
     if (x.check) x.st.check_rows += (uint64_t)ng;
     if (x.layer_pass.size()) ++x.layer_pass[(size_t)layer];
-    (void)n_live;
     return gt_ok(GtRc::Done);
 }
 
@@ -1604,7 +1561,6 @@ void gt_expert_source(const Program& P, Registry* reg, const MoveUnit& u, const 
     } else {
         fgu = gt_proj_form(P, reg, h4[0], h4[1], gt_gu_geometry(g), cls);
         fdn = gt_proj_form(P, reg, h4[2], h4[3], gt_dn_geometry(g), cls);
-        for (int k = 0; k < 4; ++k) out->pw[k] = h4[k];
     }
     out->native_gu = fgu.src == GT_SRC_NATIVE;
     out->native_dn = fdn.src == GT_SRC_NATIVE;
@@ -1784,14 +1740,14 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
          * tier the container's STORED footprint, and the slab holds what the layer's SOURCE resolves
          * to -- the stored planes for a native mirror, the logical int8 form for a decoded one. The
          * two were separate arithmetics until a 4-bit row read 2:1 and the slab refused the plan's
-         * own claims (GPU-TAIL-REPORT.md 5.9.6). gt_layer_geom + gt_slot_bytes are the slab's, and
+         * own claims (docs/GPU-TAIL.md, "the slab's slot"). gt_layer_geom + gt_slot_bytes are the slab's, and
          * gt_open allocates by the same pair. */
         std::map<int32_t, int64_t> layer_slot;   /* layer -> the slab's stride there; 0 = not the form */
         std::map<std::pair<int32_t, int32_t>, size_t> at;
         for (const MoveUnit& mu : plan.units) {
             if (mu.expert < 0 || mu.layer < 0) continue;
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            /* THE CARD'S SET IS NOT A CANDIDATE. The rungs are a stack (tail_rung.h): the rank card
+            /* THE CARD'S SET IS NOT A CANDIDATE. The rungs are a stack (docs/GPU-TAIL.md): the rank card
              * fills first, from the head of the plan's own ranking, and a tail takes the band the
              * card cannot hold. A unit the plan already put in VRAM is resident on the fastest rung;
              * claiming it here is the trade that made a bigger slab slower instead of additive. */
@@ -1888,79 +1844,6 @@ static void* gt_ladder_addr(const GtState& gs, int32_t layer, int32_t expert, ui
     return nullptr;
 }
 
-void* Ctx::gt_ladder_bytes(int32_t layer, int32_t expert, uint64_t weight, int64_t* bytes) const {
-    if (!gt_) {
-        if (bytes) *bytes = 0;
-        return nullptr;
-    }
-    return gt_ladder_addr(*gt_, layer, expert, weight, bytes);
-}
-
-bool Ctx::gt_ladder_copy(int32_t layer, int32_t expert, uint64_t weight, char* dst, int64_t cap) {
-    static int said = 0;
-    static unsigned long long calls = 0, bytes = 0;
-    const bool diag = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
-    ++calls;
-    const bool tick = diag && (calls % 64) == 0;
-    auto refuse = [&](const char* why, int64_t n, void* src) {
-        if (diag && said < 4) {
-            ++said;
-            RAD_INFO("rank %d: ladder copy refused (%s): layer %d expert %d weight %llu n %lld cap "
-                     "%lld src %p", rank_, why, layer, expert, (unsigned long long)weight,
-                     (long long)n, (long long)cap, src);
-        }
-        return false;
-    };
-    if (!gt_ || !dst || cap <= 0) return refuse("no tail, no dst or no room", 0, nullptr);
-    int64_t n = 0;
-    void* const src = gt_ladder_addr(*gt_, layer, expert, weight, &n);
-    if (!src || n <= 0) {
-        if (diag && said < 2 && gt_ && layer >= 0 && layer < kCtMaxLayers) {
-            const GtLayer& L = gt_->layers[(size_t)layer];
-            const int cl = expert & 1;
-            RAD_INFO("rank %d: ladder map for layer %d expert %d holds %llu %llu %llu %llu (slot %d)",
-                     rank_, layer, expert, (unsigned long long)L.pw4e[(size_t)expert * 4],
-                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 1],
-                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 2],
-                     (unsigned long long)L.pw4e[(size_t)expert * 4 + 3],
-                     (expert >= 0 && (size_t)expert < L.slot.size()) ? (int)L.slot[(size_t)expert] : -1);
-        }
-        return refuse("the map has no such part", n, src);
-    }
-    if (n > cap) return refuse("wider than the destination", n, src);
-    /* ON THE TAIL'S CARD, because that is where the bytes are: a D2H copy from the slab, one sync,
-     * the device restored. THROUGH A PINNED BOUNCE, because the destination the mover hands over is
-     * pageable host memory (its own allocator's, not the pinned staging pool) and the copy kernel
-     * cannot write pageable memory -- measured: `aql_copy_link` faults on
-     * `page-not-present write-to-read-only` at the destination. The bounce is allocated a call
-     * (30 us) and freed; a persistent one is the optimisation, not the fix. */
-    if (!gt_->lad_bounce || gt_->lad_cap < n) {
-        if (gt_->lad_bounce) rad_dev_free(gt_->lad_bounce, RAD_MEM_HOST_PINNED);
-        gt_->lad_cap = (n + (1 << 20) - 1) & ~(int64_t)((1 << 20) - 1);   /* a MiB at a time */
-        gt_->lad_bounce = rad_dev_alloc(gt_->lad_cap, RAD_MEM_HOST_PINNED);
-        if (!gt_->lad_bounce) { gt_->lad_cap = 0; return refuse("no pinned bounce", n, src); }
-    }
-    void* const bounce = gt_->lad_bounce;
-    const int home = gt_->home;
-    rad_dev_set(gt_->dev);
-    if (!gt_->lad_stream && rad_stream_create(&gt_->lad_stream, false) < 0) gt_->lad_stream = nullptr;
-    RadStream const s2 = gt_->lad_stream ? gt_->lad_stream : gt_->stream;
-    const int rc = rad_memcpy_async(bounce, src, n, s2);
-    const bool ok = rc == 0 && rad_stream_sync(s2) == 0;
-    if (home >= 0) rad_dev_set(home);
-    if (tick) RAD_INFO("rank %d: ladder read %llu: %lld B -> %p, copied%s", rank_, calls, (long long)n,
-                       (void*)dst, ok ? "" : " (REFUSED)");
-    if (ok) std::memcpy(dst, bounce, (size_t)n);
-    if (tick) RAD_INFO("rank %d: ladder read %llu: landed (%llu B so far)", rank_, calls, bytes + n);
-    if (ok) {
-        ++gt_->st.ladder_reads;
-        gt_->st.ladder_bytes_read += (uint64_t)n;
-        bytes += (unsigned long long)n;
-        return true;
-    }
-    return refuse("the copy refused", n, src);
-}
-
 void Ctx::gt_open(const GtOpen& o) {
     if (gt_ || device_is_host()) return;
     /* One index a rank, and never a card another rank of this process computes on (review finding
@@ -2034,7 +1917,7 @@ void Ctx::gt_open(const GtOpen& o) {
                  (long long)reserve_mib);
         return;
     }
-    /* THE PLAN'S RESERVE, READ AGAIN (docs/TAIL-ENGINE.md M3). The plan took these bytes out of the
+    /* THE PLAN'S RESERVE, READ AGAIN (docs/GPU-TAIL.md, "the memory trade"). The plan took these bytes out of the
      * host pool and marked those experts `rung > 0`: they have no pool slot, so the slab is their
      * only address. A card that no longer gives them -- a tuning cache written against another
      * card, another process taking VRAM between the plan and here -- would leave every one of them
@@ -2084,7 +1967,6 @@ void Ctx::gt_open(const GtOpen& o) {
     }
     x->live_of.assign(kCtMaxLayers, {});
     x->live_ne.assign(kCtMaxLayers, -1);
-    x->live_geom.assign(kCtMaxLayers, -1);
     x->layers.resize(kCtMaxLayers);
     x->layer_pass.assign(kCtMaxLayers, 0);
     x->expert_hits.assign((size_t)kCtMaxLayers * kCtMaxNe, 0);
@@ -2484,7 +2366,6 @@ void Ctx::gt_open(const GtOpen& o) {
      * Resolutions are cached by geometry, so a model of 40 identical layers pays three selections,
      * and the per-layer block below finds them already made. */
     {
-        const Registry::RowFilter fgu = gt_weight_filter(*program_, *layers.begin()->second.gu);
         for (auto& [l, lp] : layers) {
             GtLayer& L = x->layers[(size_t)l];
             const GtGeom& g = lp.g;
@@ -2580,7 +2461,6 @@ void Ctx::gt_open(const GtOpen& o) {
                 return;
             }
         }
-        (void)fgu;
     }
 
     /* ---- bind the card, allocate the fixed buffers FIRST, then size the slab from what is left --
@@ -2841,7 +2721,6 @@ void Ctx::gt_open(const GtOpen& o) {
              * the stored planes for a native mirror, the logical form for a decoded one. */
             int64_t region_sz[4], roff4[4];
             gt_slot_regions(g, region_sz, roff4);
-            (void)own;
             std::vector<rad_weight> parts(4, 0);
             for (rad_weight w : u.weights) {
                 if (!w || (size_t)w >= program_->weights.size()) continue;
@@ -2850,7 +2729,6 @@ void Ctx::gt_open(const GtOpen& o) {
                  * which is why the surface here is the STORED bytes, and why skipping these skipped
                  * every plane of a 4-bit model. */
                 const int64_t nb = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-                const uint32_t dt = wi.decl.dtype;
                 /* A PART IS THE SIZE ITS REGION RESERVED. The slot was laid out from this unit's own
                  * stored planes (gt_slot_regions), so the four sizes are its identity and the dtype
                  * is not: a 4-bit container's codes are not RAD_I8 and its scale plane is not
@@ -2860,7 +2738,6 @@ void Ctx::gt_open(const GtOpen& o) {
                 int which = -1;
                 for (int k = 0; k < 4; ++k)
                     if (nb == region_sz[k]) { which = k; break; }
-                (void)dt;
                 if (which >= 0 && parts[(size_t)which] == 0) parts[(size_t)which] = w;
             }
             bool usable = parts[0] && parts[1] && parts[2] && parts[3];
@@ -2991,17 +2868,6 @@ void Ctx::gt_open(const GtOpen& o) {
             void* csrc[4] = { nullptr, nullptr, nullptr, nullptr };
             int64_t clen[4] = { 0, 0, 0, 0 };
             bool relayed = false;
-            if (env_int("RAD_GT_TRACE", 0) && dropped == 0 && e == 220)
-                RAD_INFO("gpu tail trace: layer %d expert %lld: src %d, laid4 %d%d%d%d, usable %d, "
-                         "parts %u/%u/%u/%u, want %lld/%lld/%lld/%lld, slot %lld/%lld/%lld/%lld, "
-                         "laided_bytes %lld/%lld/%lld/%lld", l, (long long)e, (int)lp.g.src,
-                         (int)L.laid4[0], (int)L.laid4[1], (int)L.laid4[2], (int)L.laid4[3],
-                         (int)usable, parts[0], parts[1], parts[2], parts[3],
-                         (long long)want[0], (long long)want[1], (long long)want[2],
-                         (long long)want[3], (long long)region_sz[0], (long long)region_sz[1],
-                         (long long)region_sz[2], (long long)region_sz[3],
-                         (long long)L.pb4[0], (long long)L.pb4[1], (long long)L.pb4[2],
-                         (long long)L.pb4[3]);
             if (!usable && lp.g.src == GT_SRC_RELAY) {
                 void* rsrc[4] = { nullptr, nullptr, nullptr, nullptr };
                 int64_t rlen[4] = { 0, 0, 0, 0 };
@@ -3144,7 +3010,6 @@ void Ctx::gt_open(const GtOpen& o) {
             }
             if (!usable && !converted && !relayed) {
                 L.slot[(size_t)e] = -1; ++dropped;
-                if (!cwy.empty()) ++x->st.conv_refused;
                 drop_why = !cwy.empty()
                                ? "the decode refused it"
                                : rw.empty() ? "its four parts do not resolve in the pool at their declared sizes"
@@ -3236,7 +3101,6 @@ void Ctx::gt_open(const GtOpen& o) {
             }
             ++mirrored;
         }
-        L.n_slots = next;
         if (next == 0) { L.bound = false; continue; }
         /* At least one expert of this layer is resident: this layer is the tail's, and ct_post may
          * hand it rows (it reads the same fact out of the published slot map). Without this the tail
@@ -3406,7 +3270,6 @@ void Ctx::gt_open(const GtOpen& o) {
                     return;
                 }
                 ++n_parts_ok;
-                if (k == 3 || k == 0) (void)vsrc;
             }
             RAD_INFO("rank %d: gpu tail: slab verified against its sources (layer %d expert %lld, "
                      "%d of 4 parts, %s a part, read back through card %d)", rank_, v_layer,
@@ -3450,8 +3313,8 @@ void Ctx::gt_open(const GtOpen& o) {
                  rank_, (unsigned long long)x->st.ladder_ok,
                  (unsigned long long)(x->st.ladder_ok + x->st.ladder_bad),
                  x->st.ladder_bad
-                     ? " -- A MISMATCH: a staging read would name the wrong bytes"
-                     : " (the wide pass's read path, ready to be wired)");
+                     ? " -- A MISMATCH: a read through the map would name the wrong bytes"
+                     : "");
     x->box->slot_dev = x->slot_map;
     x->box->check = (uint64_t)(uintptr_t)x->gchk;
     x->plane_rows = (int64_t)kCtMaxSlots * (int64_t)kCtMaxEmbd / (nmax > 0 ? nmax : 1);
@@ -3467,18 +3330,8 @@ void Ctx::gt_open(const GtOpen& o) {
     GtState* xs = x.get();
     gt_ = std::move(x);
     try {
-        /* DIAGNOSTIC: RADIANCE_GPU_TAIL_NO=worker leaves the tail armed (slab, stream, registry) with
-         * no worker thread, so one run says whether the residual loss is the thread's existence at
-         * all -- it survives a 100x drop in its wake rate, so it is not the wake storm. */
-        const char* noworker = std::getenv("RADIANCE_GPU_TAIL_NO");
-        if (noworker && std::strstr(noworker, "worker")) {
-            RAD_INFO("rank %d: gpu tail: DIAGNOSTIC: no worker thread (RADIANCE_GPU_TAIL_NO=worker)",
-                     rank_);
-            xs->started = false;
-        } else {
-            xs->thr = std::thread([xs] { gt_worker(*xs); });
-            xs->started = true;
-        }
+        xs->thr = std::thread([xs] { gt_worker(*xs); });
+        xs->started = true;
     } catch (...) {
         RAD_WARN("rank %d: gpu tail off: no thread for its worker", rank_);
         gt_close();
@@ -3548,8 +3401,7 @@ void gt_check_report(int rank, GtState& x) {
      * prefill tile generates the same reasoning text for 339 characters and then diverges -- so
      * text identity is not a property two bf16 kernel tilings have, let alone two cards'. A wrong
      * layout, a dropped row or a bad scale still reads 0.1-1.0 and is caught as before. */
-    const char* limv = std::getenv("RADIANCE_GPU_TAIL_CHECK_MAX");
-    const double lim = limv && *limv ? std::atof(limv) : 7.8e-3;
+    constexpr double lim = 7.8e-3;   /* two bf16 ulps: see above, and no environment moves it */
     if (rel > lim || !(rel == rel)) {
         RAD_ERR("rank %d: gpu tail: the tail's rows do not match the rank card's: rel L2 %.3e, max "
                 "abs %.3e over %llu rows, and the limit is %.3e", rank, rel, (double)c.max_abs,
@@ -3618,11 +3470,11 @@ void Ctx::gt_close() {
             /* What the post saw: a tail that armed and was never asked is either a pool that
              * drained (the mover promoted the mirrored experts into VRAM) or this tail's gate. */
             if (x.box)
-                RAD_INFO("rank %d: gpu tail: the post looked at %u layer-passes; %u of them had a "
-                         "host-tier expert that resolved in the pool (%u in total), and the tail "
-                         "held %u of those, carrying %u rows",
-                         rank_, x.box->seen_pass, 0u, x.box->seen_host, x.box->seen_tail,
-                         x.box->seen_rows);
+                RAD_INFO("rank %d: gpu tail: the post looked at %u layer-passes; the tail held %u "
+                         "experts of those and they carried %u rows (%u host-tier experts resolved "
+                         "in the pool, so those stayed on the card)",
+                         rank_, x.box->seen_pass, x.box->seen_tail, x.box->seen_rows,
+                         x.box->seen_host);
             RAD_INFO("rank %d: gpu tail: %u of those layer-passes were QUIET (no tail expert: nothing "
                      "was published and the worker was not woken), so %u mailboxes were served",
                      rank_, x.box->seen_quiet, x.box->seen_pass - x.box->seen_quiet);

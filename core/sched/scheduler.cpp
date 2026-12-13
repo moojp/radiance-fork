@@ -2786,19 +2786,6 @@ const RadBatch* Scheduler::step(int* status) {
     }
 
     int64_t budget = cfg_.max_tok;
-    /* THE MAILBOX'S TILE IS THE PREFILL TILE WHEN A TAIL SERVES. A routed layer's pass wider than
-     * the mailbox is not posted at all (arch/common/rad_block_moe_q.h), so its experts are staged
-     * -- read from the pool -- instead of computed on the tail card, and that read is the whole of
-     * a pair's prefill cost: measured on Qwen3.8-Next-Flash, a 138-token prompt read 111.9 GiB in
-     * 188,136 preads and opened in 18.4 s, against 0.18 GiB and 0.20 s once the pass was a tile.
-     * So the step's prefill budget is the tile while a tail is armed. A geometry whose own minimum
-     * is past the tile keeps that minimum (the engine is never handed a chunk that ends off a
-     * boundary); the tail then serves decode only, which is the one case where a wider prefill is
-     * still the right call. */
-    if (!cfg_.gpu_tail.empty()) {
-        const int64_t tile = std::max<int64_t>((int64_t)RAD_CPU_TAIL_MAX_ROWS, geo_.min_max_tok);
-        budget = std::min(budget, tile);
-    }
     bool preempted_here = false;
     /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, with the
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing
@@ -2877,6 +2864,25 @@ const RadBatch* Scheduler::step(int* status) {
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
+    }
+
+    /* THE MAILBOX'S TILE IS THE PREFILL TILE WHEN A TAIL SERVES, and it is applied LAST because
+     * every branch above writes `budget`: a spanned step's shared_tok would otherwise overwrite it
+     * and hand a routed layer a pass the mailbox cannot carry again. A routed layer's pass wider
+     * than the tile is not posted at all (arch/common/rad_block_moe_q.h), so its experts are read
+     * from the file tier on the card's critical path -- the exact cost the tail exists to remove.
+     *
+     * Both of the post's bounds are here, rows AND slots: a pass is posted only when it fits
+     * `rows * top_k` slots too, and a model with top_k > 10 would otherwise be capped at a row
+     * count that can never be posted. A geometry whose own minimum is past the tile keeps that
+     * minimum (the engine is never handed a chunk that ends off a boundary); the tail then serves
+     * decode only, which is the one case where a wider prefill is still the right call. */
+    if (!cfg_.gpu_tail.empty()) {
+        int64_t tile = std::max<int64_t>((int64_t)RAD_CPU_TAIL_MAX_ROWS, geo_.min_max_tok);
+        const int64_t k = geo_.top_k;
+        if (k > 0)
+            tile = std::min<int64_t>(tile, std::max<int64_t>(1, (int64_t)RAD_CPU_TAIL_MAX_SLOTS / k));
+        budget = std::min(budget, tile);
     }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its

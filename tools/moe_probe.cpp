@@ -72,8 +72,8 @@ using namespace rad;
 namespace {
 
 /* ---- the expert the chain describes -------------------------------------------------------- */
-constexpr int64_t kNe     = 2048;      /* hidden width: gate_up's K and down's N */
-constexpr int64_t kFf     = 512;       /* the expert's width: gate_up's half, down's K */
+constexpr int64_t kNe     = 2048;      /* hidden width: gate_up's K and down's N -- Qwen4-35B-A3B's */
+constexpr int64_t kFf     = 512;       /* the expert's width: gate_up's half, down's K (the same model) */
 constexpr int64_t kUpRows = 2 * kFf;   /* gate_up is [2*ff, n_embd], gate half first */
 constexpr int64_t kGroup  = 128;       /* the quantiser's group along K on both sides */
 constexpr const char* kDtype = "i8a8h";
@@ -151,6 +151,11 @@ void usage() {
         "usage: rad-moe-probe [options]\n"
         "\n"
         "  --device N        the card (default 0)\n"
+        "\n"
+        "The weight geometry is Qwen4-35B-A3B's -- n_embd 2048, ff 512, int8 rotated at group 128 --\n"
+        "and is compiled in: --rows, --ne, --topk and --vrun move the LAUNCH, not the tensors. Another\n"
+        "model's shapes are a change to kNe/kFf at the top of this file.\n"
+        "\n"
         "  --home DIR        the plugin search path; default $RADIANCE_HOME\n"
         "  --kernels A:B     the kernel libraries to load, first wins\n"
         "  --reps N          timed batches, median reported (default 15)\n"

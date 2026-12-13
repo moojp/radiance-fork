@@ -43,8 +43,6 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_iqr.h"
 #include "r4d_iqr_dec.h"
-#include <cstdio>
-#include <cstdlib>
 #include "r4d_moe_sort.h"
 
 #include <algorithm>
@@ -890,67 +888,38 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long parts = r4d_geti_or(a, "parts", 1);
     const long long n_expert = r4d_geti_or(a, "n_expert", 0);
     const long long top_k = r4d_geti_or(a, "top_k", 0);
-    /* The failure report reads these, so they are declared before the first check that can refuse
-     * and filled in as the launcher goes. RADIANCE_TAIL_GUARD only: no line is printed without it. */
-    long long N = 0, K = 0, T = 0, M = 0, Ms = 0;
-    const bool tguard = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
-    auto refused = [&](const char* tag) {
-        if (tguard)
-            (void)std::fprintf(stderr,
-                               "iqr refused (%s): ncls %d parts %lld n_expert %lld top_k %lld "
-                               "M %lld T %lld N %lld K %lld sorted %lld off %lld a_order %s\n",
-                               tag, ncls, parts, n_expert, top_k, M, T, N, K,
-                               (long long)r4d_numel(sorted), (long long)r4d_numel(off),
-                               r4d_gets(a, "a_order") ? r4d_gets(a, "a_order") : "(none)");
-        return R4D_NO(RAD_E_SHAPE);
-    };
-    if (parts <= 0 || parts > 255 || n_expert <= 0 || top_k <= 0) return refused("parts/top_k");
+    if (parts <= 0 || parts > 255 || n_expert <= 0 || top_k <= 0) return R4D_NO(RAD_E_SHAPE);
     if (n_expert > (long long)kMaxExpert) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (r4d_geti_or(a, "group", kBlock) != (long long)kBlock) return refused("group");
+    if (r4d_geti_or(a, "group", kBlock) != (long long)kBlock) return R4D_NO(RAD_E_SHAPE);
     const long long a_group = r4d_geti_or(a, "a_group", kBlock);
     if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     /* Every class holds one form: the tables' dtype is the layout's word (r4d_iqr.h). */
     const uint32_t wdt = Wc[0] ? Wc[0]->dtype : 0u;
-    if (!is_weight_dtype(wdt)) {
-        if (tguard) (void)std::fprintf(stderr, "iqr refused (w0 not a weight): %08x\n", (unsigned)wdt);
-        return R4D_NO(RAD_E_DTYPE);
-    }
+    if (!is_weight_dtype(wdt)) return R4D_NO(RAD_E_DTYPE);
     const uint32_t word_ = wdt & kWordMask;
     const Form fm = form(word_);
-    if (fm.kind != kTrellisMad || fm.scale != kRowF32 || fm.lrb != 0 || fm.lrun < 4) {
-        if (tguard)
-            (void)std::fprintf(stderr, "iqr refused (form): kind %d scale %d lrb %d lrun %d\n",
-                               (int)fm.kind, (int)fm.scale, (int)fm.lrb, (int)fm.lrun);
+    if (fm.kind != kTrellisMad || fm.scale != kRowF32 || fm.lrb != 0 || fm.lrun < 4)
         return R4D_NO(RAD_E_DTYPE);
-    }
     const long long run = (long long)1 << fm.lrun;
 
+    long long N = 0, K = 0;
     Launch g{};
     for (int q = 0; q < ncls; ++q) {
         const long long cnt = (n_expert + ncls - 1 - q) / ncls;
         if (!Wc[q] || !Wsc[q] || Nc[q] <= 0 || Kc[q] <= 0) return R4D_NO(RAD_E_INVAL);
-        if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R4D_DT_IQR_S | word_)) {
-            if (tguard)
-                (void)std::fprintf(stderr,
-                                   "iqr refused (class %d dtype): w %08x want %08x, s %08x want "
-                                   "%08x (word %08x) cnt %lld shape0 %lld/%lld\n",
-                                   q, (unsigned)Wc[q]->dtype, (unsigned)wdt,
-                                   (unsigned)Wsc[q]->dtype,
-                                   (unsigned)(R4D_DT_IQR_S | word_), (unsigned)word_, cnt,
-                                   (long long)Wc[q]->shape[0], (long long)Wsc[q]->shape[0]);
+        if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R4D_DT_IQR_S | word_))
             return R4D_NO(RAD_E_DTYPE);
-        }
         /* Pointer tables, one entry an expert (the core's weight_table_tensor). */
         if (Wc[q]->rank != 3 || Wsc[q]->rank != 3 || Wc[q]->stride[0] != 0 ||
             Wsc[q]->stride[0] != 0 || Wc[q]->shape[0] < cnt || Wsc[q]->shape[0] < cnt ||
             (cnt > 0 && (!Wc[q]->data || !Wsc[q]->data)))
-            return refused("class table too small");
+            return R4D_NO(RAD_E_SHAPE);
         /* A part of a class is whole 16-row tiles and whole trellis runs; K whole 128s and whole
          * activation scale groups. */
         if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
-            return refused("class not whole tiles/runs");
+            return R4D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;
         g.c[q].n = (uint32_t)Nc[q];
@@ -965,22 +934,23 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
 
+    long long T = 0, M = 0, Ms = 0;
     const long long y_ld = r4d_rows_pitch(Y, N, &T);
     if (y_ld < 0 || T <= 0) return R4D_NO(RAD_E_STRIDE);
     const long long a_ld = r4d_rows_pitch(Aq, K, &M);
     if (a_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
     const long long as_ld = r4d_rows_pitch(As, K / a_group, &Ms);
     if (as_ld < 0 || Ms < M) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return refused("sorted/off short");
+    if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1) return R4D_NO(RAD_E_SHAPE);
     const char* ord = r4d_gets(a, "a_order");
     const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     if (ord && !a_sorted && std::strcmp(ord, "token")) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return refused("M below T");
+    if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return R4D_NO(RAD_E_SHAPE);
 
     g.nkb = (uint32_t)(K / kBlock);
     const bool band = r4d_moe_in_decode_band(T, n_expert);
     /* a narrow-K projection and the run map's grid take four weight tiles a block */
-    if (((!band || g.nkb < 8u) && (N / 16) % 4) || (N / parts) % 16) return refused("N tile/parts");
+    if (((!band || g.nkb < 8u) && (N / 16) % 4) || (N / parts) % 16) return R4D_NO(RAD_E_SHAPE);
     g.x = (const int8_t*)Aq->data;
     g.xs = (const float*)As->data;
     g.sorted = (const int32_t*)sorted->data;
@@ -989,14 +959,14 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.T = (uint32_t)T;
     g.N = (uint32_t)N;
     g.n_expert = (uint32_t)n_expert;
-    if (top_k * T > (long long)1 << 31) return refused("top_k*T");
+    if (top_k * T > (long long)1 << 31) return R4D_NO(RAD_E_SHAPE);
     g.inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
     g.x_ld = (uint32_t)a_ld;
     g.xs_ld = (uint32_t)as_ld;
     g.y_ld = (uint32_t)y_ld;
     g.run_tiles = (uint32_t)(run / 16);
     /* a part's tiles as a reciprocal (slot_token's bound: a tile index is far below 2^32 / tiles) */
-    if (parts > 1 && N / parts < 32) return refused("part below 32");
+    if (parts > 1 && N / parts < 32) return R4D_NO(RAD_E_SHAPE);
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
@@ -1013,16 +983,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     } else {
         g.dot_wide = false;
         long long cap = r4d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
-        if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap)) {
-            if (tguard)
-                (void)std::fprintf(stderr,
-                                   "iqr refused (scratch): cap %lld need %lld have %lld (%p) "
-                                   "T %lld n_expert %lld M %lld band %d\n",
-                                   cap, (long long)r4d_moe_blockmap_bytes(cap),
-                                   (long long)a->scratch_bytes, a->scratch, T, n_expert, M,
-                                   (int)band);
+        if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap))
             return R4D_NO(RAD_E_SCRATCH);
-        }
         g.map = (uint32_t*)a->scratch;
         /* The packed map: the forms built with it (the 3-bit and 4-bit 2^16-state ones, see
          * pack_map_form), from kPackMinRowsPerExpert rows an expert or as pinned, where the rows'

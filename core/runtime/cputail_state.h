@@ -60,7 +60,7 @@ struct CtState {
      * pass the host block still runs, so these must track the card's `seen_pass`; a gap means the
      * pass was served by a tape that cannot see a raw launch, and a netted expert then has no
      * rewrite and no address. */
-    unsigned long long post_calls = 0, post_launched = 0, post_skipped = 0;
+    unsigned long long post_calls = 0, post_launched = 0, post_failed = 0;
 
     /* The workers. Thread 0 waits for the mailbox and lays out the work; all of them run it. */
     std::vector<std::thread> thr;

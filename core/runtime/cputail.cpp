@@ -686,13 +686,12 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
 #else
-    /* This arm's arithmetic (the block above) is AVX-512 F/BW/VNNI, or the arm does not run. The
-     * MAILBOX below is not the arm's -- it is the GPU tail's substrate, one pinned plane and one
-     * merge that both producers publish into -- so a host without VNNI still opens it and merely
-     * leaves the CPU claiming no expert (`cap` 0, no worker). Refusing the whole open here, as
-     * upstream does, is right for the arm and wrong for the tail. */
-    const bool vnni = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                      __builtin_cpu_supports("avx512vnni");
+    /* This arm runs on the kernels ct_isa() resolves -- AVX-512 F/BW/VNNI, or AVX2+FMA+VNNI, or it
+     * does not run. The MAILBOX below is not the arm's: it is the GPU tail's substrate too, one
+     * pinned plane and one merge that both producers publish into, so a host whose ISA cannot run
+     * this arm still opens it and merely leaves the CPU claiming no expert (`cap` 0, no worker).
+     * Refusing the whole open, as upstream does, is right for the arm and wrong for the tail. */
+    const bool arm_ok = ct_isa() != 0;
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
@@ -701,8 +700,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
      * and the merge are opened for the GPU tail too, and with the CPU arm off this arm claims no
      * expert (cap 0). `isa_off` is the third way an arm can be off -- asked for, and this host
      * cannot run it -- and it is what the close-time line reports. */
-    x->cpu_arm = o.cpu_arm && vnni;
-    x->isa_off = o.cpu_arm && !vnni;
+    x->cpu_arm = o.cpu_arm && arm_ok;
+    x->isa_off = o.cpu_arm && !arm_ok;
     x->cap = x->cpu_arm ? std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs) : 0;
     /* CHECK puts the MAILBOX in check mode, because the mode is a property of the pass (nothing is
      * permuted), not of an arm; both arms compare against the same rows. RADIANCE_CPU_TAIL_CHECK
@@ -800,9 +799,13 @@ void Ctx::ct_close() {
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
     ct_stop_workers(x);
-    if (x.post_calls != x.post_launched && gt_)
-        RAD_INFO("rank %d: gpu tail: the host post ran %llu time(s) this run and launched the card's "
-                 "mailbox %llu time(s)", x.rank, x.post_calls, x.post_launched);
+    /* THE MAILBOX'S HEALTH, said whenever the card refused a launch: that is a layer-pass whose
+     * rows nobody was handed, and it must never be silent. (The post declining on the host -- an
+     * unbound table, a layer neither arm serves -- is not this: it is the architecture's own
+     * answer and costs nothing.) */
+    if (x.post_failed)
+        RAD_INFO("rank %d: the card refused %llu of the %llu mailbox launches this run -- a refused "
+                 "launch hands no arm its rows", x.rank, x.post_failed, x.post_calls);
     if (x.n_layers) {
         const double rel = x.hst->sum_r2 > 0 ? std::sqrt(x.hst->sum_d2 / x.hst->sum_r2) : 0;
         RAD_INFO("rank %d: cpu tail: %llu layers, %.2f experts a layer, %.1f us a layer, merge "
@@ -859,13 +862,13 @@ void Ctx::ct_close() {
                  "GPU tail -- see docs/CPU-TAIL.md",
                  x.rank);
     } else {
-        /* Opened for the GPU tail only (CtOpen::cpu_arm false, and the arms are exclusive on this
-         * rank): the mailbox exists so ct_post has a plane to hand the tail's rows to, and the CPU
-         * arm never claimed an expert, so it may not be reported as armed. */
-        RAD_INFO("rank %d: cpu tail: mailbox closed, the CPU arm was never armed: this run opened "
-                 "the mailbox for the GPU tail only, and no routed layer of this model was the "
-                 "form the arm serves (plain int8 rotated experts, i8 codes at group 128 with bf16 "
-                 "1x128 scales, two parity classes) -- see docs/CPU-TAIL.md",
+        /* Opened for the GPU tail only (CtOpen::cpu_arm false): the mailbox exists so ct_post has
+         * a plane to hand the tail's rows to, and this arm never claimed an expert. That is the
+         * arm's own switch, not a property of the model -- the model's form may well be one it
+         * serves, and it still computes nothing here. */
+        RAD_INFO("rank %d: cpu tail: mailbox closed, the CPU arm was never armed on this rank: the "
+                 "mailbox was opened for the GPU tail alone (the arms are exclusive on every rank "
+                 "that arms one) -- see docs/CPU-TAIL.md",
                  x.rank);
     }
     ct_group_dead_release(x.group_key, x.group_dead);
@@ -977,23 +980,6 @@ int Ctx::ct_refresh_slot(int32_t slot) {
     if (rec_) tape_pause(false);
     return rc;
 }
-/* DIAGNOSTIC A/B SWITCHES for where the armed tail's ~7% goes, when every card-side counter says
- * it is not the mailbox. Each one hides a single body of work from the rank's
- * kernel while leaving the tail armed, so one run isolates one half:
- *   RADIANCE_GPU_TAIL_NO=post   ct_post does not see the tail's mailbox  (its per-pass expert map)
- *   RADIANCE_GPU_TAIL_NO=merge  ct_merge does not see the tail's done word (its per-pass check)
- * Both default to off; neither changes what the tail computes, so they are safe to run and must be
- * removed once the loss is attributed. */
-int gt_no_mask() {
-    static const int v = [] {
-        const char* e = std::getenv("RADIANCE_GPU_TAIL_NO");
-        if (!e || !*e) return 0;
-        return (std::strstr(e, "post") ? 1 : 0) | (std::strstr(e, "merge") ? 2 : 0);
-    }();
-    return v;
-}
-
-
 int Ctx::ct_post(const RadCpuTail* d) {
     if (ct_) ++ct_->post_calls;
     /* THE HOST SKIP: a pass that NEITHER arm can serve must not launch the pair at all.
@@ -1024,6 +1010,15 @@ int Ctx::ct_post(const RadCpuTail* d) {
         d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 ||
         d->n_embd > kCtFbEmbd || d->wmax > kCtFbFf || d->wq[0] > d->wmax || d->wq[1] > d->wmax)
         return 0;   /* outside what the merge's fallback serves: the layer stays on the card */
+    /* THE CPU ARM'S OWN TILE, WHICH IS NOT THE MAILBOX'S. This pass may be up to kCtMaxRows wide
+     * because the TILE is the tail's, but the CPU arm's kernels hold a 16-row activation tile in
+     * LDS: a wider pass posted to it would compute sixteen rows' worth of tokens for every row of
+     * the pass (its worker clamps each row's index into that tile). So a pass without a tail-served
+     * layer has to fit the arm's tile, and one that does not stays on the card -- the same answer
+     * as any other layer neither arm serves. */
+    const bool tail_here = gt_ && d->layer >= 0 && d->layer < kCtMaxLayers &&
+                           gt_->layers[(size_t)d->layer].bound;
+    if (!tail_here && (d->rows > kCtCpuRows || d->rows * d->top_k > kCtCpuSlots)) return 0;
     /* `d->parts` is the CPU arm's four handles an expert and a layer the CPU arm cannot serve has
      * none: it used to be part of the test above, so a mailbox posted for the tail alone -- which is
      * every model whose experts are not plain int8 -- was refused here and the tail was never asked
@@ -1066,24 +1061,18 @@ int Ctx::ct_post(const RadCpuTail* d) {
     const char* as = (const char*)buf_ptr(d->as);
     if (!eoff || !sorted || !aq || !as) return 0;
     const int64_t n_as = d->n_embd / d->a_group;
-    static int n_dbg = 0;
-    const bool dbg = std::getenv("RADIANCE_TAIL_GUARD") != nullptr;
-    if (dbg && n_dbg < 4) {
-        ++n_dbg;
-        std::fprintf(stderr, "ct_post: layer %d rows %lld k %lld n_reg %lld tail_slots %d\n",
-                     (int)d->layer, (long long)d->rows, (long long)d->top_k, (long long)d->n_reg,
-                     gt_ ? (int)gt_->slots : -1);
-    }
     if (rad_ct_post_launch(eoff, sorted, (int)(d->rows * d->top_k), (int)d->n_reg,
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax,
-                           (gt_ && !(gt_no_mask() & 1)) ? gt_->box : nullptr,
-                           (gt_ && !(gt_no_mask() & 1)) ? gt_->gdone : nullptr,
-                           x.hst, (void*)cur_stream()))
+                           gt_ ? gt_->box : nullptr,
+                           gt_ ? gt_->gdone : nullptr,
+                           x.hst, (void*)cur_stream())) {
+        ++x.post_failed;      /* the card refused the launch: no arm was handed this pass */
         return RAD_E_DEVICE;
+    }
     ++x.post_launched;
     return 1;
 }
@@ -1093,8 +1082,7 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
     CtState& x = *ct_;
     uint16_t* y = (uint16_t*)buf_ptr(edn);
     if (!y) return RAD_E_INVAL;
-    const int no_mask = gt_no_mask();
-    if (rad_ct_merge_launch(x.ctl, x.done, (gt_ && !(no_mask & 2)) ? gt_->gdone : nullptr, x.plane, y,
+    if (rad_ct_merge_launch(x.ctl, x.done, gt_ ? gt_->gdone : nullptr, x.plane, y,
                             (int)n_embd,
                             x.check, x.hst, x.box, x.fb, gt_ ? gt_->gchk : nullptr, x.limit,
                             x.max_timeouts, (void*)cur_stream()))
@@ -1182,12 +1170,11 @@ int Ctx::ct_poll() {
      * one card and nowhere else. The step's rows are therefore not wrong by a little, they are
      * missing, and every later pass would read them from an address that is not there. There is no
      * fallback to build: the engine stops. */
-    const unsigned long long ub = __atomic_load_n(&x.hst->unbacked, __ATOMIC_ACQUIRE);
-    if (ub) {
-        RAD_ERR("rank %d: gpu tail: the merge at layer %d timed out and %llu of its %u jobs were the "
-                "tail's alone (their bytes are in its slab, not in the host pool), so the step's rows "
-                "cannot be recomputed. This run cannot continue: the engine stops here.",
-                rank_, x.hst->err_layer, ub, x.hst->fallback_jobs);
+    if (__atomic_load_n(&x.hst->unbacked, __ATOMIC_ACQUIRE)) {
+        RAD_ERR("rank %d: gpu tail: the merge at layer %d timed out and one of its %u jobs was the "
+                "tail's alone (its bytes are in that card's slab, not in the host pool), so the "
+                "step's rows cannot be recomputed. This run cannot continue: the engine stops here.",
+                rank_, x.hst->err_layer, x.hst->fallback_jobs);
         return RAD_E_STATE;
     }
     return RAD_OK;

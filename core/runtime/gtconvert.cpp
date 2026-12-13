@@ -669,10 +669,6 @@ void gt_convert_tally_expert(GtConvertTally* t) {
     if (t) t->experts += 1;
 }
 
-void gt_convert_tally_refused(GtConvertTally* t) {
-    if (t) t->refused += 1;
-}
-
 /* One expert: its two projections have been added already, so this only counts the expert and the
  * rows it went into, which is what makes the line's per-form figure an expert rate rather than a
  * projection rate. */
@@ -705,10 +701,6 @@ std::string gt_convert_tally_line(const GtConvertTally* t) {
     if (t->saturations) {
         std::snprintf(b, sizeof b, "; %llu codes clamped at +-127, max |code| %d",
                       (unsigned long long)t->saturations, t->max_abs_code);
-        s += b;
-    }
-    if (t->refused) {
-        std::snprintf(b, sizeof b, "; %llu projection(s) refused", (unsigned long long)t->refused);
         s += b;
     }
     return s;

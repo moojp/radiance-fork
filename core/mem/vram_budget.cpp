@@ -110,7 +110,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.kv_ceiling = std::max(b.kv_ceiling, f.kv_ceiling);
         b.kv_fixed   = std::max(b.kv_fixed, f.kv_fixed);
         b.statics    = std::max(b.statics, f.statics);
-        /* THE LADDER IS A STACK, NOT A TRADE (tail_rung.h). A card of its own holding part of the
+        /* THE LADDER IS A STACK, NOT A TRADE (docs/GPU-TAIL.md). A card of its own holding part of the
          * plane does NOT take that part off this card: the rungs are ordered by the rate each reads
          * its own bytes at (rank card ~1 TB/s, a tail card ~330 GB/s, the pinned pool ~25 GB/s, the
          * drive), so this card keeps its whole ceiling and the tail takes the band the card cannot
@@ -445,12 +445,13 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
               humanb(b.capacity).c_str(), humanb(phys_cap).c_str())
         : fmt("  card total         %10s\n", humanb(b.capacity).c_str());
-    /* What bounds the expert share. A GPU tail takes part of the plane off this card's books, so
-     * the reason it stops short is the other card, not a model that has no more experts. */
+    /* What bounds the expert share. A GPU tail card can hold part of the plane, so the share may
+     * stop short of it because there is another card, not because a row is missing here -- and the
+     * note names the capacity it could take, which is not a promise about what it did take. */
     std::string experts_note;
     if (b.expert_tail > 0)
-        experts_note = fmt(" -- a GPU tail holds %s of the plane on another card, so this card\n"
-                           "                                  bounds the other %s of it",
+        experts_note = fmt(" -- a GPU tail card has room for %s of the plane, so this share stops at\n"
+                           "                                  this card's %s and not at the model's",
                            humanb(b.expert_tail).c_str(), humanb(b.expert_ceiling).c_str());
     else if (b.expert_ceiling == 0)
         experts_note = " -- a dense model, so there is no expert plane for this share to fill and the\n"

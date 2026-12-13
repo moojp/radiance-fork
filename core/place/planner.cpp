@@ -838,11 +838,12 @@ int Planner::assign_expert_tiered(Plan* p) {
                     mu.site = Site::DeviceStaged;
                     mu.movable = false;
                     mu.reason = "fits in no tier";
-                    note_unfit(p, mu, ssd_
-                        ? "the GPU tail holds it, and its stored form is not the container's in a "
-                          "way a file read cannot make, so nothing can serve it once the tail has it"
-                        : "the GPU tail holds it and no --weights-disk-tier was given: the pool "
-                          "would have to keep a copy, which is the RAM the tail frees");
+                    /* No `ssd_` branch: a rank that arms a tail has --weights-disk-tier on
+                     * before any plan runs (engine_bringup.cpp, the tail's reserve), because the
+                     * tail's home is the container. */
+                    note_unfit(p, mu, "the GPU tail holds it, and its stored form is not the "
+                                      "container's in a way a file read cannot make, so nothing "
+                                      "can serve it once the tail has it");
                     rc = RAD_E_NOMEM;
                 }
                 continue;

@@ -294,7 +294,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
     int8_t* s_q = (int8_t*)(lds + rad::kCtCpuRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
     float*  s_as = (float*)(s_q + rad::kCtCpuRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtCpuRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
+    float*  s_qs = s_as + rad::kCtCpuRows * (rad::kCtFbEmbd / 128);    /* [16][kCtFbFf / 128] */
     for (int r = 0; r < nr; ++r) {
         const int t = box->slot[jb.row0 + r] / top_k;
         const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
@@ -347,7 +347,11 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
             s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
         }
-        s_qs[r * 3 + b0 / 128] = sc;
+        /* The stride is the TILE's width, never a literal: s_qs is [kCtCpuRows][kCtFbFf / 128], and
+         * a 3 here outlived kCtFbFf 384 -- every row after the first then wrote its scales into the
+         * next row's slots and the last row ran past the region (the 640-column tile this tail
+         * widened to is the case that reads it). */
+        s_qs[r * (rad::kCtFbFf / 128) + b0 / 128] = sc;
     }
     __syncthreads();
     const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
@@ -369,15 +373,24 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
             for (int r = 0; r < rad::kCtCpuRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * 3 + b] * ws);
+                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * (rad::kCtFbFf / 128) + b] * ws);
         }
         for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
     }
     __syncthreads();
 }
 
+/* The tile's three regions (s_a, s_q, s_as+s_qs), with s_qs's width the tile's own. The merge's
+ * scalars are separate __shared__ arrays below, so they are not in this number -- but the budget
+ * they share with it is checked against the protocol's formula, which counts both, and the two
+ * figures must agree: a stride written twice is how the s_qs region came to be 128 bytes short. */
 constexpr int kFbLds = rad::kCtCpuRows * rad::kCtFbEmbd + rad::kCtCpuRows * rad::kCtFbFf +
-                       4 * rad::kCtCpuRows * (rad::kCtFbEmbd / 128 + 3);
+                       4 * rad::kCtCpuRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
+constexpr int kFbScalars = 4 + 3 * (kMergeThreads / 32) * 8;
+static_assert(kFbLds + kFbScalars == rad::tail_fb_tile_lds(kMergeThreads),
+              "kFbLds disagrees with tail_limits.h's tile: one of the two widths was written twice");
+static_assert(rad::tail_fb_tile_fits(kMergeThreads),
+              "the fallback tile exceeds a block's 64 KiB of LDS on this merge's thread count");
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint32_t* gdone,
@@ -455,8 +468,6 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
             } else {
                 /* Leave `ctl->in_flight = 1` so subsequent `ct_post_k` calls skip offloading until
                  * the late arm finishes this mailbox and publishes its done word. */
-                __hip_atomic_store(&ctl->late_g, (uint32_t)which, __ATOMIC_RELAXED,
-                                   __HIP_MEMORY_SCOPE_SYSTEM);
                 const unsigned long long t = ++ctl->st.timeouts;
                 __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 __hip_atomic_store(&host_st->fallback_jobs, (uint32_t)box->n_jobs, __ATOMIC_RELAXED,
@@ -499,7 +510,18 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
                 __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 continue;
             }
-            ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
+            /* A JOB IS AN EXPERT, AND AN EXPERT CAN OWN MORE ROWS THAN THE FALLBACK'S TILE holds in
+             * one go: `cnt` is however many of the pass's rows routed to it, up to the mailbox's
+             * whole row count. The tile is kCtCpuRows, so a wider job is recomputed in sub-tiles of
+             * it -- `fb` and `edn` are indexed by the row's own absolute position, so shifting row0
+             * is all a sub-tile needs. Without this the fallback read and wrote past its LDS tile
+             * (acc[16], s_a[16][..]) on the first prefill that timed out. */
+            for (int r0 = 0; r0 < jb.n; r0 += (int)rad::kCtCpuRows) {
+                rad::CtJob sub = jb;
+                sub.row0 = jb.row0 + r0;
+                sub.n = jb.n - r0 < (int)rad::kCtCpuRows ? jb.n - r0 : (int)rad::kCtCpuRows;
+                ct_fallback_job(box, sub, fb, edn, n_embd, s_lds);
+            }
         }
         return;
     }
@@ -608,7 +630,11 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
                                   int wq0, int wq1, int wmax, rad::GtBox* gbox,
                                   const uint32_t* gdone, rad::CtStats* host_st, void* stream) {
-    if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtCpuRows ||
+    /* The pass's bound is the MAILBOX's tile, not the fallback's: a pass wider than this is one
+     * `ct_post` never posted, and for a netted expert that pass has no address anywhere. The
+     * fallback's own 16-row tile is the merge's, and a job wider than it is recomputed in as many
+     * sub-tiles (ct_merge_k). */
+    if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,

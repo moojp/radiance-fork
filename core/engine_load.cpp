@@ -1779,7 +1779,7 @@ int Engine::load_weights() {
             return false;
         };
 
-        int64_t n_tail_dummy = 0;
+        bool tail_netted_told = false;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of > 0) continue;
@@ -1975,11 +1975,13 @@ int Engine::load_weights() {
                              "the mover still has an address for it (%p): a netted unit is never "
                              "deposited, promoted or cached. Publishing the zero region over it",
                              r->index, w.name.c_str(), had->ptr);
-                if (++n_tail_dummy == 1)
+                if (!tail_netted_told) {
+                    tail_netted_told = true;
                     RAD_INFO("rank %d: gpu tail: the weights a compute device of the ladder holds "
                              "name the mover's zero region in this rank's table and are read from "
                              "that card, not copied here (first: '%s', rung %d)", r->index,
                              w.name.c_str(), (int)w.tail_rung);
+                }
                 w.ptr = r->mover.zero_region();
                 if (!w.ptr) {
                     RAD_ERR("rank %d: '%s' is held by a GPU tail and the mover has no zero region "

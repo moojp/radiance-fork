@@ -16,7 +16,6 @@
  *     cputail.h    -> tail_limits.h        (and forward-declares GtBox/GtCheck, as today)
  *     gputail.h    -> tail_limits.h        (the bounds)
  *                  -> cputail.h           (CtBox/CtJob/CtCtl: the mailbox it writes into)
- *     tail_rung.h  -> tail_limits.h        (the rung interface; see docs/TAIL-ENGINE.md)
  *     cputail.hip  -> cputail.h, gputail.h (unchanged: it dereferences GtBox, so definitions follow)
  *
  * gputail.h keeps its cputail.h include because it reads the mailbox's types, which is a real
@@ -41,21 +40,22 @@ namespace rad {
 
 /* ---- the pass and the layer ------------------------------------------------------------------
  *
- * kCtMaxRows is 64, not 16: a mailbox tile has to reach the engine's smallest PREFILL tile, or
- * every prefill pass is wider than the mailbox and its experts are staged (read) instead of
- * computed -- which is where a resident pair's time went (ttft 18.4 s against 1.3 s). 64 is that
- * floor: this model's chunk geometry needs 64 rows for a chunk to end on a linear-state boundary
- * (attn_block 4). Decode is still 1..16 rows; a 64-row tile is the prefill's. The tile's M in the
- * tail card's kernels stays kCtMaxKernM (16): M selects the row, the tensor's own count is what
- * the kernel tiles. kCtMaxSlots is rows * top_k. kCtMaxNe is the
- * experts a rank's layer may present -- a row's launcher sizes its grid as one block an expert of
- * the table, so this is a launch-shape bound, not a memory one. */
+ * kCtMaxRows is 256, and it is a TILE, not a limit on what a model may ask for: a routed layer's
+ * pass is handed to the tail only when it fits this many rows, and a wider one is computed on the
+ * rank card with its experts read from wherever they live -- which for a netted expert is the
+ * tail's slab, at the drive's speed. So the tile is the prefill's throughput knob: a 64-row pass
+ * re-reads each layer's experts 4x more often per row than a 256-row one (docs/GPU-TAIL.md, "what
+ * a layer costs"). Decode is 1..16 rows and does not care. The kernel's own M stays kCtMaxKernM:
+ * M selects the row, the tensor's own count is what the kernel tiles. kCtMaxSlots is rows * top_k.
+ * kCtMaxNe is the experts a rank's layer may present -- a row's launcher sizes its grid as one
+ * block an expert of the table, so this is a launch-shape bound, not a memory one. */
 constexpr int kCtMaxRows  = 256;     /* tokens a mailbox tile (a prefill tile) */
 constexpr int kCtMaxSlots = 2560;    /* rows * top_k */
 constexpr int kCtCpuRows  = 16;      /* the CPU ARM's own tile: its kernels hold the whole
                                       * activation tile in LDS, kCtCpuRows * kCtFbEmbd bytes, so
                                       * 16 is a shared-memory bound and 64 would not fit (160 KiB) */
-constexpr int kCtCpuSlots = 256;     /* the CPU arm's rows * top_k */
+constexpr int kCtCpuSlots = 256;     /* the CPU arm's rows * top_k: its job list is the same slot
+                                      * space, and a wider pass is not its to serve */
 constexpr int kCtMaxKernM = 16;      /* the row tile the tail card's routed kernels are selected
                                       * at: M <= 16 is where their stripe arm wins (at M=18 the
                                       * 6700 XT's gate_up goes 24.5 us -> 65.9 us) */
@@ -139,7 +139,7 @@ static_assert(kCtFbEmbd <= kCtMaxEmbd && kCtFbFf <= kCtMaxFf,
  * kTailMaxRungs bounds the rung array: the mailbox's per-rung sections, the done words the merge
  * fans in, and the loop the post walks to place an expert. Eight is not a hardware limit -- this
  * rig has two cards -- it is the point past which the mailbox's per-rung cost stops being a
- * rounding error (one section is ~4.2 KiB; see TailRungBox in tail_rung.h) and the ladder has
+ * rounding error (one section is ~4.2 KiB) and the ladder has
  * stopped being a ladder and become a cluster.
  *
  * The expert -> home map is one int32 an (layer, expert), read by ct_post_k in the rank card's own
@@ -156,10 +156,10 @@ static_assert(kCtFbEmbd <= kCtMaxEmbd && kCtFbFf <= kCtMaxFf,
  * could say "the CPU" would need a sentinel, and the only sentinel available collides with slot 0
  * -- which is what docs/GPU-TAIL.md's `0` reads as, and which the code does not implement.
  *
- * `rung` is the ladder's own id (tail_rung.h: 0 the rank card, then each tail card, then the pool,
+ * `rung` is the ladder's own id (0 the rank card, then each tail card, then the pool,
  * then the CPU). Rung 0 never needs an entry -- `kTailMapCard` already says "stays on the card", and
  * the card's own residency is the mover's slab slot, not this map -- so a map that is written at
- * all names a rung the post may hand the expert to, and `tail_rung_of_map` asks for it by id. */
+ * all names a rung the post may hand the expert to, and `tail_map_rung` asks for it by id. */
 /* One routed expert a tail card holds: the pair the container and the plan key an expert by, and the
  * unit of every claim between the tail and the engine. Lives here, with the protocol's other bounds,
  * because the planner (core/place/planner.h) and the tail's own header must agree on it and neither

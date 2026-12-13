@@ -16,7 +16,7 @@
 #                                                              refuses: the arm then fails at the
 #                                                              engine's own refusal, which is what
 #                                                              a row has to show
-#   tools/gt_tail_bench.sh --fleet F --diag RADIANCE_GPU_TAIL_NO=post
+#   tools/gt_tail_bench.sh --fleet F --diag RADIANCE_GPU_TAIL_SPLIT=1
 #                                                              pass ONE diagnostic variable to the
 #                                                              server (the harness unsets the whole
 #                                                              tail list, so a diagnostic has to be
@@ -102,7 +102,7 @@
 # Env (all optional)
 #   GT_BIN GT_OUT GT_WARMUPS GT_RUNS GT_MAX_TOKENS GT_SEED GT_READY_TIMEOUT GT_STOP_TIMEOUT
 #   GT_REQUEST_TIMEOUT GT_VRAM_SLACK_MIB GT_RAM_SLACK_MIB GT_TAIL_DEV GT_TAIL_BUDGET_MIB
-#   GT_TAIL_RESERVE_MIB GT_TAIL_MAX GT_TAIL_PROFILE
+#   GT_TAIL_RESERVE_MIB GT_TAIL_MAX
 #
 # The idiom is the repository's own (scripts/serve-common.sh): POSIX sh, curl, jq, one server at a
 # time, the method in the header where the number is read, and the settings that decide a number
@@ -134,7 +134,6 @@ GT_TAIL_DEV=${GT_TAIL_DEV:-}
 GT_TAIL_BUDGET_MIB=${GT_TAIL_BUDGET_MIB:-}
 GT_TAIL_RESERVE_MIB=${GT_TAIL_RESERVE_MIB:-}
 GT_TAIL_MAX=${GT_TAIL_MAX:-}
-GT_TAIL_PROFILE=${GT_TAIL_PROFILE:-}
 
 FLEET=""
 MODEL=""
@@ -152,17 +151,20 @@ SELFTEST=0
 
 SRV_PID=""
 
-# Every variable a previous arm could have left in the operator's shell, unset for both arms. The
-# old surface is dead, but a stray variable in the environment of a run that reports "no tail" is
-# exactly the kind of quiet lie this script exists to prevent.
+# Every variable the engine reads that a previous arm -- or the operator's shell -- could have left
+# behind, unset for both arms: a stray RADIANCE_CPU_TAIL_ISA in the environment of a row that
+# reports a decode rate is exactly the kind of quiet lie this script exists to prevent. The list is
+# the engine's own (core/runtime/cputail.cpp, gputail.cpp), plus the old names whose absence must
+# stay a real absence.
 CLEAR="\
 -u RADIANCE_CPU_TAIL -u RADIANCE_CPU_TAIL_MAX -u RADIANCE_CPU_TAIL_THREADS \
+-u RADIANCE_CPU_TAIL_ISA -u RADIANCE_CPU_TAIL_CORES \
 -u RADIANCE_CPU_TAIL_CHECK -u RADIANCE_CPU_TAIL_WATCHDOG_MS -u RADIANCE_CPU_TAIL_MAX_TIMEOUTS \
 -u RADIANCE_CPU_TAIL_IDLE_MS -u RADIANCE_CPU_TAIL_CPU0 -u RADIANCE_CPU_TAIL_TEST_STALL \
 -u RADIANCE_CPU_TAIL_TEST_STALL_AFTER -u RADIANCE_GPU_TAIL -u RADIANCE_GPU_TAIL_BUDGET_MIB \
 -u RADIANCE_GPU_TAIL_MIB -u RADIANCE_GPU_TAIL_RESERVE_MIB -u RADIANCE_GPU_TAIL_MAX \
--u RADIANCE_GPU_TAIL_CHECK -u RADIANCE_GPU_TAIL_VERIFY -u RADIANCE_GPU_TAIL_PROFILE \
--u RADIANCE_GPU_TAIL_SPLIT -u RADIANCE_GPU_TAIL_NO"
+-u RADIANCE_GPU_TAIL_CHECK -u RADIANCE_GPU_TAIL_VERIFY \
+-u RADIANCE_GPU_TAIL_SPLIT"
 
 # ============================================================================ output
 
@@ -351,7 +353,7 @@ derive_arms() {
     : > "$4"
     awk -v m="$2" -v fb="$3" -v ft="$4" \
         -v tdev="$TAIL_DEV_SPEC" -v tmib="$TAIL_MIB" -v trsv="$TAIL_RSV" \
-        -v tmax="$TAIL_MAX" -v tprof="$TAIL_PROFILE" -v tcheck="$TAIL_CHECK_VALUE" '
+        -v tmax="$TAIL_MAX" -v tcheck="$TAIL_CHECK_VALUE" '
     function keyname(s) { s = substr(s, 3); sub(/:.*$/, "", s); return s }
     function tailkeys() {
         print "    gpu-tail: " tdev > ft
@@ -359,7 +361,6 @@ derive_arms() {
         if (trsv  != "") print "    gpu-tail-reserve-mib: " trsv > ft
         if (tmax  != "") print "    gpu-tail-max-experts: " tmax > ft
         print "    gpu-tail-check: " tcheck > ft
-        if (tprof != "") print "    gpu-tail-profile: " tprof > ft
     }
     /^[[:space:]]*models:[[:space:]]*(#.*)?$/ { inm = 1; print > fb; print > ft; next }
     inm && /^[^[:space:]#]/ { inm = 0; cur = ""; print > fb; print > ft; next }
@@ -367,7 +368,7 @@ derive_arms() {
         cur = keyname($0); print > fb; print > ft; next
     }
     cur == m {
-        if ($0 ~ /^    (gpu-tail|gpu-tail-budget-mib|gpu-tail-reserve-mib|gpu-tail-max-experts|gpu-tail-check|gpu-tail-profile):/) next
+        if ($0 ~ /^    (gpu-tail|gpu-tail-budget-mib|gpu-tail-reserve-mib|gpu-tail-max-experts|gpu-tail-check):/) next
         print > fb
         print > ft
         if ($0 ~ /^    model:/) { tailkeys(); seen = 1 }
@@ -545,7 +546,7 @@ grade_arm() {   # grade_arm streaming|tail LOG
     if [ -z "$ga_egpu" ] || [ "$ga_egpu" -lt 1 ]; then
         if [ "$DIAG_MODE" = 1 ]; then
             # A diagnostic row drops one body of the tail's work on purpose: an engagement count of 0
-            # is the point of RADIANCE_GPU_TAIL_NO=post|worker, not a failed row.
+            # is the point of a diagnostic row, not a failed one.
             GRADE_WIT="$GRADE_WIT / layer-passes: ${ga_egpu:-0} (diagnostic: $DIAG_ENV)"
         else
             if [ -n "$ga_egpu" ]; then
@@ -564,7 +565,7 @@ grade_arm() {   # grade_arm streaming|tail LOG
     fi
     # The CHECK gate (--check-row). The engine compares the tail's rows against the rank card's and
     # says so at close; a gate that compared no row proves nothing, and on this mechanism the honest
-    # bar is exact: anything but 0.000e+00 is a finding, whatever the engine's 1e-3 tolerance says.
+    # bar is exact: anything but 0.000e+00 is a finding, whatever the engine's own 7.8e-3 (two bf16 ulps) tolerance says.
     if [ "$CHECKROW" = 1 ]; then
         cr_no=$(grep -m1 'CHECK mode was on and the merge compared NO row' "$ga_log" 2>/dev/null || true)
         if [ -n "$cr_no" ]; then
@@ -906,7 +907,6 @@ tail_config_desc() {
     [ -n "$TAIL_RSV" ]     && s="$s\`gpu-tail-reserve-mib: $TAIL_RSV\` "
     [ -n "$TAIL_MAX" ]     && s="$s\`gpu-tail-max-experts: $TAIL_MAX\` "
     s="$s\`gpu-tail-check: $TAIL_CHECK_VALUE\` "
-    [ -n "$TAIL_PROFILE" ] && s="$s\`gpu-tail-profile: $TAIL_PROFILE\` "
     printf '%s' "$s"
 }
 
@@ -1059,7 +1059,7 @@ if [ "$SELFTEST" = 1 ]; then
         fi
     }
     armed_cpu0='I rank 0: cpu tail armed (int8 rotated experts, AVX2 + FMA): 7 workers once a layer binds, at most 0 experts a layer, 1 pool range(s)'
-    armed_gpu0='I rank 0: gpu tail armed on card 0 (gfx1031): 1934 experts in 49 of 49 routed layers, slab 9.00 GiB in slots of 4.50 MiB'
+    armed_gpu0='I rank 0: gpu tail armed on card 0 (gfx1031): 1934 experts in 49 of 49 routed layers, slab 9.00 GiB in slots of 4.76 MiB'
     close_ok='I rank 0: gpu tail: 1689 layer-passes, 1.24 experts and 1.48 rows a pass, 300.2 us a pass, 41.0 GB/s of expert bytes read'
     periodic='I rank 0: gpu tail (card 0, gfx1031): 412 layer-passes, 1.30 rows and 1.10 experts a pass, 22.6 us a pass'
 
@@ -1124,9 +1124,7 @@ esac
 TAIL_MIB=${GT_TAIL_BUDGET_MIB:-$(model_field "$FLEET" "$MODEL" gpu-tail-budget-mib)}
 TAIL_RSV=${GT_TAIL_RESERVE_MIB:-$(model_field "$FLEET" "$MODEL" gpu-tail-reserve-mib)}
 TAIL_MAX=${GT_TAIL_MAX:-$(model_field "$FLEET" "$MODEL" gpu-tail-max-experts)}
-TAIL_PROFILE=${GT_TAIL_PROFILE:-$(model_field "$FLEET" "$MODEL" gpu-tail-profile)}
 FLEET_CHECK=$(model_field "$FLEET" "$MODEL" gpu-tail-check)
-[ -n "$GT_TAIL_PROFILE" ] && [ ! -f "$GT_TAIL_PROFILE" ] && die "GT_TAIL_PROFILE=$GT_TAIL_PROFILE does not exist"
 
 case $WARMUPS in *[!0-9]*|'') usage_die "GT_WARMUPS takes a whole number, not '$WARMUPS'" ;; esac
 case $RUNS    in *[!0-9]*|'') usage_die "GT_RUNS takes a whole number, not '$RUNS'" ;; esac
@@ -1192,8 +1190,6 @@ say "            $TAIL_YAML  sha256 $(sha12 "$TAIL_YAML")"
     warn "the fleet asks for gpu-tail-check: $FLEET_CHECK; the measured arm writes it off (with it on, the rank card also computes the tail's rows and the row is not a measurement). Use --check-row for the gate"
 [ -z "$TAIL_MIB" ] && \
     warn "gpu-tail-budget-mib is not named, so the slab is 'as much as fits after the reserve' and the desktop's VRAM moves between runs"
-[ -n "$TAIL_PROFILE" ] && [ ! -f "$TAIL_PROFILE" ] && \
-    warn "gpu-tail-profile: $TAIL_PROFILE does not exist; the engine will refuse the mirror and the tail row will say so"
 
 {
     echo "gt_tail_bench $(now_utc)"

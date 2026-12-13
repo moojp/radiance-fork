@@ -2613,27 +2613,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * layer it mirrored, whatever form its rows read. */
     bool ct_posted = false;
     const bool gt_here = rad_gpu_tail_serves(c_, (int)layer) > 0;
-    if (std::getenv("RADIANCE_TAIL_GUARD")) {
-        /* Which term of the mailbox's guard decides, ONCE A LAYER and whatever the row count: the
-         * guard's arms are facts about the layer, so a layer that never posts says here which one
-         * refused it -- and a layer that posts on its first visit says so too. */
-        static unsigned char seen[1024];
-        static unsigned long long visits = 0, posted = 0, wide = 0;
-        ++visits;
-        if (rows > RAD_CPU_TAIL_MAX_ROWS) ++wide;
-        if (ct_posted) ++posted;
-        if ((visits % 1024) == 0)
-            std::fprintf(stderr, "tail guard: %llu visits, %llu posted, %llu wide (rows > tile)\n",
-                         visits, posted, wide);
-        const int li = (int)layer & 1023;
-        if (!seen[li]) {
-            seen[li] = 1;
-            std::fprintf(stderr, "tail guard: visit %llu layer %d rows %lld k %lld T %lld ct_ok %d "
-                         "gt_here %d op_pgu %d ct_on %d\n", visits, (int)layer, (long long)rows,
-                         (long long)k, (long long)T, (int)ct_ok, (int)gt_here, (int)(op_pgu != 0),
-                         rad_cpu_tail_on(c_));
-        }
-    }
     /* The tile is the post's, not a literal here: see RAD_CPU_TAIL_MAX_ROWS. The CPU arm still
      * refuses more than its own LDS-sized tile, and it does so at its worker (core/runtime/
      * cputail.hip), where a refusal is the card's fallback and never a truncation. */

@@ -78,10 +78,10 @@ struct VramFacts {
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;
-    /* What this rank's GPU TAIL card holds of the expert plane (gt_capacity's bytes). Those experts
-     * are computed and addressed on the other card, so they are neither a ceiling this card has to
-     * provide nor a floor it has to keep: both the plane's bound and its floor are net of them
-     * below. 0 when this rank arms no tail, and the split is exactly as before. */
+    /* What this rank's GPU TAIL card can hold of the expert plane (gt_capacity's bytes, capped by
+     * the plane itself). It is stated for the report, not subtracted from the split: the card keeps
+     * its whole ceiling and the tail takes the band the card cannot hold (vram_budget.cpp, "the
+     * ladder is a stack"). 0 when this rank arms no tail. */
     int64_t expert_tail = 0;
     int64_t kv_one     = 0;   /* all configured fixed state plus pages for one full-length context */
     /* The cache lends idle blocks to the expert slab: a placement that moves units (expert_tiered

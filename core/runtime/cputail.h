@@ -46,9 +46,9 @@
 #pragma once
 #include <cstdint>
 
-/* The protocol's bounds (kCtMax*, kCtFb*): one home, shared with every other rung of the ladder
- * (core/runtime/tail_limits.h). They used to be duplicated here, which made any unit that included
- * both this header and tail_rung.h fail to compile. */
+/* The protocol's bounds (kCtMax*, kCtFb*): one home, shared with the GPU arm's header
+ * (core/runtime/tail_limits.h). They used to be duplicated here, which is how the two arms came to
+ * disagree about the tile the post accepts. */
 #include "tail_limits.h"
 
 namespace rad {
@@ -66,7 +66,7 @@ struct GtCheck;
  * are opened for the GPU tail too, so "the mailbox exists" is not the same decision as "the CPU arm
  * computes": `cpu_arm` false opens the machinery and claims no expert (cap 0), which is what a model
  * with `gpu-tail:` set asks for. The two arms are EXCLUSIVE there because they share one per-layer
- * mailbox cost; paying it twice measured worse than either arm alone (docs/GPU-TAIL-REPORT.md §4.3).
+ * mailbox cost; paying it twice measured worse than either arm alone (docs/GPU-TAIL.md, "the memory trade").
  * `check` is the mailbox's CHECK mode (either tail's option): nothing is permuted, and whichever arm
  * serves a row is compared against the card's. */
 struct CtOpen {
@@ -74,9 +74,9 @@ struct CtOpen {
     bool check   = false;
 };
 
-/* `kind`'s values. 2 is a tail expert whose bytes the pool no longer holds: the tail is the only
- * copy, so nothing but the tail can serve it, and a late one cannot be recomputed (ct_merge_k). */
-constexpr int32_t kCtJobCpu = 0;
+/* `kind`'s values. 0 is the CPU arm's job (the field's initialiser, ct_post_k); 2 is a tail expert
+ * whose bytes the pool no longer holds: the tail is the only copy, so nothing but the tail can
+ * serve it, and a late one cannot be recomputed (ct_merge_k). */
 constexpr int32_t kCtJobTail = 1;
 constexpr int32_t kCtJobTailOnly = 2;
 
@@ -140,8 +140,6 @@ struct CtCtl {
     uint32_t verdict_seq, verdict_ok;   /* the merge's block 0 tells the others */
     uint32_t in_flight;             /* 1 while mailbox `ctr` may still be in use by EITHER arm's
                                      * producer (the CPU workers or the tail card's worker) */
-    uint32_t late_g;                /* the last timed-out merge was waiting on the tail card (1)
-                                     * rather than the CPU (0) */
     uint32_t pad_ctl;
     /* THE TAIL'S TWO STAMPS, TAKEN IN DIFFERENT KERNELS. The compiler treats the card's clock read
      * as a pure value, so two reads inside one kernel fold into one and their difference is zero:

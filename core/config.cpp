@@ -1740,8 +1740,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    rank's card could not keep, instead of streaming them from host\n"
                 "                                    memory at every pass (docs/GPU-TAIL.md). HIP index, as `cards:`\n"
                 "                                    numbers them; a comma list is indexed by rank, one index applies\n"
-                "                                    to every rank. Exclusive with the CPU arm while set. Off\n"
-                "                                    (default): no tail",
+                "                                    to every rank. Exclusive with the CPU arm on every\n"
+                "                                    rank that arms one. Ignored under --deterministic.\n"
+                "                                    Off (default): no tail",
                 parse_gpu_tail, [](const Config& c) { return or_none(c.gpu_tail, "off"); }),
         opt_int_z("--gpu-tail-budget-mib", "N",
                 "VRAM the tail's slab may take; 0 takes what the card has\n"

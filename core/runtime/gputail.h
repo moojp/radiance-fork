@@ -53,17 +53,25 @@
  *
  * Because a tail expert's mailbox entry also carries the expert's *host* addresses (not the slab's),
  * the merge's on-card fallback recomputes a late tail expert with exactly the arithmetic the CPU arm
- * would have used. A late tail never yields wrong rows.
+ * would have used -- when it still has those bytes (the second outcome below, and not the first).
  *
  * ---- what a failure does ----------------------------------------------------------------------
  *
  * NOTHING is published. `gdone` is written on exactly two outcomes -- the pass completed, or the
  * mailbox carried no rows -- and never on an error (gputail.cpp, gt_dispatch's GtRc). A failed pass
- * therefore looks to ct_merge exactly like a tail card that stopped answering: the watchdog fires,
- * the card recomputes that layer's tail jobs itself from `box->jobs` (which carry the host
- * addresses), the layer is correct and slow, `ctl->in_flight` stays 1 and the next ct_post declines
- * to claim the mailbox, so no further layer is handed to a broken tail. That is the CPU arm's own
- * stall contract (cputail.h:144-160), reused rather than invented.
+ * therefore looks to ct_merge exactly like a tail card that stopped answering, and what the merge
+ * can do about it depends on WHERE the expert's bytes live. This is the one contract a reader must
+ * take from this header:
+ *
+ *   the pool still holds a copy (kCtJobTail: the band the rank card could not keep) -- the card
+ *     recomputes those rows itself from `box->jobs` and the layer is correct and slow;
+ *   the pool was netted for it (kCtJobTailOnly) -- there is nothing to recompute from, so the merge
+ *     raises `unbacked`, the engine stops and names the layer. A tail that takes host RAM away buys
+ *     the right to be fatal: a silently short layer is worse than a stopped one.
+ *
+ * Either way `ctl->in_flight` stays 1 and the next ct_post declines to claim the mailbox, so no
+ * further layer is handed to a broken tail. The stall watchdog itself is the CPU arm's (cputail.h),
+ * reused rather than invented.
  */
 #pragma once
 #include <cstdint>
@@ -126,10 +134,6 @@ struct GtExpertSrc {
     uint32_t    pdt[4] = { 0, 0, 0, 0 };
     int64_t     psh[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
     int64_t     pby[4] = { 0, 0, 0, 0 };   /* the hook's byte count for the part */
-    /* The four DECLARED WEIGHTS this expert's parts are (gu codes, gu scales, dn codes, dn scales).
-     * A reader holding only a `rad_weight` -- the mover, staging a unit -- resolves that part's
-     * address in the slab through this list and nothing else. */
-    uint64_t    pw[4] = { 0, 0, 0, 0 };
     const char* form_gu = nullptr;   /* the codec's form name, when the gate_up needs a decode */
     const char* form_dn = nullptr;   /* and the down's */
     std::string why;                 /* the refusal's sentence, or the decode's stated error */
@@ -355,7 +359,6 @@ struct GtLayer {
     int64_t gu_N0 = 0, gu_N1 = 0;   /* gate_up's two classes' output widths (parts * fc) */
     int64_t DK0 = 0, DK1 = 0;       /* down's two classes' K (the expert widths) */
     std::vector<int32_t> slot;      /* [n_reg], the slot index inside the layer, -1 if not mirrored */
-    int     n_slots = 0;
     uint64_t gu_tab = 0, gus_tab = 0, dn_tab = 0, dns_tab = 0;   /* card 1 */
     int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices, at the FULL expert count */
     /* The slab holds a DECODED copy of this layer's experts (gtconvert), not the container's form,
@@ -413,12 +416,10 @@ struct GtStats {
      * is a mapping bug, said at open, not a wrong token later. */
     uint64_t ladder_ok = 0, ladder_bad = 0;
     /* The wide pass's read: parts copied out of the slab instead of read from the container. */
-    uint64_t ladder_reads = 0, ladder_bytes_read = 0;
     uint64_t jobs = 0;
     uint64_t rows = 0;
     uint64_t pads = 0;
     uint64_t layers = 0;
-    uint64_t skipped = 0;           /* experts offered that the slab does not hold */
     uint64_t bytes = 0;
     uint64_t act_bytes = 0;
     double   busy_us = 0;
@@ -433,7 +434,6 @@ struct GtStats {
     double   max_pass_us = 0;       /* the slowest single mailbox (a first pass pays the module
                                      * load; if the max is also the mean, every pass is slow) */
     uint64_t slow_passes = 0;       /* mailboxes that took more than 1 ms */
-    uint64_t tab_rebuilds = 0;      /* passes whose compact table had to be rewritten */
     /* Where a pass's time goes, with a sync after each stage (RADIANCE_GPU_TAIL_SPLIT=1): the
      * microbenchmark on this card measured a 3.25 us launch floor, so a pass that costs
      * milliseconds is one stage paying something the launches do not. Index: 0 ATTACH (the mailbox
@@ -459,7 +459,6 @@ struct GtStats {
     uint64_t native_experts = 0;
     uint64_t relay_experts = 0;     /* laid out by the row's own hook into its kernel's form */
     uint64_t conv_experts = 0;
-    uint64_t conv_refused = 0;      /* candidates a form refused, by name, at load */
 };
 
 struct GtState {
@@ -480,8 +479,6 @@ struct GtState {
      * count the resident kernel was resolved at. The tables are rewritten only when it changes. */
     std::vector<std::vector<int32_t>> live_of;      /* [kCtMaxLayers] */
     std::vector<int32_t>              live_ne;      /* [kCtMaxLayers] */
-    std::vector<int32_t>              live_geom;    /* [kCtMaxLayers] the padded expert count the
-                                                    * resident compact row was resolved at, or -1 */
     int      verify = 0;             /* mailboxes left to read back (RADIANCE_GPU_TAIL_VERIFY) */
 
     /* The slab: one allocation, a uniform stride a slot (the wider class's footprint), one guard
@@ -549,20 +546,12 @@ struct GtState {
     bool        started = false;
     bool        stop = false;
     bool        warned_ag = false;   /* the mailbox's scale group disagreed with the op's, once */
-    uint32_t    last_seq = 0;
     uint64_t    last_log_ns = 0;
     uint32_t    fails_in_row = 0;    /* consecutive mailboxes that published nothing */
     GtStats     st;
 
     /* Out of line (gputail.cpp): it destroys the unique_ptrs above, whose types this header does not
      * complete. */
-    /* The ladder read's own stream and pinned bounce, grown on demand and kept: one allocation a
-     * model, not one a part (`gt_ladder_copy`). The stream is the read's OWN, because the worker
-     * thread submits and syncs ITS stream for every mailbox pass -- syncing that one from the
-     * staging thread is a race, and measured: it stalls a prefill instead of serving it. */
-    RadStream lad_stream = nullptr;
-    void*   lad_bounce = nullptr;
-    int64_t lad_cap = 0;
     ~GtState();
 };
 
@@ -593,7 +582,7 @@ struct GtReserveCfg {
      * plan charges a tier the container's STORED footprint of a unit; the slab charges its own
      * stride for the expert (int8 codes and bf16 scales at the layer's geometry), and on a 4-bit row
      * the two differ by 2:1. Without this the reserve prices claims with the plan's number and
-     * gt_open refuses the slab at every budget (GPU-TAIL-REPORT.md 5.9.6). Null keeps the plan's
+     * gt_open refuses the slab at every budget (docs/GPU-TAIL.md, "the slab's slot"). Null keeps the plan's
      * number, which is what a caller that has no program (a unit test's synthetic plan) wants. */
     const Program* program = nullptr;
     /* ...and the kernel registry, because the slot's size is a function of the SOURCE a layer
@@ -607,10 +596,11 @@ struct GtReserveCfg {
  * less `gpu-tail-reserve-mib` (the desktop), less the mailbox's fixed buffers, capped by
  * `gpu-tail-budget-mib`. `bytes` is 0 with a `why` when the card gives nothing.
  *
- * THE PLAN ASKS THIS BEFORE IT PLACES A UNIT, so the expert plane's ceiling on the rank card is
- * net of what the tail holds (VramFacts::expert_tail, core/mem/vram_budget.cpp) -- the card's own
- * number, not a share of a pool. gt_reserve claims inside it and gt_open reads it again and
- * refuses a slab the plan made but the card no longer backs. */
+ * THE PLAN ASKS THIS BEFORE IT PLACES A UNIT, and reports the answer (VramFacts::expert_tail,
+ * core/mem/vram_budget.cpp) so the budget line can say why the expert share stops short. It does
+ * NOT come off the rank card's ceiling: the rungs are a stack, ordered by read rate, and the card
+ * keeps every byte it can hold -- gt_reserve skips what already landed in VRAM. gt_open reads this
+ * again and refuses a slab the plan made but the card no longer backs. */
 struct GtCapacity {
     int     dev = -1;
     int64_t free = 0;        /* the card's free VRAM when it was read */

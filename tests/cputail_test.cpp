@@ -661,7 +661,7 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
  * int8 form a decode would land in is gate_up 3,276,800 + down 1,638,400 plus their bf16 scales --
  * 4,992,000 B of regions, twice what a native mirror copies. Charging the decoded form to a native
  * layer is what made a 24 GiB slab hold 5,161 experts of 25,078 and refuse the plan's 10,326
- * claims (GPU-TAIL-REPORT.md 5.9.6). */
+ * claims (docs/GPU-TAIL.md, "the slab's slot"). */
 TEST(a_native_slot_costs_the_stored_planes_and_a_decoded_one_the_int8_form) {
     GtParts st, dec;
     st.gu_st = 1638912; st.gus_st = 5376; st.dn_st = 819200; st.dns_st = 25600;

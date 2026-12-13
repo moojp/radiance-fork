@@ -1675,9 +1675,9 @@ struct Config {
      * --gpu-tail DEV: the card, by HIP index (the numbering the fleet's `cards:` names). Empty is
      * off. A comma list is indexed by rank; a single index applies to every rank. A tail refuses
      * its own rank's card, and two ranks may not name the same card. The option is EXCLUSIVE with
-     * the CPU arm: while it is set the arm claims no expert (bringup says so out loud), because a
-     * mailbox has one fixed cost a layer and paying it twice measured worse than either alone
-     * (docs/GPU-TAIL-REPORT.md §4.3). */
+     * the CPU arm ON EVERY RANK THAT ARMS ONE: there the arm claims no expert (bringup says so out
+     * loud), because a mailbox has one fixed cost a layer and paying it twice measured worse than
+     * either alone (docs/GPU-TAIL.md); a rank the list gives no card keeps the CPU arm. */
     std::string gpu_tail;
     /* --gpu-tail-budget-mib N: what the tail's slab may take, in MiB. 0 is what the card has after
      * --gpu-tail-reserve-mib and what an earlier tail in this process already committed. */
