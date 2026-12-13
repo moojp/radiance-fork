@@ -1053,6 +1053,12 @@ int rad_drafter_tree(RadBuilder* b, rad_buf parents);
  * are known. Additive export; RAD_ABI_VERSION does not move. */
 int rad_route_table(RadBuilder* b, rad_buf table);
 
+/* The program plans pooled reads (rad_pool_plan, abi/rad_runtime.h) on some routed layer. The
+ * engine opens them at bringup only for a program that asked and only where a rank's host pool
+ * holds experts; elsewhere they cost no memory and no step work, and rad_pool_plan answers 0.
+ * May be called once a layer. Additive export; RAD_ABI_VERSION does not move. */
+int rad_pool_reads(RadBuilder* b);
+
 /* Whether this engine's launches chain (RadKernelChainFn, abi/rad_abi.h): the core's decision, on
  * the AQL backend only, which keeps a completion counter per queue, where the model's plugin
  * measured a gain with its speculative drafter (RadArchProbe::chain_pays) and that drafter decodes

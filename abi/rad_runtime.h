@@ -1124,6 +1124,25 @@ int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);
+
+/* Pooled reads (core/runtime/poolread.h): at decode, a routed expert sitting in its owner's pinned
+ * host pool has its gate_up columns split between two ranks, each reading over its own link. After
+ * the scatter, rad_pool_plan writes this rank's gate_up part table into `part` ([rows * top_k] x 24
+ * bytes) and returns 1, or returns 0 and nothing is issued (the pass is outside what it serves, or
+ * pooled reads are off). On 1 the block passes `part` to its gate_up GEMM and calls
+ * rad_pool_exchange on the gate_up plane after it, before the SwiGLU. Whether it returns 1 depends
+ * only on the pass's shape, so every rank and every play of a pass agree. */
+typedef struct RadPoolPlan {
+    int32_t           layer;
+    int32_t           world;
+    int64_t           r0, rows, top_k;
+    int64_t           n_expert, n_expert_all, n_ff;
+    const int64_t*    bases;   /* [world + 1]: each rank's first expert, then n_expert_all */
+    const rad_weight* gu;      /* [n_expert]: this rank's gate_up weights, local expert order */
+    rad_buf           ids, sorted, eoff, part;
+} RadPoolPlan;
+int rad_pool_plan(RadCtx* c, const RadPoolPlan* d);
+int rad_pool_exchange(RadCtx* c, rad_buf egu, int64_t n_ff);
 void* rad_buf_ptr(RadCtx* c, rad_buf b);
 
 #ifdef __cplusplus

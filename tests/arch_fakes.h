@@ -136,6 +136,8 @@ struct RadBuilder {
     rad_buf        drafter_parents = 0;
     /* The routing counts' table (rad_route_table), 0 when the plugin declared none. */
     rad_buf        route_table = 0;
+    /* Whether a layer asked for pooled reads (rad_pool_reads). */
+    bool           pool_reads = false;
     /* What rad_expert_profile answers: layer -> each model expert's share; a layer absent is
      * RAD_E_NOTFOUND. Set by a test before the declare. */
     std::map<int, std::vector<float>> expert_profile;
@@ -700,6 +702,11 @@ extern "C" int rad_route_table(RadBuilder* b, rad_buf table) {
     b->route_table = table;
     return RAD_OK;
 }
+extern "C" int rad_pool_reads(RadBuilder* b) {
+    if (!b) return RAD_E_INVAL;
+    b->pool_reads = true;
+    return RAD_OK;
+}
 /* No card-side histogram here, so a router writes and reports its own buffer. */
 extern "C" int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
     (void)c; (void)layer; (void)n_expert;
@@ -716,6 +723,8 @@ extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)l
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
+extern "C" int rad_pool_plan(RadCtx* c, const RadPoolPlan* d) { (void)c; (void)d; return 0; }
+extern "C" int rad_pool_exchange(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer

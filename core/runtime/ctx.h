@@ -43,6 +43,8 @@ struct IKVManager;
 class Registry;
 struct XpState;
 struct CtState;
+struct PoState;
+struct PoShared;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -389,6 +391,16 @@ public:
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
      * recomputed its experts) and an ERR when the tail switched itself off. */
     void ct_poll();
+    /* Pooled reads (poolread.h). po_open at bringup on every rank, rank 0 first with no shared
+     * state and the others with rank 0's po_shared(); all or none (the engine closes them all if
+     * one refuses). po_capture after each step's mover work; po_plan / po_exchange from the
+     * routed block. */
+    bool      po_open(PoShared* sh, int world, const uint64_t* lo, const uint64_t* hi, int n);
+    PoShared* po_shared() const;
+    void      po_close();
+    void      po_capture();
+    int       po_plan(const RadPoolPlan* d);
+    int       po_exchange(rad_buf egu, int64_t n_ff);
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -841,6 +853,9 @@ private:
     void xp_free(XpState& x);
     /* The CPU tail's state (cputail_state.h), null while it is off. */
     std::unique_ptr<CtState> ct_;
+    /* The pooled reads' state (po_state.h), null while they are off. */
+    std::unique_ptr<PoState> po_;
+    int po_apply();
     /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
      * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */

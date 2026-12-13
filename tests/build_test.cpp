@@ -1361,6 +1361,18 @@ TEST(a_routing_table_is_a_persistent_i32_buffer) {
     CHECK_EQ(rad_route_table(&b, tab2), RAD_E_STATE);
 }
 
+/* Pooled reads are off for a program that never asked (rad_pool_reads), which is every program but
+ * a routed IQ3_XXS one; a layer asking again, as each such layer does, keeps them asked for. */
+TEST(pooled_reads_are_off_until_a_layer_asks_for_them) {
+    Registry reg;
+    Builder b(reg, make_meta(), make_ctx());
+    CHECK(!b.program().pool_reads);
+    CHECK_EQ(rad_pool_reads(nullptr), RAD_E_INVAL);
+    CHECK_OK(rad_pool_reads(&b));
+    CHECK_OK(rad_pool_reads(&b));
+    CHECK(b.program().pool_reads);
+}
+
 /* A block drafter's proposal pitch is its row pitch, which the engine reads row s at: left at 0 it
  * defaults to depth, and under depth it is refused, since a row could not hold the proposals. */
 TEST(a_block_drafters_proposal_pitch_holds_its_proposals) {

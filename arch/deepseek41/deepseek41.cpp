@@ -437,6 +437,10 @@ struct Model {
     int64_t sh_lo = 0, sh_hi = 0;
     /* This rank's routed experts [ne_base, ne_base + ne_rank) of the model's numbering (rad_expert_split). */
     int64_t ne_rank = 0, ne_base = 0;
+    /* Pooled reads (RadPoolPlan) on the trunk's routed layers: the world, 0 outside two or three
+     * ranks, and every rank's first expert, then the model's count. */
+    int32_t pool_world = 0;
+    int64_t pool_bases[4] = {};
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
@@ -959,6 +963,16 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
                             "whole experts each)\n", (long long)c.n_expert, world);
         return RAD_E_UNSUPPORTED;
     }
+    if (world == 2 || world == 3) {
+        m.pool_world = world;
+        for (int r = 0; r < world; ++r) {
+            int64_t n = 0, base = 0;
+            bool given = false;
+            (void)rad_expert_split(c.n_expert, world, r, 2, ctx->expert_split, &n, &base, &given);
+            m.pool_bases[r] = base;
+        }
+        m.pool_bases[world] = c.n_expert;
+    }
     if (sh_hi == 0 && c.n_ff % world) {
         fprintf(stderr, "radiance: deepseek41: the shared expert's width %lld does not split over %d ranks\n",
                 (long long)c.n_ff, world);
@@ -1122,6 +1136,10 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
+    /* Written by rad_pool_plan, outside the op list, so kept out of buffer sharing. Bytes, as the
+     * gate_up GEMM takes its part table: a 24-byte entry a sorted row. */
+    if (m.pool_world)
+        mw.part = decl_b(b, nm.f("pool_parts"), RAD_U8, { 256, 24 }, RAD_BUF_PERSIST);
     if ((m.trim & kTrimRouteTable) && !m.dsp.on) {
         /* The model's routing table (rad_route_table): each layer's router writes its own row at
          * the model's expert count, so its report copies nothing. Not with the drafter, whose
@@ -1664,6 +1682,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.n_expert_all = c.n_expert;
     s.cfg.n_expert = m.ne_rank;
     s.cfg.expert_base = m.ne_base;
+    s.cfg.pool_world = m.pool_world;
+    for (int r = 0; r < 4; ++r) s.cfg.pool_bases[r] = m.pool_bases[r];
     s.cfg.probed_expert = s.cfg.expert_base;
     s.cfg.top_k = c.top_k;
     s.cfg.n_ff_exp = c.n_ff;

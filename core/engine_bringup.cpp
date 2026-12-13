@@ -37,6 +37,7 @@
 #include "runtime/arena.h"
 #include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
+#include "runtime/po_state.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
 #include "text/token_view.h"
@@ -3632,6 +3633,31 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
+    /* Pooled reads (core/runtime/poolread.h), at two or three ranks, for a program that plans them
+     * (rad_pool_reads), and only where some rank's host pool holds experts: with none no expert
+     * can miss, so nothing opens and the step does no pooled work. On every rank or none, since
+     * each layer's exchange needs them all. */
+    bool po_pool = false;
+    if (ranks_[0]->program.pool_reads && (cfg_.tp == 2 || cfg_.tp == 3))
+        for (auto& r : ranks_) {
+            uint64_t lo[kPoMaxPools], hi[kPoMaxPools], st[kPoMaxPools];
+            if (r->mover.pool_ranges(lo, hi, st, kPoMaxPools) > 0) po_pool = true;
+        }
+    if (po_pool) {
+        PoShared* sh = nullptr;
+        bool all = true;
+        for (auto& r : ranks_) {
+            RAD_TRY(rad_dev_set(r->device));
+            uint64_t lo[kPoMaxPools], hi[kPoMaxPools], st[kPoMaxPools];
+            const int n = r->mover.pool_ranges(lo, hi, st, kPoMaxPools);
+            if (!r->ctx.po_open(sh, cfg_.tp, lo, hi, n)) { all = false; break; }
+            if (!sh) sh = r->ctx.po_shared();
+        }
+        if (!all) {
+            RAD_WARN("pooled reads off: a rank could not open them");
+            for (auto it = ranks_.rbegin(); it != ranks_.rend(); ++it) (*it)->ctx.po_close();
+        }
+    }
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
      * takes follows the residency. */

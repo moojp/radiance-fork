@@ -2660,6 +2660,16 @@ int Builder::route_table(rad_buf table) {
     return RAD_OK;
 }
 
+/* The program's pooled reads (rad_builder.h): the engine reads the flag at bringup. */
+int Builder::pool_reads() {
+    if (finished_) {
+        err(RAD_E_STATE, "pool_reads after declare finished");
+        return RAD_E_STATE;
+    }
+    prog_.pool_reads = true;
+    return RAD_OK;
+}
+
 void Builder::note_v(const char* f, va_list ap) {
     char msg[1024];
     vsnprintf(msg, sizeof msg, f ? f : "", ap);
@@ -3329,6 +3339,11 @@ int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
 int rad_route_table(RadBuilder* b, rad_buf table) {
     if (!b) return RAD_E_INVAL;
     return B(b)->route_table(table);
+}
+
+int rad_pool_reads(RadBuilder* b) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->pool_reads();
 }
 
 int rad_chain_on(void) { return rad_dev_chain_enabled(); }

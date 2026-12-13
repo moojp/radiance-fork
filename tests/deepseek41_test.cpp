@@ -287,6 +287,32 @@ TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_route
     }
 }
 
+/* Pooled reads need the part table only the IQ3_XXS decode kernel takes. At three ranks the model
+ * declares the table, but experts of another form ask the engine for no pooled reads, so it opens
+ * none and their steps run as before; at one rank there is no table at all. */
+TEST(ds41_experts_not_iq3_xxs_ask_for_no_pooled_reads) {
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int parts = 0;
+        for (const auto& buf : b.bufs) {
+            const std::string& s = buf.name;
+            const std::string tail = "pool_parts";
+            if (s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0)
+                ++parts;
+        }
+        CHECK_EQ(parts, world == 3 ? 1 : 0);
+        CHECK(!b.pool_reads);
+    }
+}
+
 /* Only bf16 and fp8 caches are served; the probe says fp8 is one. */
 TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     Ds41Meta dm(2);

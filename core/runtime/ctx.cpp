@@ -7,6 +7,7 @@
 #include "kvstream/stage.h"
 #include "xp_state.h"
 #include "cputail_state.h"
+#include "po_state.h"
 #include "../device/device.h"
 #include "../device/aql.h"
 
@@ -77,6 +78,7 @@ void Ctx::shutdown() {
     oracle_close();
     xp_close();
     ct_close();
+    po_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
@@ -1628,6 +1630,10 @@ int Ctx::run_step(const RadBatch* b) {
     staging_ = stager_ != nullptr && stager_->begin_pass(b);
 
     sync_residency();
+    if (po_) {
+        const int prc = po_apply();
+        if (prc < 0) return prc;
+    }
 
     batch_       = b;
     step_status_ = RAD_OK;

@@ -472,6 +472,8 @@ public:
     /* The plugin's buffer for the routing counts (rad_route_table), [layers, n_expert] i32 in the
      * arena's fixed region; 0 when the core keeps the rows itself. */
     rad_buf        route_table = 0;
+    /* Some routed layer plans pooled reads (rad_pool_reads). */
+    bool           pool_reads = false;
 
     /* The declared media encoder (rad_declare_encoder). `modalities == 0` when none: every
      * text-only program, and every deployment with RadBuildCtx::max_enc_patches 0.

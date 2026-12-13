@@ -1696,6 +1696,12 @@ int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
     return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
 }
+int rad_pool_plan(RadCtx* c, const RadPoolPlan* d) {
+    return c ? static_cast<rad::Ctx*>(c)->po_plan(d) : 0;
+}
+int rad_pool_exchange(RadCtx* c, rad_buf egu, int64_t n_ff) {
+    return c ? static_cast<rad::Ctx*>(c)->po_exchange(egu, n_ff) : RAD_E_INVAL;
+}
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;

@@ -137,6 +137,7 @@ public:
     int         drafter_short_block(int64_t block);
     int         drafter_tree(rad_buf parents);
     int         route_table(rad_buf table);
+    int         pool_reads();
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_restoration(const RadRestorationDecl* d);

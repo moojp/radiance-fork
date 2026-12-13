@@ -1607,7 +1607,8 @@ void Engine::rank_loop(int index) {
             /* Behind the pass, once a step: see tiering_dispatch. */
             if (s >= 0 && b->draft_pass == 0 && what != kIssueModel)
                 tiering_dispatch(r, b->step);
-
+            /* Every rank, every step with a batch, so the ranks keep one snapshot count. */
+            r.ctx.po_capture();
         }
         barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
     }

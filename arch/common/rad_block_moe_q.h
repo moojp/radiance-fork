@@ -154,6 +154,10 @@ struct MoeQ {
          * expert_base + e and checkpoint expert expert_ids[e]. Null: expert_base + e for both. It
          * names the weights only; the scatter, offsets and counts stay in router labels. */
         const int32_t* expert_ids = nullptr;
+        /* Pooled reads (rad_pool_plan): the world, 0 while off, and every rank's first expert,
+         * then n_expert_all. The wire's `part` must be set too. */
+        int32_t pool_world = 0;
+        int64_t pool_bases[4] = {};
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
@@ -397,6 +401,8 @@ struct MoeQ {
          * table (moe_scatter_inv, moe_gather_inv). Optional. */
         rad_buf inv     = 0;   /* [rows * top_k]               i32 */
         rad_buf egu     = 0;   /* [rows * top_k, 2 * n_ff_exp] bf16 */
+        /* The pooled reads' gate_up part table (rad_pool_plan), 0 while off. */
+        rad_buf part    = 0;   /* [256, 24]                    u8, an entry a sorted row */
         ActQ  eff{};         /* [rows * top_k, n_ff_exp] */
         rad_buf edn     = 0;   /* [rows * top_k, n_embd]       bf16, in sorted order */
         /* back in token order, and the shared expert, one row per token */
@@ -1169,6 +1175,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
     }
+    /* Pooled reads hand gate_up a part table, and only the IQ3_XXS decode kernel takes one: what
+     * that kernel can do, not a choice of model or a tuning, so the engine is asked to open them
+     * (it does where a host pool holds experts) only for a layer whose gate_up is IQ3_XXS. */
+    if (c.pool_world > 1 && w.part && ggml_ty[0] && std::strcmp(ggml_ty[0], "iq3_xxs") == 0)
+        RAD_ARCH_TRY(rad_pool_reads(b));
     n_reg = ne - (int64_t)prot.size();
     /* The cohorts: experts served by one grouped GEMM a projection, in the order their first expert
      * appears. One cohort, every model shipped, is this layer as it was: one GEMM a projection over
@@ -2725,7 +2736,28 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         }
     };
     const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    if (act_bf16())
+    /* Pooled reads: a host-pool expert's gate_up columns split over two ranks' links, the
+     * helper's half crossing to the owner before the SwiGLU (rad_pool_plan). */
+    /* shortcut: IQ3_XXS gate_up only, the one form whose decode kernel takes the part table; widen
+     * to whatever gg_moe takes it for if another type gets the row range. */
+    bool po = false;
+    if (act_bf16() && c.pool_world > 1 && w.part && rows * k <= 256 && ggml_ty[0] &&
+        std::strcmp(ggml_ty[0], "iq3_xxs") == 0) {
+        RadPoolPlan d{};
+        d.layer = layer;
+        d.world = c.pool_world;
+        d.r0 = r0; d.rows = rows; d.top_k = k;
+        d.n_expert = ne; d.n_expert_all = ne_all; d.n_ff = c.n_ff_exp;
+        d.bases = c.pool_bases;
+        d.gu = w_gu.data();
+        d.ids = w.ids; d.sorted = w.sorted; d.eoff = w.eoff; d.part = w.part;
+        po = rad_pool_plan(c_, &d) > 0;
+    }
+    if (act_bf16() && po)
+        RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
+                    brows(w.egu, rows * k), brows(w.part, rows * k));
+    else if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -2756,6 +2788,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
                     brows(w.eoff, ne + 1));
+    if (po) (void)rad_pool_exchange(c_, w.egu, c.n_ff_exp);
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
