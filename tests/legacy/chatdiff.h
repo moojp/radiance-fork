@@ -97,6 +97,10 @@ struct Verdict {
     bool strict = false;        /* the streaming parser read the reply within the grammar */
     bool old_clean = false;     /* the legacy strict parse matched and nothing was lifted */
     bool bare_lift = false;     /* the legacy path lifted a call written without the call opener */
+    /* The parser held a call opener in an open reasoning block that later closed, and read it as
+     * reasoning (ReplyParser::holds_calls_in_reasoning); the legacy grammar ends the block at the
+     * opener (vendor patch 0002) and then fails on what follows. */
+    bool held_quote = false;
     /* The legacy content still carries a wrapped format's call syntax: a call written without
      * its wrapper, which the legacy lifter takes only when nothing else parses as a call and the
      * streaming parser always reads as one. */
@@ -106,6 +110,11 @@ struct Verdict {
      * value at its suffix, where the legacy reader kept reading), or it passed a typed value's
      * text through bare. Neither is JSON, so the streaming parser is not held to it. */
     bool old_raw_control = false;
+    /* A new call's value holds the format's own value suffix (Qwen's `</parameter>`): what
+     * followed that suffix did not fit the call, so the streaming parser read it as the value's
+     * text (chatparse.cpp, St::ValClose), where the legacy grammar ended the value there and
+     * then failed, lifted or split the call. */
+    bool held_suffix = false;
     std::string detail;         /* both answers, when they differ */
 };
 Verdict compare(const Bench& b, const std::string& text);

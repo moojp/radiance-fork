@@ -31,12 +31,14 @@ template <class CH>
 __global__ __launch_bounds__(64) void propose(
     int32_t* idx, const float* val, const int32_t* card, const uint32_t* draw, uint32_t* state,
     int64_t M, int64_t vocab, int64_t ld_idx, int64_t ld_val, int64_t ld_draw, int64_t st_round,
-    int64_t st_row, int round) {
+    int64_t st_row, int round, float q_temp, int32_t* tokens, int32_t* prev, int64_t ld_tok,
+    int64_t ld_prev) {
     if (CH::on) r4d_chain_wait();
     const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row < M) {
         RadMtpCoupleProposeCall c{ idx, val, card, draw, state, M, vocab,
-                                   ld_idx, ld_val, ld_draw, st_round, st_row, round };
+                                   ld_idx, ld_val, ld_draw, st_round, st_row, round, q_temp,
+                                   tokens, prev, ld_tok, ld_prev };
         rad_mtp_couple_propose_row(c, row);
     }
     if (CH::on) r4d_chain_done();
@@ -114,7 +116,7 @@ struct LiveCands {
     }
 };
 
-/* --draft-verify block (abi/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
  * whole block and writes the tokens of rows 0 .. tau; the block's other rows return. Every FP64 sum
  * over a candidate plane is the header's fixed lane tree (slot j to lane j % 128, ascending within
  * the lane, butterfly over each wave's 32 lanes, the four wave sums as ((0+1)+(2+3))): the
@@ -284,7 +286,7 @@ __device__ void couple_verify_body(const RadMtpCoupleVerifyCall& c) {
 #endif
         return;
     }
-    /* A RheoSampling node (abi/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
+    /* A RheoSampling node (plugin/spechub/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
      * the host reference itself. Only a node with a RheoSampling scheme takes it. */
     if (s.scheme != 0) {
         if (threadIdx.x == 0) rad_mtp_couple_verify_row<false>(c, row);
@@ -294,7 +296,7 @@ __device__ void couple_verify_body(const RadMtpCoupleVerifyCall& c) {
     if (!valid || top == -INFINITY) return;
     const int L = nl;
     for (int i = threadIdx.x; i < L; i += blockDim.x) weight[i] = ::exp((double)val[lj[i]] - top);
-    /* A tree node with several drafted children (abi/rad_mtp_rrs.h, recursive rejection sampling):
+    /* A tree node with several drafted children (plugin/spechub/rad_mtp_rrs.h, recursive rejection sampling):
      * the workgroup has compacted the live candidates and computed every weight and every
      * candidate's slot in the node's support; one lane then runs the host reference's own decision
      * (rad_mtp_rrs_decide_over) over those stored values, in the same order, so the token is the
@@ -568,6 +570,8 @@ __device__ void dflash_couple_body(
             s.count = 0;
             s.nkids = 0;   /* the walk's position is one draw: the chain's wire */
             s.scheme = 0;
+            s.blk = 0;
+            s.pad_ = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
             for (int i = 0; i < sn; ++i)
                 if (wq[i] > 0) { s.ids[s.count] = lid[i]; s.q[s.count++] = wq[i]; }
@@ -633,12 +637,13 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
                     dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0,
                     c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
-                    c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round);
+                    c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round, c.q_temp,
+                    c.tokens, c.prev, c.ld_tok, c.ld_prev);
 }
 
 /* ------------------------------------------------------------------ traversal verification
  *
- * abi/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
+ * plugin/spechub/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
  * work, and it decides the whole request. Its four waves each take every fourth row of the request
  * and need nothing from each other until the tree is complete:
  *

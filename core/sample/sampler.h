@@ -128,7 +128,7 @@ struct SamplerConfig {
      * per-row state plane it reads. */
     bool    draft_coupling = false;
     /* --draft-verify block: the chain rows of a coupled request are verified as one block
-     * (abi/rad_mtp_block.h) instead of one at a time. Needs draft_coupling. */
+     * (abi/rad_spechub.h) instead of one at a time. Needs draft_coupling. */
     bool    draft_verify_block = false;
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
@@ -271,6 +271,11 @@ private:
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
         size_t                          think_seen = 0;
+        /* SamplingParams::grammar_after_reasoning: the reasoning block over the tokens the grammar
+         * was offered, kept beside it by accept_token, and the span it is read by. */
+        bool                            gate = false;
+        ReasoningSpan                   span;
+        ReasoningCount                  gthink;
         /* --draft-coupling: the linear draft's per-round states for the window the scheduler
          * published, bound by set_mtp_couple and consumed by build_step. `couple_n` is how many of
          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */
@@ -282,8 +287,9 @@ private:
      * inside the block. A grammar mask on the row wins: the close is forced only where the
      * grammar admits it, otherwise at a later position. */
     void force_close(DeviceSampleParams& p, int64_t row, int32_t close);
-    /* Take `ids` out of the row: from the grammar's mask where it has one, from a full row where
-     * not. */
+    /* Take one or several ids out of the row: from the grammar's mask where it has one, from a
+     * full row where not. */
+    void suppress_token(DeviceSampleParams& p, int64_t row, int32_t id);
     void suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
 
     SamplerConfig    cfg_{};

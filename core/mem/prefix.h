@@ -284,6 +284,13 @@ public:
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
 
+    /* Read-only equivalent of lookup(): returns the on-device CacheHit (attention prefix, deepest
+     * checkpoint, and branch point) without pinning checkpoints in handed_, mutating LRU/tiers or
+     * lookup stats, or taking over session snapshots. */
+    CacheHit probe_hit(const std::vector<int32_t>& tokens,
+                       const std::vector<MMContentKey>& mm,
+                       const HitCap* cap = nullptr) const;
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,
@@ -305,6 +312,12 @@ public:
      * that cannot wait goes to evict_lru. Returns how many entries went: each gave back
      * blocks_per_entry(i) blocks of cached group i. */
     int64_t trim(int64_t n_entries);
+    /* Like trim(), but spares entries on the prefix chain of tokens[0..n_tokens) (and held
+     * waiting chains) so post-publish reserve trimming never evicts unshared head blocks of the
+     * conversation that was just published. */
+    int64_t trim_sparing(const std::vector<int32_t>& tokens,
+                         const std::vector<MMContentKey>& mm,
+                         int64_t n_tokens, int64_t n_entries);
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
      * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
      * shared are retried after a sequence frees blocks. Returns how many entries left VRAM.
@@ -327,8 +340,10 @@ public:
     int64_t unshared_tokens() const;
     /* Forget every entry, in VRAM or off it, and give back whatever the tiers held for them. */
     void    clear();
-    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk write/read I/O error). */
-    void    retire_ckpt_slot(int32_t slot);
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk write/read I/O error).
+     * Pass `free_slot = false` when an unfenced async DMA may still be writing into `slot` so the
+     * entry is unindexed without returning the slot to the allocator. */
+    void    retire_ckpt_slot(int32_t slot, bool free_slot = true);
     /* Release every VRAM-resident entry's KV blocks (used before Engine::park discards elastic
      * VRAM). With an active, demotable host tier, entries whose host copy has landed move to
      * off-device status and stay restorable, and their reachable linear-state checkpoints stay in
@@ -499,6 +514,48 @@ public:
     struct FileStats {
         int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
     };
+    /* A pinned, self-contained view of the host tier and memory snapshot store for off-lock disk
+     * writes: prepare_save() snapshots metadata and pins every referenced slot under the caller's
+     * lock, write_save() writes/fsyncs/renames without holding any cache or scheduler lock, and
+     * finish_save() unpins the slots under the caller's lock. */
+    struct SaveSnapshot {
+        struct Ent {
+            BlockHash key;
+            uint64_t age_ns = 0;
+            int64_t depth = 0;
+            uint8_t n_children = 0;
+            std::vector<int32_t> tokens;
+            int32_t host_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Ck {
+            BlockHash prefix;
+            uint64_t session = 0;
+            int64_t pos = 0;
+            uint64_t age_ns = 0;
+            int32_t ck_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Row {
+            uint64_t id = 0;
+            int64_t n_tokens = 0;
+            uint64_t first_age_ns = 0;
+            uint64_t last_age_ns = 0;
+            std::string label;
+            std::vector<BlockHash> chain;
+        };
+        std::string id;
+        int64_t block_size = 0;
+        int64_t slot_bytes = 0;
+        int64_t ck_bytes = 0;
+        std::vector<Ent> ents;
+        std::vector<Ck> cks;
+        std::vector<Row> rows;
+    };
+    int prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
+                     const std::unordered_set<int32_t>* skip_ck_slots = nullptr) const;
+    static int write_save(const std::string& path, const SaveSnapshot& snap, FileStats* out);
+    void finish_save(SaveSnapshot* snap, HostArena* ck_store) const;
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
              FileStats* out) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
@@ -522,6 +579,9 @@ public:
                             int32_t* slot_out);
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
+    /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
+     * drafter window, or disk staging backpressure). Leaves already-valid snapshots untouched. */
+    void abort_checkpoint(const BlockHash& prefix);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
     /* Apply the retention policy to one session now, keeping also what a lookup resumed from
@@ -595,9 +655,15 @@ private:
                                      int64_t n_blocks) const;
     void touch(Entry& e, uint64_t now_ns) const;
     void touch(const BlockHash& h, uint64_t now_ns) const;
-    /* trim(), leaving the entries in `spare` (when given) where they are. */
+    /* trim(), leaving the entries in `spare` (when given) where they are. When `lossless` is
+     * true (trim_for), entries without a host copy are never evicted; otherwise entries the host
+     * tier refused (no_copy_coming) are evicted in a second pass if droppable entries fall short. */
     int64_t trim_sparing(int64_t n_entries,
-                         const std::unordered_set<BlockHash, BlockHashHash>* spare);
+                         const std::unordered_set<BlockHash, BlockHashHash>* spare,
+                         bool lossless = false);
+    /* Incremental root-group sweep (budget == 0 sweeps every root group to completion). */
+    int64_t sweep_dead_budget(int64_t hash_budget);
+    int64_t sweep_root(const BlockHash& root, int64_t* hashes_done, bool* deferred);
     /* A live sequence also holds one of this entry's blocks, so releasing it frees nothing. */
     bool shared_with_live(const Entry& e) const;
     /* Whether `e` holds the block_size_ token ids at `src`, so a hash collision is a miss. */
@@ -609,9 +675,10 @@ private:
      * and returns false. */
     bool retain_entry(const std::vector<std::vector<int32_t>>& bt, int64_t b,
                       std::vector<int32_t>* out);
-    /* Retire one snapshot: free its slot and tell the tiers. The session index is left to the
-     * caller. */
-    void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it);
+    /* Retire one snapshot: free its slot (when `free_slot` is true) and tell the tiers. The
+     * session index is left to the caller. */
+    void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it,
+                     bool free_slot = true);
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
@@ -633,9 +700,17 @@ private:
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;
-    /* A block was lost for good since the last sweep (sweep_dead), and when the last ran. */
-    bool        dead_pending_ = false;
-    uint64_t    dead_swept_ns_ = 0;
+    /* A block was lost for good since the last sweep (sweep_dead), and incremental sweep state. */
+    static constexpr int64_t  kDeadSweepStepBudget = 32768;
+    static constexpr uint64_t kDeadSweepMinNs      = 200000000ull;   /* 200 ms */
+    static constexpr uint64_t kDeadSweepMaxNs      = 2000000000ull;  /* 2 s */
+    bool                   dead_pending_ = false;
+    uint64_t               dead_swept_ns_ = 0;
+    uint64_t               dead_interval_ns_ = kDeadSweepMinNs;
+    std::vector<BlockHash> dead_roots_;
+    size_t                 dead_root_pos_ = 0;
+    int64_t                dead_pass_freed_ = 0;
+    bool                   dead_pass_deferred_ = false;
     bool        enabled_ = false;
     int64_t     block_size_ = 0;
     int64_t     interval_ = 0;

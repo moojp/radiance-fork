@@ -352,14 +352,15 @@ struct CalibExperts {
     /* One file per expert, `<stem>.<global expert>`, where stem is the packed weight's name minus
      * `.weight`; libquant looks for it before the pooled `<stem>`. A never-routed expert's file
      * has `rows` 0. */
-    bool write(const char* stem, int64_t expert_base, uint32_t domain, int rank) const {
+    bool write(const char* dir, const char* stem, int64_t expert_base, uint32_t domain,
+               int rank) const {
         std::vector<float> h((size_t)(k * k));
         bool ok = true;
         for (int64_t e = 0; e < ne; ++e) {
             unpack(e, h.data());
             char what[256];
             std::snprintf(what, sizeof what, "%s.%lld", stem, (long long)(expert_base + e));
-            ok = calib_write_host(h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
+            ok = calib_write_host_to(dir, h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
         }
         return ok;
     }
@@ -415,18 +416,6 @@ private:
             return _s;                                                                      \
         }                                                                                   \
     } while (0)
-
-/* The status of a block whose declaration got no handle for the names in `what` (an op that
- * resolves to no kernel is recorded and handed back null, an error only if the block issues it, so
- * without this a missing kernel surfaces as a bare "invalid argument" at startup). The builder
- * has said why in its own words; this names which handle did not come back, so that message reads
- * against a line of the block. */
-inline int declare_refused(const char* block, std::initializer_list<const char*> what) {
-    std::string list;
-    for (const char* w : what) { if (!list.empty()) list += ", "; list += w; }
-    std::fprintf(stderr, "%s: the builder gave no handle for %s\n", block, list.c_str());
-    return RAD_E_INVAL;
-}
 
 /* ================================================================== C++-side decl helpers */
 /* C++ forms of rad_group_layer() and friends, which are C compound literals (a GNU extension in
@@ -643,6 +632,16 @@ inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
     if (map_copy(b, dn, src) < 0) return 0;
     return decl_w(b, dn, dtype, shape, access, RAD_SHARD_NONE, grp_layer(group));
 }
+inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t dtype,
+                        std::initializer_list<int64_t> shape, int group) {
+    return wcopy(b, dn, src, dtype, shape, RAD_ACCESS_PER_TOKEN, group);
+}
+inline rad_weight wcopy(RadBuilder* b, Names&, const char* dn, const char* src, uint32_t dtype,
+                        std::initializer_list<int64_t> shape, int group,
+                        int shard = RAD_SHARD_NONE, std::initializer_list<int64_t> row_parts = {}) {
+    if (map_copy(b, dn, src) < 0) return 0;
+    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, shard, grp_layer(group), 0, row_parts);
+}
 
 /* A plain checkpoint tensor zero-padded at the tail of `dim` up to `target` elements. */
 inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim, int64_t target) {
@@ -773,6 +772,36 @@ inline rad_op rw(RadBuilder* b, rad_op h,
     rad_op_reads (b, h, reads.begin(),  (int)reads.size());
     rad_op_writes(b, h, writes.begin(), (int)writes.size());
     return h;
+}
+
+/* Two or more checkpoint tensors stacked along dim 0 into one replicated bf16 weight. */
+inline rad_weight wcat(RadBuilder* b, const char* dn, std::initializer_list<const char*> src,
+                       std::initializer_list<int64_t> shape, int group) {
+    if (map_concat(b, dn, src) < 0) return 0;
+    return decl_w(b, dn, RAD_BF16, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
+}
+
+/* BF16 RMSNorm op wrapper over one or more reader buffers. */
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         std::initializer_list<rad_buf> x, rad_buf y, double wadd = 0.0) {
+    return rw(b, RAD_OP(b, "rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
+                                   RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(w)),
+              x, { y });
+}
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         rad_buf x, rad_buf y, double wadd = 0.0) {
+    return rmsnorm_op(b, rows, n, eps, w, { x }, y, wadd);
+}
+
+/* Sequence length repeat op (`cu_repeat`) for audio/image/video sequence descriptors. */
+inline rad_op cu_repeat_op(RadBuilder* b, int64_t mult, rad_buf y,
+                           std::initializer_list<rad_buf> rds = {}, int64_t m_max = 2) {
+    return rw(b, RAD_OP(b, "cu_repeat",
+                        RAD_PARAMS(RAD_RANGE("M", 1, m_max), RAD_INT("mult", mult)),
+                        RAD_NOWEIGHTS),
+              rds, { y });
 }
 
 /* y = a + c over `rows` rows of `n`, at `dtype`. */
@@ -1053,7 +1082,7 @@ inline rad_op decl_gemm_q(RadBuilder* b, int64_t rows, int64_t N, int64_t K, int
 }
 
 
-/* A linear of the bf16 blocks (rad_block_mlp.h, rad_block_attn_gated.h, rad_block_gdn.h): its
+/* A linear of the bf16 blocks (rad_block_mlp_q.h, rad_block_attn_gated_q.h, rad_block_gdn_q.h): its
  * weight, declared at what the model holds, and the `gemm_nt` dtype that reads it. A `bf16x12`
  * weight, libquant's lossless packing of a bf16 one in 12.25 bits a value (docs/TOOLS.md), is
  * declared over every plane at its codes' dtype and read at "bf16x12" (docs/OPS.md), whose rows
@@ -1454,7 +1483,7 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     if (g.n_layer <= 0 || g.n_embd <= 0 || g.head_dim <= 0 || g.n_head_all <= 0 ||
-        g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
+        g.n_head_kv_all <= 0 || g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
         return RAD_E_INVAL;
     /* eps and theta are required, not defaulted: a wrong default yields fluent wrong text. */
     if (!(g.eps > 0.0f) || !(g.theta > 0.0f)) {
@@ -1742,16 +1771,23 @@ inline RadOperand rope_posmc(const Geom& g, const RadBatch* b, int64_t T) {
 inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed; }
 
 /* A rotary op declared with the geometry's YaRN coefficients appended. Without YaRN the
- * parameters are passed unchanged, so op identities and tune keys do not change. */
+ * parameters are passed unchanged, so op identities and tune keys do not change. When `optional`
+ * is true, the op is declared via RAD_OP_OPT so an unsupported geometry or backend leaves no
+ * device hole. */
 inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
-                          const RadParam* params, int n, const rad_weight* weights, int nw) {
-    if (g.yarn.factor == 0.0f) return rad_decl_op(b, name, params, n, weights, nw);
+                          const RadParam* params, int n, const rad_weight* weights, int nw,
+                          bool optional = false) {
+    auto emit = [&](const RadParam* p, int np) {
+        return optional ? rad_decl_op_optional(b, name, p, np, weights, nw)
+                        : rad_decl_op(b, name, p, np, weights, nw);
+    };
+    if (g.yarn.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
     p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
     p.push_back(RAD_F64("yarn_low", g.yarn.low));
     p.push_back(RAD_F64("yarn_high", g.yarn.high));
     p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
-    return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
+    return emit(p.data(), (int)p.size());
 }
 
 /* Reads a model's rotary scaling into `g.rope_scale` and `g.yarn`. Every architecture calls it
@@ -1982,9 +2018,10 @@ inline const char* drafter_layer_prefix(const RadModelMeta* meta) {
 /* `kv_repl_ok`: the drafter block reads its k and v at Geom::kv_off (rad_block_dflash2.h does), so
  * fewer KV heads than ranks are replicated as geom_from replicates the target's: world a multiple
  * of the head count, one KV head a rank, `kv_off` its first row in the unsharded k/v projection.
- * Otherwise such a world is refused, as before. */
+ * `repl_layers`: every rank runs the full unsharded drafter layers (`n_head_all`, `n_head_kv_all`,
+ * `n_ff_all`), so head/FFN counts need not divide `world`. Otherwise such a world is refused. */
 inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, const char* what,
-                        bool kv_repl_ok = false) {
+                        bool kv_repl_ok = false, bool repl_layers = false) {
     dg = target;
     const char* pre = drafter_layer_prefix(meta);
     char key[160];
@@ -2011,18 +2048,25 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
         return RAD_E_INVAL;
     }
     RAD_ARCH_TRY(yarn_from(dg, meta, pre, dg.head_dim));
-    RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
-                                &dg.n_head));
-    /* The target's kv_off is the target's; the drafter's is set here or zero. */
     dg.kv_off = 0;
-    if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
-        dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
-        dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+    if (repl_layers) {
+        /* Every rank runs the full unsharded drafter layers: no head/FFN divisibility needed. */
+        dg.n_head    = dg.n_head_all;
+        dg.n_head_kv = dg.n_head_kv_all;
+        dg.n_ff      = dg.n_ff_all;
     } else {
-        RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
-                                    &dg.n_head_kv));
+        RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
+                                    &dg.n_head));
+        /* The target's kv_off is the target's; the drafter's is set here or zero. */
+        if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
+            dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
+            dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+        } else {
+            RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
+                                        &dg.n_head_kv));
+        }
+        RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all, dg.world, "draft intermediate_size", &dg.n_ff));
     }
-    RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all,      dg.world, "draft intermediate_size",   &dg.n_ff));
     const long long dvocab = rad_meta_geti(meta, k("vocab_size"), dg.n_vocab_all);
     if (dvocab != dg.n_vocab_all) {
         fprintf(stderr, "radiance: the %s drafter claims a %lld-token vocabulary and the target "

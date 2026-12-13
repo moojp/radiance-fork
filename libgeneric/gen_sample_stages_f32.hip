@@ -115,9 +115,10 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t pos) {
 }
 
 // A float's order-preserving 32-bit key: flip the sign bit of a positive and every bit of a
-// negative, so unsigned comparison matches float comparison. -infinity maps to 0, so a dropped
-// candidate sorts last without a branch.
+// negative, so unsigned comparison matches float comparison. -infinity and NaN map to 0, so a
+// dropped or NaN candidate sorts last and never beats a finite logit.
 __device__ __forceinline__ uint32_t fkey(float f) {
+    if (isnan(f)) return 0u;
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -179,6 +180,21 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
     const uint32_t* __restrict__ mrow = bm + (size_t)p.mask_row * words;
     for (uint32_t i = threadIdx.x + blockIdx.y * kThreads; i < n_vocab; i += kThreads * gridDim.y)
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
+}
+
+// ---------------------------------------------------------------------------- sample_logit_bias
+// Per-row single-token additive logit bias. Preserves non-finite entries (such as -inf masks).
+__global__ __launch_bounds__(64) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ cols, const float* __restrict__ boosts,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld) {
+    const uint32_t m = blockIdx.x * 64u + threadIdx.x;
+    if (m >= M) return;
+    const int32_t c = cols[m];
+    const float   b = boosts[m];
+    if (c < 0 || (uint32_t)c >= n_vocab || !isfinite(b) || b <= 0.0f) return;
+    const size_t idx = (size_t)m * lg_ld + (size_t)c;
+    const float  v   = lg[idx];
+    if (isfinite(v)) lg[idx] = v + b;
 }
 
 // ---------------------------------------------------------------------------- sample_penalties
@@ -726,8 +742,10 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
     extern __shared__ float sh_qd[];
     const bool staged = n_cand <= kMaxCand;
     if (staged) {
-        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
-            sh_qd[i] = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float e = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
+            sh_qd[i] = (e >= 0.0f) ? e : -1.0f;
+        }
         __syncthreads();
     }
     if (staged && threadIdx.x < kWave) {
@@ -745,7 +763,10 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
     } else if (!staged && threadIdx.x == 0) {
         float sum = 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i)
-            if (oi[i] >= 0) sum += expf(ov[i] - mx);
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
         sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f;
     }
     __syncthreads();
@@ -776,7 +797,7 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
 #pragma unroll
                 for (uint32_t j = 0; j < kWave; ++j) {
                     const float e = __int_as_float(__shfl(__float_as_int(mine), (int)j, 32));
-                    if (done || e < 0.0f) continue;
+                    if (done || !(e >= 0.0f)) continue;
                     cum += e * inv;
                     if (cum >= p.top_p) { cut = i0 + j + 1; done = true; }   // keep at least one
                 }
@@ -787,7 +808,9 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
             uint32_t cut = n_cand;
             for (uint32_t i = 0; i < n_cand; ++i) {
                 if (oi[i] < 0) continue;
-                cum += expf(ov[i] - mx) * inv;
+                const float e = expf(ov[i] - mx);
+                if (!(e >= 0.0f)) continue;
+                cum += e * inv;
                 if (cum >= p.top_p) { cut = i + 1; break; }   // always keep at least one
             }
             sh_cut = cut;
@@ -987,7 +1010,8 @@ __device__ __forceinline__ void pick_body(
         for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
             const int32_t id = oi[i];
             const float v = ov[i];
-            sh_e[i] = id >= 0 ? expf(v - mx) : -1.0f;
+            const float e = id >= 0 ? expf(v - mx) : -1.0f;
+            sh_e[i] = (e >= 0.0f) ? e : -1.0f;
             sh_w[i] = (uint32_t)id | (v > -INFINITY ? 0u : 0x80000000u);
         }
         __syncthreads();
@@ -1019,7 +1043,7 @@ __device__ __forceinline__ void pick_body(
             for (uint32_t j = 0; j < kWave; ++j) {
                 const float e = __int_as_float(__shfl(__float_as_int(me), (int)j, 32));
                 const uint32_t w = (uint32_t)__shfl((int)mw, (int)j, 32);
-                if (done || e < 0.0f) continue;
+                if (done || !(e >= 0.0f)) continue;
                 const int32_t id = (int32_t)(w & 0x7fffffffu);
                 if (!(w & 0x80000000u)) last = id;
                 cum += e * inv;
@@ -1030,14 +1054,19 @@ __device__ __forceinline__ void pick_body(
     } else {
         float sum = 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i)
-            if (oi[i] >= 0) sum += expf(ov[i] - mx);
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
         const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i) {
             const int32_t id = oi[i];
             if (id < 0) continue;
             const float v = ov[i];
+            const float e = expf(v - mx);
+            if (!(e >= 0.0f)) continue;
             if (v > -INFINITY) last = id;
-            cum += expf(v - mx) * inv;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
     }
@@ -1343,6 +1372,24 @@ extern "C" int gen_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     return gen_sample_mask_f32(gen_addr(lg), gen_addr(pr), gen_addr(bm), (int)M, (int)nv,
                                (int)rows, (int)ld, (long)(uintptr_t)s);
+}
+
+extern "C" int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* cols   = gen_opt(a, 1);
+    const RadTensor* boosts = gen_opt(a, 2);
+    if (!cols || !boosts || !lg->data || !cols->data || !boosts->data) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_i32(cols));
+    GEN_NEED(dt_f32(boosts));
+    if (!gen_contig(cols) || !gen_contig(boosts)) return GEN_NO(RAD_E_STRIDE);
+    if (gen_numel(cols) < M || gen_numel(boosts) < M) return GEN_NO(RAD_E_SHAPE);
+    const uint32_t grid = (uint32_t)((M + 63) / 64);
+    return stage_rc(gen_emit(s, logit_bias_kernel, dim3(grid), dim3(64), 0,
+                             (float*)lg->data, (const int32_t*)cols->data,
+                             (const float*)boosts->data, (uint32_t)M, (uint32_t)nv,
+                             (uint32_t)ld));
 }
 
 /* `history` is [M, max_hist] int32 of global token ids, row m's window addressed by its hist_off /

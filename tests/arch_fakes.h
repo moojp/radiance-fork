@@ -67,6 +67,7 @@ struct RecOp {
     std::vector<rad_buf>    reads, writes;
     bool                    resolved = true;
     bool                    uses_declared = false;   /* rad_op_reads/writes were called */
+    bool                    optional = false;        /* rad_decl_op_optional / RAD_OP_OPT */
 };
 struct RecMap {
     std::string              declared;
@@ -275,7 +276,10 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* par
 
 extern "C" rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params,
                                        int n_params, const rad_weight* weights, int n_weights) {
-    return rad_decl_op(b, op, params, n_params, weights, n_weights);
+    const size_t before = b ? b->ops.size() : 0;
+    const rad_op h = rad_decl_op(b, op, params, n_params, weights, n_weights);
+    if (b && b->ops.size() > before) b->ops.back().optional = true;
+    return h;
 }
 
 extern "C" int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
@@ -1356,6 +1360,7 @@ namespace rad_fake {
  * the logits / pooled / drafter / generator declarations and the concurrent list. Two declares
  * give one value only if the core would build the same program from them. */
 struct Fnv {
+    /* Keep legacy 19-digit offset basis matching pinned graph hashes in arch_test.cpp. */
     uint64_t h = 1469598103934665603ull;
     Fnv& raw(const void* p, size_t n) {
         const auto* c = (const unsigned char*)p;

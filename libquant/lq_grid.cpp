@@ -2,7 +2,7 @@
  * lq_grid.h for the options and why the rules must not change. */
 #include "lq_grid.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #include "lq_common.h"
@@ -48,25 +48,6 @@ bool is_scale_dt(uint32_t dt) {
     return dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F8E4M3 || dt == RAD_E8M0;
 }
 
-/* The smallest positive value of a float scale dtype; a scale that would round to zero becomes
- * this, so its reciprocal stays finite. */
-float tiny_of(uint32_t dt) {
-    switch (dt) {
-        case RAD_F16:    return 0x1p-24f;
-        case RAD_F8E4M3: return 0x1p-9f;
-        case RAD_BF16:   return 0x1p-133f;
-        default:         return 0x1p-149f;
-    }
-}
-
-/* `v` rounded to a float scale dtype, never to zero: general-path scales are always finite and
- * nonzero. */
-float round_nz(uint32_t dt, float v) {
-    float r = round_to(dt, v);
-    if (r == 0.0f || !std::isfinite(r)) r = std::copysign(tiny_of(dt), v == 0.0f ? 1.0f : v);
-    return r;
-}
-
 /* ------------------------------------------------------------------ the named codebooks */
 struct NamedTable { const char* name; std::vector<float> v; };
 
@@ -102,7 +83,7 @@ const std::vector<NamedTable>& named_tables() {
         /* The 64-level form for libr4d's w6nl64a8h: 32 positive E4M3-exact magnitudes followed
          * by their negatives. Fitted to group-64 absmax-normalised FWHT-128 BF16 Flash-Next
          * down-weight samples for least weight error, not against activations
-         * (tools/fit_w6nl.py). The high code bit is the sign, and libr4d's layout verifies this
+         * (scripts/experiments/fit_w6nl.py). The high code bit is the sign, and libr4d's layout verifies this
          * complete table before serving it. */
         { "w6nl", { 0.875f, 2.75f, 4.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f,
                     9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f,
@@ -407,6 +388,10 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             for (float v : g->vq) ss += (double)v * v;
             unit = std::sqrt(ss / (double)g->vq.size());
         }
+        if (!(unit > 0.0) || !std::isfinite(unit)) {
+            if (why) *why = "the vq unit must be a positive finite number; check vq='s values";
+            return RAD_E_INVAL;
+        }
         g->vq_unit = unit;
         g->vq_soa.resize(g->vq.size());
         g->vq_n2.assign((size_t)g->ventries, 0.0f);
@@ -507,8 +492,8 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             return RAD_E_INVAL;
         }
         g->vq_unit = (lut_unit > 0.0 ? lut_unit : std::sqrt(ss / (double)S)) / gain;
-        if (!std::isfinite(g->vq_unit)) {
-            if (why) *why = "the tcq unit is not finite; check tcq_lut's values";
+        if (!(g->vq_unit > 0.0) || !std::isfinite(g->vq_unit)) {
+            if (why) *why = "the tcq unit must be a positive finite number; check tcq_lut's values";
             return RAD_E_INVAL;
         }
         if (rad_param_geti(o, n_o, "tcq_peak", 0))
@@ -910,11 +895,16 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         if (lo > 0.0f) lo = 0.0f;
         if (hi < 0.0f) hi = 0.0f;
         float s = (hi - lo) / (float)(g.qmax);
-        if (!(s > 0.0f)) s = 1e-12f;
         b.lo = lo;
-        b.s = round_to(g.scale_dt, s);
-        b.inv = 1.0f / b.s;
-        b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+        if (s > 0.0f) {
+            b.s = round_nz(g.scale_dt, s);
+            b.inv = 1.0f / b.s;
+            b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+        } else {
+            b.s = round_to(g.scale_dt, 1e-12f);
+            b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
+            b.zero = b.s != 0.0f ? clampi((int)(-lo / b.s + 0.5f), 0, g.qmax) : 0;
+        }
         store_first_level(g, resid, &b);
         return b;
     }
@@ -965,14 +955,14 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
          * differ in the last f32 place and can round a narrow scale differently. */
         float s = 1.0f;
         if (amax > 0.0f) s = g.scale_dt == RAD_F32 ? amax / g.fmax : amax * (1.0f / g.fmax);
-        b.s = round_to(g.scale_dt, s);
+        b.s = round_nz(g.scale_dt, s);
         b.inv = 1.0f / b.s;
     } else {
-        /* An all-zero block gets 1e-12: finite reciprocal, zero codes. */
+        /* An all-zero block gets 1e-12 rounded to the scale dtype (0 for narrow dtypes, keeping
+         * inv = 0 so codes stay 0 without Inf/NaN); any non-zero block floors at tiny_of. */
         float s = amax / (float)g.qmax;
-        if (!(s > 0.0f)) s = 1e-12f;
-        b.s = round_to(g.scale_dt, s);
-        b.inv = 1.0f / b.s;
+        b.s = s > 0.0f ? round_nz(g.scale_dt, s) : round_to(g.scale_dt, 1e-12f);
+        b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
     }
     b.inv_d = b.inv;
     store_first_level(g, resid, &b);
@@ -1006,7 +996,9 @@ int grid_code(const Grid& g, const BlockScale& b, float v) {
 namespace {
 /* |c|^2 - 2 x.c for every entry into `d`, entries in a tile at a time; the first minimum wins.
  * Built for each instruction set and chosen at load; the sums run in the same order everywhere. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 int vq_argmin(const float* soa, const float* n2, int64_t E, int64_t D, const float* x) {
     constexpr int64_t kT = 256;
     float d[kT];
@@ -1047,7 +1039,9 @@ inline float rb_round(float v, float rt, bool fused) {
  * q = st >> k, Q = 2^(L-k). A state's value is s * lut[st], or with `rt` >= 0 (tcq_rb)
  * s * rint(lut[st] * rt). The AVX-512 form computes the same operations in the same order, so
  * the two give the same codes. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx2", "default")))
+#endif
 void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
                       int64_t Q, int B, float x, float s, float rt, bool fused) {
     for (int64_t q = 0; q < Q; ++q) { best[q] = cost[q]; from[q] = 0; }
@@ -1063,7 +1057,7 @@ void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from
     }
 }
 
-#if defined(__x86_64__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f,avx512bw,avx512vl")))
 void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
                      int64_t Q, int B, float x, float s, float rt, bool fused) {
@@ -1106,7 +1100,7 @@ void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from,
 
 void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
               int64_t Q, int B, float x, float s, float rt, bool fused) {
-#if defined(__x86_64__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool avx512 = __builtin_cpu_supports("avx512f") &&
                                __builtin_cpu_supports("avx512bw") &&
                                __builtin_cpu_supports("avx512vl");
@@ -1199,7 +1193,9 @@ std::vector<float> tcq_lut_mad(int L, uint32_t a, uint32_t b, bool wide) {
 
 int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const void* const* planes,
                     int64_t row0, int64_t rows, float* out) {
-    const int nm = (rad_enc_plane(e, "trellis.mad") ? 1 : 0) + (rad_enc_plane(e, "scale.col") ? 1 : 0);
+    const RadEncPlane* madp = rad_enc_plane(e, "trellis.mad");
+    const RadEncPlane* cfp  = rad_enc_plane(e, "scale.col");
+    const int nm = (madp ? 1 : 0) + (cfp ? 1 : 0);
     if (!rad_enc_is(e, "trellis") || (e->n_planes - nm != 3 && e->n_planes - nm != 4))
         return RAD_E_UNSUPPORTED;
     const RadEncPlane *cp = &e->plane[0], *sp = rad_enc_plane(e, "scale"),
@@ -1207,23 +1203,32 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     int sg = 0;
     const int bits = cp->dtype == RAD_U8 ? 8
                    : rad_dtype_packed_int(cp->dtype, &sg) > 0 && !sg ? rad_dtype_bits(cp->dtype) : 0;
-    if (!bits || !sp || !tp || sp->kind != RAD_PLANE_TILED || sp->block[0] != 1 ||
+    if (!bits || cp->kind != RAD_PLANE_TILED || cp->block[0] != 1 || cp->block[1] != 1 ||
+        !sp || !tp || sp->kind != RAD_PLANE_TILED || sp->block[0] != 1 ||
         sp->block[1] < 0 || tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 ||
         tp->extent[1] != 1 || tp->block[0] < 1 || (e->n_planes - nm == 4) != (s2p != nullptr))
         return RAD_E_UNSUPPORTED;
+    if (cfp && (cfp->kind != RAD_PLANE_TILED || cfp->dtype != RAD_F32 ||
+                cfp->block[0] != 0 || cfp->block[1] != 128))
+        return RAD_E_UNSUPPORTED;
+    if (s2p && (s2p->kind != RAD_PLANE_TILED || s2p->block[0] < 0 || s2p->block[1] < 0))
+        return RAD_E_UNSUPPORTED;
+    if (rows_all <= 0 || cols <= 0 || row0 < 0 || rows < 0 || row0 > rows_all ||
+        rows > rows_all - row0)
+        return RAD_E_SHAPE;
     /* a scale block of 0 columns is the whole row (tcq_colf's one scale a row) */
     const int64_t S = tp->extent[0], T = tp->block[0], bc = sp->block[1] ? sp->block[1] : cols,
                   rb = tp->block[1];
-    const RadEncPlane* cfp = rad_enc_plane(e, "scale.col");
     const float* cf = cfp ? (const float*)planes[cfp - e->plane] : nullptr;
     if (S < 2 || (S & (S - 1)) || cols % bc || rb < 1 || T % rb) return RAD_E_FORMAT;
     if (row0 % T || (rows % T && row0 + rows != rows_all)) return RAD_E_SHAPE;
     int L = 0;
     while (((int64_t)1 << L) < S) ++L;
     const int64_t c = (L + bits - 1) / bits, fw = rad_enc_fwht(e);
+    if (fw < 0 || (fw > 0 && cols % fw != 0)) return RAD_E_FORMAT;
     const uint32_t mask = (uint32_t)(S - 1);
     const uint8_t* codes = (const uint8_t*)planes[0];
-    const uint8_t* scale = (const uint8_t*)planes[1];
+    const uint8_t* scale = (const uint8_t*)planes[sp - e->plane];
     const int8_t* lut = (const int8_t*)planes[tp - e->plane];
     const int64_t crow = rad_enc_row_bytes(cp->dtype, cols);
     const int64_t srow = rad_enc_row_bytes(sp->dtype, cols / bc);
@@ -1277,7 +1282,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
                 const float sr = block_scale(r, j);
                 if (rb > 1) {
                     const float bm = bmax[(size_t)(j / bc)];
-                    o[j] = bm > 0.0f ? rb_round((float)lut[st[(size_t)j]], sr / bm, nm != 0) * bm : 0.0f;
+                    o[j] = bm > 0.0f ? rb_round((float)lut[st[(size_t)j]], sr / bm, madp != nullptr) * bm : 0.0f;
                 } else {
                     o[j] = (float)lut[st[(size_t)j]] * (cf ? sr * cf[j / 128] : sr);
                 }
@@ -1323,7 +1328,7 @@ Planes grid_planes(const Grid& g, int64_t cols, void* const* planes) {
     p.codes = (uint8_t*)planes[0];
     p.scale = (uint8_t*)planes[1];
     p.zero  = g.asym ? (uint8_t*)planes[2] : nullptr;
-    p.codes_row  = rad_dtype_bytes(g.codes, g.vq.empty() ? cols : cols / g.vdim);
+    p.codes_row  = rad_dtype_bytes(g.codes, g.vq.empty() ? cols : (cols + g.vdim - 1) / g.vdim);
     p.scale_row  = rad_dtype_bytes(g.scale_dt, sc);
     p.zero_row   = g.asym ? rad_dtype_bytes(g.zero_dt, sc) : 0;
     p.scale_cols = sc;
@@ -1337,7 +1342,7 @@ Planes grid_planes(const Grid& g, int64_t cols, void* const* planes) {
     if (g.tcq_mad) p.mad = (uint8_t*)planes[g.plane_mad()];
     if (g.row_scaled()) {
         p.colf = (uint8_t*)planes[g.plane_colf()];
-        p.colf_cols = cols / 128;
+        p.colf_cols = (cols + 127) / 128;
     }
     return p;
 }
@@ -1522,7 +1527,7 @@ void grid_store_scales(const Grid& g, const Scales& s, const Planes& p) {
     }
     if (p.colf)
         for (int64_t k = 0; k < p.colf_cols; ++k)
-            ((float*)p.colf)[k] = s.colf.empty() ? 1.0f : s.colf[(size_t)k];
+            ((float*)p.colf)[k] = k < (int64_t)s.colf.size() ? s.colf[(size_t)k] : 1.0f;
     if (p.table)
         for (size_t k = 0; k < g.table.size(); ++k) {
             if (g.table_dt == RAD_I8) ((int8_t*)p.table)[k] = (int8_t)g.table[k];
@@ -1584,7 +1589,9 @@ int grid_rtn(const Grid& g, const float* w, int64_t row0, int64_t rows, int64_t 
                       g.rule != Grid::MX;
     if (one_scale && g.rule == Grid::FIXED) {
         const BlockScale b = grid_block_scale(g, w, cols, 0, 0, 0, 0);
-        grid_store_scale(g, b, p.scale, p.zero, 0);
+        const int64_t n_sc = (cols + bc - 1) / bc;
+        for (int64_t j = 0; j < n_sc; ++j)
+            grid_store_scale(g, b, p.scale, p.zero, j);
     }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)

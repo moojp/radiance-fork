@@ -22,8 +22,8 @@
  * public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
 #include <arch/rad_block_glm_kda.h>
-#include <arch/rad_block_glm_mla.h>
-#include <arch/rad_block_glm_indexer.h>
+#include "rad_block_glm_mla.h"
+#include "rad_block_glm_indexer.h"
 #include <arch/rad_block_glm_mtp.h>
 #include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>
@@ -287,12 +287,13 @@ static int indexer_buffers(RadBuilder* b, Model& m) {
     c.unscored = decl_b(b, nm.f("index_unscored"), RAD_F32, { T, std::min<int64_t>(513, blocks) });
     c.selected = m.aw.core.selected;
     c.length = m.aw.core.length;
-    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { T });
+    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { TQ });
     /* The MLA block's resolve count: qsa_select's second output, never `length`. */
     m.aw.core.nsel = c.nsel;
     if (g.world > 1) {
         c.cu_part = decl_b(b, nm.f("index_part_bounds"), RAD_I32, { g.max_seqs + 1 });
         c.sel_part = decl_b(b, nm.f("selected_part"), RAD_I32, { part, 513 });
+        c.nsel_part = decl_b(b, nm.f("selected_count_part"), RAD_I32, { part });
         c.len_part = decl_b(b, nm.f("length_part"), RAD_I32, { part });
     }
     return RAD_OK;
@@ -844,7 +845,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     // The tower's merged block, so a pass size the core picks itself is whole output rows.
     if (GlmVision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
     out->tp_attn_rows_ok = 1;

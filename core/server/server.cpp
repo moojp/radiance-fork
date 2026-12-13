@@ -3,13 +3,15 @@
 #include "server_priv.h"
 
 #include <cstdio>
-#include "clef.h"
+#include "adapters/clef.h"
 #include "front.h"
-#include "laya.h"
-#include "mica.h"
+#include "adapters/hsdecide.h"
+#include "adapters/laya.h"
+#include "lora/library.h"
+#include "adapters/mica.h"
 #include "rad_laya.h"
 #include "json_partial.h"
-#include "systemone.h"
+#include "adapters/systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -46,6 +48,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
@@ -57,8 +60,25 @@ Server::Server(const Deps& d, const ServerOptions& o)
     odeps_.grammar = deps_.grammar;
     odeps_.mm = deps_.mm;
     odeps_.embed = deps_.embed;
+    if (opt_.docs.enabled) {
+        docs_ = std::make_unique<DocReader>(opt_.docs);
+        odeps_.docs = docs_.get();
+        if (docs_->available())
+            RAD_INFO("documents: PDF and text files read through %s, %s, at most %lld pages a "
+                     "request", docs_->reader_path().c_str(),
+                     opt_.docs.layers == DocOptions::Layers::Text ? "as text"
+                     : lim_.allow_image ? (opt_.docs.layers == DocOptions::Layers::Image
+                                               ? "each page as a picture"
+                                               : "each page as a picture and its text")
+                                        : "as text (this model takes no images)",
+                     (long long)opt_.docs.max_pages);
+        else
+            RAD_WARN("documents: no rad-pdf beside this executable, so text files are read and "
+                     "every PDF is refused; build with RAD_PDFIUM_DIR");
+    }
 
     queue_depth_ = opt_.queue_depth > 0 ? opt_.queue_depth : opt_.max_seqs * 8;
+    lim_.max_batch = queue_depth_;
     started_at_ = unix_now();
     register_routes();
 }
@@ -119,6 +139,7 @@ void Server::register_routes() {
     router_.post("/v1/decisions",        [this](const HttpRequest& q) { return handle_systemone(q); });
     /* Speech to text, for a model whose plugin says how it transcribes (RadAudioFormat). */
     router_.post("/v1/audio/speech", [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
+    router_.get ("/v1/audio/voices", [this](const HttpRequest& q) { return handle_voices(q); });
     router_.post("/v1/videos",       [this](const HttpRequest& q) { return handle_video_create(q); });
     router_.get ("/v1/videos",       [this](const HttpRequest& q) { return handle_video_list(q); });
     router_.get ("/v1/videos/:id",   [this](const HttpRequest& q) { return handle_video_get(q); });
@@ -176,6 +197,7 @@ void Server::register_routes() {
     router_.post("/images/edits",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
     router_.post("/audio/transcriptions", [this](const HttpRequest& q) { return handle_transcription(q); });
     router_.post("/audio/speech",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
+    router_.get ("/audio/voices",        [this](const HttpRequest& q) { return handle_voices(q); });
     router_.get ("/models",              [this](const HttpRequest& q) { return handle_models(q); });
     /* llama-server's: the prompt a chat request renders to, and how many tokens it is. */
     router_.post("/apply-template",      [this](const HttpRequest& q) { return handle_apply_template(q); });
@@ -368,6 +390,7 @@ std::string Server::check_reasoning_effort_map() const {
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
     l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
     l.probe = true;
     for (const auto& [from, to] : lim_.reasoning_effort_map) {
         const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
@@ -381,13 +404,34 @@ std::string Server::check_reasoning_effort_map() const {
 }
 
 std::string Server::check_thinking_budget() const {
-    if (!deps_.chat || lim_.default_thinking_budget < 0) return std::string();
-    const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
-                             R"("thinking_token_budget":)" +
-                             std::to_string(lim_.default_thinking_budget) + "}";
-    OaiRequest r;
-    ApiError e;
-    return parse_chat_request(body, odeps_, lim_, &r, &e) < 0 ? e.message : std::string();
+    if (!deps_.chat) return std::string();
+    auto check = [&](const std::string& body, const OaiLimits& l) {
+        OaiRequest r;
+        ApiError e;
+        return parse_chat_request(body, odeps_, l, &r, &e) < 0 ? e.message : std::string();
+    };
+    if (lim_.default_thinking_budget >= 0) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
+            R"("thinking_token_budget":)" + std::to_string(lim_.default_thinking_budget) + "}";
+        if (std::string why = check(body, lim_); !why.empty()) return why;
+    }
+    OaiLimits l = lim_;
+    l.default_reasoning_effort.clear();
+    l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
+    for (const auto& [effort, range] : lim_.reasoning_effort_budgets) {
+        /* Enough for a possible frame, opener, closer and answer around the body. */
+        const int64_t output = (int64_t)range.min_tokens + 4;
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":)" +
+            std::to_string(output) + R"(,"reasoning_effort":)" + json(effort).dump() +
+            R"(,"reasoning":{"min_tokens":)" + std::to_string(range.min_tokens) +
+            R"(,"max_tokens":)" + std::to_string(range.max_tokens) + "}}";
+        if (std::string why = check(body, l); !why.empty())
+            return "effort '" + effort + "': " + why;
+    }
+    return std::string();
 }
 
 void Server::stop() {
@@ -407,6 +451,9 @@ void Server::retire() {
 std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, ApiShape shape,
                                           const char* field) {
     sweep_abandoned();
+    if (n <= 0)
+        return error_response(err_bad(field, "request must ask for at least one generation"),
+                              peer, shape);
     if (n > queue_depth_)
         return error_response(err_bad(field, "this request needs " + std::to_string(n) +
                                                  " admission places, and this server admits at "
@@ -499,7 +546,11 @@ void Server::log_admitted(const OaiRequest& r) const {
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
                        const std::function<bool()>* gone) {
-    const int n_choices = r.n_choices();
+    const int64_t n_choices = r.n_choices();
+    if (n_choices <= 0 || n_choices > queue_depth_) {
+        *err = err_bad("prompt", "invalid choice count");
+        return RAD_E_INVAL;
+    }
     gens->reserve((size_t)n_choices);
 
     /* The sampler vets the parameters before anything is queued (IScheduler::admit), so an
@@ -635,6 +686,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_offset2 = cvec2.offset;
             rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
             rq.cvec_hold2 = cvec2.hold;
+            rq.reasoning_effort = r.reasoning_effort;
+            rq.has_tools = r.tools_present;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;
@@ -697,7 +750,10 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
         return nullptr;
 
     std::vector<Front::PartnerCandidate> cands;
-    deps_.front->partner_candidates(h.prefill_model, &cands);
+    auto cancel_wait = [this, gone]() -> bool {
+        return stopping_.load(std::memory_order_acquire) || (gone && *gone && (*gone)());
+    };
+    deps_.front->partner_candidates(h.prefill_model, &cands, cancel_wait);
     cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Front::PartnerCandidate& c) {
         return !c.server || c.server == this || !c.server->deps_.handoff.take ||
                !c.server->deps_.sched;
@@ -813,12 +869,14 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     sink.id = id;
     bool cancelled = false;
     while (!sink.done()) {
-        if (!cancelled && (stopping_.load() || (gone && *gone && (*gone)()))) {
+        if (!cancelled && (stopping_.load() || pre->stopping_.load() ||
+                           (gone && *gone && (*gone)()))) {
             cancelled = true;
             sink.request_cancel();
             pre->deps_.sched->cancel(id);
         }
-        (void)sink.wait();
+        if (cancelled) (void)sink.wait_done();
+        else           (void)sink.wait();
     }
     pre->deps_.sched->reap(id);
     if (parcel->state.load(std::memory_order_acquire) != KVParcel::Ready) {
@@ -1653,7 +1711,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
         if (self->all_done(st->gens)) {
             const UsageOut u = usage_of(st->r, st->gens);
             Finish overall = Finish::Stop;
+            bool any_failed = false;
+            bool any_sent = false;
             for (auto& g : st->gens) {
+                any_sent |= g.tokens_sent > 0;
                 /* Each choice's own timings on its final chunk, as llama.cpp sends them, so they
                  * arrive even without a usage chunk. */
                 const Sink* one = g.sink.get();
@@ -1661,14 +1722,18 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                 /* The 200 headers are already sent, so a failed generation becomes an error event
                  * in the stream; a silent end would pass a truncated answer as complete. */
                 ApiError e;
-                if (g.finish == Finish::Error) {
-                    e = err_internal(engine_failure(*g.sink));
+                const bool leaving_cancel = g.finish == Finish::Cancelled && self->stopping_.load();
+                const bool failed = g.finish == Finish::Error || leaving_cancel;
+                if (failed) {
+                    any_failed = true;
+                    e = g.finish == Finish::Error ? err_internal(engine_failure(*g.sink))
+                                                  : err_overloaded(kLeaving);
                     overall = Finish::Error;
                 }
                 if (st->r.endpoint == Endpoint::Chat) {
                     if (auto* a = dynamic_cast<AnthropicStream*>(g.delta.get()))
                         a->set_stop_word(g.stop_word);
-                    if (g.finish == Finish::Error) {
+                    if (failed) {
                         out += g.delta->error_chunk(e, gt, u);
                     } else {
                         out += g.delta->final_chunk(g.finish, gt, u);
@@ -1676,23 +1741,26 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                     }
                 } else if (st->r.shape == ApiShape::LlamaNative) {
                     out += sse_event(json_dump(self->native_result(st->r, g, "")));
-                    if (g.finish == Finish::Error) out += sse_error(e);
-                    overall = outcome(overall, g.finish);
+                    if (failed) out += sse_error(e);
+                    overall = outcome(overall, failed ? Finish::Error : g.finish);
                 } else {
                     /* The ids no earlier chunk carried (return_tokens). */
                     std::vector<int32_t> rest;
                     if (st->r.return_tokens && g.tokens.size() > g.tokens_sent)
                         rest.assign(g.tokens.begin() + (long)g.tokens_sent, g.tokens.end());
-                    out += text_chunk(st->r, g.index, "", finish_reason_oai(g.finish), &gt,
+                    out += text_chunk(st->r, g.index, "",
+                                      failed ? "error" : finish_reason_oai(g.finish), &gt,
                                       std::string(), st->r.return_tokens ? &rest : nullptr);
-                    if (g.finish == Finish::Error) out += sse_error(e);
-                    overall = outcome(overall, g.finish);
+                    if (failed) out += sse_error(e);
+                    overall = outcome(overall, failed ? Finish::Error : g.finish);
                 }
             }
             /* The usage chunk (`stream_options.include_usage`, honoured on both endpoints).
              * After the final chunks and before [DONE], where OpenAI puts it, and once per
-             * request: the `n` choices share one prompt and one total. */
-            if (st->r.include_usage) {
+             * request: the `n` choices share one prompt and one total. Omit on zero-token chat
+             * errors so no synthetic chat.completion.chunk trails the error event. */
+            if (st->r.include_usage && st->r.shape == ApiShape::OpenAI &&
+                !(st->r.endpoint == Endpoint::Chat && any_failed && !any_sent)) {
                 const TimingsOut t = timings_of(st->gens, st->r.t_received_ns);
                 out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u, t)
                                                         : text_usage_chunk(st->r, u, t);
@@ -1749,6 +1817,8 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
                                      "no text"
         : opt_.shape_model         ? "this is a 3-D shape model: it serves /generate and generates "
                                      "no text"
+        : opt_.filter_model        ? "this is an image upscaler: it serves /v1/images/edits and "
+                                     "generates no text"
                                    : nullptr;
     if (!why) return std::nullopt;
     return error_response(err_not_implemented(why), peer, shape);
@@ -1961,8 +2031,20 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
     const ITokenizer::VocabInfo vi = tok.vocab_info();
     const int64_t fixed = (int64_t)(prefix.size() + prompt.size() + suffix.size()) + 3 +
                           (vi.add_bos && vi.bos >= 0 ? 1 : 0);
+    if (opt_.max_ctx > 0 && fixed >= opt_.max_ctx) {
+        ApiError e = err_bad("input_prefix", "This model's maximum context length is " +
+                                                 std::to_string(opt_.max_ctx) +
+                                                 " tokens. However, the infill prompt contains " +
+                                                 std::to_string(fixed) + " tokens.");
+        e.code = "context_length_exceeded";
+        e.n_prompt_tokens = fixed;
+        e.n_ctx = opt_.max_ctx;
+        return error_response(e, req.peer);
+    }
     if (opt_.max_ctx > 0) {
-        const int64_t room = std::max<int64_t>(opt_.max_ctx - fixed - reserve, 0);
+        const int64_t room = (fixed >= opt_.max_ctx || reserve >= opt_.max_ctx - fixed)
+                                 ? 0
+                                 : opt_.max_ctx - fixed - reserve;
         if ((int64_t)extra.size() > room) extra.erase(extra.begin(), extra.end() - room);
     }
     std::vector<int32_t> ids;
@@ -2034,10 +2116,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (classify && !is_classifier(deps_.embed))
         return error_response(err_not_implemented(
             "/classify requires a sequence classification model"), req.peer);
-    /* Laya runs on the embedding path, but its pooled row is option logits, not a vector. */
-    if (opt_.decision_type == "laya")
+    /* Laya and the readout models run on the embedding path, but their pooled rows are option
+     * logits, not vectors. */
+    if (opt_.decision_type == "laya" || opt_.decision_type == "readout")
         return error_response(err_not_implemented("/v1/embeddings requires an embedding model; "
-                                                  "this one is Laya, which answers /v1/systemone"),
+                                                  "this one is a decision model, which answers "
+                                                  "/v1/systemone"),
                               req.peer);
     if (rerank && (!is_reranker(deps_.embed) || deps_.embed->dim() != 1))
         return error_response(err_not_implemented("/rerank requires a reranking model"), req.peer);
@@ -2049,6 +2133,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
+            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one upscales "
+                                  "pictures"
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 
@@ -2196,13 +2282,16 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
+    if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
+    if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
             "(convert d1 with --set decision.type=d1, clef with --set decision.type=clef; "
             "rad-convert sets laya for a Laya checkpoint directory, mica with --set "
-            "decision.type=mica)"),
+            "decision.type=mica, the readout models with --arch readout --set "
+            "decision.type=readout, hs-decide-1-flash with --set decision.type=hsdecide)"),
             req.peer);
 
     DecisionRequest r;
@@ -2290,9 +2379,15 @@ std::optional<HttpResponse> Server::run_scoring_requests(
                 all = all && g.closed;
             }
             if (all) break;
-            if (req.peer_gone() || stopping_.load()) {
+            const bool gone = req.peer_gone();
+            const bool stop = stopping_.load();
+            if (gone || stop) {
                 gens.resize(submitted);
-                return *abandoned(req, gens, n);
+                cancel_all(gens, gone);
+                retire(gens);
+                release(n);
+                if (!gone) return error_response(err_overloaded(kLeaving), req.peer);
+                return client_closed();
             }
             for (int i = first; i < last; ++i)
                 if (!gens[(size_t)i].closed) { gens[(size_t)i].sink->wait(); break; }
@@ -2373,6 +2468,9 @@ HttpResponse Server::handle_mica(const HttpRequest& req) {
     std::vector<std::string> names;
     for (const MicaRow& row : r.rows) {
         std::vector<int32_t> t = tok.encode(mica_prompt(row, r.state), false, true);
+        if (t.empty())
+            return error_response(err_bad("state", "question " + row.id + "'s prompt could not be tokenised"),
+                                  req.peer);
         if ((int64_t)t.size() > cap) {
             ApiError e = err_bad("state", "question " + row.id + "'s prompt is " + std::to_string(t.size()) +
                                  " tokens; at most " + std::to_string(cap) + " are read, and nothing is cut");
@@ -2395,11 +2493,11 @@ HttpResponse Server::handle_mica(const HttpRequest& req) {
     }
     int32_t trunk = 0;
     int64_t input_tokens = 0;
-    if (prompts.size() > 1) {
+    if (prompts.size() > 1 && !prompts[0].empty()) {
         size_t common = prompts[0].size() - 1;
         for (const auto& p : prompts) {
             size_t k = 0;
-            while (k < common && k < p.size() - 1 && p[k] == prompts[0][k]) ++k;
+            while (k < common && p.size() > 1 && k < p.size() - 1 && p[k] == prompts[0][k]) ++k;
             common = k;
         }
         trunk = (int32_t)common;
@@ -2410,8 +2508,14 @@ HttpResponse Server::handle_mica(const HttpRequest& req) {
     if (auto no = score_prompts(req, " (mica)", prompts, candidates, names, trunk, nullptr, input_tokens,
                                 &logits))
         return std::move(*no);
+    if (logits.size() != r.rows.size())
+        return error_response(err_internal("scorer returned a mismatched number of question rows"),
+                              req.peer);
     std::vector<std::vector<double>> dist;
     for (size_t i = 0; i < r.rows.size(); ++i) {
+        if (logits[i].size() != candidates[i].size() || logits[i].size() < 2)
+            return error_response(err_internal("question " + r.rows[i].id + " returned a malformed logit count"),
+                                  req.peer);
         for (float l : logits[i])
             if (!std::isfinite(l))
                 return error_response(err_internal("question " + r.rows[i].id + " scored a non-finite logit"),
@@ -2420,6 +2524,66 @@ HttpResponse Server::handle_mica(const HttpRequest& req) {
     }
     json answers;
     if (mica_answers(r, dist, &answers, &err) < 0) return error_response(err, req.peer);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", input_tokens }, { "output_tokens", 0 } } } }));
+}
+
+/* hs-decide-1-flash (adapters/hsdecide.h): d1's readout over the release's one prompt, each
+ * question read at its colon. Question i's prompt is the request's ids up to its colon;
+ * everything before the answer lines is the trunk the prefix cache carries. */
+HttpResponse Server::handle_hsdecide(const HttpRequest& req) {
+    if (!deps_.tok)
+        return error_response(err_not_implemented("hs-decide-1-flash requires a tokenizer"),
+                              req.peer);
+    std::call_once(hsdecide_once_, [this] {
+        hsdecide_codes_rc_ = hsdecide_codes(*deps_.tok, &hsdecide_codes_);
+    });
+    if (hsdecide_codes_rc_ != RAD_OK)
+        return error_response(err_not_implemented("this container's tokenizer has fewer than 255 "
+                                                  "single-token answer codes; hs-decide-1-flash "
+                                                  "needs its own tokenizer"),
+                              req.peer);
+    /* One position stays free for the token a request samples and discards. */
+    const int64_t cap = lim_.max_ctx > 0 ? std::min<int64_t>(opt_.hsdecide_max_request_tokens,
+                                                             lim_.max_ctx - 1)
+                                         : opt_.hsdecide_max_request_tokens;
+    HsDecideRequest r;
+    ApiError err;
+    if (parse_hsdecide_request(req.body, *deps_.tok, lim_, opt_.model_id, hsdecide_codes_, cap,
+                               &r, &err) < 0)
+        return error_response(err, req.peer);
+    const size_t n = r.questions.size();
+    /* More questions than admission places would be a plain 400, which a System One client does
+     * not answer by sending less; this one it does. */
+    if ((int64_t)n > queue_depth_)
+        return error_response(hsdecide_overflow(std::to_string(n) + " questions; this server admits " +
+                                                std::to_string(queue_depth_) + " at once"),
+                              req.peer);
+    std::vector<std::vector<int32_t>> prompts, candidates;
+    std::vector<std::string> names;
+    for (const HsDecideQuestion& q : r.questions) {
+        prompts.emplace_back(r.ids.begin(), r.ids.begin() + q.slot + 1);
+        candidates.push_back(q.candidates);
+        names.push_back(q.name);
+    }
+    const int64_t input_tokens = (int64_t)r.ids.size();
+    std::vector<std::vector<float>> logits;
+    if (auto no = score_prompts(req, " (hsdecide)", prompts, candidates, names,
+                                n > 1 ? r.trunk : 0, nullptr, input_tokens, &logits))
+        return std::move(*no);
+    if (logits.size() != n)
+        return error_response(err_internal("scorer returned a mismatched number of question rows"),
+                              req.peer);
+    json answers = json::object();
+    for (size_t i = 0; i < n; ++i) {
+        const std::vector<double> row(logits[i].begin(), logits[i].end());
+        json a;
+        if (hsdecide_answer(r.questions[i], row, &a, &err) < 0) return error_response(err, req.peer);
+        answers[r.questions[i].name] = std::move(a);
+    }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(json{
         { "model", opt_.model_id },
@@ -2535,6 +2699,65 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
                                                         { "usage", laya_usage(r) } }));
 }
 
+/* The readout models (readout.h): one engine request a question, each its own prompt with the
+ * state in it, submitted together. The readout plugins (arch/readout_bf16, readout_w8a8) declare a
+ * pooled output, so each request runs whole on the embedding path and comes back as its pooled
+ * row, the 255 readout values of its last token. */
+HttpResponse Server::handle_readout(const HttpRequest& req) {
+    if (!opt_.readout.ok() || !deps_.embed || deps_.embed->dim() < 255)
+        return error_response(err_internal("this container declares the readout but carries no "
+                                           "complete decision.readout.* settings or no readout "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "readout --set decision.type=readout"), req.peer);
+    ReadoutRequest r;
+    ApiError err;
+    if (parse_readout_request(req.body, odeps_, lim_, opt_.model_id, opt_.readout,
+                              deps_.embed->max_input(), &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
+     * over the ids' little-endian int32 bytes. */
+    if (log_level() >= Log::Debug)
+        for (const ReadoutQuestion& q : r.questions) {
+            const uint64_t h = fnv1a64(q.tokens.data(), q.tokens.size() * sizeof(int32_t));
+            RAD_DEBUG("systemone (readout) question %s: %zu prompt tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.tokens.size(), (unsigned long long)h);
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        rqs[(size_t)i].prompt = r.questions[(size_t)i].tokens;
+        rqs[(size_t)i].media = r.questions[(size_t)i].media;
+        rqs[(size_t)i].embed = true;
+        names[(size_t)i] = r.questions[(size_t)i].name;
+    }
+    std::vector<std::vector<float>> embs((size_t)n);
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/false,
+                                       [&](const std::vector<Generation>& gens) {
+                                           for (int i = 0; i < n; ++i)
+                                               embs[(size_t)i] = gens[(size_t)i].sink->embedding();
+                                       }))
+        return std::move(*no);
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        const ReadoutQuestion& q = r.questions[(size_t)i];
+        json a;
+        if (readout_answer(q, embs[(size_t)i], opt_.readout, &a, &err) < 0)
+            return error_response(err, req.peer);
+        answers[q.name] = std::move(a);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
+}
+
 HttpResponse Server::handle_models(const HttpRequest& req) {
     const std::string id = req.param("id");
     /* Runtime LoRA: each loaded adapter is a model of its own, whose parent is the served one. */
@@ -2624,16 +2847,15 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
 
 /* A generator's adapter files: what `loras` and <lora:...> tags may name. */
 HttpResponse Server::handle_loras(const HttpRequest& req) {
-    if (!opt_.gen_lora_names) {
+    if (!opt_.gen_loras) {
         return error_response(
             err_not_found("", "this server takes no adapters in image or video requests (--lora, "
                               "--lora-dir)"),
             req.peer);
     }
-    json data = json::array();
-    for (const std::string& n : opt_.gen_lora_names()) data.push_back({ { "id", n }, { "object", "lora" } });
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(json{ { "object", "list" }, { "data", std::move(data) } }));
+    return HttpResponse::json_body(
+        200, json_dump(json{ { "object", "list" }, { "data", lora::listing(opt_.gen_loras()) } }));
 }
 
 /* Runtime LoRA admin, vLLM's routes and bodies: {"lora_name", "lora_path"} to load, {"lora_name"}

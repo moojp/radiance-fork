@@ -1,5 +1,3 @@
-/* Ported from libhalo (the router_gemm_topk_scatter unit), verbatim but for the halo -> r3dh rename and the
- * split law (see the block after the argument checks): libr3d builds and loads on its own. */
 enum { kFlatTileTarget = 128 };
 
 static inline int pick_sk(long long n_tiles, long long K, long long unit, int wv, int bound) {
@@ -16,8 +14,6 @@ static inline int pick_sk(long long n_tiles, long long K, long long unit, int wv
     }
     return best;
 }
-/* Derived from libr4d/r4d_moe.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // r3dh_router_gemm_scatter.hip -- the router's GEMM, its exact top_k and the slot sort in ONE
 // launch, plus, where the layer has a shared expert, that expert's one-column gate.
 //
@@ -585,7 +581,9 @@ extern "C" int r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
     g.m16 = m16 ? 1u : 0u;           g.mt = mt;
     g.cpb = (uint32_t)cpb;
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
-    const bool chain = false;   /* no spin-wait on this row */
+    /* The row requests chaining; the engine resolves it with `chain` (chain_pays). M <= 64 is the
+     * row's own bound. */
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
 
 /* The chained form (r3dh_chain.h) where the row resolved with `chain`. */
 #define R3DH_RG_L(OWN, NWV)                                                                     \

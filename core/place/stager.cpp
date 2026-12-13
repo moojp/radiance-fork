@@ -132,6 +132,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     first_op_ = true;
     next_ = 0;
     first_li_ = -1;
+    last_li_ = -1;
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -296,6 +297,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     if ((size_t)h >= first_of_.size()) return RAD_OK;
     const int32_t li = first_of_[(size_t)h];
     if (li < 0) return RAD_OK;
+    /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
+     * layers retired in between are published at their pool slots, but an op table takes that
+     * only at a resync, and without one the second run would read ring places a later copy may
+     * lap. */
+    if (li < last_li_) *resync = true;
+    last_li_ = li;
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
@@ -551,8 +558,12 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
                                             ecnt, n_expert, protect, 3);
+    if (rc < 0) {
+        rd_[b].skipped.swap(again_);
+        again_.clear();
+        return rc;
+    }
     again_.clear();
-    RAD_TRY(rc);
     if (rd_[b].copied) pending_[b] = true;
     return wait(b, s);
 }

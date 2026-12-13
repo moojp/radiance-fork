@@ -54,10 +54,13 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
     for (const Miss& m : misses) {
         if (m.domain == RAD_DOMAIN_HOST) continue;
         const bool host_kernel = no_host.count(std::make_pair(m.index, m.span)) == 0;
-        /* An instance with no weight has nothing the planner places, so nothing moves it. */
-        const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
-                                ops[(size_t)m.index].weights.empty();
-        if (host_kernel && (host_backend || !weightless)) continue;
+        /* An instance with no weight has nothing the planner places, so nothing moves it; one
+         * whose buffers live in the card's arena stays on the card whatever its weights' site,
+         * since a host kernel cannot read them (the planner's resolve_sites, Ctx::bind_ops). */
+        const OpInfo* o = m.index > 0 && (size_t)m.index < ops.size() ? &ops[(size_t)m.index]
+                                                                       : nullptr;
+        const bool movable = !o || (!o->weights.empty() && !o->device_bufs);
+        if (host_kernel && (host_backend || movable)) continue;
         out.push_back(&m);
     }
     return out;
@@ -88,7 +91,7 @@ static int64_t decl_numel(uint32_t rank, const int64_t* shape) {
     int64_t n = 1;
     for (uint32_t i = 0; i < rank; ++i) {
         if (shape[i] <= 0) return 0;
-        n *= shape[i];
+        if (__builtin_mul_overflow(n, shape[i], &n)) return 0;
     }
     return n;
 }
@@ -143,8 +146,11 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
 
     int64_t numel = decl_numel(d->rank, d->shape);
     if (numel == 0)
-        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero or negative extent",
+        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero, negative, or overflowing extent",
                    n.c_str(), d->rank);
+    if (d->n_row_parts < 0 || d->n_row_parts > RAD_MAX_ROW_PARTS)
+        return err(RAD_E_INVAL, "weight '%s': n_row_parts %d outside [0, %d]",
+                   n.c_str(), d->n_row_parts, RAD_MAX_ROW_PARTS);
 
     WeightInfo w;
     w.name = n;
@@ -300,7 +306,7 @@ rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWei
             return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
                        n.c_str(), k, bw.name.c_str());
     int64_t numel = decl_numel(d->rank, d->shape);
-    if (numel == 0 || row_off < 0 || row_off + d->shape[0] > bw.decl.shape[0])
+    if (numel == 0 || row_off < 0 || row_off > bw.decl.shape[0] - d->shape[0])
         return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
                    n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
                    (long long)bw.decl.shape[0]);
@@ -847,6 +853,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     }
 
     const size_t misses_before = prog_.misses.size();
+    const size_t tune_before   = prog_.tune_requests.size();
     const int64_t scratch_before = prog_.scratch_bytes;
     if (ref_) {
         const size_t at = prog_.ops.size();
@@ -903,17 +910,23 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
     if (optional && resolved && !ref_ && !reg_.no_device_code()) {
+        /* On a device backend, an optional fusion probe (RAD_OP_OPT) must resolve to a real
+         * device kernel on every band; falling back to a host-only kernel would pull its shared
+         * weights onto the host/mapped tier (breaking widened/relaid weights and device ops). */
         for (const Band& b : oi.bands) {
             const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
                                   !b.dom[RAD_DOMAIN_DEVICE].row->reference;
-            if (dev_real) continue;
-            const bool host_real = b.dom[RAD_DOMAIN_HOST] && b.dom[RAD_DOMAIN_HOST].row &&
-                                   !b.dom[RAD_DOMAIN_HOST].row->reference;
-            if (!host_real || oi.weights.empty()) { resolved = false; break; }
+            if (!dev_real) { resolved = false; break; }
         }
     }
     if (optional && !resolved) {
         prog_.misses.resize(misses_before);
+        for (size_t k = tune_before; k < prog_.tune_requests.size(); ++k) {
+            const Program::TuneRequest& tr = prog_.tune_requests[k];
+            tune_index_.erase(tr.kernel + std::string("\x1f") + tr.plugin + std::string("\x1f") +
+                              tr.geom_key);
+        }
+        prog_.tune_requests.resize(tune_before);
         prog_.scratch_bytes = scratch_before;
         for (Band& b : oi.bands)
             for (int d = 0; d < RAD_N_DOMAINS; ++d) b.dom[d] = Resolved{};
@@ -1046,7 +1059,8 @@ int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int6
     if (h == 0 || h >= prog_.weights.size() || !lo || !hi || !total) return RAD_E_INVAL;
     WeightInfo& w = prog_.weights[h];
     const RadWeightDecl& d = w.decl;
-    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || n != d.n_row_parts) {
+    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || d.n_row_parts > RAD_MAX_ROW_PARTS ||
+        n != d.n_row_parts) {
         err(RAD_E_INVAL, "weight '%s': per-part spans need a row-sharded weight of %d stacked "
                          "parts, and %d span(s) were given", w.name.c_str(), d.n_row_parts, n);
         return RAD_E_INVAL;
@@ -1367,7 +1381,8 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
 }
 
 namespace {
-enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5 };
+enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
+       kProgFilter = 6, kProgRestoration = 7 };
 bool has_once(const char* t, const char* k) {
     const char* a = t ? std::strstr(t, k) : nullptr;
     return a && !std::strstr(a + 1, k);
@@ -1376,7 +1391,7 @@ bool has_once(const char* t, const char* k) {
 
 int Builder::check_program_kind(const char* fn, const char* nm, int self, bool dup_ok) {
     struct Slot { bool on; const char* label; const char* name; };
-    const Slot slots[6] = {
+    const Slot slots[] = {
         { prog_.logits_buf != RAD_NULL_HANDLE, "logits",
           prog_.logits_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.logits_buf].name.c_str() : "" },
         { prog_.pooled_buf != RAD_NULL_HANDLE, "a pooled output",
@@ -1385,16 +1400,19 @@ int Builder::check_program_kind(const char* fn, const char* nm, int self, bool d
         { prog_.is_audio_generator(),   "an audio generator", prog_.agen_str.name.c_str() },
         { prog_.is_video_generator(),   "a video generator",  prog_.vgen_str.name.c_str() },
         { prog_.is_shape_generator(),   "a shape generator",  prog_.sgen_name.c_str() },
+        { prog_.is_image_filter(),      "an image filter",    prog_.filt_name.c_str() },
+        { prog_.is_restoration(),       "restoration",        "restoration" },
     };
     if (!dup_ok && slots[self].on) {
         err(RAD_E_STATE, "%s: '%s' was already declared; '%s' is a second one",
             fn, slots[self].name, nm);
         return RAD_E_STATE;
     }
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < (int)std::size(slots); ++i) {
         if (i == self || !slots[i].on) continue;
         err(RAD_E_STATE, "%s '%s': this program already declared %s ('%s'); a program generates "
-                         "text, embeds, makes images, audio, video or shapes -- one of the six",
+                         "text, embeds, makes images, audio, video or shapes, filters pictures or "
+                         "restores them -- one of the eight",
             fn, nm, slots[i].label, slots[i].name);
         return RAD_E_STATE;
     }
@@ -1553,6 +1571,31 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
     return RAD_OK;
 }
 
+int Builder::declare_restoration(const RadRestorationDecl* d) {
+    if (finished_) return err(RAD_E_STATE, "declare_restoration after declare finished");
+    const int rc = check_program_kind("declare_restoration", "restoration", kProgRestoration);
+    if (rc != RAD_OK) return rc;
+    if (!d || d->tile_side <= 0 || d->tile_side > 4096 || d->tile_side % 4 ||
+        d->latent_scale <= 0 || d->tile_side % d->latent_scale ||
+        !d->output || d->output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "invalid restoration tile geometry or output handle");
+    const RadBufDecl& px = prog_.buffers[d->output].decl;
+    if (px.dtype != RAD_BF16 || px.domain != RAD_DOMAIN_DEVICE || px.rank != 2 ||
+        px.shape[0] != int64_t(d->tile_side) * d->tile_side || px.shape[1] != 3)
+        return err(RAD_E_INVAL, "restoration output must be a device BF16 RGB tile");
+    if (d->clip_frames < 0 || (d->clip_frames == 0) != (d->clip_output == RAD_NULL_HANDLE) ||
+        d->clip_output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "a restoration clip needs both clip_frames and clip_output");
+    if (d->clip_frames) {
+        const RadBufDecl& clip = prog_.buffers[d->clip_output].decl;
+        if (clip.dtype != RAD_U8 || clip.domain != RAD_DOMAIN_DEVICE || clip.rank != 2 || clip.shape[1] != 3 ||
+            clip.shape[0] < int64_t(d->clip_frames) * d->tile_side * d->tile_side)
+            return err(RAD_E_INVAL, "restoration clip_output must be a device U8 RGB buffer for clip_frames tiles");
+    }
+    prog_.restoration = *d;
+    return RAD_OK;
+}
+
 /* Validates the whole generator at declare rather than at the first request (e.g. an image
  * buffer too small for the largest picture). The strings are copied because the Program outlives
  * the plugin's declare-time storage. */
@@ -1577,7 +1620,9 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
                          "{image}, where the picture's tokens go", nm);
         return RAD_E_INVAL;
     }
-    if (joint && (d->cond_rows <= 0 || !(d->rope_hw_scale > 0) || d->pad_multiple < 0 ||
+    if (joint && (d->cond_rows <= 0 ||
+                  (d->rope_scheme == RAD_GEN_ROPE_GRID && !(d->rope_hw_scale > 0)) ||
+                  d->pad_multiple < 0 ||
                   (d->pad_multiple > 0 && d->pad_token < 0))) {
         err(RAD_E_INVAL, "declare_generator '%s': the joint layout needs cond_rows, a positive "
                          "rope_hw_scale and, with padding, a pad token (cond_rows %lld, scale %g, "
@@ -1656,6 +1701,32 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     }
     if (!check_descending_01("declare_generator", nm, d->sigmas, d->n_sigmas, "fixed sigma"))
         return RAD_E_INVAL;
+    /* ABI 50: the logit-normal schedule replaces a flow-matching linspace (no table, no fixed
+     * sigmas); Qwen-VL positions place pictures after the text only, never grounded in the
+     * prompt; a reference token's own scale is a whole number of image tokens. */
+    if (d->ln_std < 0 ||
+        (d->ln_std > 0 && (d->train_steps > 0 || d->n_sigmas > 0 || d->sigma_grid > 0 ||
+                           d->ln_base_px <= 0 || !(d->ln_logsnr_min < d->ln_logsnr_max) ||
+                           !std::isfinite(d->ln_mu) || !std::isfinite(d->ln_std) ||
+                           !std::isfinite(d->ln_alpha)))) {
+        err(RAD_E_INVAL, "declare_generator '%s': the logit-normal schedule (std %g, mean %g + "
+                         "%g ln(px / %lld), log-SNR %g..%g) needs a positive base area, a "
+                         "log-SNR range, and no fixed, grid or discrete schedule beside it", nm,
+            d->ln_std, d->ln_mu, d->ln_alpha, (long long)d->ln_base_px, d->ln_logsnr_min,
+            d->ln_logsnr_max);
+        return RAD_E_INVAL;
+    }
+    if ((d->rope_scheme != RAD_GEN_ROPE_GRID && d->rope_scheme != RAD_GEN_ROPE_QWEN) ||
+        (d->rope_scheme == RAD_GEN_ROPE_QWEN &&
+         (!joint || (d->tmpl_image && d->tmpl_image[0]))) ||
+        d->rope_img_offset < 0 || d->ref_latent_scale < 0 ||
+        (d->ref_latent_scale > 0 && d->ref_latent_scale % d->latent_scale != 0)) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope scheme %d (image offset %d) and reference "
+                         "tokens of %lld px: Qwen-VL positions need the joint layout with the "
+                         "pictures outside the prompt, and a reference token whole image tokens",
+            nm, (int)d->rope_scheme, (int)d->rope_img_offset, (long long)d->ref_latent_scale);
+        return RAD_E_INVAL;
+    }
     const int64_t px = d->max_tokens * d->latent_scale * d->latent_scale;
     if (!check_buf("declare_generator", nm, d->image_out, "image_out", RAD_U8,
                    px * d->pixel_channels))
@@ -1711,36 +1782,75 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     /* References: a template with both of its slots, an item with one transcript before its one
      * clip, and the clips' geometry. Two branches may repeat the same reference prompt at
      * guidance 1; reference CFG would need a separate unconditional frame map and is refused. */
+    if (d->split_words < 0 || d->split_words > 4096) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': split_words %d: 0 (the input whole) or the "
+                         "most words a piece, at most 4096", nm, (int)d->split_words);
+        return RAD_E_INVAL;
+    }
     if (d->tmpl_ref) {
         const char* au = d->ref_item ? std::strstr(d->ref_item, "{audio}") : nullptr;
         const char* tx = d->ref_item ? std::strstr(d->ref_item, "{text}") : nullptr;
-        if (!has_once(d->tmpl_ref, "{references}") || !has_once(d->tmpl_ref, "{input}") ||
-            std::strstr(d->tmpl_ref, "{instructions}") || !has_once(d->ref_item, "{audio}") ||
-            !has_once(d->ref_item, "{text}") || !au || !tx || tx > au) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {references} and "
-                             "{input} once each, and ref_item {text} before its one {audio}", nm);
+        /* Or the transcripts and the clips apart: {ref_text} then {ref_audio}, no item. */
+        const char* rt = std::strstr(d->tmpl_ref, "{ref_text}");
+        const char* ra = std::strstr(d->tmpl_ref, "{ref_audio}");
+        const bool item = has_once(d->tmpl_ref, "{references}") && !rt && !ra &&
+                          has_once(d->ref_item, "{audio}") && has_once(d->ref_item, "{text}") &&
+                          au && tx && tx < au;
+        const bool apart = !std::strstr(d->tmpl_ref, "{references}") && !d->ref_item &&
+                           has_once(d->tmpl_ref, "{ref_text}") &&
+                           has_once(d->tmpl_ref, "{ref_audio}") && rt < ra;
+        if ((!item && !apart) || !has_once(d->tmpl_ref, "{input}") ||
+            std::strstr(d->tmpl_ref, "{instructions}")) {
+            err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {input} once and "
+                             "either {references} once with ref_item's {text} before its one "
+                             "{audio}, or {ref_text} before {ref_audio}, once each, with no "
+                             "ref_item", nm);
             return RAD_E_INVAL;
         }
         if (!d->prompt_whole || d->ref_rate <= 0 || d->ref_hop <= 0 ||
             d->ref_max <= 0 || d->ref_max_samples < d->ref_hop ||
+            (d->ref_pad_left != 0 && d->ref_pad_left != 1) ||
             (d->branches != 1 && (!d->neg_tmpl || d->default_cfg != 1.0 ||
                                   std::strstr(d->neg_tmpl, "{references}")))) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': references need whole prompts and "
                              "guidance 1 (two branches need a plain negative template); clips at "
                              "a rate (%lld Hz) in frames of "
-                             "%lld samples, at most %d of them and %lld samples a request", nm,
+                             "%lld samples, at most %d of them and %lld samples a request, "
+                             "ref_pad_left 0 or 1", nm,
                 (long long)d->ref_rate, (long long)d->ref_hop, (int)d->ref_max,
                 (long long)d->ref_max_samples);
             return RAD_E_INVAL;
         }
     }
     if (d->tmpl_ref_instruct || d->neg_tmpl_ref) {
-        if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref || d->branches == 1 ||
-            !has_once(d->tmpl_ref_instruct, "{references}") ||
-            !has_once(d->tmpl_ref_instruct, "{input}") ||
-            !has_once(d->tmpl_ref_instruct, "{instructions}") ||
-            !has_once(d->neg_tmpl_ref, "{references}") || !has_once(d->neg_tmpl_ref, "{input}") ||
-            std::strstr(d->neg_tmpl_ref, "{instructions}")) {
+        const auto slots_match = [&](const char* tmpl) {
+            if (!tmpl) return false;
+            if (d->ref_item)
+                return has_once(tmpl, "{references}") && !std::strstr(tmpl, "{ref_text}") &&
+                       !std::strstr(tmpl, "{ref_audio}");
+            const char* rt = std::strstr(tmpl, "{ref_text}");
+            const char* ra = std::strstr(tmpl, "{ref_audio}");
+            return !std::strstr(tmpl, "{references}") && has_once(tmpl, "{ref_text}") &&
+                   has_once(tmpl, "{ref_audio}") && rt < ra;
+        };
+        if (d->branches == 1) {
+            if (!d->tmpl_ref || !d->tmpl_ref_instruct || d->neg_tmpl_ref ||
+                !slots_match(d->tmpl_ref_instruct) ||
+                !has_once(d->tmpl_ref_instruct, "{input}") ||
+                !has_once(d->tmpl_ref_instruct, "{instructions}")) {
+                err(RAD_E_INVAL, "declare_audio_generator '%s': one-branch reference direction "
+                                 "needs tmpl_ref and tmpl_ref_instruct with matching reference "
+                                 "slots, {input} and {instructions} once each, and no neg_tmpl_ref",
+                    nm);
+                return RAD_E_INVAL;
+            }
+        } else if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref ||
+                   !has_once(d->tmpl_ref_instruct, "{references}") ||
+                   !has_once(d->tmpl_ref_instruct, "{input}") ||
+                   !has_once(d->tmpl_ref_instruct, "{instructions}") ||
+                   !has_once(d->neg_tmpl_ref, "{references}") ||
+                   !has_once(d->neg_tmpl_ref, "{input}") ||
+                   std::strstr(d->neg_tmpl_ref, "{instructions}")) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': reference direction needs paired "
                              "conditional/reference-only templates with one references/input "
                              "slot each and instructions only in the conditional template", nm);
@@ -1752,11 +1862,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
                          "or 2 (0 means 2)", nm, (int)d->branches);
         return RAD_E_INVAL;
     }
-    /* One branch has no unconditional prompt to render and no guidance to apply. */
-    if (d->branches == 1 && (d->neg_tmpl || d->default_cfg != 1.0)) {
+    /* One branch has no unconditional prompt to render. Its guidance, if any (default_cfg > 1),
+     * is the plugin's own, applied inside the FRAME pass from RadAudioGenBatch::cfg. */
+    if (d->branches == 1 && (d->neg_tmpl || !(d->default_cfg >= 1.0))) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a model of one branch has no "
-                         "unconditional template and no guidance (default_cfg %g)", nm,
-            d->default_cfg);
+                         "unconditional template, and its guidance is at least 1 (default_cfg %g)",
+            nm, d->default_cfg);
         return RAD_E_INVAL;
     }
     if (d->neg_tmpl && !d->prompt_whole) {
@@ -1775,11 +1886,18 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         return RAD_E_INVAL;
     }
     const bool chunked = d->voc_chunk > 0;
-    if (chunked && (d->voc_context < 0 || d->lat_num != 1 || d->lat_den != 1)) {
+    if (chunked && (d->voc_context < 0 || d->voc_lookahead < 0 || d->lat_num != 1 ||
+                    d->lat_den != 1)) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': a vocoder that plays frames as they are "
-                         "made reads a frame as one latent (lat_num = lat_den = 1) and a context "
-                         "of >= 0 frames; got %lld/%lld and %lld", nm, (long long)d->lat_num,
-            (long long)d->lat_den, (long long)d->voc_context);
+                         "made reads a frame as one latent (lat_num = lat_den = 1), a context "
+                         "and a lookahead of >= 0 frames; got %lld/%lld, %lld and %lld", nm,
+            (long long)d->lat_num, (long long)d->lat_den, (long long)d->voc_context,
+            (long long)d->voc_lookahead);
+        return RAD_E_INVAL;
+    }
+    if (!chunked && d->voc_lookahead != 0) {
+        err(RAD_E_INVAL, "declare_audio_generator '%s': voc_lookahead %lld is a chunked "
+                         "vocoder's (voc_chunk > 0)", nm, (long long)d->voc_lookahead);
         return RAD_E_INVAL;
     }
     if (d->max_frames <= 0 || d->frame_rate_num <= 0 || d->frame_rate_den <= 0 ||
@@ -1842,6 +1960,7 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     if (!d->tmpl_ref) {
         prog_.audio_gen.ref_rate = prog_.audio_gen.ref_hop = prog_.audio_gen.ref_max_samples = 0;
         prog_.audio_gen.ref_max = 0;
+        prog_.audio_gen.ref_pad_left = 0;
     }
     return RAD_OK;
 }
@@ -2139,6 +2258,87 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
     /* As for the other generators: the Program is moved after declare; the name lives in
      * sgen_name. */
     prog_.shape_gen.name = nullptr;
+    return RAD_OK;
+}
+
+/* The image filter (rad_declare_image_filter): checked here rather than at the first request. */
+int Builder::declare_image_filter(const RadImageFilterDecl* d) {
+    if (finished_) {
+        err(RAD_E_STATE, "declare_image_filter after declare finished");
+        return RAD_E_STATE;
+    }
+    if (!d) { err(RAD_E_INVAL, "declare_image_filter: null declaration"); return RAD_E_INVAL; }
+    const char* nm = d->name && *d->name ? d->name : "(unnamed)";
+    const int krc = check_program_kind("declare_image_filter", nm, kProgFilter);
+    if (krc < 0) return krc;
+    if (d->scale != 1 && d->scale != 2 && d->scale != 4 && d->scale != 8) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scale %d; 1, 2, 4 or 8", nm, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    const uint32_t scales = d->scales ? d->scales : (1u << d->scale);
+    if ((scales & ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 8))) || !(scales & (1u << d->scale))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scales 0x%x; bits 1, 2, 4 and 8 only, and the "
+                         "default scale %d among them", nm, (unsigned)d->scales, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    int32_t smax = 1;
+    for (int32_t sc : { 1, 2, 4, 8 }) if (scales & (1u << sc)) smax = sc;
+    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': input %d is not a RAD_FILTER_INPUT_*", nm,
+            (int)d->input);
+        return RAD_E_INVAL;
+    }
+    if (d->blend != RAD_FILTER_BLEND_CROP && d->blend != RAD_FILTER_BLEND_HANN) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': blend %d is not a RAD_FILTER_BLEND_*", nm,
+            (int)d->blend);
+        return RAD_E_INVAL;
+    }
+    if (d->tile < 8 || d->tile > 4096 || d->halo < 0 ||
+        (d->blend == RAD_FILTER_BLEND_HANN && (d->overlap < 0 || d->overlap > 90))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a tile of %d pixels, halo %d, overlap %d%%; "
+                         "the tile 8..4096, the overlap 0..90", nm, (int)d->tile, (int)d->halo,
+            (int)d->overlap);
+        return RAD_E_INVAL;
+    }
+    for (int32_t sc : { 1, 2, 4, 8 }) {
+        if (!(scales & (1u << sc))) continue;
+        /* The input tile at this scale, in input pixels. */
+        const int32_t in_t = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile / sc : d->tile;
+        if ((d->input == RAD_FILTER_INPUT_PRESCALED && (d->tile % sc || in_t < 8)) ||
+            (d->blend == RAD_FILTER_BLEND_CROP && in_t <= 2 * d->halo)) {
+            err(RAD_E_INVAL, "declare_image_filter '%s': at scale %d an input tile of %d pixels "
+                             "with a halo of %d (a prescaled tile must divide by every scale into "
+                             "at least 8 pixels; a cropped one exceed twice its halo)", nm, (int)sc,
+                (int)in_t, (int)d->halo);
+            return RAD_E_INVAL;
+        }
+    }
+    if (d->levels < 0 || d->levels > 64 ||
+        (d->levels > 0 && (d->default_level < 0 || d->default_level >= d->levels)) ||
+        (d->levels == 0 && d->default_level != 0)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': %d levels with default %d; 0..64 levels, the "
+                         "default one of them", nm, (int)d->levels, (int)d->default_level);
+        return RAD_E_INVAL;
+    }
+    if (d->max_pixels < 0) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': max_pixels %lld is negative", nm,
+            (long long)d->max_pixels);
+        return RAD_E_INVAL;
+    }
+    const int64_t px = (int64_t)d->tile * d->tile;
+    if (prog_.ctx.max_tok < px) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a pass carries %lld rows and a tile is %lld "
+                         "pixels", nm, (long long)prog_.ctx.max_tok, (long long)px);
+        return RAD_E_INVAL;
+    }
+    const int64_t os = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile : (int64_t)d->tile * smax;
+    const int64_t out_n = os * os * 3;
+    if (!check_buf("declare_image_filter", nm, d->image_out, "image_out", RAD_F32, out_n))
+        return RAD_E_INVAL;
+    prog_.filt_name = nm;
+    prog_.filter = *d;
+    prog_.filter.name = nullptr;   /* the name lives in filt_name, as for the generators */
+    prog_.filter.scales = scales;  /* 0 read as `scale` alone, made explicit */
     return RAD_OK;
 }
 
@@ -2610,9 +2810,8 @@ void Builder::finish_layouts() {
                     if (L.bytes > 0) {
                         w.stored_bytes = L.bytes;
                     } else {
-                        int64_t nel = 1;
-                        for (uint32_t k = 0; k < L.rank && k < RAD_MAX_RANK; ++k) nel *= L.shape[k];
-                        const int64_t bs = rad_dtype_bytes(w.stored_dtype, nel);
+                        const int64_t nel = decl_numel(L.rank, L.shape);
+                        const int64_t bs = nel > 0 ? rad_dtype_bytes(w.stored_dtype, nel) : 0;
                         if (bs <= 0) {
                             err(RAD_E_SHAPE, "%s: kernel %s stores '%s' as dtype %u and gave no "
                                              "byte count, which the core cannot size",
@@ -2680,8 +2879,14 @@ void Builder::finish_layouts() {
                 w.name.c_str(), base.name.c_str());
             continue;
         }
-        w.alias_byte_off = w.alias_row_off * (base.stored_bytes / b0);
-        if (w.alias_byte_off + w.stored_bytes > base.stored_bytes) {
+        const int64_t row_bytes = base.stored_bytes / b0;
+        if (w.alias_row_off < 0 || w.alias_row_off > b0) {
+            err(RAD_E_SHAPE, "weight '%s' alias row offset %lld exceeds base '%s' (%lld rows)",
+                w.name.c_str(), (long long)w.alias_row_off, base.name.c_str(), (long long)b0);
+            continue;
+        }
+        w.alias_byte_off = w.alias_row_off * row_bytes;
+        if (w.stored_bytes < 0 || w.stored_bytes > base.stored_bytes - w.alias_byte_off) {
             err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
                 w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
                 base.name.c_str(), (long long)base.stored_bytes);
@@ -3130,6 +3335,11 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     return B(b)->declare_generator(d);
 }
 
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_restoration(d);
+}
+
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_audio_generator(d);
@@ -3143,6 +3353,11 @@ int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_shape_generator(d);
+}
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_image_filter(d);
 }
 
 void rad_note(RadBuilder* b, const char* f, ...) {

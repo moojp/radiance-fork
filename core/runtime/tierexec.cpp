@@ -332,12 +332,10 @@ int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int
 
 /* FNV-1a, continued from `h` so one sum can run over the two windows of a slot. */
 static uint64_t tier_fnv_from(uint64_t h, const void* p, int64_t n) {
-    const unsigned char* b = (const unsigned char*)p;
-    for (int64_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
+    return fnv1a64(p, (size_t)n, h);
 }
 static uint64_t tier_fnv(const void* p, int64_t n) {
-    return tier_fnv_from(1469598103934665603ull, p, n);
+    return fnv1a64(p, (size_t)n);
 }
 
 /* One sum over the entry as the slot holds it: the replicated window, then this rank's own. */
@@ -395,8 +393,7 @@ bool TierExec::verify_replicated(const TierJob& j, int rank, uint64_t follower_s
          if (_s != RAD_OK) { warn_once(what, _s); return _s; } } while (0)
 
 void TierExec::warn_once(const char* what, int st) {
-    if (warned_) return;
-    warned_ = true;
+    if (warned_.exchange(true, std::memory_order_relaxed)) return;
     RAD_WARN("kv tiers: %s failed with %s. The entry stays where it was; this is said once, and "
              "the running failure count is in /sessions.", what, rad_strerror(st));
 }
@@ -409,8 +406,7 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
         if (b < 0 || gi_[k].zero) continue;
         const int64_t live = kv_->live_blocks(gi_[k].g);
         if (b < live) continue;
-        if (warned_unbacked_) return false;
-        warned_unbacked_ = true;
+        if (warned_unbacked_.exchange(true, std::memory_order_relaxed)) return false;
         RAD_ERR("kv tier %s: block %d of group %d is at or past this rank's live mark of %lld, so "
                 "it is lent to the expert slab and holds weights. The transfer is refused; the "
                 "entry stays where it is.", what, (int)b, (int)gi_[k].g, (long long)live);
@@ -639,7 +635,12 @@ int TierExec::wait_copy() {
     if (!copy_out_) return 1;
     (void)rad_dev_set(device_);
     const int st = rad_event_sync(ev_copy_);
-    if (st != RAD_OK) warn_once("waiting for the copy to host memory", st);
+    if (st != RAD_OK) {
+        warn_once("waiting for the copy to host memory", st);
+        copy_out_ = false;
+        verify_pending_.clear();
+        return st;
+    }
     return copy_state();
 }
 
@@ -740,6 +741,21 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     if (!from && !p2p_in && arena)
         for (size_t i = 0; i < m; ++i)
             verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
+
+    /* Order restores on `stream_` after prior work on `compute` (e.g. a non-final prefill chunk
+     * whose window/cancelled blocks were just recycled) so scatter writes cannot race in-flight
+     * reads or writes on `compute`. */
+    if (compute && compute != stream_) {
+        if (rad_event_record(ev_compute_, compute) != RAD_OK ||
+            rad_event_wait(stream_, ev_compute_) != RAD_OK) {
+            const int fence = rad_stream_sync(compute);
+            if (fence < 0) {
+                warn_once("ordering the restore after the step", fence);
+                if (leader_ && !reserved) unreserve(jobs);
+                return fence;
+            }
+        }
+    }
 
     /* From here a failure leaves blocks partly overwritten. Mark jobs started first, so report()
      * drops a failed started job instead of trusting its host copy. The compute stream waits on

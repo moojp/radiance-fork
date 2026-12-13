@@ -5,7 +5,7 @@
  * any container regardless of what is installed.
  *
  * `--plugins` instead loads the plugins from $RADIANCE_HOME as the engine does and prints each as
- * it registered, with the file it came from.
+ * it registered, with the file it came from and the options it declares.
  */
 #include "iface.h"
 #include "format/encoding.h"
@@ -42,7 +42,8 @@ void usage() {
         "      --planes GLOB  print the planes of every weight whose name the glob matches, one\n"
         "                     `offset bytes name` a line, and stop\n"
         "      --plugins      print every plugin the $RADIANCE_HOME search path offers, as the\n"
-        "                     engine loads it, and stop\n"
+        "                     engine loads it, with the options radiance.yaml may set on it\n"
+        "                     (plugin-options:) and their defaults, and stop\n"
         "      --home DIRS    the search path for --plugins (default $RADIANCE_HOME)\n"
         "  -h, --help\n");
 }
@@ -242,14 +243,34 @@ void print_directory(const RadFile& f, bool verbose) {
         const RadFile::ExpertGroup* g = f.group_for_layer(layer);
         if (!g) { ++i; continue; }   /* validate() rules this out */
 
+        int64_t experts_bytes = 0;
+        for (int32_t e_id = 0; e_id < g->n_expert; ++e_id)
+            experts_bytes += (int64_t)g->expert_unit[(size_t)e_id];
         std::printf("\n  layer %-14d %3d expert(s) x %d slot(s) %11s   unit: one expert\n",
-                    layer, g->n_expert, g->n_slot,
-                    humanb((int64_t)g->stride * g->n_expert).c_str());
-        /* Experts are addressed as base + id * stride. */
-        std::printf("      addressing  base %llu + id * %llu  (payload %s, %s of it padding)\n",
-                    (unsigned long long)g->base, (unsigned long long)g->stride,
-                    humanb((int64_t)g->unit_bytes).c_str(),
-                    humanb((int64_t)(g->stride - g->unit_bytes)).c_str());
+                    layer, g->n_expert, g->n_slot, humanb(experts_bytes).c_str());
+        if (g->uniform()) {
+            /* A layer whose experts are one size is addressed as base + id * stride. */
+            std::printf("      addressing  base %llu + id * %llu  (payload %s, %s of it padding)\n",
+                        (unsigned long long)g->base, (unsigned long long)g->stride,
+                        humanb((int64_t)g->unit_bytes).c_str(),
+                        humanb((int64_t)(g->stride - g->unit_bytes)).c_str());
+        } else {
+            /* A mixed-rate layer: each expert's size is its own. Report the rates rather than a
+             * line per expert, of which a served model has five hundred. */
+            std::printf("      addressing  mixed sizes, no fixed stride (expert 0 is %s)\n",
+                        humanb((int64_t)g->unit_bytes).c_str());
+            std::map<uint64_t, int64_t> by_size;
+            for (int32_t e_id = 0; e_id < g->n_expert; ++e_id)
+                ++by_size[g->expert_unit[(size_t)e_id]];
+            for (const auto& [bytes, n] : by_size) {
+                std::printf("      %3d expert(s) at %-10s", (int)n, humanb((int64_t)bytes).c_str());
+                if (verbose)
+                    for (int32_t e_id = 0; e_id < g->n_expert; ++e_id)
+                        if (g->expert_unit[(size_t)e_id] == bytes)
+                            std::printf(" %d", e_id);
+                std::printf("%s\n", verbose ? "" : "   (-v names them)");
+            }
+        }
         for (int32_t s = 0; s < g->n_slot; ++s) {
             const RadFileEntry& e = f.expert_entry(*g, 0, s);
             std::printf("      slot %d  +%-10llu %-40s %-30s %-16s %10s\n", s,
@@ -411,6 +432,11 @@ int print_plugins(const std::string& home) {
         }
         std::printf("  %2d %-16s %-8s %s\n     %s\n", p.order, p.name.c_str(), p.version.c_str(),
                     what.c_str(), p.path.c_str());
+        /* What radiance.yaml may set on it: `plugin-options: { <plugin>: { <key>: <value> } }`. */
+        for (const OptionSpec& o : p.options)
+            std::printf("     option %-18s %-6s %-24s default %-8s %s\n", o.key.c_str(),
+                        option_type_name(o.type), option_domain(o).c_str(), o.deflt.c_str(),
+                        o.help.c_str());
     }
     return 0;
 }

@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_prefetch.hip (MIT), itself derived from libr4d/r4d_prefetch.hip. */
 // r3d_prefetch.hip - r3d_rad_prefetch: read a weight's leading bytes into the on-die cache.
 //
 // A decode step at a few rows streams each weight once from memory, and the all-reduce between two
@@ -36,6 +35,13 @@ __global__ __launch_bounds__(256) void prefetch_kernel(const int4* __restrict__ 
 }
 
 }  // namespace
+
+/* The prefetch reads a weight's stored bytes without interpreting them, so it takes whatever
+ * stored form the weight's GEMM gave it: a relaid head, IQR trellis planes, anything. */
+extern "C" int r3d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
+                                  const RadTensor*, int, RadLayout*) {
+    return RAD_LAYOUT_ANY;
+}
 
 extern "C" int r3d_rad_prefetch(const RadArgs* a, RadStream stream) {
     const RadTensor* w = r3d_opt(a, 0);

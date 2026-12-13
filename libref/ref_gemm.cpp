@@ -147,7 +147,9 @@ static QuantFn pick_quant(uint32_t da, uint32_t db) {
 
 /* gemm_nt_bias's epilogue, applied to what the GEMM stored: an activation, then a residual. Each
  * step reads and stores, so each rounds to the output dtype, exactly as the unfused chain of three
- * tensors would. `act`: 0 none, 1 exact (erf) GELU, 2 tanh GELU. */
+ * tensors would. `act`: 0 none, 1 exact (erf) GELU, 2 tanh GELU, 3 leaky ReLU at slope 0.2
+ * (ESRGAN's): v < 0 ? 0.2 v : v, 4 Mish, v tanh(softplus(v)) (softplus v above 20, as torch's), 5
+ * sigmoid, 1 / (1 + exp(-v)) (RealPLKSR's). */
 static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int64_t M, int64_t N) {
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
     const int64_t rs_r = res ? row_stride(res, N) : 0, rs_c = res ? laststride(res) : 0;
@@ -157,6 +159,17 @@ static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int
             const int64_t o = m * ys_r + n * ys_c;
             if (act == 1) stt(Y, o, act_gelu(ldt(Y, o)));
             else if (act == 2) stt(Y, o, act_gelu_tanh(ldt(Y, o)));
+            else if (act == 3) { const float v = ldt(Y, o); stt(Y, o, v < 0.0f ? 0.2f * v : v); }
+            else if (act == 4) {
+                const float v = ldt(Y, o);
+                const float sp = v > 20.0f ? v : ref_log1p(ref_exp(v));
+                stt(Y, o, v * ref_tanh(sp));
+            } else if (act == 5) {
+                stt(Y, o, act_sigmoid(ldt(Y, o)));
+            } else if (act == 6) {
+                const float v = ldt(Y, o);
+                stt(Y, o, v < 0.0f ? 0.01f * v : v);
+            }
             if (res) stt(Y, o, ldt(res, m * rs_r + n * rs_c) + ldt(Y, o));
         }
 }
@@ -242,9 +255,10 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[nt - 1];
     const RadTensor* bias = bias_operand ? t_in(a, 2) : nullptr;
     const RadTensor* res  = bias_operand ? t_in(a, 3) : nullptr;
-    static const char* kActs[] = { "none", "gelu", "gelu_tanh" };
-    const int act = bias_operand ? p_enum(a, "act", kActs, 3, 0) : 0;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    static const char* kActs[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid",
+                                   "lrelu001" };
+    const int act = bias_operand ? p_enum(a, "act", kActs, 7, 0) : 0;
+    if (act < 0 || act > 6) return RAD_E_INVAL;
 
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);
@@ -599,7 +613,7 @@ int ref_logits_gemm(const RadArgs* a, RadStream) {
  *
  * Every row read is multiplied by `factor`: embed_lookup's `mult`, embed_lookup_q's table scale. */
 static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor* wte,
-                        const RadTensor* x, float factor) {
+                        const RadTensor* x, float factor, const RadTensor* row_scale = nullptr) {
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
     const int64_t n_vocab = p_int(a, "n_vocab", wte->rank >= 2 ? wte->shape[wte->rank - 2] : 0);
     const int64_t voff = p_int(a, "vocab_offset", 0);
@@ -622,8 +636,10 @@ static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor*
         const int64_t id = ld_int(tok->dtype, tok->data, offlin(tok, m)) - voff;
         const int64_t xb = rowoff(x, m, n_embd), xs = laststride(x);
         const bool have_row = id >= 0 && id < n_vocab;
+        /* A scale a row (Engram's table): the row's own, in f32, before the one rounding. */
+        const float f = have_row && row_scale ? ldt(row_scale, offlin(row_scale, id)) : factor;
         for (int64_t i = 0; i < n_embd; ++i)
-            stt(x, xb + i * xs, have_row ? ldt(wte, id * ws + i * wc) * factor : 0.0f);
+            stt(x, xb + i * xs, have_row ? ldt(wte, id * ws + i * wc) * f : 0.0f);
     }
     return RAD_OK;
 }
@@ -713,5 +729,11 @@ int ref_embed_lookup_q(const RadArgs* a, RadStream) {
      * the same op and host path, keeping a table too large for any device pool on the mapped
      * tier. */
     const float scale = sc->data && numel(sc) >= 1 ? ldt(sc, 0) : 1.0f;
-    return embed_gather(a, &a->t[0], &a->t[1], &a->t[3], scale);
+    /* With one entry per table row (`n_vocab` of them) the scale is per row: x[m] =
+     * decode(wte[id]) * scale[id - vocab_offset], the product in f32 rounded once. One entry keeps
+     * today's meaning. */
+    const int64_t n_vocab = p_int(a, "n_vocab", 0);
+    const bool per_row = sc->data && n_vocab > 1 && numel(sc) == n_vocab;
+    if (sc->data && numel(sc) > 1 && !per_row) return RAD_E_SHAPE;
+    return embed_gather(a, &a->t[0], &a->t[1], &a->t[3], scale, per_row ? sc : nullptr);
 }

@@ -18,7 +18,7 @@
 #include "gen/audio.h"
 #include "gen/gen.h"
 #include "mm/processor.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/http.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
@@ -60,7 +60,7 @@ struct FakeDetok : IDetokenizer {
 };
 
 struct FakeTokenizer : ITokenizer {
-    mutable bool last_parse_special = false;
+    mutable std::atomic<bool> last_parse_special{false};
     /* A vocabulary with llama's three fill-in-the-middle markers as special tokens, for /infill.
      * With `repo` also the repository-level pair, `<REPO>` and `<filename>`. */
     bool fim = false;

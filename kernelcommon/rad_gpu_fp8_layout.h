@@ -758,6 +758,7 @@ static inline uint8_t hc_f32_to_e4m3fn(float x) {
     std::memcpy(&u, &x, sizeof u);
     const uint8_t sign = (uint8_t)((u >> 24) & 0x80u);
     const uint32_t au = u & 0x7FFFFFFFu;
+    if (au > 0x7F800000u) return (uint8_t)(sign | 0x7Fu); /* NaN -> E4M3FN NaN */
     float ax;
     std::memcpy(&ax, &au, sizeof ax);
     if (!(ax > 0.0f)) return sign;
@@ -849,7 +850,8 @@ int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_
     return RAD_OK;
 }
 
-int hcrows_unrelayout(const HGeom& g, const void* src, int64_t src_bytes, const RadTensor* pl) {
+int hcrows_unrelayout(const HGeom& g, const void* src, int64_t src_bytes, const RadTensor* pl, int n) {
+    if (n < 2 || pl[0].dtype == RAD_BF16) return RAD_E_UNSUPPORTED;
     const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G), ng = g.K / g.G;
     if (src_bytes != g.rows * stride || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
     const uint8_t* s = (const uint8_t*)src;
@@ -895,7 +897,7 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_hc_e4m3)(const RadParam* p, int n_p, i
     RadLayout L;
     int rc = hgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, hc_tag(operand), enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl);
+    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl, n);
 }
 
 extern "C" int RAD_FP8L_FN(rad_layout_mtp_e4m3)(const RadParam* p, int n_p, int operand,
@@ -925,7 +927,7 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_mtp_e4m3)(const RadParam* p, int n_p, 
     RadLayout L;
     int rc = mgeom(p, n_p, operand, &g);
     if (rc == RAD_OK) rc = hcrows_enc_layout(g, "r4d.mtp.e4m3.g128", enc, sel, pl, n, &L);
-    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl);
+    return rc != RAD_OK ? rc : hcrows_unrelayout(g, src, src_bytes, pl, n);
 }
 
 /* ================================================================= embed_lookup_q's table

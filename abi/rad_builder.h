@@ -9,6 +9,10 @@
 
 #include "rad_abi.h"
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#include <array>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,6 +53,16 @@ typedef struct RadModelMeta {
     int         n_kv;
     const char* const* kv_key;
     const char* const* kv_val;
+
+    /* ---- appended in ABI 49 (plugin options) */
+    /* The architecture plugin's own options for this model, resolved (rad_abi.h, "plugin
+     * options"): one entry per option the plugin declares, key without a prefix, value typed as
+     * the declaration says. Read with rad_param_geti / gets / getf (rad_plugin.h). Null / 0 for a
+     * plugin that declares none and for a caller that resolves none (the tools).
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    const RadParam* options;
+    int             n_options;
 } RadModelMeta;
 
 long long   rad_meta_geti(const RadModelMeta* m, const char* key, long long dflt);
@@ -381,11 +395,64 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
  * and layer range are folded into the slot's directions (length sqrt(|d_l| * strength / base_l)
  * for project, signed |d_l| * strength / base_l for add, zero outside the range). A plugin
  * declares the same ops either way. */
+enum {
+    RAD_CVEC_MODE_PROJECT = 0,
+    RAD_CVEC_MODE_ADD     = 1,
+    RAD_CVEC_MODE_CAST    = 2
+};
+
 typedef struct RadControlVector {
-    const float* dir;        /* device, [n_layers, n_embd] f32, unit rows */
-    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */
+    const float* dir;        /* device, [n_layers, rank, n_embd] f32; unit rows for project, raw for add/cast */
+    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale (project) or user scale (add/cast); 0 = not steered */
     int64_t      n_embd;
     int64_t      n_layers;
+    /* Directions per layer. `dir` holds layer l's direction k at ((l*rank)+k)*n_embd. 0 is
+     * treated as 1 so a package built against the 4-field struct steers identically.
+     * All fields from `rank` onward are trailing and zero-defaulted. */
+    int64_t      rank;
+    /* 1: `dir` is per-stream ([n_layers, rank/hc, hc, n_embd]); 0: shared across streams. */
+    int64_t      per_stream;
+    /* RAD_CVEC_MODE_PROJECT (0), RAD_CVEC_MODE_ADD (1), or RAD_CVEC_MODE_CAST (2). */
+    int64_t      mode;
+    /* CAST sequence-latched routing fields (nonzero only when mode == RAD_CVEC_MODE_CAST). */
+    const float*   cast_router;       /* device: packed [(1 + n_routes) * hc * n_embd + n_routes] f32 (mu, W, bias) */
+    const int32_t* cast_rmap;         /* device: [n_routes * 3] i32: (route, phase_bucket) -> expert_id or -1 */
+    int32_t*       cast_seq_route;    /* device (mutable): [cast_max_slots] i32 latched per sequence card */
+    int64_t        cast_router_layer; /* layer at which hc_cast_route latches seq_route on last prefill tok */
+    int64_t        cast_n_routes;     /* number of routes in router.w / route_map */
+    int64_t        cast_n_experts;    /* number of per-stream experts stored in direction.<l> */
+    int64_t        cast_think_after;  /* think token boundary between THINK_EARLY and THINK_LATE */
+    int64_t        cast_max_slots;    /* capacity of cast_seq_route (e.g. 256) */
+    float          cast_min_margin;   /* min (top1 - top2) router margin; below -> -1 (stock fallback) */
+    int32_t        _cast_pad;
+    /* Per-token soft-ramp gate fields (nonzero only when tgate_n_gates > 0). */
+    const float*   tgate_tbl;         /* device: packed [2 * tgate_n_gates * hc * n_embd] f32 ([mu, c]) */
+    const float*   tgate_cfg;         /* device: [tgate_n_gates, 5] f32 ({tau_lo, tau_hi, scale, sign, phase_mask}) */
+    const float*   tgate_dir;         /* device: [(tgate_last - tgate_first + 1), tgate_n_gates * hc, n_embd] f32 */
+    int64_t        tgate_gate_layer;  /* layer at which hc_token_gate_eval reads unsteered h */
+    int64_t        tgate_first;       /* inclusive first layer steered by hc_token_gate_add (>= tgate_gate_layer) */
+    int64_t        tgate_last;        /* inclusive last layer steered by hc_token_gate_add */
+    int64_t        tgate_n_gates;     /* number of independent per-token gates (0 = disabled, 1..8) */
+    float          tgate_scale;       /* global multiplier applied by hc_token_gate_add */
+    int32_t        _tgate_pad;
+    /* Geometry-preserving steering, OOD abstention, and rollback-exact PID fields. */
+    const int32_t* cast_expert_mode;     /* device [cast_n_experts] i32 (RAD_STEER_*) */
+    const float*   cast_expert_target;   /* device [n_layers, cast_n_experts, 4] f32 ecfg table */
+    const float*   cast_ood_basis;       /* device [cast_ood_rank, hc * n_embd] f32 */
+    const float*   cast_ood_whiten;      /* device [hc * n_embd] f32 (diag inv_std) or null */
+    float*         cast_route_trace;     /* device [cast_max_slots, 6] f32 {route,top1,top2,margin,ood_dist,abstained} */
+    int64_t        cast_ood_rank;        /* 0 = OOD basis disabled */
+    int64_t        cast_ood_whiten_mode; /* 0 = unit L2 (ood_norm=1), 1 = diag_inv_std (ood_norm=1), 2 = raw Mahalanobis (ood_norm=0) */
+    float          cast_ood_max_dist;    /* > 0 && finite -> OOD threshold (<= 0 = disabled) */
+    int32_t        _v3_pad0;
+    const int32_t* tgate_steer_mode;     /* device [tgate_n_gates] i32 (RAD_STEER_*) */
+    const float*   tgate_target;         /* device [n_layers, tgate_n_gates, 4] f32 gsteer table */
+    const float*   tgate_pid_cfg;        /* device [tgate_n_gates, 5] f32 {kp,ki,kd,gamma,i_max} */
+    float*         tgate_pid_state;      /* device [cast_max_slots, tgate_n_gates, 65, 2] f32 */
+    int64_t        tgate_has_pid;        /* 1 if any gate has non-default PID parameters */
+    int32_t        tgate_gate_layers[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]; /* per-gate eval layer */
+    int32_t        tgate_gate_first[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];  /* per-gate first layer */
+    int32_t        tgate_gate_last[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];   /* per-gate last layer */
 } RadControlVector;
 
 /* ================================================================== weights */
@@ -420,7 +487,7 @@ typedef struct RadWeightGroup {
 
 /* Note: these are C compound literals, which C++ accepts only as a GNU extension. A C++ plugin
  * should use the equivalent grp_layer()/grp_expert()/grp_model() inline functions in
- * `<arch/rad_arch.h>`, as the in-tree plugins do. */
+ * `<arch/common/rad_arch.h>`, as the in-tree plugins do. */
 #define rad_group_layer(l)      ((RadWeightGroup){ (int32_t)(l), -1, 0 })
 #define rad_group_expert(l, e)  ((RadWeightGroup){ (int32_t)(l), (int32_t)(e), 0 })
 #define rad_group_model()       ((RadWeightGroup){ -1, -1, 0 })
@@ -551,7 +618,8 @@ typedef struct RadKVGroupDecl {
  * from the dtype's default formula); 0 keeps rad_kv_row_elems(). RAD_KV_LINEAR never takes this
  * path: there state_dim is the state's geometry. Additive; prebuilt plugins leave it zero. */
 static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
-    if (d && d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
+    if (!d) return 0;
+    if (d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
     return rad_kv_row_elems(d->dtype, d->head_dim);
 }
 
@@ -586,11 +654,19 @@ rad_op rad_decl_op_optional(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+#if defined(__cplusplus) && __cplusplus >= 202002L
+/* GCC in C++ mode rejects taking the address of a temporary compound-literal array. */
+#define RAD_PARAMS(...)   (std::to_array<RadParam>({ __VA_ARGS__ }).data()), \
+                          (int)std::tuple_size_v<decltype(std::to_array<RadParam>({ __VA_ARGS__ }))>
+#define RAD_WEIGHTS(...)  (std::to_array<rad_weight>({ __VA_ARGS__ }).data()), \
+                          (int)std::tuple_size_v<decltype(std::to_array<rad_weight>({ __VA_ARGS__ }))>
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
-#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#endif
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...)     rad_decl_op((b), (op), __VA_ARGS__)
 #define RAD_OP_OPT(b, op, ...) rad_decl_op_optional((b), (op), __VA_ARGS__)
@@ -709,8 +785,13 @@ int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#define RAD_BUFS(...)  (std::to_array<rad_buf>({ __VA_ARGS__ }).data()), \
+                       (int)std::tuple_size_v<decltype(std::to_array<rad_buf>({ __VA_ARGS__ }))>
+#else
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#endif
 
 /* Did the last rad_decl_op resolve? A plugin asks for the fused op first and emits the unfused
  * sequence when it does not, which makes fusion a selection rather than a compiler pass
@@ -1251,7 +1332,33 @@ typedef struct RadGeneratorDecl {
     int64_t     vit_ref_area;
     /* Optional system turn dropped from edit prompts (`drop_prefix` remains the T2I prefix). */
     const char* drop_prefix_edit;
+
+    /* ---- appended in ABI 50 (Ideogram 4.6) */
+    /* A logit-normal flow-matching schedule, used when `ln_std` > 0 (and no fixed schedule):
+     * s = linspace(0, 1, steps + 1) in f64, t = 1 - expit(mu + ln_std ndtri(s)) clamped to
+     * [1 / (1 + e^(ln_logsnr_max / 2)), 1 / (1 + e^(ln_logsnr_min / 2))], and step i's sigma
+     * 1 - t at s = 1 - i / steps, then f32 -- the first `steps` of (1 - t) reversed, as
+     * Ideogram46Pipeline's _logit_normal_sigmas. mu = ln_mu + ln_alpha ln(pixels / ln_base_px),
+     * the image's pixels its latent tokens times latent_scale^2. No shift follows. */
+    double      ln_mu, ln_std, ln_alpha;
+    int64_t     ln_base_px;
+    double      ln_logsnr_min, ln_logsnr_max;
+    /* The JOINT_STEP layout's rotary positions (RAD_GEN_ROPE_*). GRID (0) is the f32 planes
+     * (0, s h, s w, l) `rope_hw_scale` and `rope_text_l` describe. QWEN (1) is Qwen-VL's three
+     * integer components carried in planes 0..2 (plane 3 0): text row i at (i, i, i); reference k
+     * at (b, b + r, b + c), b the text's rows plus, for each earlier reference, 1 + the longer
+     * side of its grid; the image at (o, o + r, o + c), o = `rope_img_offset`. */
+    int32_t     rope_scheme;
+    int32_t     rope_img_offset;
+    /* The pixels a side of one reference latent token covers, when it differs from
+     * `latent_scale` (a reference read as coarser tokens than the image is made of); 0: the
+     * same. A reference's sides are then multiples of it, and its grid in the layout is its
+     * size over it. */
+    int64_t     ref_latent_scale;
 } RadGeneratorDecl;
+
+/* RadGeneratorDecl::rope_scheme. */
+enum { RAD_GEN_ROPE_GRID = 0, RAD_GEN_ROPE_QWEN = 1 };
 
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
  * "scaled_linear"), or linear in beta. */
@@ -1276,6 +1383,28 @@ enum {
 };
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
+
+/* A restoration model, served on a single rank as an image filter is (scales 1, 2 and 4, the
+ * default 4; rad_declare_image_filter) by a driver of its own. A still runs one tile at a time
+ * through the COND, DENOISE and DECODE passes, which carry the tile's reference pixels, its size
+ * and the scale in plugin_words_h[0]; the decoder leaves the tile in `output` as interleaved BF16
+ * RGB in [-1, 1], [tile_side * tile_side, 3]. `latent_scale` is the pixels a latent cell covers,
+ * which a tile's sides are multiples of.
+ *
+ * A model that also restores a fresh clip declares `clip_frames`, the most frames one pass takes, and
+ * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
+ * writes those frames to; 0 for both restores stills only. A window of the clip runs through the video
+ * passes, staged by rad_arch_encode_geom (below); a longer clip is cut into windows that overlap by
+ * at least a quarter and cross-fade. */
+typedef struct RadRestorationDecl {
+    int32_t tile_side;
+    int32_t latent_scale;
+    rad_buf output;
+    int32_t clip_frames;
+    rad_buf clip_output;
+} RadRestorationDecl;
+
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
 
 /* ================================================================== adapter key names */
 /* How LoRA files written for this model name its linears, for an image or video generator served
@@ -1357,7 +1486,10 @@ typedef struct RadAudioGenDecl {
      * instructions (a piece's description, a voice's) and `{input}` by its input text (lyrics, the
      * words to speak), each first rewritten by the plugin's rad_arch_text_prepare when it exports
      * one. Special tokens are spelled as text. NULL for a model that takes no instructions, which
-     * then declares `tmpl_plain` and has a request's instructions refused. */
+     * then declares `tmpl_plain` and has a request's instructions refused. Any of the templates
+     * may also hold `{voice}` and `{language}` (rad_arch_text_prepare's RAD_TEXT_VOICE and
+     * RAD_TEXT_LANGUAGE); a request's `language` is refused by a model whose template for it has
+     * no `{language}`, and its `voice` is ignored by one whose template has no `{voice}`. */
     const char* tmpl;
     /* The unconditional branch is the conditional prompt with every token but the first
      * `neg_keep_head` and the last `neg_keep_tail` replaced by `neg_token`, so the two branches
@@ -1414,17 +1546,20 @@ typedef struct RadAudioGenDecl {
     int32_t     first_frame;
     /* Nonzero: no denoiser and no windows. The vocoder plays the kept frames as they are made, at
      * most `voc_chunk` a VOCODE pass, reading `voc_context` frames before them again (and not
-     * playing them) so that a causal vocoder needs no state between passes. A frame is then one
-     * latent: `lat_num` = `lat_den` = 1, `samples_per_latent` samples a frame. */
+     * playing them; RadAudioGenBatch::voc_left), and `voc_lookahead` frames after them (not
+     * played either: voc_right). A causal vocoder may keep its own state between a lane's passes
+     * instead of reading context again. A frame is one latent: `lat_num` = `lat_den` = 1,
+     * `samples_per_latent` samples a frame. */
     int64_t     voc_chunk;
     int64_t     voc_context;
 
     /* ---- appended in ABI 27 (one-branch speech over a hybrid model, references) */
     /* Sequences a request runs: 0 or 2, the conditional and unconditional branches above; 1, the
-     * conditional one alone, for a model without guidance (no unconditional prompt is rendered,
-     * a request's guidance must be 1, and every per-entry array of a PROMPT or FRAME pass has one
-     * entry a lane, its `slot` the lane itself). The KV, the prompt's rows and a frame's rows then
-     * cost half. */
+     * conditional one alone (no unconditional prompt is rendered, and every per-entry array of a
+     * PROMPT or FRAME pass has one entry a lane, its `slot` the lane itself). The KV, the prompt's
+     * rows and a frame's rows then cost half. With default_cfg 1 the model has no guidance and a
+     * request's must be 1; above 1 the plugin guides inside its own FRAME pass (a flow head run
+     * with and without its condition), each lane's guidance in RadAudioGenBatch::cfg. */
     int32_t     branches;
     /* Nonzero: the `{input}` slot is tokenised with its special tokens, which the template's own
      * text always is, so a caller can write the model's speaker tags. The plugin's
@@ -1434,7 +1569,10 @@ typedef struct RadAudioGenDecl {
      * each a transcript and a clip of the voice saying it, which the plugin encodes into frames
      * in the request's PROMPT pass (whole prompts only: `prompt_whole`). `tmpl_ref` is the prompt
      * of a request with references, `{references}` each of them rendered from `ref_item` in turn
-     * and `{input}` as in `tmpl_plain`. `ref_item` is one reference: `{index}` its number from 1,
+     * and `{input}` as in `tmpl_plain`; or, for a model that puts a reference's transcript and its
+     * clip apart, `{ref_text}` then `{ref_audio}` in place of `{references}` (no `ref_item`):
+     * every reference's transcript, each its own segment, and every one's frames, in order.
+     * `ref_item` is one reference: `{index}` its number from 1,
      * `{text}` its transcript (rewritten by rad_arch_text_prepare as RAD_TEXT_REFERENCE) and
      * `{audio}` its frames, one prompt row each (RadAudioGenBatch::ref_frame); the text before
      * `{audio}` is tokenised as one segment with its special tokens (the transcript's own, which
@@ -1451,12 +1589,32 @@ typedef struct RadAudioGenDecl {
     int64_t     ref_hop;
     int64_t     ref_max_samples;
     int32_t     ref_max;
-    /* ABI 40: reference-plus-instructions uses tmpl_ref_instruct ({references},
-     * {instructions}, {input} once each). Its guidance baseline is neg_tmpl_ref
-     * ({references}, {input}, no instructions). Both branches retain the same clips;
-     * their text lengths and reference-frame maps may differ. NULL: direction refused. */
+    /* ABI 40: reference-plus-instructions uses tmpl_ref_instruct (the model's reference slot(s),
+     * {instructions}, {input} once each). For two branches its guidance baseline is neg_tmpl_ref
+     * ({references}, {input}, no instructions); one-branch models leave neg_tmpl_ref NULL. Both
+     * branches retain the same clips; their text lengths and reference-frame maps may differ.
+     * NULL: direction refused. */
     const char* tmpl_ref_instruct;
     const char* neg_tmpl_ref;
+
+    /* ---- appended in ABI 50 */
+    /* With `voc_chunk`: the frames a VOCODE pass reads after the ones it plays, which a vocoder
+     * looking ahead (an upsampler interpolating towards the next frame) needs. A chunk waits for
+     * them while the piece is still being made; the piece's last chunk has as many as remain
+     * (voc_right 0 on the very last). 0: none. */
+    int64_t     voc_lookahead;
+    /* With `tmpl_ref`, 1: a clip's zeros go before it, not after, so its last sample ends its
+     * last frame (a model that pads its prompt audio at the front). Either way each clip's own
+     * length is RadAudioGenBatch::ref_len_h. */
+    int32_t     ref_pad_left;
+    /* The server's cut of a long input (POST /v1/audio/speech), for a model that reads a passage
+     * best a few clauses at a time and ends one read whole too soon: N > 0 cuts the input at its
+     * clauses and packs them in order into pieces of at most N words (a CJK, kana or Hangul
+     * character counting as one; a longer clause is a piece of its own, never cut), each piece its
+     * own generation, the audio one response. 0: the input is one piece. A request may choose
+     * with `split_granularity`. With `tmpl_ref_instruct`, a voice the instructions describe is held
+     * across pieces: each after the first takes the first piece and its text as its reference. */
+    int32_t     split_words;
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
@@ -1766,6 +1924,74 @@ typedef struct RadShapeGenDecl {
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
 
+/* ================================================================== the image filter */
+/* A program that turns a picture into another, `scale` times its size a side, by a network that
+ * reads pixels and writes pixels (a super-resolution model: ESRGAN's RRDBNet, SRVGGNet). There
+ * is no prompt, no latent and no sampler. The core drives one pass kind (RadBatch::gen,
+ * RadFilterBatch), one tile a pass:
+ *
+ *   RAD_GEN_PASS_FILTER  a `tile` x `tile` piece of the picture, RGB in [0, 1], through the
+ *                        network into `image_out`, `tile * scale` a side.
+ *
+ * The picture is cut into tiles that overlap their neighbours by `halo` pixels on each side: the
+ * core keeps each result's centre, (tile - 2 halo) * scale a side, and stitches the centres
+ * edge to edge, so a picture of any size runs through buffers of a fixed size and the network
+ * sees `halo` pixels of context past every cut. Where a tile overhangs the picture the core
+ * repeats its edge pixels (a replicate pad), so every pass is a whole tile and the plugin's
+ * shapes never change. The network's receptive field past `halo` is what a seam can show; a
+ * plugin picks `halo` from it.
+ *
+ * A program declares exactly one of this, the generators, logits or pooled vectors. */
+enum { RAD_GEN_PASS_FILTER = 19 };
+
+/* How a filter's pass reads its tile (RadImageFilterDecl::input). */
+enum {
+    /* The tile is `tile` input pixels a side; the network makes tile * scale. */
+    RAD_FILTER_INPUT_NATIVE = 0,
+    /* The core resizes `tile / scale` input pixels up to `tile` (bicubic, torch's: a = -0.75, no
+     * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
+     * a restorer of an already upsampled picture (Kandinsky ImageSR). */
+    RAD_FILTER_INPUT_PRESCALED = 1,
+};
+
+/* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
+enum {
+    /* Tiles overlap by `halo` input pixels and each keeps its centre. */
+    RAD_FILTER_BLEND_CROP = 0,
+    /* Tiles overlap by `overlap` percent of an input tile and are averaged under a Hann window,
+     * flat along the picture's edges (a tile on the first row is 1 over its top half, ...). */
+    RAD_FILTER_BLEND_HANN = 1,
+};
+
+typedef struct RadImageFilterDecl {
+    const char* name;             /* "4x-ultrasharp" -- messages */
+    /* The output side over the input side: 1, 2, 4 or 8. The default when `scales` offers more. */
+    int32_t     scale;
+    /* A pass's tile side in pixels and the halo, both in input pixels for NATIVE; for PRESCALED
+     * `tile` is the network's side (the result's) and must be a multiple of every scale served.
+     * CROP needs tile > 2 halo. */
+    int32_t     tile;
+    int32_t     halo;
+    /* The largest picture a request may send, in input pixels (0: 16384 x 16384). */
+    int64_t     max_pixels;
+    /* A device f32 buffer of at least out^2 * 3 elements, out the pass's result side (tile * s
+     * for NATIVE at the largest scale s served, tile for PRESCALED). */
+    rad_buf     image_out;
+    /* The scales a request may ask for: bit s for scale s (1, 2, 4, 8). 0 is `scale` alone. The
+     * pass's RadFilterBatch::scale says which one it runs. */
+    uint32_t    scales;
+    int32_t     input;            /* RAD_FILTER_INPUT_* */
+    int32_t     blend;            /* RAD_FILTER_BLEND_* */
+    int32_t     overlap;          /* HANN: the overlap, 0..90 percent of an input tile */
+    /* Strength levels a request may pick, 0..levels-1 (0: none), and the default. The pass's
+     * RadFilterBatch::level carries the choice; the plugin gives it meaning (Kandinsky's
+     * "creativity": a timestep). */
+    int32_t     levels;
+    int32_t     default_level;
+} RadImageFilterDecl;
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
+
 /* ================================================================== diagnostics */
 /* A plugin may annotate the graph dump. Free-form, printed under --debug-graph. */
 void rad_note(RadBuilder* b, const char* fmt, ...);
@@ -1964,6 +2190,11 @@ typedef struct RadArchProbe {
      * - every plugin predating the field - keeps the whole-message slot of today. A row whose entry
      * has no window loop keeps its whole slot whatever this says. */
     int32_t ar_slots_bounded;
+
+    /* ---- appended in ABI 49 (the image filter) */
+    /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
+     * shape generator from `gen_rows` (a tile's pixels). It keeps no KV. */
+    int32_t gen_filter;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2190,12 +2421,23 @@ const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
  * their own and lower case, no markdown in a description -- and only the plugin knows them.
  *
  * `field` is RAD_TEXT_*, `in` NUL-terminated UTF-8: the instructions, the input, or a
- * reference's transcript (RadAudioGenDecl::ref_item's `{text}`). Writes at most `cap` bytes, the
- * NUL included, and returns the length the whole result needs without its NUL (call again with
- * more room when it is >= cap), or a negative status for text the model cannot take, with the
- * reason in `out` (NUL-terminated within `cap`) when it has one to give the caller. Called on
- * HTTP threads, so it keeps no state. */
-enum { RAD_TEXT_INSTRUCTIONS = 1, RAD_TEXT_INPUT = 2, RAD_TEXT_REFERENCE = 3 };
+ * reference's transcript (RadAudioGenDecl::ref_item's `{text}`, or the `{ref_text}` slot). Two
+ * more are asked only of a model whose template has their slot, since a plugin that does not
+ * know a field gives it back as it is: RAD_TEXT_VOICE, the request's `voice` (a name), whose
+ * result fills `{voice}` tokenised with its special tokens -- the plugin's own text for the
+ * voice, empty for a voice it plays as its default -- and RAD_TEXT_LANGUAGE, the request's
+ * `language`, whose result is written into the template's text at `{language}` before it is
+ * tokenised. Writes at most `cap` bytes, the NUL included, and returns the length the whole
+ * result needs without its NUL (call again with more room when it is >= cap), or a negative
+ * status for text the model cannot take, with the reason in `out` (NUL-terminated within `cap`)
+ * when it has one to give the caller. Called on HTTP threads, so it keeps no state. */
+enum {
+    RAD_TEXT_INSTRUCTIONS = 1,
+    RAD_TEXT_INPUT = 2,
+    RAD_TEXT_REFERENCE = 3,
+    RAD_TEXT_VOICE = 4,
+    RAD_TEXT_LANGUAGE = 5
+};
 int64_t rad_arch_text_prepare(int field, const char* in, char* out, int64_t cap);
 
 /* The layout of a video generator's passes (rad_declare_video_generator), which only the model
@@ -2221,7 +2463,9 @@ int64_t rad_arch_video_positions(int which, const RadVideoGeom* g, float* pos, i
  * returns the count, with `out` it fills out[cap]; negative for media the encoders cannot take.
  * Entry 0 of an Aencode geometry is the samples padded to the encoder's hop, entry 23 of a Vencode
  * geometry the frames padded to whole clips and entry 24 its latent frames: the driver stages the
- * media padded to those lengths. A plugin with encoders exports it. Called on any thread. */
+ * media padded to those lengths. A clip restoration model (RadRestorationDecl::clip_frames)
+ * also returns the original frames, latent height, latent width and fixed text rows in entries
+ * 0..3 of its 25-entry VENCODE geometry. A plugin with encoders exports it. Called on any thread. */
 int64_t rad_arch_encode_geom(int32_t kind, const int64_t* in, int32_t* out, int64_t cap);
 
 /* The packed sequence of a step with reference media or keyframes in: `ref_tab` is

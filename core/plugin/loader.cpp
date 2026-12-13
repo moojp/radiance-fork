@@ -122,9 +122,11 @@ int Registry::stage_(const std::string& path, Staged* out) {
     /* RTLD_LOCAL is required: every kernel plugin exports the same symbol names (rad_kernel_count
      * and friends), so with RTLD_GLOBAL the first plugin loaded would answer for all later ones.
      * Symbols are looked up per handle. */
-    out->code_from = rad::dev_code_mark();
+    /* A scan (scan_options) reads declarations only and leaves the device layer alone, which the
+     * code mark would bring up. */
+    out->code_from = scan_ ? 0 : rad::dev_code_mark();
     out->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    out->code_to = rad::dev_code_mark();
+    out->code_to = scan_ ? 0 : rad::dev_code_mark();
     if (!out->handle) {
         err_("plugin '%s' failed to load: %s", path.c_str(), or_empty(dlerror()));
         return RAD_E_IO;
@@ -172,6 +174,49 @@ int Registry::stage_(const std::string& path, Staged* out) {
         return RAD_E_INVAL;
     }
     out->name = out->info->name && out->info->name[0] ? out->info->name : out->file;
+
+    /* Optional: the options radiance.yaml may set on this plugin (rad_abi.h). Copied, so a scan
+     * can close the library, and checked here so a plugin whose declarations are unusable is
+     * refused at load, not when an operator first names one. */
+    const auto opt_n  = dl_fn<RadPluginOptionCountFn>(out->handle, "rad_plugin_option_count");
+    const auto opt_at = dl_fn<RadPluginOptionAtFn>(out->handle, "rad_plugin_option_at");
+    if ((opt_n != nullptr) != (opt_at != nullptr)) {
+        err_("plugin '%s' exports only one of rad_plugin_option_count and rad_plugin_option_at -- "
+             "refused", out->name.c_str());
+        unstage_(*out);
+        return RAD_E_INVAL;
+    }
+    if (opt_n) {
+        const int n = opt_n();
+        if (n < 0) {
+            err_("plugin '%s' reports a negative option count (%d) -- refused",
+                 out->name.c_str(), n);
+            unstage_(*out);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n; ++i) {
+            const RadOptionSpec* o = opt_at(i);
+            if (!o || !o->key || !o->deflt || o->n_values < 0 || (o->n_values && !o->values)) {
+                err_("plugin '%s' declares option %d with no key or default, or a missing value table "
+                     "-- refused", out->name.c_str(), i);
+                unstage_(*out);
+                return RAD_E_INVAL;
+            }
+            OptionSpec spec;
+            spec.key   = o->key;
+            spec.type  = o->type;
+            spec.deflt = o->deflt;
+            spec.help  = or_empty(o->help);
+            for (int v = 0; v < o->n_values; ++v) spec.values.push_back(or_empty(o->values[v]));
+            out->options.push_back(std::move(spec));
+        }
+    }
+    if (const std::string why = check_option_specs(out->options); !why.empty()) {
+        err_("plugin '%s' declares unusable options: %s -- refused", out->name.c_str(),
+             why.c_str());
+        unstage_(*out);
+        return RAD_E_INVAL;
+    }
     if (auto ref = dl_fn<RadPluginReferenceFn>(out->handle, "rad_plugin_reference"))
         out->reference = out->info->kind == RAD_PLUGIN_KERNEL && ref() != 0;
     if (auto gen = dl_fn<RadPluginGenericFn>(out->handle, "rad_plugin_generic"))
@@ -211,6 +256,7 @@ int Registry::commit_(Staged& s, int order) {
     p.code_to      = s.code_to;
     p.order        = order;
     p.handle       = s.handle;
+    p.options      = s.options;
     p.close        = dl_fn<RadPluginCloseFn>(s.handle, "rad_plugin_close");
     p.freed        = dl_fn<RadPluginFreedFn>(s.handle, "rad_plugin_freed");
 
@@ -607,7 +653,14 @@ int Registry::commit_(Staged& s, int order) {
     if (code_device_ >= 0) {
         rebuild_device_filter_(false);
         std::string why;
-        if (!probe_plugin_device_(set_->plugins[new_idx], code_device_, &why)) {
+        int failed_dev = -1;
+        for (int dev : code_devices_) {
+            if (!probe_plugin_device_(set_->plugins[new_idx], dev, &why)) {
+                failed_dev = dev;
+                break;
+            }
+        }
+        if (failed_dev >= 0) {
             int n_dev = 0, n_host = 0;
             for (const KernelRow& r : set_->rows)
                 if (r.plugin == set_->plugins[new_idx].name && r.info)
@@ -615,7 +668,7 @@ int Registry::commit_(Staged& s, int order) {
             if (n_dev > 0)
                 RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d device "
                          "kernel(s) are left out of selection here%s.",
-                         set_->plugins[new_idx].name.c_str(), code_device_, why.c_str(), n_dev,
+                         set_->plugins[new_idx].name.c_str(), failed_dev, why.c_str(), n_dev,
                          n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
         }
     }
@@ -649,13 +702,21 @@ void Registry::rebuild_device_filter_(bool log_absent) {
     plugin_runs_.clear();
     by_op_filtered_.clear();
     device_filter_active_ = false;
-    if (code_device_ < 0) return;
+    if (code_devices_.empty()) return;
 
     plugin_runs_.assign(set_->plugins.size(), 1);
     for (size_t i = 0; i < set_->plugins.size(); ++i) {
         const Plugin& p = set_->plugins[i];
+        int failed_dev = -1;
         std::string why;
-        if (!probe_plugin_device_(p, code_device_, &why)) {
+        for (int dev : code_devices_) {
+            why.clear();
+            if (!probe_plugin_device_(p, dev, &why)) {
+                failed_dev = dev;
+                break;
+            }
+        }
+        if (failed_dev >= 0) {
             plugin_runs_[i] = 0;
             device_filter_active_ = true;
             if (log_absent) {
@@ -666,18 +727,22 @@ void Registry::rebuild_device_filter_(bool log_absent) {
                 if (n_dev > 0)
                     RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d "
                              "device kernel(s) are left out of selection here%s.",
-                             p.name.c_str(), code_device_, why.c_str(), n_dev,
+                             p.name.c_str(), failed_dev, why.c_str(), n_dev,
                              n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
             }
         } else if (log_absent && p.kind == RAD_PLUGIN_KERNEL && p.code_to == p.code_from &&
                    !p.build_target.empty() && p.build_target != "host") {
-            RadDeviceProps dp{};
-            if (rad_dev_count() > code_device_ && rad_dev_props(code_device_, &dp) == RAD_OK &&
-                dp.arch[0] && !target_covers(p.build_target, dp.arch))
-                RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports "
-                         "%s. Its kernels will fail to launch; build it for %s, or leave it out "
-                         "with --kernels.",
-                         p.name.c_str(), p.build_target.c_str(), dp.arch, dp.arch);
+            for (int dev : code_devices_) {
+                RadDeviceProps dp{};
+                if (rad_dev_count() > dev && rad_dev_props(dev, &dp) == RAD_OK &&
+                    dp.arch[0] && !target_covers(p.build_target, dp.arch)) {
+                    RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports "
+                             "%s. Its kernels will fail to launch; build it for %s, or leave it out "
+                             "with --kernels.",
+                             p.name.c_str(), p.build_target.c_str(), dp.arch, dp.arch);
+                    break;
+                }
+            }
         }
     }
 
@@ -698,18 +763,29 @@ void Registry::rebuild_device_filter_(bool log_absent) {
     }
 }
 
-void Registry::set_code_device(int device) {
-    if (code_device_ != device) {
-        code_device_ = device;
+void Registry::set_code_devices(const std::vector<int>& devices) {
+    std::vector<int> clean;
+    clean.reserve(devices.size());
+    for (int d : devices)
+        if (d >= 0 && std::find(clean.begin(), clean.end(), d) == clean.end())
+            clean.push_back(d);
+    const int primary = clean.empty() ? -1 : clean.front();
+    if (code_device_ != primary || code_devices_ != clean) {
+        code_device_ = primary;
+        code_devices_ = std::move(clean);
         /* Isolate per-engine tuning rows when binding a shared Registry to a card so another
          * architecture's cache never leaks across engines; callers load this card's cache via
          * load_tune(). */
-        if (device >= 0 && shared()) {
+        if (primary >= 0 && shared()) {
             own_tune_ = TuneCache{};
             has_own_tune_ = true;
         }
     }
     rebuild_device_filter_(true);
+}
+
+void Registry::set_code_device(int device) {
+    set_code_devices(device >= 0 ? std::vector<int>{ device } : std::vector<int>{});
 }
 
 void Registry::set_device_code_probe(DeviceCodeProbe fn) {
@@ -722,7 +798,11 @@ bool Registry::plugin_runs_on_device(int plugin_idx) const {
         return true;
     if ((size_t)plugin_idx < plugin_runs_.size())
         return plugin_runs_[(size_t)plugin_idx] != 0;
-    return probe_plugin_device_(set_->plugins[(size_t)plugin_idx], code_device_, nullptr);
+    for (int dev : code_devices_) {
+        if (!probe_plugin_device_(set_->plugins[(size_t)plugin_idx], dev, nullptr))
+            return false;
+    }
+    return true;
 }
 
 bool Registry::row_runs_on_device(const KernelRow& r) const {
@@ -740,6 +820,7 @@ Registry::Registry() : set_(std::make_shared<Set>()) {}
 std::unique_ptr<Registry> Registry::share() const {
     auto r = std::unique_ptr<Registry>(new Registry(set_));
     r->code_device_ = code_device_;
+    r->code_devices_ = code_devices_;
     if (has_own_tune_) {
         r->own_tune_ = own_tune_;
         r->has_own_tune_ = true;
@@ -757,6 +838,17 @@ int Registry::load_plugin(const std::string& path, int order) {
     int st = stage_(path, &s);
     if (st < 0) return st;
     return commit_(s, order);
+}
+
+int Registry::scan_options(const std::vector<std::string>& dirs,
+                           const std::vector<std::string>& hierarchy,
+                           std::vector<PluginOptionSchema>* out) {
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    scan_ = out;
+    const int st = load_dirs(dirs, hierarchy);
+    scan_ = nullptr;
+    return st;
 }
 
 int Registry::load_dir(const std::string& dir, const std::vector<std::string>& hierarchy) {
@@ -912,6 +1004,11 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
     for (const Plugin& p : set_->plugins) order = std::max(order, p.order + 1);
 
     for (size_t i : idx) {
+        if (scan_) {
+            scan_->push_back({ staged[i].name, staged[i].options });
+            unstage_(staged[i]);
+            continue;
+        }
         int st = commit_(staged[i], order);
         if (st < 0) {
             if (first_error == RAD_OK) first_error = st;
@@ -921,8 +1018,10 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
         ++order;
     }
 
-    int st = check_complete();
-    if (st < 0 && first_error == RAD_OK) first_error = st;
+    if (!scan_) {
+        int st = check_complete();
+        if (st < 0 && first_error == RAD_OK) first_error = st;
+    }
     return first_error;
 }
 
@@ -983,11 +1082,18 @@ void Registry::close() {
     clear_selections();
     device_facts_ = Geometry{};
     code_device_ = -1;
+    code_devices_.clear();
     plugin_runs_.clear();
     device_filter_active_ = false;
     by_op_filtered_.clear();
     has_own_tune_ = false;
     own_tune_ = TuneCache{};
+    tp_group_ = -1;
+    ar_windowed_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        options_.reset();
+    }
     /* Another registry still selects from the set: leave it loaded and take an empty one. Engines
      * are created and destroyed by one thread (the fleet), so the count cannot race a share(). */
     if (shared()) {
@@ -1010,6 +1116,8 @@ void Registry::close() {
     set_->schemas.clear();
     set_->load_errors.clear();
     set_->code_probe = nullptr;
+    set_->tune = TuneCache{};
+    set_->no_device_code = false;
 }
 
 Registry::~Registry() { close(); }
