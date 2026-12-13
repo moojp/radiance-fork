@@ -2014,9 +2014,33 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                           !d.tok->token_bytes(o[0]).empty();
         for (size_t i = 1; open_first && i < o.size(); ++i)
             if (d.tok->reply_bytes(o[i]).empty()) open_first = false;
-        if (c.size() == 1 && (render.think_starts_open || o.size() == 1 || open_first)) {
+        if (c.size() >= 1 && c.size() <= (size_t)ReasoningSpan::kMaxSeq &&
+            (render.think_starts_open ||
+             (o.size() >= 1 && o.size() <= (size_t)ReasoningSpan::kMaxSeq) || open_first)) {
             span.close       = c[0];
-            span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
+            span.n_close     = (uint8_t)c.size();
+            for (size_t i = 0; i < c.size(); ++i) span.close_seq[i] = c[i];
+            if (c.size() > 1) {
+                const std::vector<int32_t> c_nl = d.tok->encode(render.think_close + "\n", false, true);
+                if (c_nl.size() == c.size() &&
+                    std::equal(c.begin(), c.end() - 1, c_nl.begin()) &&
+                    c_nl.back() != c.back())
+                    span.close_alt_last = c_nl.back();
+            }
+            if (open_first || o.size() == 1) {
+                span.open   = o[0];
+                span.n_open = 1;
+                span.open_seq[0] = o[0];
+            } else if (!render.think_starts_open && o.size() > 1) {
+                span.open   = o[0];
+                span.n_open = (uint8_t)o.size();
+                for (size_t i = 0; i < o.size(); ++i) span.open_seq[i] = o[i];
+                const std::vector<int32_t> o_nl = d.tok->encode(render.think_open + "\n", false, true);
+                if (o_nl.size() == o.size() &&
+                    std::equal(o.begin(), o.end() - 1, o_nl.begin()) &&
+                    o_nl.back() != o.back())
+                    span.open_alt_last = o_nl.back();
+            }
             span.starts_open = render.think_starts_open;
             /* A one-token message header the reply opens with, ahead of the opener. */
             if (span.open >= 0 && !render.think_frame.empty()) {
@@ -2111,14 +2135,14 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
         std::string why;
         if (render.think_close.empty())
             why = "this model's chat template has no reasoning block to hold bounds on";
-        else if (n_close != 1)
+        else if (n_close == 0 || n_close > (size_t)ReasoningSpan::kMaxSeq)
             why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
-                  "as one token";
+                  std::to_string(n_close) + " tokens, exceeding the " +
+                  std::to_string(ReasoningSpan::kMaxSeq) + "-token reasoning delimiter limit";
         else
             why = "this reply has to open its own reasoning block, and the opener `" +
-                  render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
-                  "start with a lone control token, so the block cannot be found by token";
+                  render.think_open + "` is " + std::to_string(n_open) + " tokens, exceeding the " +
+                  std::to_string(ReasoningSpan::kMaxSeq) + "-token reasoning delimiter limit";
         *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }

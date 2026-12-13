@@ -2059,7 +2059,16 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
     {
         Fixture f;
-        f.tmpl.think_close = "</t>";       /* four tokens: not a countable block */
+        f.tmpl.think_close = "</t>";       /* four tokens: countable up to ReasoningSpan::kMaxSeq */
+        f.tmpl.think_starts_open = true;
+        f.sched.reply = "abc</t>yz";
+        const json j = chat_json(f, R"({"messages":[{"role":"user","content":"hi"}]})");
+        CHECK_EQ(j["usage"]["completion_tokens"].get<int>(), 9);
+        CHECK_EQ(j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), 7);
+    }
+    {
+        Fixture f;
+        f.tmpl.think_close = "</thinking>"; /* 11 tokens: exceeds ReasoningSpan::kMaxSeq (8) */
         f.tmpl.think_starts_open = true;
         HttpResponse r = chat_post(f, 
                                 R"({"messages":[{"role":"user","content":"hi"}]})");
@@ -2154,13 +2163,27 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     }
 
     Fixture multi;
-    multi.tmpl.think_close = "</t>";
+    multi.tmpl.think_close = "</t>";       /* 4 tokens <= ReasoningSpan::kMaxSeq (8): accepted */
     multi.tmpl.think_starts_open = true;
-    HttpResponse r = chat_post(multi, 
+    HttpResponse mr = chat_post(multi,
+                                R"({"messages":[{"role":"user","content":"hi"}],
+                                    "thinking_token_budget":5})");
+    CHECK_EQ(mr.status, 200);
+    multi.sched.join_all();
+    {
+        std::lock_guard<std::mutex> lk(multi.sched.mu);
+        CHECK_EQ(multi.sched.last_sp.thinking_budget, 5);
+        CHECK_EQ(multi.sched.last_sp.reasoning.n_close, 4);
+    }
+
+    Fixture too_long;
+    too_long.tmpl.think_close = "</thinking>"; /* 11 tokens > ReasoningSpan::kMaxSeq (8): refused */
+    too_long.tmpl.think_starts_open = true;
+    HttpResponse r = chat_post(too_long,
                                 R"({"messages":[{"role":"user","content":"hi"}],
                                     "thinking_token_budget":5})");
     CHECK_EQ(r.status, 400);
-    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("4 tokens") !=
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("11 tokens") !=
           std::string::npos);
 
     Fixture none;

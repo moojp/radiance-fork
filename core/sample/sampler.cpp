@@ -1115,10 +1115,17 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
             if (bounded && think.inside()) {
-                if (think.body < sp.thinking_min_tokens)
-                    suppress_token(p, row, sp.reasoning.close);
-                else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)
-                    force_close(p, row, sp.reasoning.close);
+                if (think.body < sp.thinking_min_tokens) {
+                    if (sp.reasoning.n_close <= 1) {
+                        suppress_token(p, row, sp.reasoning.close);
+                    } else if (think.close_pos + 1 == sp.reasoning.n_close) {
+                        suppress_token(p, row, sp.reasoning.close_seq[sp.reasoning.n_close - 1]);
+                        if (sp.reasoning.close_alt_last >= 0)
+                            suppress_token(p, row, sp.reasoning.close_alt_last);
+                    }
+                } else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget) {
+                    force_close(p, row, think.next_close(sp.reasoning));
+                }
             }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 

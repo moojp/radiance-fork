@@ -664,13 +664,23 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
  * (`starts_open`), or opened by `open` as the first token; the first `close` ends it. A reply that
  * starts any other way has no block. */
 struct ReasoningSpan {
+    static constexpr int kMaxSeq = 8;
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
     /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
      * over, not counted, while the reply has not yet opened its block; -1 for none. */
     int32_t frame = -1;
-    bool known() const { return close >= 0; }
+    /* Optional multi-token BPE sequences (for tokenizers where <think>/</think> are multiple BPE
+     * tokens). When n_close > 1, open_seq/close_seq govern matching and sequential force-close;
+     * open_alt_last / close_alt_last match the newline-merged final token (e.g. ">\n"). */
+    int32_t open_seq[kMaxSeq]  = {};
+    int32_t close_seq[kMaxSeq] = {};
+    uint8_t n_open  = 0;
+    uint8_t n_close = 0;
+    int32_t open_alt_last  = -1;
+    int32_t close_alt_last = -1;
+    bool known() const { return close >= 0 || n_close > 0; }
 };
 
 /* Bounds on a reasoning block's body. A negative maximum is unbounded. */
@@ -686,21 +696,63 @@ struct ReasoningCount {
     State   st = Lead;
     int64_t tokens = 0;           /* reasoning tokens: the markers the reply wrote, and the body */
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
+    uint8_t open_pos = 0;
+    uint8_t close_pos = 0;
 
     void start(const ReasoningSpan& s) {
         st = !s.known() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
+        open_pos = close_pos = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
-            if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
-            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
-            else st = Done;
+            if (s.n_open > 1) {
+                if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
+                const bool last = (open_pos + 1 == s.n_open);
+                const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
+                if (match) {
+                    ++open_pos;
+                    ++tokens;
+                    if (open_pos == s.n_open) st = Think;
+                } else {
+                    st = Done;
+                }
+            } else {
+                if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
+                else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
+                else st = Done;
+            }
         } else if (st == Think) {
             ++tokens;
-            if (tok == s.close) st = Done;
-            else ++body;
+            if (s.n_close > 1) {
+                const bool last = (close_pos + 1 == s.n_close);
+                const bool match = (tok == s.close_seq[close_pos]) ||
+                                   (last && s.close_alt_last >= 0 && tok == s.close_alt_last);
+                if (match) {
+                    ++close_pos;
+                    if (close_pos == s.n_close) {
+                        st = Done;
+                    } else {
+                        ++body;
+                    }
+                } else {
+                    close_pos = (tok == s.close_seq[0]) ? 1 : 0;
+                    ++body;
+                }
+            } else {
+                if (tok == s.close) st = Done;
+                else ++body;
+            }
         }
+    }
+    int32_t next_close(const ReasoningSpan& s) const {
+        if (s.n_close > 1) {
+            const uint8_t k = close_pos < s.n_close ? close_pos : 0;
+            if (k + 1 == s.n_close && s.close_alt_last >= 0) return s.close_alt_last;
+            return s.close_seq[k];
+        }
+        return s.close;
     }
     bool inside() const { return st == Think; }
 };
