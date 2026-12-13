@@ -29,6 +29,7 @@
  * Declaration order is liveness, and the issue order is the recorded pass, so both are kept as they
  * read here. This plugin uses only the public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
+#include <arch/rad_block_hc.h>
 #include "rad_block_ernie_hca.h"
 #include "rad_block_ernie_dsa.h"
 #include "rad_block_ernie_moe.h"
@@ -58,6 +59,8 @@ struct Layer {
     ErnieDsa sparse{};
     ErnieDense dense{};
     ErnieMoe moe{};
+    /* Control-vector projection / CAST steering for this layer (arch/common/rad_block_hc.h). */
+    HcProject proj{};
     /* The layer's calibration inputs (CalibFull sites), -1 where this run records none here: the
      * attention block's input, the query latent, wo_a's eight group inputs, the gated product
      * (o_proj's input), the feed-forward's input, the shared expert's and latent_out's inputs, and
@@ -117,6 +120,11 @@ struct Model {
     rad_buf taps = 0;
     rad_op op_tap[ErnieDspark::kTaps] = {};
     ErnieDspark ds{};
+    /* Control-vector steering (arch/common/rad_block_hc.h): the deployment's vector, the
+     * per-token switch, and the CAST row-gates, declared once in declare() and threaded to
+     * every layer(). Null cvec (the stock deployment) makes every proj.declare a no-op. */
+    const RadControlVector* cvec = nullptr;
+    rad_buf proj_on = 0, row_gates = 0;
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -369,6 +377,11 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, m.mw,
                                      nm.ckpt("%s.block_sparse_moe", pre)));
     RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
+    /* Control-vector projection / CAST steering on the layer's output streams (m.h0 after the ffn
+     * write). Inert when the deployment has no vector or this layer is outside its range
+     * (HcProject::declare). */
+    RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, m.cvec,
+                                  m.proj_on, m.h0, kStreams, 0, m.row_gates));
     /* A drafter tap reads the layer's output: the mean of the streams after its ffn write. */
     for (int t = 0; (m.draft || m.draft_calib) && !g.attn_zero && t < ErnieDspark::kTaps; ++t)
         if (m.tap_at[t] == l) {
@@ -864,6 +877,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                             &m.moe_cfg));
     }
     RAD_ARCH_TRY(stream_buffers(b, m));
+    /* The control vector's per-token switch and CAST row-gates, declared once. All zeros is the
+     * stock model, so a request that does not ask for the vector is unaffected (HcProject). */
+    m.cvec = ctx->cvec;
+    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
+    m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
     RAD_ARCH_TRY(block_wires(b, m));
     RAD_ARCH_TRY(calib_begin(b, m, ctx));
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));
@@ -1054,6 +1072,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else
                 l.ffn_hc.write(c, T);
         }
+        /* The control vector's projection / CAST steering for this layer, applied to the output
+         * streams (in-place on h0) after its write. Inert without a vector (HcProject::step). */
+        l.proj.step(c, batch, 0, T);
         for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
              ++t)
             if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
@@ -1080,6 +1101,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    /* The gated residual applies a control vector after every block's write (HcProject). */
+    out->control_vector_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     /* The trunk this plugin can shard: layers 1..n split their shared expert's intermediate AND
      * fc2 (`ffn_latent_out`) on identical 256-wide latent column slices (IQ8R: a code a weight and
