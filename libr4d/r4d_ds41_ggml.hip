@@ -1437,6 +1437,42 @@ __device__ __forceinline__ void md_unit_iq2xxs(const uint32_t (&raw)[RPW][3], in
     });
 }
 
+/* One unit of RPW rows of IQ3_XXS in md_unit_iq2xxs's form. Gg<IQ3_XXS>::dec gives db times a grid
+ * byte, negated where the value's sign bit is set; |db| times the byte with (sign bit) xor (db's
+ * sign) put into bit 31 is that float bit for bit: a product's magnitude does not depend on its
+ * operands' signs, |db| times a byte has a clear sign bit (a NaN keeps |db|'s), and the values go
+ * into the sums in dec's order. Six instructions a value where the compare and select take seven,
+ * and no mask goes through a scalar register. */
+template <int RPW, int XMX>
+__device__ __forceinline__ void md_unit_iq3xxs(const uint32_t (&raw)[RPW][4], int U, const float* xs,
+                                               int K, int mc, const uint32_t* grid,
+                                               const bool (&ok)[RPW], float (&acc)[RPW][XMX]) {
+    gg_for<4>([&](auto gi) {
+        constexpr int G = decltype(gi)::value;
+        float xv[XMX][8];
+        md_x8<XMX>(xs, K, 32 * U + 8 * G, mc, xv);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r)
+            if (ok[r]) {
+                const uint32_t aux = raw[r][3];
+                const float db = gg_h2f_hw(raw[r][0]) * (0.5f + (float)(aux >> 28)) * 0.5f;
+                const float adb = fabsf(db);
+                const uint32_t dsg = (__float_as_uint(db) >> 31) ? 0xffu : 0u;
+                const uint32_t cw = raw[r][1 + (G >> 1)];
+                const uint32_t g0 = grid[gg_byte(cw, 2 * (G & 1))], g1 = grid[gg_byte(cw, 2 * (G & 1) + 1)];
+                const uint32_t sx = (aux >> (7 * G)) & 127u;
+                const uint32_t sg = (sx | ((__builtin_popcount(sx) & 1u) << 7)) ^ dsg;
+                float w[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float m = adb * (float)gg_byte(t < 4 ? g0 : g1, t % 4);
+                    w[t] = __uint_as_float(__float_as_uint(m) | ((sg << (31 - t)) & 0x80000000u));
+                }
+                md_acc<XMX>(w, xv, mc, acc[r]);
+            }
+    });
+}
+
 /* One step of md_task: the lane's units U, U + 32, ... (UF of them) of its RPW rows. NF > 0: every
  * row exists, and so do the first NF units of every lane (no guards there: straight code the
  * scheduler can interleave); NF = 0: all guarded. */
@@ -1464,7 +1500,7 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
                 }
         }
     });
-    bool fast = T == GG_IQ2_XXS;
+    bool fast = T == GG_IQ2_XXS || T == GG_IQ3_XXS;
     if constexpr (T == GG_IQ1_S) {
         bool bad = false;
         gg_for<UF>([&](auto fi) {
@@ -1478,7 +1514,7 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
         fast = __builtin_amdgcn_ballot_w32(bad) == 0u;
     }
     if (fast) {
-        if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS) {
+        if constexpr (T == GG_IQ1_S || T == GG_IQ2_XXS || T == GG_IQ3_XXS) {
             gg_for<UF>([&](auto fi) {
                 constexpr int F = decltype(fi)::value;
                 const int V = U + 32 * F;
@@ -1488,6 +1524,8 @@ __device__ __forceinline__ void md_step(const uint8_t* const (&wr)[RPW], const b
                 if (F < NF || V < UK) {
                     if constexpr (T == GG_IQ1_S)
                         md_unit_iq1s<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
+                    else if constexpr (T == GG_IQ3_XXS)
+                        md_unit_iq3xxs<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
                     else
                         md_unit_iq2xxs<RPW, XMX>(raw[F], V, xs, K, mc, (const uint32_t*)tab, ok, acc);
                 }
