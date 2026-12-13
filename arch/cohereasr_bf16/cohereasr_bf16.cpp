@@ -129,7 +129,7 @@ struct Encoder {
 
     rad_weight s_c0_w = 0, s_c0_b = 0, s_c1_w = 0, s_c1_b = 0, s_p1_w = 0, s_p1_b = 0;
     rad_weight s_c2_w = 0, s_c2_b = 0, s_p2_w = 0, s_p2_b = 0, s_out_w = 0, s_out_b = 0;
-    rad_buf b_s0 = 0, b_s1 = 0, b_s2 = 0, b_s3 = 0, b_x = 0;
+    rad_buf b_s0 = 0, b_s1 = 0, b_s2 = 0, b_s3 = 0, b_s4 = 0, b_x = 0;
     rad_op  op_c0 = 0, op_silu0 = 0, op_c1 = 0, op_p1 = 0, op_silu1 = 0, op_c2 = 0, op_p2 = 0,
             op_silu2 = 0, op_out = 0, op_pos = 0;
 
@@ -235,6 +235,7 @@ int Encoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     b_s1 = decl_b(b, nm.f("sub.s1"), RAD_BF16, { (P / 4) * w1, chan });
     b_s2 = decl_b(b, nm.f("sub.s2"), RAD_BF16, { (P / 4) * w1, chan });
     b_s3 = decl_b(b, nm.f("sub.s3"), RAD_BF16, { R * wq, chan });
+    b_s4 = decl_b(b, nm.f("sub.s4"), RAD_BF16, { R, wq, chan });
     b_x  = decl_b(b, nm.f("enc.x"),   RAD_BF16, { R, hidden });
     op_c0 = conv2d_op(b, 1, dt, P, mel, 1, chan, 3, 3, 2, 1, 1, 1, s_c0_w, s_c0_b, b_s0, b_s0);
     op_silu0 = silu_op(b, 1, dt, (P / 2) * w0, chan, b_s0);
@@ -244,9 +245,9 @@ int Encoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     op_silu1 = silu_op(b, 1, dt, (P / 4) * w1, chan, b_s2);
     op_c2 = conv2d_op(b, 1, dt, P / 4, w1, chan, chan, 3, 3, 2, 1, 4, 4, s_c2_w, s_c2_b,
                        b_s2, b_s3);
-    op_p2 = gemm_op(b, 1, dt, R * wq, chan, chan, s_p2_w, s_p2_b, { b_s3 }, b_s3);
-    op_silu2 = silu_op(b, 1, dt, R * wq, chan, b_s3);
-    op_out = gemm_op(b, 1, dt, R, hidden, flat, s_out_w, s_out_b, { b_s3 }, b_x);
+    op_p2 = gemm_op(b, 1, dt, R * wq, chan, chan, s_p2_w, s_p2_b, { b_s3 }, b_s4);
+    op_silu2 = silu_op(b, 1, dt, R * wq, chan, b_s4);
+    op_out = gemm_op(b, 1, dt, R, hidden, flat, s_out_w, s_out_b, { b_s4 }, b_x);
 
     b_h   = decl_b(b, nm.f("enc.h"),   RAD_BF16, { R, hidden });
     b_gu  = decl_b(b, nm.f("enc.gu"),  RAD_BF16, { R, 2 * ffn });
@@ -396,9 +397,9 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_c2, Pn / 4, brows(b_s2, (Pn / 4) * w1), RAD_W(s_c2_w), cu, valid,
                 brows(b_s3, Rn * wq), RAD_W(s_c2_b));
     RAD_ISSUE_N(c, op_p2, Rn * wq, brows(b_s3, Rn * wq), RAD_W(s_p2_w), RAD_W(s_p2_b),
-                RAD_NONE, brows(b_s3, Rn * wq));
-    RAD_ISSUE_N(c, op_silu2, Rn * wq, brows(b_s3, Rn * wq), brows(b_s3, Rn * wq));
-    RAD_ISSUE_N(c, op_out, Rn, brows(b_s3, Rn * wq), RAD_W(s_out_w), RAD_W(s_out_b), RAD_NONE,
+                RAD_NONE, brows(b_s4, Rn));
+    RAD_ISSUE_N(c, op_silu2, Rn * wq, brows(b_s4, Rn), brows(b_s4, Rn));
+    RAD_ISSUE_N(c, op_out, Rn, brows(b_s4, Rn), RAD_W(s_out_w), RAD_W(s_out_b), RAD_NONE,
                 brows(b_x, Rn));
     RAD_ISSUE_N(c, op_pos, Rn, brows(b_pos, Rn));
 

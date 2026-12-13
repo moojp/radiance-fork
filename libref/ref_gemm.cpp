@@ -278,6 +278,7 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
         res = &res_copy;
     }
 
+    if (spans_overlap(A, Y)) return RAD_E_INVAL;
     const Mat ma = as_mat(A, K);
     if (joined) {
         const int st = gemm_scaled_rows(ma, B, Y, bias, M, N, K);
