@@ -3270,6 +3270,10 @@ static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* 
         RAD_WARN("cohere-asr: the feature extractor dithers its input by %.3g; that noise is "
                  "below the bf16 the features are staged in and is not reproduced", dither);
     c->tok_audio = (int32_t)rad_meta_geti(&m, "audio_token_id", -1);
+    c->tok_start = (int32_t)rad_meta_geti(&m, "audio_start_token_id",
+                                          rad_meta_geti(&m, "boa_token_id", -1));
+    c->tok_end   = (int32_t)rad_meta_geti(&m, "audio_end_token_id",
+                                          rad_meta_geti(&m, "eoa_token_id", -1));
     if (c->rate <= 0 || c->hop <= 0 || c->fft < 2 || (c->fft & (c->fft - 1)) != 0 ||
         c->win_length <= 0 || c->win_length > c->fft || c->n_mels <= 0) {
         if (why) *why = "the container's Cohere-ASR feature configuration is incomplete "
@@ -3764,9 +3768,10 @@ int Processor::audio_cohere(const std::vector<float>& samples, std::shared_ptr<I
     it->patch_dim = nm;
     it->n_patch = frames;
     it->valid = (int32_t)real;
-    it->rows_h = (int32_t)rows;
-    it->rows_w = 1;
-    it->seg_rows = 1;
+    it->rows_h = 0;
+    it->rows_w = 0;
+    it->seg_rows = 0;
+    it->rope_1d = true;
     it->n_seg = rows > 0 ? 1 : 0;
     it->pixels.assign((size_t)(frames * nm), 0);
     for (int64_t t = 0; t < real; ++t) {
@@ -3774,13 +3779,14 @@ int Processor::audio_cohere(const std::vector<float>& samples, std::shared_ptr<I
         const double* src = logmel.data() + (size_t)(t * nm);
         for (int64_t b = 0; b < nm; ++b) dst[b] = rad_f32_to_bf16((float)src[b]);
     }
+    const int32_t ph = c.tok_audio >= 0 ? c.tok_audio : c.tok_start;
     content_key(*it, &it->key_hi, &it->key_lo);
     it->expand.push_back(c.tok_start);
     if (rows > 0) {
         it->seg_at.push_back(1);
-        it->expand.push_back(c.tok_audio >= 0 ? c.tok_audio : c.tok_start);
+        it->expand.push_back(ph);
     } else it->encoded = true;
-    it->expand.push_back(c.tok_end);
+    if (c.tok_end >= 0) it->expand.push_back(c.tok_end);
     *out = std::move(it);
     return RAD_OK;
 }
