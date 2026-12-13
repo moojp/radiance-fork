@@ -4648,10 +4648,61 @@ bool vmem_maps_return(int dev) {
     return ok[dev];
 }
 
+/* Whether this process can reserve address space at all. A reservation is not a card's (HSA hands
+ * out one virtual address space), so this is asked once. The runtime can say yes to the virtual
+ * memory API and still refuse every reservation: on Vega 20 (gfx906) with the ROCm 7.2 runtime
+ * on Linux 6.8's amdgpu, hsa_amd_vmem_address_reserve_align fails while vmem_maps_return() has
+ * nothing to object to, and every elastic pool then refused its reservation and the load died.
+ * So one range is reserved and freed here, before any pool is sized, and a refusal turns virtual
+ * memory management off for the run: pools are carved whole, as on a driver without it.
+ * a_vmem_reserve() holds the same line if the probe passes and a later first reservation fails. */
+std::atomic<bool> g_vres_any{false};     /* a reservation has succeeded in this process */
+std::atomic<bool> g_vres_off{false};     /* reservations refused: run without vmem */
+
+void vmem_reserve_off(const char* why) {
+    static std::once_flag said;
+    g_vres_off.store(true, std::memory_order_release);
+    std::call_once(said, [why] {
+        RAD_WARN("device: %s, so the run goes without virtual memory management: every pool is "
+                 "carved whole at load (it cannot shrink or be parked), as on a driver without "
+                 "it. Seen on gfx906 with the ROCm 7.2 runtime on Linux 6.8", why);
+    });
+}
+
+bool vmem_reserves(int64_t align) {
+    static std::once_flag once;
+    std::call_once(once, [align] {
+        /* Address space only, nothing backs it: a size like a KV pool's, at the pool alignment.
+         * The probe decides; the runtime's own answer about its API only words the warning. */
+        constexpr int64_t kProbe = 1LL << 30;
+        void* p = nullptr;
+        const hsa_status_t st =
+            hsa_amd_vmem_address_reserve_align(&p, (size_t)kProbe, 0, (uint64_t)align, 0);
+        if (st == HSA_STATUS_SUCCESS && p) {
+            (void)hsa_amd_vmem_address_free(p, (size_t)kProbe);
+            return;
+        }
+        bool api = true;
+        const bool said =
+            hsa_system_get_info((hsa_system_info_t)HSA_AMD_SYSTEM_INFO_VIRTUAL_MEM_API_SUPPORTED,
+                                &api) == HSA_STATUS_SUCCESS;
+        const char* why = nullptr;
+        (void)hsa_status_string(st, &why);
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "the runtime refused to reserve 1 GiB of address space (%s%s)",
+                      why && *why ? why : "no reason given",
+                      said && !api ? "; it reports no virtual memory API" : "");
+        vmem_reserve_off(msg);
+    });
+    return !g_vres_off.load(std::memory_order_acquire);
+}
+
 int64_t a_vmem_granularity(void) {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= (int)G().dev.size()) return 0;
     if (!vmem_maps_return(dev)) return 0;
+    if (!vmem_reserves((int64_t)RAD_ALIGN_POOL)) return 0;
     size_t gran = 0;
     if (hsa_amd_memory_pool_get_info(G().dev[(size_t)dev].vram,
                                      HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_REC_GRANULE, &gran) !=
@@ -4677,8 +4728,14 @@ void* a_vmem_reserve(int64_t bytes, int64_t align) {
             HSA_STATUS_SUCCESS || !p) {
         device_set_error("vmem: %lld bytes of address space could not be reserved",
                          (long long)bytes);
+        /* The first reservation of the run: nothing is elastic yet, so turning vmem off here is
+         * still consistent, and Pool::init_elastic carves the pool whole instead. A refusal
+         * after one has succeeded is an ordinary failure. */
+        if (!g_vres_any.load(std::memory_order_acquire))
+            vmem_reserve_off("the runtime refused the run's first address reservation");
         return nullptr;
     }
+    g_vres_any.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(g_vres_mu);
     g_vres.push_back({ (uintptr_t)p, (uintptr_t)p + (uintptr_t)bytes, dev });
     return p;

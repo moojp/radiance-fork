@@ -118,6 +118,11 @@ int Pool::init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocato
     if (bytes_ <= 0) return RAD_OK;
 
     const int rc = vm_.reserve(bytes_, RAD_ALIGN_POOL);
+    if (rc < 0 && !VMem::supported()) {
+        /* The device layer found it cannot reserve at all (it has said why, once) and turned
+         * virtual memory management off for the run: carve this pool whole, as above. */
+        return init(nm, bytes, kind, a);
+    }
     if (rc < 0) {
         /* Refuse; never retry smaller. A failed address reservation on a 64-bit card is a bug,
          * not a budget limit. */
