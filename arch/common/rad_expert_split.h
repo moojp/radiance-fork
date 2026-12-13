@@ -10,7 +10,8 @@
  * It is for a machine whose cards are not on equal links: a rank given few enough experts holds
  * all of them in VRAM, so none is streamed to it over its link, and the ranks on the faster links
  * take the rest. What the counts should be depends on the links and on what a card holds, so the
- * deployment states them.
+ * deployment states them. Which card each rank runs on the engine picks itself
+ * (core/rank_cards.h): the ranks with the most experts take the widest links.
  *
  * A list that does not fit the model or the world is refused, not ignored: the function returns
  * false with *given true, and the caller stops the start, naming the list. A rank at or past

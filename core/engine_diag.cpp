@@ -7,6 +7,7 @@
 #include "engine_priv.h"
 #include "device/device.h"
 #include "mm/media.h"
+#include "rank_cards.h"
 
 #include <algorithm>
 
@@ -33,6 +34,45 @@ void Engine::identify_devices(const std::vector<std::string>& names) {
 
 void Engine::print_unsupported_banner() {
     for (const std::string& l : diag::unsupported_banner()) RAD_WARN("%s", l.c_str());
+}
+
+void Engine::pair_ranks_with_links(std::vector<int>* devs) {
+    const int n = cfg_.tp;
+    if (n < 2 || cfg_.expert_split.empty() || (int)devs->size() < n) return;
+    const diag::Facts f = hardware_facts(false);
+    std::vector<RankCard> cards((size_t)n);
+    std::vector<std::string> bdf((size_t)n), link((size_t)n);
+    for (int i = 0; i < n; ++i)
+        for (const diag::CardFacts& c : f.cards) {
+            if (c.device != (*devs)[(size_t)i]) continue;
+            /* The narrowest hop at its rated rate: an idle link parks below it, and the root port
+             * above an on-card switch can be narrower than the card's own link. */
+            RankCard& k = cards[(size_t)i];
+            for (const diag::PciHop& h : c.chain) {
+                const int64_t r = rad_link_rate(h.max_speed, h.max_width);
+                if (r <= 0 || (k.link > 0 && r >= k.link)) continue;
+                k.link = r;
+                link[(size_t)i] = diag::link_text(h.max_speed, h.max_width);
+            }
+            if (!c.gfx.empty() && c.vram_total > 0) k.chip = c.gfx + " " + std::to_string(c.vram_total);
+            bdf[(size_t)i] = c.bdf;
+        }
+    const std::vector<int> order = rad_rank_cards(cfg_.expert_split, cards);
+    std::vector<int> head((size_t)n);
+    std::string value;
+    bool moved = false;
+    for (int i = 0; i < n; ++i) {
+        const int j = order[(size_t)i];
+        moved = moved || j != i;
+        head[(size_t)i] = (*devs)[(size_t)j];
+        value += fmt("%srank %d %s (%s)", i ? ", " : "", i, bdf[(size_t)j].c_str(), link[(size_t)j].c_str());
+    }
+    if (!moved) return;
+    std::copy(head.begin(), head.end(), devs->begin());
+    if (!cfg_.devices.empty()) cfg_.devices = *devs;
+    decide("rank-cards", value,
+           "--expert-split " + cfg_.expert_split + ": the ranks with the most experts take the cards "
+           "with the widest links, so the fewest are streamed over the narrowest");
 }
 
 int Engine::check_configuration(const std::vector<int>& devs) {

@@ -1361,6 +1361,10 @@ private:
     std::vector<DevId> dev_ids_;
     std::string        runtime_version_;
     void identify_devices(const std::vector<std::string>& names);
+    /* Under an uneven --expert-split, moves the ranks' cards so the ranks with the most experts
+     * take the widest links (rank_cards.h); `devs` and, when given, cfg_.devices are reordered in
+     * place, before anything names a rank's card. */
+    void pair_ranks_with_links(std::vector<int>* devs);
     /* The machine settings startup refuses (diag::incompatible) for the cards the ranks take, asked
      * before anything loads: RAD_E_UNSUPPORTED with each one and its fix on an E line, or under
      * --proceed-with-incompatible-configuration each on a W line and the start goes on. */

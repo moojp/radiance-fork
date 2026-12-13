@@ -170,7 +170,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
-| `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
+| `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
 | `reasoning-effort-budgets` | `{}` | Per-effective-effort thinking ranges, e.g. `{low: {min-tokens: 64, max-tokens: 1024}}` |

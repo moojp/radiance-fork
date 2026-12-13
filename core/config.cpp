@@ -1708,7 +1708,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the routed experts a layer each rank holds, comma-separated in\n"
                 "rank order, even counts summing to the model's (deepseek41,\n"
                 "glm5next). A rank given few enough to hold them all in VRAM\n"
-                "streams none over its link. Empty (default): the even split", &Config::expert_split, "even"),
+                "streams none over its link. The ranks with the most take the\n"
+                "cards with the widest links. Empty (default): the even split", &Config::expert_split, "even"),
         opt_str("--weight-sidecar", "FILE",
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
