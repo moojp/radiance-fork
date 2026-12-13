@@ -103,24 +103,29 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
                           (force_buffered ? RAD_DIO_BUFFERED
                                           : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
     std::string path;
+    std::string path_key;
     int frc = RAD_E_IO;
-    for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
-        path = new_ckpt_file(dir);
-        errno = 0;
-        frc = file_.open_named(path.c_str(), dio_flags);
-        if (frc == RAD_OK) break;
-        if (errno != EEXIST) return frc;
+    {
+        /* Create the file and register it as live under one lock. A sweep in another thread of
+         * this process (an open_disk on the same dir) takes this lock before it removes a file
+         * with our PID, so it never sees one created but not registered yet, and removes it. */
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
+            path = new_ckpt_file(dir);
+            errno = 0;
+            frc = file_.open_named(path.c_str(), dio_flags);
+            if (frc == RAD_OK) break;
+            if (errno != EEXIST) return frc;
+        }
+        if (frc == RAD_OK) {
+            path_key = ckpt_path_key(path);
+            g_open_ckpt_paths.insert(path_key);
+        }
     }
     if (frc != RAD_OK) {
         RAD_ERR("checkpoint store: could not create unique checkpoint file in %s after %d attempts",
                 dir, kMaxOpenRetries);
         return frc;
-    }
-
-    const std::string path_key = ckpt_path_key(path);
-    {
-        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
-        g_open_ckpt_paths.insert(path_key);
     }
     auto release_open_path = [&]() {
         std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
