@@ -364,6 +364,7 @@ REF_OP_DECL(ref_router_gemm_topk_scatter);
 REF_OP_DECL(ref_moe_gemm);
 REF_OP_DECL(ref_moe_gemm_q);
 REF_OP_DECL(ref_moe_gemm_q_mod4);
+REF_OP_DECL(ref_moe_gemm_q_sparse6);
 REF_OP_DECL(ref_moe_gemm_w4a8);
 REF_OP_DECL(ref_moe_gemm_w4a4);
 REF_OP_DECL(ref_scale_rows);

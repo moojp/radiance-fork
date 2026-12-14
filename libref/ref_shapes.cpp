@@ -2225,6 +2225,45 @@ SHAPE_FN(moe_gemm_q) {
     return moe_gemm_q_classes(p, n_p, operand, "moe_gemm_q", 2, Nc, Kc, out);
 }
 
+int ref_moe_gemm_q_sparse6_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t N0 = gi(p, n_p, "N", 0), K0 = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0);
+    const int64_t k  = gi(p, n_p, "top_k", 0);
+    int64_t g = gi(p, n_p, "group", 0);
+    if (M <= 0 || N0 <= 0 || K0 <= 0 || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    /* A single compact table holds the local regular experts. Global routing
+     * offsets still include each absent run, whose output must be zero. */
+    const int64_t N = N0, K = K0;
+    const int64_t skip = gi(p, n_p, "skip_mod6", -1);
+    if (skip < 0 || skip > 5) return RAD_E_UNSUPPORTED;
+    const int64_t ne0 = ne - (ne + 5 - skip) / 6;
+    if (g <= 0) g = K;
+    const MoeScaleGrid sg = moe_scale_grid(p, n_p, g);
+    if (sg.rows <= 0 || sg.k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
+    const char* kind = gs(p, n_p, "dtype");
+    const bool mx = kind && !std::strcmp(kind, "mxfp4a8");
+    const auto SD = kind && !std::strcmp(kind, "fp8a8f32") ? (uint32_t)RAD_F32 : D;
+    const MoeCodes cd = moe_codes(p, n_p);
+    /* The K one activation scale covers: `a_group` where stated, else `group`. */
+    const int64_t ag = gi(p, n_p, "a_group", g) > 0 ? gi(p, n_p, "a_group", g) : g;
+    o.t(cd.a, { AR, K });                             /* a -- E4M3 or int8 codes, see `a_order` */
+    o.t((uint32_t)RAD_F32, { AR, (K + ag - 1) / ag }); /* a_scale */
+    /* w -- the local experts; mxfp4a8 carries e2m1 codes with an E8M0 byte per (row, 32 of K) */
+    o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne0, N0, K0 });
+    if (mx) o.t_idx_dt(RAD_U8, { ne0, N0, (K0 + 31) / 32 }, 0, 127, 0);    /* w_scale */
+    else    o.t(SD, { ne0, (N0 + sg.rows - 1) / sg.rows, (K0 + sg.k - 1) / sg.k });
+    o.t_idx({ M * k }, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* sorted_tok */
+    o.t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);   /* expert_offset */
+    o.t(D, { M * k, N });                             /* y -- in sorted order */
+    o.skip();                                         /* split -- optional */
+    return o.finish("moe_gemm_q_sparse6", operand, out);
+}
+
 SHAPE_FN(moe_gemm_q_mod4) {
     const int64_t N0 = G("N"), K0 = G("K");
     const int64_t Nc[4] = { N0, GD("N_1", N0), GD("N_2", N0), GD("N_3", N0) };

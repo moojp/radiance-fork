@@ -2710,7 +2710,7 @@ TEST(op_vocabulary) {
          * issues them has no other host path. */
         "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "dflash_conv",
         "router_topk", "moe_scatter", "router_topk_scatter", "router_gemm_topk_scatter",
-        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
+        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_sparse6", "moe_gather",
         "row_topk",
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
@@ -9757,7 +9757,6 @@ TEST(reference_attention_validates_all_outer_bounds_and_biases_before_writing) {
     }
 }
 
-RAD_TEST_MAIN()
 
 /* scatter_rows: the three rules that distinguish it from the gather it mirrors, each because the
  * destination is live memory (a KV pool other sequences use) rather than a fresh buffer. */
@@ -14202,6 +14201,12 @@ std::vector<Geo> geometries() {
         G("moe_gemm_q_mod4", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 5)
                                      .i("top_k", 2).i("group", 128).s("a_order", "sorted")
                                      .s("dtype", "fp8a8")),
+        G("moe_gemm_q_sparse6", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 13)
+                                     .i("top_k", 2).i("group", 128).i("skip_mod6", 0)
+                                     .s("a_order", "token").s("dtype", "fp8a8")),
+        G("moe_gemm_q_sparse6", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 13)
+                                     .i("top_k", 2).i("group", 128).i("skip_mod6", 5)
+                                     .s("a_order", "sorted").s("dtype", "w4a8")),
         G("moe_gather", "M", 3, a.i("M", R).i("n", 8).i("top_k", 2).s("dtype", "f32")),
         G("row_topk", "M", 3, a.i("M", R).i("N", 20).i("R", 4).s("dtype", "f32")),
         G("row_topk_merge", "M", 3, a.i("M", R).i("R", 4).i("world_size", 2).s("dtype", "f32")),
@@ -15544,3 +15549,39 @@ TEST(hc_cast_add_geodesic_scale_invariant_and_safe) {
     CHECK_NEAR(h.at(4), -1.0, 1e-6);
     CHECK_NEAR(h.at(5), 0.0, 1e-6);
 }
+
+TEST(op_moe_gemm_q_sparse6_keeps_global_routes) {
+    const int64_t ne = 13, N = 2, K = 3, top_k = 2, M = 7, Trows = M * top_k;
+    for (int skip = 0; skip < 6; ++skip) for (bool sorted_a : {false, true}) {
+        const int64_t count = ne - (ne + 5 - skip) / 6;
+        T act(RAD_F32, {sorted_a ? Trows : M, K});
+        std::vector<float> av((size_t)(sorted_a ? Trows : M) * K);
+        for (size_t i = 0; i < av.size(); ++i) av[i] = (float)(i % 7 + 1);
+        act.f(av);
+        T as(RAD_F32, {sorted_a ? Trows : M, 1});
+        as.f(std::vector<float>((size_t)(sorted_a ? Trows : M), 1.0f));
+        T w(RAD_F32, {count, N, K}), ws(RAD_F32, {count, 1, 1});
+        std::vector<float> weights;
+        for (int64_t e = 0; e < ne; ++e) if (e % 6 != skip)
+            for (int64_t n = 0; n < N; ++n) for (int64_t k = 0; k < K; ++k)
+                weights.push_back((float)(10 * e + 3 * n + k));
+        w.f(weights); ws.f(std::vector<float>((size_t)count, 1.0f));
+        T sorted(RAD_I32, {Trows}), off(RAD_I32, {ne + 1}), y(RAD_F32, {Trows, N});
+        std::vector<int64_t> ids, offsets;
+        for (int64_t i = 0; i < Trows; ++i) ids.push_back(i < ne ? i : -1);
+        for (int64_t i = 0; i <= ne; ++i) offsets.push_back(i);
+        sorted.n(ids); off.n(offsets); y.f(std::vector<float>((size_t)Trows * N, -999));
+        A a;
+        a.t(act).t(as).t(w).t(ws).t(sorted).t(off).t(y)
+         .i("M", M).i("N", N).i("K", K).i("n_expert", ne).i("top_k", top_k)
+         .i("skip_mod6", skip).s("a_order", sorted_a ? "sorted" : "token").s("dtype", "f32");
+        REQUIRE_EQ(run("moe_gemm_q_sparse6", a), RAD_OK);
+        for (int64_t e = 0; e < Trows; ++e) for (int64_t n = 0; n < N; ++n) {
+            float want = 0;
+            if (e < ne && e % 6 != skip) for (int64_t k = 0; k < K; ++k)
+                want += act.at((sorted_a ? e : e / top_k) * K + k) * (float)(10 * e + 3 * n + k);
+            CHECK_EQ(y.at(e * N + n), want);
+        }
+    }
+}
+RAD_TEST_MAIN()

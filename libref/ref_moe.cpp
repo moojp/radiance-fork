@@ -393,7 +393,7 @@ static TileFn pick_cb_tile(uint32_t da) {
 }
 
 static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
-    const int n_opd = quant ? (ncls == 4 ? 13 : 9) : 5;
+    const int n_opd = quant ? (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) : 5;
     if (!have(a, n_opd)) return RAD_E_INVAL;
     const RadTensor* A      = &a->t[0];
     const RadTensor* as_    = quant ? t_in(a, 1) : nullptr;
@@ -401,13 +401,15 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     const RadTensor* ws_    = quant ? t_in(a, 3) : nullptr;
     const RadTensor* sorted = &a->t[quant ? 4 : 2];
     const RadTensor* off    = &a->t[quant ? 5 : 3];
-    const RadTensor* Y      = &a->t[quant ? (ncls == 4 ? 12 : 8) : 4];
+    const RadTensor* Y      = &a->t[quant ? (ncls == 4 ? 12 : ncls == 1 ? 6 : 8) : 4];
     /* The quantised arm's experts are two tables by parity (see ref_registry.cpp), or four by
      * expert number mod 4 for `moe_gemm_q_mod4`; the plain arm has one, every expert in class 0. */
-    const RadTensor* W1     = quant ? &a->t[6] : W;
-    const RadTensor* ws1_   = quant ? t_in(a, 7) : nullptr;
+    const RadTensor* W1     = quant && ncls != 1 ? &a->t[6] : W;
+    const RadTensor* ws1_   = quant && ncls != 1 ? t_in(a, 7) : nullptr;
     const bool two = quant;
     const int  nc  = quant ? ncls : 1;
+    const int skip = quant && ncls == 1 ? (int)p_int(a, "skip_mod6", -1) : -1;
+    if (quant && ncls == 1 && (skip < 0 || skip > 5)) return RAD_E_SHAPE;
     const RadTensor* Wq[4]  = { W, W1, quant && nc == 4 ? &a->t[8] : W,
                                 quant && nc == 4 ? &a->t[10] : W };
     const RadTensor* wsq[4] = { ws_, ws1_, quant && nc == 4 ? t_in(a, 9) : nullptr,
@@ -442,7 +444,8 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         if (Nq[q] <= 0 || Kq[q] <= 0 || Nq[q] % parts) return RAD_E_SHAPE;
         if (Nq[q] > N) N = Nq[q];
         if (Kq[q] > K) K = Kq[q];
-        const int64_t neq = (n_expert + nc - 1 - q) / nc;
+        const int64_t neq = skip >= 0 ? n_expert - (n_expert + 5 - skip) / 6
+                                      : (n_expert + nc - 1 - q) / nc;
         if (neq > 0 && (Wq[q]->rank < 3 || Wq[q]->shape[0] < neq)) return RAD_E_SHAPE;
     }
     const int64_t T = numel(Y) / N;
@@ -476,10 +479,11 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     std::vector<CbScale>   cbs;
     bool codebook = false;
     for (int64_t e = 0; e < n_expert; ++e) {
+        if (skip >= 0 && e % 6 == skip) continue;
         const int q = (int)(e % nc);
         const RadTensor* tw = Wq[q];
         const RadTensor* ts = wsq[q];
-        const int64_t ix = e / nc;
+        const int64_t ix = skip >= 0 ? e - (e + 5 - skip) / 6 : e / nc;
         const int64_t n = Nq[q], k = Kq[q];
         en[(size_t)e] = n;
         ek[(size_t)e] = k;
@@ -495,7 +499,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
             CbTensor ct;
             const int jc = cb_codes(we[(size_t)e], n, k, &ct);
             if (jc < 0) return jc;
-            if (e == 0 && jc > 0) {
+            if (e == (skip == 0 ? 1 : 0) && jc > 0) {
                 codebook = true;
                 cbt.resize((size_t)n_expert);
                 cbs.resize((size_t)n_expert);
@@ -538,7 +542,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
                 if (ld_int(off->dtype, off->data, offlin(off, mid)) <= i) lo = mid; else hi = mid;
             }
             const int64_t tok = sorted_a ? i : flat / top_k;
-            if (tok < AR) { e = lo; tk[(size_t)i] = tok; }
+            if (tok < AR && !(skip >= 0 && lo % 6 == skip)) { e = lo; tk[(size_t)i] = tok; }
         }
         ex[(size_t)i] = e;
         const int64_t fc = e >= 0 ? en[(size_t)e] / parts : 0;
@@ -1081,3 +1085,5 @@ int ref_logit_rerank(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+int ref_moe_gemm_q_sparse6(const RadArgs* a, RadStream) { return moe_gemm_impl(a, true, 1); }
