@@ -176,18 +176,21 @@ std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tok
                          "Said once.");
             }
         } else if (!take_warned_.exchange(true)) {
+            std::string why;
+            (void)parcel_layout_.can_slice_to(want, &why);
             RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
                      "prefill end's (TP=%d %s a slot for %lld tokens and %s of state, here TP=%d "
                      "%s, %lld and %s): the two ends must match on architecture, vocabulary, "
                      "cache dtypes, rotary scaling and state layout (same --tp, or TP=1 prefill "
-                     "-> TP=N decode). Its prompts are computed on the decode end. Said once.",
+                     "-> TP=N decode). Refused: %s. Its prompts are computed on the decode end. "
+                     "Said once.",
                      (int)want.tp,
                      humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
                      humanb(want.snap_bytes).c_str(),
                      (int)parcel_layout_.tp,
                      humanb(parcel_layout_.slot_bytes).c_str(),
                      (long long)parcel_layout_.block_tokens,
-                     humanb(parcel_layout_.snap_bytes).c_str());
+                     humanb(parcel_layout_.snap_bytes).c_str(), why.c_str());
         }
         return nullptr;
     }

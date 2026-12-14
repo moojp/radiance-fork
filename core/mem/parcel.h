@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <string>
 #include <vector>
 
 namespace rad {
@@ -194,7 +195,7 @@ struct ParcelLayout {
     /* Directional compatibility: `this` (prefill producer, TP=M) can be sliced/adapted into `dec`
      * (decode consumer, TP=N) for arbitrary M >= 1, N >= 1 (including uneven remainder_place head
      * splits, partial KV replication, multi-part [q|k|v] conv slicing, and conv_slots padding). */
-    bool can_slice_to(const ParcelLayout& dec) const;
+    bool can_slice_to(const ParcelLayout& dec, std::string* why = nullptr) const;
     bool compatible_with(const ParcelLayout& dec) const {
         return geom_matches(dec) || can_slice_to(dec);
     }

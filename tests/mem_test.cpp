@@ -11328,3 +11328,45 @@ TEST(staged_parcel_slices_into_tensor_parallel_as_one_rank_would) {
     slice_parcel_snapshot(back.data(), one, hp.data(), pp);
     CHECK_EQ(std::memcmp(back.data(), h1.data(), h1.size()), 0);
 }
+
+/* Two KV heads over four tensor-parallel ranks: each head is replicated on two ranks (Geom::kv_off),
+ * which the decode layout knows only through the plugin's head span. With it a pipeline's whole
+ * heads slice in; without it the ranks' heads lie end to end as four heads and the parcel is
+ * refused, with the reason named. */
+TEST(staged_parcel_slices_into_replicated_kv_heads_by_head_span) {
+    const int64_t ph = 1024;   /* one head's bytes in a layer block */
+    auto paged = [&](int32_t tp, std::vector<int64_t> off, std::vector<int64_t> bytes,
+                     int64_t total) {
+        ParcelLayout L;
+        L.tp = tp;
+        L.slot_bytes = 4096;
+        L.block_tokens = 16;
+        L.base_sig = 0x77;
+        L.sig = 0x100 + (uint64_t)tp;
+        L.rank_ck_off.assign((size_t)tp, 0);
+        L.rank_ck_bytes.assign((size_t)tp, 0);
+        ParcelLayout::PagedGroup g;
+        g.n_layers = 4;
+        g.block_size = 16;
+        g.per_head_bytes = ph;
+        g.total_layer_bytes = total;
+        g.rank_layer_off = std::move(off);
+        g.rank_layer_bytes = std::move(bytes);
+        g.rank_group_off.assign((size_t)tp, 0);
+        g.rank_host_off.assign((size_t)tp, 0);
+        L.paged_groups.push_back(g);
+        return L;
+    };
+    ParcelLayout pp = paged(4, { 0, 0, 0, 0 }, { 2 * ph, 2 * ph, 2 * ph, 2 * ph }, 2 * ph);
+    pp.staged = true;
+    pp.paged_groups[0].replicated = true;
+    pp.paged_groups[0].rank_layer_map = { { 3 }, { 2 }, { 1 }, { 0 } };
+
+    const ParcelLayout span = paged(4, { 0, 0, ph, ph }, { ph, ph, ph, ph }, 2 * ph);
+    std::string why;
+    CHECK(pp.can_slice_to(span, &why));
+
+    const ParcelLayout end_to_end = paged(4, { 0, ph, 2 * ph, 3 * ph }, { ph, ph, ph, ph }, 4 * ph);
+    CHECK(!pp.can_slice_to(end_to_end, &why));
+    CHECK(why.find("whole-layer bytes differ") != std::string::npos);
+}

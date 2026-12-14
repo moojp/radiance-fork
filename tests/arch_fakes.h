@@ -543,6 +543,14 @@ extern "C" int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 /* Recorded like zero, and like the real builder refused on a zero or unpaged group. Not part of
  * graph_hash(): the flag changes what a host tier slot holds, not the graph, so the pinned
  * graphs stand. */
+extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off,
+                                      int64_t n_head_all) {
+    if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
+    const RecKV& k = b->kv_groups[g - 1];
+    return (head_off >= 0 && n_head_all > 0 && head_off + k.d.n_head_kv <= n_head_all)
+               ? RAD_OK : RAD_E_INVAL;
+}
+
 extern "C" int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     RecKV& k = b->kv_groups[g - 1];

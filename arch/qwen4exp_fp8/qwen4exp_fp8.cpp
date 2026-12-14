@@ -1021,6 +1021,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The MTP head's layer shares this group. */
         m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
         g.kv_dtype = rad_dtype_name(fd.dtype);
+        /* Which of the model's KV heads this rank holds, so a parcel can be sliced between
+         * layouts (engine_kv.cpp, resolve_head_span): with fewer KV heads than attention ranks a
+         * head is replicated over attn_world / n_head_kv_all ranks (Geom::kv_off), else the
+         * heads split evenly; a pipeline stage (world 1) holds them all. Without it the layout
+         * lays the ranks' heads end to end, so a replicated head counts once per rank. */
+        if (m.kv_full && g.n_head_kv_all > 0) {
+            const int64_t aw = g.attn_world, ar = g.attn_rank;
+            const int64_t head_off = aw > g.n_head_kv_all ? ar / (aw / g.n_head_kv_all)
+                                                          : ar * g.n_head_kv;
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
+        }
 
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
