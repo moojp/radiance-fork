@@ -5756,6 +5756,7 @@ TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
             f32("emb_in.proj_hid.bias", { D }, [](int64_t) { return 0.25; }),
             f32("emb_in.proj_out.weight", { 6 * D, D }, emb_w),
             f32("emb_in.proj_out.bias", { 6 * D }, [](int64_t) { return 0.0; }),
+            f32("txt_in.weight", { D, 16 }, [](int64_t) { return 0.0; }),
         };
         for (int b = 0; b < 2; ++b) {
             const std::string pre = "blocks." + std::to_string(b);
@@ -5777,6 +5778,8 @@ TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
     CHECK_EQ(ck.meta().arch, std::string("seedvr2"));
     CHECK_EQ(ck.meta().m.n_layers, (int64_t)2);
     CHECK_EQ(ck.meta().m.n_embd, D);
+    CHECK_EQ(rad_meta_geti(&ck.meta().m, "seedvr2.mm_layers", -1), (long long)1);
+    CHECK_EQ(rad_meta_geti(&ck.meta().m, "seedvr2.text_width", -1), (long long)16);
     auto at = [](const SrcTensor* t, int64_t i) { return (double)rad_load_f32(t->data, t->rad_dtype, i); };
 
     /* emb_in at a zero input: silu of its biases, then proj_out's rows, (channel, layer, mode). */

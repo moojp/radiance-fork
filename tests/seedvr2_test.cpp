@@ -30,7 +30,7 @@ struct Fixture {
         x_t = decl_b(&b, "x_t", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
         lq = decl_b(&b, "lq", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
         denoised = decl_b(&b, "denoised", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
-        return dit.declare(&b, nm, rows, frames, 4, x_t, lq, denoised);
+        return dit.declare(&b, nm, { 32, 10, 2560, 6912, 5120 }, rows, frames, 4, x_t, lq, denoised);
     }
 };
 
@@ -142,7 +142,7 @@ TEST(seedvr2_runs_a_pass_with_the_last_blocks_text_left_out) {
         /* The text rows follow the visual rows in the stream. */
         for (const auto& issue : run.issues)
             if (f.b.op_of(issue.op)->op == "gemm_nt_bias" && issue.n == 58)
-                CHECK_EQ(issue.opd.back().offset, rows * seedvr2::kWidth);
+                CHECK_EQ(issue.opd.back().offset, rows * f.dit.dims.width);
         CHECK_LINT(f.b, &run);
     }
 }

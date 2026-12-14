@@ -2242,22 +2242,23 @@ int Checkpoint::open_seedvr2() {
     SrcTensor* b_out = find_t("vid_out.proj.bias");
     SrcTensor* t_in  = find_t("emb_in.proj_in.weight");
     SrcTensor* freqs = find_t("blocks.0.attn.rope.rope.freqs");
+    const SrcTensor* txt_in = find_t("txt_in.weight");
     int64_t blocks = 0;
     while (find_t("blocks." + std::to_string(blocks) + ".attn.rope.rope.freqs")) ++blocks;
-    const bool have = w_in && b_in && w_out && b_out && t_in && freqs &&
+    const bool have = w_in && b_in && w_out && b_out && t_in && freqs && txt_in &&
                       find_t("emb_in.proj_hid.weight") && find_t("emb_in.proj_out.weight") &&
                       find_t("vid_out_ada.out_shift") && find_t("vid_out_ada.out_scale");
     if (!have || w_in->shape.size() != 2 || w_out->shape.size() != 2 ||
-        t_in->shape.size() != 2) {
-        RAD_ERR("%s: not the SeedVR2 DiT served here (vid_in, vid_out, emb_in, vid_out_ada and "
-                "the blocks' rotary frequencies)", path_.c_str());
+        t_in->shape.size() != 2 || txt_in->shape.size() != 2) {
+        RAD_ERR("%s: not the SeedVR2 DiT served here (vid_in, txt_in, vid_out, emb_in, vid_out_ada "
+                "and the blocks' rotary frequencies)", path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
     const int64_t D = w_in->shape[0], P = w_in->shape[1] / 4, C = P / 2, td = t_in->shape[1];
     const int64_t F = freqs->numel();
     if (w_in->shape[1] != 4 * P || P != 2 * C + 1 || b_in->numel() != D ||
         w_out->shape[0] != 4 * C || w_out->shape[1] != D || b_out->numel() != 4 * C ||
-        t_in->shape[0] != D || td % 2 || D % 128) {
+        t_in->shape[0] != D || txt_in->shape[0] != D || td % 2 || D % 128) {
         RAD_ERR("%s: SeedVR2's tensors do not agree on their widths (hidden %lld, patch input "
                 "%lld, output %lld)", path_.c_str(), (long long)D, (long long)w_in->shape[1],
                 (long long)w_out->shape[0]);
@@ -2305,6 +2306,11 @@ int Checkpoint::open_seedvr2() {
                 "modulations", path_.c_str(), (long long)td, (long long)D);
         return RAD_E_FORMAT;
     }
+
+    int64_t mm_layers = 0;   // the leading blocks with separate visual and text weights
+    while (mm_layers < blocks && find_t("blocks." + std::to_string(mm_layers) + ".ada.vid.attn_shift"))
+        ++mm_layers;
+    const int64_t text_width = txt_in->shape[1];
 
     std::vector<SrcTensor> add;
     auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
@@ -2406,6 +2412,8 @@ int Checkpoint::open_seedvr2() {
 
     meta_.arch = "seedvr2";
     meta_.set("radiance.text", "none");
+    meta_.set("seedvr2.mm_layers", std::to_string(mm_layers));
+    meta_.set("seedvr2.text_width", std::to_string(text_width));
     const size_t slash = path_.find_last_of('/');
     meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
     {

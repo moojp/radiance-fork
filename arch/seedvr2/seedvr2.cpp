@@ -51,11 +51,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const auto side = rad_meta_geti(meta, "seedvr2.tile_side", 0);
     if (ctx->world_size != 1 || ctx->rank || slot < 0 || slot >= RAD_MAX_SLOTS ||
         side < 16 || side > 4096 || side % 16) return RAD_E_INVAL;
-    if (meta->n_layers != kBlocks || meta->n_embd != kWidth) {
-        fprintf(stderr, "radiance: seedvr2 serves the 3B model (%d blocks of %lld)\n", kBlocks,
-                (long long)kWidth);
-        return RAD_E_UNSUPPORTED;
-    }
+    Dims dims;
+    RAD_ARCH_TRY(read_dims(meta, &dims));
     const int axis = side / 16;
     const int rows = axis * axis;
     if (ctx->max_tok < rows) return RAD_E_SHAPE;
@@ -82,7 +79,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.draw = rw(b, RAD_OP(b, "randn_lanes", RAD_PARAMS(RAD_RANGE("M", 1, voxels), RAD_INT("n", kLatent),
                 RAD_INT("stride", voxels), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.control}, {m.x_t});
     if (!m.draw) return RAD_E_NOKERNEL;
-    RAD_ARCH_TRY(m.dit.declare(b, m.nm, rows * latent_frames, latent_frames, axis, m.x_t,
+    RAD_ARCH_TRY(m.dit.declare(b, m.nm, dims, rows * latent_frames, latent_frames, axis, m.x_t,
                                seedvr2_vae_encode::tails[slot].encoded, decoder.latent));
     // A still request (gen::FilterRequest) carries no seed: every tile uses the package seed.
     const uint64_t seed = rad_meta_geti(meta, "seedvr2.seed", 0);
