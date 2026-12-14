@@ -1535,7 +1535,7 @@ int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
-    if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    if (!tape_on_ || staging_ || live_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     const uint64_t key = pass_key(b);
     if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {

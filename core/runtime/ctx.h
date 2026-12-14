@@ -258,6 +258,10 @@ public:
     int             slot()       const { return slot_; }
     /* Whether repeated passes are recorded and played back (prepare() says when they are not). */
     bool            records_passes() const { return tape_on_; }
+    /* While set, every pass is issued live, never recorded or played: a pipeline micro-batch
+     * (Engine::stage_run) is a pass whose batch arrays the engine rewrites between passes of the
+     * same key. */
+    void            set_live(bool on) { live_ = on; }
     /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
      * no step is in flight; disables tape playback while active and restores it on stop. */
     struct OracleStats {
@@ -815,6 +819,7 @@ private:
     ResidencyTable* residency_ = nullptr;
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */
+    bool            live_ = false;        /* set_live */
     int issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
     ArchStepFn      arch_step_ = nullptr;
     uint64_t        (*arch_pass_key_)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
