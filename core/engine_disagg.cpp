@@ -82,7 +82,10 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
 
     std::lock_guard<std::mutex> lk(p2p_peers_mu_);
     auto ensure_pair = [&](int pre_dev, int dec_dev) -> bool {
-        if (pre_dev < 0 || dec_dev < 0 || pre_dev == dec_dev) return false;
+        if (pre_dev < 0 || dec_dev < 0) return false;
+        /* Both ends on one card (a pipeline prefill beside its tensor-parallel decode): a copy
+         * within the card, no peer access to open. */
+        if (pre_dev == dec_dev) return true;
         for (const auto& pr : p2p_peers_ok_)
             if (pr.first == pre_dev && pr.second == dec_dev) return true;
         if (dev_peer_access(pre_dev, dec_dev) != 1) return false;
@@ -108,7 +111,11 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
                                                 dg.rank_layer_off[(size_t)dr],
                                                 dg.rank_layer_bytes[(size_t)dr], &spans))
                     return false;
-                for (const ParcelSliceSpan& sp : spans) add_pair(sp.pre_rank, dr);
+                for (const ParcelSliceSpan& sp : spans) {
+                    if (!parcel_layout_.staged) { add_pair(sp.pre_rank, dr); continue; }
+                    /* Staged: the span names rank 0; every rank gives its own layers. */
+                    for (int32_t pr = 0; pr < parcel_layout_.tp; ++pr) add_pair(pr, dr);
+                }
             }
         }
     }
@@ -124,7 +131,10 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
                 ? ParcelLayout::conv_slice_spans(pg, parcel_layout_.tp, dg, want.tp, &s_spans)
                 : ParcelLayout::snap_slice_spans(pg, parcel_layout_.tp, dg, want.tp, &s_spans);
             if (ok)
-                for (const ParcelSnapSpan& sp : s_spans) add_pair(sp.pre_rank, sp.dec_rank);
+                for (const ParcelSnapSpan& sp : s_spans) {
+                    if (!parcel_layout_.staged) { add_pair(sp.pre_rank, sp.dec_rank); continue; }
+                    for (int32_t pr = 0; pr < parcel_layout_.tp; ++pr) add_pair(pr, sp.dec_rank);
+                }
         }
     }
     if (needed.empty()) return false;
@@ -497,8 +507,9 @@ void Engine::export_run_one(Export& x) {
                                                             dg.rank_layer_off[(size_t)dr], dlb,
                                                             &spans))
                                 continue;
+                            const bool staged = parcel_layout_.staged;
                             for (const ParcelSliceSpan& sp : spans) {
-                                if (sp.pre_rank != (int32_t)pr) continue;
+                                if (!staged && sp.pre_rank != (int32_t)pr) continue;
                                 TierExec::P2PPush::Group g;
                                 g.pre_group_off   = pg.rank_group_off[pr];
                                 g.pre_layer_bytes = pg.rank_layer_bytes[pr];
@@ -508,7 +519,18 @@ void Engine::export_run_one(Export& x) {
                                 g.dec_slice_off   = sp.dec_off;
                                 g.slice_bytes     = sp.len;
                                 g.n_layers        = dg.n_layers;
-                                t.groups.push_back(g);
+                                /* Staged: one group per run of this rank's layers, each at its
+                                 * place in the consumer's group. */
+                                parcel_layer_runs(
+                                    ParcelLayout::layer_map(pg.rank_layer_map, staged, pr),
+                                    dg.n_layers, [&](int64_t pl0, int64_t dl0, int64_t n) {
+                                        TierExec::P2PPush::Group gr = g;
+                                        gr.pre_layer_first = pl0;
+                                        gr.dec_layer_first = dl0;
+                                        gr.n_layers        = n;
+                                        t.groups.push_back(gr);
+                                        return 0;
+                                    });
                             }
                         }
                         if (!t.groups.empty()) p2p_push[pr].targets.push_back(std::move(t));
@@ -1071,7 +1093,26 @@ void Engine::handoff_import(const Request& req) {
                         pc_sp.pre_slice_off   = sp.pre_off;
                         pc_sp.dec_slice_off   = sp.dec_off;
                         pc_sp.bytes           = sp.len;
-                        slices[r].groups[gi].pieces.push_back(pc_sp);
+                        if (!p.layout.staged) {
+                            slices[r].groups[gi].pieces.push_back(pc_sp);
+                            continue;
+                        }
+                        /* Staged producer: each of its ranks' runs of layers, from that rank's
+                         * part of the host slot. */
+                        for (size_t pr = 0; pr < (size_t)p.layout.tp; ++pr) {
+                            TierExec::SliceMap::Piece pp = pc_sp;
+                            pp.pre_group_off   = pg.rank_host_off[pr];
+                            pp.pre_layer_bytes = pg.rank_layer_bytes[pr];
+                            parcel_layer_runs(&pg.rank_layer_map[pr], dg.n_layers,
+                                              [&](int64_t pl0, int64_t dl0, int64_t n) {
+                                                  TierExec::SliceMap::Piece q = pp;
+                                                  q.pre_layer_first = pl0;
+                                                  q.dec_layer_first = dl0;
+                                                  q.n_layers        = n;
+                                                  slices[r].groups[gi].pieces.push_back(q);
+                                                  return 0;
+                                              });
+                        }
                     }
                 }
             }

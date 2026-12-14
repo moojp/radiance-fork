@@ -26,6 +26,7 @@
 #define SCHED_FAKES_KV_ONLY
 #include "sched_fakes.h"
 
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -11185,4 +11186,145 @@ TEST(prefix_cache_hardening_room_no_copy_coming_abort_ckpt_adopt_and_multi_resta
         }
         std::remove(path.c_str());
     }
+}
+
+/* A pipeline-staged producer (--pp) holds whole layers, every head, on each rank; its parcel must
+ * slice into a tensor-parallel consumer exactly as the same state held by one rank would. Two
+ * stages: rank 0 (the last stage) computes layers 2 and 3, rank 1 layers 0 and 1 and the one
+ * window layer both declare (rank 0 binds it without computing it). */
+TEST(staged_parcel_slices_into_tensor_parallel_as_one_rank_would) {
+    {
+        const std::vector<int32_t> m = { -1, 3, 4, 7, -1, 0 };
+        std::vector<std::array<int64_t, 3>> runs;
+        CHECK_EQ(parcel_layer_runs(&m, 6, [&](int64_t a, int64_t b, int64_t n) {
+                     runs.push_back({ a, b, n });
+                     return 0;
+                 }), 0);
+        REQUIRE(runs.size() == 3);
+        CHECK(runs[0] == (std::array<int64_t, 3>{ 1, 3, 2 }));
+        CHECK(runs[1] == (std::array<int64_t, 3>{ 3, 7, 1 }));
+        CHECK(runs[2] == (std::array<int64_t, 3>{ 5, 0, 1 }));
+        int calls = 0;
+        CHECK_EQ(parcel_layer_runs(nullptr, 5, [&](int64_t a, int64_t b, int64_t n) {
+                     ++calls;
+                     return (a == 0 && b == 0 && n == 5) ? 0 : 1;
+                 }), 0);
+        CHECK_EQ(calls, 1);
+    }
+
+    const int64_t lin_lb = 64, conv_lb = 8 * 3 * 4, win_lb = 40, wb = 2;
+    auto base = [](ParcelLayout* L, int32_t tp) {
+        L->tp = tp;
+        L->slot_bytes = 512;
+        L->block_tokens = 16;
+        L->base_sig = 0x5157;
+        L->sig = 0x1000 + (uint64_t)tp;
+        L->container_sig = 0x33;
+    };
+    auto groups = [&](ParcelLayout* L, int64_t nl_lin, int64_t nl_conv,
+                      const std::vector<int64_t>& rk_lin, const std::vector<int64_t>& rk_conv,
+                      const std::vector<int64_t>& rk_win, const std::vector<int64_t>& rk_nl_lin,
+                      const std::vector<int64_t>& rk_nl_conv) {
+        const size_t n = rk_lin.size();
+        ParcelLayout::SnapGroup lg, cg, wg;
+        lg.kind = RAD_KV_LINEAR;
+        lg.n_layers = nl_lin;
+        lg.total_layer_bytes = lin_lb;
+        lg.rank_layer_bytes = rk_lin;
+        cg.kind = RAD_KV_CONV;
+        cg.n_layers = nl_conv;
+        cg.conv_width = 4;
+        cg.conv_slots = 3;
+        cg.elem_bytes = 4;
+        cg.total_layer_bytes = conv_lb;
+        cg.rank_layer_bytes = rk_conv;
+        wg.kind = RAD_KV_WINDOW;
+        wg.n_layers = 1;
+        wg.window_blocks = wb;
+        wg.total_layer_bytes = win_lb;
+        wg.rank_layer_bytes = rk_win;
+        L->rank_ck_off.assign(n, 0);
+        L->rank_ck_bytes.assign(n, 0);
+        int64_t at = 0;
+        for (size_t r = 0; r < n; ++r) {
+            lg.rank_off.push_back(0);
+            cg.rank_off.push_back(rk_nl_lin[r] * rk_lin[r]);
+            wg.rank_off.push_back(cg.rank_off[r] + rk_nl_conv[r] * rk_conv[r]);
+            L->rank_ck_off[r] = at;
+            L->rank_ck_bytes[r] = wg.rank_off[r] + wb * rk_win[r];
+            at += L->rank_ck_bytes[r];
+        }
+        L->snap_bytes = at;
+        L->snap_groups = { lg, cg, wg };
+    };
+
+    ParcelLayout one;   /* the reference: every layer on one rank */
+    base(&one, 1);
+    groups(&one, 4, 4, { lin_lb }, { conv_lb }, { win_lb }, { 4 }, { 4 });
+
+    ParcelLayout pp;
+    base(&pp, 2);
+    groups(&pp, 4, 4, { lin_lb, lin_lb }, { conv_lb, conv_lb }, { win_lb, win_lb }, { 2, 2 },
+           { 2, 2 });
+    pp.staged = true;
+    for (auto& g : pp.snap_groups) g.replicated = true;
+    pp.snap_groups[0].rank_layer_map = { { 2, 3 }, { 0, 1 } };
+    pp.snap_groups[1].rank_layer_map = { { 2, 3 }, { 0, 1 } };
+    pp.snap_groups[2].rank_layer_map = { { -1 }, { 0 } };
+
+    ParcelLayout tp2;   /* heads split in two; conv channels in parts {2,2,4} */
+    base(&tp2, 2);
+    groups(&tp2, 4, 4, { lin_lb / 2, lin_lb / 2 }, { conv_lb / 2, conv_lb / 2 },
+           { win_lb / 2, win_lb / 2 }, { 4, 4 }, { 4, 4 });
+    tp2.snap_groups[1].conv_parts = { 1, 1, 2 };
+    one.snap_groups[1].conv_parts = { 2, 2, 4 };
+
+    REQUIRE(one.can_slice_to(tp2));
+    REQUIRE(pp.can_slice_to(tp2));
+    REQUIRE(pp.can_slice_to(one));
+    {
+        ParcelLayout gap = pp;   /* a layer no stage gives */
+        gap.snap_groups[0].rank_layer_map = { { 2, -1 }, { 0, 1 } };
+        CHECK(!gap.can_slice_to(tp2));
+        ParcelLayout twice = pp; /* a layer two stages give */
+        twice.snap_groups[0].rank_layer_map = { { 2, 3 }, { 0, 3 } };
+        CHECK(!twice.can_slice_to(tp2));
+    }
+
+    /* The same state written both ways: by layer for `one`, by stage for `pp`. */
+    auto val = [](int g, int64_t l, int64_t b) { return (uint8_t)(0x11 + g * 53 + l * 29 + b * 7); };
+    std::vector<uint8_t> h1((size_t)one.snap_bytes, 0), hp((size_t)pp.snap_bytes, 0xEE);
+    const int64_t owned[2][2] = { { 2, 3 }, { 0, 1 } };
+    for (int64_t l = 0; l < 4; ++l) {
+        for (int64_t b = 0; b < lin_lb; ++b)
+            h1[(size_t)(one.snap_groups[0].rank_off[0] + l * lin_lb + b)] = val(0, l, b);
+        for (int64_t b = 0; b < conv_lb; ++b)
+            h1[(size_t)(one.snap_groups[1].rank_off[0] + l * conv_lb + b)] = val(1, l, b);
+    }
+    for (int64_t j = 0; j < wb; ++j)
+        for (int64_t b = 0; b < win_lb; ++b)
+            h1[(size_t)(one.snap_groups[2].rank_off[0] + j * win_lb + b)] = val(2, j, b);
+    for (int r = 0; r < 2; ++r) {
+        uint8_t* rk = hp.data() + pp.rank_ck_off[(size_t)r];
+        for (int i = 0; i < 2; ++i) {
+            const int64_t l = owned[r][i];
+            for (int64_t b = 0; b < lin_lb; ++b)
+                rk[pp.snap_groups[0].rank_off[(size_t)r] + i * lin_lb + b] = val(0, l, b);
+            for (int64_t b = 0; b < conv_lb; ++b)
+                rk[pp.snap_groups[1].rank_off[(size_t)r] + i * conv_lb + b] = val(1, l, b);
+        }
+        if (r == 1)
+            for (int64_t j = 0; j < wb; ++j)
+                for (int64_t b = 0; b < win_lb; ++b)
+                    rk[pp.snap_groups[2].rank_off[1] + j * win_lb + b] = val(2, j, b);
+    }
+
+    std::vector<uint8_t> want((size_t)tp2.snap_bytes, 0), got((size_t)tp2.snap_bytes, 0);
+    slice_parcel_snapshot(want.data(), tp2, h1.data(), one);
+    slice_parcel_snapshot(got.data(), tp2, hp.data(), pp);
+    CHECK_EQ(std::memcmp(want.data(), got.data(), want.size()), 0);
+
+    std::vector<uint8_t> back((size_t)one.snap_bytes, 0);
+    slice_parcel_snapshot(back.data(), one, hp.data(), pp);
+    CHECK_EQ(std::memcmp(back.data(), h1.data(), h1.size()), 0);
 }

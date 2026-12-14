@@ -1872,25 +1872,32 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
             const int64_t pre_cb_live = narrow ? (pg.conv_slots * live_eb) : pre_cb;
             if (!ParcelLayout::conv_slice_spans(pg, pre.tp, dg, dec.tp, &spans))
                 return RAD_E_STATE;
+            const std::vector<int32_t>* lmap =
+                ParcelLayout::layer_map(pg.rank_layer_map, pre.staged, (size_t)pre_rank);
             for (const ParcelSnapSpan& sp : spans) {
-                if (sp.pre_rank != pre_rank) continue;
-                char* dst = (char*)p2p.snap_at(sp.dec_rank, p2p_snap_slot);
-                if (!dst) return RAD_E_INVAL;
-                dst += dg.rank_off[(size_t)sp.dec_rank];
+                if (!pre.staged && sp.pre_rank != pre_rank) continue;
+                char* dst0 = (char*)p2p.snap_at(sp.dec_rank, p2p_snap_slot);
+                if (!dst0) return RAD_E_INVAL;
+                dst0 += dg.rank_off[(size_t)sp.dec_rank];
                 const int64_t db = dg.rank_layer_bytes[(size_t)sp.dec_rank];
+                /* A staged producer's layers land at their place in the consumer's group. */
+                const int rs = parcel_layer_runs(lmap, nl, [&](int64_t pl0, int64_t dl0,
+                                                               int64_t nr) -> int {
+                char* dst = dst0 + dl0 * db;
+                char* const sr = st + pl0 * spitch;
                 if (dec_cb == pre_cb) {
                     if (narrow) {
                         RAD_TRY(rad_memcpy_2d_cvt_async(
                             dst + sp.dec_off * dec_cb, db, (int)p.ck_dtype,
-                            st + sp.pre_off * pre_cb_live, spitch, (int)p.dtype,
-                            sp.len * pg.conv_slots, nl, s));
+                            sr + sp.pre_off * pre_cb_live, spitch, (int)p.dtype,
+                            sp.len * pg.conv_slots, nr, s));
                     } else {
                         RAD_TRY(rad_memcpy_2d_async(dst + sp.dec_off * dec_cb, db,
-                                                    st + sp.pre_off * pre_cb, spitch,
-                                                    sp.len * pre_cb, nl, s));
+                                                    sr + sp.pre_off * pre_cb, spitch,
+                                                    sp.len * pre_cb, nr, s));
                     }
                 } else {
-                    for (int64_t l = 0; l < nl; ++l) {
+                    for (int64_t l = 0; l < nr; ++l) {
                         /* Zero the channel span first when dec_cb > pre_cb so reused P2P snapshot
                          * slots cannot retain stale conv lookahead tails from a wider-spec worker. */
                         if (dec_cb > pre_cb)
@@ -1899,37 +1906,49 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
                         if (narrow) {
                             RAD_TRY(rad_memcpy_2d_cvt_async(
                                 dst + l * db + sp.dec_off * dec_cb, dec_cb, (int)p.ck_dtype,
-                                st + l * spitch + sp.pre_off * pre_cb_live, pre_cb_live,
+                                sr + l * spitch + sp.pre_off * pre_cb_live, pre_cb_live,
                                 (int)p.dtype, pg.conv_slots, sp.len, s));
                         } else {
                             RAD_TRY(rad_memcpy_2d_async(dst + l * db + sp.dec_off * dec_cb, dec_cb,
-                                                        st + l * spitch + sp.pre_off * pre_cb,
+                                                        sr + l * spitch + sp.pre_off * pre_cb,
                                                         pre_cb, pre_cb, sp.len, s));
                         }
                     }
                 }
+                return RAD_OK;
+                });
+                if (rs != RAD_OK) return rs;
             }
         } else {
             if (!ParcelLayout::snap_slice_spans(pg, pre.tp, dg, dec.tp, &spans))
                 return RAD_E_STATE;
+            const std::vector<int32_t>* lmap =
+                ParcelLayout::layer_map(pg.rank_layer_map, pre.staged, (size_t)pre_rank);
             for (const ParcelSnapSpan& sp : spans) {
-                if (sp.pre_rank != pre_rank) continue;
-                char* dst = (char*)p2p.snap_at(sp.dec_rank, p2p_snap_slot);
-                if (!dst) return RAD_E_INVAL;
-                dst += dg.rank_off[(size_t)sp.dec_rank];
+                if (!pre.staged && sp.pre_rank != pre_rank) continue;
+                char* dst0 = (char*)p2p.snap_at(sp.dec_rank, p2p_snap_slot);
+                if (!dst0) return RAD_E_INVAL;
+                dst0 += dg.rank_off[(size_t)sp.dec_rank];
                 const int64_t db = dg.rank_layer_bytes[(size_t)sp.dec_rank];
+                const int rs = parcel_layer_runs(lmap, nl, [&](int64_t pl0, int64_t dl0,
+                                                               int64_t nr) -> int {
+                char* dst = dst0 + dl0 * db;
+                char* st_r = st + pl0 * spitch;
                 if (narrow) {
                     if (sp.pre_off % ck_eb != 0 || sp.dec_off % ck_eb != 0 || sp.len % ck_eb != 0)
                         return RAD_E_STATE;
                     const int64_t src_off = (sp.pre_off / ck_eb) * live_eb;
                     const int64_t n_elem  = sp.len / ck_eb;
                     RAD_TRY(rad_memcpy_2d_cvt_async(dst + sp.dec_off, db, (int)p.ck_dtype,
-                                                    st + src_off, spitch, (int)p.dtype,
-                                                    n_elem, nl, s));
+                                                    st_r + src_off, spitch, (int)p.dtype,
+                                                    n_elem, nr, s));
                 } else {
-                    RAD_TRY(rad_memcpy_2d_async(dst + sp.dec_off, db, st + sp.pre_off, spitch,
-                                                sp.len, nl, s));
+                    RAD_TRY(rad_memcpy_2d_async(dst + sp.dec_off, db, st_r + sp.pre_off, spitch,
+                                                sp.len, nr, s));
                 }
+                return RAD_OK;
+                });
+                if (rs != RAD_OK) return rs;
             }
         }
     }
@@ -1958,8 +1977,12 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
             if (!ParcelLayout::snap_slice_spans(pg, pre.tp, dg, dec.tp, &spans))
                 return RAD_E_STATE;
             const int64_t lb = p.layer_bytes_per_block(), nl = p.n_layers, spitch = p.layer_stride();
+            const std::vector<int32_t>* lmap =
+                ParcelLayout::layer_map(pg.rank_layer_map, pre.staged, (size_t)pre_rank);
+            /* The consumer's layer count: a staged producer rank holds only some of them. */
+            const int64_t dnl = pre.staged ? dg.n_layers : nl;
             for (const ParcelSnapSpan& sp : spans) {
-                if (sp.pre_rank != pre_rank) continue;
+                if (!pre.staged && sp.pre_rank != pre_rank) continue;
                 char* dst = (char*)p2p.snap_at(sp.dec_rank, p2p_snap_slot);
                 if (!dst) return RAD_E_INVAL;
                 dst += dg.rank_off[(size_t)sp.dec_rank];
@@ -1969,8 +1992,13 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
                     if (b < 0) continue;
                     if (b >= p.n_blocks) return RAD_E_STATE;
                     const char* dev = (const char*)p.base + (int64_t)b * lb;
-                    RAD_TRY(rad_memcpy_2d_async(dst + j * nl * db + sp.dec_off, db,
-                                                dev + sp.pre_off, spitch, sp.len, nl, s));
+                    const int rs = parcel_layer_runs(lmap, nl, [&](int64_t pl0, int64_t dl0,
+                                                                   int64_t n) -> int {
+                        return rad_memcpy_2d_async(dst + (j * dnl + dl0) * db + sp.dec_off, db,
+                                                   dev + pl0 * spitch + sp.pre_off, spitch,
+                                                   sp.len, n, s);
+                    });
+                    if (rs != RAD_OK) return rs;
                 }
             }
         }

@@ -515,6 +515,56 @@ int Engine::configure_kv() {
                      * KVManager::checkpoint_copy_at) for TP=1 -> TP=W slicing. */
                     parcel_layout_ = ParcelLayout{};
                     parcel_layout_.tp = (int32_t)ranks_.size();
+                    /* A pipeline (--pp): each rank holds whole layers of every group, all their
+                     * heads, so a parcel is staged (ParcelLayout::staged). A group's consumer
+                     * layer index is the layer's place among the layers some stage computes, in
+                     * layer order, which is the order a tensor-parallel engine binds them in. A
+                     * layer a stage binds without computing (the n-gram windows every stage
+                     * declares) maps to -1. Returns that count. */
+                    const bool staged = cfg_.pp > 1 && stages_.size() > 1;
+                    parcel_layout_.staged = staged;
+                    auto stage_map = [&](size_t g, std::vector<std::vector<int32_t>>* maps)
+                        -> int64_t {
+                        auto owns = [&](size_t r, int id) {
+                            const Stage& st = stages_[(size_t)ranks_[r]->stage];
+                            return id >= st.lo && id < st.hi;
+                        };
+                        std::vector<int> all;
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            if (g >= ranks_[r]->program.kv_groups.size()) return -1;
+                            for (int id : ranks_[r]->program.kv_groups[g].layers)
+                                if (owns(r, id)) all.push_back(id);
+                        }
+                        std::sort(all.begin(), all.end());
+                        if (std::adjacent_find(all.begin(), all.end()) != all.end()) return -1;
+                        maps->assign(ranks_.size(), {});
+                        for (size_t r = 0; r < ranks_.size(); ++r)
+                            for (int id : ranks_[r]->program.kv_groups[g].layers) {
+                                int32_t d = -1;
+                                if (owns(r, id))
+                                    d = (int32_t)(std::lower_bound(all.begin(), all.end(), id) -
+                                                  all.begin());
+                                (*maps)[r].push_back(d);
+                            }
+                        return (int64_t)all.size();
+                    };
+                    bool staged_ok = true;
+                    /* A staged group's whole-layer width is any computing rank's. A rank that
+                     * carved nothing for the group takes that width too, so head slicing finds
+                     * every rank full, and its layers map nowhere: it has none to give (should it
+                     * own one, the layout's coverage check refuses it). */
+                    auto staged_widths = [&](std::vector<int64_t>* lb,
+                                             std::vector<std::vector<int32_t>>* maps) -> int64_t {
+                        int64_t w = 0;
+                        for (int64_t b : *lb) w = std::max(w, b);
+                        for (size_t r = 0; r < lb->size(); ++r)
+                            if ((*lb)[r] <= 0) {
+                                (*lb)[r] = w;
+                                if (r < maps->size())
+                                    for (int32_t& d : (*maps)[r]) d = -1;
+                            }
+                        return w;
+                    };
                     parcel_layout_.devices.resize(ranks_.size());
                     parcel_layout_.rank_ck_off.resize(ranks_.size());
                     parcel_layout_.rank_ck_bytes.resize(ranks_.size());
@@ -611,6 +661,21 @@ int Engine::configure_kv() {
                             }
                             pg.total_layer_bytes = rep ? pg.rank_layer_bytes[0] : run_off;
                         }
+                        if (staged) {
+                            /* Every rank holds all heads of its layers: replicated for head
+                             * slicing, while the host offsets above stay each rank's own. */
+                            const int64_t n = stage_map((size_t)g, &pg.rank_layer_map);
+                            if (n <= 0) staged_ok = false;
+                            pg.n_layers = n;
+                            pg.replicated = true;
+                            pg.rank_layer_off.assign(ranks_.size(), 0);
+                            pg.total_layer_bytes =
+                                staged_widths(&pg.rank_layer_bytes, &pg.rank_layer_map);
+                            const int64_t nh = (size_t)g < ranks_[0]->program.kv_groups.size()
+                                ? ranks_[0]->program.kv_groups[(size_t)g].decl.n_head_kv : 0;
+                            if (nh > 0 && pg.total_layer_bytes % nh == 0)
+                                pg.per_head_bytes = pg.total_layer_bytes / nh;
+                        }
                         mix_bi(pg.n_layers);
                         mix_bi(pg.block_size);
                         mix_bi(pg.per_head_bytes);
@@ -702,6 +767,17 @@ int Engine::configure_kv() {
                                                        &sg.total_layer_bytes))
                                     sg.total_layer_bytes = sum_lb;
                             }
+                            if (staged) {
+                                const int64_t n = stage_map(g, &sg.rank_layer_map);
+                                if (n <= 0) staged_ok = false;
+                                sg.n_layers = n;
+                                sg.replicated = true;
+                                sg.rank_layer_off.assign(ranks_.size(), 0);
+                                sg.total_layer_bytes =
+                                    staged_widths(&sg.rank_layer_bytes, &sg.rank_layer_map);
+                                sg.rank_conv_parts.clear();
+                                sg.conv_parts.clear();
+                            }
                             mix_bi((int64_t)sg.kind);
                             mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
@@ -743,6 +819,17 @@ int Engine::configure_kv() {
                                                    &sg.rank_layer_off, nullptr,
                                                    &sg.total_layer_bytes))
                                 sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            if (staged) {
+                                const int64_t n = stage_map(g, &sg.rank_layer_map);
+                                if (n <= 0) staged_ok = false;
+                                sg.n_layers = n;
+                                sg.replicated = true;
+                                sg.rank_layer_off.assign(ranks_.size(), 0);
+                                sg.total_layer_bytes =
+                                    staged_widths(&sg.rank_layer_bytes, &sg.rank_layer_map);
+                                sg.rank_conv_parts.clear();
+                                sg.conv_parts.clear();
+                            }
                             mix_bi((int64_t)sg.kind);
                             mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
@@ -764,6 +851,12 @@ int Engine::configure_kv() {
                     parcel_layout_.slot_bytes    = slot_bytes;
                     parcel_layout_.block_tokens  = tc.block_tokens;
                     parcel_layout_.snap_bytes    = ck_slot_bytes;
+                    if (staged && !staged_ok) {
+                        RAD_WARN("--pp %d: a KV group's layers do not split cleanly across the "
+                                 "stages; this engine's parcels cannot be sliced into a tensor-"
+                                 "parallel decode engine", cfg_.pp);
+                        /* Still staged: its coverage check then refuses every consumer. */
+                    }
                     parcel_layout_.sig           = sig;
                     parcel_layout_.base_sig      = base_sig;
                     parcel_layout_.container_sig = c_sig;

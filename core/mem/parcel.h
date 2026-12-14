@@ -66,6 +66,27 @@ bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
                                 int64_t d_lo, int64_t d_len,
                                 std::vector<ParcelSliceSpan>* out = nullptr);
 
+/* A pipeline-staged producer (--pp) holds whole layers of a group on each rank, every head of
+ * them, where a tensor-parallel one holds a head shard of every layer. `map` gives, for each of
+ * one producer rank's local layers in a group, the consumer's layer index, or -1 for a layer the
+ * rank binds without computing (an n-gram window every stage declares). Calls fn(pre_first,
+ * dec_first, count) once per run of consecutive layers that land consecutively; with no map it
+ * is one run of `n_layers` at the same index. Stops at the first nonzero return. */
+template <class F>
+int parcel_layer_runs(const std::vector<int32_t>* map, int64_t n_layers, F&& fn) {
+    if (!map) return n_layers > 0 ? fn((int64_t)0, (int64_t)0, n_layers) : 0;
+    const int64_t n = (int64_t)map->size();
+    for (int64_t l = 0; l < n;) {
+        const int32_t d = (*map)[(size_t)l];
+        if (d < 0) { ++l; continue; }
+        int64_t k = 1;
+        while (l + k < n && (*map)[(size_t)(l + k)] == d + (int32_t)k) ++k;
+        if (const int st = fn(l, (int64_t)d, k)) return st;
+        l += k;
+    }
+    return 0;
+}
+
 /* What fixes the meaning of a parcel's bytes. Two engines whose `geom_matches` holds share the
  * same architecture, vocabulary, tensor-parallel width, cache dtypes, speculation state shape and
  * per-rank KV/snapshot layout, which is all a slot and a snapshot depend on; `sig` folds in
@@ -89,6 +110,9 @@ struct ParcelLayout {
         std::vector<int64_t> rank_group_off;    /* byte offset inside rank r's TierExec staging slot */
         std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
         std::vector<int64_t> rank_layer_bytes;  /* this rank's layer_bytes_per_block */
+        /* Staged producers only (ParcelLayout::staged): per rank, the consumer layer index of
+         * each local layer (parcel_layer_runs). Empty for a tensor-parallel layout. */
+        std::vector<std::vector<int32_t>> rank_layer_map;
     };
     struct SnapGroup {
         int32_t kind = 0;               /* RAD_KV_LINEAR, RAD_KV_CONV, or RAD_KV_WINDOW */
@@ -111,6 +135,7 @@ struct ParcelLayout {
         std::vector<int64_t> rank_off;          /* byte offset inside rank r's checkpoint shard */
         std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
         std::vector<int64_t> rank_layer_bytes;  /* rank r's layer_bytes_per_state / block */
+        std::vector<std::vector<int32_t>> rank_layer_map;   /* as PagedGroup's */
     };
 
     static bool snap_effective_offs(const SnapGroup& g, int32_t tp_n, std::vector<int64_t>* offs);
@@ -137,6 +162,16 @@ struct ParcelLayout {
     uint64_t container_sig = 0;  /* container path + model name */
     int32_t  tp = 1;
     bool     mixed_quant = false;
+    /* A pipeline-staged producer (--pp): each rank holds every head of its stage's layers. Its
+     * groups are marked `replicated`, so head slicing treats every rank as holding all heads and
+     * names rank 0; a copy then takes each layer from the rank the group's rank_layer_map gives
+     * it to. Only ever a producer: a staged engine does not take parcels in. */
+    bool     staged = false;
+    /* The consumer layer map of rank r in a group, or null when the layout is not staged. */
+    static const std::vector<int32_t>* layer_map(const std::vector<std::vector<int32_t>>& m,
+                                                 bool staged, size_t r) {
+        return staged && r < m.size() ? &m[r] : nullptr;
+    }
     std::vector<int> devices;              /* physical device ordinal per rank */
     std::shared_ptr<P2PParcelArena> p2p_arena;      /* optional decode-side VRAM staging for P2P push */
     std::shared_ptr<P2PStreamSink>  p2p_stream_sink; /* optional decode-side receiver for chunk streaming */

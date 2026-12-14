@@ -114,6 +114,10 @@ public:
             int64_t dec_slice_off = 0;
             int64_t slice_bytes = 0;   /* 0 => dec_layer_bytes */
             int64_t n_layers = 0;
+            /* The run's first layer on each side (a pipeline stage's layers land at their place
+             * in the consumer's group); 0 and 0 for tensor-parallel slicing. */
+            int64_t pre_layer_first = 0;
+            int64_t dec_layer_first = 0;
         };
         struct Target {
             P2PParcelArena* arena = nullptr;
@@ -162,6 +166,12 @@ public:
             int64_t pre_slice_off = 0;
             int64_t dec_slice_off = 0;
             int64_t bytes = 0;
+            /* A run of layers (a pipeline-staged producer, ParcelLayout::staged): `n_layers`
+             * consumer layers from `dec_layer_first`, read from the producer's `pre_layer_first`
+             * on. n_layers < 0: every layer of the group at the same index. */
+            int64_t pre_layer_first = 0;
+            int64_t dec_layer_first = 0;
+            int64_t n_layers = -1;
         };
         struct Group {
             std::vector<Piece> pieces;

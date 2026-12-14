@@ -306,6 +306,25 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec) const {
             if (!snap_slice_spans(pg, tp, dg, dec.tp)) return false;
         }
     }
+    if (staged) {
+        /* Every consumer layer comes from exactly one producer rank. */
+        auto covers = [&](const std::vector<std::vector<int32_t>>& m, int64_t n) {
+            if ((int32_t)m.size() != tp || n <= 0) return false;
+            std::vector<char> seen((size_t)n, 0);
+            for (const std::vector<int32_t>& rm : m)
+                for (int32_t d : rm) {
+                    if (d < 0) continue;
+                    if (d >= n || seen[(size_t)d]) return false;
+                    seen[(size_t)d] = 1;
+                }
+            for (char s : seen) if (!s) return false;
+            return true;
+        };
+        for (const PagedGroup& pg : paged_groups)
+            if (!pg.replicated || !covers(pg.rank_layer_map, pg.n_layers)) return false;
+        for (const SnapGroup& sg : snap_groups)
+            if (!sg.replicated || !covers(sg.rank_layer_map, sg.n_layers)) return false;
+    }
     return true;
 }
 
@@ -333,21 +352,31 @@ void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
             for (const ParcelSnapSpan& sp : spans) {
                 char* dg_p = dbase + dec.rank_ck_off[(size_t)sp.dec_rank] +
                              dg.rank_off[(size_t)sp.dec_rank];
-                const char* sg_p = sbase + pre.rank_ck_off[(size_t)sp.pre_rank] +
-                                   pg.rank_off[(size_t)sp.pre_rank];
                 const int64_t db = dg.rank_layer_bytes[(size_t)sp.dec_rank];
-                const int64_t pb = pg.rank_layer_bytes[(size_t)sp.pre_rank];
-                for (int64_t l = 0; l < nl; ++l) {
-                    char* d = dg_p + l * db + sp.dec_off * dec_cb;
-                    const char* s = sg_p + l * pb + sp.pre_off * pre_cb;
-                    if (pad_cb == 0) {
-                        std::memcpy(d, s, (size_t)(sp.len * dec_cb));
-                    } else {
-                        for (int64_t c = 0; c < sp.len; ++c) {
-                            std::memcpy(d + c * dec_cb, s + c * pre_cb, (size_t)pre_cb);
-                            std::memset(d + c * dec_cb + pre_cb, 0, (size_t)pad_cb);
-                        }
-                    }
+                /* A staged producer's span names rank 0, every rank holding every head: each
+                 * rank then gives the layers it computed. */
+                const int32_t r0 = pre.staged ? 0 : sp.pre_rank;
+                const int32_t r1 = pre.staged ? pre.tp : sp.pre_rank + 1;
+                for (int32_t pr = r0; pr < r1; ++pr) {
+                    const char* sg_p = sbase + pre.rank_ck_off[(size_t)pr] + pg.rank_off[(size_t)pr];
+                    const int64_t pb = pg.rank_layer_bytes[(size_t)pr];
+                    parcel_layer_runs(
+                        ParcelLayout::layer_map(pg.rank_layer_map, pre.staged, (size_t)pr), nl,
+                        [&](int64_t pl0, int64_t dl0, int64_t n) {
+                            for (int64_t k = 0; k < n; ++k) {
+                                char* d = dg_p + (dl0 + k) * db + sp.dec_off * dec_cb;
+                                const char* s = sg_p + (pl0 + k) * pb + sp.pre_off * pre_cb;
+                                if (pad_cb == 0) {
+                                    std::memcpy(d, s, (size_t)(sp.len * dec_cb));
+                                } else {
+                                    for (int64_t c = 0; c < sp.len; ++c) {
+                                        std::memcpy(d + c * dec_cb, s + c * pre_cb, (size_t)pre_cb);
+                                        std::memset(d + c * dec_cb + pre_cb, 0, (size_t)pad_cb);
+                                    }
+                                }
+                            }
+                            return 0;
+                        });
                 }
             }
         } else {
@@ -356,13 +385,33 @@ void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
             for (const ParcelSnapSpan& sp : spans) {
                 char* dg_p = dbase + dec.rank_ck_off[(size_t)sp.dec_rank] +
                              dg.rank_off[(size_t)sp.dec_rank];
-                const char* sg_p = sbase + pre.rank_ck_off[(size_t)sp.pre_rank] +
-                                   pg.rank_off[(size_t)sp.pre_rank];
                 const int64_t db = dg.rank_layer_bytes[(size_t)sp.dec_rank];
-                const int64_t pb = pg.rank_layer_bytes[(size_t)sp.pre_rank];
-                for (int64_t u = 0; u < n_units; ++u)
-                    std::memcpy(dg_p + u * db + sp.dec_off, sg_p + u * pb + sp.pre_off,
-                                (size_t)sp.len);
+                if (!pre.staged) {
+                    const char* sg_p = sbase + pre.rank_ck_off[(size_t)sp.pre_rank] +
+                                       pg.rank_off[(size_t)sp.pre_rank];
+                    const int64_t pb = pg.rank_layer_bytes[(size_t)sp.pre_rank];
+                    for (int64_t u = 0; u < n_units; ++u)
+                        std::memcpy(dg_p + u * db + sp.dec_off, sg_p + u * pb + sp.pre_off,
+                                    (size_t)sp.len);
+                    continue;
+                }
+                /* Staged: units are window-block major with the layers inside (a linear state
+                 * has one block), the producer rank's layers at its own count. */
+                const int64_t wb = dg.kind == RAD_KV_WINDOW ? dg.window_blocks : 1;
+                for (int32_t pr = 0; pr < pre.tp; ++pr) {
+                    const std::vector<int32_t>& m = pg.rank_layer_map[(size_t)pr];
+                    const int64_t pnl = (int64_t)m.size();
+                    const char* sg_p = sbase + pre.rank_ck_off[(size_t)pr] + pg.rank_off[(size_t)pr];
+                    const int64_t pb = pg.rank_layer_bytes[(size_t)pr];
+                    for (int64_t j = 0; j < wb; ++j)
+                        parcel_layer_runs(&m, pnl, [&](int64_t pl0, int64_t dl0, int64_t n) {
+                            for (int64_t k = 0; k < n; ++k)
+                                std::memcpy(dg_p + (j * nl + dl0 + k) * db + sp.dec_off,
+                                            sg_p + (j * pnl + pl0 + k) * pb + sp.pre_off,
+                                            (size_t)sp.len);
+                            return 0;
+                        });
+                }
             }
         }
     }

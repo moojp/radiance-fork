@@ -480,9 +480,11 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                         const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
                         if (width <= 0 || g.n_layers <= 0) continue;
                         for (int64_t l = 0; l < g.n_layers && st == RAD_OK; ++l) {
-                            const int64_t src_off = g.pre_group_off + l * g.pre_layer_bytes +
+                            const int64_t src_off = g.pre_group_off +
+                                                    (g.pre_layer_first + l) * g.pre_layer_bytes +
                                                     g.pre_slice_off;
-                            const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes +
+                            const int64_t dst_off = g.dec_group_off +
+                                                    (g.dec_layer_first + l) * g.dec_layer_bytes +
                                                     g.dec_slice_off;
                             st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
                                                      dev + src_off, entry_bytes_,
@@ -510,10 +512,14 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                 const SliceMap::Group& sg = slice->groups[gidx];
                 for (const SliceMap::Piece& pc : sg.pieces) {
                     if (pc.bytes <= 0) continue;
-                    for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
-                        const int64_t src_off = pc.pre_group_off + l * pc.pre_layer_bytes +
+                    const int64_t nl = pc.n_layers < 0 ? gi.n_layers : pc.n_layers;
+                    if (pc.dec_layer_first + nl > gi.n_layers) return RAD_E_STATE;
+                    for (int64_t l = 0; l < nl && st == RAD_OK; ++l) {
+                        const int64_t src_off = pc.pre_group_off +
+                                                (pc.pre_layer_first + l) * pc.pre_layer_bytes +
                                                 pc.pre_slice_off;
-                        const int64_t dst_off = gi.off + l * gi.frag + pc.dec_slice_off;
+                        const int64_t dst_off = gi.off + (pc.dec_layer_first + l) * gi.frag +
+                                                pc.dec_slice_off;
                         st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
                                                  host + src_off, slice->pre_slot_bytes,
                                                  pc.bytes, run, stream_);
