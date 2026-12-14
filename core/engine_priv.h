@@ -34,6 +34,14 @@ namespace rad {
 struct Engine::Rank {
     int       index = 0;
     int       device = 0;
+    /* Its pipeline stage and its place within it (Engine::stages_); 0 and `index` without --pp. */
+    int       stage = 0;
+    int       stage_rank = 0;
+    /* Under --pp: the passes this rank has run, which its stage's hand-offs count by, and its
+     * carry's address and bytes a row (rad_declare_stage_carry). */
+    uint64_t  passes = 0;
+    void*     carry = nullptr;
+    int64_t   carry_row_bytes = 0;
     Program   program;          /* declare runs once per rank: dimensions are already divided */
     /* Runtime LoRA: this rank's sites (core/lora/lora.h), the loader's map from an adapter's
      * modules to this rank's slot bytes. Empty with LoRA off. */

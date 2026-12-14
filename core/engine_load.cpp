@@ -1976,7 +1976,7 @@ int Engine::load_weights() {
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, src_enc, src_rank, src_shape, cfg_.tp, r->index, sh, &why) !=
+            if (weight_share(w, src_enc, src_rank, src_shape, cfg_.tp, r->stage_rank, sh, &why) !=
                 RAD_OK) {
                 RAD_ERR("rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
@@ -2172,7 +2172,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
             if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
-                             se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
+                             se ? se->shape : e->shape, cfg_.tp, r->stage_rank, sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
                 return RAD_E_SHAPE;

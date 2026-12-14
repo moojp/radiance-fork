@@ -37,7 +37,7 @@ void Engine::print_unsupported_banner() {
 
 int Engine::check_configuration(const std::vector<int>& devs) {
     diag::Facts f = hardware_facts(false);
-    for (int i = 0; i < cfg_.tp && i < (int)devs.size(); ++i)
+    for (int i = 0; i < n_ranks() && i < (int)devs.size(); ++i)
         for (diag::CardFacts& c : f.cards)
             if (c.device == devs[(size_t)i]) c.rank = i;
     int found = 0;

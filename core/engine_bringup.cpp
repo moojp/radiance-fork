@@ -336,12 +336,13 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
             tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.n_ranks() * pool + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.n_ranks()), tables.c_str(), cfg.n_ranks(),
+                humanb((int64_t)cfg.n_ranks() * pool).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -593,8 +594,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string emb_why;
     /* Host memory the table would pin (each rank its shard) after the pools and the prefix cache's
      * host tier still to be allocated; no memlock check, since card-read pins are not charged. */
-    const int64_t emb_pin = (int64_t)cfg_.tp * align_up(emb_max, (int64_t)MiB);
-    const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB +
+    const int64_t emb_pin = (int64_t)n_ranks() * align_up(emb_max, (int64_t)MiB);
+    const int64_t pools_still = (int64_t)n_ranks() * cfg_.host_pool_mib * MiB +
                                 cfg_.prefix_cache_mib * MiB + host_late;
     std::string emb_room_why;
     auto emb_room = [&]() {
@@ -655,8 +656,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
-        if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
+        const int64_t pin = (int64_t)n_ranks() * align_up(tower_max, (int64_t)MiB);
+        if (!lockable_room(pin, pools_still + (int64_t)n_ranks() * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
             RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
                     "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
@@ -671,7 +672,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
+    const int64_t still = (int64_t)n_ranks() * cfg_.host_pool_total_mib() * MiB +
                           cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
@@ -1145,7 +1146,7 @@ int Engine::load_plugins() {
     plugins_.registry = reg_.get();
     {
         int base = 0;
-        RAD_TRY(rad_engine_claim(plugins_.arch_plugin, cfg_.tp, &base));
+        RAD_TRY(rad_engine_claim(plugins_.arch_plugin, n_ranks(), &base));
         slot_base_ = base;
         reg_->set_tp_group(base);
     }
@@ -1201,9 +1202,20 @@ int Engine::load_plugins() {
 
 RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     RadBuildCtx bc{};
-    bc.rank       = rank;
-    bc.slot_base  = slot_base_;
+    /* A rank declares at its place within its stage, as --tp alone has it; its slot stays its own,
+     * slot_base + rank (rad_build_slot) counting from the stage's first rank. Without --pp the
+     * place is the rank and the base is slot_base_. */
+    const int sr  = stage_rank_of(rank);
+    bc.rank       = sr;
+    bc.slot_base  = slot_base_ + (rank - sr);
     bc.world_size = cfg_.tp;
+    if (cfg_.pp > 1 && (size_t)stage_of(rank) < stages_.size()) {
+        const int st = stage_of(rank);
+        bc.pp_stage  = st;
+        bc.pp_stages = (int32_t)stages_.size();
+        bc.layer_lo  = (int32_t)stages_[(size_t)st].lo;
+        bc.layer_hi  = (int32_t)stages_[(size_t)st].hi;
+    }
     bc.max_tok    = max_tok;
     bc.max_seqs   = cfg_.max_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
@@ -3036,7 +3048,7 @@ int Engine::plan() {
         PlannerInput in{};
         in.program    = &r->program;
         in.config     = &rc;
-        in.rank       = r->index;
+        in.rank       = r->stage_rank;
         in.world_size = cfg_.tp;
         if (file_ && file_->header().prof_count) {
             in.profile   = file_->profile();
@@ -3303,7 +3315,7 @@ int Engine::start() {
     std::string inventory;
     std::string devnote;
     /* Rank tags on log lines from here on (see LogRank). */
-    log_rank_tags(cfg_.tp > 1);
+    log_rank_tags(n_ranks() > 1);
 
     std::vector<std::string> dev_names;
     bool allow_explicit_igpu = false;
@@ -3327,9 +3339,13 @@ int Engine::start() {
             }
         devs = cfg_.devices;
     }
-    if ((int)devs.size() < cfg_.tp) {
-        RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
-                cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
+    if ((int)devs.size() < n_ranks()) {
+        if (cfg_.pp > 1)
+            RAD_ERR("--pp %d needs %d devices of one GPU family; %zu are usable [%s]",
+                    cfg_.pp, n_ranks(), devs.size(), inventory.c_str());
+        else
+            RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
+                    cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }
     /* The machine before the model: a refusal here costs a second, after the load it costs the
@@ -3380,8 +3396,8 @@ int Engine::start() {
     if (vocab_st < 0) return vocab_st;
     if (plugins_st < 0) return plugins_st;
     if (!device_is_host()) {
-        const size_t n_ranks = std::min<size_t>((size_t)std::max(cfg_.tp, 1), devs.size());
-        reg_->set_code_devices(std::vector<int>(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks));
+        const size_t nr = std::min<size_t>((size_t)n_ranks(), devs.size());
+        reg_->set_code_devices(std::vector<int>(devs.begin(), devs.begin() + (ptrdiff_t)nr));
         const std::string key = rad_machine_key_for(devs[0]);
         const std::string rel = TuneCache::rel_path(key);
         const std::string tune = rad_home_file(cfg_.radiance_home, rel);
@@ -3407,17 +3423,20 @@ int Engine::start() {
     }
 
     ranks_.clear();
-    for (int i = 0; i < cfg_.tp; ++i) {
+    for (int i = 0; i < n_ranks(); ++i) {
         auto r = std::make_unique<Rank>();
-        r->index  = i;
-        r->device = devs[i];
+        r->index      = i;
+        r->device     = devs[i];
+        r->stage      = stage_of(i);
+        r->stage_rank = stage_rank_of(i);
         ranks_.push_back(std::move(r));
     }
+    stages_plan();
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
      * Claim every engine's cards before it creates any work on them. The backend records the
      * claim before draining outstanding work, so teardown also releases it on a drain failure. */
     cards_claimed_ = true;
-    const int cs = rad_dev_cards_claim(devs.data(), cfg_.tp, 1);
+    const int cs = rad_dev_cards_claim(devs.data(), n_ranks(), 1);
     if (cs < 0) {
         RAD_ERR("device: the ranks' cards could not be claimed: %s", rad_strerror(cs));
         return cs;
@@ -3431,8 +3450,8 @@ int Engine::start() {
     {
         long long p2p = 1;
         std::string blocked;
-        for (int i = 0; i < cfg_.tp; ++i)
-            for (int j = 0; j < cfg_.tp; ++j) {
+        for (int i = 0; i < n_ranks(); ++i)
+            for (int j = 0; j < n_ranks(); ++j) {
                 if (i == j) continue;
                 const int a = dev_peer_access(devs[i], devs[j]);
                 if (a < 0) {
@@ -3556,7 +3575,7 @@ int Engine::start() {
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
         CtxDesc d{};
         d.program     = &r->program;
-        d.rank        = r->index;
+        d.rank        = r->stage_rank;
         d.slot        = slot_base_ + r->index;
         d.world_size  = cfg_.tp;
         d.device      = r->device;

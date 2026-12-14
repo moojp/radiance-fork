@@ -1140,6 +1140,7 @@ Engine::~Engine() {
         fatal("model %s: refusing to free memory after a failed device fence; exiting for restart",
               cfg_.served_model_name.c_str());
     export_ev_pool_.clear();
+    stage_links_close();
     depth_log_stats("final");
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
@@ -1229,7 +1230,7 @@ Engine::~Engine() {
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();
     if (reg_) reg_->close();
-    if (slot_base_ >= 0) rad_engine_release(plugins_.arch_plugin, slot_base_, cfg_.tp);
+    if (slot_base_ >= 0) rad_engine_release(plugins_.arch_plugin, slot_base_, n_ranks());
 }
 
 /* ================================================================== 7. serve */
@@ -1268,7 +1269,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
         const int64_t ceil_per = (sc.n_vocab + cfg_.tp - 1) / cfg_.tp;
         const int64_t per = (sc.n_vocab % cfg_.tp == 0) ? sc.n_vocab / cfg_.tp
                                                         : (ceil_per + 127) / 128 * 128;
-        sc.vocab_off = per * rank;
+        sc.vocab_off = per * stage_rank_of(rank);
         const int64_t want = std::min<int64_t>(per, sc.n_vocab - sc.vocab_off);
         if (sc.vocab_off >= sc.n_vocab || want != sc.n_vocab_local) {
             RAD_ERR("rank %d declared %lld logits columns of a %lld-token vocabulary at --tp %d; "
@@ -1285,7 +1286,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
      * buffers in every declare of the program (plan_level compares them), and a step can sample
      * no more rows than the real bound lets it carry tokens. */
     sc.max_tok       = cfg_.max_tok;
-    sc.rank          = rank;
+    sc.rank          = stage_rank_of(rank);
     sc.world_size    = cfg_.tp;
     sc.draft_coupling = cfg_.draft_coupling;
     sc.draft_verify_block = cfg_.draft_verify_block;
@@ -1572,6 +1573,12 @@ void Engine::rank_loop(int index) {
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
+                /* The next stage waits for this one's post: post, so it does not wait forever. */
+                if (cfg_.pp > 1 && r.stage + 1 < (int)stages_.size()) {
+                    StageLink& L = *links_[(size_t)r.stage];
+                    { std::lock_guard<std::mutex> lk(L.mu); L.posted = ++r.passes; }
+                    L.cv.notify_all();
+                }
                 barrier_->arrive_and_wait();
                 continue;
             }
@@ -1581,11 +1588,23 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
-            int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
+            int s = RAD_OK;
+            if (what != kIssueSampler) {
+                /* Under --pp the pass starts from the previous stage's rows and hands its own on;
+                 * the hand-off is posted whatever the pass did, so no stage waits forever. */
+                int hs = cfg_.pp > 1 ? stage_enter(r, b) : RAD_OK;
+                s = hs >= 0 ? r.ctx.run_step(b) : hs;
+                if (cfg_.pp > 1) {
+                    hs = stage_leave(r, b);
+                    if (s >= 0 && hs < 0) s = hs;
+                }
+            }
+            /* Only the last stage makes logits, so only its ranks sample. */
+            const bool samples = cfg_.pp <= 1 || r.stage + 1 == (int)stages_.size();
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
-            } else if (b->n_out > 0 && what != kIssueModel) {
+            } else if (b->n_out > 0 && what != kIssueModel && samples) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
                 int bst = RAD_OK;
@@ -1742,7 +1761,9 @@ int Engine::step_loop() {
     std::vector<uint64_t> cancel;
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
      * pass issued ahead would overwrite them. */
-    pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
+    /* Not under --pp yet: a pass issued ahead advances every rank's tokens on its own card from
+     * its own sampled ids, and only the last stage samples. */
+    pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ && cfg_.pp <= 1 &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
@@ -4407,7 +4428,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
     if (serving) prefix_file_load();
 
-    barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
+    RAD_TRY(stage_links_open());
+    barrier_ = std::make_unique<RankBarrier>(n_ranks() + 1);
     stopping_.store(false, std::memory_order_release);
     ranks_stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
@@ -4416,7 +4438,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);
-    for (int i = 0; i < cfg_.tp; ++i)
+    for (int i = 0; i < n_ranks(); ++i)
         rank_threads_.emplace_back([this, i] {
             EngineScope es(owner_, cfg_.served_model_name.c_str());
             rank_loop(i);

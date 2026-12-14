@@ -136,7 +136,7 @@ public:
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
+        return (((int64_t)cfg_.n_ranks() * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
                  cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
@@ -330,6 +330,50 @@ private:
      * than broadcast (spec §1). */
     struct Rank;
     std::vector<std::unique_ptr<Rank>> ranks_;
+    /* ---- pipeline stages (--pp, Config::pp). A stage is a group of ranks holding the model's
+     * layers [lo, hi); the stages run one after another, in step order, each starting from the
+     * rows the stage before it left in its carry (rad_declare_stage_carry). Without --pp there is
+     * one stage of every rank and all layers, and nothing below is used.
+     *
+     * Rank 0 is in the LAST stage: the lead rank, whose sampler, logits and sampled ids the
+     * scheduler and the server read, is the one that makes the logits. Ranks count up from there
+     * towards the first stage (stage_of), each stage's ranks in their tensor-parallel order. */
+    struct Stage {
+        int64_t          lo = 0, hi = 0;   /* the model's layers [lo, hi) */
+        std::vector<int> ranks;            /* the stage's ranks, by place within the stage */
+    };
+    std::vector<Stage> stages_;
+    /* Stage s's hand-off to stage s + 1 (links_[s]). The producer records `out` on its stream
+     * behind its pass and posts its pass count; the consumer waits for the post on the host (the
+     * record must exist before a wait can name it), waits for `out` on its stream, copies the
+     * carry rows across (peer to peer, or through `bounce`, pinned host memory the producer
+     * fills, when the cards cannot reach each other) and records `in`. The producer's next pass
+     * waits for `in`, so it never rewrites a carry the copy still reads. */
+    struct StageLink {
+        RadEvent                out = nullptr;
+        RadEvent                in  = nullptr;
+        bool                    peer = false;
+        void*                   bounce = nullptr;
+        std::mutex              mu;
+        std::condition_variable cv;
+        uint64_t                posted = 0;
+    };
+    std::vector<std::unique_ptr<StageLink>> links_;
+    int  stage_of(int rank) const {
+        const int tp = cfg_.tp > 1 ? cfg_.tp : 1;
+        return cfg_.pp > 1 ? cfg_.pp - 1 - rank / tp : 0;
+    }
+    int  stage_rank_of(int rank) const { return rank % (cfg_.tp > 1 ? cfg_.tp : 1); }
+    int  n_ranks() const { return cfg_.n_ranks(); }
+    /* The stages' layer runs and ranks, once the metadata and the ranks exist. */
+    void stages_plan();
+    /* The hand-offs' events, peer access and bounce buffers, before the rank threads start;
+     * freed by stage_links_close. */
+    int  stage_links_open();
+    void stage_links_close();
+    /* Around a rank's pass: take the previous stage's carry in, and hand this stage's on. */
+    int  stage_enter(Rank& r, const RadBatch* b);
+    int  stage_leave(Rank& r, const RadBatch* b);
     /* Per rank and KV group, that rank's stream view or null; the batch builder takes these, since it
      * cannot reach each rank's manager. */
     std::vector<std::vector<const RadKVStream*>> rank_stream_views_;
