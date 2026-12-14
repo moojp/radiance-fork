@@ -128,9 +128,10 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
     CHECK(!caps.value("loras", true));
+    CHECK(!caps.contains("max_loras"));
 }
 
-/* A generator started with adapters says so on its card. */
+/* A generator started with adapters says so on its card, with its slots and their rank. */
 TEST(an_image_model_with_adapters_states_loras_on_its_card) {
     FakeImageGen image;
     Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
@@ -138,8 +139,13 @@ TEST(an_image_model_with_adapters_states_loras_on_its_card) {
         o.image_model = true;
         o.gen_lora_acquire = [](const auto&, int32_t*, std::shared_ptr<void>*, std::string*,
                                 std::string*) { return RAD_OK; };
+        o.gen_max_loras = 2;
+        o.gen_max_lora_rank = 64;
     }});
-    CHECK(json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("loras", false));
+    const json caps = json::parse(f.get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(caps.value("loras", false));
+    CHECK_EQ(caps.value("max_loras", 0), 2);
+    CHECK_EQ(caps.value("max_lora_rank", 0), 64);
 }
 
 /* ================================================================== the request handed over */

@@ -440,6 +440,11 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
     caps["loras"]     = opt_.gen_lora_acquire != nullptr;
+    /* How many adapter combinations it holds at once and the rank each is sized for. */
+    if (opt_.gen_lora_acquire) {
+        caps["max_loras"]     = opt_.gen_max_loras;
+        caps["max_lora_rank"] = opt_.gen_max_lora_rank;
+    }
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&

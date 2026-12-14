@@ -599,6 +599,8 @@ int Engine::run_server() {
             return gen_lora_validate(uses, err);
         };
         o.gen_loras = [this] { return gen_loras(); };
+        o.gen_max_loras = cfg_.lora.slots();
+        o.gen_max_lora_rank = cfg_.lora.rank(true);
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
             return lora_load(n, d, e);
         };

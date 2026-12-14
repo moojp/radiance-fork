@@ -288,6 +288,9 @@ struct ServerOptions {
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
     std::function<std::map<std::string, std::string>()> gen_loras;
+    /* The generator's slots and their rank (--max-loras, --max-lora-rank), stated on its card as
+     * max_loras and max_lora_rank. */
+    int gen_max_loras = 0, gen_max_lora_rank = 0;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
     std::string api_key;
