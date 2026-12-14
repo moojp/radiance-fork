@@ -46,12 +46,13 @@ int64_t ctx_bound_bucket(int64_t v) {
     return (v + q - 1) / q * q;
 }
 
-bool pp_timing() {
-    static const bool on = [] {
+/* RADIANCE_PP_TIMING: 1 logs each stage's step, 2 also each micro-batch's issue. */
+int pp_timing() {
+    static const int lv = [] {
         const char* e = std::getenv("RADIANCE_PP_TIMING");
-        return e && e[0] && e[0] != '0';
+        return e && e[0] ? std::atoi(e) : 0;
     }();
-    return on;
+    return lv;
 }
 
 }  /* namespace */
@@ -348,11 +349,14 @@ int Engine::stage_micro(Rank& r, const RadBatch* b, int n_mb) {
         const int p = (int)(k & 1);
         const int64_t rb = x.n_tok * r.carry_row_bytes;
         int rc = status;
+        const bool tm = pp_timing() >= 2;
+        uint64_t ta = tm ? rad_mono_ns() : 0, tb = ta, tc = ta, td = ta;
         if (in) {
             {
                 std::unique_lock<std::mutex> lk(in->mu);
                 in->cv.wait(lk, [&] { return in->posted >= k; });
             }
+            if (tm) tb = rad_mono_ns();
             if (rc >= 0) rc = rad_event_wait(s, in->xout[p]);
             if (rc >= 0) rc = rad_memcpy_async(r.carry, in->xbuf[p], rb, s);
             if (rc >= 0) rc = rad_event_record(in->xin[p], s);
@@ -371,11 +375,13 @@ int Engine::stage_micro(Rank& r, const RadBatch* b, int n_mb) {
             }
             if (rc >= 0) rc = rad_event_wait(s, out->xin[p]);
         }
+        if (tm) tc = rad_mono_ns();
         if (rc >= 0) {
             rc = r.ctx.run_step(&x);
             if (rc < 0) RAD_ERR("rank %d step %d micro-batch %d: %s", r.index, b->step, m,
                                 r.ctx.step_error());
         }
+        if (tm) td = rad_mono_ns();
         if (out) {
             if (rc >= 0) rc = rad_memcpy_async(out->xbuf[p], r.carry, rb, s);
             if (rc >= 0) rc = rad_event_record(out->xout[p], s);
@@ -386,6 +392,11 @@ int Engine::stage_micro(Rank& r, const RadBatch* b, int n_mb) {
             }
             out->cv.notify_all();
         }
+        if (tm)
+            RAD_INFO("pp timing: step %d stage %d micro-batch %d: wait for the producer %.2f ms, "
+                     "rest of the hand-in and the consumer %.2f ms, pass %.2f ms, hand-off %.2f ms",
+                     b->step, st, m, (tb - ta) / 1e6, (tc - tb) / 1e6, (td - tc) / 1e6,
+                     (rad_mono_ns() - td) / 1e6);
         if (rc < 0 && status >= 0) status = rc;
     }
     r.ctx.set_live(false);
