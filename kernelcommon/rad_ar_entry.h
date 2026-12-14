@@ -977,7 +977,7 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 4) return RAD_E_SHAPE;   /* the peer bundle is compiled for four */
+    if (world != 4 && world != 6) return RAD_E_SHAPE;   /* the peer bundles: four, and six (TP6) */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
     return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);

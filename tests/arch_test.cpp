@@ -17605,6 +17605,100 @@ TEST(krea_pixel_limits_preserve_the_default_canvas_and_reject_unusable_declarati
     CHECK_EQ(krea2::declare(&no_entries, meta.meta(), &ctx), RAD_E_INVAL);
 }
 
+// Five true blocks must have exactly one owner each, including after protected
+// experts are moved into the BF16 suffix. Check every rank and several layers.
+TEST(flashnext_v2_tp6_owns_each_regular_block_once) {
+    RadModelMeta meta = qwen4exp_meta();
+    meta.n_layers = 4;
+    const int ne = atoi(rad_meta_gets(&meta, "num_experts", "0"));
+    REQUIRE(ne > 10);
+    std::vector<int> owners((size_t)meta.n_layers * ne * 5, 0);
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    for (int rank = 0; rank < 6; ++rank) {
+        RadBuilder b;
+        b.encs = { { "mtp.draft_head", u2 },
+                   { "blk.1.ffn_gate_up_exps.3.weight", plain },
+                   { "blk.1.ffn_down_exps.3.weight", plain },
+                   { "blk.1.ffn_gate_up_exps.10.weight", plain },
+                   { "blk.1.ffn_down_exps.10.weight", plain },
+                   { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+        for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp", "ffn_down_shexp" })
+            b.encs.push_back({t, i8});
+        RadBuildCtx c = build_ctx(rank, 6);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const RecWeight* head = find_w(b, "mtp.draft_head.weight");
+        const RecWeight* scales = find_w(b, "mtp.draft_head.scale");
+        REQUIRE(head != nullptr);
+        REQUIRE(scales != nullptr);
+        const int64_t lo = rad::arch::shard_begin(meta.n_vocab, 6, rank);
+        const int64_t rows = rad::arch::shard_extent(meta.n_vocab, 6, rank);
+        CHECK(head->span_set && scales->span_set);
+        CHECK_EQ(head->span_lo, lo);
+        CHECK_EQ(head->span_hi, lo + rows);
+        CHECK_EQ(scales->span_lo, lo);
+        CHECK_EQ(scales->span_hi, lo + rows);
+        CHECK_EQ(head->d.shape[0], rows);
+        CHECK(count_op(b, "logit_rerank") > 0);
+        CHECK_EQ(pint(find_op(b, "attn_paged"), "gqa"), 4);
+        CHECK(count_op(b, "moe_gemm_q_sparse6") > 0);
+        CHECK(count_op(b, "ar_hc_write") > 0);
+        CHECK(count_op(b, "ar_gather_hc_write") > 0);
+        rad::arch::Geom fused{};
+        fused.world = 6; fused.n_embd = meta.n_embd; fused.wire_exact = 1;
+        fused.max_tok = c.max_tok; fused.max_seqs = c.max_seqs; fused.max_spec = c.max_spec;
+        CHECK(rad::arch::ar_exact_write_takes(fused, 1));
+        CHECK(rad::arch::ar_exact_write_takes(fused, c.max_seqs * (1 + c.max_spec)));
+        CHECK(!rad::arch::ar_exact_write_takes(fused, c.max_tok));
+        fused.wire_exact = 0;
+        CHECK(!rad::arch::ar_exact_write_takes(fused, 1));
+        for (int l = 0; l < meta.n_layers; ++l) {
+            int s = 0;
+            for (int e = 0; e < ne; ++e) {
+                const std::string stem = "blk." + std::to_string(l) + ".ffn_down_exps." + std::to_string(e);
+                const RecWeight* w = find_w(b, stem + ".weight");
+                if (l == 1 && (e == 3 || e == 10)) {
+                    REQUIRE(w != nullptr);
+                    CHECK_EQ(w->d.dtype, (uint32_t)RAD_BF16);
+                    continue;
+                }
+                const int block = (rank - (s + l) % 6 + 6) % 6;
+                if (block == 5) {
+                    CHECK(w == nullptr);
+                    CHECK(find_w(b, stem + ".scale") == nullptr);
+                } else {
+                    REQUIRE(w != nullptr);
+                    CHECK(w->span_set);
+                    CHECK_EQ(w->span_lo, (int64_t)block * 128);
+                    CHECK_EQ(w->span_hi, (int64_t)(block + 1) * 128);
+                    ++owners[((size_t)l * ne + e) * 5 + block];
+                }
+                ++s;
+            }
+        }
+        for (const RecOp& op : b.ops) {
+            if (op.op != "moe_gemm_q_sparse6") continue;
+            const auto n = pint(&op, "n_expert"), skip = pint(&op, "skip_mod6");
+            REQUIRE(skip >= 0 && skip < 6);
+            CHECK_EQ(op.w.size(), (size_t)2 * (n - (n + 5 - skip) / 6));
+            for (rad_weight w : op.w) CHECK(w != 0);
+            CHECK_EQ(pint(&op, "a_group"), 128);
+        }
+    }
+    for (int l = 0; l < meta.n_layers; ++l)
+        for (int e = 0; e < ne; ++e)
+            for (int block = 0; block < 5; ++block)
+                CHECK_EQ(owners[((size_t)l * ne + e) * 5 + block],
+                         l == 1 && (e == 3 || e == 10) ? 0 : 1);
+}
+
 TEST(a_scoped_krea_declaration_keeps_dynamic_vae_sources_unscoped) {
     MetaKV mk = krea2_meta();
     RadBuilder builder;

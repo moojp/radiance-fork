@@ -716,6 +716,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const int64_t nb = g.n_ff_all / RAD_SCALE_GROUP;
             if (nb % g.world == 0) {
                 mc.n_ff_exp = g.n_ff_all / g.world;
+            } else if (g.world == 6 && nb == 5) {
+                mc.cyclic6 = true;
+                mc.n_ff_exp = RAD_SCALE_GROUP;
+                rad_note(b, "TP6 cyclic experts: five 128-column blocks rotate over six ranks; "
+                            "rank %d omits one expert class per layer", g.rank);
             } else if (g.world <= nb) {
                 /* The uneven split is two slices per rank: each parity's blocks are cut
                  * contiguously across the ranks and the rank taking the odd block alternates with
@@ -1731,8 +1736,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             /* This rank's rows, not the model's: the 2-bit head is vocab-parallel and the merge
              * reassembles it (rad_arch.h). */
             m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
-                                  {g.max_logit_rows, vocab_head_rows(g)});
-            if (vocab_head_sharded(g)) {
+                                  {g.max_logit_rows, MtpHcBlock::head_rows(g)});
+            if (MtpHcBlock::head_sharded(g)) {
                 m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
                                        {g.max_logit_rows, kDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,

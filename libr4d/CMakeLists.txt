@@ -52,6 +52,8 @@ set(R4D_UNITS
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
   # 16 over 2), windowed decode and prefill.
   "r4d_attn_paged_h128_gqa8w|"
+  # The same drafter at TP4: 4 queries per replicated KV head.
+  "r4d_attn_paged_h128_gqa4w|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
   # Both legs, prefill and decode; see the file's header for why it is not a drafter-shaped unit.
   "r4d_attn_paged_h128_gqa1|"

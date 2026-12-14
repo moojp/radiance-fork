@@ -180,6 +180,9 @@ struct MoeQ {
          * each other: five per four experts. Any expert count works; with 510 quantised experts
          * (two kept bf16) the first two classes hold one more (the first tables of a table op take
          * the remainder). `n_ff_exp` is the widest slice; "e" is the expert's place in the sort. */
+        /* Five blocks rotate over six ranks by sorted regular expert and layer.
+         * Protected BF16 experts retain their independently sliced trailing arm. */
+        bool cyclic6 = false;
         int64_t ff_lo4[4] = { 0, 0, 0, 0 }, ff_hi4[4] = { 0, 0, 0, 0 };
         int64_t n_ff_shared  = 0;   /* the shared expert's, per rank; 0 = no shared expert */
         /* The shared arm's slice on this rank when its width does not halve into whole fp8 scale
@@ -1491,8 +1494,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Each class's width on this rank: the Config's slice when split unevenly, else `n_ff_exp`.
      * The buffers between the GEMMs take the widest. Four classes when Config::ff_lo4 is set, else
      * the parity classes. */
-    const bool split = c.ff_hi[0] > 0 || c.ff_hi4[0] > 0;
-    ncls = c.ff_hi4[0] > 0 ? 4 : 2;
+    const bool split = c.cyclic6 || c.ff_hi[0] > 0 || c.ff_hi4[0] > 0;
+    ncls = c.cyclic6 ? 1 : c.ff_hi4[0] > 0 ? 4 : 2;
+    const int skip_mod6 = c.cyclic6 ? (g.rank - l % 6 + 7) % 6 : -1;
+    auto local_expert = [&](int64_t s) { return !c.cyclic6 || s % 6 != skip_mod6; };
+    if (c.cyclic6 && (!a8 || c.expert_bf16 || c.expert_mx)) {
+        fprintf(stderr, "radiance: cyclic TP6 requires rotated int8-activation experts\n");
+        return RAD_E_UNSUPPORTED;
+    }
     if (c.expert_mx && ncls == 4) {
         fprintf(stderr, "radiance: MXFP4 experts use two parity tables; use equal TP width slices\n");
         return RAD_E_UNSUPPORTED;
@@ -1526,13 +1535,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     int64_t qlo[4] = { 0, 0, 0, 0 }, qhi[4] = { 0, 0, 0, 0 };
     int64_t wq[4] = { c.n_ff_exp, c.n_ff_exp, c.n_ff_exp, c.n_ff_exp };
-    if (split)
+    if (split && !c.cyclic6)
         for (int q = 0; q < ncls; ++q) {
             qlo[q] = ncls == 4 ? c.ff_lo4[q] : c.ff_lo[q];
             qhi[q] = ncls == 4 ? c.ff_hi4[q] : c.ff_hi[q];
             wq[q]  = qhi[q] - qlo[q];
         }
-    if (split) {
+    if (split && !c.cyclic6) {
         int64_t widest = 0;
         bool    bad = false;
         for (int q = 0; q < ncls; ++q) {
@@ -1607,6 +1616,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_UNSUPPORTED;
         }
     }
+    /* The sparse6 table indexes one global expert order, not separate format windows. */
+    if (c.cyclic6 && (cohorts.size() != 1 || n_reg < 2)) {
+        fprintf(stderr, "radiance: cyclic TP6 needs one quantised expert cohort per layer\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (c.cyclic6 && down_codebook_fp8) {
+        fprintf(stderr, "radiance: layer %d: cyclic TP6 experts have no W5NL/W6NL E4M3 down "
+                        "kernel; use int8-activation down experts\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
     if (a8) {
         const bool pair = w.eff.q8 && w.eff.s8 && w.eff.q8_rot && w.eff.g8 == RAD_SCALE_GROUP;
         /* A clamped layer: GateQuant clamps into the bf16 plane, then quantises it into the
@@ -1662,8 +1681,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
-    auto span = [&](rad_weight h, int q, int64_t unit) -> int {
+    auto span = [&](rad_weight h, int q, int64_t unit, int64_t s) -> int {
         if (!split || !h) return RAD_OK;
+        if (c.cyclic6) {
+            const int64_t block = (g.rank - (s + l) % 6 + 6) % 6;
+            if (block >= 5) return RAD_E_INVAL;
+            return rad_weight_shard_span(b, h, block * RAD_SCALE_GROUP / unit,
+                                         (block + 1) * RAD_SCALE_GROUP / unit);
+        }
         return rad_weight_shard_span(b, h, qlo[q] / unit, qhi[q] / unit);
     };
     const bool rot = c.expert_rot != 0;
@@ -1753,6 +1778,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int q = 0; q < ncls; ++q)
             for (int64_t j = q; j < co.len; j += ncls) {
                 const int64_t s = co.base + j;
+                if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const int64_t parts[2] = { wq[q], wq[q] };
                 rad_weight& h = w_gu[(size_t)s];
@@ -1762,12 +1788,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, 1));
+                RAD_ARCH_TRY(span(h, q, 1, s));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
             for (int64_t j = q; j < co.len; j += ncls) {
                 const int64_t s = co.base + j;
+                if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[0].ef;
                 const int64_t parts[2] = { wq[q] / sdiv, wq[q] / sdiv };
@@ -1782,12 +1809,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, sdiv));
+                RAD_ARCH_TRY(span(h, q, sdiv, s));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
             for (int64_t j = q; j < co.len; j += ncls) {
                 const int64_t s = co.base + j;
+                if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[1].ef;
                 rad_weight& h = w_dn[(size_t)s];
@@ -1796,12 +1824,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               nullptr, ef.cplanes, ef.cdt, {g.n_embd, wq[q]},
                               RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, 1));
+                RAD_ARCH_TRY(span(h, q, 1, s));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
             for (int64_t j = q; j < co.len; j += ncls) {
                 const int64_t s = co.base + j;
+                if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[1].ef;
                 rad_weight& h = w_dns[(size_t)s];
@@ -1813,7 +1842,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               {rowscale ? g.n_embd : scale_groups(g.n_embd), wq[q] / ef.sgk},
                               RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, ef.sgk));
+                RAD_ARCH_TRY(span(h, q, ef.sgk, s));
             }
 
     /* ---- the two grouped GEMMs. `M` is a pass's token count, not the sorted row count: kernels
@@ -1876,8 +1905,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         std::vector<rad_weight> tab;
         tab.reserve((size_t)co.len * 2);
         for (int q = 0; q < ncls; ++q) {
-            for (int64_t j = q; j < co.len; j += ncls) tab.push_back(wc[(size_t)(co.base + j)]);
-            for (int64_t j = q; j < co.len; j += ncls) tab.push_back(ws[(size_t)(co.base + j)]);
+            for (int64_t j = q; j < co.len; j += ncls)
+                if (local_expert(co.base + j)) tab.push_back(wc[(size_t)(co.base + j)]);
+            for (int64_t j = q; j < co.len; j += ncls)
+                if (local_expert(co.base + j)) tab.push_back(ws[(size_t)(co.base + j)]);
         }
         return tab;
     };
@@ -1923,7 +1954,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
                                 RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
         const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
-        rad_op h = ncls == 4
+        rad_op h = c.cyclic6
+            ? rad_decl_op(b, "moe_gemm_q_sparse6",
+                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
+                           RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
+                           RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                           RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
+                           RAD_INT("parts", gu), RAD_INT("a_group", gin_g),
+                           RAD_INT("skip_mod6", skip_mod6)), tab.data(), (int)tab.size())
+            : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
         co.op[0] = rw(b, h, {gin_q, gin_s, w.sorted, w.eoff}, {w.egu});
@@ -1967,7 +2006,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1]),
                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
         const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
-        rad_op h = ncls == 4
+        rad_op h = c.cyclic6
+            ? rad_decl_op(b, "moe_gemm_q_sparse6",
+                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
+                           RAD_INT("K", wq[0]), RAD_INT("n_expert", n_reg),
+                           RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                           RAD_STR("a_order", "sorted"), RAD_STR("dtype", dtype),
+                           RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
+                           RAD_INT("skip_mod6", skip_mod6)), tab.data(), (int)tab.size())
+            : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
@@ -2589,6 +2636,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     /* The grouped GEMMs: each table operand is the first handle of its run plus its length; the
      * run layouts are declare()'s, and the cohort launch helper below reads them. */
+    const int skip6 = c.cyclic6 ? (g.rank - layer % 6 + 7) % 6 : -1;
+    const int first_local = skip6 == 0 ? 1 : 0;
+    const int64_t n_local = c.cyclic6 ? n_reg - (n_reg + 5 - skip6) / 6 : n_reg;
     /* Behind a trellis gate_up from kSharedFirstRows routed rows, the shared arm's first stage is
      * issued here, so it overlaps the router and the routed gate_up runs alone: that GEMM is
      * compute-bound at such heights, and with the arm beside it the pair ends later than the two
@@ -2648,6 +2698,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
+    else if (c.cyclic6) {
+        /* `split` only where set, as below; the sparse6 tables hold this rank's experts only. */
+        const RadOperand o_[] = {
+            brow_slice(gin_q, r0, rows, g.n_embd),
+            brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+            RAD_WTAB(w_gu[first_local], n_local), RAD_WTAB(w_gus[first_local], n_local),
+            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.egu, rows * k), sp };
+        rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+    }
     else
         issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),
                       brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k));
@@ -2676,6 +2735,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
+    else if (c.cyclic6) {
+        const RadOperand o_[] = {
+            brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k),
+            RAD_WTAB(w_dn[first_local], n_local), RAD_WTAB(w_dns[first_local], n_local),
+            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.edn, rows * k), sp };
+        rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+    }
     else
         /* As gate_up: their rows are disjoint and issued in order, so each writes its own and
          * zeroes what no cohort routed. */

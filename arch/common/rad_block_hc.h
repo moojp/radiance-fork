@@ -372,7 +372,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
     /* Two or four ranks. At four only the exact form exists (op_ar_write6 is 0). Other widths keep
      * the block's own gather and both bounds stay 0. */
-    if (g.world != 2 && g.world != 4) return RAD_OK;
+    if (g.world != 2 && g.world != 4 && g.world != 6) return RAD_OK;
     const bool shared = src.sh && src.sg;
     gsrc = src;
     /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks

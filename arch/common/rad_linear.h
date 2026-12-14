@@ -315,7 +315,7 @@ inline int64_t ar_wide_write_rows(const Geom& g) {
  * four (ar_wide_write_rows), none otherwise. */
 inline int64_t ar_exact_write_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;
-    if (g.world == 4) return ar_wide_write_rows(g);
+    if (g.world == 4 || g.world == 6) return ar_wide_write_rows(g);
     return 0;
 }
 
@@ -330,10 +330,11 @@ inline int64_t ar_exact_write_rows(const Geom& g) {
  * ar_wire_is_exact stays false off two ranks: the embedding's collective uses it to ask whether
  * layer 0's fused norm absorbs the reduction, and at four ranks none does. */
 inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
-    if (g.world != 4 || T < 1 || T > ar_wide_write_rows(g)) return false;
+    if ((g.world != 4 && g.world != 6) || T < 1 || T > ar_wide_write_rows(g)) return false;
     const int64_t numel = T * g.n_embd;
     if (numel <= 0) return false;
     if (g.wire_exact) return true;
+    if (g.world == 6) return false;   /* TP6 exposes exact collectives only. */
     if (numel % kArWideWireTile) return true;
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */
 }

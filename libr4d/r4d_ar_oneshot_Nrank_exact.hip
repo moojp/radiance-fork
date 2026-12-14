@@ -748,6 +748,19 @@ void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scr
                              pub, gate, gate_ctr, chain, reg);
 }
 
+void r4d_ar_hc_write_6rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                           long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                           long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                           long y, long inj, long h, long M, long n, long hc, long irow,
+                           long hrow, long rank, long stream, long nblocks, long nthreads,
+                           long drain, long acq, long pub, long gate, long gate_ctr) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  ar_hc_write_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y, inj, h,
+                             M, n, hc, irow, hrow, rank, stream, nblocks, nthreads, drain, acq,
+                             pub, gate, gate_ctr, /*chain=*/0, /*reg=*/0);
+}
+
 // ar_hc_write_wide_launch's checks plus the gather's, and the two-rank gather's grid rule: enough
 // blocks that none spans more than R4D_ARG_ROWS rows, or, when that exceeds the requested count and
 // `inv` is given, the requested count over the inverse table. Every rank makes the same choice from
@@ -893,8 +906,38 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
                                     nthreads, drain, acq, pub, inv, gate, gate_ctr, chain, reg);
 }
 
+void r4d_ar_gather_hc_write_6rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                                  long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                                  long my_scratch, long my_flags, long seq_ctrs,
+                                  long slot_stride16, long y, long inj, long h, long M, long n,
+                                  long hc, long irow, long hrow, long ye, long ew, long sorted,
+                                  long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
+                                  long sg_ld, long top_k, long sig, long rank, long stream,
+                                  long nblocks, long nthreads, long drain, long acq, long pub,
+                                  long inv, long gate, long gate_ctr) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  ar_gather_hc_write_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y,
+                                    inj, h, M, n, hc, irow, hrow, ye, ew, sorted, sh, sg, ye_ld,
+                                    ew_ld, sh_ld, sg_ld, top_k, sig, rank, stream, nblocks,
+                                    nthreads, drain, acq, pub, inv, gate, gate_ctr, /*chain=*/0, /*reg=*/0);
+}
+
 void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers) {
   if (max_blocks) *max_blocks = R4D_AR_WIDE_MAX_BLOCKS;
   if (nb_design) *nb_design = R4D_AR_NB_DESIGN;
   if (max_peers) *max_peers = R4D_AR_WIDE_MAX_PEERS;
+}
+
+void r4d_ar_oneshot_6rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                                long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                long inp, long out, long n_elem, long dtype, long rank,
+                                long stream, long nblocks, long nthreads, long drain, long acq,
+                                long pub) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  /* No link gate at six ranks: the row answers 1, the engine releases by barrier. */
+  ar_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }

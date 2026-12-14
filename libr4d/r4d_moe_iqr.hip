@@ -344,12 +344,19 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     re = __builtin_amdgcn_readfirstlane(re);
     const uint32_t nrows = re - rs;
 
+    const uint32_t skip = (mode >> 4) & 7u;
+    if (skip && e % 6u == skip - 1u) {
+        zero_rows(rs, re);
+        return;
+    }
+    const uint32_t wi = skip ? e - (e + 6u - skip) / 6u : e >> cshift;
+
     /* ---- the expert's class and buffers, and this wave's tile of it. */
     const uint32_t cls = e & ((1u << cshift) - 1u);
     const IqrCls& C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
     Ctx c{};
-    c.W = uniform((const uint8_t*)C.w[e >> cshift]);
-    c.S = uniform((const uint8_t*)C.s[e >> cshift]);
+    c.W = uniform((const uint8_t*)C.w[wi]);
+    c.S = uniform((const uint8_t*)C.s[wi]);
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
@@ -857,7 +864,7 @@ int launch_form(const Launch& g, RadStream stream) {
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale
  * [4] sorted [5] off, then the further classes' tables and y. */
 int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
-    if (ncls != 2 && ncls != 4) return R4D_NO(RAD_E_INVAL);
+    if (ncls != 1 && ncls != 2 && ncls != 4) return R4D_NO(RAD_E_INVAL);
     const RadTensor* Aq     = r4d_opt(a, 0);
     const RadTensor* As     = r4d_opt(a, 1);
     const RadTensor* sorted = r4d_opt(a, 4);
@@ -868,10 +875,10 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const RadTensor* Wsc[4] = { r4d_opt(a, 3), r4d_opt(a, 7),
                                 ncls == 4 ? r4d_opt(a, 9) : nullptr,
                                 ncls == 4 ? r4d_opt(a, 11) : nullptr };
-    const RadTensor* Y      = r4d_opt(a, ncls == 4 ? 12 : 8);
+    const RadTensor* Y      = r4d_opt(a, ncls == 4 ? 12 : ncls == 1 ? 6 : 8);
     /* `split` (optional, after y): a checkpoint inside the step -- the token at which each expert's
      * run is cut in two for the map (moe_iqr_packmap_kernel). */
-    const RadTensor* split  = r4d_opt(a, ncls == 4 ? 13 : 9);
+    const RadTensor* split  = r4d_opt(a, ncls == 4 ? 13 : ncls == 1 ? 7 : 9);
     if (!Aq || !As || !sorted || !off || !Y) return R4D_NO(RAD_E_INVAL);
     if (!Aq->data || !As->data || !sorted->data || !off->data || !Y->data)
         return R4D_NO(RAD_E_INVAL);
@@ -885,6 +892,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         Nc[q] = r4d_geti_or(a, ncls == 4 ? kNk[q][0] : "N_odd", Nc[0]);
         Kc[q] = r4d_geti_or(a, ncls == 4 ? kNk[q][1] : "K_odd", Kc[0]);
     }
+    const int skip_mod6 = ncls == 1 ? (int)r4d_geti_or(a, "skip_mod6", -1) : -1;
+    if (ncls == 1 && (skip_mod6 < 0 || skip_mod6 > 5)) return R4D_NO(RAD_E_SHAPE);
     const long long parts = r4d_geti_or(a, "parts", 1);
     const long long n_expert = r4d_geti_or(a, "n_expert", 0);
     const long long top_k = r4d_geti_or(a, "top_k", 0);
@@ -907,7 +916,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     long long N = 0, K = 0;
     Launch g{};
     for (int q = 0; q < ncls; ++q) {
-        const long long cnt = (n_expert + ncls - 1 - q) / ncls;
+        const long long cnt = ncls == 1 ? n_expert - (n_expert + 5 - skip_mod6) / 6
+                                        : (n_expert + ncls - 1 - q) / ncls;
         if (!Wc[q] || !Wsc[q] || Nc[q] <= 0 || Kc[q] <= 0) return R4D_NO(RAD_E_INVAL);
         if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R4D_DT_IQR_S | word_))
             return R4D_NO(RAD_E_DTYPE);
@@ -968,8 +978,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     /* a part's tiles as a reciprocal (slot_token's bound: a tile index is far below 2^32 / tiles) */
     if (parts > 1 && N / parts < 32) return R4D_NO(RAD_E_SHAPE);
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
-    const uint32_t cshift = ncls == 4 ? 2u : 1u;
-    g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
+    const uint32_t cshift = ncls == 4 ? 2u : ncls == 1 ? 0u : 1u;
+    g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (uint32_t)(skip_mod6 + 1) << 4 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (uint32_t)parts << 8;
 
     if (band) {
@@ -1052,4 +1062,8 @@ extern "C" int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_i
 extern "C" void r4d_moe_iqr_pin_map_tiles(int nt) {
     g_moe_iqr_map_tiles.store(nt == (int)kMapTiles || nt == (int)kPackTiles ? nt : 0,
                               std::memory_order_relaxed);
+}
+
+extern "C" int r4d_rad_moe_gemm_iqr_sparse6(const RadArgs* a, RadStream s) {
+    return moe_iqr_launch(a, s, 1);
 }

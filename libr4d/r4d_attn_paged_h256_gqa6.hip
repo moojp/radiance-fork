@@ -288,6 +288,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
     if (which == 3) return (int64_t)r4d_attn_decode_h128_gqa2w_scratch_bytes(r);
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
+    if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa4w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -412,6 +413,29 @@ DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, 256, 2, 516, 1, true)
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_i8kv, false, 256, 2, 516, 1, true)
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_bf16kv, false, 256, 2, 0, 1, true)
+
+/* A DFlash2 drafter's sliding window (head_dim 128, gqa 4 at TP4, window 2048) decode; its prefill entry
+ * points are in r4d_attn_paged_h128_gqa4w.hip. */
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa4w_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 5);
+}
+
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa4w_i8_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 5, 260);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa4w_i8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 5, 260);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa4w_i8kv(&r, (hipStream_t)s);
+}
+
+extern "C" int r4d_rad_attn_decode_h128_gqa4w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 5);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa4w_bf16kv(&r, (hipStream_t)s);
+}
 
 /* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */
 static int tree_operand(const RadArgs* a, R4DArgs* r) {

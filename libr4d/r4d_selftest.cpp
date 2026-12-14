@@ -26535,15 +26535,18 @@ static void moe_aligned_down_tile(const Plugin& pl, const RadKernelInfo* row, Ra
  * it (`moe_gemm_i8a8`), each with its own four-class twin. */
 static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int sub = 0,
                         bool w5 = false, bool four = false, int64_t top_k = 2, int act8 = 0,
-                        int64_t ag = 128, bool w6 = false) {
+                        int64_t ag = 128, bool w6 = false, int skip6 = -1) {
+    const int nc = skip6 < 0 ? 2 : 1;
     const bool g64 = sub > 1, w8 = act8 == 2;
     /* Against an int8 activation the codebook is read at its int8 levels (r4d_args.h's kW4nlI8). */
     float tab_i8[16];
     for (int i = 0; i < 16; ++i)
         tab_i8[i] = (float)(i < 8 ? kW4nlI8[i] : -kW4nlI8[i - 8]) * kW4nlI8Unit;
     const float* tab = w6 ? kW6nlTable : w5 ? kW5nlTable : act8 ? tab_i8 : kW4nlTable;
-    const char* const rname = w8 ? "moe_gemm_i8a8" : act8 ? "moe_gemm_w4a8i8" : "moe_gemm_w4a8";
-    if ((w6 && (w5 || sub != 2)) || (act8 && (w5 || w6 || (w8 && sub)))) {
+    const char* const rname = skip6 >= 0 ? "moe_gemm_w4a8i8_sparse6" : w8 ? "moe_gemm_i8a8"
+                            : act8 ? "moe_gemm_w4a8i8" : "moe_gemm_w4a8";
+    if ((w6 && (w5 || sub != 2)) || (act8 && (w5 || w6 || (w8 && sub))) || (skip6 >= 0 &&
+        (skip6 > 5 || act8 != 1 || w6 || four || sh.N0 != sh.N1 || sh.K0 != sh.K1))) {
         ok((std::string(rname) + " (" + sh.name + ")").c_str(), false, "no such int8 form");
         return;
     }
@@ -26565,7 +26568,8 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
 
     const int64_t ne = sh.ne, group = 128;
     const int64_t Nc[2] = { sh.N0, sh.N1 }, Kc[2] = { sh.K0, sh.K1 };
-    const int64_t nec[2] = { (ne + 1) / 2, ne / 2 };
+    const int64_t nec[2] = { skip6 < 0 ? (ne + 1) / 2 : ne - (ne + 5 - skip6) / 6,
+                             skip6 < 0 ? ne / 2 : 0 };
     const int64_t N = std::max(sh.N0, sh.N1), K = std::max(sh.K0, sh.K1);
     /* `ag`: the K one activation scale covers (`a_group`), whole 128-wide blocks. */
     const int64_t kb = K / ag, M = sh.sorted_a ? Tr : Tr / top_k;
@@ -26583,7 +26587,7 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     std::vector<uint8_t>  wq[2];
     std::vector<uint16_t> ws[2];
     std::vector<Planes>   cp[2];
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < nc; ++c) {
         const int ow = c ? 6 : 2, os = c ? 7 : 3;
         const int64_t kbc = Kc[c] / group;
         const int64_t wbytes = w8 ? Nc[c] * Kc[c] : w6 ? Nc[c] * Kc[c] / 4 * 3
@@ -26592,7 +26596,7 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         ws[c].assign((size_t)(nec[c] * Nc[c] * kbc * (sub == 4 ? 2 : 1)), 0);
         std::vector<float> wsrc((size_t)(Nc[c] * Kc[c]));
         for (int64_t x = 0; x < nec[c]; ++x) {
-            const int64_t e = 2 * x + c;
+            const int64_t e = skip6 < 0 ? 2 * x + c : x + (x + 5 - skip6) / 5;
             for (int64_t n = 0; n < Nc[c]; ++n)
                 for (int64_t k = 0; k < Kc[c]; ++k)
                     wsrc[(size_t)(n * Kc[c] + k)] =
@@ -26660,11 +26664,14 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     for (int64_t i = 0; i < live; ++i) sorted[(size_t)i] = (int32_t)((i * 7 + 3) % Tr);
 
     void* d_a = dput(aq), *d_as = dput(as);
-    void* d_w[2]  = { dalloc(wq[0].size()), dalloc(wq[1].size()) };
-    void* d_ws[2] = { dalloc(ws[0].size() * 2), dalloc(ws[1].size() * 2) };
+    void* d_w[2] = {}, *d_ws[2] = {};
+    for (int c = 0; c < nc; ++c) {
+        d_w[c] = dalloc(wq[c].size());
+        d_ws[c] = dalloc(ws[c].size() * 2);
+    }
     void* d_s = dput(sorted), *d_o = dput(off);
     void* d_y  = dalloc((size_t)(Tr * N * 2));
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < nc; ++c) {
         st_memcpy(d_w[c],  wq[c].data(), wq[c].size(),     hipMemcpyHostToDevice);
         st_memcpy(d_ws[c], ws[c].data(), ws[c].size() * 2, hipMemcpyHostToDevice);
     }
@@ -26685,9 +26692,11 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         T(d_w[1],  w8 ? (uint32_t)RAD_I8 : w6 ? (uint32_t)R4D_DT_MOEW6 : w5 ? (uint32_t)R4D_DT_MOEW5 : (uint32_t)R4D_DT_MOEW4, { nec[1], sh.N1, sh.K1 }),
         g64 ? T(d_ws[1], RAD_F8E4M3, { nec[1], sh.N1, sub * sh.K1 / group }) : T(d_ws[1], RAD_BF16,   { nec[1], sh.N1, sh.K1 / group }),
         T(d_y,     RAD_BF16,     { Tr, N }) };
+    if (skip6 >= 0) ts.erase(ts.begin() + 6, ts.begin() + 8);
     std::vector<RadParam> ps = { PI("M", M), PI("N", sh.N0), PI("K", sh.K0), PI("N_odd", sh.N1),
         PI("K_odd", sh.K1), PI("parts", sh.parts), PI("n_expert", ne), PI("top_k", top_k),
         PI("group", group), PS("a_order", aord), PS("dtype", dt), PI("a_group", ag) };
+    if (skip6 >= 0) ps.push_back(PI("skip_mod6", skip6));
     RadArgs a = make_args(ts, ps);
     /* Room for the run map at the smallest prefill tile regardless of the hook, which sizes none
      * inside the decode band. */
@@ -26700,12 +26709,14 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         const int32_t f = sorted[(size_t)i];
         int64_t e = 0;
         while (e + 1 < ne && off[(size_t)(e + 1)] <= i) ++e;
-        const int c = (int)(e & 1);
-        const int64_t x = e / 2, fc = Nc[c] / sh.parts, kbc = Kc[c] / group;
+        const int c = skip6 < 0 ? (int)(e & 1) : 0;
+        const bool present = skip6 < 0 || e % 6 != skip6;
+        const int64_t x = skip6 < 0 ? e / 2 : e - (e + 5 - skip6) / 6;
+        const int64_t fc = Nc[c] / sh.parts, kbc = Kc[c] / group;
         for (int64_t n = 0; n < N; ++n) {
             double want = 0.0;
             const int64_t pp = n / fy, j = n - pp * fy;
-            if (f >= 0 && i < live && j < fc) {
+            if (present && f >= 0 && i < live && j < fc) {
                 const int64_t tok = sh.sorted_a ? i : f / top_k, wr = pp * fc + j;
                 for (int64_t g = 0; g < kbc; ++g) {
                     if (g64) {
@@ -32017,7 +32028,7 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
      * neither has a weighted eight-rank one (ar_wide_weighted), so the rule is checked without
      * weights whatever the environment. 40 bf16 elements are 5 words (5 % 4 != 0), 72 are 9
      * (9 % 8 != 0). */
-    if (world >= 4 && std::strstr(name, "twoshot")) {
+    if ((world == 4 || world == 8) && std::strstr(name, "twoshot")) {
         ScopedAr8 even(Ar8Set::weights, "off");
         const int64_t odd = world == 4 ? 40 : 72;
         const std::string w = std::to_string(world);
@@ -37446,6 +37457,12 @@ static void device_phase(const Plugin& pl) {
             /* A DFlash2 drafter's window: head_dim 128, gqa 8, window 2048, over a history past
              * it; the decode at the drafter's block of 8. */
             { "attn_prefill_h128_gqa8w_i8", 128, 8, 64, "i8", 2048, 4096 },
+            /* The same drafter at TP4: gqa 4 over a replicated KV head. */
+            { "attn_prefill_h128_gqa4w_i8", 128, 4, 64, "i8", 2048, 4096 },
+            { "attn_prefill_h128_gqa4w_bf16kv", 128, 4, 64, "bf16", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_i8", 128, 4, 8, "i8", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_i8", 128, 4, 16, "i8", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_bf16kv", 128, 4, 1, "bf16", 2048, 4096 },
             { "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16", 2048, 4096 },
             { "attn_decode_h128_gqa8w_i8", 128, 8, 8, "i8", 2048, 4096 },
             { "attn_decode_h128_gqa8w_bf16kv", 128, 8, 1, "bf16", 2048, 4096 },
@@ -39553,6 +39570,15 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_pack_case(pl, 8192, false);
             moe_iqr_pack_case(pl, 3277, true);
         }
+        if (sel("moe_gemm_w4a8i8_sparse6")) {
+            for (int skip = 0; skip < 6; ++skip)
+                for (int64_t rows : { 10, 64, 200 }) {
+                    const std::string label = "TP6 down skip=" + std::to_string(skip);
+                    // The model's per-rank down projection: 2560 outputs, 128-wide K.
+                    MoeW4Shape shape{label.c_str(), 2560, 128, 2560, 128, 1, 13, true};
+                    moe_w4_gemm(pl, rows, shape, 2, false, false, 10, 1, 128, false, skip);
+                }
+        }
         const bool w4 = sel("moe_gemm_w4a8i8"), w4m = sel("moe_gemm_w4a8i8_mod4");
         const bool w8 = sel("moe_gemm_i8a8"), w8m = sel("moe_gemm_i8a8_mod4");
         if ((w4 || w4m || w8 || w8m) && !g_case)
@@ -40253,10 +40279,12 @@ static void device_phase(const Plugin& pl) {
                               "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
                               "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_oneshot_8rank_exact",
-                              "ar_twoshot_8rank_exact", "ar_gather_8rank" }) {
+                              "ar_twoshot_8rank_exact", "ar_gather_8rank",
+                              "ar_oneshot_6rank_exact", "ar_twoshot_6rank_exact", "ar_gather_6rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             const int world = std::strstr(base, "8rank") ? 8
+                            : std::strstr(base, "6rank") ? 6
                             : std::strstr(base, "4rank") ? 4
                             : std::strstr(base, "3rank") ? 3 : 2;
             if (!g_case) {
@@ -40318,15 +40346,17 @@ static void device_phase(const Plugin& pl) {
     /* The fused write rows at both widths and both gathers. The `_host` twins take the same
      * calls; they differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
-                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank" }) {
+                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
+                              "ar_hc_write_6rank", "ar_gather_hc_write_6rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
             std::printf("  %s\n", n.c_str());
-            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
+            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "6rank") ? 6 :
+                             std::strstr(base, "4rank") ? 4 : 2,
                              std::strstr(base, "gather") != nullptr);
             /* The host twins keep the plain kernels: their mailbox is read over the link. */
-            if (!std::strstr(base, "4rank") && n == base) {
+            if (!std::strstr(base, "4rank") && !std::strstr(base, "6rank") && n == base) {
                 ar_hc_forms_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
                 ar_hc_coded_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
             }

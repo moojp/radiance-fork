@@ -671,6 +671,18 @@ __device__ __forceinline__ uint32_t u16_load_w(const uint16_t* p) {
  *
  * `n` is the weight's rows and `k` its K; `w_ld` the packed byte pitch of a weight row and `s_ld`
  * the scale plane's row pitch in elements. */
+/* Cyclic TP6: five 128-wide blocks per expert, one absent rank. Sorted
+ * expert positions omit protected BF16 experts. Bits 4..6 hold skip + 1;
+ * bit 3 remains the activation scale group and bits 8+ remain parts. */
+__device__ __forceinline__ bool moe_absent(uint32_t e, uint32_t mode) {
+    const uint32_t skip = (mode >> 4) & 7u;
+    return skip && e % 6u == skip - 1u;
+}
+__device__ __forceinline__ uint32_t moe_table_index(uint32_t e, uint32_t mode) {
+    const uint32_t skip = (mode >> 4) & 7u;
+    return skip ? e - (e + 6u - skip) / 6u : e >> ((mode >> 1) & 3u);
+}
+
 struct MoeCls {
     const void* const* w;
     const void* const* s;
@@ -835,11 +847,13 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         /* Keep these two loads first: the counter retires in order. */
         __builtin_amdgcn_sched_barrier(0);
         const uint32_t cls = e_al & ((1u << cshift) - 1u);
-        const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        const MoeCls C = moe_absent(e_al, mode) ? MoeCls{}
+            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+        if (C.n != 0) {
         const uint32_t fy = N / parts, part = n0 / fy, j0 = n0 - part * fy;
         const uint32_t fc = C.n / parts, wn0 = part * fc + j0;
-        ew_wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, e_al >> cshift));
-        ew_wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, e_al >> cshift));
+        ew_wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, moe_table_index(e_al, mode)));
+        ew_wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e_al, mode)));
         const uint32_t sn = tid / kEwTPR, sk = (tid % kEwTPR) * 32u;
         /* When a staging pass covers the tile's rows exactly every thread's rows exist, so there
          * is no guard and no exec mask around a load. */
@@ -859,6 +873,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                     ew_hp[p] = u32_load_w<true>((const uint32_t*)(wr + (C.k >> 1) + (sk >> 3)));
             } else
                 ew_b8[p] = stage8_load_w<true>(wr + sk, true);
+        }
         }
     }
 
@@ -1072,7 +1087,8 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
          * tile zeroes the run's rows and moves on without LDS or a barrier. `cshift` is 1 for two
          * classes, 2 for four; c_2 and c_3 are unused at two. */
         const uint32_t cls = e & ((1u << cshift) - 1u);
-        const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        const MoeCls C = moe_absent(e, mode) ? MoeCls{}
+            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
         const uint32_t fc = C.n / parts;
         if (j0 >= fc) {
             const uint32_t nr = re - rs;
@@ -1098,8 +1114,8 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
             Wp0  = ew_wp;                 /* loaded at the map read; AL's run is e_al's */
             Wsp0 = ew_wsp;
         } else {
-            Wp0  = wtab_at(C.w, C.w_s0, e >> cshift);
-            Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift);
+            Wp0  = wtab_at(C.w, C.w_s0, moe_table_index(e, mode));
+            Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e, mode));
         }
         const uint8_t*  Wp   = uw_ptr<UW>(Wp0);
         const uint16_t* Wsp  = uw_ptr<UW>(Wsp0);
@@ -1646,11 +1662,18 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     const uint32_t re = rs + FM < r1 ? rs + FM : r1;
 
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+    const MoeCls C = moe_absent(e, mode) ? MoeCls{}
+            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+    if (C.n == 0) {
+        for (uint32_t r = 0; r < re - rs; ++r)
+            for (uint32_t c = cg0 + tid; c < cend; c += NTHR)
+                Y[(size_t)(rs + r) * y_ld + c] = 0;
+        return;
+    }
     const uint32_t fy = N / parts, fc = C.n / parts;
     const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld;
-    const uint8_t*  Wp0  = wtab_at(C.w, C.w_s0, e >> cshift);
-    const uint16_t* Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift);
+    const uint8_t*  Wp0  = wtab_at(C.w, C.w_s0, moe_table_index(e, mode));
+    const uint16_t* Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e, mode));
     const uint8_t*  Wp   = uw_ptr<UW>(Wp0);
     const uint16_t* Wsp  = uw_ptr<UW>(Wsp0);
 
@@ -1908,7 +1931,8 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
     const uint32_t e = (uint32_t)__builtin_amdgcn_readfirstlane((int)lo);
     const uint32_t cshift = (mode >> 1) & 3u, parts = mode >> 8, ash = (mode >> 3) & 1u;
     const uint32_t cls = e & ((1u << cshift) - 1u);
-    const MoeCls& C = cls == 0 ? c_even : cls == 1 ? c_odd : cls == 2 ? c_2 : c_3;
+    const MoeCls C = moe_absent(e, mode) ? MoeCls{}
+        : (cls == 0 ? c_even : cls == 1 ? c_odd : cls == 2 ? c_2 : c_3);
     const uint32_t fy = N / parts, fc = C.n / parts;
     const uint32_t part = n0 / fy, j0 = n0 - part * fy;
     if (j0 >= fc) {
@@ -1918,8 +1942,8 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
     const uint32_t arow = (mode & 1u) ? row : (uint32_t)sorted[row] / top_k;
     const uint32_t col = wave * 16 + frag_c(lane), wn0 = part * fc + j0;
     const uint32_t nt = (uint32_t)__builtin_amdgcn_readfirstlane((int)(wn0 / 16 + wave));
-    const uint8_t* Wp = uw_ptr<true>(wtab_at(C.w, C.w_s0, e >> cshift));
-    const uint16_t* Ws = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift));
+    const uint8_t* Wp = uw_ptr<true>(wtab_at(C.w, C.w_s0, moe_table_index(e, mode)));
+    const uint16_t* Ws = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e, mode)));
     float out = 0.f;
     for (uint32_t g = 0; g < C.k / kBlock; ++g) {
         const float as = As[(size_t)arow * as_ld + (g >> ash)];
@@ -2859,7 +2883,7 @@ static inline int r4d_moe_down_mt(long long T, long long n_expert) {
 template <int W4, bool I8 = false>
 static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     int emit_rc = RAD_OK;
-    if (ncls != 2 && ncls != 4) return R4D_NO(RAD_E_INVAL);
+    if (ncls != 1 && ncls != 2 && ncls != 4) return R4D_NO(RAD_E_INVAL);
     const RadTensor* Aq     = r4d_opt(a, 0);
     const RadTensor* As     = r4d_opt(a, 1);
     const RadTensor* sorted = r4d_opt(a, 4);
@@ -2870,7 +2894,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const RadTensor* Wsc[4] = { r4d_opt(a, 3), r4d_opt(a, 7),
                                 ncls == 4 ? r4d_opt(a, 9) : nullptr,
                                 ncls == 4 ? r4d_opt(a, 11) : nullptr };
-    const RadTensor* Y      = r4d_opt(a, ncls == 4 ? 12 : 8);
+    const RadTensor* Y      = r4d_opt(a, ncls == 4 ? 12 : ncls == 1 ? 6 : 8);
     if (!Aq || !As || !sorted || !off || !Y) return R4D_NO(RAD_E_INVAL);
     for (int q = 0; q < ncls; ++q)
         if (!Wc[q] || !Wsc[q]) return R4D_NO(RAD_E_INVAL);
@@ -2888,6 +2912,8 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         Nc[q] = r4d_geti_or(a, ncls == 4 ? kNk[q][0] : "N_odd", Nc[0]);
         Kc[q] = r4d_geti_or(a, ncls == 4 ? kNk[q][1] : "K_odd", Kc[0]);
     }
+    const int skip_mod6 = ncls == 1 ? (int)r4d_geti_or(a, "skip_mod6", -1) : -1;
+    if (ncls == 1 && (skip_mod6 < 0 || skip_mod6 > 5)) return R4D_NO(RAD_E_SHAPE);
     const long long parts = r4d_geti_or(a, "parts", 1);
     const long long n_expert = r4d_geti_or(a, "n_expert", 0);
     const long long top_k = r4d_geti_or(a, "top_k", 0);
@@ -2998,7 +3024,9 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
      * At two classes the last two stay zero and unread. */
     MoeCls cl[4]{};
     for (int q = 0; q < ncls; ++q) {
-        const int rc = cls_of(Wc[q], Wsc[q], (n_expert + ncls - 1 - q) / ncls, Nc[q], Kc[q],
+        const long long count = ncls == 1 ? n_expert - (n_expert + 5 - skip_mod6) / 6
+                                          : (n_expert + ncls - 1 - q) / ncls;
+        const int rc = cls_of(Wc[q], Wsc[q], count, Nc[q], Kc[q],
                               &cl[q]);
         if (rc != RAD_OK) return rc;
     }
@@ -3006,9 +3034,9 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const MoeCls& co = cl[1];
     const MoeCls& c2 = cl[2];
     const MoeCls& c3 = cl[3];
-    const uint32_t cshift = ncls == 4 ? 2u : 1u;
+    const uint32_t cshift = ncls == 4 ? 2u : ncls == 1 ? 0u : 1u;
     if (parts > 0xFFFFFF) return R4D_NO(RAD_E_SHAPE);
-    const uint32_t mode = (a_sorted ? 1u : 0u) | (cshift << 1) |
+    const uint32_t mode = (a_sorted ? 1u : 0u) | (cshift << 1) | ((uint32_t)(skip_mod6 + 1) << 4) |
                           (a_group != (long long)kBlock ? 8u : 0u) | ((uint32_t)parts << 8);
     MoeTab tabv{};
     for (int i = 0; i < 4; ++i) tabv.v[i] = tab[i];
@@ -3270,6 +3298,9 @@ extern "C" int r4d_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s) {
     return moe_gemm_w4a8i8(a, s, 2);
+}
+extern "C" int r4d_rad_moe_gemm_w4a8i8_sparse6(const RadArgs* a, RadStream s) {
+    return moe_gemm_w4a8i8(a, s, 1);
 }
 extern "C" int r4d_rad_moe_gemm_w4a8i8_mod4(const RadArgs* a, RadStream s) {
     return moe_gemm_w4a8i8(a, s, 4);
