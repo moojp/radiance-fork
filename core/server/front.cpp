@@ -886,19 +886,29 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
      * reload that drops the id) then drains behind this wait, which keeps reading its members. */
     if (virt) ++virt->waiting;
     const int64_t seed_wait = t->wait_ms; /* whose timeout seeded *until_ns below */
+    /* Out of memory for now: the request waits for the load to be asked for again, when that
+     * comes before its own wait ends. */
+    auto waits_out = [&](const Entry* x) {
+        return x->code == "insufficient_memory" && x->retry_ns < *until_ns;
+    };
     for (;;) {
         if (t->removed || (virt && virt->removed && virt->abort_waiters)) break;
         if (t->state == State::Open) break;
         if (peer_gone && peer_gone()) break;
         if (t->state == State::Failed) {
-            if (rad_mono_ns() < t->retry_ns) break;
-            t->state = State::Cold;
+            if (rad_mono_ns() >= t->retry_ns) t->state = State::Cold;
+            else if (!waits_out(t)) break;
         }
         if ((t->state == State::Cold || t->state == State::Parked) && demand_) demand_(t->name);
         if (stopping()) break;
-        const auto wake_at = peer_gone
+        auto wake_at = peer_gone
             ? std::min(slice, std::chrono::steady_clock::now() + std::chrono::milliseconds(100))
             : slice;
+        if (t->state == State::Failed) {
+            const uint64_t tn = rad_mono_ns();
+            wake_at = std::min(wake_at, std::chrono::steady_clock::now() +
+                                            std::chrono::nanoseconds(t->retry_ns > tn ? t->retry_ns - tn : 0));
+        }
         const std::cv_status woke = changed_.wait_until(lk, wake_at);
         if (!virt && !t->members.empty()) {
             /* A hot reload converted this ordinary model into a virtual pool while we waited.
@@ -952,6 +962,9 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
                           "model '" + gone + "' is no longer served here");
         return Got::Refused;
     }
+    if (t->state == State::Failed && waits_out(t) && std::chrono::steady_clock::now() < limit &&
+        !stopping())
+        return Got::Waiting;
     if (t->state == State::Failed) {
         /* The failure prose quotes fetch errors and filesystem paths: operator-facing. A
          * stranger learns the model failed -- that is public anyway -- never why. */

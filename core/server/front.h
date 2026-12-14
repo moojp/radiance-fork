@@ -186,7 +186,8 @@ public:
      * until `retry_ms` from now; after that a request asks for a load again. The code says what
      * kind of failure it was: insufficient_memory or load_failed (503 with Retry-After: asking
      * again may succeed), weights_unavailable or unsupported (500: it will not, until the
-     * operator acts). */
+     * operator acts). A request refused insufficient_memory that may wait past `retry_ms` waits
+     * instead, and asks for the load again then. */
     void fail(const std::string& name, const std::string& why, const char* code, int64_t retry_ms);
     /* `s` serves the model `name` from now on. */
     void attach(const std::string& name, const std::vector<std::string>& aliases, Server* s);

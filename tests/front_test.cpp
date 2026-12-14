@@ -1220,6 +1220,40 @@ TEST(a_failed_load_is_refused_with_its_kind) {
     CHECK_EQ(json::parse(r->body)["error"].value("code", ""), std::string("weights_unavailable"));
 }
 
+/* A load out of memory for now holds a request whose wait outlasts the retry window: it asks for
+ * the load again then and gets that load's outcome. One whose wait ends first is refused at once. */
+TEST(a_request_waits_out_a_memory_failure_within_its_wait) {
+    Front front(TransportOptions{}, 0);
+    front.add("busy", {}, 5000, false);
+    front.add("brief", {}, 50, false);
+    DemandLog demanded;
+    demanded.wire(front);
+    auto ask = [&](const char* model) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/completions";
+        q.body = comp_body(model);
+        q.headers["Content-Type"] = "application/json";
+        return front.forward(std::move(q));
+    };
+    auto code = [](const HttpResponse& r) { return json::parse(r.body)["error"].value("code", ""); };
+    front.fail("brief", "no room", "insufficient_memory", 60000);
+    HttpResponse r = ask("brief");
+    CHECK_EQ(r.status, 503);
+    CHECK_EQ(code(r), std::string("insufficient_memory"));
+    CHECK(demanded.empty());
+
+    front.fail("busy", "no room", "insufficient_memory", 200);
+    std::thread loader([&] {
+        if (demanded.wait_any(5)) front.fail("busy", "boom", "load_failed", 60000);
+    });
+    r = ask("busy");
+    loader.join();
+    CHECK(demanded.contains("busy"));
+    CHECK_EQ(r.status, 503);
+    CHECK_EQ(code(r), std::string("load_failed"));
+}
+
 /* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the
  * prefill-only request is cancelled on the prefill end and submit_all returns RAD_E_CANCELLED
  * without ever submitting the abandoned prompt to the decode end (blocking and streaming alike). */
