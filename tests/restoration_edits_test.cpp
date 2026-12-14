@@ -100,8 +100,9 @@ TEST(images_edits_upscales_through_a_restoration_model) {
     CHECK_EQ(json::parse(smaller.body)["scale"], 2);
 }
 
-/* A model that restores clips states their frame count, the upscaled frame's side bound and grid;
- * one that restores stills only (no clip deps) or a build that cannot encode H.264 states none. */
+/* A model that restores clips states video_upscale, their frame count, the upscaled frame's side
+ * bound and grid; one that restores stills only (no clip deps) or a build that cannot encode H.264
+ * states none. */
 TEST(a_clip_restoration_card_states_its_frame_side_and_multiple) {
     struct Clips final : IRestorationGen {
         RadRestorationDecl decl{};
@@ -113,6 +114,7 @@ TEST(a_clip_restoration_card_states_its_frame_side_and_multiple) {
     clips.decl.clip_frames = 21;
     Fixture fixture(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.restoration = &clips; }});
     json caps = json::parse(fixture.get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK_EQ(caps.value("video_upscale", false), mm::h264_roundtrip_available());
     if (mm::h264_roundtrip_available()) {
         CHECK_EQ(caps.value("upscale_max_frames", 0), 256);
         CHECK_EQ(caps.value("upscale_max_clip_side", 0), 1024);
@@ -122,6 +124,7 @@ TEST(a_clip_restoration_card_states_its_frame_side_and_multiple) {
     }
     Fixture stills(Fixture::Tweak{[&](ServerOptions&, Deps&) {}});
     caps = json::parse(stills.get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(!caps.value("video_upscale", true));
     CHECK(!caps.contains("upscale_max_frames"));
     CHECK(!caps.contains("upscale_max_clip_side"));
     CHECK(!caps.contains("upscale_clip_size_multiple"));
