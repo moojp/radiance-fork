@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <atomic>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -400,6 +401,83 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
     return RAD_OK;
+}
+
+/* Whether the container names a DFlash2 drafter at all (`draft.architectures`), by its
+ * declared metadata and never by the model's name. */
+static bool dflash2_named(const RadModelMeta* meta) {
+    const char* da = rad_meta_gets(meta, "draft.architectures", "");
+    return da && std::strstr(da, "DFlash2");
+}
+
+/* Why the container's DFlash2 drafter cannot be served, written to `why`; false when it can. The
+ * checks are the metadata a declare would otherwise refuse by name (declare_dflash2_from_meta,
+ * drafter_geom): the taps, the drafter's geometry, its selector, its vocabulary and the scalings
+ * this block does not apply. The probe uses it so a malformed drafter turns speculation off
+ * (`num-speculative-tokens auto` resolves to 0) rather than failing the load, and declare uses it
+ * so no tap and no drafter are declared for one. What depends on the deployment (a head count
+ * that does not divide the ranks, a missing tensor) is still refused where it is found. */
+static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) {
+    const int64_t n_layer = meta->n_layers;
+    const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+    /* Every id named must be a layer of this model (parse_layer_ids drops the others: a drafter
+     * naming a layer this model lacks belongs to another target). Counted past MAX_TAPS, which
+     * declare caps at as before. */
+    int taps[64];
+    int named = 0;
+    for_each_token(ids, [&](const char*, size_t) { return ++named < 64; });
+    const int kept = parse_layer_ids(ids, n_layer, taps, 64);
+    if (kept <= 0 || kept != named) {
+        std::snprintf(why, n, "draft.dflash_config.target_layer_ids '%s' does not name %s of this "
+                      "model's %lld layers", ids ? ids : "", kept <= 0 ? "any" : "only",
+                      (long long)n_layer);
+        return true;
+    }
+    const char* pre = drafter_layer_prefix(meta);
+    char key[160];
+    auto geti = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_geti(meta, key, 0);
+    };
+    auto getf = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_getf(meta, key, 0.0);
+    };
+    const long long layers = geti("num_hidden_layers"), hd = geti("head_dim");
+    const long long heads = geti("num_attention_heads"), kvh = geti("num_key_value_heads");
+    const long long ff = geti("intermediate_size");
+    const double eps = getf("rms_norm_eps");
+    const double theta = rad_meta_getf(meta, (std::string(pre) + "rope_parameters.rope_theta").c_str(),
+                                       getf("rope_theta"));
+    if (layers <= 0 || hd <= 0 || heads <= 0 || kvh <= 0 || ff <= 0 || !(eps > 0.0) ||
+        !(theta > 0.0)) {
+        std::snprintf(why, n, "its `draft.` config does not describe a drafter (layers %lld, heads "
+                      "%lld / kv %lld, head_dim %lld, ffn %lld, rms_eps %g, rope_theta %g)",
+                      layers, heads, kvh, hd, ff, eps, theta);
+        return true;
+    }
+    const long long vocab = geti("vocab_size");
+    if (vocab > 0 && vocab != meta->n_vocab) {
+        std::snprintf(why, n, "its vocabulary is %lld tokens and the model's %lld", vocab,
+                      (long long)meta->n_vocab);
+        return true;
+    }
+    const long long rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    const long long topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    if (rank <= 0 || topk <= 0) {
+        std::snprintf(why, n, "it states no selector geometry (rank %lld, top_k %lld)", rank, topk);
+        return true;
+    }
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
+        std::snprintf(why, n, "it scales its input embedding by %g and its logits by %g and "
+                      "soft-caps them at %g, which this model's drafter block does not apply",
+                      escale, omul, scap);
+        return true;
+    }
+    return false;
 }
 
 /* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
@@ -1212,7 +1290,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * context pass, which reads it. */
     if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
-        if (da && std::strstr(da, "DFlash")) {
+        char why[320];
+        /* A malformed drafter declares nothing: the probe already reported it and resolved
+         * `auto` to no speculation (or to the MTP head, when the checkpoint carries one). */
+        if (da && std::strstr(da, "DFlash") && !dflash2_meta_problem(meta, why, sizeof why)) {
             m.n_taps = parse_layer_ids(
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
@@ -2442,14 +2523,40 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
     out->draft_depth = 0;
-    /* A DFlash2 drafter in the container: its trained block, as in qwen35_fp8. declare() also
-     * serves the other powers of two (block 4 = three drafts, the verify width of MTP 3). */
-    const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    if (da && std::strstr(da, "DFlash2")) {
-        const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
-        out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
-        out->draft_depth_fixed = 1;
-    } else if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
+    /* A DFlash2 drafter in the container, found by its declared `draft.architectures` (never by
+     * the model's name): speculation turns on with no flag, at depth 1 (a query block of 2).
+     * declare() serves any power-of-two block; the trained one (block_size, 8 for RadixArk's
+     * drafter, depth 7) is not the default because on this model every verify row routes its own
+     * 8 of 256 experts, so each draft adds a trunk row's worth of expert reads while acceptance
+     * falls with depth. Measured on gfx906 (PR #1130, Dale's runs): at one card depth 1 decoded at
+     * 71.4 tok/s, depth 3 at 64.8, depth 7 at 39.8, against 60.1 without the drafter; at two
+     * cards depth 1 decoded at 86.4 against 51.6 at depth 7 and 71.2 without; at four and six
+     * depth 1 beat no drafter (94.6 against 75.3, 82.1 against 72.2). No other device has a DFlash2
+     * depth sweep for this model yet, and the depth sizes the block, its buffers and the kernel
+     * bands at declare, before any
+     * step could be timed, so it is not chosen by measurement; `--draft-window adaptive` measures
+     * step cost online and verifies fewer drafts of a deeper block, and
+     * `--num-speculative-tokens 3|7` serves the deeper blocks. `draft_depth_fixed`: the verify
+     * window is the block (core/engine_bringup.cpp clamps a suffix chain to it).
+     *
+     * A drafter whose metadata this block cannot serve is reported once and left out
+     * (dflash2_meta_problem): `auto` then falls through to the MTP head when the checkpoint has
+     * one, else to no speculation, and the model loads as it would without a drafter. */
+    if (dflash2_named(meta)) {
+        char why[320];
+        if (!dflash2_meta_problem(meta, why, sizeof why)) {
+            out->draft_depth = 1;
+            out->draft_depth_fixed = 1;
+        } else {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "radiance: WARNING: qwen4exp: the container carries a DFlash2 "
+                                "drafter this engine cannot serve: %s. It is not loaded and "
+                                "speculative decoding stays off for it.\n", why);
+        }
+    }
+    if (out->draft_depth == 0 &&
+        meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
         out->draft_depth = 3;
     /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
     if (VisionTower::present(meta)) {

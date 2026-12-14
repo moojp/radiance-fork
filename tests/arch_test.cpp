@@ -16095,8 +16095,15 @@ TEST(qwen_vision_probes_report_enc_merge_and_guard_overflow) {
               .set("draft.dflash_config.block_size", "8");
             RadArchProbe p{};
             CHECK_OK(fn(mk.meta(), &p));
-            CHECK_EQ(p.draft_depth, 7);
-            CHECK_EQ(p.draft_depth_fixed, 1);
+            if (fn == qwen4exp_fp8::probe) {
+                /* qwen4exp checks the drafter's metadata and leaves out one its block cannot
+                 * serve (this one names no taps and no geometry): no speculation under auto
+                 * (qwen4exp_finds_its_dflash2_drafter_and_leaves_a_malformed_one_out). */
+                CHECK_EQ(p.draft_depth, 0);
+            } else {
+                CHECK_EQ(p.draft_depth, 7);
+                CHECK_EQ(p.draft_depth_fixed, 1);
+            }
             CHECK_EQ(p.enc_merge, 4);
         }
         {   /* non-positive and overflowing merge values stay 0 */
@@ -20012,6 +20019,62 @@ TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
  * gate, K = 4 asked declare_dflash2 for a query block of 5, which is no power of two, and the
  * whole model failed to load ("declare: unsupported"). The same K with the head on is still that
  * refusal, by name, and K = 3 with the head on still declares the drafter. */
+/* A DFlash2 drafter is found from the container's own `draft.architectures`, and speculation
+ * turns on at depth 1 with no flag; without one the checkpoint's MTP head (if any) is the default,
+ * at 3, and with neither speculation is off. A drafter whose metadata the block cannot serve is
+ * left out with a warning: the probe falls through as though it were absent, and a declare at the
+ * depth the engine then picks loads the model without it. */
+TEST(qwen4exp_finds_its_dflash2_drafter_and_leaves_a_malformed_one_out) {
+    {   /* present */
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        RadArchProbe p{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &p));
+        CHECK_EQ(p.draft_depth, 1);
+        CHECK_EQ(p.draft_depth_fixed, 1);
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, p.draft_depth, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        CHECK(qwen4exp_fp8::g_model[0].have_df);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 3);
+    }
+    {   /* absent: the fixture's MTP head is the default, and without it nothing */
+        MetaKV mk(qwen4exp_meta());
+        RadArchProbe p{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &p));
+        CHECK_EQ(p.draft_depth, 3);
+        mk.set("mtp_num_hidden_layers", "0");
+        RadArchProbe q{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &q));
+        CHECK_EQ(q.draft_depth, 0);
+    }
+    /* malformed, each a way the declare would refuse by name */
+    const std::vector<std::pair<const char*, const char*>> bad = {
+        { "draft.dflash_config.selector_rank", "0" },
+        { "draft.dflash_config.target_layer_ids", "1 3 99" },
+        { "draft.dflash_config.target_layer_ids", "" },
+        { "draft.num_hidden_layers", "0" },
+        { "draft.vocab_size", "1000" },
+        { "draft.dflash_config.input_embedding_scale", "2.0" },
+    };
+    for (const auto& [k, v] : bad) {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        mk.set(k, v);
+        RadArchProbe p{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &p));
+        CHECK_EQ(p.draft_depth, 3);             /* the MTP head, as without a drafter */
+        mk.set("mtp_num_hidden_layers", "0");
+        RadArchProbe q{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &q));
+        CHECK_EQ(q.draft_depth, 0);             /* speculation off */
+        /* An explicit depth still loads the model, without the drafter. */
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, 1, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        CHECK(!qwen4exp_fp8::g_model[0].have_df);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 0);
+    }
+}
+
 TEST(qwen4exp_spec_ngram_leaves_a_dflash2_drafter_out) {
     MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
     {

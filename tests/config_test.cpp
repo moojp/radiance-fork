@@ -2262,4 +2262,53 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
 }
 
+/* Speculation is chosen in one order: an explicit --num-speculative-tokens N, then --spec-ngram K,
+ * then the container (auto takes the depth the plugin states for the draft head it found, 0 when
+ * there is none or the plugin cannot serve the one there is). Engine bring-up applies
+ * resolve_spec_depth to the plugin's probe once the container is open. */
+TEST(speculation_takes_the_config_then_the_container_then_off) {
+    Config c;
+    REQUIRE_EQ(parse({}, &c), RAD_OK);
+    CHECK_EQ(c.n_spec, -1);                                /* auto is the default */
+    CHECK_EQ(resolve_spec_depth(c.n_spec, 1), 1);          /* a drafter in the container: on */
+    CHECK_EQ(resolve_spec_depth(c.n_spec, 0), 0);          /* none, or one left out: off */
+    Config off;
+    REQUIRE_EQ(parse({ "--num-speculative-tokens", "0" }, &off), RAD_OK);
+    CHECK_EQ(resolve_spec_depth(off.n_spec, 1), 0);        /* config turns it off */
+    Config pin;
+    REQUIRE_EQ(parse({ "--num-speculative-tokens", "3" }, &pin), RAD_OK);
+    CHECK_EQ(resolve_spec_depth(pin.n_spec, 1), 3);        /* config pins another depth */
+    CHECK_EQ(resolve_spec_depth(pin.n_spec, 0), 3);        /* prompt lookup at 3 without a head */
+    Config ng;
+    REQUIRE_EQ(parse({ "--spec-ngram", "4" }, &ng), RAD_OK);
+    CHECK_EQ(resolve_spec_depth(ng.n_spec, 1), 4);         /* prompt lookup's window, not the head's */
+    CHECK(ng.spec_ngram == 4);
+}
+
+/* A block drafter over routed experts steps aside above two decoding sequences unless the
+ * operator named --draft-max-lanes; a dense model, a tree, a serial head, two or fewer sequences
+ * and speculation off keep the Config's value. */
+TEST(a_block_drafter_over_routed_experts_steps_aside_by_default) {
+    Config c;
+    REQUIRE_EQ(parse({ "--max-num-seqs", "8", "--num-speculative-tokens", "1" }, &c), RAD_OK);
+    CHECK_EQ(default_draft_max_lanes(c, true, false, 256, 8), (int64_t)2);
+    CHECK_EQ(default_draft_max_lanes(c, true, false, 0, 0), (int64_t)0);      /* dense */
+    CHECK_EQ(default_draft_max_lanes(c, true, true, 256, 8), (int64_t)0);     /* a tree */
+    CHECK_EQ(default_draft_max_lanes(c, false, false, 256, 8), (int64_t)0);   /* serial head */
+    Config two;
+    REQUIRE_EQ(parse({ "--max-num-seqs", "2", "--num-speculative-tokens", "1" }, &two), RAD_OK);
+    CHECK_EQ(default_draft_max_lanes(two, true, false, 256, 8), (int64_t)0);
+    Config off;
+    REQUIRE_EQ(parse({ "--max-num-seqs", "8", "--num-speculative-tokens", "0" }, &off), RAD_OK);
+    CHECK_EQ(default_draft_max_lanes(off, true, false, 256, 8), (int64_t)0);
+    Config named;
+    REQUIRE_EQ(parse({ "--max-num-seqs", "8", "--num-speculative-tokens", "1",
+                       "--draft-max-lanes", "0" }, &named), RAD_OK);
+    CHECK_EQ(default_draft_max_lanes(named, true, false, 256, 8), (int64_t)0);
+    Config four;
+    REQUIRE_EQ(parse({ "--max-num-seqs", "8", "--num-speculative-tokens", "1",
+                       "--draft-max-lanes", "4" }, &four), RAD_OK);
+    CHECK_EQ(default_draft_max_lanes(four, true, false, 256, 8), (int64_t)4);
+}
+
 RAD_TEST_MAIN()

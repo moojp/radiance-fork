@@ -1678,6 +1678,30 @@ struct Config {
     PluginOptionSettings plugin_options;
 };
 
+/* How speculation is chosen once the container is open (Engine bring-up, core/engine_bringup.cpp;
+ * docs/GUIDE.md "Speculative decoding"). First an explicit --num-speculative-tokens N (0 turns it
+ * off), then --spec-ngram K (which sets N = K and leaves the container's head out), then the
+ * container: `auto` (n_spec < 0, the default) takes the depth the plugin states for the draft head
+ * it found in the container's metadata (RadArchProbe::draft_depth), and 0 when there is none or
+ * the plugin cannot serve the one there is. */
+inline int resolve_spec_depth(int n_spec, int probe_depth) {
+    if (n_spec >= 0) return n_spec;
+    return probe_depth > 0 ? probe_depth : 0;
+}
+
+/* --draft-max-lanes when the operator did not name it: 2 for a block drafter (not a tree) over a
+ * routed-expert model serving more than two sequences, where each verify row reads its own routed
+ * experts and drafting at several decoding sequences costs about what it buys; otherwise what the
+ * Config holds (0, no gate). See core/engine_bringup.cpp for the measurement behind it. */
+inline int64_t default_draft_max_lanes(const Config& c, bool block_drafter, bool tree,
+                                       int64_t n_expert, int64_t n_expert_used) {
+    if (c.given.count("--draft-max-lanes") || !block_drafter || tree || c.n_spec <= 0)
+        return c.draft_max_lanes;
+    if (n_expert_used <= 0 || n_expert <= n_expert_used || c.max_seqs <= 2)
+        return c.draft_max_lanes;
+    return 2;
+}
+
 }  /* namespace rad */
 
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,

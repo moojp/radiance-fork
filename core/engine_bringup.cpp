@@ -1638,18 +1638,34 @@ int Engine::declare() {
      * selected only once the container is open. Every consumer of `n_spec` (buffer sizing, kernel
      * bands, the scheduler's window) runs after this. rad_arch_probe is the core's only source of
      * drafter configuration. */
+    /* The order (docs/GUIDE.md): an explicit --num-speculative-tokens N, then --spec-ngram K
+     * (prompt lookup alone, the container's head left out), then the container: a draft head its
+     * plugin can serve turns speculation on at the plugin's default depth with no flag, and
+     * without one speculation is off. The plugin finds the head in the container's own metadata
+     * (for DFlash2, `draft.architectures`, arch/qwen4exp_fp8/qwen4exp_fp8.cpp probe()); one it
+     * cannot serve it reports and leaves out, and the model loads without it. */
     if (cfg_.n_spec < 0) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
-        cfg_.n_spec = pb.draft_depth > 0 ? pb.draft_depth : 0;
+        cfg_.n_spec = resolve_spec_depth(cfg_.n_spec, pb.draft_depth);
         if (cfg_.n_spec > 0)
-            RAD_INFO("speculation: depth %d, this drafter's own operating point "
-                     "(--num-speculative-tokens N overrides it)", cfg_.n_spec);
+            RAD_INFO("speculation: on -- the container carries a draft head; depth %d, its "
+                     "plugin's default (--num-speculative-tokens N sets another, 0 turns it off)",
+                     cfg_.n_spec);
         else
-            RAD_INFO("speculation: off -- this container carries no draft head");
+            RAD_INFO("speculation: off -- this container carries no draft head this plugin serves");
         decide("--num-speculative-tokens", std::to_string(cfg_.n_spec),
                cfg_.n_spec > 0 ? "the depth the drafter in this container states as its operating point"
                                : "this container carries no draft head");
+    } else if (cfg_.spec_ngram == 0) {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        if (pb.draft_depth > 0)
+            RAD_INFO("speculation: %s -- the container carries a draft head (default depth %d), "
+                     "and --num-speculative-tokens %d as configured %s", cfg_.n_spec > 0 ? "on" : "off",
+                     pb.draft_depth, cfg_.n_spec,
+                     cfg_.n_spec == 0 ? "turns it off"
+                     : cfg_.n_spec == pb.draft_depth ? "matches it" : "overrides it");
     }
     /* Chained launches pay where a step's kernels have chained forms and cost where a chained
      * kernel sits between plain ones, which take the barrier bit on both sides of it. On two
@@ -2177,6 +2193,26 @@ int Engine::declare() {
                  (long long)(drafter_short_ - ((drafter_.block > 0 ? drafter_.block
                                                                    : drafter_.depth + 1) -
                                                drafter_.depth)));
+    /* A block drafter steps aside under concurrent load on a routed-expert model unless
+     * --draft-max-lanes says otherwise. Each verify row of such a model reads its own routed
+     * experts, so at several decoding sequences a step's verify rows cost about what they buy
+     * (core/sched/draft.h), while the plain step still shares the trunk's dense weights across
+     * them. Measured on gfx906 with Qwen4-Exp and its DFlash2 drafter at depth 1 (PR #1130):
+     * aggregate decode 97.9 tok/s drafting against 86.9 plain at 2 concurrent requests, and 100 to
+     * 101 against 113 to 117 at 4. So 2: drafting while at most two sequences decode, the plain
+     * step above (Scheduler's gate, core/sched/scheduler.cpp). The drafter's context pass still
+     * runs for every row, so it resumes at once when load falls back. A dense model keeps no gate:
+     * its verify rows share the weights the step reads anyway. */
+    {
+        const int64_t lanes = default_draft_max_lanes(cfg_, drafter_.kind == RAD_DRAFT_BLOCK, tree_,
+                                                      meta_.n_expert, meta_.n_expert_used);
+        if (lanes != cfg_.draft_max_lanes) {
+            cfg_.draft_max_lanes = lanes;
+            decide("--draft-max-lanes", std::to_string(lanes),
+                   "a block drafter over routed experts steps aside above this many decoding "
+                   "sequences (--draft-max-lanes 0 keeps it drafting)");
+        }
+    }
     if (tree_)
         RAD_INFO("speculation: '%s' proposes a tree of %d node(s); each verify follows the deepest "
                  "path the target agrees with, and that path's K and V move into place",
