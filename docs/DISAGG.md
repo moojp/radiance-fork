@@ -60,6 +60,44 @@ models:
     handoff-mixed-quant: true
 ```
 
+### Example: Pipeline Prefill and Tensor-Parallel Decode on the Same Cards
+
+A pipeline (`--pp N`) computes a long prompt faster than tensor parallelism across cards that
+have no fast link, since a stage hands one row of activations to the next where a tensor-parallel
+layer all-reduces; tensor parallelism decodes faster, since every card works on every token. Two
+engines of one container on the same cards give each phase its own layout: the weights are held
+twice (each card one stage's layers whole and a shard of every layer), the `.rad` is the same.
+
+```yaml
+models:
+  qwen-pp:
+    model: /models/qwen.rad
+    cards: [0, 1, 2, 3]
+    pp: 4
+    pin: true
+    flex: true
+    max-num-seqs: 2
+    prefix-cache-mib: 2048
+    handoff-pool-mib: 2048
+  qwen:
+    model: /models/qwen.rad
+    cards: [0, 1, 2, 3]
+    tp: 4
+    pin: true
+    flex: true
+    prefix-cache-mib: 4096
+    prefill-model: qwen-pp
+    handoff-p2p-mib: 512
+    num-speculative-tokens: 0
+```
+
+The pipeline's parcels are *staged* (`ParcelLayout::staged`): each rank holds every head of its
+stage's layers, and each group carries, per rank, the consumer's index of each local layer, so
+every copy (P2P push, host import, snapshot) moves runs of whole layers from the stage that
+computed them into the decode rank's head slice. A producer and consumer on the same card copy
+within it. Decode runs without a drafter for now: a pipeline declares no draft head, so a decode
+engine that speculates declares groups its parcels lack and is refused.
+
 ---
 
 ## 3. Mechanism
