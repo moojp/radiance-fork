@@ -371,6 +371,11 @@ extern "C" int rad_declare_logits(RadBuilder* b, rad_buf logits) {
     return RAD_OK;
 }
 
+/* A pipeline stage's carry; the tests declare no pipeline, so it is only checked. */
+extern "C" int rad_declare_stage_carry(RadBuilder* b, rad_buf carry) {
+    return (b && carry) ? RAD_OK : RAD_E_INVAL;
+}
+
 /* Scored steps' hidden rows and head table, recorded for the tests. */
 extern "C" int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table) {
     if (!b || !hidden || !table) return RAD_E_INVAL;

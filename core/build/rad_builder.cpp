@@ -1470,6 +1470,28 @@ int Builder::declare_logits(rad_buf b) {
     return RAD_OK;
 }
 
+int Builder::declare_stage_carry(rad_buf b) {
+    if (finished_) { err(RAD_E_STATE, "declare_stage_carry after declare finished"); return RAD_E_STATE; }
+    if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "declare_stage_carry: %u is not a declared buffer", (unsigned)b);
+        return RAD_E_INVAL;
+    }
+    const RadBufDecl& d = prog_.buffers[b].decl;
+    if (d.domain != RAD_DOMAIN_DEVICE || d.rank < 2 || d.kind != RAD_BUF_PERSIST) {
+        err(RAD_E_INVAL, "declare_stage_carry: '%s' must be a persistent device buffer of rows, "
+                         "since the core writes it before the pass and reads it after",
+            prog_.buffers[b].name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (prog_.stage_carry_buf != RAD_NULL_HANDLE && prog_.stage_carry_buf != b) {
+        err(RAD_E_STATE, "declare_stage_carry: '%s' was already declared; '%s' is a second one",
+            prog_.buffers[prog_.stage_carry_buf].name.c_str(), prog_.buffers[b].name.c_str());
+        return RAD_E_STATE;
+    }
+    prog_.stage_carry_buf = b;
+    return RAD_OK;
+}
+
 /* The embedding program's output (rad_declare_pooled). Checked as declare_logits is, and for
  * shape: the core reads `n_seq` f32 rows from the device after every step, so the wrong dtype,
  * domain or too few rows is refused now rather than misread at the first request. */
@@ -3267,6 +3289,11 @@ int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
 int rad_declare_logits(RadBuilder* b, rad_buf logits) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_logits(logits);
+}
+
+int rad_declare_stage_carry(RadBuilder* b, rad_buf carry) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_stage_carry(carry);
 }
 
 int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table) {

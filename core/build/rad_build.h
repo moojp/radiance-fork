@@ -124,6 +124,7 @@ public:
     int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
     int         declare_logits(rad_buf b);
+    int         declare_stage_carry(rad_buf b);
     int         declare_scores(rad_buf hidden, rad_weight table);
     int         declare_pooled(rad_buf b);
     int         declare_plugin_words(int64_t max_words);

@@ -411,6 +411,9 @@ public:
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at
      * startup. */
     rad_buf logits_buf = 0;
+    /* A pipeline stage's carry (rad_declare_stage_carry): the rows one stage hands the next. Zero
+     * outside a pipeline. */
+    rad_buf stage_carry_buf = 0;
     /* Scored steps (rad_declare_scores): the final-normed hidden rows and the bf16 head table.
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;

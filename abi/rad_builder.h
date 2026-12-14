@@ -356,6 +356,20 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* ---- appended (pipeline stages, --pp) */
+    /* This rank's place in a pipeline: stage `pp_stage` of `pp_stages`, holding the model's layers
+     * [layer_lo, layer_hi). All zero (the default) is no pipeline: every layer, as before. The
+     * first stage (layer_lo 0) embeds the tokens; the last (layer_hi the model's layer count)
+     * makes the logits; a stage that does not embed reads its input rows from the buffer it names
+     * with rad_declare_stage_carry, which the core fills from the previous stage before its pass,
+     * and a stage that is not the last leaves its output rows there. `rank` and `world_size` are
+     * the rank's place within its stage, so a stage of one rank declares as --tp 1 does.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int32_t  pp_stage;
+    int32_t  pp_stages;
+    int32_t  layer_lo;
+    int32_t  layer_hi;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -899,6 +913,16 @@ int rad_decl_name_map(RadBuilder* b, const RadNameMap* m);
  * A Program with no logits buffer cannot serve, and the engine says so at startup. An
  * embedding-only or encoder-only plugin declares none. */
 int rad_declare_logits(RadBuilder* b, rad_buf logits);
+
+/* A pipeline stage's carry (RadBuildCtx::pp_stages): the buffer whose first RadBatch::n_tok rows
+ * are the stage's input when it does not embed, and its output when it is not the last stage, so
+ * the core copies rows [0, n_tok) of it from one stage's card into the next stage's before that
+ * stage's pass. Row-major, a row being everything a token carries between two layers (the
+ * residual stream). The core keeps it out of the activation arena's sharing, since it is written
+ * before the pass and read after it. Declared only under a pipeline; a stage of a pipeline that
+ * declares none cannot serve, and the engine says so at startup.
+ * Additive export; RAD_ABI_VERSION does not move. */
+int rad_declare_stage_carry(RadBuilder* b, rad_buf carry);
 
 /* Scored steps (RadBatch::score_only). A plugin whose lm_head is the bf16 table `table`
  * ([n_vocab, n_embd], e.g. a tied embedding, whatever encoding the head itself is read at) and
