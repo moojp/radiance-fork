@@ -336,6 +336,8 @@ struct KVGroupInfo {
      * (-1 when not declared by an older arch plugin; falls back to monotonic prefix-sum). */
     int64_t         head_off = -1;
     int64_t         n_head_all = -1;
+    /* rad_kv_group_block_local: nothing in it is read at a multiple of `block_local` tokens. */
+    int64_t         block_local = 0;
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;
@@ -994,6 +996,9 @@ struct Config {
      * at once. A multiple of the model's step quantum; 0 runs every step whole through each stage
      * in turn. */
     int64_t pp_microbatch = 1024;
+    /* --pp-layers L1,L2,...: under --pp, the first layer of stages 1..pp-1 (pp - 1 ascending
+     * cuts), for stages of unequal cost; empty splits the layers evenly. */
+    std::vector<int64_t> pp_layers;
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over

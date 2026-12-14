@@ -663,6 +663,37 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    passes through the stages N rows at a time, the stages\n"
                 "                                    working on different rows at once. Default 1024; 0 off",
                 &Config::pp_microbatch, 0, INT32_MAX, "off"),
+        opt_custom("--pp-layers", "LIST",
+                "under --pp, the first layer of each stage after the first,\n"
+                "                                    comma-separated (pp - 1 ascending cuts), for stages of\n"
+                "                                    unequal cost.\n"
+                "                                    Default: an even split",
+                [](const char* n, const char* v, Config* c, ParseCtx*) {
+                    c->pp_layers.clear();
+                    std::string s(v ? v : "");
+                    size_t i = 0;
+                    while (i < s.size()) {
+                        size_t j = s.find_first_of(",:", i);
+                        if (j == std::string::npos) j = s.size();
+                        const std::string tok = s.substr(i, j - i);
+                        char* end = nullptr;
+                        const long long x = std::strtoll(tok.c_str(), &end, 10);
+                        if (tok.empty() || !end || *end || x <= 0 ||
+                            (!c->pp_layers.empty() && x <= c->pp_layers.back())) {
+                            fprintf(stderr, "radiance: %s %s: want ascending layer numbers above 0\n",
+                                    n, v);
+                            return false;
+                        }
+                        c->pp_layers.push_back(x);
+                        i = j + 1;
+                    }
+                    return true;
+                },
+                [](const Config& c) {
+                    std::string s;
+                    for (int64_t x : c.pp_layers) s += (s.empty() ? "" : ",") + std::to_string(x);
+                    return s.empty() ? std::string("even") : s;
+                }),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"

@@ -62,12 +62,24 @@ void Engine::stages_plan() {
     const int pp = cfg_.pp > 1 ? cfg_.pp : 1;
     const int64_t n = meta_.n_layers;
     stages_.resize((size_t)pp);
-    /* An even split by layer count, the first n % pp stages one layer longer. */
+    /* --pp-layers names the cuts; else an even split by layer count, the first n % pp stages one
+     * layer longer. A layer count is a poor cost measure where layers differ (Qwen4's full-
+     * attention layers every fourth layer land 2/3/2/3 over four even stages). */
+    const std::vector<int64_t>& cut = cfg_.pp_layers;
+    const bool named = pp > 1 && (int)cut.size() == pp - 1 && cut.back() < n;
+    if (pp > 1 && !cut.empty() && !named)
+        RAD_WARN("--pp-layers: %d cut(s) for %d stages of %lld layers (want %d, each below %lld); "
+                 "splitting evenly", (int)cut.size(), pp, (long long)n, pp - 1, (long long)n);
     const int64_t base = n / pp, extra = n % pp;
     for (int s = 0; s < pp; ++s) {
         Stage& st = stages_[(size_t)s];
-        st.lo = (int64_t)s * base + std::min<int64_t>(s, extra);
-        st.hi = st.lo + base + (s < extra ? 1 : 0);
+        if (named) {
+            st.lo = s == 0 ? 0 : cut[(size_t)s - 1];
+            st.hi = s == pp - 1 ? n : cut[(size_t)s];
+        } else {
+            st.lo = (int64_t)s * base + std::min<int64_t>(s, extra);
+            st.hi = st.lo + base + (s < extra ? 1 : 0);
+        }
     }
     for (const auto& r : ranks_) stages_[(size_t)r->stage].ranks.push_back(r->index);
     if (pp <= 1) return;

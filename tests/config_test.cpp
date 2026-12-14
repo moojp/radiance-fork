@@ -669,6 +669,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--pp", { "4" } }, { "--pp-microbatch", { "768" } },
+        { "--pp-layers", { "11,20,31" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
@@ -2312,3 +2314,16 @@ TEST(a_block_drafter_over_routed_experts_steps_aside_by_default) {
 }
 
 RAD_TEST_MAIN()
+
+/* --pp-layers names each later stage's first layer, ascending; anything else is refused. */
+TEST(pp_layers_takes_ascending_cuts_and_refuses_the_rest) {
+    Config c;
+    CHECK_EQ(parse({ "--pp", "4", "--pp-layers", "11,20,31" }, &c), RAD_OK);
+    CHECK_EQ(c.pp_layers.size(), (size_t)3);
+    CHECK_EQ(c.pp_layers[0], (int64_t)11);
+    CHECK_EQ(c.pp_layers[2], (int64_t)31);
+    CHECK_EQ(parse_fresh({ "--pp-layers", "20,11" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--pp-layers", "0,10" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--pp-layers", "10,x" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--pp-layers", "10,,20" }), RAD_E_INVAL);
+}
