@@ -13,6 +13,7 @@
 
 #include "server/front.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -1275,6 +1276,23 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     std::atomic<bool> refuse0{false}, refuse1{false};
     std::atomic<int> takes0{0}, takes1{0};
 
+    /* Holds every take() until `want` of them have arrived (step 4), so the requests really are in
+     * flight together. Without it, on a loaded host one request can finish before the next one
+     * starts, and the split depends on the tie-break between idle replicas. Bounded at 5 s so a
+     * router that serializes takes fails a check instead of hanging. */
+    struct Gate {
+        std::mutex m;
+        std::condition_variable cv;
+        int want = 0, arrived = 0;
+        void pass() {
+            std::unique_lock<std::mutex> lk(m);
+            if (want == 0) return;
+            ++arrived;
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(5), [&] { return arrived >= want; });
+        }
+    } gate;
+
     auto make_pre = [&](const std::string& name, std::atomic<int64_t>* hit,
                         std::atomic<bool>* refuse, std::atomic<int>* takes) {
         return std::make_unique<Fixture>(Fixture::Tweak{[&, name, hit, refuse, takes](ServerOptions& o, Deps& d) {
@@ -1284,10 +1302,12 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
             d.handoff.probe_prefix = [hit](const std::vector<int32_t>&) {
                 return hit->load(std::memory_order_acquire);
             };
-            d.handoff.take = [L, refuse, takes](int64_t from, int64_t to, const ParcelLayout&)
+            d.handoff.take = [L, refuse, takes, &gate](int64_t from, int64_t to,
+                                                       const ParcelLayout&)
                 -> std::shared_ptr<KVParcel> {
                 if (refuse->load(std::memory_order_acquire)) return nullptr;
                 takes->fetch_add(1);
+                gate.pass();
                 auto p = std::make_shared<KVParcel>();
                 p->layout = L;
                 p->first_token = from;
@@ -1362,6 +1382,7 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     hit0.store(0);
     hit1.store(0);
     const int base0 = takes0.load(), base1 = takes1.load();
+    gate.want = 4;
     std::vector<std::thread> workers;
     std::atomic<int> ok_cnt{0};
     for (int t = 0; t < 4; ++t) {
