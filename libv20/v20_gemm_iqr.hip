@@ -4023,6 +4023,25 @@ __global__ __launch_bounds__(kI8TileThreads) V20_WAVES(2) void i8a8_tiled_kernel
 
 /* ================================================================== exported entry points */
 
+/* iqr_dispatch_form over `M` rows, or, with `per_row` (RADIANCE_V20_ROW_EXACT=1, v20_args.h),
+ * over each row as its own one-row call: the plain decode step's kernel on the same operands, so a
+ * row's result does not depend on the rows beside it. */
+template <class F>
+int iqr_dispatch_rows(bool per_row, const uint8_t* W, const uint8_t* S, const int8_t* A,
+                      const float* AS, uint16_t* Y, uint32_t M, uint32_t N, uint32_t nkb,
+                      uint32_t run_tiles, uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+                      hipStream_t st) {
+    if (!per_row || M <= 1)
+        return iqr_dispatch_form<F>(W, S, A, AS, Y, M, N, nkb, run_tiles, a_ld, sa_ld, y_ld, st);
+    for (uint32_t r = 0; r < M; ++r) {
+        const int rc = iqr_dispatch_form<F>(W, S, A + (size_t)r * a_ld, AS + (size_t)r * sa_ld,
+                                            Y + (size_t)r * y_ld, 1u, N, nkb, run_tiles, a_ld,
+                                            sa_ld, y_ld, st);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
 extern "C" int v20_rad_gemm_iqr(const RadArgs* a, RadStream stream) {
     if (!a) return V20_NO(RAD_E_INVAL);
     const char* dt = v20_gets(a, "dtype");
@@ -4084,10 +4103,13 @@ extern "C" int v20_rad_gemm_iqr(const RadArgs* a, RadStream stream) {
     const float*   ASp = (const float*)v20_p(AS);
     uint16_t*      Yp  = (uint16_t*)v20_wp(Y);
 
+    /* RADIANCE_V20_ROW_EXACT=1 (v20_args.h): each row its own one-row launch, so a verify row is
+     * computed as the plain decode step computes it. */
+    const bool per_row = M > 1 && M <= kV20RowExactMax && v20_row_exact();
 #define V20_IQR_DISPATCH(k, b, lv, l, lrb, sc)                                                    \
     if (kw == IqrFormT<k, b, lv, l, lrb, sc>::kWord)                                              \
-        return iqr_dispatch_form<IqrFormT<k, b, lv, l, lrb, sc>>(                                 \
-            Wp, Sp, Ap, ASp, Yp, (uint32_t)M, (uint32_t)N, (uint32_t)nkb, run_tiles,              \
+        return iqr_dispatch_rows<IqrFormT<k, b, lv, l, lrb, sc>>(                                 \
+            per_row, Wp, Sp, Ap, ASp, Yp, (uint32_t)M, (uint32_t)N, (uint32_t)nkb, run_tiles,     \
             (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)y_ld, st);
     V20_IQR_FORMS(V20_IQR_DISPATCH)
 #undef V20_IQR_DISPATCH
@@ -4189,7 +4211,12 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
     const uint32_t* TBL = is_t3
         ? (const uint32_t*)(Wp + aux_off(kT3Form, (int64_t)N, (int64_t)K))
         : nullptr;
-    if ((is_s3 || is_t3) && M >= 2 && M <= 8) {
+    /* RADIANCE_V20_ROW_EXACT=1: no fused multi-row form; the generic GEMM below then runs each
+     * row as its own one-row launch, and its epilogue is a workgroup a row. */
+    const bool per_row = M > 1 && M <= kV20RowExactMax && v20_row_exact();
+    if (per_row) {
+        /* the generic path below */
+    } else if ((is_s3 || is_t3) && M >= 2 && M <= 8) {
         const uint32_t mt = (M <= 2) ? 2u : ((M <= 4) ? 4u : 8u);
         float* g_part = nullptr;
         uint32_t* g_ctr = nullptr;
@@ -4277,7 +4304,7 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
     uint16_t*      Yp  = (uint16_t*)a->scratch;
 
     int rc = RAD_E_UNSUPPORTED;
-#define V20_IQR_GATED_DISPATCH(k, b, lv, l, lrb, sc)                                                  else if (kw == IqrFormT<k, b, lv, l, lrb, sc>::kWord)                                                 rc = iqr_dispatch_form<IqrFormT<k, b, lv, l, lrb, sc>>(                                               Wp, Sp, Ap, ASp, Yp, (uint32_t)M, (uint32_t)N, (uint32_t)nkb, run_tiles,                          (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)N, st);
+#define V20_IQR_GATED_DISPATCH(k, b, lv, l, lrb, sc)                                                  else if (kw == IqrFormT<k, b, lv, l, lrb, sc>::kWord)                                                 rc = iqr_dispatch_rows<IqrFormT<k, b, lv, l, lrb, sc>>(                                               per_row, Wp, Sp, Ap, ASp, Yp, (uint32_t)M, (uint32_t)N, (uint32_t)nkb, run_tiles,                          (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)N, st);
     if (false) {}
     V20_IQR_FORMS(V20_IQR_GATED_DISPATCH)
 #undef V20_IQR_GATED_DISPATCH

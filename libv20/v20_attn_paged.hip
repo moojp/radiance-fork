@@ -97,6 +97,26 @@ static inline int pick_splits(int total_q, int q_heads, int head_dim, int ctx_bo
     return sp;
 }
 
+/* RADIANCE_V20_ROW_EXACT=1 (v20_args.h): the split count from the step's sequences and query
+ * heads only. pick_splits reads the step's total rows and its context bound, so a verify step
+ * (1 + d rows a sequence, a bound d keys longer) can split a row's keys into a different number of
+ * chunks than the plain decode step that computes the same position, and the online softmax then
+ * merges different partials. Each row's chunks follow from its own key count and the split count
+ * (attn_paged_kernel), so a count that depends on neither the rows nor the bound makes a row's
+ * partition the decode step's. A row with fewer keys than splits leaves the rest of its chunks
+ * empty, which the merge weighs at zero. The scratch fit still applies: past it the count falls. */
+static inline int pick_splits_row_exact(int num_seqs, int total_q, int q_heads, int head_dim,
+                                        void* scratch, int64_t scratch_bytes) {
+    if (!scratch || scratch_bytes <= 0 || num_seqs < 1) return 1;
+    const long long base_waves = (long long)num_seqs * (long long)q_heads;
+    if (base_waves >= 512) return 1;
+    int sp = (int)((512 + base_waves - 1) / base_waves);
+    if (sp > kMaxSplits) sp = kMaxSplits;
+    while (sp > 1 && attn_scratch_bytes(total_q, q_heads, head_dim, sp) > (size_t)scratch_bytes)
+        --sp;
+    return sp;
+}
+
 static inline int pick_waves_for_gqa(int gqa) {
     if (gqa <= 1) return 1;
     if (gqa == 2) return 2;
@@ -1139,8 +1159,11 @@ static int attn_paged_dispatch(const RadArgs* a, RadStream stream) {
         ctx_bound = max_blocks * block_size;
 
     const bool q8_lds_ok = Q8 && ((size_t)(q_heads * head_dim) * sizeof(uint16_t) <= 60u * 1024u);
-    int splits = pick_splits((int)total_q, (int)q_heads, (int)head_dim, (int)ctx_bound,
-                             (int)window, a->scratch, a->scratch_bytes, 256);
+    int splits = v20_row_exact()
+        ? pick_splits_row_exact((int)num_seqs, (int)total_q, (int)q_heads, (int)head_dim,
+                                a->scratch, a->scratch_bytes)
+        : pick_splits((int)total_q, (int)q_heads, (int)head_dim, (int)ctx_bound,
+                      (int)window, a->scratch, a->scratch_bytes, 256);
     if constexpr (Q8) {
         if (!q8_lds_ok) splits = 1;
     }

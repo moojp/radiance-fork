@@ -1390,7 +1390,16 @@ extern "C" int v20_rad_logits_gemm_i8(const RadArgs* a, RadStream stream) {
             else        logits_prequant_split_i8_kernel<false><<<dim3(q_blks), dim3(256u), 0, st>>>(Xp, ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, (int)M, (int)K, (int)G, (int)x_ld);
             const dim3 block(256u);
             const unsigned gx64 = (unsigned)((N + kSdotM16TN - 1) / kSdotM16TN);
-            if (M == 1)      logits_i8_preq_sdot4_kernel<1><<<dim3((unsigned)((N + 15) / 16)), block, 0, st>>>(ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, Wp, Yp, (int)M, (int)N, (int)K, (int)G, (int)stride, (int)y_ld);
+            if (M > 1 && M <= kV20RowExactMax && v20_row_exact()) {
+                /* RADIANCE_V20_ROW_EXACT=1 (v20_args.h): each row through the one-row kernel the
+                 * plain decode step runs, on its own prequantised row. */
+                for (long long r = 0; r < M; ++r)
+                    logits_i8_preq_sdot4_kernel<1><<<dim3((unsigned)((N + 15) / 16)), block, 0, st>>>(
+                        ws.x_hi + (size_t)r * (size_t)K, ws.x_lo + (size_t)r * (size_t)K,
+                        ws.s_hi + (size_t)r * (size_t)G, ws.s_lo + (size_t)r * (size_t)G, Wp,
+                        Yp + (size_t)r * (size_t)y_ld, 1, (int)N, (int)K, (int)G, (int)stride,
+                        (int)y_ld);
+            } else if (M == 1) logits_i8_preq_sdot4_kernel<1><<<dim3((unsigned)((N + 15) / 16)), block, 0, st>>>(ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, Wp, Yp, (int)M, (int)N, (int)K, (int)G, (int)stride, (int)y_ld);
             else if (M <= 2) logits_i8_preq_sdot4_kernel<2><<<dim3((unsigned)((N + 15) / 16)), block, 0, st>>>(ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, Wp, Yp, (int)M, (int)N, (int)K, (int)G, (int)stride, (int)y_ld);
             else if (M <= 4) logits_i8_preq_sdot4_kernel<4><<<dim3((unsigned)((N + 15) / 16)), block, 0, st>>>(ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, Wp, Yp, (int)M, (int)N, (int)K, (int)G, (int)stride, (int)y_ld);
             else if (M <= 8) logits_i8_preq_tn64_m8_kernel<<<dim3(gx64), block, 0, st>>>(ws.x_hi, ws.x_lo, ws.s_hi, ws.s_lo, Wp, Yp, (int)M, (int)N, (int)K, (int)G, (int)stride, (int)y_ld);

@@ -119,6 +119,29 @@ static inline int v20_trace_on(void) {
     if (on < 0) { const char* e = std::getenv("RAD_V20_TRACE"); on = (e && *e && *e != '0'); }
     return on;
 }
+/* RADIANCE_V20_ROW_EXACT=1: a row's result does not depend on how many rows share its launch,
+ * up to kV20RowExactMax rows. Off by default; for comparing a speculative run with a plain one at
+ * temperature 0. A verify step runs 1 + d rows a sequence where a plain decode step runs one, and
+ * the kernels below pick their accumulation order by row count (the IQR GEMM's decode, LDS and
+ * tiled forms; the logits kernel past 4 rows; the attention's split-KV count from the step's total
+ * rows), so the same position's logits differ in their last bits and greedy text can part at a
+ * near-tie. Under the switch:
+ *   - gemm_nt_q (IQR) and gemm_nt_q_gated (IQR) run each row as its own one-row launch, the
+ *     decode path's own kernel on the same operands (the gated op also skips its fused
+ *     multi-row form);
+ *   - logits_gemm (i8) runs each row through the one-row kernel;
+ *   - paged attention picks its split-KV count from the step's sequences and query heads only,
+ *     not from its rows or its context bound (each row's key chunks follow from its own key
+ *     count and that count).
+ * It costs a launch a row and a weight read a row in every switched GEMM, so verify steps get
+ * slower; it is a diagnostic, not a serving mode. Ops on other libraries, other GEMM rows and an
+ * attention whose scratch cannot hold the split count are not covered. Read once. */
+enum { kV20RowExactMax = 64 };
+static inline int v20_row_exact(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RADIANCE_V20_ROW_EXACT"); on = (e && !std::strcmp(e, "1")); }
+    return on;
+}
 static inline int v20_refused(int code, const char* file, int line) {
     if (v20_trace_on()) std::fprintf(stderr, "[v20] %s:%d refused -> %d\n", file, line, code);
     return code;
