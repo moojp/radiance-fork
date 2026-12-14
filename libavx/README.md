@@ -109,11 +109,16 @@ form of other planes, plain and codebook experts in one call, and a joined scale
 The activation is already rotated. Each 128-column group uses a bf16 scale, an f32 row scale
 times `scale.col`, or an E4M3 scale times `scale.1` rounded to bf16. A tile starting in the
 middle of a run reads the preceding codes from that run. At its start they wrap from the end
-of the same run, including a short final run. AVX2 computes u4, u5 and u6 MAD values in registers.
-For one token it multiplies the four MAD bytes directly by the activation. For prefill it
-reuses a decoded panel across tokens. Other code widths and literal tables use the stored
-table. The stored u4 stream takes four bits per code either way. Scales shared across
-multiple rows (`tcq_rb > 1`) and separately rotated parts are refused.
+of the same run, including a short final run. Scales shared across multiple rows
+(`tcq_rb > 1`) and separately rotated parts are refused.
+
+For u4, u5 and u6 MAD, AVX2 advances 32 columns at once. The AVX-512 level checks for VNNI
+at runtime and advances 64 columns with it, falling back to the 32-column path without it.
+For one token the fast path multiplies the four MAD bytes directly by the activation and
+subtracts `126 * sum(x)` once per group. For prefill it reuses a decoded panel across tokens.
+The VNNI panel dot flips each weight's sign bit to make it unsigned and subtracts the
+corresponding `128 * sum(x)`. Other code widths and literal tables use the stored table.
+The u4 stream stays packed at four bits per code throughout.
 
 Two things are deliberately narrower than libref and say so at the call site:
 

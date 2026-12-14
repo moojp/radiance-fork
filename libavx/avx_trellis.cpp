@@ -89,9 +89,138 @@ static inline void mad32(const View& w, const uint8_t* const* rows, int64_t offs
     }
 }
 
+#if AVX_LEVEL == 3
+/* A MAD state yields four bytes in [0, 63]. VNNI multiplies all four by
+ * the signed activation in a single dot, before subtracting 126 * sum(x).
+ * For a panel the multiplier is one and the subtraction is per weight. */
+#define IQ_VNNI __attribute__((target("avx512vnni")))
+
+static inline __m256i fold512(__m512i x) {
+    return _mm256_add_epi32(_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64(x, 1));
+}
+
+static inline __m512i mad_bytes(__m512i s, __m512i a, __m512i b) {
+    const auto h = _mm512_add_epi32(_mm512_mullo_epi32(s, a), b);
+    return _mm512_and_si512(h, _mm512_set1_epi32(0x3f3f3f3f));
+}
+
+static inline bool has_vnni() {
+    static const bool available = __builtin_cpu_supports("avx512vnni");
+    return available;
+}
+
+/* Read 64 codes into two vectors. For u5 and u6 reuse the two exact-width
+ * loads of unpack32, retaining its per-lane byte order. */
+template<int Bits>
+static inline void unpack64(const uint8_t* p, __m512i& lo, __m512i& hi) {
+    if constexpr (Bits == 4) {
+        const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        const auto v = _mm512_cvtepu8_epi16(q);
+        const auto codes = _mm512_and_si512(_mm512_or_si512(v, _mm512_slli_epi16(v, 4)),
+                                             _mm512_set1_epi16(0x0f0f));
+        lo = _mm512_unpacklo_epi8(codes, _mm512_setzero_si512());
+        hi = _mm512_unpackhi_epi8(codes, _mm512_setzero_si512());
+    } else {
+        __m256i l0, h0, l1, h1;
+        unpack32<Bits>(p, l0, h0);
+        unpack32<Bits>(p + 4 * Bits, l1, h1);
+        lo = _mm512_inserti64x4(_mm512_castsi256_si512(l0), l1, 1);
+        hi = _mm512_inserti64x4(_mm512_castsi256_si512(h0), h1, 1);
+    }
+}
+
+template<int Bits, bool Direct>
+IQ_VNNI static void mad512(const View& w, const uint8_t* const* rows, int64_t offset, int count,
+                            int8_t panel[][G], const int8_t* x = nullptr, float sa = 0,
+                            const float* sb = nullptr, float* sums = nullptr) {
+    const auto a = _mm512_set1_epi32(w.mad[0] & 0xffffff);
+    const auto b = _mm512_set1_epi32((int)w.mad[1]);
+    const auto mask = _mm512_set1_epi16((short)w.mask);
+    const auto zero = _mm512_setzero_si512();
+    __m512i dots[NR];
+    auto bias = zero;
+    for (int j = 0; j < G; j += 64) {
+        auto x0 = _mm512_set1_epi8(1), x1 = x0, x2 = x0, x3 = x0;
+        if constexpr (Direct) {
+            const auto v = _mm512_loadu_si512(x + j);
+            bias = _mm512_dpbusd_epi32(bias, _mm512_set1_epi8(126), v);
+            const auto lo = _mm512_unpacklo_epi8(v, v), hi = _mm512_unpackhi_epi8(v, v);
+            x0 = _mm512_unpacklo_epi16(lo, lo);
+            x1 = _mm512_unpackhi_epi16(lo, lo);
+            x2 = _mm512_unpacklo_epi16(hi, hi);
+            x3 = _mm512_unpackhi_epi16(hi, hi);
+        }
+        auto s0 = zero, s1 = zero;
+        for (int i = 1 - w.width; i < count; ++i) {
+            __m512i lo, hi;
+            unpack64<Bits>(rows[i] + offset + j / 8 * Bits, lo, hi);
+            s0 = _mm512_or_si512(_mm512_slli_epi16(s0, Bits), lo);
+            s1 = _mm512_or_si512(_mm512_slli_epi16(s1, Bits), hi);
+            if (i < 0) continue;
+            lo = _mm512_and_si512(s0, mask);
+            hi = _mm512_and_si512(s1, mask);
+            const auto h0 = mad_bytes(_mm512_unpacklo_epi16(lo, zero), a, b);
+            const auto h1 = mad_bytes(_mm512_unpackhi_epi16(lo, zero), a, b);
+            const auto h2 = mad_bytes(_mm512_unpacklo_epi16(hi, zero), a, b);
+            const auto h3 = mad_bytes(_mm512_unpackhi_epi16(hi, zero), a, b);
+            if constexpr (Direct) {
+                const auto p0 = _mm512_dpbusd_epi32(j ? dots[i] : zero, h0, x0);
+                const auto p1 = _mm512_dpbusd_epi32(zero, h2, x2);
+                const auto p2 = _mm512_dpbusd_epi32(p0, h1, x1);
+                const auto p3 = _mm512_dpbusd_epi32(p1, h3, x3);
+                dots[i] = _mm512_add_epi32(p2, p3);
+            } else {
+                const auto u = _mm512_packs_epi32(_mm512_dpbusd_epi32(zero, h0, x0),
+                                                  _mm512_dpbusd_epi32(zero, h1, x1));
+                const auto v2 = _mm512_packs_epi32(_mm512_dpbusd_epi32(zero, h2, x2),
+                                                   _mm512_dpbusd_epi32(zero, h3, x3));
+                const auto off = _mm512_set1_epi16(126);
+                _mm512_storeu_si512(panel[i] + j, _mm512_packs_epi16(_mm512_sub_epi16(u, off),
+                                                                     _mm512_sub_epi16(v2, off)));
+            }
+        }
+    }
+    if constexpr (Direct) {
+        const auto m = fold512(bias);
+        const auto adj = sum4(m, m, m, m);
+        for (int i = 0; i < count; i += 4) {
+            const auto dot = sum4(fold512(dots[i]), fold512(dots[i + 1]),
+                                  fold512(dots[i + 2]), fold512(dots[i + 3]));
+            add4(_mm_sub_epi32(dot, adj), sa, sb + i, sums + i);
+        }
+    }
+}
+
+/* VNNI takes unsigned x signed bytes. Toggle the high bit of each
+ * signed weight and remove the constant contribution once per group. */
+IQ_VNNI static inline __m256i panel_dot512(const int8_t* b, __m512i x0, __m512i x1, __m512i adj) {
+    const auto sign = _mm512_set1_epi8(-128);
+    const auto w0 = _mm512_xor_si512(_mm512_loadu_si512(b), sign);
+    const auto w1 = _mm512_xor_si512(_mm512_loadu_si512(b + 64), sign);
+    return fold512(_mm512_dpbusd_epi32(_mm512_dpbusd_epi32(adj, w0, x0), w1, x1));
+}
+
+IQ_VNNI static void accumulate512(const int8_t* x, const int8_t panel[][G], int count,
+                                  float sa, const float* sb, float* sums) {
+    const auto sign = _mm512_set1_epi8(-128);
+    const auto x0 = _mm512_loadu_si512(x), x1 = _mm512_loadu_si512(x + 64);
+    const auto z = _mm512_setzero_si512();
+    const auto adj = _mm512_sub_epi32(z, _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(z, sign, x0), sign, x1));
+    for (int i = 0; i < count; i += 4) {
+        const auto dot = sum4(panel_dot512(panel[i], x0, x1, adj), panel_dot512(panel[i + 1], x0, x1, adj),
+                              panel_dot512(panel[i + 2], x0, x1, adj), panel_dot512(panel[i + 3], x0, x1, adj));
+        add4(dot, sa, sb + i, sums + i);
+    }
+}
+#undef IQ_VNNI
+#endif
+
 template<int Bits>
 static void decode_mad(const View& w, const uint8_t* const* rows, int64_t offset,
                        int count, int8_t panel[][G]) {
+#if AVX_LEVEL == 3
+    if (has_vnni()) return mad512<Bits, false>(w, rows, offset, count, panel);
+#endif
     const __m256i one = _mm256_set1_epi8(1), bias = _mm256_set1_epi16(126);
     for (int j = 0; j < G; j += 32) {
         mad32<Bits>(w, rows, offset + j / 8 * Bits, count, one, one, one, one,
@@ -109,6 +238,9 @@ static void decode_mad(const View& w, const uint8_t* const* rows, int64_t offset
 template<int Bits>
 static void gemv_mad(const View& w, const uint8_t* const* rows, int64_t offset, int count,
                      const int8_t* x, float sa, const float* sb, float* sums) {
+#if AVX_LEVEL == 3
+    if (has_vnni()) return mad512<Bits, true>(w, rows, offset, count, nullptr, x, sa, sb, sums);
+#endif
     __m256i dots[NR];
     __m256i bias = _mm256_setzero_si256();
     const __m256i one = _mm256_set1_epi16(1);
@@ -182,6 +314,9 @@ static inline __m256i dot8(const int8_t* x, const int8_t* b) {
 template<bool Mad>
 static inline void accumulate(const int8_t* x, const int8_t panel[][G], int count,
                               float sa, const float* sb, float* sums) {
+#if AVX_LEVEL == 3
+    if (has_vnni() && count % 4 == 0) return accumulate512(x, panel, count, sa, sb, sums);
+#endif
     int i = 0;
 #if AVX_LEVEL >= 2
     /* Reduce four dots together, then apply the scales once per dot. */
