@@ -1841,7 +1841,7 @@ static const SplitGeo kSplitG6 = { 6, 2, 16, "r4d_attn_prefill_h256_gqa6" };
  * merge, at geometry `g`. `seqs` are {q_len, ctx} each, ragged (cu_seqlens, q_len at the band's bound
  * 2048 as the engine issues it) when there are two or more. The row runs three times on the same
  * operands: unsplit (`splits` 1), at `force` segments, and at the law's own count, which must be
- * what the law hook says (and above one when `law_splits`). Both split runs are checked against the
+ * what the law hook says (and >1 for `law_splits` on 32+ WGPs). Both split runs are checked against the
  * oracle on sampled rows (every head of each sequence's rows 0, bq - 2, bq - 1, bq, middle and
  * last, bq = 384 / gqa the workgroup's query positions, so both sides of a query tile's edge) at
  * attn_numeric_case's tolerance, and against the unsplit run on every element; the largest
@@ -1969,10 +1969,14 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     if (used_max_h > 0 && used_max_h < law_ctx) law_ctx = used_max_h;
     const int want = law((int)(ragged ? std::min<int64_t>(2048, total_q) : qmax), (int)total_q,
                          (int)ns, (int)kv_heads, law_ctx);
+    /* `law_splits` marks the shapes the law splits on a 32-WGP card. On fewer WGPs the same
+     * launch fills more of the card, so the law may rightly keep it whole (gqa 6, 2 KV heads,
+     * 345 rows: 12 units, 5 splits at 32 WGPs, 1 at 16); there the launch is only held to the law. */
+    const bool must_split = law_splits && wgp_count >= 32;
     ok((tag + ": splits 1 / forced / law").c_str(),
-       s_un == 1 && s_fo == force && s_lw == want && (!law_splits || want > 1),
+       s_un == 1 && s_fo == force && s_lw == want && (!must_split || want > 1),
        fmt("launched %d / %d / %d, the law says %d%s", s_un, s_fo, s_lw, want,
-           law_splits ? " and must split" : ""));
+           must_split ? " and must split" : ""));
 
     std::vector<uint16_t> o[3];
     for (int k = 0; k < 3; ++k) {
