@@ -1582,6 +1582,11 @@ void Engine::rank_loop(int index) {
                         { std::lock_guard<std::mutex> lk(L.mu); L.posted = r.passes; }
                         L.cv.notify_all();
                     }
+                    if (r.stage > 0) {
+                        StageLink& L = *links_[(size_t)r.stage - 1];
+                        { std::lock_guard<std::mutex> lk(L.mu); L.consumed = r.passes; }
+                        L.cv.notify_all();
+                    }
                 }
                 barrier_->arrive_and_wait();
                 continue;
@@ -1593,16 +1598,10 @@ void Engine::rank_loop(int index) {
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
             int s = RAD_OK;
-            if (what != kIssueSampler) {
-                /* Under --pp the pass starts from the previous stage's rows and hands its own on;
-                 * the hand-off is posted whatever the pass did, so no stage waits forever. */
-                int hs = cfg_.pp > 1 ? stage_enter(r, b) : RAD_OK;
-                s = hs >= 0 ? r.ctx.run_step(b) : hs;
-                if (cfg_.pp > 1) {
-                    hs = stage_leave(r, b);
-                    if (s >= 0 && hs < 0) s = hs;
-                }
-            }
+            if (what != kIssueSampler)
+                /* Under --pp the pass starts from the previous stage's rows and hands its own on
+                 * (engine_stage.cpp). */
+                s = cfg_.pp > 1 ? stage_run(r, b) : r.ctx.run_step(b);
             /* Only the last stage makes logits, so only its ranks sample. */
             const bool samples = cfg_.pp <= 1 || r.stage + 1 == (int)stages_.size();
             if (s < 0) {

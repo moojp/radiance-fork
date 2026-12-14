@@ -354,9 +354,21 @@ private:
         RadEvent                in  = nullptr;
         bool                    peer = false;
         void*                   bounce = nullptr;
+        /* Micro-batches (--pp-microbatch): two carry buffers on the consumer's card (pinned host
+         * memory without peer access), the producer writing micro-batch m into xbuf[m % 2] and
+         * recording xout[m % 2], the consumer taking it into its own carry and recording
+         * xin[m % 2] before the producer may write that buffer again. */
+        void*                   xbuf[2] = {};
+        bool                    xhost = false;
+        RadEvent                xout[2] = {};
+        RadEvent                xin[2] = {};
         std::mutex              mu;
         std::condition_variable cv;
+        /* Passes, micro-batches counted one each: the producer's issued and the consumer's taken
+         * in. A stream can only wait for a record that exists, so each side waits on the host for
+         * the other's count before it names the other's event. */
         uint64_t                posted = 0;
+        uint64_t                consumed = 0;
     };
     std::vector<std::unique_ptr<StageLink>> links_;
     int  stage_of(int rank) const {
@@ -374,6 +386,12 @@ private:
     /* Around a rank's pass: take the previous stage's carry in, and hand this stage's on. */
     int  stage_enter(Rank& r, const RadBatch* b);
     int  stage_leave(Rank& r, const RadBatch* b);
+    /* A rank's share of a step under --pp: the whole step through its stage (stage_enter, the
+     * pass, stage_leave), or the step's micro-batches one after another. */
+    int  stage_run(Rank& r, const RadBatch* b);
+    /* The micro-batches a step splits into (1: it runs whole), the same answer on every rank. */
+    int  stage_split(const RadBatch* b) const;
+    int  stage_micro(Rank& r, const RadBatch* b, int n_mb);
     /* Per rank and KV group, that rank's stream view or null; the batch builder takes these, since it
      * cannot reach each rank's manager. */
     std::vector<std::vector<const RadKVStream*>> rank_stream_views_;

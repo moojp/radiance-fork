@@ -658,6 +658,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    of the layers at full width and a step passes through\n"
                 "                                    the cards in turn. Not with --tp > 1 or speculation",
                 &Config::pp, 1, INT32_MAX),
+        opt_int_z("--pp-microbatch", "N",
+                "under --pp, a one-sequence prefill step wider than N tokens\n"
+                "                                    passes through the stages N rows at a time, the stages\n"
+                "                                    working on different rows at once. Default 1024; 0 off",
+                &Config::pp_microbatch, 0, INT32_MAX, "off"),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"

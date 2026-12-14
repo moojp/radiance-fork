@@ -42,6 +42,17 @@ struct Engine::Rank {
     uint64_t  passes = 0;
     void*     carry = nullptr;
     int64_t   carry_row_bytes = 0;
+    /* Under --pp-microbatch: each micro-batch's batch and KV-group views, and the small arrays
+     * they name (cu_seqlens, q_lens, ctx_lens, out_ids, each group's seqused), staged in pinned
+     * host memory and uploaded to `mb_dev` on the rank's stream before the step's first pass.
+     * `mb_ev` follows the upload, so the staging is not rewritten before it has been read. */
+    std::vector<RadBatch>                      mb_batch;
+    std::vector<std::vector<RadKVGroupBatch>>  mb_kv;
+    std::vector<std::vector<int32_t>>          mb_used_h;
+    int32_t*  mb_dev = nullptr;
+    int32_t*  mb_host = nullptr;
+    RadEvent  mb_ev = nullptr;
+    bool      mb_ev_armed = false;
     Program   program;          /* declare runs once per rank: dimensions are already divided */
     /* Runtime LoRA: this rank's sites (core/lora/lora.h), the loader's map from an adapter's
      * modules to this rank's slot bytes. Empty with LoRA off. */

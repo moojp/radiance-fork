@@ -989,6 +989,11 @@ struct Config {
      * the stages in turn. A stage is a group of ranks (Engine::Stage), one rank each today, so
      * --pp and --tp > 1 are refused together. 1 (the default) is no pipeline. */
     int   pp = 1;
+    /* --pp-microbatch N: under --pp, a prefill step of one sequence wider than N tokens runs
+     * through the stages N rows at a time, so the stages work on different rows of the same step
+     * at once. A multiple of the model's step quantum; 0 runs every step whole through each stage
+     * in turn. */
+    int64_t pp_microbatch = 1024;
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
