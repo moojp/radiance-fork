@@ -20007,6 +20007,38 @@ TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
     }
 }
 
+/* --spec-ngram K drafts by prompt lookup alone and sets RadBuildCtx::draft_head_off: a container
+ * carrying a DFlash2 drafter then declares neither its taps nor the drafter, at any K. Before the
+ * gate, K = 4 asked declare_dflash2 for a query block of 5, which is no power of two, and the
+ * whole model failed to load ("declare: unsupported"). The same K with the head on is still that
+ * refusal, by name, and K = 3 with the head on still declares the drafter. */
+TEST(qwen4exp_spec_ngram_leaves_a_dflash2_drafter_out) {
+    MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, 4, 200000);
+        ctx.draft_head_off = 1;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        CHECK(!m.have_df);
+        CHECK_EQ(m.n_taps, 0);
+        CHECK_EQ(m.op_tap, (rad_op)0);
+    }
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, 4, 200000);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, 3, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        CHECK(qwen4exp_fp8::g_model[0].have_df);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 3);
+    }
+}
+
 /* ==================================================================== ideogram46 */
 
 namespace {

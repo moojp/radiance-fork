@@ -1204,10 +1204,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_hout   = decl_b(b, nm.f("hout"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
 
     /* The DFlash2 taps (Model::op_tap), only when the container carries the drafter and the
-     * deployment speculates. Declared here, ahead of every layer's ops, as qwen35_fp8 does:
-     * declaration order is the planner's liveness, and `dflash_src` must outlive the whole trunk
-     * step up to the drafter's context pass, which reads it. */
-    if (ctx->max_spec > 0) {
+     * deployment drafts with it: speculating, and not by prompt lookup alone (--spec-ngram sets
+     * RadBuildCtx::draft_head_off, and its window K + 1 is no power of two in general, which
+     * declare_dflash2 would refuse as a query block). The MTP head below is gated the same way.
+     * Declared here, ahead of every layer's ops, as qwen35_fp8 does: declaration order is the
+     * planner's liveness, and `dflash_src` must outlive the whole trunk step up to the drafter's
+     * context pass, which reads it. */
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash")) {
             m.n_taps = parse_layer_ids(
