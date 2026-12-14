@@ -233,10 +233,10 @@ string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
 target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
 
-# Restrict the experiment to dedicated gfx1103 builds.
-# No output-quality assessment yet; keep this optimization opt-in.
+# Opt-in for every RDNA3 build, gfx11-generic included: the row issues the same instructions on
+# each chip. Measured on gfx1103 and gfx1100 (#1208); keep it opt-in until its KL is accepted.
 option(R3D_EXPERIMENT_H128_WMMA "Try single-sequence H128 GQA8 WMMA prefill" OFF)
-if(R3D_EXPERIMENT_H128_WMMA AND R3D_GPU_TARGETS STREQUAL "gfx1103")
+if(R3D_EXPERIMENT_H128_WMMA)
   target_compile_definitions(libr3d PRIVATE R3D_EXPERIMENT_H128_WMMA)
 endif()
 
