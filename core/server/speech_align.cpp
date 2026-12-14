@@ -22,6 +22,7 @@
 
 #include "server.h"
 #include "server_priv.h"
+#include "trace_context.h"
 
 #include "mm/processor.h"
 #include "rad_align.h"
@@ -274,8 +275,10 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
                                               " a step (--max-num-batched-tokens)"), req.peer);
 
     if (auto no = admit(1, req.peer)) return *no;
-    RAD_INFO("align admitted words=%zu audio=%.2fs prompt=%zu tok", words.size(),
-             (double)samples.size() / rate, p.tokens.size());
+    const std::string trace = parse_traceparent(req.header("traceparent"));
+    const std::string trace_s = trace.empty() ? std::string() : " trace=" + trace;
+    RAD_INFO("align admitted words=%zu audio=%.2fs prompt=%zu tok%s", words.size(),
+             (double)samples.size() / rate, p.tokens.size(), trace_s.c_str());
     std::vector<Request> rqs(1);
     rqs[0].prompt = p.tokens;
     rqs[0].media = p.media;

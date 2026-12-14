@@ -22,6 +22,7 @@
  */
 #include "server.h"
 #include "server_priv.h"
+#include "trace_context.h"
 
 #include "mm/align.h"
 #include "mm/processor.h"
@@ -375,6 +376,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
     b.id = random_id("tr-");
     b.created = (int64_t)std::time(nullptr);
     b.peer = req.peer;
+    b.trace = parse_traceparent(req.header("traceparent"));
     b.n = 1;
     b.sp = SamplingParams{};
     b.sp.temp = 0.0f;

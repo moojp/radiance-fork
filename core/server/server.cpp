@@ -19,6 +19,7 @@
 #include "adapters/systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
+#include "trace_context.h"
 
 #include "util/json.h"
 
@@ -512,18 +513,24 @@ static std::string from_peer(const std::string& peer) {
     return peer.empty() ? std::string() : " from " + peer;
 }
 
+/* " trace=<32hex>" for the request log, or "" when the request carried no valid traceparent. */
+static std::string from_trace(const std::string& trace) {
+    return trace.empty() ? std::string() : " trace=" + trace;
+}
+
 HttpResponse Server::error_response(const ApiError& e, const std::string& peer, ApiShape shape) {
     metrics_.observe_http(e.status);
     /* Log every refusal with status, type, message and peer: 4xx at info (the client's doing),
      * 5xx as a warning (ours). The message can echo request text (a URL-decoded label, a field
      * name), so the log copy is control-byte-clean; the wire copy keeps the bytes. */
     const std::string msg = log_sanitize(e.message), typ = log_sanitize(e.type);
+    const std::string trace = from_trace(current_trace());
     if (e.status >= 500)
-        RAD_WARN("req refused%s -> %d %s: %s", from_peer(peer).c_str(), e.status, typ.c_str(),
-                 msg.c_str());
+        RAD_WARN("req refused%s%s -> %d %s: %s", from_peer(peer).c_str(), trace.c_str(), e.status,
+                 typ.c_str(), msg.c_str());
     else
-        RAD_INFO("req refused%s -> %d %s: %s", from_peer(peer).c_str(), e.status, typ.c_str(),
-                 msg.c_str());
+        RAD_INFO("req refused%s%s -> %d %s: %s", from_peer(peer).c_str(), trace.c_str(), e.status,
+                 typ.c_str(), msg.c_str());
     HttpResponse r = HttpResponse::json_body(
         e.status, shape == ApiShape::Anthropic ? anthropic_error_body(e) : e.dump());
     if (e.status == 429) r.set_header("Retry-After", std::to_string(opt_.retry_after_s));
@@ -540,15 +547,15 @@ void Server::log_admitted(const OaiRequest& r) const {
                        : r.endpoint == Endpoint::Classify ? "classify"
                                                           : "completion";
     if (r.endpoint == Endpoint::Chat)
-        RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
-                 log_sanitize(r.model).c_str(), r.n_messages, r.n_tools, (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 from_trace(r.trace).c_str(), log_sanitize(r.model).c_str(), r.n_messages, r.n_tools,
+                 (long long)n_prompt, r.n, (long long)r.max_tokens);
     else
-        RAD_INFO("req %s %s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
-                 log_sanitize(r.model).c_str(), r.prompts.size(), (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 from_trace(r.trace).c_str(), log_sanitize(r.model).c_str(), r.prompts.size(),
+                 (long long)n_prompt, r.n, (long long)r.max_tokens);
     if (!r.last_user.empty())
         RAD_DEBUG("req %s last user: %s", r.id.c_str(), log_sanitize(r.last_user).c_str());
 }
@@ -1279,10 +1286,10 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     char rate_s[32] = "";
     if (rate > 0) std::snprintf(rate_s, sizeof rate_s, " %.1f tok/s", rate);
     RAD_LOG_AT(quiet ? Log::Debug : Log::Info,
-               "req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
-               r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
-               (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
-               reason, ttft_s, rate_s, e2e);
+               "req %s done%s%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
+               r.id.c_str(), from_peer(r.peer).c_str(), from_trace(r.trace).c_str(),
+               finish_reason_oai(overall), (long long)n_prompt,
+               (long long)(t.valid ? t.cache_n : 0), (long long)n_gen, reason, ttft_s, rate_s, e2e);
 }
 
 /* ------------------------------------------------------------------ non-streaming */
@@ -1908,6 +1915,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
 
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
     r.peer = req.peer;
+    r.trace = parse_traceparent(req.header("traceparent"));
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);
@@ -2161,6 +2169,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (parsed < 0)
         return error_response(err, req.peer);
     r.peer = req.peer;
+    r.trace = parse_traceparent(req.header("traceparent"));
 
     const int64_t dim = deps_.embed->dim();
     if (r.dimensions > dim)
@@ -2445,8 +2454,10 @@ std::optional<HttpResponse> Server::score_prompts(
     std::vector<std::vector<float>>* logits) {
     const int n = (int)prompts.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone%s admitted%s questions=%d prompt=%lld tok", label, from_peer(req.peer).c_str(),
-             n, (long long)input_tokens);
+    RAD_INFO("systemone%s admitted%s%s questions=%d prompt=%lld tok", label,
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(), n,
+             (long long)input_tokens);
 
     std::vector<Request> rqs;
     std::vector<std::shared_ptr<TokenScores>> scores;
@@ -2628,8 +2639,10 @@ HttpResponse Server::handle_clef(const HttpRequest& req) {
                                            "this one needs"), req.peer);
     const int64_t n_opt = clef_option_count(r);
     if (auto no = admit(1, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (clef) admitted%s questions=%zu options=%lld prompt=%zu tok",
-             from_peer(req.peer).c_str(), r.questions.size(), (long long)n_opt, r.tokens.size());
+    RAD_INFO("systemone (clef) admitted%s%s questions=%zu options=%lld prompt=%zu tok",
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(),
+             r.questions.size(), (long long)n_opt, r.tokens.size());
 
     auto ts = std::make_shared<TokenScores>();
     ts->tokens = clef_score_ids(n_opt);
@@ -2683,8 +2696,10 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
                                           std::to_string(deps_.embed->max_input()) +
                                           " a step (--max-num-batched-tokens)"), req.peer);
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (laya) admitted%s questions=%d state=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.state_tokens);
+    RAD_INFO("systemone (laya) admitted%s%s questions=%d state=%lld tok",
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(), n,
+             (long long)r.state_tokens);
 
     std::vector<Request> rqs((size_t)n);
     std::vector<std::string> names((size_t)n);
@@ -2733,8 +2748,10 @@ HttpResponse Server::handle_readout(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.questions.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    RAD_INFO("systemone (readout) admitted%s%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(), n,
+             (long long)r.input_tokens);
     /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
      * over the ids' little-endian int32 bytes. */
     if (log_level() >= Log::Debug)
@@ -2792,8 +2809,10 @@ HttpResponse Server::handle_decider(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.questions.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (decider) admitted%s questions=%d expanded=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.expanded_tokens);
+    RAD_INFO("systemone (decider) admitted%s%s questions=%d expanded=%lld tok",
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(), n,
+             (long long)r.expanded_tokens);
     if (log_level() >= Log::Debug)
         for (const DeciderQuestion& q : r.questions) {
             const uint64_t h = fnv1a64(q.ids.data(), q.ids.size() * sizeof(int32_t));
@@ -2849,8 +2868,10 @@ HttpResponse Server::handle_d1set(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.sequences.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (d1set) admitted%s questions=%zu sequences=%d prompt=%lld tok",
-             from_peer(req.peer).c_str(), r.questions.size(), n, (long long)r.input_tokens);
+    RAD_INFO("systemone (d1set) admitted%s%s questions=%zu sequences=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(),
+             from_trace(parse_traceparent(req.header("traceparent"))).c_str(), r.questions.size(),
+             n, (long long)r.input_tokens);
     if (log_level() >= Log::Debug)
         for (int i = 0; i < n; ++i) {
             const auto& ids = r.sequences[(size_t)i].ids;

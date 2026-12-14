@@ -40,6 +40,7 @@
 #include "ws_pump.h"
 #include "server_priv.h"
 #include "oai.h"
+#include "trace_context.h"
 
 #include "mm/processor.h"
 #include "mm/resample.h"
@@ -133,6 +134,7 @@ struct RtTurn {
 struct Server::RealtimeSession {
     std::string id;
     std::string peer;
+    std::string trace;
 
     /* The connection's thread to the session's: messages, and whether the peer is gone. */
     std::mutex m;
@@ -243,6 +245,7 @@ void Server::handle_realtime(const HttpRequest& req, WsConn& ws) {
     RealtimeSession s;
     s.id = random_id("sess_");
     s.peer = req.peer;
+    s.trace = parse_traceparent(req.header("traceparent"));
     s.model = opt_.model_id;
     s.model_rate = deps_.mm->audio_rate();
     ws_pump_session(s, ws, [this] { release(1); },
@@ -777,6 +780,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         r.id = random_id("rt-");
         r.created = (int64_t)std::time(nullptr);
         r.peer = s.peer;
+        r.trace = s.trace;
         r.n = 1;
         r.sp = SamplingParams{};
         r.sp.temp = 0.0f;

@@ -2,6 +2,7 @@
 #include "transport_scope.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
+#include "trace_context.h"
 
 /* httplib pulls in <thread>, <sys/socket.h> and much else; only this unit includes it. */
 #include "cpp-httplib/httplib.h"
@@ -354,6 +355,7 @@ bool Router::guarded(const std::string& method, const std::string& path) const {
 }
 
 HttpResponse Router::dispatch(HttpRequest req) const {
+    TraceScope trace_scope(parse_traceparent(req.header("traceparent")));
     bool path_matched = false;
     std::map<std::string, std::string> caps;
     if (const Route* r = match(req.method, split_path(req.path), &caps, &path_matched)) {

@@ -157,6 +157,7 @@ struct OaiRequest {
     int         n_tools = 0;
     std::string last_user;
     std::string peer;             /* the handler sets it from the transport; "" in-process */
+    std::string trace;            /* the request's W3C trace id, "" when absent or invalid */
     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
     bool parse_tools = false;
     /* The reply parser this request's render produced. Per request, not per server: it binds the
