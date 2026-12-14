@@ -255,6 +255,8 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         d.head_dim  = c.head_dim / (2 * c.ratio);
         *bk = rad_decl_kv_group(b, nm.f("kv_qsa_bkey"), &d);
         if (!*bk) return RAD_E_INVAL;
+        /* Every rank holds the one block-key head whole (the indexer is not head-split). */
+        RAD_ARCH_TRY(rad_kv_group_head_span(b, *bk, 0, 1));
         /* qsa_score reads every complete block of the history each step, so this group stays resident
          * and holds every sequence's context while a sibling streams (kvstream/carve.h). */
         RAD_ARCH_TRY(rad_kv_group_dense_read(b, *bk));

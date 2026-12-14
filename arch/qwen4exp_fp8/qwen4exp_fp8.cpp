@@ -1069,6 +1069,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             td.state_dim[1] = m.qsacfg.head_dim;
             m.qsacfg.kv_tail = rad_decl_kv_group(b, nm.f("kv_qsa_tail"), &td);
             if (!m.qsacfg.kv_tail) return RAD_E_INVAL;
+            /* Whole on every rank, as the block keys are. */
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.qsacfg.kv_tail, 0, 1));
         }
     }
 

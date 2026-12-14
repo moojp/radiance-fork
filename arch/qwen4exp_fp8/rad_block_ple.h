@@ -180,7 +180,13 @@ inline int PleLayer::declare_groups(RadBuilder* b, Names& nm, const Geom& geom,
     cd.n_head_kv = 1;
     cd.head_dim = cfg.hc * geom.n_embd;   /* [n_states, hc*n_embd, hist + n_spec] */
     kv_conv = rad_decl_kv_group(b, nm.f("kv_ple_conv"), &cd);
-    return kv_tok && kv_conv ? RAD_OK : RAD_E_INVAL;
+    if (!kv_tok || !kv_conv) return RAD_E_INVAL;
+    /* Both windows are whole on every rank (token ids, and hc * n_embd of the replicated residual
+     * stream): say so, so a parcel copies them to each rank instead of laying the ranks' copies
+     * end to end as if they were shards. */
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_tok, 0, 1));
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_conv, 0, 1));
+    return RAD_OK;
 }
 
 inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& cfg,

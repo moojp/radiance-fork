@@ -2231,6 +2231,33 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
         CHECK(key != 0);
         used[0] = 3072;
         CHECK(qwen4exp_fp8::pass_key(&ctx, &batch, used) != key);
+
+        /* Every rank says which KV heads it holds, so a parcel slices between layouts: the two
+         * attention heads split at TP2 and are replicated over rank pairs at TP4; the indexer's
+         * block keys and tail and the n-gram windows are whole on every rank. */
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuildCtx rb = build_ctx(rank, world);
+            rb.max_tok = 64; rb.max_seqs = 2; rb.max_spec = 3; rb.max_ctx = 65536;
+            RadBuilder gr;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&gr, &meta, &rb), RAD_OK);
+            int seen = 0;
+            for (const auto& k : gr.kv_groups) {
+                if (k.name.find("kv_attn") != std::string::npos) {
+                    const int64_t want = world == 1 ? 0 : world == 2 ? rank : rank / 2;
+                    CHECK_EQ(k.head_off, want);
+                    CHECK_EQ(k.n_head_all, (int64_t)2);
+                    CHECK_EQ(k.d.n_head_kv, (int64_t)(world == 1 ? 2 : 1));
+                    ++seen;
+                } else if (k.name.find("kv_qsa_bkey") != std::string::npos ||
+                           k.name.find("kv_qsa_tail") != std::string::npos ||
+                           k.name.find("kv_ple_") != std::string::npos) {
+                    CHECK_EQ(k.head_off, (int64_t)0);
+                    CHECK_EQ(k.n_head_all, k.d.n_head_kv);
+                    ++seen;
+                }
+            }
+            CHECK_EQ(seen, 5);
+        }
     }
 }
 

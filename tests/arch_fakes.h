@@ -78,7 +78,8 @@ struct RecMap {
     std::vector<int64_t>     src_rows;    /* RadNameMap::src_rows, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
-                  bool dense = false; size_t decl_op = 0; };
+                  bool dense = false; size_t decl_op = 0;
+                  int64_t head_off = -1, n_head_all = 0; };   /* rad_kv_group_head_span */
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -546,9 +547,12 @@ extern "C" int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off,
                                       int64_t n_head_all) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
-    const RecKV& k = b->kv_groups[g - 1];
-    return (head_off >= 0 && n_head_all > 0 && head_off + k.d.n_head_kv <= n_head_all)
-               ? RAD_OK : RAD_E_INVAL;
+    RecKV& k = b->kv_groups[g - 1];
+    if (head_off < 0 || n_head_all <= 0 || head_off + k.d.n_head_kv > n_head_all)
+        return RAD_E_INVAL;
+    k.head_off = head_off;
+    k.n_head_all = n_head_all;
+    return RAD_OK;
 }
 
 extern "C" int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {

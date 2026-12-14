@@ -714,7 +714,19 @@ int Engine::configure_kv() {
                                     p0.ck_dtype ? p0.ck_dtype : ki0.decl.dtype, 1);
                                 const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
                                 std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
-                                bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
+                                /* A window every rank declares whole (head span [0, all)) is
+                                 * replicated, with no conv weight to read that from. */
+                                bool whole = true;
+                                for (size_t r = 0; r < ranks_.size(); ++r) {
+                                    const KVGroupPlan* pr = ranks_[r]->kv.plan((int32_t)g);
+                                    if (!pr || pr->head_off != 0 || pr->n_head_all <= 0 ||
+                                        g >= ranks_[r]->program.kv_groups.size() ||
+                                        ranks_[r]->program.kv_groups[g].decl.n_head_kv !=
+                                            pr->n_head_all)
+                                        whole = false;
+                                }
+                                if (whole) sg.replicated = true;
+                                bool all_parts_ok = !whole && (layer0 >= 0 && sg.conv_width > 0);
                                 for (size_t r = 0; r < ranks_.size() && all_parts_ok; ++r) {
                                     if (g >= ranks_[r]->program.kv_groups.size()) {
                                         all_parts_ok = false;
