@@ -438,6 +438,7 @@ private:
         std::atomic<int>                   op{ kIdle };
         std::atomic<bool>                  waiting{ false };   /* in make_room_waiting */
         std::atomic<bool>                  waiting_host{ false };   /* in load_host_room's wait */
+        std::atomic<bool>                  waiting_pools{ false };  /* in load_op's host wait */
         /* When this model began waiting for room (VRAM or host), 0 while it is not waiting. */
         std::atomic<uint64_t>              wait_since_ns{ 0 };
         /* Loaded by the warm-up and named by no request since (§8.6): its load takes room only
@@ -591,7 +592,7 @@ private:
     bool   host_wait_ahead(const Model& m);
     std::string never_fits(const Model& m, int64_t need);
     /* Something waits for `m`: a request queued or in flight, an admin load still connected, or
-     * its pin. Takes mu_. */
+     * its pin. Without it a load takes no room from a model at work. Takes mu_. */
     bool   demanded(const Model& m);
     /* On the loop thread: asks the load or restore of `name` in flight to stop (Model::cancel)
      * and, when nothing demands it, drops its load not started yet. With `unwanted`, nothing at
@@ -602,6 +603,10 @@ private:
     bool   stop_here(Model& m);
     /* The load or restore asked to stop has stopped or ended; see its definition. */
     void   finish_cancel(Model& m);
+    /* A load nothing waits for (demanded), not warm: one that finds no room gives up (give_up)
+     * rather than fail. Decided once at each such point. */
+    bool   unwanted_load(const Model& m);
+    void   give_up(Model& m, const std::string& why);
     void   stay_cold(Model& m);
     int64_t host_held();
     int64_t host_room();
@@ -927,6 +932,8 @@ int64_t Fleet::free_room(const std::vector<int>& cards) {
 std::vector<Resident> Fleet::residents(const Model* except) {
     std::vector<Resident> v;
     const uint64_t now = rad_mono_ns();
+    /* A load nothing waits for takes no room from a model at work. */
+    const bool wanted = !except || demanded(*except);
     /* The Front's activity is read without mu_ held: the Front calls demand() under its own lock,
      * so taking the two the other way round could deadlock. */
     std::vector<server::Front::Activity> act(models_.size());
@@ -956,7 +963,7 @@ std::vector<Resident> Fleet::residents(const Model* except) {
         r.priority = m.entry.priority;
         r.pin = m.entry.pin;
         r.busy = a.leases > 0 || a.waiting > 0;
-        r.keep = swap_held(m, a, except, now);
+        r.keep = swap_held(m, a, except, now) || (r.busy && !wanted);
         r.idle_s = a.last_used_ns && now > a.last_used_ns ? (double)(now - a.last_used_ns) * 1e-9 : 0;
         r.restore_s = m.parked ? std::max(m.restore_s, 0.1) : (m.load_s > 0 ? m.load_s : 5.0);
         v.push_back(r);
@@ -1411,14 +1418,19 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
         return RAD_E_NOMEM;
     }
     std::vector<size_t> forced = exclusive_victims(m);
-    /* A warm load (§8.6) displaces only other warm models: a model a request has used stays. */
+    /* A warm load (§8.6) displaces only other warm models: a model a request has used stays. A
+     * load nothing waits for displaces no model with requests queued or in flight. */
     const bool warm = m.warm.load();
-    if (warm)
-        for (size_t v : forced)
-            if (!models_[v]->warm.load()) {
-                *why = models_[v]->entry.name + " is in use and shares an exclusive group with it";
-                return RAD_E_NOMEM;
-            }
+    const bool wanted = demanded(m);
+    auto at_work = [&](const Model& o) {
+        const server::Front::Activity a = front_.activity(o.entry.name);
+        return a.leases > 0 || a.waiting > 0;
+    };
+    for (size_t v : forced)
+        if ((warm && !models_[v]->warm.load()) || (!wanted && at_work(*models_[v]))) {
+            *why = models_[v]->entry.name + " is in use and shares an exclusive group with it";
+            return RAD_E_NOMEM;
+        }
     bool emptying = false;
     for (int attempt = 0; attempt < 6; ++attempt) {
         std::map<int, int64_t> sh = shortfall();
@@ -1536,6 +1548,10 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
     if (warm)
         parked.erase(std::remove_if(parked.begin(), parked.end(),
                                     [](Model* o) { return !o->warm.load(); }),
+                     parked.end());
+    if (!wanted)
+        parked.erase(std::remove_if(parked.begin(), parked.end(),
+                                    [&](Model* o) { return at_work(*o); }),
                      parked.end());
     std::sort(parked.begin(), parked.end(), [](Model* a, Model* b) { return a->parked_ns < b->parked_ns; });
     /* Only if what they still hold closes the gap: unloading them for less loses their copies
@@ -2052,13 +2068,23 @@ bool Fleet::alone_on_host(const Model& m) {
     return true;
 }
 
-/* Another load, begun before this one, waits for host memory: neither can take room from the
- * other while both are in flight, so the later one gives way. */
+/* Another load, begun before this one, waits for host memory in its start: neither can take
+ * room from the other while both are in flight, so the later one gives way. A load nothing
+ * waits for (demanded) gives way to one something waits for in either host wait, whichever began
+ * first, and never the other way round: it would take the room that one freed. */
 bool Fleet::host_wait_ahead(const Model& m) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     const uint64_t mine = m.wait_since_ns.load();
+    const bool wanted = demanded(m);
     for (auto& o : models_) {
-        if (o.get() == &m || !o->waiting_host.load()) continue;
+        if (o.get() == &m) continue;
+        const bool in_start = o->waiting_host.load();
+        if (!in_start && !o->waiting_pools.load()) continue;
+        if (const bool theirs = demanded(*o); theirs != wanted) {
+            if (theirs) return true;
+            continue;
+        }
+        if (!in_start) continue;
         const uint64_t since = o->wait_since_ns.load();
         if (mine == 0 || since < mine || (since == mine && std::less<const Model*>()(o.get(), &m)))
             return true;
@@ -2198,8 +2224,16 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
     std::sort(parked.begin(), parked.end(), [](Model* a, Model* b) { return a->parked_ns < b->parked_ns; });
     const auto together = keep ? group_partners(keep->entry.name, Group::Kind::Together)
                                : std::vector<std::string>{};
+    /* A load nothing waits for takes no host memory from a model with requests queued or in
+     * flight, as for VRAM (residents). */
+    const bool wanted = !keep || demanded(*keep);
+    if (!wanted) take_busy = false;
     auto may_unload = [&](const Model* m) {
         if (m->pinned.load(std::memory_order_acquire)) return false;
+        if (!wanted) {
+            const server::Front::Activity a = front_.activity(m->entry.name);
+            if (a.leases > 0 || a.waiting > 0) return false;
+        }
         if (keep && m->entry.priority > keep->entry.priority) return false;
         if (std::find(together.begin(), together.end(), m->entry.name) != together.end())
             return false;
@@ -2547,6 +2581,17 @@ void Fleet::stay_cold(Model& m) {
     front_.abandon(m.entry.name);
 }
 
+bool Fleet::unwanted_load(const Model& m) {
+    return !m.warm.load() && !demanded(m);
+}
+
+/* Not a failure, as for a warm load (fail): it took no room from the models at work, and the next
+ * request asks for it again. */
+void Fleet::give_up(Model& m, const std::string& why) {
+    RAD_INFO("model %s: stays cold: nothing waits for it and %s", m.entry.name.c_str(), why.c_str());
+    stay_cold(m);
+}
+
 /* Called as the op ends with Model::cancel raised, at a safe point or after the op came through
  * all of them. An unload's cancel unloads what was built, draining what it served meanwhile; a
  * device fence that refuses keeps it serving. An admin client's that left keeps a model that came
@@ -2714,6 +2759,16 @@ void Fleet::restore_op(Model& m) {
         room.lock();
         rrc = make_room(m, need, &why);
         if (rrc >= 0 || g_stop.load()) break;
+        /* Nothing waits for it: it stays parked, as give_up leaves a load cold, rather than wait,
+         * or unload and load fresh. */
+        if (!demanded(m)) {
+            room.unlock();
+            RAD_INFO("model %s: stays parked: nothing waits for it and %s", m.entry.name.c_str(),
+                     why.c_str());
+            front_.abandon(m.entry.name);
+            front_.set_parked(m.entry.name, true);
+            return;
+        }
         const double waited = secs_since(t0);
         if ((elsewhere && waited > 20.0) || waited * 1000.0 > (double)fc_.load_timeout_ms) break;
         /* Two returning models can each hold what is left of them where the other needs room,
@@ -2893,32 +2948,47 @@ void Fleet::load_op(Model& m) {
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
-            for (int64_t i = 0; i < host_tries && !stop_here(m); ++i) {
-                /* A load in flight counts twice, so beside one parked models go only once that
-                 * has had time to pass. With none in flight the figure is exact and they go at
-                 * once: a load does not wait ten seconds for memory an idle model pins. */
-                const bool exact = !loading_beside(m);
-                (void)make_host_room(pools, &m, !warm, !warm && (exact || i >= 50),
-                                     !warm && (i >= 150 || (exact && i >= 10)));
-                free_host = host_available() - host_reserve_.load() - kHostFloor;
-                if ((free_host >= pools && !host_wait_ahead(m)) || g_stop.load() || warm) break;
-                /* Every other model is unloaded: the host has no more to give. */
-                if (exact && i >= 10 && alone_on_host(m)) break;
-                room.unlock();
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                room.lock();
-            }
-            if (stop_here(m)) {
-                room.unlock();
-                return;
-            }
-            if (free_host < pools) {
+            /* A load nothing waited for that something asks for by the end of its wait waits once
+             * more, as one something waits for. */
+            for (bool unwanted = unwanted_load(m);;) {
+                const Raised waiting_pools(m.waiting_pools);
+                for (int64_t i = 0; i < host_tries && !stop_here(m); ++i) {
+                    /* A load in flight counts twice, so beside one parked models go only once that
+                     * has had time to pass. With none in flight the figure is exact and they go at
+                     * once: a load does not wait ten seconds for memory an idle model pins. */
+                    const bool exact = !loading_beside(m);
+                    (void)make_host_room(pools, &m, !warm, !warm && (exact || i >= 50),
+                                         !warm && (i >= 150 || (exact && i >= 10)));
+                    free_host = host_available() - host_reserve_.load() - kHostFloor;
+                    if ((free_host >= pools && !host_wait_ahead(m)) || g_stop.load() || warm) break;
+                    /* Every other model is unloaded: the host has no more to give. */
+                    if (exact && i >= 10 && alone_on_host(m)) break;
+                    room.unlock();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    room.lock();
+                }
+                if (stop_here(m)) {
+                    room.unlock();
+                    return;
+                }
+                const bool quiet = unwanted && unwanted_load(m);
+                /* Out of time still behind a load something waits for: that one has the room. */
+                if (quiet && host_wait_ahead(m)) {
+                    room.unlock();
+                    give_up(m, "a load something waits for wants the host memory first");
+                    return;
+                }
+                if (free_host >= pools) break;
                 const std::string w = "it pins " + humanb(pools) + " of host memory and only " +
                                       humanb(std::max<int64_t>(free_host, 0)) +
                                       " can be made free above the host's floor";
-                room.unlock();
-                fail(m, w);
-                return;
+                if (quiet || !unwanted) {
+                    room.unlock();
+                    if (quiet) give_up(m, w);
+                    else fail(m, w);
+                    return;
+                }
+                unwanted = false;
             }
             m.pools_held.store(pools);
             host_reserve_.fetch_add(pools);
@@ -2953,6 +3023,11 @@ void Fleet::load_op(Model& m) {
             if (grc < 0 && m.warm.load()) {
                 room.unlock();
                 fail(m, w);
+                return;
+            }
+            if (grc < 0 && unwanted_load(m)) {
+                room.unlock();
+                give_up(m, w);
                 return;
             }
             /* No room found: reserved all the same, since it starts anyway. */
@@ -2991,11 +3066,13 @@ void Fleet::load_op(Model& m) {
         /* Out of memory while other loads were starting beside it: the room it was granted was
          * someone's in flight, so it starts again rather than fail what is queued for it. */
         const bool beside = st == RAD_E_NOMEM && loads_in_flight_.load() > 1;
-        /* Stopped (cancel): it neither starts again nor fails. Decided here, once. */
+        /* Stopped (cancel), or short of room with nothing waiting for it: it stays cold
+         * (give_up), neither starts again nor fails. Decided here, once. */
         const bool stop = stop_here(m);
+        const bool quiet = !stop && st == RAD_E_NOMEM && unwanted_load(m);
         const bool retry = (m.room_retry.exchange(false) || beside) && m.room_retries < 20 &&
-                           !m.warm.load() && m.no_room.empty() && !stop;
-        if (!retry && !m.warm.load() && !stop) e->print_startup_report(s);
+                           !m.warm.load() && m.no_room.empty() && !stop && !quiet;
+        if (!retry && !m.warm.load() && !stop && !quiet) e->print_startup_report(s);
         drop_reservation();
         std::map<int, int64_t> held;
         for (int c : chosen) held[c] = dev_owner_bytes(e->owner(), c);
@@ -3026,6 +3103,10 @@ void Fleet::load_op(Model& m) {
                      "they are in", name.c_str());
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             m.load_again = true;
+            return;
+        }
+        if (quiet) {
+            give_up(m, "its start found no room");
             return;
         }
         fail(m, m.no_room.empty() ? std::string("startup failed with ") + rad_strerror(st) + " (see the log)"

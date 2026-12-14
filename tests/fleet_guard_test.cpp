@@ -226,6 +226,27 @@ struct FleetLoadCancelTestAccess {
         m->cancel.store(Fleet::kCancelNone);
         m->op.store(Fleet::kIdle);
     }
+
+    /* A load nothing waits for that finds no room stays cold, not failed; one something waits
+     * for fails as before. */
+    static void unwanted_load_without_room_stays_cold() {
+        FleetConfig config;
+        auto fleet = one_model(&config);
+        Fleet::Model* m = fleet->find("q");
+        REQUIRE(m != nullptr);
+        fleet->front_.loading("q");
+        fleet->admin_waits_["q"] = 1;
+        CHECK(!fleet->unwanted_load(*m));
+        fleet->admin_waits_.clear();
+        m->warm.store(true);
+        CHECK(!fleet->unwanted_load(*m));   /* fail() covers a warm load */
+        m->warm.store(false);
+        CHECK(fleet->unwanted_load(*m));
+        fleet->give_up(*m, "no room");
+        CHECK_EQ(m->failures, 0);
+        CHECK(m->error.empty());
+        CHECK(fleet->front_.activity("q").state == server::Front::State::Cold);
+    }
 };
 
 struct FleetLoadRetryTestAccess {
@@ -358,6 +379,26 @@ struct FleetWaitOrderTestAccess {
         b->wait_since_ns.store(2);
         CHECK(fleet.host_wait_ahead(*b));
         CHECK(!fleet.host_wait_ahead(*a));
+        /* One something waits for does not give way to one nothing does, and one nothing waits
+         * for gives way to it even when it began first. */
+        fleet.admin_waits_["b"] = 1;
+        CHECK(!fleet.host_wait_ahead(*b));
+        b->waiting_host.store(true);
+        CHECK(fleet.host_wait_ahead(*a));
+        b->waiting_host.store(false);
+        /* In load_op's host wait, before its start, a load counts only against one with another
+         * demand: two something waits for do not make each other wait there. */
+        b->waiting_pools.store(true);
+        CHECK(fleet.host_wait_ahead(*a));
+        fleet.admin_waits_["a"] = 1;
+        a->waiting_host.store(false);
+        a->waiting_pools.store(true);
+        CHECK(!fleet.host_wait_ahead(*b));
+        CHECK(!fleet.host_wait_ahead(*a));
+        a->waiting_pools.store(false);
+        b->waiting_pools.store(false);
+        a->waiting_host.store(true);
+        fleet.admin_waits_.clear();
         /* Short now, since a counts on all of it, but there once a is in and may be unloaded. */
         if (host_available() < kHostFloor + ((int64_t)1 << 30)) {
             radtest::skip("needs a host with more than its floor free");
@@ -461,6 +502,9 @@ struct FleetSwapHoldTestAccess {
         f->secondary = f->fleet->find("secondary");
         REQUIRE(f->primary != nullptr);
         REQUIRE(f->secondary != nullptr);
+        /* An admin load waits for the secondary: without that demand its load keeps every busy
+         * model (no_demand_load_keeps_busy_models). */
+        f->fleet->admin_waits_["secondary"] = 1;
         f->primary->engine = std::make_shared<Engine>(f->primary->entry.cfg);
         f->primary->resident = true;
         f->primary->cards = { 0 };
@@ -541,6 +585,27 @@ struct FleetSwapHoldTestAccess {
         CHECK(f.fleet->swap_held(*f.primary, queued, f.secondary, now));
         f.secondary->wait_since_ns.store(now - 5000000000ull, std::memory_order_relaxed);
         CHECK(!f.fleet->swap_held(*f.primary, queued, f.secondary, now));
+    }
+
+    /* A load nothing waits for takes no room from a model with requests in flight, swap-hold
+     * or not. */
+    static void no_demand_load_keeps_busy_models() {
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->admin_waits_.clear();
+        auto lease = f.fleet->front_.hold_active_job(f.srv.get());
+        REQUIRE(bool(lease));
+        CHECK(!f.fleet->demanded(*f.secondary));
+        std::vector<Resident> res = f.fleet->residents(f.secondary);
+        REQUIRE_EQ(res.size(), 1u);
+        CHECK(res[0].busy);
+        CHECK(res[0].keep);
+        CHECK(!f.fleet->make_host_room((int64_t)1 << 50, f.secondary, true, true, true));
+        CHECK(f.primary->resident);
+        lease.reset();
+        res = f.fleet->residents(f.secondary);
+        REQUIRE_EQ(res.size(), 1u);
+        CHECK(!res[0].keep);
     }
 
     /* As its op ends, a cancel from a client that left keeps a model that came in; an unload's
@@ -851,6 +916,9 @@ TEST(unwanted_cancel_spares_demanded_load) {
 TEST(late_cancel_is_seen_as_the_op_ends) {
     rad::fleet::FleetLoadCancelTestAccess::late_cancel_is_seen_as_the_op_ends();
 }
+TEST(unwanted_load_without_room_stays_cold) {
+    rad::fleet::FleetLoadCancelTestAccess::unwanted_load_without_room_stays_cold();
+}
 TEST(load_that_starts_again_is_asked_for_once_idle) {
     rad::fleet::FleetLoadRetryTestAccess::asks_again_once_idle();
 }
@@ -872,6 +940,7 @@ TEST(never_fitting_load_fails_at_once) {
 TEST(swap_hold_off_by_default) { rad::fleet::FleetSwapHoldTestAccess::off_by_default(); }
 TEST(swap_hold_keeps_busy_model_until_idle_or_limit) { rad::fleet::FleetSwapHoldTestAccess::holds_busy_until_idle_or_limit(); }
 TEST(finished_cancel_keeps_or_unloads) { rad::fleet::FleetSwapHoldTestAccess::finished_cancel_keeps_or_unloads(); }
+TEST(no_demand_load_keeps_busy_models) { rad::fleet::FleetSwapHoldTestAccess::no_demand_load_keeps_busy_models(); }
 TEST(swap_hold_holds_queued_waiters_without_lease) { rad::fleet::FleetSwapHoldTestAccess::holds_queued_waiters_without_lease(); }
 TEST(swap_hold_skips_pinned_and_parked) { rad::fleet::FleetSwapHoldTestAccess::skips_pinned_and_parked(); }
 TEST(swap_hold_make_host_room_honors_hold_then_unloads) { rad::fleet::FleetSwapHoldTestAccess::make_host_room_honors_swap_hold(); }
