@@ -724,9 +724,14 @@ int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
         cd.shape[1] != E || sc.rank != 2 || sc.shape[0] < V || sc.shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
+    /* E4M3 codes (DeepSeek-V4.1's Engram as released, an E8M0 scale per 32 of a row) are values,
+     * not indices: v = the code's E4M3 value, exact in f32, times the scale (a power of two), so a
+     * row decodes bit for bit as the release's dequantisation. No table. */
+    const bool fp8 = cdt == RAD_F8E4M3;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+                   : (cdt == RAD_U8 || cdt == RAD_I8 || fp8) ? 8 : 0;
     if (!bits) return RAD_E_DTYPE;
+    if (fp8 && tab) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
     if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(&tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
@@ -754,7 +759,7 @@ int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = tab ? ld_dt(tb.dtype, tb.data, code) : (float)code;
+            const float v = fp8 ? ld_dt(RAD_F8E4M3, row, i) : (tab ? ld_dt(tb.dtype, tb.data, code) : (float)code);
             stt(&x, xb + i * xs, v * ldt(&sc, sb + (i / G) * ss) * mult);
         }
     }
