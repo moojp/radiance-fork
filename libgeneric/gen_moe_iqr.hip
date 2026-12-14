@@ -542,25 +542,27 @@ __global__ __launch_bounds__(kGroups * 32, 2) void moe_iqr_grouped_kernel(MoeP P
     }
 }
 
-/* Opt-in (RADIANCE_MOE_IQR_TILED=1): the prefill-shaped call as a register-tiled GEMM, the shape
- * of libv20's dense iqr_tiled_kernel. A workgroup takes kGBlock sorted rows and kTiledCols
- * output columns (eight 16-row weight tiles). For each run of its rows that share an expert, and
- * each 128-K block, group g decodes tile g into LDS as packed int8 while the run's activation
- * bytes are staged beside it; then thread (tr, tc) forms the exact int32 dot of the whole block
- * for rows tr and tr + 16 against columns tc + 16 j, 32 dot4s an output, and folds it once:
- * acc + (float)sub * (a_scale * fold). That is libv20's chain, not moe_iqr_kernel's: there each
- * lane scales its own four-column dot and the 32 lanes are summed in f32 at the end, so the
- * outputs differ in the last bits (the block sum here is exact). Off by default; unset, the
- * grouped kernel above serves these calls exactly as before.
- * shortcut: an environment gate, a measurement aid; make it the default or remove it once
- * timed on Vega 20. */
+/* The default for prefill-shaped calls (RADIANCE_MOE_IQR_EXACT=1 restores the grouped kernel):
+ * the call as a register-tiled GEMM, the shape of libv20's dense iqr_tiled_kernel. A workgroup
+ * takes kGBlock sorted rows and kTiledCols output columns (eight 16-row weight tiles). For each
+ * run of its rows that share an expert, and each 128-K block, group g decodes tile g into LDS as
+ * packed int8 while the run's activation bytes are staged beside it; then thread (tr, tc) forms
+ * the exact int32 dot of the whole block for rows tr and tr + 16 against columns tc + 16 j, 32
+ * dot4s an output, and folds it once: acc + (float)sub * (a_scale * fold). That is libv20's
+ * chain, not moe_iqr_kernel's: there each lane scales its own four-column dot and the 32 lanes
+ * are summed in f32 at the end, so the outputs differ in the last bits (the block sum here is
+ * exact). With RADIANCE_MOE_IQR_EXACT=1 the grouped kernel above serves these calls exactly as
+ * it did before this became the default (RADIANCE_MOE_IQR_TILED, the old opt-in, is no longer
+ * read). Decode-shaped calls (fewer sorted rows than experts) never take it.
+ * shortcut: an environment gate kept so the exact path can be compared against; remove it with
+ * the grouped prefill kernel once nothing needs that comparison. */
 constexpr int kTiledCols = 8 * 16;
 constexpr int kTiledPad = 33;            /* 32 words (128 bytes) and one bank of padding */
 
 bool moe_tiled_on() {
     static const bool on = [] {
-        const char* v = std::getenv("RADIANCE_MOE_IQR_TILED");
-        return v && !std::strcmp(v, "1");
+        const char* v = std::getenv("RADIANCE_MOE_IQR_EXACT");
+        return !(v && !std::strcmp(v, "1"));
     }();
     return on;
 }
