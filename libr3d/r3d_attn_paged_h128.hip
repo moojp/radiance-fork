@@ -1587,14 +1587,14 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
     const int waves = pick_waves((int)per, gqa);
     const int tiles = (int)((per + tok_per_block(gqa, waves) - 1) / tok_per_block(gqa, waves));
     if (splits == 0) splits = decode ? pick_splits(tiles, (int)n_seq, kv_heads) : 1;
-#ifdef R3D_BUILD_TARGET
-    // One decode row with two KV heads gives just 16 waves at eight splits.
+    // One decode row with two KV heads gives just 16 waves at eight splits, which underfills
+    // every RDNA3 card (measured on gfx1103 and gfx1100, #1245). The context length is in device
+    // memory, so it cannot gate this; at a few tokens of context the cost is 0.4-2%.
     // 64 slices use 540672 bytes, within the existing single-sequence arena.
     // Keep the normal capacity check, including for callers with less scratch.
-    if (__builtin_strcmp(R3D_BUILD_TARGET, "gfx1103") == 0 && decode && !quant &&
-        causal && window == 0 && gqa == 8 && n_head == 16 && n_seq == 1 && qt == 1)
+    if (decode && !quant && causal && window == 0 && gqa == 8 && n_head == 16 && n_seq == 1 &&
+        qt == 1)
         splits = 64;
-#endif
     if (splits > 64) splits = 64;
     if (splits > 1) {
         /* Halve the split count until the partials fit the arena the engine offers, down to 1,
