@@ -48,6 +48,11 @@
  * Every product is an f32 accumulation in a different order from the reference's, so results
  * agree to rounding, not bit for bit; the norm, rounding points and twin quantisers are the
  * reference's own. Compiled with fp contraction off.
+ *
+ * RADIANCE_HC_FP16_TILED=1 (off by default) gives a prefill read at E4M3 mixing a different down
+ * and mix: 32-row tiled products over fp16 pairs (v_dot2_f32_f16 on gfx906), one f32 scale
+ * multiply per scale group, N and d flushed below 2^-14 and saturated above 65504. A numeric
+ * change; see hc_down_h16_kernel.
  */
 #include "gen_plugin.h"
 #include "gen_common.h"
@@ -371,6 +376,288 @@ __global__ __launch_bounds__(kMixThr) void hc_mix_kernel(ReadP P) {
     }
 }
 
+/* ------------------------------------------------------------------ hc_read past kSmallM, fp16 */
+
+/* RADIANCE_HC_FP16_TILED=1 (off by default; see hc_h16_on): down and mix at E4M3 as tiled
+ * products in fp16 pairs. Both operands are exact in fp16 over the range that matters: an E4M3
+ * code's value (|w| <= 448, at least 2^-9 when not zero, four significant bits), and N and d,
+ * which are bf16 values (eight significant bits) wherever 2^-14 <= |x| <= 65504. Below 2^-14 the
+ * conversion flushes to a signed zero, so the dot never sees an fp16 subnormal whatever a card's
+ * denormal mode; above 65504 it saturates to +-65504, so no finite value becomes inf. Inf and NaN
+ * stay what they are. So the only new rounding is in the sums: a pair's two products are exact
+ * in f32 (at most 15 significant bits each, and never below 2^-33, so never an f32 subnormal),
+ * the pair's sum is rounded once, added to the scale group's partial sum, and the partial
+ * multiplied by the group's f32 scale and added to the output's sum once per group. */
+constexpr int kHtThr = 256;
+constexpr int kHtRows = 32;       /* rows a tile: thread rows tr and tr + 16 */
+constexpr int kHtDownCols = 64;   /* lowrank outputs a down tile: thread columns tc + 16 j */
+constexpr int kHtMixCols = 128;   /* channels a mix tile: one twin group */
+constexpr int kHtDownK = 64;      /* K values a down step, two steps a 128-value scale group */
+constexpr int kHtMixK = 32;       /* K values a mix step; mix_up's group is a whole number of them */
+
+/* f32 holding a bf16 value -> fp16 bits: exact for 2^-14 <= |x| <= 65504 (the low 13 mantissa
+ * bits are zero), a signed zero below, +-65504 above, inf and NaN kept. */
+__device__ __forceinline__ uint32_t hc_h16(float x) {
+    const uint32_t u = __float_as_uint(x), s = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7e00u;
+    if (a == 0x7f800000u) return s | 0x7c00u;
+    if (a > 0x477fe000u) return s | 0x7bffu;
+    if (a < 0x38800000u) return s;
+    return s | (((a >> 23) - 112u) << 10) | ((a >> 13) & 0x3ffu);
+}
+__device__ __forceinline__ uint32_t hc_h16x2(float lo, float hi) {
+    return hc_h16(lo) | (hc_h16(hi) << 16);
+}
+/* Four E4M3 codes -> two fp16 pairs, exactly (through the exact f32 decode). */
+__device__ __forceinline__ void hc_e4m3_h16x4(uint32_t c, uint32_t& w0, uint32_t& w1) {
+    w0 = hc_h16x2(gen_e4m3_to_f32(c & 0xffu), gen_e4m3_to_f32((c >> 8) & 0xffu));
+    w1 = hc_h16x2(gen_e4m3_to_f32((c >> 16) & 0xffu), gen_e4m3_to_f32(c >> 24));
+}
+#if !defined(__gfx906__)
+/* fp16 bits -> f32, exact (normal, zero, inf, NaN; hc_h16 forms no subnormal). */
+__device__ __forceinline__ float hc_h2f(uint32_t h) {
+    const uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    if (e == 0) return __uint_as_float(s | __float_as_uint((float)m * 0x1p-24f));
+    if (e == 31) return __uint_as_float(s | 0x7f800000u | (m << 13));
+    return __uint_as_float(s | ((e + 112u) << 23) | (m << 13));
+}
+#endif
+/* a.lo * b.lo + a.hi * b.hi, rounded once: on gfx906 v_dot2_f32_f16 with a zero addend, so the
+ * result does not depend on how the instruction rounds a three-term sum; elsewhere the same value
+ * from two exact f32 products and one rounded add. */
+__device__ __forceinline__ float hc_dot2h(uint32_t a, uint32_t b) {
+#if defined(__gfx906__)
+    typedef __fp16 h2 __attribute__((ext_vector_type(2)));
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, a), __builtin_bit_cast(h2, b), 0.0f,
+                                  false);
+#else
+    return __fadd_rn(__fmul_rn(hc_h2f(a & 0xffffu), hc_h2f(b & 0xffffu)),
+                     __fmul_rn(hc_h2f(a >> 16), hc_h2f(b >> 16)));
+#endif
+}
+
+/* d = bf16(silu(N . W_down^T / hc)) for a 32-row x 64-output tile. Each step stages 64 K values
+ * of the tile's rows (fp16 pairs from N) and of its outputs' W_down rows (from the E4M3 codes) in
+ * LDS; thread (tr, tc) sums rows tr, tr + 16 against outputs tc + 16 j in K order, one pair at a
+ * time, and folds each 128-value scale group's partial into the output sum. */
+__global__ __launch_bounds__(kHtThr) void hc_down_h16_kernel(ReadP P) {
+    __shared__ uint32_t sA[kHtRows][kHtDownK / 2 + 1];
+    __shared__ uint32_t sB[kHtDownCols][kHtDownK / 2 + 1];
+    const int t = threadIdx.x, tr = t >> 4, tc = t & 15;
+    const long m0 = (long)blockIdx.y * kHtRows, j0 = (long)blockIdx.x * kHtDownCols;
+    const long G = rad_gpu_hc8::kDownGroup;
+    const uint8_t* down = (const uint8_t*)P.down;
+    float acc[2][4], part[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[r][j] = part[r][j] = 0.0f;
+    for (long k0 = 0; k0 < P.hn; k0 += kHtDownK) {
+        {   /* N: a row's 64 values are eight threads' eight. */
+            const int r = t >> 3, c8 = (t & 7) * 8;
+            const long m = m0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (m < P.M) v = *(const uint4*)(P.N + m * P.hn + k0 + c8);
+            sA[r][c8 / 2 + 0] = hc_h16x2(bf16w_lo(v.x), bf16w_hi(v.x));
+            sA[r][c8 / 2 + 1] = hc_h16x2(bf16w_lo(v.y), bf16w_hi(v.y));
+            sA[r][c8 / 2 + 2] = hc_h16x2(bf16w_lo(v.z), bf16w_hi(v.z));
+            sA[r][c8 / 2 + 3] = hc_h16x2(bf16w_lo(v.w), bf16w_hi(v.w));
+        }
+        {   /* W_down: an output's 64 codes are four threads' sixteen. */
+            const int r = t >> 2, c16 = (t & 3) * 16;
+            const long j = j0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (j < P.lr) v = *(const uint4*)(down + j * P.down_rb + k0 + c16);
+            const uint32_t c[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                hc_e4m3_h16x4(c[q], sB[r][c16 / 2 + 2 * q], sB[r][c16 / 2 + 2 * q + 1]);
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int kp = 0; kp < kHtDownK / 2; ++kp) {
+            const uint32_t a0 = sA[tr][kp], a1 = sA[tr + 16][kp];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t b = sB[tc + 16 * j][kp];
+                part[0][j] = __fadd_rn(part[0][j], hc_dot2h(a0, b));
+                part[1][j] = __fadd_rn(part[1][j], hc_dot2h(a1, b));
+            }
+        }
+        __syncthreads();
+        if ((k0 + kHtDownK) % G == 0) {
+            const long q = k0 / G;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const long jj = j0 + tc + 16 * j;
+                const float sc =
+                    jj < P.lr ? ((const float*)(down + jj * P.down_rb + P.hn))[q] : 0.0f;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    acc[r][j] = __fadd_rn(acc[r][j], __fmul_rn(part[r][j], sc));
+                    part[r][j] = 0.0f;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const long m = m0 + tr + 16 * r, jj = j0 + tc + 16 * j;
+            if (m < P.M && jj < P.lr) {
+                const float a = __fdiv_rn(acc[r][j], (float)P.hc);
+                P.d[m * P.lr + jj] = hc_bfr(__fmul_rn(a, hc_sigmoid(a)));
+            }
+        }
+}
+
+/* hc_q8_group for half a 256-thread block: t is the thread's index in its half, red its half's
+ * 128 floats. Both halves run it together (the barriers are the block's); a half with no row
+ * computes on a spare LDS row and writes nothing. The same tree and roundings, so the same codes
+ * as hc_q8_group for the same x. */
+__device__ __forceinline__ void hc_q8_half(const float* v, int t, float* red, void* q, float* s,
+                                           long qoff, long soff, bool i8, bool live) {
+    red[t] = fabsf(v[t]);
+    __syncthreads();
+    for (int o = kHtMixCols / 2; o > 0; o >>= 1) {
+        if (t < o) red[t] = fmaxf(red[t], red[t + o]);
+        __syncthreads();
+    }
+    const float amax = red[0];
+    __syncthreads();
+    if (!live) return;
+    const float top = i8 ? 127.0f : 448.0f;
+    const float sc = amax > 0.0f ? __fmul_rn(amax, __fdiv_rn(1.0f, top)) : 1.0f;
+    const float inv = __fdiv_rn(1.0f, sc);
+    float c = __fmul_rn(v[t], inv);
+    c = fminf(fmaxf(c, -top), top);
+    if (i8) ((int8_t*)q)[qoff + t] = (int8_t)rintf(c);
+    else ((uint8_t*)q)[qoff + t] = (uint8_t)gen_f32_to_e4m3(c);
+    if (t == 0) s[soff] = sc;
+}
+
+/* The mix for a 32-row x 128-channel tile (one twin group). For each stream c the gate
+ * pre-activations W_up[c n + i] . d are a tiled product like down's: 32 K values a step, each
+ * mix_up scale group's partial folded once. Then the gated mean and both twins exactly as
+ * hc_mix_kernel forms them (same order over streams, same roundings), the twins two rows at a
+ * time, a 128-thread half a row. LDS: the product's tiles, then x's tile, in one buffer. */
+constexpr int kHtMixLds = kHtRows * kHtMixCols + 2 * kHtMixCols;
+static_assert((kHtRows + kHtMixCols) * (kHtMixK / 2 + 1) <= kHtMixLds, "mix tiles fit");
+__global__ __launch_bounds__(kHtThr) void hc_mix_h16_kernel(ReadP P) {
+    __shared__ float smem[kHtMixLds];
+    uint32_t (*sA)[kHtMixK / 2 + 1] = reinterpret_cast<uint32_t (*)[kHtMixK / 2 + 1]>(smem);
+    uint32_t (*sB)[kHtMixK / 2 + 1] = sA + kHtRows;
+    const int t = threadIdx.x, tr = t >> 4, tc = t & 15;
+    const long g = blockIdx.x, i0 = g * kHtMixCols;
+    const long m0 = (long)blockIdx.y * kHtRows;
+    const int rows = (int)((P.M - m0) < kHtRows ? (P.M - m0) : kHtRows);
+    const uint8_t* up = (const uint8_t*)P.up;
+    float acc[2][8];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] = 0.0f;
+    for (int c = 0; c < P.hc; ++c) {
+        const long rb = (long)c * P.n + i0;   /* the tile's first W_up row and N column */
+        float gv[2][8], part[2][8];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) gv[r][j] = part[r][j] = 0.0f;
+        for (int k0 = 0; k0 < P.lr; k0 += kHtMixK) {
+            {   /* d: a row's 32 values are eight threads' four (f32 holding bf16). */
+                const int r = t >> 3, c4 = (t & 7) * 4;
+                const long m = m0 + r;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (m < P.M) v = *(const float4*)(P.d + m * P.lr + k0 + c4);
+                sA[r][c4 / 2] = hc_h16x2(v.x, v.y);
+                sA[r][c4 / 2 + 1] = hc_h16x2(v.z, v.w);
+            }
+            {   /* W_up: a row's 32 codes are two threads' sixteen. */
+                const int r = t >> 1, c16 = (t & 1) * 16;
+                const uint4 v = *(const uint4*)(up + (rb + r) * P.up_rb + k0 + c16);
+                const uint32_t cc[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    hc_e4m3_h16x4(cc[q], sB[r][c16 / 2 + 2 * q], sB[r][c16 / 2 + 2 * q + 1]);
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int kp = 0; kp < kHtMixK / 2; ++kp) {
+                const uint32_t a0 = sA[tr][kp], a1 = sA[tr + 16][kp];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t b = sB[tc + 16 * j][kp];
+                    part[0][j] = __fadd_rn(part[0][j], hc_dot2h(a0, b));
+                    part[1][j] = __fadd_rn(part[1][j], hc_dot2h(a1, b));
+                }
+            }
+            __syncthreads();
+            if ((k0 + kHtMixK) % P.up_g == 0) {
+                const int q = k0 / P.up_g;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float sc =
+                        ((const float*)(up + (rb + tc + 16 * j) * P.up_rb + P.lr))[q];
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        gv[r][j] = __fadd_rn(gv[r][j], __fmul_rn(part[r][j], sc));
+                        part[r][j] = 0.0f;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const long m = m0 + tr + 16 * r;
+            if (m >= P.M) continue;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float nv = gen_bf2f(P.N[m * P.hn + rb + tc + 16 * j]);
+                acc[r][j] = __fadd_rn(acc[r][j], __fmul_rn(hc_bfr(hc_sigmoid(gv[r][j])), nv));
+            }
+        }
+    }
+
+    float* xs = smem;                       /* [kHtRows][kHtMixCols], after the product */
+    float* red = smem + kHtRows * kHtMixCols;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const long m = m0 + tr + 16 * r;
+        if (m >= P.M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint16_t xb = gen_f2bf(__fdiv_rn(acc[r][j], (float)P.hc));
+            P.x[m * P.n + i0 + tc + 16 * j] = xb;
+            xs[(tr + 16 * r) * kHtMixCols + tc + 16 * j] = gen_bf2f(xb);
+        }
+    }
+    if (!P.q && !P.rq) return;
+    __syncthreads();
+    const int h = t >> 7, ht = t & (kHtMixCols - 1);
+    const long ngrp = P.n / kHtMixCols;
+    for (int p = 0; p < rows; p += 2) {
+        const int rr = p + h;               /* < kHtRows: rows is even when it is kHtRows */
+        const bool live = rr < rows;
+        const long m = m0 + rr;
+        float* xv = xs + rr * kHtMixCols;
+        float* rh = red + h * kHtMixCols;
+        if (P.q) hc_q8_half(xv, ht, rh, P.q, P.s, m * P.n + i0, m * ngrp + g, P.q_i8, live);
+        if (P.rq) {
+            for (int hh = 1; hh < kHtMixCols; hh <<= 1) {
+                const bool lo = (ht & hh) == 0;
+                const float a = xv[lo ? ht : ht - hh], b = xv[lo ? ht + hh : ht];
+                __syncthreads();
+                xv[ht] = lo ? __fadd_rn(a, b) : __fsub_rn(a, b);
+                __syncthreads();
+            }
+            hc_q8_half(xv, ht, rh, P.rq, P.rs, m * P.n + i0, m * ngrp + g, P.rq_i8, live);
+        }
+        __syncthreads();
+    }
+}
+
 /* ------------------------------------------------------------------ hc_read up to kSmallM rows */
 
 /* hc_norm_kernel's work for one stream of one row: grid (hc, M). Each stream's write, sum of
@@ -563,6 +850,20 @@ constexpr long long kSplitEvery = 80;
 bool split_timing_on() {
     static const bool on = [] {
         const char* v = std::getenv("RADIANCE_HC_SPLIT_TIMING");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+/* RADIANCE_HC_FP16_TILED=1: off by default. A prefill read (M > kSmallM) at E4M3 mixing takes
+ * hc_down_h16_kernel and hc_mix_h16_kernel for its down and mix products: fp16 pairs (v_dot2 on
+ * gfx906), 32-row tiles, each scale group's partial folded once. A numeric change, not a
+ * reordering: see the kernels. bf16 mixing, decode-shaped reads and shapes the tiles do not
+ * cover (lowrank not a multiple of 128) take the kernels above exactly as before.
+ * shortcut: an environment gate until the fp16 path is measured on Vega 20 and kept or removed. */
+bool hc_h16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_HC_FP16_TILED");
         return v && !std::strcmp(v, "1");
     }();
     return on;
@@ -763,7 +1064,17 @@ int read_launch(const RadArgs* a, RadStream stream, bool fused) {
     const dim3 gd((unsigned)((lr + 8 * kDownOuts - 1) / (8 * kDownOuts)), rb_pf);
     const dim3 gp((unsigned)(n / kMixThr), rb_pf);
     const bool narrow = lr <= kMaxLowrank / 2;
-    if (e4m3) {
+    if (e4m3 && hc_h16_on() && lr % (4 * kHtMixK) == 0) {
+        /* lr a multiple of 128: down's tiles are whole 64-output tiles' worth of rows to stage
+         * (the last guarded), mix_up's group (lr / 4) a whole number of 32-value steps. */
+        const unsigned rb_ht = (unsigned)((M + kHtRows - 1) / kHtRows);
+        GEN_KLAUNCH(GEN_KNAME(hc_down_h16_kernel),
+                    dim3((unsigned)((lr + kHtDownCols - 1) / kHtDownCols), rb_ht), dim3(kHtThr),
+                    st, P);
+        if (tm) tm->mark(2);
+        GEN_KLAUNCH(GEN_KNAME(hc_mix_h16_kernel), dim3((unsigned)(n / kHtMixCols), rb_ht),
+                    dim3(kHtThr), st, P);
+    } else if (e4m3) {
         GEN_KLAUNCH(GEN_KNAME(hc_down_kernel<true, kPrefillRows, kDownOuts>), gd, dim3(kDownThr),
                     st, P);
         if (tm) tm->mark(2);
