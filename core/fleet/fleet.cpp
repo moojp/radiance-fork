@@ -547,8 +547,11 @@ private:
                              const std::function<void()>& commit = {}, int64_t max_ms = -1,
                              const std::function<bool()>& fallback = {});
     /* 2: something on those cards is passing (a load, restore or park in flight, reserved room, a
-     * model inside its quantum); 1: only other models waiting for room are; 0: nothing. */
+     * model inside its quantum, the exclusive partner it gives way to); 1: only other models
+     * waiting for room are; 0: nothing. */
     int    passing_on(const Model& m, const std::map<int, int64_t>& need);
+    /* The exclusive partner of `m` whose load or restore goes first (make_room), or nullptr. */
+    Model* partner_first(const Model& m);
     /* Whether `m`, on its cards and serving, is inside its quantum: the time it keeps its cards
      * against other models' demands once it came on, so a model under load serves a batch
      * instead of giving its cards back for each request of another (ping-pong). Four times what
@@ -1372,31 +1375,9 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
             }
         return sh;
     };
-    /* If an exclusive partner is currently loading or restoring, wait for it rather than racing
-     * both onto the cards simultaneously. When two exclusive partners enter make_room() together
-     * before either has reserved or started, break ties deterministically (higher priority wins,
-     * then lexicographically smaller name) so they never livelock waiting for each other. */
-    auto has_reservation = [&](const Model* target) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const Reservation& r : reserved_)
-            if (r.m == target && r.claim > 0) return true;
-        return false;
-    };
-    const bool m_committed = m.starting.load() || has_reservation(&m);
-    for (const std::string& p : group_partners(m.entry.name, Group::Kind::Exclusive)) {
-        Model* pm = find(p);
-        if (!pm || pm == &m) continue;
-        const int pop = pm->op.load();
-        if (pop != kLoad && pop != kRestore) continue;
-        const bool pm_committed = pm->starting.load() || has_reservation(pm);
-        const bool m_yields = pm_committed ||
-            (!m_committed &&
-             (m.entry.priority < pm->entry.priority ||
-              (m.entry.priority == pm->entry.priority && m.entry.name > pm->entry.name)));
-        if (m_yields) {
-            *why = "exclusive partner '" + p + "' is currently loading";
-            return RAD_E_NOMEM;
-        }
+    if (const Model* pm = partner_first(m)) {
+        *why = "exclusive partner '" + pm->entry.name + "' is currently loading";
+        return RAD_E_NOMEM;
     }
     std::vector<size_t> forced = exclusive_victims(m);
     /* A warm load (§8.6) displaces only other warm models: a model a request has used stays. */
@@ -1579,7 +1560,41 @@ bool Fleet::swap_held(const Model& m, const server::Front::Activity& a, const Mo
     return since == 0 || since > now || (now - since) / 1000000ull < (uint64_t)fc_.swap_hold_ms;
 }
 
+/* If an exclusive partner is currently loading or restoring, wait for it rather than racing
+ * both onto the cards simultaneously. When two exclusive partners enter make_room() together
+ * before either has reserved or started, break ties deterministically (a load holding its host
+ * memory wins, since the other waits for that memory; then higher priority, then lexicographically
+ * smaller name) so they never wait for each other. */
+Fleet::Model* Fleet::partner_first(const Model& m) {
+    auto has_reservation = [&](const Model* target) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const Reservation& r : reserved_)
+            if (r.m == target && r.claim > 0) return true;
+        return false;
+    };
+    const bool m_committed = m.starting.load() || has_reservation(&m);
+    for (const std::string& p : group_partners(m.entry.name, Group::Kind::Exclusive)) {
+        Model* pm = find(p);
+        if (!pm || pm == &m) continue;
+        const int pop = pm->op.load();
+        if (pop != kLoad && pop != kRestore) continue;
+        if (pm->starting.load() || has_reservation(pm)) return pm;
+        if (m_committed) continue;
+        const bool pools = m.pools_held.load() > 0, pm_pools = pm->pools_held.load() > 0;
+        if (pools != pm_pools ? pm_pools
+            : m.entry.priority != pm->entry.priority ? m.entry.priority < pm->entry.priority
+                                                     : m.entry.name > pm->entry.name)
+            return pm;
+    }
+    return nullptr;
+}
+
 int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
+    /* The exclusive partner it gives way to is passing: it waits for that load to be in, however
+     * long, rather than start beside it. A partner's load that gives way to it waits for it and is
+     * not. Once it starts, its grant waits as before. */
+    if (!m.starting.load() && partner_first(m)) return 2;
+    const auto partners = group_partners(m.entry.name, Group::Kind::Exclusive);
     const uint64_t now = rad_mono_ns();
     std::vector<server::Front::Activity> act(models_.size());
     for (size_t i = 0; i < models_.size(); ++i) act[i] = front_.activity(models_[i]->entry.name);
@@ -1591,6 +1606,9 @@ int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
     bool waiters = false;
     for (auto& o : models_) {
         if (o.get() == &m || o->op.load() == kIdle || o->starting.load() || !near(o->cards)) continue;
+        if (o->op.load() == kLoad &&
+            std::find(partners.begin(), partners.end(), o->entry.name) != partners.end())
+            continue;
         if (o->waiting.load()) waiters = true;
         else return 2;
     }

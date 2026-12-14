@@ -145,6 +145,38 @@ struct FleetLoadRetryTestAccess {
         REQUIRE_EQ(fleet.demands_.size(), 1u);
         CHECK_EQ(fleet.demands_[0], std::string("q"));
     }
+
+    /* Two loads of an exclusive group asked for at once: the one that gives way waits for the
+     * other as long as it loads (2: something passing), rather than start beside it and both start
+     * again; the one going first does not wait for it. A load holding its host memory goes first
+     * over one still waiting for that memory. */
+    static void exclusive_partner_waits_its_turn() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("groups:\n  pair: {exclusive: [a, b]}\n"
+                         "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
+                         "exclusive-turn.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        Fleet::Model* a = fleet.find("a");
+        Fleet::Model* b = fleet.find("b");
+        REQUIRE(a != nullptr && b != nullptr);
+        const std::map<int, int64_t> need{ { 0, 1 } };
+        a->op.store(Fleet::kLoad);
+        b->op.store(Fleet::kLoad);
+        a->waiting.store(true);
+        b->waiting.store(true);
+        CHECK_EQ(fleet.passing_on(*b, need), 2);
+        CHECK_EQ(fleet.passing_on(*a, need), 0);
+        a->waiting.store(false);
+        a->starting.store(true);
+        CHECK_EQ(fleet.passing_on(*b, need), 2);
+        a->starting.store(false);
+        /* b holds its host memory and waits for VRAM; a waits in its host wait for that memory. */
+        b->pools_held.store(1);
+        CHECK_EQ(fleet.passing_on(*b, need), 0);
+        b->pools_held.store(0);
+        a->op.store(Fleet::kIdle);
+        b->op.store(Fleet::kIdle);
+    }
 };
 
 struct FleetMemoryTestAccess {
@@ -624,6 +656,9 @@ TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
 }
 TEST(load_that_starts_again_is_asked_for_once_idle) {
     rad::fleet::FleetLoadRetryTestAccess::asks_again_once_idle();
+}
+TEST(exclusive_partner_waits_its_turn) {
+    rad::fleet::FleetLoadRetryTestAccess::exclusive_partner_waits_its_turn();
 }
 TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
     rad::fleet::FleetMemoryTestAccess::exercise();
