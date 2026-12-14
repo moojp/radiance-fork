@@ -258,13 +258,44 @@ struct FleetWaitOrderTestAccess {
         b->wait_since_ns.store(2);
         CHECK(fleet.host_wait_ahead(*b));
         CHECK(!fleet.host_wait_ahead(*a));
-        constexpr int64_t too_much = (int64_t)1 << 60;
-        CHECK(!fleet.load_host_room(*b, too_much, 0, /*reserve=*/true));
+        /* Short now, since a counts on all of it, but there once a is in and may be unloaded. */
+        if (host_available() < kHostFloor + ((int64_t)1 << 30)) {
+            radtest::skip("needs a host with more than its floor free");
+            return;
+        }
+        constexpr int64_t taken = (int64_t)1 << 50;
+        a->pools_held.store(taken);
+        fleet.host_reserve_.store(taken);
+        CHECK(!fleet.load_host_room(*b, 1, 0, /*reserve=*/true));
         CHECK(b->room_retry.load());
         CHECK_EQ(b->pools_held.load(), 0);
-        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        CHECK_EQ(fleet.host_reserve_.load(), taken);
         a->waiting_host.store(false);
         CHECK(!fleet.host_wait_ahead(*b));
+    }
+
+    /* A load that could not have its host memory with every model it may take from unloaded
+     * fails at once with the figures, without giving way to an earlier waiter; what a pinned
+     * model counts on is no room for it. */
+    static void never_fitting_load_fails_at_once() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
+                         "never-fits.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        Fleet::Model* a = fleet.find("a");
+        Fleet::Model* b = fleet.find("b");
+        REQUIRE(a != nullptr && b != nullptr);
+        a->wait_since_ns.store(1);
+        a->waiting_host.store(true);
+        b->wait_since_ns.store(2);
+        constexpr int64_t too_much = (int64_t)1 << 60;
+        CHECK(!fleet.load_host_room(*b, too_much, 0, /*reserve=*/true));
+        CHECK(!b->room_retry.load());
+        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        CHECK(b->no_room.find("could ever be made free") != std::string::npos);
+        a->pinned.store(true);
+        a->pools_held.store(too_much);
+        CHECK(!fleet.never_fits(*b, 1).empty());
     }
 };
 
@@ -694,6 +725,9 @@ TEST(reload_restates_metadata) {
 }
 TEST(later_host_wait_gives_way_to_earlier) {
     rad::fleet::FleetWaitOrderTestAccess::later_host_wait_gives_way();
+}
+TEST(never_fitting_load_fails_at_once) {
+    rad::fleet::FleetWaitOrderTestAccess::never_fitting_load_fails_at_once();
 }
 TEST(swap_hold_off_by_default) { rad::fleet::FleetSwapHoldTestAccess::off_by_default(); }
 TEST(swap_hold_keeps_busy_model_until_idle_or_limit) { rad::fleet::FleetSwapHoldTestAccess::holds_busy_until_idle_or_limit(); }

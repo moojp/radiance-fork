@@ -451,6 +451,8 @@ private:
         /* Its load ended to start again: asked for once its op is idle, since the loop passes
          * over a demand for a model that is loading. */
         bool                               load_again = false;
+        /* Its start's host memory can never be had (never_fits): why, for its failure. */
+        std::string                        no_room;
         std::thread                        worker;
         uint64_t                           seq = 0;
         /* Under mu_ (HTTP threads read them). */
@@ -578,6 +580,7 @@ private:
     bool   loading_beside(const Model& m);
     bool   alone_on_host(const Model& m);
     bool   host_wait_ahead(const Model& m);
+    std::string never_fits(const Model& m, int64_t need);
     int64_t host_held();
     int64_t host_room();
     void   join_spill(Model& m);
@@ -2033,6 +2036,24 @@ bool Fleet::host_wait_ahead(const Model& m) {
     return false;
 }
 
+/* Why a load of `m` that pins `need` in all can never start, or empty: the host's figure with all
+ * this process pins given back, but what the models it may not take from (pinned, or of higher
+ * priority, as in make_host_room) pin or have counted on, less the floor, is short of it. */
+std::string Fleet::never_fits(const Model& m, int64_t need) {
+    std::lock_guard<std::recursive_mutex> room(room_mu_);
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t kept = 0;
+    for (auto& o : models_)
+        if (o.get() != &m &&
+            (o->pinned.load(std::memory_order_acquire) || o->entry.priority > m.entry.priority))
+            kept += std::max(o->engine ? o->engine->host_pinned_bytes() : 0, o->pools_held.load());
+    const int64_t most =
+        host_available() + host_held() - host_reserve_.load() - kept - kHostFloor;
+    if (need <= most) return {};
+    return "it pins " + humanb(need) + " of host memory and at most " +
+           humanb(std::max<int64_t>(most, 0)) + " could ever be made free above the host's floor";
+}
+
 /* Room to pin `need` during a load. As in the load's first wait, beside another load in flight
  * parked and idle models go only after ten seconds, once a load counted twice has passed. A load
  * that has to wait while an earlier one waits ends its start instead, and starts again once that
@@ -2045,6 +2066,7 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
         m.pools_held.fetch_add(need);
         host_reserve_.fetch_add(need);
     };
+    m.no_room.clear();
     {
         /* There already: a warm-up needs no budget for a pin that leaves the host its floor. */
         std::lock_guard<std::recursive_mutex> room(room_mu_);
@@ -2052,6 +2074,12 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
             commit_reservation();
             return true;
         }
+    }
+    /* Never there: it fails at once, evicting nothing, and no later load gives way to it. */
+    m.no_room = never_fits(m, need + (own > 0 ? 0 : m.pools_held.load()));
+    if (!m.no_room.empty()) {
+        RAD_INFO("model %s: %s", m.entry.name.c_str(), m.no_room.c_str());
+        return false;
     }
     /* Before its grant a load holds a guess of VRAM, which what pins this memory may be waiting
      * for (a parked model coming back): they would wait for each other. The guess goes while it
@@ -2740,7 +2768,13 @@ void Fleet::load_op(Model& m) {
              * any VRAM is reserved: a load holding VRAM while it waits for host memory, and a parked
              * model pinning that memory while it waits for that VRAM, would wait for each other.
              * Beside a load waiting for host memory it does not start either: two that cannot
-             * both fit would wait for each other until both time out. */
+             * both fit would wait for each other until both time out. One that could not have the
+             * room with every model it may take from unloaded fails at once, evicting nothing. */
+            if (std::string w = never_fits(m, pools); !w.empty()) {
+                room.unlock();
+                fail(m, w);
+                return;
+            }
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
@@ -2823,13 +2857,18 @@ void Fleet::load_op(Model& m) {
     for (int c : chosen) start_free[c] = free_on(c);
     auto watch = std::make_unique<StallWatch>("startup", 120000);
     m.room_retry.store(false);
+    m.no_room.clear();
     const int s = e->start();
     if (s < 0) {
         watch.reset();
+        /* Host memory it can never have (never_fits): a model this host cannot run, never started
+         * again. */
+        const int st = m.no_room.empty() ? s : RAD_E_UNSUPPORTED;
         /* Out of memory while other loads were starting beside it: the room it was granted was
          * someone's in flight, so it starts again rather than fail what is queued for it. */
-        const bool beside = s == RAD_E_NOMEM && loads_in_flight_.load() > 1;
-        const bool retry = (m.room_retry.exchange(false) || beside) && m.room_retries < 20 && !m.warm.load();
+        const bool beside = st == RAD_E_NOMEM && loads_in_flight_.load() > 1;
+        const bool retry = (m.room_retry.exchange(false) || beside) && m.room_retries < 20 &&
+                           !m.warm.load() && m.no_room.empty();
         if (!retry && !m.warm.load()) e->print_startup_report(s);
         drop_reservation();
         std::map<int, int64_t> held;
@@ -2862,7 +2901,8 @@ void Fleet::load_op(Model& m) {
             m.load_again = true;
             return;
         }
-        fail(m, std::string("startup failed with ") + rad_strerror(s) + " (see the log)");
+        fail(m, m.no_room.empty() ? std::string("startup failed with ") + rad_strerror(st) + " (see the log)"
+                                  : std::exchange(m.no_room, {}));
         return;
     }
     m.room_retries = 0;
