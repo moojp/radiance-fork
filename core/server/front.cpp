@@ -766,6 +766,19 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
                 else c.erase("loras");
                 break;
             }
+    /* As many adapter combinations, at as high a rank, as the widest member taking adapters
+     * holds; one that states none leaves the pool stating none. */
+    if (c.value("loras", false))
+        for (const char* k : { "max_loras", "max_lora_rank" }) {
+            bool unknown = false;
+            for (const json& j : known) {
+                if (!j.value("loras", false)) continue;
+                const auto it = j.find(k);
+                if (it == j.end() || !it->is_number()) { unknown = true; break; }
+                if (!c.contains(k) || it->get<double>() > c[k].get<double>()) c[k] = *it;
+            }
+            if (unknown) c.erase(k);
+        }
     return c.dump();
 }
 

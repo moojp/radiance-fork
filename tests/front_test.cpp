@@ -1788,4 +1788,20 @@ TEST(read_ask_ignores_null_image_and_pool_caps_merges_ref_limit_when_widening_ed
     CHECK_EQ(c["image_max_ref_images"].get<int>(), 2);
 }
 
+/* A pool states the most adapter combinations and the highest rank among the members that take
+ * adapters, and none when one of them states none. */
+TEST(a_pool_card_states_the_widest_lora_slots_and_rank) {
+    const std::string none = R"({"loras":false})";
+    const std::string few = R"({"loras":true,"max_loras":1,"max_lora_rank":128})";
+    const std::string many = R"({"loras":true,"max_loras":4,"max_lora_rank":64})";
+    const json c = json::parse(Front::pool_caps(none, { none, few, many }));
+    CHECK(c.value("loras", false));
+    REQUIRE(c.contains("max_loras"));
+    CHECK(c["max_loras"].is_number_integer());
+    CHECK_EQ(c["max_loras"].get<int>(), 4);
+    CHECK_EQ(c.value("max_lora_rank", 0), 128);
+    CHECK(!json::parse(Front::pool_caps(few, { few, R"({"loras":true})" })).contains("max_loras"));
+    CHECK(!json::parse(Front::pool_caps(none, { none })).contains("max_loras"));
+}
+
 RAD_TEST_MAIN()
