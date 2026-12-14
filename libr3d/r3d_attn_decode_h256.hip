@@ -1742,6 +1742,17 @@ extern "C" int r3d_rad_attn_decode_h128_gqa4_i8(const RadArgs* a, RadStream s) {
     return decode_launch<128, 4, 16, R3DH_D_OPT | O_KVI8, 0, 1>(&r, (hipStream_t)s);
 }
 
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa8_i8_scratch(const RadArgs* a) {
+    return decode_scratch<128, 8, 16, R3DH_D_OPT, 1>(a, 2 * 128 + 4);
+}
+
+extern "C" int r3d_rad_attn_decode_h128_gqa8_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 8, 16, R3DH_D_OPT, 1>(a, &r, 2 * 128 + 4);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 8, 16, R3DH_D_OPT | O_KVI8, 0, 1>(&r, (hipStream_t)s);
+}
+
 /* ---- attn_paged_gate_had_quant: attn_paged's eight operands, then the gate, the codes of the
  * rotated domain and their per-128-column scales. A gated row's merge row is one (token, head) pair,
  * so the gate is a [T, n_head, head_dim] view of the [q|gate] projection whose (token, head) rows are
