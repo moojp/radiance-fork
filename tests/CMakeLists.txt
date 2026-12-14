@@ -51,8 +51,8 @@ set(RAD_SUITE_FORMAT_TESTS
     radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
     clef_test history_test hsdecide_test inkling2_vision_test laya_test mica_test mm_test mtp_couple_plan_test
-    projection_test spechub_accept_test spechub_cooperative_test spechub_couple_test
-    spechub_dflash_couple_test)
+    projection_test seedvr2_parity_test spechub_accept_test spechub_cooperative_test
+    spechub_couple_test spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
     dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
     speech_stream_test speech_test stream_test transport_test videos_test)
