@@ -105,6 +105,16 @@ libref's hooks store, and a selection the `dtype` does not name is refused at de
 `RAD_E_DTYPE`, as libref refuses it. At launch both libraries refuse with `RAD_E_DTYPE` a joined
 form of other planes, plain and codebook experts in one call, and a joined scale beside plain codes.
 
+`gemm_nt_q` reads packed column trellises for `i8a8h` with `fwht128` (including IQ4R).
+The activation is already rotated. Each 128-column group uses a bf16 scale, an f32 row scale
+times `scale.col`, or an E4M3 scale times `scale.1` rounded to bf16. A tile starting in the
+middle of a run reads the preceding codes from that run. At its start they wrap from the end
+of the same run, including a short final run. AVX2 computes u4, u5 and u6 MAD values in registers.
+For one token it multiplies the four MAD bytes directly by the activation. For prefill it
+reuses a decoded panel across tokens. Other code widths and literal tables use the stored
+table. The stored u4 stream takes four bits per code either way. Scales shared across
+multiple rows (`tcq_rb > 1`) and separately rotated parts are refused.
+
 Two things are deliberately narrower than libref and say so at the call site:
 
 - **`all_reduce` / `all_gather` serve world size 1** and refuse anything wider by name. libref's

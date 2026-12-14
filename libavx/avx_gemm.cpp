@@ -1023,6 +1023,9 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
+    if (B->dtype == rad_host_trellis::kCodes)
+        return bias_operand ? RAD_E_UNSUPPORTED : gemm_trellis(a, M, N, K);
+
     /* quant_act_i8's codes arrive with the middle two dwords of every 16-byte step exchanged;
      * exchange them back into a contiguous copy. */
     RadTensor Ac;

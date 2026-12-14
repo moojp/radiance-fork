@@ -19,6 +19,8 @@
 namespace avx {
 inline namespace AVX_SUFFIX {
 
+int gemm_trellis(const RadArgs* a, int64_t M, int64_t N, int64_t K);
+
 /* A weight whose rows are produced by a decoder instead of read as stored: codes and their scales
  * joined (avx_planes.h), widened to f32 with the scales folded in. Called from parallel regions;
  * an implementation only writes `dst`.

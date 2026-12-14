@@ -413,6 +413,44 @@ static int gemm_zp(const ZpGrid& zg, const RadTensor* A, const RadTensor* as_,
     return RAD_OK;
 }
 
+/* Read one row directly from the packed stream. The last width-1 codes in a
+ * run precede its first code, never the last codes of the previous run. Read
+ * the stored table even for a computed trellis, independently of libavx's MAD. */
+static int gemm_trellis(const RadArgs* a, int64_t M, int64_t N, int64_t K) {
+    rad_host_trellis::View w;
+    const int rc = w.bind(a, M, N, K);
+    if (rc != RAD_OK) return rc;
+    const RadTensor *x = &a->t[0], *sx = &a->t[1], *y = &a->t[4];
+    constexpr int G = rad_host_trellis::kGroup;
+    REF_PAR_FOR(N * K)
+    for (int64_t n = 0; n < N; ++n) {
+        const int64_t start = n - n % w.run;
+        const int64_t len = std::min(N - start, w.run);
+        const uint8_t* rows[rad_host_trellis::kStateBits];
+        for (int j = 0; j < w.width; ++j) {
+            const int64_t r = n - j;
+            rows[j] = w.codes + (r < start ? r + len : r) * w.pitch;
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            const auto* ar = static_cast<const int8_t*>(x->data) + rowoff(x, m, K);
+            const int64_t sb = rowoff(sx, m, K / G);
+            float sum = 0;
+            for (int64_t k = 0; k < K; k += G) {
+                int dot = 0;
+                for (int i = 0; i < G; ++i) {
+                    uint32_t state = 0;
+                    for (int j = w.width - 1; j >= 0; --j)
+                        state = (state << w.bits) | rad_load_bits(rows[j], w.bits, k + i);
+                    dot += ar[(k + i) * laststride(x)] * w.lut[state & w.mask];
+                }
+                sum += (float)dot * ldt(sx, sb + k / G * laststride(sx)) * w.scale(n, k / G);
+            }
+            stt(y, rowoff(y, m, N) + n * laststride(y), sum);
+        }
+    }
+    return RAD_OK;
+}
+
 static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     const int nt = bias_operand ? 6 : 5;
     if (a->n_t < nt || !a->t[0].data || !a->t[2].data || !a->t[nt - 1].data) return RAD_E_INVAL;
@@ -440,6 +478,9 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (M <= 0) return RAD_E_SHAPE;
     if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
+
+    if (B->dtype == rad_host_trellis::kCodes)
+        return bias_operand ? RAD_E_UNSUPPORTED : gemm_trellis(a, M, N, K);
 
     /* quant_act_i8's codes arrive in the step order (ref_common.h); read them back into column
      * order. */

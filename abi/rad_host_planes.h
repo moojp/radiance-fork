@@ -5,6 +5,7 @@
 #define RAD_HOST_PLANES_H
 
 #include "rad_abi.h"
+#include "rad_host_trellis.h"
 #include "rad_planes.h"
 #include "rad_plugin.h"
 
@@ -151,6 +152,8 @@ static inline int host_layout_mtp(const RadParam*, int, int operand, const RadEn
 static inline int host_layout_gemm_q(const RadParam* p, int n_p, int operand,
                                      const RadEncoding* enc, const int* sel,
                                      const RadTensor* planes, int n, RadLayout* out) {
+    if ((operand == 2 || operand == 3) && enc && rad_enc_is(enc, "trellis"))
+        return rad_host_trellis::layout(p, n_p, operand, enc, sel, planes, n, out);
     if (n < 2 || operand != 3) return RAD_E_UNSUPPORTED;
     const ZpGrid* zg = zp_grid(rad_param_gets(p, n_p, "dtype", nullptr));
     const long long group = rad_param_geti(p, n_p, "group", 0);
@@ -191,6 +194,8 @@ static int host_relayout_planes(const RadParam* p, int n_p, int operand, const R
     RadLayout lay{};
     const int rc = L(p, n_p, operand, enc, sel, planes, n, &lay);
     if (rc != RAD_OK) return rc;
+    if (lay.dtype == rad_host_trellis::kCodes)
+        return rad_host_trellis::relayout(enc, sel, planes, n, dst, dst_bytes);
     return rad_planes_relayout(enc, sel, planes, n, dst, dst_bytes);
 }
 

@@ -147,8 +147,10 @@ struct Hand {
         return fc(dt, std::move(shape), 0.0f, out);
     }
     Hand& joined(uint32_t dt, std::vector<int64_t> shape, const std::vector<uint8_t>& b) {
-        const int64_t span = (int64_t)b.size() * 8 / rad_dtype_bits(dt);
-        return bytes(dt, shape, { shape.size() > 1 ? shape[1] : 1, 1 }, span, b, false);
+        /* The layout sizes the buffer in bytes. Its launch dtype may be plugin-private. */
+        bytes(RAD_U8, shape, { shape.size() > 1 ? shape[1] : 1, 1 }, (int64_t)b.size(), b, false);
+        ta.back().dtype = tb.back().dtype = dt;
+        return *this;
     }
     Hand& with_oracle(int opd, std::vector<float> vals, double otol) {
         oracle_opd = opd;
@@ -4034,6 +4036,92 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
             hs.push_back(std::move(h));
         }
 
+    /* Walk each column twice, taking the second lap as the answer to a
+     * tail-biting run. T splits a panel, N ends in a short run and M=35
+     * reuses a panel across prefill rows and crosses a tile boundary.
+     * T=36 also exercises direct MAD dots and an odd tail for M=1. */
+    struct TrellisCase { const char* name; uint32_t codes, scale; int states; };
+    const TrellisCase trellises[] = {
+        { "u4 trellis MAD, bf16 groups", RAD_U4, RAD_BF16, 65536 },
+        { "u4 trellis MAD, row x column", RAD_U4, RAD_F32, 2048 },
+        { "u5 trellis MAD, bf16 groups", RAD_U5, RAD_BF16, 65536 },
+        { "u5 trellis MAD, row x column", RAD_U5, RAD_F32, 65536 },
+        { "u6 trellis MAD, bf16 groups", RAD_U6, RAD_BF16, 65536 },
+        { "u5 trellis LUT, E4M3 x row", RAD_U5, RAD_F8E4M3, 2048 },
+    };
+    for (const auto& tc : trellises) {
+        const bool row = tc.scale == RAD_F32, two = tc.scale == RAD_F8E4M3, joined = row || two;
+        const int M = row ? 35 : 1, N = 81, K = 256, T = row ? 37 : 36;
+        const int bits = rad_dtype_bits(tc.codes), S = tc.states;
+        RadEncoding e = rad_enc_affine(tc.codes, tc.scale, 1, row ? 0 : 128);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        const int tr = rad_enc_add_table(&e, "trellis", RAD_I8, S, 1);
+        e.plane[tr].block[0] = T;
+        e.plane[tr].block[1] = 1;
+        std::vector<int> sel{ 0, tr };
+        if (!two) sel.push_back(rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1));
+        if (row) rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        if (two) rad_enc_add_plane(&e, "scale.1", RAD_F32, 1, 0);
+        Planes w(e, N, K);
+        const uint32_t ab[] = { 0xb5297b, 0x2545f491 };
+        if (!two) std::memcpy(w.data[3].data(), ab, sizeof ab);
+        auto value = [&](uint32_t s) {
+            if (two) return (int)hint(207, s, -128, 127);
+            const uint32_t h = s * ab[0] + ab[1];
+            int v = -126;
+            for (int j = 0; j < 32; j += 8) v += (h >> j) & 63;
+            return v;
+        };
+        w.fill(tr, [&](int64_t s, int64_t) { return (float)value((uint32_t)s); });
+        auto code = [&](int n, int k) { return (int)hint(208, n * K + k, 0, (1 << bits) - 1); };
+        w.fill(0, code);
+        /* Non-binary scales exercise the rounding before each group is added.
+         * The two kernels must still agree exactly, including the panel tail. */
+        const auto sc = [joined](int n, int g) { return (float)(1 + (n + g) % 3) / (joined ? 37 : 32); };
+        if (two) {
+            for (int n = 0; n < N; ++n)
+                for (int g = 0; g < K / 128; ++g)
+                    rad_store_f32(w.row_at(1, n), RAD_F8E4M3, g, (float)(g + 1));
+            w.fill(3, sc);
+        } else w.fill(1, sc);
+        if (row) w.fill(4, [](int64_t, int64_t g) { return (float)(g + 1); });
+        std::vector<float> W(N * K), A(M * K);
+        for (int r = 0; r < N; r += T) {
+            const int len = std::min(T, N - r);
+            for (int k = 0; k < K; ++k) {
+                int s = 0;
+                for (int i = 0; i < 2 * len; ++i) {
+                    const int n = r + i % len, g = k / 128;
+                    s = (s * (1 << bits) + code(n, k)) % S;
+                    float scale = joined ? sc(n, 0) * (g + 1) : sc(n, g);
+                    if (two) scale = rad_bf16_to_f32(rad_f32_to_bf16(scale));
+                    W[n * K + k] = value(s) * scale;
+                }
+            }
+        }
+        const auto x = [](int64_t i) { return (float)hint(209, i, -128, 127); };
+        const auto sa = [row](int64_t i) { return (i % 2 ? 1.0f : 2.0f) / (row ? 7 : 8); };
+        for (int i = 0; i < M * K; ++i) A[i] = x(i) * sa(i / 128);
+        auto p = rp({ { "M", M }, { "N", N }, { "K", K }, { "group", 128 } }, { { "dtype", "i8a8h" } });
+        std::string why;
+        std::vector<uint8_t> b, bs;
+        uint32_t dt = 0, sdt = 0;
+        if (!join_both(ck, "gemm_nt_q", p, 2, w, sel, &b, &dt, &why) ||
+            (joined && !join_both(ck, "gemm_nt_q", p, 3, w, { 1, row ? 4 : 3 }, &bs, &sdt, &why))) {
+            broken.why.push_back("gemm_nt_q trellis: " + why);
+            continue;
+        }
+        Hand h(tc.name, "gemm_nt_q", 0.0);
+        h.dense(RAD_I8, { M, K }, x).dense(RAD_F32, { M, K / 128 }, sa).joined(dt, { N, K }, b);
+        if (joined) h.joined(sdt, { N, K }, bs);
+        else h.raw(RAD_BF16, { N, K / 128 }, w.data[1].data());
+        h.z(RAD_F32, { M, N }).none(2).pi("M", M).pi("N", N).pi("K", K)
+            .pi("group", 128).ps("dtype", "i8a8h")
+            .with_oracle(4, oracle_gemm(A, K, W, M, N, K, [](int64_t) { return 0; }), joined ? 1e-6 : 0.0);
+        hs.push_back(std::move(h));
+    }
+
     /* ---- refusals ------------------------------------------------------------------------ *
      * A zero-point grid's `b_scale` that is not joined has no zero to read: both refuse. */
     {
@@ -4081,6 +4169,17 @@ bool planes_refusals(const Check& ck, int* run) {
                    zp(RAD_U2, RAD_U8, 128, nullptr), { 1 }, RAD_E_UNSUPPORTED });
     rs.push_back({ "w2a8 over u4 codes", "gemm_nt_q", 3, gq("w2a8"),
                    zp(RAD_U4, RAD_U8, 128, nullptr), { 1, 2 }, RAD_E_DTYPE });
+    RadEncoding tr = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(tr.scheme, "trellis");
+    rad_enc_copy_str(tr.transform, "fwht128");
+    const int ti = rad_enc_add_table(&tr, "trellis", RAD_I8, 65536, 1);
+    tr.plane[ti].block[0] = 255;
+    tr.plane[ti].block[1] = 1;
+    rs.push_back({ "trellis ending in one row", "gemm_nt_q", 2, gq("i8a8h"), tr, { 0, ti },
+                   RAD_E_SHAPE });
+    tr.plane[ti].block[0] = 256;
+    rs.push_back({ "trellis without rotated A", "gemm_nt_q", 2, gq("i8a8"), tr, { 0, ti },
+                   RAD_E_DTYPE });
     rs.push_back({ "w5a16 with a zero per 64", "gemm_nt_q", 3, gq("w5a16"),
                    zp(RAD_U5, RAD_U8, 64, nullptr), { 1, 2 }, RAD_E_DTYPE });
     rs.push_back({ "w4a16_asym under fwht128", "gemm_nt_q", 3, gq("w4a16_asym"),
