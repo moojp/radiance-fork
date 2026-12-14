@@ -250,8 +250,8 @@ bool ParcelLayout::paged_exact_match(const ParcelLayout& dec) const {
 bool ParcelLayout::can_slice_to(const ParcelLayout& dec, std::string* why) const {
     auto no = [&](const std::string& r) { if (why) *why = r; return false; };
     if (!valid() || !dec.valid()) return no("a layout is not valid");
-    if (base_sig == 0 || base_sig != dec.base_sig || block_tokens != dec.block_tokens)
-        return no("base signature or block size differs (architecture, KV/state geometry)");
+    if (base_sig == 0 || dec.base_sig == 0 || block_tokens != dec.block_tokens)
+        return no("a base signature is unset or the block size differs");
     if (tp <= 0 || dec.tp <= 0) return no("tp is zero");
     if ((int32_t)rank_ck_off.size() != tp || (int32_t)rank_ck_bytes.size() != tp ||
         (int32_t)dec.rank_ck_off.size() != dec.tp || (int32_t)dec.rank_ck_bytes.size() != dec.tp)
@@ -308,6 +308,10 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec, std::string* why) const
             if (!snap_slice_spans(pg, tp, dg, dec.tp)) return no(std::string("state group: heads cannot be sliced") + " (group " + std::to_string(i) + ")");
         }
     }
+    /* Last, so a group that differs is named above: the base signature hashes the groups'
+     * widths too, besides the model, vocabulary, cache dtypes and rotary scaling. */
+    if (base_sig != dec.base_sig)
+        return no("base signature differs (model, vocabulary, cache dtypes or rotary scaling)");
     if (staged) {
         /* Every consumer layer comes from exactly one producer rank. */
         auto covers = [&](const std::vector<std::vector<int32_t>>& m, int64_t n) {
