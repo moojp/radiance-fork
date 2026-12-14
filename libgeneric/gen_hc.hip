@@ -54,6 +54,7 @@
 #include "rad_gpu_hc_fp8.h"
 #include "rad_host_common.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -543,13 +544,18 @@ int64_t read_scratch(long long M, long long hn, long long lr) {
 bool contig_rows(const RadTensor* t) { return t && t->data && gen_contig(t); }
 
 /* RADIANCE_HC_SPLIT_TIMING=1: a diagnostic, off by default. --profile-ops times hc_read as one op;
- * this times a prefill read's three launches (norm, down, mix) apart, with an event before the
- * norm and after each launch, a wait for the last, and a cumulative line on stderr every
- * kSplitEvery reads per device and once at exit. Decode-shaped reads (M <= kSmallM) are not
- * timed. The wait serialises the host with the device, so run it with --profile-ops (which
- * already turns recorded passes off and synchronises) and read only the split, never the step
- * time. A read issued while its stream is being captured is not timed. Unset, or any other
- * value, the launches are exactly those below and nothing else is touched.
+ * this times a prefill read's three launches (norm, down, mix) apart. The stream is synchronised
+ * before the norm launch and after each launch, and the host clock read at each point; a
+ * cumulative line goes to stderr every kSplitEvery reads per device and once at exit. Syncs, not
+ * HIP events: the AQL backend owns the engine's streams and refuses hipEventRecord on them
+ * (core/device/aql.cpp), while it serves hipStreamSynchronize; a plugin has no handle on the
+ * engine's own rad_event_* calls. Each interval therefore includes one launch's host cost and one
+ * sync's return, microseconds against launches of milliseconds at prefill. Decode-shaped reads
+ * (M <= kSmallM) are not timed. The syncs serialise host and device, so run it with --profile-ops
+ * (which already turns recorded passes off and synchronises) and read only the split, never the
+ * step time. A read whose sync fails is counted as untimed, with the error, rather than dropped
+ * silently. Unset, or any other value, the launches are exactly those below and nothing else is
+ * touched.
  * shortcut: an environment gate, a measurement aid; remove it once the split is known. */
 constexpr int kSplitDevices = 16;
 constexpr long long kSplitEvery = 80;
@@ -564,23 +570,29 @@ bool split_timing_on() {
 
 struct SplitAcc {
     std::mutex mu;
-    hipEvent_t ev[4] = {};
-    bool ready = false;
     long long reads = 0;
     long long rows = 0;
+    long long untimed = 0;
+    int first_err = 0;
     double ms[3] = {0.0, 0.0, 0.0};
 };
 SplitAcc g_split[kSplitDevices];
 
 void split_report(int dev, const SplitAcc& a, const char* when) {
-    if (a.reads <= 0) return;
-    const double r = (double)a.reads;
-    std::fprintf(stderr,
-                 "[hc_read split] device %d %s: %lld prefill reads, %.1f rows/read; "
-                 "norm %.3f ms (%.1f us/read), down %.3f ms (%.1f us/read), "
-                 "mix %.3f ms (%.1f us/read)\n",
-                 dev, when, a.reads, (double)a.rows / r, a.ms[0], a.ms[0] * 1000.0 / r, a.ms[1],
-                 a.ms[1] * 1000.0 / r, a.ms[2], a.ms[2] * 1000.0 / r);
+    if (a.reads > 0) {
+        const double r = (double)a.reads;
+        std::fprintf(stderr,
+                     "[hc_read split] device %d %s: %lld prefill reads, %.1f rows/read; "
+                     "norm %.3f ms (%.1f us/read), down %.3f ms (%.1f us/read), "
+                     "mix %.3f ms (%.1f us/read)\n",
+                     dev, when, a.reads, (double)a.rows / r, a.ms[0], a.ms[0] * 1000.0 / r,
+                     a.ms[1], a.ms[1] * 1000.0 / r, a.ms[2], a.ms[2] * 1000.0 / r);
+    }
+    if (a.untimed > 0)
+        std::fprintf(stderr,
+                     "[hc_read split] device %d %s: %lld prefill reads NOT timed "
+                     "(hipStreamSynchronize returned %d)\n",
+                     dev, when, a.untimed, a.first_err);
 }
 
 struct SplitAtExit {
@@ -590,38 +602,38 @@ struct SplitAtExit {
 };
 SplitAtExit g_split_at_exit;
 
-/* One timed read: holds its device's accumulator from the first event to the last. */
+/* One timed read: holds its device's accumulator from the first sync to the last. */
 struct SplitScope {
+    using Clock = std::chrono::steady_clock;
     SplitAcc* acc = nullptr;
     int dev = 0;
     hipStream_t st = nullptr;
+    hipError_t err = hipSuccess;
+    Clock::time_point t[4];
     std::unique_lock<std::mutex> lock;
 
     explicit SplitScope(hipStream_t s) : st(s) {
-#ifndef __HIP_CPU_RT__
-        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
-        if (hipStreamIsCapturing(s, &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) return;
-#endif
         if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kSplitDevices) return;
-        SplitAcc& a = g_split[dev];
-        lock = std::unique_lock<std::mutex>(a.mu);
-        if (!a.ready) {
-            for (int i = 0; i < 4; ++i)
-                if (hipEventCreate(&a.ev[i]) != hipSuccess) return;
-            a.ready = true;
-        }
-        if (hipEventRecord(a.ev[0], st) != hipSuccess) return;
-        acc = &a;
+        acc = &g_split[dev];
+        lock = std::unique_lock<std::mutex>(acc->mu);
+        mark(0);
     }
     void mark(int i) {
-        if (acc && hipEventRecord(acc->ev[i], st) != hipSuccess) acc = nullptr;
+        if (!acc || err != hipSuccess) return;
+        err = hipStreamSynchronize(st);
+        t[i] = Clock::now();
     }
     void finish(long long M) {
-        if (!acc || hipEventSynchronize(acc->ev[3]) != hipSuccess) return;
-        float t[3] = {};
+        if (!acc) return;
+        if (err != hipSuccess) {
+            if (acc->untimed++ == 0) {
+                acc->first_err = (int)err;
+                split_report(dev, *acc, "first failure");
+            }
+            return;
+        }
         for (int i = 0; i < 3; ++i)
-            if (hipEventElapsedTime(&t[i], acc->ev[i], acc->ev[i + 1]) != hipSuccess) return;
-        for (int i = 0; i < 3; ++i) acc->ms[i] += (double)t[i];
+            acc->ms[i] += std::chrono::duration<double, std::milli>(t[i + 1] - t[i]).count();
         acc->reads += 1;
         acc->rows += M;
         if (acc->reads % kSplitEvery == 0) split_report(dev, *acc, "so far");
