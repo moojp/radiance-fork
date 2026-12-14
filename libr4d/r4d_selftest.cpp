@@ -3948,13 +3948,13 @@ static void dspark_walk_case(const Plugin& pl) {
  *
  * `i8` runs both at int8 codes (the operand an int8 out projection reads), with the same claim.
  * `kvq` 1 or 2 runs them over an fp8_v4 or k6_v4 cache instead of the E4M3 one: random codes with
- * finite f16 group scales; 3 is the i8 cache.
+ * finite f16 group scales; 3 is i8, 4 is i4r and 5 is i6r.
  * `rot` is `attn_decode_ghq_h256_gqa12_<kv>` against the attention and `gate_had_quant_i8g`: int8
  * codes behind the width-128 Hadamard, in both merge forms. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
                               int kvq = 0, bool rot = false, int nq = 12, bool chain = false) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
-                          : kvq == 3 ? "i8" : "fp8kv";
+                          : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8kv";
     /* `nq` 8 and 4 are Qwen4-35B-A3B's 4-token-page units (one or two ranks, and four); 12 is
      * Flash-Next's. The generalisation over the ratio follows zihaomu's in Radiance PR #802. */
     const std::string geometry = nq == 8 ? "h256_gqa8_bs4_" : nq == 4 ? "h256_gqa4_bs4_"
@@ -3984,10 +3984,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     std::vector<uint16_t> hq((size_t)(S * nq * hd)), hqg((size_t)(S * nq * 2 * hd));
     for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
     for (auto& x : hqg) x = h_to_bf16(rnd(6.0f));
-    /* A token's row in a page: 2 * head_dim elements, the v4 layouts' 25 / 22 * head_dim / 16
-     * bytes, or the i8 layout's 2 * head_dim + 4 (rad_kv_row_elems). */
-    const int64_t rowb = kvq == 3 ? 2 * hd + 4 : kvq == 2 ? 22 * hd / 16 : kvq == 1 ? 25 * hd / 16
-                                                                                      : 2 * hd;
+    const int64_t rowb = kvq_row_bytes(hd, kvq);
+    const uint32_t kdt = bf16 ? RAD_BF16 : kvq == 4 ? RAD_I4R : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
     const size_t cbytes = (size_t)(nb * nkv * bs * rowb) * (bf16 ? 2 : 1);
     std::vector<uint8_t> hc(cbytes);
     if (bf16) {
@@ -3995,6 +3993,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
             const uint16_t h = h_to_bf16(rnd(3.0f));
             std::memcpy(&hc[i], &h, 2);
         }
+    } else if (kvq == 4 || kvq == 5) {
+        kvq_fill_rows(hc, (int64_t)cbytes, rowb, hd, kvq);
     } else {
         for (auto& x : hc) {
             x = (uint8_t)(rnd(128.0f) + 128.0f);
@@ -4048,7 +4048,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     auto attn_ops = [&](void* out) {
         return std::vector<RadTensor>{
             T(d_q, RAD_BF16, { S, nq, hd }),
-            T(d_c, bf16 ? RAD_BF16 : RAD_F8E4M3, { nb, nkv, bs, rowb }),
+            T(d_c, kdt, { nb, nkv, bs, rowb }),
             TI32({ S, maxb }, table),
             TI32({ S }, used),
             T(d_kd, RAD_F32, { S, nkv }),
@@ -4058,7 +4058,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     };
     std::vector<RadParam> pa = { PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
         PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
-        PS("kv_dtype", bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4" : kvq == 3 ? "i8" : "fp8_e4m3"),
+        PS("kv_dtype", bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
+                            : kvq ? kvs.c_str() : "fp8_e4m3"),
         PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs) };
 
     /* ---- the pair ---- */
@@ -37571,12 +37572,13 @@ static void device_phase(const Plugin& pl) {
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_i8", 16, "i8");
         attn_verify_sweep(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16");
         /* ...and on Qwen4-35B-A3B's 4-token-page units, gqa 8 and 4, both merge forms, plain and
-         * rotated int8 codes, over the bf16 and i8 caches. */
+         * rotated int8 codes, over the bf16, i8, i4r and i6r caches. */
         for (int g : { 8, 4 })
             for (int sequences : { 3, 40 })
                 for (bool rotated : { false, true }) {
                     attn_gq_fold_case(pl, sequences, true, rotated, 0, rotated, g);
-                    attn_gq_fold_case(pl, sequences, false, rotated, 3, rotated, g);
+                    for (int kvq : { 3, 4, 5 })
+                        attn_gq_fold_case(pl, sequences, false, rotated, kvq, rotated, g);
                 }
         for (int64_t n : { (int64_t)3, (int64_t)24 }) {
             attn_gq_fold_case(pl, n, false, false, 3);
