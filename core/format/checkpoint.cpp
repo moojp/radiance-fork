@@ -3701,11 +3701,13 @@ int Checkpoint::add_lora(const std::string& path, double strength,
             std::string mod;
             if (match_suf(nm, ".lora_A.default.weight", &mod) ||
                 match_suf(nm, ".lora_A.weight", &mod) ||
-                match_suf(nm, ".lora_down.weight", &mod)) {
+                match_suf(nm, ".lora_down.weight", &mod) ||
+                match_suf(nm, ".lora_A", &mod)) {
                 RAD_TRY(assign_slot(std::move(mod), &Pair::a, t, "A/down"));
             } else if (match_suf(nm, ".lora_B.default.weight", &mod) ||
                        match_suf(nm, ".lora_B.weight", &mod) ||
-                       match_suf(nm, ".lora_up.weight", &mod)) {
+                       match_suf(nm, ".lora_up.weight", &mod) ||
+                       match_suf(nm, ".lora_B", &mod)) {
                 RAD_TRY(assign_slot(std::move(mod), &Pair::b, t, "B/up"));
             } else if (match_suf(nm, ".alpha", &mod) || match_suf(nm, ".lora_alpha", &mod)) {
                 RAD_TRY(assign_slot(std::move(mod), &Pair::al, t, "alpha"));
@@ -3715,8 +3717,36 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         for (const Pair& p : pairs)
             if (p.a || p.b) { any_ab = true; break; }
         if (!any_ab) {
-            RAD_ERR("lora: %s holds no .lora_A.weight / .lora_down.weight tensors", f.c_str());
+            RAD_ERR("lora: %s holds no .lora_A.weight / .lora_A / .lora_down.weight tensors",
+                    f.c_str());
             return RAD_E_NOTFOUND;
+        }
+        /* Single-file adapters without per-module .alpha tensors (e.g. pilot_lora_v1) carry one
+         * scalar `alpha` in safetensors __metadata__ (a string per the safetensors spec). */
+        bool has_file_alpha = false;
+        double file_alpha = 0.0;
+        if (!st->metadata().empty()) {
+            bool over = false, deep = false;
+            Json mj = Json::parse_container(st->metadata(), &over, &deep);
+            if (!over && !deep && mj.is_object() && mj.contains("alpha")) {
+                const Json& av = mj["alpha"];
+                if (av.is_number()) {
+                    file_alpha = av.get<double>();
+                    has_file_alpha = std::isfinite(file_alpha);
+                } else if (av.is_string()) {
+                    const std::string s = av.get<std::string>();
+                    char* end = nullptr;
+                    const double v = std::strtod(s.c_str(), &end);
+                    if (end != s.c_str() && *end == '\0' && std::isfinite(v)) {
+                        file_alpha = v;
+                        has_file_alpha = true;
+                    }
+                }
+                if (!has_file_alpha) {
+                    RAD_ERR("lora: %s __metadata__.alpha is not a finite number", f.c_str());
+                    return RAD_E_FORMAT;
+                }
+            }
         }
         for (Pair& p : pairs) {
             if (!p.a && !p.b) continue;
@@ -3750,6 +3780,15 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 if (const SrcTensor* W = find(stem + ".weight")) return W;
                 for (const char* pre : kLoraCkptPrefixes)
                     if (const SrcTensor* W = find(std::string(pre) + stem + ".weight")) return W;
+                /* VLM checkpoints nest the text trunk under model.language_model. while text-only
+                 * adapters name model.* (or vice versa); mirror core/lora/lora.cpp. */
+                if (stem.starts_with("model.") && !stem.starts_with("model.language_model."))
+                    if (const SrcTensor* W =
+                            find("model.language_model." + stem.substr(6) + ".weight"))
+                        return W;
+                if (stem.starts_with("model.language_model."))
+                    if (const SrcTensor* W = find("model." + stem.substr(21) + ".weight"))
+                        return W;
                 return nullptr;
             };
             if (const SrcTensor* W = find(p.module + ".weight")) tg.push_back(W);
@@ -3843,6 +3882,8 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                     return RAD_E_FORMAT;
                 }
                 scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
+            } else if (has_file_alpha) {
+                scale *= (float)(file_alpha / (double)r);
             }
             /* Record lazy LoraPatch descriptors instead of materializing W + scale * B @ A into
              * `owned_`. `piece_f32` / `ckpt_plane_rows` evaluate them on the fly in row bands. */

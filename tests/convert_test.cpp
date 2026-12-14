@@ -785,6 +785,102 @@ TEST(lora_strips_wrapper_prefixes_and_scales_by_alpha) {
     CHECK(entry_bytes(h, *c) == entry_bytes(rh, *e));
 }
 
+/* Bare `.lora_A` / `.lora_B` suffixes (pilot_lora_v1) merge the same way, taking their scalar
+ * alpha from safetensors `__metadata__` when no per-module `.alpha` tensor is shipped; a
+ * non-numeric `__metadata__.alpha` is refused. */
+TEST(lora_accepts_bare_ab_suffixes_and_header_alpha) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string target = "model.layers.0.mlp.down_proj.weight";
+    const auto it = w.src.find(target);
+    REQUIRE(it != w.src.end());
+    const int64_t N = it->second.shape[0], K = it->second.shape[1];
+    const std::string mod = target.substr(0, target.size() - 7);
+
+    tiny::TempDir d("convert_lpilot");
+    auto write_pilot = [&](const std::string& path, const std::string& module,
+                           const std::string& alpha_str) {
+        std::vector<tiny::Tensor> ts;
+        tiny::Tensor A{ module + ".lora_A", "F32", { 2, K }, {} };
+        A.bytes.resize((size_t)(2 * K) * 4);
+        for (int64_t i = 0; i < 2 * K; ++i) rad_store_f32(A.bytes.data(), RAD_F32, i, 0.25f);
+        tiny::Tensor B{ module + ".lora_B", "F32", { N, 2 }, {} };
+        B.bytes.resize((size_t)(N * 2) * 4);
+        for (int64_t i = 0; i < N * 2; ++i) rad_store_f32(B.bytes.data(), RAD_F32, i, 0.5f);
+        ts.push_back(std::move(A));
+        ts.push_back(std::move(B));
+        Json meta = { { "format", "pilot_lora_v1" }, { "rank", "2" }, { "alpha", alpha_str } };
+        return tiny::write_safetensors(path, ts, &meta);
+    };
+
+    REQUIRE(write_pilot(d / "pilot.safetensors", mod, "4"));
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "merged.rad", "--recipe", w.recipe,
+                                 "--lora", d / "pilot.safetensors" }, &log), 0);
+    /* alpha 4 / rank 2 = scale 2 -> delta is 0.5 * 0.25 * 2 * 2 = 0.5 everywhere. */
+    REQUIRE(copy_ckpt_raised(w, d / "ref", target, 0.5f * 0.25f * 2.f * 2.f));
+    REQUIRE_EQ(convert(d / "ref", { "-o", d / "ref.rad", "--recipe", w.recipe }, nullptr), 0);
+    RadFile m, rf;
+    REQUIRE_EQ(m.open((d / "merged.rad").c_str()), RAD_OK);
+    REQUIRE_EQ(rf.open((d / "ref.rad").c_str()), RAD_OK);
+    const RadFileEntry* a = m.find("blk.0.ffn_down.weight");
+    const RadFileEntry* b = rf.find("blk.0.ffn_down.weight");
+    REQUIRE(a && b);
+    CHECK(entry_bytes(m, *a) == entry_bytes(rf, *b));
+
+    /* Malformed __metadata__.alpha is refused explicitly. */
+    REQUIRE(write_pilot(d / "bad_alpha.safetensors", mod, "bogus"));
+    CHECK(convert(w.ckpt, { "-o", d / "bad.rad", "--recipe", w.recipe,
+                            "--lora", d / "bad_alpha.safetensors" }, &log) != 0);
+    CHECK(has(log, "__metadata__.alpha"));
+    CHECK(!exists(d / "bad.rad"));
+}
+
+/* Text-only adapters (`model.*`) resolve against VLM checkpoints (`model.language_model.*`) and
+ * vice versa, mirroring core/lora/lora.cpp without disturbing explicit --lora-map rules. */
+TEST(lora_bridges_model_and_language_model_prefix) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string target = "model.layers.0.mlp.down_proj.weight";
+    const auto it = w.src.find(target);
+    REQUIRE(it != w.src.end());
+    const int64_t N = it->second.shape[0], K = it->second.shape[1];
+
+    /* 1. model.language_model.* adapter -> model.* checkpoint (via rad-convert). */
+    tiny::TempDir d("convert_lvlm");
+    const std::string lm_mod = "model.language_model." + target.substr(6, target.size() - 13);
+    REQUIRE(write_lora(d / "lm.safetensors", lm_mod, N, K, 2, nullptr));
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "merged.rad", "--recipe", w.recipe,
+                                 "--lora", d / "lm.safetensors" }, nullptr), 0);
+    REQUIRE(copy_ckpt_raised(w, d / "ref", target, 0.5f * 0.25f * 2.f));
+    REQUIRE_EQ(convert(d / "ref", { "-o", d / "ref.rad", "--recipe", w.recipe }, nullptr), 0);
+    RadFile m, rf;
+    REQUIRE_EQ(m.open((d / "merged.rad").c_str()), RAD_OK);
+    REQUIRE_EQ(rf.open((d / "ref.rad").c_str()), RAD_OK);
+    const RadFileEntry* a = m.find("blk.0.ffn_down.weight");
+    const RadFileEntry* b = rf.find("blk.0.ffn_down.weight");
+    REQUIRE(a && b);
+    CHECK(entry_bytes(m, *a) == entry_bytes(rf, *b));
+
+    /* 2. model.* adapter -> model.language_model.* checkpoint (direct Checkpoint::add_lora). */
+    const std::string vlm_ck = d / "vlm_ckpt";
+    REQUIRE_EQ(mkdir(vlm_ck.c_str(), 0755), 0);
+    REQUIRE(copy_file(w.ckpt + "/config.json", vlm_ck + "/config.json"));
+    std::vector<tiny::Tensor> vlm_ts;
+    tiny::Tensor W{ "model.language_model.layers.0.mlp.down_proj.weight", "BF16", { N, K },
+                    std::vector<uint8_t>((size_t)(N * K) * 2, 0) };
+    vlm_ts.push_back(std::move(W));
+    REQUIRE(tiny::write_safetensors(vlm_ck + "/model.safetensors", vlm_ts));
+    REQUIRE(write_lora(d / "txt.safetensors", "base_model.model.model.layers.0.mlp.down_proj",
+                       N, K, 2, nullptr));
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(vlm_ck), RAD_OK);
+    std::vector<std::string> merged;
+    REQUIRE_EQ(ck.add_lora(d / "txt.safetensors", 1.0, &merged), RAD_OK);
+    REQUIRE_EQ(merged.size(), (size_t)1);
+    CHECK_EQ(merged[0], std::string("model.language_model.layers.0.mlp.down_proj.weight"));
+}
+
 /* A module the checkpoint does not ship is refused by name; A and B that do not fit the target
  * are refused with the shapes; --lora with --in-place is refused where --changed is. */
 TEST(lora_refusals_name_the_module_the_shapes_or_the_flag) {

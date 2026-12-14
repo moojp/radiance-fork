@@ -115,8 +115,10 @@ inline Tensor linear(const std::string& name, int64_t n_out, int64_t n_in, Rng& 
 }
 
 /* One safetensors file holding `ts` in order, with the header padded to 8 bytes. */
-inline bool write_safetensors(const std::string& path, const std::vector<Tensor>& ts) {
+inline bool write_safetensors(const std::string& path, const std::vector<Tensor>& ts,
+                              const Json* metadata = nullptr) {
     Json h = Json::object();
+    if (metadata && !metadata->empty()) h["__metadata__"] = *metadata;
     uint64_t off = 0;
     for (const Tensor& t : ts) {
         h[t.name] = { { "dtype", t.dtype }, { "shape", t.shape },
