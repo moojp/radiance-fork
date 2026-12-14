@@ -129,9 +129,9 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/reload/check` | Validate a candidate `radiance.yaml`, sent as the request body, with reload's checks against the running fleet; writes nothing and changes nothing. `200 {"models": [ids], "virtual": [names]}`, or `400` with the reason reload would refuse it. Like `--check`, it does not open model files |
 | `POST /admin/max-in-flight` | Set live global concurrency cap (`{"max_in_flight": N}`, `0` clears) |
 | `POST /admin/prefix-cache/save` | Dump resident prefix cache and checkpoints to disk on demand |
-| `POST /admin/models/:name/load` | Explicitly load a model |
+| `POST /admin/models/:name/load` | Explicitly load a model and wait for it (`?wait=0`: `202` at once). If the client disconnects while it waits and nothing else waits for the model, the load or restore stops as an unload would stop it, unless a request has arrived by then: a model not yet in stays cold (or parked), and a load not yet started is dropped. A load cancelled by an unload answers `409` |
 | `POST /admin/models/:name/park` | Park a resident model |
-| `POST /admin/models/:name/unload` | Unload a model and free its resources |
+| `POST /admin/models/:name/unload` | Unload a model and free its resources. While it loads or restores, cancel that: it stops at its next safe point, when it next waits for VRAM or host memory, and the model is unloaded. A start already past its waits (reading weights) runs to its end first, which can take minutes, and what it built is then unloaded. Answers `200` once stopped, or `202` while still stopping after `drain-timeout` plus two minutes. A load not yet started is dropped. Requests waiting for the model ask for it again, as after any unload |
 | `POST /admin/models/:name/pin` | Pin a model so the scheduler never evicts it |
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |

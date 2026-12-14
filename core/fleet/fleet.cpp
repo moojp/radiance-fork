@@ -386,6 +386,7 @@ public:
 private:
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
+    friend struct FleetLoadCancelTestAccess;
     friend struct FleetLoadRetryTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
@@ -423,6 +424,10 @@ private:
      * kEvict: it leaves or gives room (its ttl ran out, an admin park, or another worker taking
      * room from it). */
     enum Op { kIdle = 0, kLoad, kRestore, kEvict, kUnload, kFill, kYield };
+    /* Who asked a load or restore to stop: none, an admin load's client that left (it stops only
+     * if still nothing demands the model at its next safe point), the same once that point has
+     * stopped it (it stays stopped), or an unload (it stops). */
+    enum Cancel { kCancelNone = 0, kCancelUnwanted, kCancelStopped, kCancelAlways };
 
     struct Model {
         ModelEntry entry;
@@ -453,6 +458,9 @@ private:
         bool                               load_again = false;
         /* Its start's host memory can never be had (never_fits): why, for its failure. */
         std::string                        no_room;
+        /* Its load or restore is to stop at its next safe point (cancel_load, stop_here): a
+         * Cancel; cleared, under mu_, as the op ends (finish_cancel). */
+        std::atomic<int>                   cancel{ 0 };
         std::thread                        worker;
         uint64_t                           seq = 0;
         /* Under mu_ (HTTP threads read them). */
@@ -476,6 +484,7 @@ private:
         std::string error;
         bool        resident = false;    /* serving */
         bool        parked = false;      /* held, with part or all of it off the cards */
+        int64_t     cancels = 0;         /* loads and restores stopped by cancel_load */
         std::map<int, int64_t> out;      /* parked: bytes off each card */
         uint64_t    parked_ns = 0;
         uint64_t    on_ns = 0;            /* when it last came onto its cards (load or restore) */
@@ -581,6 +590,19 @@ private:
     bool   alone_on_host(const Model& m);
     bool   host_wait_ahead(const Model& m);
     std::string never_fits(const Model& m, int64_t need);
+    /* Something waits for `m`: a request queued or in flight, an admin load still connected, or
+     * its pin. Takes mu_. */
+    bool   demanded(const Model& m);
+    /* On the loop thread: asks the load or restore of `name` in flight to stop (Model::cancel)
+     * and, when nothing demands it, drops its load not started yet. With `unwanted`, nothing at
+     * all when something demands it. True when one in flight was asked. */
+    bool   cancel_load(const std::string& name, bool unwanted);
+    /* A safe point of a load or restore: true when it is to stop here (Model::cancel), and at
+     * every later one. */
+    bool   stop_here(Model& m);
+    /* The load or restore asked to stop has stopped or ended; see its definition. */
+    void   finish_cancel(Model& m);
+    void   stay_cold(Model& m);
     int64_t host_held();
     int64_t host_room();
     void   join_spill(Model& m);
@@ -745,6 +767,10 @@ private:
     bool                                loop_stopped_ = false;
     std::deque<std::function<void(bool)>> cmds_;
     std::vector<Reservation>            reserved_;   /* under mu_ */
+    /* Under mu_: admin load requests still connected and waiting, by model. */
+    std::map<std::string, int>          admin_waits_;
+    /* Loop thread: demands cancel_load dropped, taken out of the round's work. */
+    std::vector<std::string>            dropped_;
 };
 
 Fleet::Fleet(FleetConfig fc)
@@ -1643,6 +1669,10 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
     std::map<int, int64_t> free_was;
     for (auto& [c, n] : need) free_was[c] = free_on(c);
     for (;;) {
+        if (stop_here(m)) {
+            *why = "its load was cancelled";
+            return RAD_E_NOMEM;
+        }
         int rc;
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
@@ -2098,7 +2128,7 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     const int64_t tries = warm ? 1 : own == 0 ? std::max<int64_t>(fc_.load_timeout_ms / 200, 300) : 300;
     const WaitClock wait_clock(m.wait_since_ns);
     const Raised flag(m.waiting_host);
-    for (int64_t i = 0; i < tries && !ok && !g_stop.load(); ++i) {
+    for (int64_t i = 0; i < tries && !ok && !g_stop.load() && !stop_here(m); ++i) {
         if (!warm && host_wait_ahead(m)) {
             RAD_INFO("model %s: an earlier load waits for host memory; this one starts again once "
                      "that one is in", m.entry.name.c_str());
@@ -2469,6 +2499,78 @@ void Fleet::fail(Model& m, const std::string& why) {
     front_.fail(m.entry.name, why, 15000);
 }
 
+bool Fleet::demanded(const Model& m) {
+    if (m.pinned.load(std::memory_order_acquire)) return true;
+    const server::Front::Activity a = front_.activity(m.entry.name);
+    if (a.leases > 0 || a.waiting > 0) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    return admin_waits_.count(m.entry.name) > 0;
+}
+
+bool Fleet::cancel_load(const std::string& name, bool unwanted) {
+    Model* m = find(name);
+    if (!m) return false;
+    const bool wanted = demanded(*m);
+    if (unwanted && wanted) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    /* Not started yet (queued, or behind work of its own): its demand goes. A request waiting
+     * asks again on its own (Front::wait), so this is only done when none does. */
+    if (!wanted) {
+        demands_.erase(std::remove(demands_.begin(), demands_.end(), name), demands_.end());
+        dropped_.push_back(name);
+    }
+    const int op = m->op.load();
+    if (op != kLoad && op != kRestore) return false;
+    const int kind = unwanted ? kCancelUnwanted : kCancelAlways;
+    if (m->cancel.load() < kind) m->cancel.store(kind);
+    return true;
+}
+
+bool Fleet::stop_here(Model& m) {
+    int c = m.cancel.load();
+    /* A request that came since the admin load's client left keeps the load. */
+    if (c == kCancelUnwanted) {
+        const int to = demanded(m) ? kCancelNone : kCancelStopped;
+        if (m.cancel.compare_exchange_strong(c, to)) c = to;
+    }
+    return c != kCancelNone;
+}
+
+void Fleet::stay_cold(Model& m) {
+    m.room_retries = 0;
+    m.warm.store(false);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        m.resident = false;
+        m.cards.clear();
+    }
+    front_.abandon(m.entry.name);
+}
+
+/* Called as the op ends with Model::cancel raised, at a safe point or after the op came through
+ * all of them. An unload's cancel unloads what was built, draining what it served meanwhile; a
+ * device fence that refuses keeps it serving. An admin client's that left keeps a model that came
+ * in, or stayed parked. Either leaves one with nothing built cold. */
+void Fleet::finish_cancel(Model& m) {
+    const int kind = m.cancel.load();
+    if (m.engine && kind == kCancelAlways) (void)unload(m, fc_.drain_timeout_ms, "its load was cancelled");
+    bool stopped = false;
+    if (!m.engine) {
+        stay_cold(m);
+        RAD_INFO("model %s: its load was cancelled; it stays cold", m.entry.name.c_str());
+        stopped = true;
+    } else if (m.parked) {
+        /* A restore that stopped, or whose unload a fence refused: parked again, not loading. */
+        front_.abandon(m.entry.name);
+        front_.set_parked(m.entry.name, true);
+        RAD_INFO("model %s: its restore was cancelled; it stays parked", m.entry.name.c_str());
+        stopped = kind != kCancelAlways;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stopped) ++m.cancels;
+    m.cancel.store(kCancelNone);
+}
+
 bool Fleet::start_op(Model& m, int op) {
     int expect = kIdle;
     if (!m.op.compare_exchange_strong(expect, op)) return false;
@@ -2480,7 +2582,17 @@ bool Fleet::start_op(Model& m, int op) {
         else if (op == kEvict) park_op(m, "idle for its ttl");
         else if (op == kFill) fill_op(m);
         else if (op == kYield) yield_op(m);
-        m.op.store(kIdle);
+        /* A cancel asked up to the moment the op goes idle is seen here, past the last safe point. */
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (m.cancel.load() == kCancelNone) {
+                    m.op.store(kIdle);
+                    break;
+                }
+            }
+            finish_cancel(m);
+        }
         if (std::exchange(m.load_again, false)) demand(m.entry.name);
         std::lock_guard<std::mutex> lk(mu_);
         cv_.notify_all();
@@ -2597,6 +2709,8 @@ void Fleet::restore_op(Model& m) {
     for (;;) {
         /* Until it has given way, it waits a short while at a time, so the check below runs. */
         (void)make_room_waiting(m, need, &why, {}, yielded ? -1 : 2000);
+        /* Asked to stop (finish_cancel decides what becomes of it). */
+        if (stop_here(m)) return;
         room.lock();
         rrc = make_room(m, need, &why);
         if (rrc >= 0 || g_stop.load()) break;
@@ -2718,6 +2832,7 @@ void Fleet::load_op(Model& m) {
         fail(m, "its repository could not be fetched (see the log)");
         return;
     }
+    if (stop_here(m)) return;
     const InFlight in_flight(loads_in_flight_);
     settle_flex();
     { std::lock_guard<std::mutex> lk(flex_mu_); }   /* a growth already decided lands first */
@@ -2778,7 +2893,7 @@ void Fleet::load_op(Model& m) {
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
-            for (int64_t i = 0; i < host_tries; ++i) {
+            for (int64_t i = 0; i < host_tries && !stop_here(m); ++i) {
                 /* A load in flight counts twice, so beside one parked models go only once that
                  * has had time to pass. With none in flight the figure is exact and they go at
                  * once: a load does not wait ten seconds for memory an idle model pins. */
@@ -2792,6 +2907,10 @@ void Fleet::load_op(Model& m) {
                 room.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 room.lock();
+            }
+            if (stop_here(m)) {
+                room.unlock();
+                return;
             }
             if (free_host < pools) {
                 const std::string w = "it pins " + humanb(pools) + " of host memory and only " +
@@ -2823,6 +2942,11 @@ void Fleet::load_op(Model& m) {
                                               m.warm.load() ? 0 : -1);
             room.lock();
             if (g_stop.load()) {
+                room.unlock();
+                return;
+            }
+            if (stop_here(m)) {
+                drop_reservation();
                 room.unlock();
                 return;
             }
@@ -2867,9 +2991,11 @@ void Fleet::load_op(Model& m) {
         /* Out of memory while other loads were starting beside it: the room it was granted was
          * someone's in flight, so it starts again rather than fail what is queued for it. */
         const bool beside = st == RAD_E_NOMEM && loads_in_flight_.load() > 1;
+        /* Stopped (cancel): it neither starts again nor fails. Decided here, once. */
+        const bool stop = stop_here(m);
         const bool retry = (m.room_retry.exchange(false) || beside) && m.room_retries < 20 &&
-                           !m.warm.load() && m.no_room.empty();
-        if (!retry && !m.warm.load()) e->print_startup_report(s);
+                           !m.warm.load() && m.no_room.empty() && !stop;
+        if (!retry && !m.warm.load() && !stop) e->print_startup_report(s);
         drop_reservation();
         std::map<int, int64_t> held;
         for (int c : chosen) held[c] = dev_owner_bytes(e->owner(), c);
@@ -2893,6 +3019,7 @@ void Fleet::load_op(Model& m) {
                 (void)trim_quiet_queues(m, empty_cards, 0, "failed load");
             }
         }
+        if (stop) return;
         if (retry) {
             ++m.room_retries;
             RAD_INFO("model %s: its room is held by loads that start after it; it starts again once "
@@ -2934,6 +3061,7 @@ void Fleet::load_op(Model& m) {
         }
         e.reset();
         front_.detach(name, 0);
+        if (stop_here(m)) return;
         fail(m, "it stopped before it served (see the log)");
         return;
     }
@@ -3963,19 +4091,44 @@ void Fleet::add_routes() {
         }
         if (action == "load") {
             front_.retry(name);
-            demand(name);
             /* Waits for the load unless ?wait=0. */
-            if (q.query.count("wait") && q.query.at("wait") == "0")
+            if (q.query.count("wait") && q.query.at("wait") == "0") {
+                demand(name);
                 return server::HttpResponse::json_body(202, json({ { "id", name }, { "state", "loading" } }).dump());
+            }
+            /* While it waits, the load is demanded (Fleet::demanded); a client that leaves takes
+             * that with it, and a load nothing else waits for stops. */
+            int64_t cancels = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++admin_waits_[name];
+                if (Model* m = find(name)) cancels = m->cancels;
+            }
+            auto release = [this, name](Fleet*) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--admin_waits_[name] <= 0) admin_waits_.erase(name);
+            };
+            std::unique_ptr<Fleet, decltype(release)> admin_wait(this, release);
+            demand(name);
             const auto until = std::chrono::steady_clock::now() +
                                std::chrono::milliseconds(view().load_timeout_ms);
             for (;;) {
-                if (q.peer_gone()) return server::HttpResponse::text(499, "client closed");
+                if (q.peer_gone()) {
+                    admin_wait.reset();
+                    post([this, name](bool run) {
+                        if (run && cancel_load(name, /*unwanted=*/true))
+                            RAD_INFO("model %s: its admin load's client left and nothing else waits "
+                                     "for it; the load stops", name.c_str());
+                    });
+                    return server::HttpResponse::text(499, "client closed");
+                }
                 if (g_stop.load() || front_.stopping())
                     return bad(q, 503, "server is stopping");
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    if (!find(name)) return bad(q, 404, "no model '" + name + "' is configured");
+                    const Model* m = find(name);
+                    if (!m) return bad(q, 404, "no model '" + name + "' is configured");
+                    if (m->cancels != cancels) return bad(q, 409, "its load was cancelled");
                 }
                 const server::Front::Activity a = front_.activity(name);
                 if (a.state == server::Front::State::Open) break;
@@ -3991,8 +4144,20 @@ void Fleet::add_routes() {
         }
         if (action == "unload" || action == "park") {
             const bool unl = action == "unload";
+            int64_t cancels = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (const Model* m = find(name)) cancels = m->cancels;
+            }
             const auto r = run_cmd([this, name, unl] {
                 Model* m = find(name);
+                /* A load or restore in flight stops at its next safe point and the model is
+                 * unloaded (finish_cancel); one not started yet is dropped. */
+                if (unl && m) {
+                    const int op = m->op.load();
+                    if (m->entry.pin && (op == kLoad || op == kRestore)) return std::string("pinned");
+                    if (cancel_load(name, /*unwanted=*/false)) return std::string("cancelling");
+                }
                 if (!m || !m->engine) return std::string(unl ? "" : "not loaded");
                 if (m->entry.pin) return std::string("pinned");
                 /* Never wedge Fleet::loop() for minutes behind a model that is waiting on room
@@ -4012,6 +4177,28 @@ void Fleet::add_routes() {
             }, view().drain_timeout_ms + 120000);
             if (!r.first)
                 return server::HttpResponse::json_body(202, json({ { "id", name }, { "state", unl ? "unloading" : "parking" } }).dump());
+            if (r.second == "cancelling") {
+                const auto until = std::chrono::steady_clock::now() +
+                                   std::chrono::milliseconds(view().drain_timeout_ms + 120000);
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        const Model* m = find(name);
+                        if (!m) break;
+                        if (m->cancel.load() == kCancelNone) {
+                            /* An unload's cancel counts once the engine is gone (finish_cancel). */
+                            if (m->cancels == cancels)
+                                return bad(q, 409, "model '" + name + "': device fence prevents unload; "
+                                                   "memory remains owned");
+                            break;
+                        }
+                    }
+                    if (std::chrono::steady_clock::now() > until || g_stop.load())
+                        return server::HttpResponse::json_body(202, json({ { "id", name }, { "state", "unloading" } }).dump());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                return ok({ { "id", name }, { "state", "cold" } });
+            }
             if (r.second == "pinned") return bad(q, 409, "model '" + name + "' is pinned; unpin it first");
             if (!r.second.empty()) return bad(q, 409, "model '" + name + "': " + r.second);
             return ok({ { "id", name }, { "state", unl ? "cold" : "parked" } });
@@ -4106,6 +4293,8 @@ void Fleet::loop() {
         for (const std::string& n : waiting)
             if (std::find(want.begin(), want.end(), n) == want.end()) want.push_back(n);
         waiting.clear();
+        for (const std::string& n : dropped_) want.erase(std::remove(want.begin(), want.end(), n), want.end());
+        dropped_.clear();
         for (const std::string& n : want) {
             if (g_stop.load()) break;
             Model* m = find(n);

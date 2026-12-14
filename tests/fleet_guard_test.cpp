@@ -128,6 +128,106 @@ struct FleetHostFillTestAccess {
     }
 };
 
+struct FleetLoadCancelTestAccess {
+    static std::unique_ptr<Fleet> one_model(FleetConfig* config) {
+        CHECK_EQ(parse("models:\n  q:\n    model: /m/q.rad\n", "load-cancel.yaml", config), RAD_OK);
+        auto fleet = std::make_unique<Fleet>(*config);
+        fleet->front_.add("q", {}, config->load_timeout_ms, false);
+        return fleet;
+    }
+
+    /* A load asked to stop leaves the model cold without failing it, and the ask ends with the
+     * op; a wait for room returns at once. */
+    static void cancelled_load_stays_cold() {
+        FleetConfig config;
+        auto fleet = one_model(&config);
+        Fleet::Model* m = fleet->find("q");
+        REQUIRE(m != nullptr);
+        CHECK(!fleet->cancel_load("q", false));   /* no load in flight */
+        m->cancel.store(Fleet::kCancelAlways);
+        std::string why;
+        CHECK_EQ(fleet->make_room_waiting(*m, { { 0, 1 } }, &why, nullptr, -1), RAD_E_NOMEM);
+        CHECK_EQ(why, std::string("its load was cancelled"));
+        REQUIRE(fleet->start_op(*m, Fleet::kLoad));
+        m->worker.join();
+        CHECK_EQ(m->op.load(), (int)Fleet::kIdle);
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelNone);
+        CHECK_EQ(m->cancels, 1);
+        CHECK_EQ(m->failures, 0);
+        CHECK(m->engine == nullptr);
+        CHECK(fleet->front_.activity("q").state == server::Front::State::Cold);
+        /* A cancelled warm load is an ordinary one afterwards. */
+        m->warm.store(true);
+        m->cancel.store(Fleet::kCancelAlways);
+        REQUIRE(fleet->start_op(*m, Fleet::kLoad));
+        m->worker.join();
+        CHECK(!m->warm.load());
+        /* A failure of the op's own keeps its retry wait. */
+        fleet->front_.fail("q", "bad file", 15000);
+        m->cancel.store(Fleet::kCancelAlways);
+        fleet->finish_cancel(*m);
+        CHECK(fleet->front_.activity("q").state == server::Front::State::Failed);
+    }
+
+    /* A cancel that comes after the op's last safe point is still seen as it ends. */
+    static void late_cancel_is_seen_as_the_op_ends() {
+        FleetConfig config;
+        auto fleet = one_model(&config);
+        Fleet::Model* m = fleet->find("q");
+        REQUIRE(m != nullptr);
+        m->cancel.store(Fleet::kCancelUnwanted);
+        REQUIRE(fleet->start_op(*m, Fleet::kFill));
+        m->worker.join();
+        CHECK_EQ(m->op.load(), (int)Fleet::kIdle);
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelNone);
+        CHECK_EQ(m->cancels, 1);
+    }
+
+    /* An admin load whose client left stops only while nothing else waits for it, re-checked
+     * at the safe point; a load not started yet loses its queued demand. */
+    static void unwanted_cancel_spares_demanded_load() {
+        FleetConfig config;
+        auto fleet = one_model(&config);
+        Fleet::Model* m = fleet->find("q");
+        REQUIRE(m != nullptr);
+        fleet->demand("q");
+        CHECK(!fleet->cancel_load("q", true));
+        CHECK(fleet->demands_.empty());
+        REQUIRE_EQ(fleet->dropped_.size(), 1u);
+        fleet->dropped_.clear();
+        m->op.store(Fleet::kLoad);
+        CHECK(!fleet->demanded(*m));
+        fleet->admin_waits_["q"] = 1;
+        fleet->demand("q");
+        CHECK(fleet->demanded(*m));
+        CHECK(!fleet->cancel_load("q", true));
+        CHECK_EQ(fleet->demands_.size(), 1u);
+        fleet->admin_waits_.clear();
+        m->pinned.store(true);
+        CHECK(!fleet->cancel_load("q", true));
+        CHECK(fleet->cancel_load("q", false));
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelAlways);
+        m->cancel.store(Fleet::kCancelNone);
+        m->pinned.store(false);
+        CHECK(fleet->cancel_load("q", true));
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelUnwanted);
+        /* A request (here an admin load) that came since keeps the load. */
+        fleet->admin_waits_["q"] = 1;
+        CHECK(!fleet->stop_here(*m));
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelNone);
+        fleet->admin_waits_.clear();
+        CHECK(fleet->cancel_load("q", true));
+        CHECK(fleet->stop_here(*m));
+        CHECK_EQ(m->cancel.load(), (int)Fleet::kCancelStopped);
+        /* Once stopped it stays stopped, whatever comes after. */
+        fleet->admin_waits_["q"] = 1;
+        CHECK(fleet->stop_here(*m));
+        fleet->admin_waits_.clear();
+        m->cancel.store(Fleet::kCancelNone);
+        m->op.store(Fleet::kIdle);
+    }
+};
+
 struct FleetLoadRetryTestAccess {
     /* The loop passes over a demand for a model that is loading, so a load that ends to start
      * again is asked for only once its op is idle. */
@@ -443,6 +543,37 @@ struct FleetSwapHoldTestAccess {
         CHECK(!f.fleet->swap_held(*f.primary, queued, f.secondary, now));
     }
 
+    /* As its op ends, a cancel from a client that left keeps a model that came in; an unload's
+     * unloads it. */
+    static void finished_cancel_keeps_or_unloads() {
+        Fixture f;
+        init_fixture("", &f);
+        /* A stopped restore leaves the model parked, and the Front says so. */
+        f.primary->parked = true;
+        f.fleet->front_.detach("primary", 0);
+        f.fleet->front_.loading("primary");
+        f.primary->cancel.store(Fleet::kCancelStopped);
+        f.fleet->finish_cancel(*f.primary);
+        CHECK(f.primary->engine != nullptr);
+        CHECK(f.fleet->front_.activity("primary").state == server::Front::State::Parked);
+        CHECK_EQ(f.primary->cancels, 1);
+        f.primary->cancels = 0;
+        f.primary->parked = false;
+        f.fleet->front_.attach("primary", {}, f.srv.get());
+        f.primary->cancel.store(Fleet::kCancelUnwanted);
+        f.fleet->finish_cancel(*f.primary);
+        CHECK(f.primary->engine != nullptr);
+        CHECK(f.primary->resident);
+        CHECK_EQ(f.primary->cancels, 0);
+        CHECK_EQ(f.primary->cancel.load(), (int)Fleet::kCancelNone);
+        f.primary->cancel.store(Fleet::kCancelAlways);
+        f.fleet->finish_cancel(*f.primary);
+        CHECK(f.primary->engine == nullptr);
+        CHECK(!f.primary->resident);
+        CHECK_EQ(f.primary->cancels, 1);
+        CHECK(f.fleet->front_.activity("primary").state == server::Front::State::Cold);
+    }
+
     static void skips_pinned_and_parked() {
         Fixture f;
         init_fixture("swap-hold: 5s", &f);
@@ -711,6 +842,15 @@ TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();
 }
+TEST(cancelled_load_stays_cold) {
+    rad::fleet::FleetLoadCancelTestAccess::cancelled_load_stays_cold();
+}
+TEST(unwanted_cancel_spares_demanded_load) {
+    rad::fleet::FleetLoadCancelTestAccess::unwanted_cancel_spares_demanded_load();
+}
+TEST(late_cancel_is_seen_as_the_op_ends) {
+    rad::fleet::FleetLoadCancelTestAccess::late_cancel_is_seen_as_the_op_ends();
+}
 TEST(load_that_starts_again_is_asked_for_once_idle) {
     rad::fleet::FleetLoadRetryTestAccess::asks_again_once_idle();
 }
@@ -731,6 +871,7 @@ TEST(never_fitting_load_fails_at_once) {
 }
 TEST(swap_hold_off_by_default) { rad::fleet::FleetSwapHoldTestAccess::off_by_default(); }
 TEST(swap_hold_keeps_busy_model_until_idle_or_limit) { rad::fleet::FleetSwapHoldTestAccess::holds_busy_until_idle_or_limit(); }
+TEST(finished_cancel_keeps_or_unloads) { rad::fleet::FleetSwapHoldTestAccess::finished_cancel_keeps_or_unloads(); }
 TEST(swap_hold_holds_queued_waiters_without_lease) { rad::fleet::FleetSwapHoldTestAccess::holds_queued_waiters_without_lease(); }
 TEST(swap_hold_skips_pinned_and_parked) { rad::fleet::FleetSwapHoldTestAccess::skips_pinned_and_parked(); }
 TEST(swap_hold_make_host_room_honors_hold_then_unloads) { rad::fleet::FleetSwapHoldTestAccess::make_host_room_honors_swap_hold(); }
