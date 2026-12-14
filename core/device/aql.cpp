@@ -1312,7 +1312,17 @@ inline int reserve(Stream* s, uint64_t* out) {
  * chained launch's or not: no launch was ordered against the write. */
 inline void host_writes_out(Stream* s) {
     _mm_sfence();
-    if (s->hdp) *s->hdp = 1;
+    if (s->hdp) {
+        *s->hdp = 1;
+        /* The flush request is a posted PCIe write, so the CPU moves on before the GPU has
+         * flushed its host data path (HDP). The doorbell the caller rings next can then start
+         * the kernel on stale arguments, usually what this ring slot held before the ring
+         * wrapped. PCIe does not let the read pass the write, and the GPU answers it only after
+         * the flush (without the read we saw kernels run with old arguments; with it, none),
+         * so the arguments are in VRAM before the doorbell. This costs one uncached round trip
+         * per dispatch; do not remove it. */
+        (void)*s->hdp;
+    }
 }
 
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
@@ -2795,7 +2805,10 @@ RadTape a_tape_end(int keep) {
         _mm_sfence();
         /* ka may recycle recently freed VRAM still hot in GPU L2; flush HDP and bump host_epoch
          * so the first play of this tape invalidates L2 before any plain kernel reads t->karg. */
-        if (!d.host_kargs && d.hdp_flush) *d.hdp_flush = 1;
+        if (!d.host_kargs && d.hdp_flush) {
+            *d.hdp_flush = 1;
+            (void)*d.hdp_flush;   /* completed, not only posted (host_writes_out) */
+        }
         d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
         t->karg = static_cast<char*>(ka);
         note_alloc(ka, (int64_t)t->karg_host.size(), -1);
