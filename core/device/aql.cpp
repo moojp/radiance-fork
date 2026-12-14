@@ -96,7 +96,14 @@ namespace {
 constexpr uint64_t kStreamMagic = 0x5241442d41514c53ull;   /* "RAD-AQLS" */
 constexpr uint64_t kEventMagic  = 0x5241442d41514c45ull;   /* "RAD-AQLE" */
 constexpr uint64_t kTapeMagic   = 0x5241442d41514c54ull;   /* "RAD-AQLT" */
-constexpr uint32_t kQueuePackets = 4096;
+/* The hardware queue's depth in packets. RADIANCE_AQL_QUEUE_PACKETS (a power of two, 4096 to
+ * 65536) overrides it, for measuring how far the host may run ahead of the card. */
+static uint32_t queue_packets_env() {
+    const char* e = std::getenv("RADIANCE_AQL_QUEUE_PACKETS");
+    const long v = e ? std::strtol(e, nullptr, 10) : 0;
+    return (v >= 4096 && v <= 65536 && (v & (v - 1)) == 0) ? (uint32_t)v : 4096u;
+}
+static const uint32_t kQueuePackets = queue_packets_env();
 constexpr uint32_t kKargSlot     = 1024;
 constexpr uint32_t kKargMax      = kKargSlot - 256;
 constexpr int      kMaxDevices   = 64;
