@@ -113,6 +113,106 @@ __device__ __forceinline__ float dot4_f16x4(uint32_t a0, uint32_t a1, uint32_t b
     return acc;
 }
 
+/* One chunk of K for the kernel below. TAIL is the short last chunk, gc < CG groups: K need only be
+ * a multiple of 128, so the last chunk may hold fewer groups than 2048 / MT codes (Gemma 4 31B's
+ * K = 5376 is 2.625 chunks at MT 1). The full chunks carry no bounds checks; only the tail
+ * instance pays for them. */
+template <int MT, int CDT, bool TAIL>
+__device__ __forceinline__ void gemm_inta8_chunk(const int8_t* __restrict__ a, const uint8_t* __restrict__ b,
+                                                 const uint16_t* __restrict__ sb, int sb_rb, int M, int chunk,
+                                                 int a_pitch, int ch, int gc, int n, bool live, int warp,
+                                                 int m, int kl, int row_bytes, int cq,
+                                                 uint2* sA, float* sT, const float* sSa, float& acc)
+{
+    constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
+    constexpr int CL = 64;                            /* codes per lane per chunk */
+    constexpr int NLOAD = (CL * CDT) / 128;           /* 16-byte loads: the lane's window */
+    const int kc4 = (gc * kGroup) >> 2;               /* the tail's staged cells per row */
+    (void)kc4;
+    /* Stage the chunk's activation rows, widened and step-unpermuted. Cells are four codes:
+     * MT * CHUNK/4 = 512 at every MT, two per thread. */
+    for (int i = threadIdx.x; i < MT * (chunk >> 2); i += kBlockThreads) {
+        const int r = i / (chunk >> 2), c = i % (chunk >> 2);
+        uint32_t w = 0;
+        if (r < M && (!TAIL || c < kc4))
+            w = *(const uint32_t*)(a + (long long)r * a_pitch +
+                                   dword_pos((int64_t)ch * (chunk >> 2) + c));
+        const int q = r * (chunk >> 2) + c;
+        uint32_t lo, hi;
+        i8x4_to_f16x2(w, lo, hi);
+        sA[p_ix(q)] = make_uint2(lo, hi);
+    }
+    __syncthreads();
+
+    /* In the short last chunk a k-lane whose group lies past K reads its pair's slot in the
+     * chunk's first group, which is in bounds, and takes a zero scale: the loads stay
+     * unconditional and the pair still folds. */
+    const bool kin = !TAIL || (kl >> 1) < gc;
+    const int klx = (!TAIL || kin) ? kl : (kl & 1);
+    if (live) {
+        /* 64 codes: 32 bytes at I4, 64 at I8, starting at code kl * 64 of the chunk. The
+         * row pitch keeps every 16-byte load aligned. */
+        const uint8_t* bp = b + (long long)n * row_bytes + (int64_t)ch * cq +
+                            klx * (CL / 2) * (CDT / 4);
+        uint4 qw[NLOAD];
+#pragma unroll
+        for (int L = 0; L < NLOAD; ++L)
+            __builtin_memcpy(&qw[L], bp + 16 * L, 16);
+        /* One value per quad: at I4 the two-byte window as a 16-bit element, at I8 the dword.
+         * The I4 window is read as a 16-bit element at its own address, because shifting a
+         * dword array by a byte amount miscompiles on the gfx1102 backend. */
+        uint32_t wd[(CL >> 2)];
+        if (CDT == 4) {
+            uint16_t wq[CL / 2];
+#pragma unroll
+            for (int L = 0; L < NLOAD; ++L)
+                __builtin_memcpy(&wq[8 * L], &qw[L], 16);
+#pragma unroll
+            for (int v = 0; v < (CL >> 2); ++v)
+                wd[v] = wq[v];
+        } else {
+#pragma unroll
+            for (int L = 0; L < NLOAD; ++L)
+                { wd[4 * L + 0] = qw[L].x; wd[4 * L + 1] = qw[L].y;
+                  wd[4 * L + 2] = qw[L].z; wd[4 * L + 3] = qw[L].w; }
+        }
+
+        const int qb = m * (chunk >> 2) + kl * (CL >> 2);
+        /* 16 quads, decoded before the dot. */
+        uint32_t cb[(CL >> 2)][2];
+#pragma unroll
+        for (int v = 0; v < (CL >> 2); ++v) {
+            if (CDT == 4) i4x4_to_f16x2(wd[v] & 0xFFFFu, cb[v][0], cb[v][1]);
+            else           i8x4_to_f16x2(wd[v], cb[v][0], cb[v][1]);
+        }
+        float p = 0.0f;                            /* the lane's half-group, an exact integer */
+#pragma unroll
+        for (int v = 0; v < (CL >> 2); ++v) {
+            const uint2 av = sA[p_ix(qb + v)];
+            p = dot4_f16x4(av.x, av.y, cb[v][0], cb[v][1], p);
+        }
+
+        /* Fold the pair: lanes l and l^MT are the same row, the two halves of one group. */
+        const float isg = p + __shfl_xor(p, MT);
+
+        const int g = ch * CG + (kl >> 1);
+        const float sc = kin ? f16_to_f32(sb[(long long)n * sb_rb + g]) : 0.0f;
+        const float term = (isg * sSa[m]) * sc;    /* the reference's parentheses */
+        /* One slot per (row, group-in-chunk); MT*CG is 16 at every MT. Both half-lanes of
+         * a group write the same folded value. */
+        sT[warp * 16 + m * CG + (kl >> 1)] = term;
+    }
+    __syncthreads();
+    /* The chunk's groups in ascending g, into the row's owner lane: f32 adds are not
+     * associative and the reference walks g ascending. */
+    if (live && kl == 0) {
+#pragma unroll
+        for (int j = 0; j < CG; ++j)
+            if (m < M && (!TAIL || j < gc)) acc += sT[warp * 16 + m * CG + j];
+    }
+    __syncthreads();
+}
+
 template <int MT, int CDT>
 __global__ void __launch_bounds__(kBlockThreads) R3D_WAVES(2)
 gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
@@ -122,8 +222,6 @@ gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
 {
     constexpr int KL = kWave / MT;                    /* k-lanes per activation row */
     constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
-    constexpr int CL = 64;                            /* codes per lane per chunk */
-    constexpr int NLOAD = (CL * CDT) / 128;           /* 16-byte loads: the lane's window */
 
     __shared__ __align__(16) uint2 sA[kTileQuads];    /* MT rows x CHUNK/4 f16, swizzled */
     __shared__ float sT[kWaves * 16];                 /* warp*16 + m*CG + j */
@@ -139,91 +237,18 @@ gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
     const int kl = lane / MT;
     const int row_bytes = b_rb;                     /* the codes' byte pitch, from the shim */
     const int cq = (CDT == 4) ? (chunk >> 1) : chunk;   /* the chunk's code bytes */
-    const int nchunk = K / chunk;
+    const int nchunk = K / chunk;                   /* the full chunks; a short one may follow */
 
     if (lane < MT) sSa[lane] = lane < M ? sa[lane] : 0.0f;
     __syncthreads();
 
     float acc = 0.0f;
-    for (int ch = 0; ch < nchunk; ++ch) {
-        /* Stage the chunk's activation rows, widened and step-unpermuted. Cells are four codes:
-         * MT * CHUNK/4 = 512 at every MT, two per thread. */
-        for (int i = threadIdx.x; i < MT * (chunk >> 2); i += kBlockThreads) {
-            const int r = i / (chunk >> 2), c = i % (chunk >> 2);
-            uint32_t w = 0;
-            if (r < M)
-                w = *(const uint32_t*)(a + (long long)r * a_pitch +
-                                       dword_pos((int64_t)ch * (chunk >> 2) + c));
-            const int q = r * (chunk >> 2) + c;
-            uint32_t lo, hi;
-            i8x4_to_f16x2(w, lo, hi);
-            sA[p_ix(q)] = make_uint2(lo, hi);
-        }
-        __syncthreads();
-
-        if (live) {
-            /* 64 codes: 32 bytes at I4, 64 at I8, starting at code kl * 64 of the chunk. The
-             * row pitch keeps every 16-byte load aligned. */
-            const uint8_t* bp = b + (long long)n * row_bytes + (int64_t)ch * cq +
-                                kl * (CL / 2) * (CDT / 4);
-            uint4 qw[NLOAD];
-#pragma unroll
-            for (int L = 0; L < NLOAD; ++L)
-                __builtin_memcpy(&qw[L], bp + 16 * L, 16);
-            /* One value per quad: at I4 the two-byte window as a 16-bit element, at I8 the dword.
-             * The I4 window is read as a 16-bit element at its own address, because shifting a
-             * dword array by a byte amount miscompiles on the gfx1102 backend. */
-            uint32_t wd[(CL >> 2)];
-            if (CDT == 4) {
-                uint16_t wq[CL / 2];
-#pragma unroll
-                for (int L = 0; L < NLOAD; ++L)
-                    __builtin_memcpy(&wq[8 * L], &qw[L], 16);
-#pragma unroll
-                for (int v = 0; v < (CL >> 2); ++v)
-                    wd[v] = wq[v];
-            } else {
-#pragma unroll
-                for (int L = 0; L < NLOAD; ++L)
-                    { wd[4 * L + 0] = qw[L].x; wd[4 * L + 1] = qw[L].y;
-                      wd[4 * L + 2] = qw[L].z; wd[4 * L + 3] = qw[L].w; }
-            }
-
-            const int qb = m * (chunk >> 2) + kl * (CL >> 2);
-            /* 16 quads, decoded before the dot. */
-            uint32_t cb[(CL >> 2)][2];
-#pragma unroll
-            for (int v = 0; v < (CL >> 2); ++v) {
-                if (CDT == 4) i4x4_to_f16x2(wd[v] & 0xFFFFu, cb[v][0], cb[v][1]);
-                else           i8x4_to_f16x2(wd[v], cb[v][0], cb[v][1]);
-            }
-            float p = 0.0f;                            /* the lane's half-group, an exact integer */
-#pragma unroll
-            for (int v = 0; v < (CL >> 2); ++v) {
-                const uint2 av = sA[p_ix(qb + v)];
-                p = dot4_f16x4(av.x, av.y, cb[v][0], cb[v][1], p);
-            }
-
-            /* Fold the pair: lanes l and l^MT are the same row, the two halves of one group. */
-            const float isg = p + __shfl_xor(p, MT);
-
-            const int g = ch * CG + (kl >> 1);
-            const float sc = f16_to_f32(sb[(long long)n * sb_rb + g]);
-            const float term = (isg * sSa[m]) * sc;    /* the reference's parentheses */
-            /* One slot per (row, group-in-chunk); MT*CG is 16 at every MT. Both half-lanes of
-             * a group write the same folded value. */
-            sT[warp * 16 + m * CG + (kl >> 1)] = term;
-        }
-        __syncthreads();
-        /* The chunk's groups in ascending g, into the row's owner lane: f32 adds are not
-         * associative and the reference walks g ascending. */
-        if (live && kl == 0) {
-#pragma unroll
-            for (int j = 0; j < CG; ++j)
-                if (m < M) acc += sT[warp * 16 + m * CG + j];
-        }
-        __syncthreads();
-    }
+    for (int ch = 0; ch < nchunk; ++ch)
+        gemm_inta8_chunk<MT, CDT, false>(a, b, sb, sb_rb, M, chunk, a_pitch, ch, CG, n, live, warp,
+                                         m, kl, row_bytes, cq, sA, sT, sSa, acc);
+    if (const int gt = (K - nchunk * chunk) / kGroup)
+        gemm_inta8_chunk<MT, CDT, true>(a, b, sb, sb_rb, M, chunk, a_pitch, nchunk, gt, n, live, warp,
+                                        m, kl, row_bytes, cq, sA, sT, sSa, acc);
 
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
 }
@@ -252,8 +277,7 @@ extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
     const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    const int chunk = 2048 / mt;                  /* a short last chunk is served */
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;
@@ -284,8 +308,7 @@ extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale
     if (M > kMTMax) return -2;
     if (K % kGroup) return -2;
     const int mt = mt_for(M);
-    const int chunk = 2048 / mt;
-    if (K % chunk) return -2;
+    const int chunk = 2048 / mt;                  /* a short last chunk is served */
     if (!a_ld) a_ld = K;
     if (!y_ld) y_ld = N;
     if (a_ld % 4) return -3;
