@@ -144,6 +144,8 @@ def save_gram(directory, stem, gram, rows):
 
 @torch.inference_mode()
 def collect(args):
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("GPU calibration requested with no visible GPU")
     checkpoint, output = args.checkpoint.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     target = output / "bf16-grams"
@@ -211,8 +213,6 @@ def collect(args):
         tap_experts(block.mlp.experts, layer)
 
     if args.device == "cuda":
-        if not torch.cuda.is_available():
-            raise ValueError("GPU calibration requested with no visible GPU")
         collect_on_gpu(trunk, draft, draft_tensors, samples, args.batch_size)
     else:
         wide = []
