@@ -1573,11 +1573,15 @@ void Engine::rank_loop(int index) {
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
-                /* The next stage waits for this one's post: post, so it does not wait forever. */
-                if (cfg_.pp > 1 && r.stage + 1 < (int)stages_.size()) {
-                    StageLink& L = *links_[(size_t)r.stage];
-                    { std::lock_guard<std::mutex> lk(L.mu); L.posted = ++r.passes; }
-                    L.cv.notify_all();
+                /* Count the pass the stages expected, and post it: the next stage waits for this
+                 * one's post, and must not wait forever. */
+                if (cfg_.pp > 1) {
+                    ++r.passes;
+                    if (r.stage + 1 < (int)stages_.size()) {
+                        StageLink& L = *links_[(size_t)r.stage];
+                        { std::lock_guard<std::mutex> lk(L.mu); L.posted = r.passes; }
+                        L.cv.notify_all();
+                    }
                 }
                 barrier_->arrive_and_wait();
                 continue;
