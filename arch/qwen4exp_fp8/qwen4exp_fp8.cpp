@@ -282,6 +282,13 @@ struct Model {
     bool      pipe_cu_tried = false;
 
     std::vector<Layer> layers;
+    /* A pipeline stage's layers (RadBuildCtx::layer_lo, --pp): [layer_lo, layer_hi) are declared
+     * and issued, the others stay empty. Every layer outside a pipeline. `embeds` is the first
+     * stage, which looks the tokens up and enters the stream; `tails` the last, which makes the
+     * logits. A stage that does not embed starts from the rows the core copied into `b_h` (the
+     * stage carry); one that does not tail leaves its rows there for the next stage. */
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool    staged = false, embeds = true, tails = true;
 
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
@@ -485,6 +492,30 @@ static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
     return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
 }
 
+/* The n-gram embedding's geometry, from the container. */
+static PleLayer::Config ple_config(const RadModelMeta* meta, int64_t hc) {
+    PleLayer::Config pc{};
+    pc.hc         = hc;
+    pc.embed_dim  = meta_int2(meta, "qwen4exp.ple_embed_dim", "ple_embed_dim", 0);
+    pc.ngram      = meta_int2(meta, "qwen4exp.ngram_size", "ngram_size", 0);
+    const int64_t per_ngram =
+        meta_int2(meta, "qwen4exp.heads_per_ngram", "heads_per_ngram", 0);
+    pc.heads      = (pc.ngram - 1) * per_ngram;
+    pc.eos        = meta_int2(meta, "qwen4exp.eos_token_id", "eos_token_id", -1);
+    pc.shards     = meta_int2(meta, "qwen4exp.split_ngram_parts", "split_ngram_parts", 0);
+    pc.conv_width = meta_int2(meta, "qwen4exp.ple_conv_kernel_size",
+                              "ple_conv_kernel_size", 0);
+    /* The dilation is the n-gram size (`conv_dilation = config.ngram_size` in the reference), not
+     * a separate key and not 1. */
+    pc.dilation   = pc.ngram;
+    pc.rows       = ngram_table_rows(
+        meta_int2(meta, "qwen4exp.ngram_vocab_size_base", "ngram_vocab_size_base", 0),
+        pc.heads,
+        meta_int2(meta, "qwen4exp.make_ngram_vocab_size_divisible_by",
+                  "make_ngram_vocab_size_divisible_by", 1));
+    return pc;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -569,6 +600,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
                                       g.n_layer, interval,
                                       {"full_attention", "qwen_sparse_attention"}));
+
+    /* ---- the pipeline stage (RadBuildCtx::pp_stages): which layers this rank declares. */
+    m.layer_lo = 0;
+    m.layer_hi = g.n_layer;
+    if (ctx->pp_stages > 1) {
+        if (ctx->layer_lo < 0 || ctx->layer_hi <= ctx->layer_lo || ctx->layer_hi > g.n_layer) {
+            fprintf(stderr, "radiance: qwen4exp: pipeline stage %d holds layers [%d, %d), which "
+                            "is not a run of the model's %lld\n", ctx->pp_stage, ctx->layer_lo,
+                    ctx->layer_hi, (long long)g.n_layer);
+            return RAD_E_INVAL;
+        }
+        if (g.world > 1 || rad_ctx_draft_head(ctx) || (ctx->calib_dir && *ctx->calib_dir)) {
+            fprintf(stderr, "radiance: qwen4exp: a pipeline stage runs at one rank, without a "
+                            "draft head and without calibration\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        m.staged   = true;
+        m.layer_lo = ctx->layer_lo;
+        m.layer_hi = ctx->layer_hi;
+        m.embeds   = m.layer_lo == 0;
+        m.tails    = m.layer_hi == g.n_layer;
+        rad_note(b, "pipeline stage %d of %d: layers [%lld, %lld) of %lld%s%s", ctx->pp_stage,
+                 ctx->pp_stages, (long long)m.layer_lo, (long long)m.layer_hi,
+                 (long long)g.n_layer, m.embeds ? ", the embedding" : "",
+                 m.tails ? ", the logits" : "");
+    }
 
     /* ---- the delta net. */
     {
@@ -1011,7 +1068,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)g.n_layer);
     {
         const char* pre0 = "model.language_model.layers";
-        for (int64_t l = 0; l < g.n_layer; ++l) {
+        for (int64_t l = m.layer_lo; l < m.layer_hi; ++l) {
             if (is_full_attention(l, interval)) continue;
             RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
                 b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
@@ -1048,7 +1105,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t conv_dim = m.gcfg.conv_dim();
     const int64_t T        = g.max_tok;
 
-    m.b_h   = decl_b(b, nm.f("h_wide"), g.act_dtype, {T, HN});
+    /* Under a pipeline the wide stream is also the stage carry (rad_declare_stage_carry): out of
+     * the arena's sharing, since the core writes it before the pass and reads it after, and at
+     * the real max_tok in a sizing declare, as a persistent buffer is the same in every level. */
+    if (m.staged) {
+        const int64_t Tc = ctx->shape_probe ? g_model[rad_build_slot(ctx)].g.max_tok : T;
+        m.b_h = decl_b(b, nm.f("h_wide"), g.act_dtype, {Tc, HN}, RAD_BUF_PERSIST);
+        if (!m.b_h) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_declare_stage_carry(b, m.b_h));
+    } else {
+        m.b_h = decl_b(b, nm.f("h_wide"), g.act_dtype, {T, HN});
+    }
     m.a_x.x = decl_b(b, nm.f("x"),      g.act_dtype, {T, g.n_embd});
     if (ctx->shape_probe) {
         m.span_on      = g_model[rad_build_slot(ctx)].span_on;
@@ -1329,12 +1396,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
                               m.gguf ? nm.ckpt("token_embd.weight")
                                      : nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                         weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    if (!m.w_tok || !m.w_lm_head) return RAD_E_INVAL;
+    if (m.embeds)
+        m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                         RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (m.tails)
+        m.w_lm_head = decl_w(b, nm.f("output.weight"),
+                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if ((m.embeds && !m.w_tok) || (m.tails && !m.w_lm_head)) return RAD_E_INVAL;
     /* The rank's rows, stated explicitly: a vocabulary the world does not divide (248320 at three
      * ranks) is split by rad_arch.h's rule (ceil to a 128-row block, last rank short), not the
      * core's even share. Where it divides, the span equals the even share. */
@@ -1343,21 +1412,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
     }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                  RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                  RAD_INT("vocab_offset", g.vocab_off)),
-                       RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.a_x.x});
-    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
-    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
+    if (m.embeds)
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                      RAD_INT("vocab_offset", g.vocab_off)),
+                           RAD_WEIGHTS(m.w_tok)),
+                       {}, {m.a_x.x});
+    /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). Not under a
+     * pipeline yet: the tower would sit on the first stage beside the lookup. */
+    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0 && !m.staged;
+    if (m.staged && VisionTower::present(meta) && ctx->max_enc_patches > 0)
+        rad_note(b, "the vision tower is not loaded: a pipeline stage serves text only");
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
     /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank. */
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.a_x.x, g.n_embd, T, g.dtype);
 
     /* The stream's initial value: hc identical copies of the embedding. */
-    RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
+    if (m.embeds) RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
 
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
@@ -1424,7 +1497,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
-    for (int64_t l = 0; l < g.n_layer; ++l) {
+    /* The n-gram embedding goes with the stage that holds its layer. Its two KV groups are
+     * declared by every stage, ahead of the layers, so each stage's group list is the same list
+     * (the scheduler indexes groups by position, and one block table serves every rank). A stage
+     * without the layer binds it too and never touches the windows: rolling windows cannot be
+     * declared zero (rad_kv_group_zero is for paged groups), and the two cost a few hundred KiB
+     * a sequence. */
+    if (m.staged && m.ple_layer >= 0) {
+        const int64_t ple_at = m.ple_layer;
+        RAD_ARCH_TRY(m.ple.declare_groups(b, nm, g, ple_config(meta, m.hccfg.hc)));
+        if (ple_at < m.layer_lo || ple_at >= m.layer_hi) {
+            m.ple_layer = -1;
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)ple_at, m.ple.kv_tok));
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)ple_at, m.ple.kv_conv));
+        }
+    }
+    for (int64_t l = m.layer_lo; l < m.layer_hi; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
@@ -1434,25 +1522,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * normalises a stream that already includes the n-gram features. It is declared here, not
          * hoisted, so its buffers' liveness starts where they are used. */
         if (l == m.ple_layer) {
-            PleLayer::Config pc{};
-            pc.hc         = m.hccfg.hc;
-            pc.embed_dim  = meta_int2(meta, "qwen4exp.ple_embed_dim", "ple_embed_dim", 0);
-            pc.ngram      = meta_int2(meta, "qwen4exp.ngram_size", "ngram_size", 0);
-            const int64_t per_ngram =
-                meta_int2(meta, "qwen4exp.heads_per_ngram", "heads_per_ngram", 0);
-            pc.heads      = (pc.ngram - 1) * per_ngram;
-            pc.eos        = meta_int2(meta, "qwen4exp.eos_token_id", "eos_token_id", -1);
-            pc.shards     = meta_int2(meta, "qwen4exp.split_ngram_parts", "split_ngram_parts", 0);
-            pc.conv_width = meta_int2(meta, "qwen4exp.ple_conv_kernel_size",
-                                      "ple_conv_kernel_size", 0);
-            /* The dilation is the n-gram size (`conv_dilation = config.ngram_size` in the
-             * reference), not a separate key and not 1. */
-            pc.dilation   = pc.ngram;
-            pc.rows       = ngram_table_rows(
-                meta_int2(meta, "qwen4exp.ngram_vocab_size_base", "ngram_vocab_size_base", 0),
-                pc.heads,
-                meta_int2(meta, "qwen4exp.make_ngram_vocab_size_divisible_by",
-                          "make_ngram_vocab_size_divisible_by", 1));
+            PleLayer::Config pc = ple_config(meta, m.hccfg.hc);
 
             PleLayer::Wire pw{};
             pw.h = m.b_h;
@@ -1503,7 +1573,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         m.hccfg, hw, mixs));
         /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
          * heights. RADIANCE_HC_WRITE_READ=0 keeps the pair. */
-        if (l > 0 && hc_wread_on())
+        if (l > m.layer_lo && hc_wread_on())
             RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, kHcWreadRows));
 
         /* `Src::norm = nullptr` is the blocks' "input already normed and quantised" mode, and
@@ -1716,14 +1786,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
-    for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
+    for (int64_t l = m.layer_lo; l + 1 < m.layer_hi; ++l)
+        m.layers[(size_t)l].mlp.xp_next = &m.layers[(size_t)l + 1].mlp;
 
     /* ---- sparse prefill gather of the wide stream before output_hc.
      *
      * When no DFlash2 tap reads the final layer's output, a chunk with 0 < n_out < T gathers only
      * the sampled rows from `h_wide` into `hc_out_gather` and runs `output_hc` directly into
      * `hout`, skipping both the unused mixer rows and the post-mixer gather. */
-    if (!m.has_tail_tap) {
+    if (m.tails && !m.has_tail_tap) {
         m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
         if (!m.b_h_out) return RAD_E_INVAL;
         m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
@@ -1737,7 +1808,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the 97th connection: no write half, no fp8 copy. It produces the bf16 hidden state the
      * lm_head reads; its `hc_norm` takes the place of a final norm (the checkpoint has no
      * `model.language_model.norm.weight`). */
-    {
+    if (m.tails) {
         HyperConn::Config mc = m.hccfg;
         mc.inject = 0;
         mc.quant  = 0;
@@ -1762,7 +1833,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
      * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
-    if (m.calib.on && m.calib.hi == g.n_layer) {
+    if (m.tails && m.calib.on && m.calib.hi == g.n_layer) {
         m.cs_head = (int)m.calib.sites.size();
         RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
     }
@@ -1808,18 +1879,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    m.op_gather = rw(b, RAD_OP(b, "gather_rows",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                   RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                    {m.a_x.x}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(m.w_lm_head)),
-                    {m.b_hout}, {m.b_logits});
-    if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
+    if (m.tails) {
+        m.op_gather = rw(b, RAD_OP(b, "gather_rows",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                       RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                        {m.a_x.x}, {m.b_hout});
+        m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                       RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(m.w_lm_head)),
+                        {m.b_hout}, {m.b_logits});
+    }
+    /* A stage that does not tail still names the logits buffer, unwritten: the core declares a
+     * sampler beside every rank's program and runs it on the last stage's only. */
+    if ((m.embeds && !m.op_embed) || (m.tails && (!m.op_gather || !m.op_logits)))
+        return RAD_E_INVAL;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
      *
@@ -2071,7 +2147,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * leave the CUs to the work beside them. */
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
-    if (!m.pipe_on || R <= 0 || T <= R) return false;
+    if (!m.pipe_on || m.staged || R <= 0 || T <= R) return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
@@ -2258,17 +2334,20 @@ struct QsaSide {
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
-    m.mrows.step(c, batch, m.a_x.x, T);
-    /* Unconditional, unlike qwen35_fp8's: the first block has no norm to fold it into, only a
-     * gated-residual read. */
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+    /* A pipeline stage that does not embed starts from the carry the core copied into `b_h`. */
+    if (m.embeds) {
+        RAD_ISSUE(c, m.op_embed,
+                  praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
+        m.mrows.step(c, batch, m.a_x.x, T);
+        /* Unconditional, unlike qwen35_fp8's: the first block has no norm to fold it into, only
+         * a gated-residual read. */
+        if (m.op_embed_ar)
+            RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+    }
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
     if (m.ple_layer >= 0) m.ple.ids(c, batch);
-    m.enter.step(c, T);
+    if (m.embeds) m.enter.step(c, T);
 
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
@@ -2291,13 +2370,13 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);
     };
-    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
+    for (int64_t li = m.layer_lo; li < m.layer_hi; ++li) {
         const Layer& l = m.layers[(size_t)li];
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
         rd(l.hc_mix);
-        if (li > 0) issue_taps(c, m, li - 1, T);
+        if (li > m.layer_lo) issue_taps(c, m, li - 1, T);
         /* The calibration taps read the codes the mixer's GEMMs read: its input before it runs,
          * its output projection's input before the feed-forward's connection reuses the pair. */
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
@@ -2395,6 +2474,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
     if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
     else                                step_serial(c, batch, m, pcu);
+    /* A pipeline stage before the last leaves its rows in the carry (`b_h`, wflush'd) for the
+     * core to hand on; the tail is the last stage's. */
+    if (!m.tails) return;
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
