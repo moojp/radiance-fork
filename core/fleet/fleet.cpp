@@ -121,7 +121,7 @@ int64_t source_bytes(const std::string& path) {
 int64_t first_guess(int64_t last_claim, const Config& cfg) {
     int64_t guess = last_claim;
     if (cfg.given.count("--gpu-memory-mib")) guess = cfg.gpu_memory_mib * kMiB;
-    if (guess <= 0) guess = source_bytes(cfg.model) / std::max(cfg.tp, 1) + 1024 * kMiB;
+    if (guess <= 0) guess = source_bytes(cfg.model) / cfg.n_ranks() + 1024 * kMiB;
     return guess;
 }
 
@@ -995,7 +995,7 @@ std::vector<size_t> Fleet::exclusive_victims(const Model& m) {
 }
 
 bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std::string* why) {
-    const int tp = std::max(cfg.tp, 1);
+    const int tp = cfg.n_ranks();
     const std::vector<int>& may = cards_of(m);
     if (tp > (int)may.size()) {
         *why = "tp " + std::to_string(tp) + " needs " + std::to_string(tp) + " cards; " +
@@ -2658,7 +2658,7 @@ void Fleet::load_op(Model& m) {
     };
     /* Its host pools, and a GiB for the load's staging windows and the small pinned buffers of
      * bring-up. */
-    const int64_t pools = cfg.host_pool_mib * kMiB * std::max(cfg.tp, 1) + ((int64_t)1 << 30);
+    const int64_t pools = cfg.host_pool_mib * kMiB * cfg.n_ranks() + ((int64_t)1 << 30);
     struct Unreserve {
         std::atomic<int64_t>* r;
         std::atomic<int64_t>* mine;
@@ -3114,7 +3114,7 @@ bool Fleet::room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms
             parked_cards = m.cards;
         }
     }
-    const int tp = std::max(m.entry.cfg.tp, 1);
+    const int tp = m.entry.cfg.n_ranks();
     std::vector<Resident> res = residents(&m);
     for (Resident& r : res) r.keep = r.keep || r.busy;
     keep_partners(m, &res);
@@ -3281,7 +3281,7 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
             size_t max_same_arch = 0;
             for (const auto& grp : group_by_arch(avail))
                 max_same_arch = std::max(max_same_arch, grp.size());
-            const int tp = std::max(e.cfg.tp, 1);
+            const int tp = e.cfg.n_ranks();
             if (tp > (int)max_same_arch) {
                 if (tp <= (int)avail.size())
                     return "models." + e.name + ": tp " + std::to_string(tp) + " needs " +
@@ -4148,7 +4148,7 @@ int Fleet::run() {
         size_t max_same_arch = 0;
         for (const auto& grp : group_by_arch(avail))
             max_same_arch = std::max(max_same_arch, grp.size());
-        const int tp = std::max(e.cfg.tp, 1);
+        const int tp = e.cfg.n_ranks();
         if (tp > (int)max_same_arch) {
             if (tp <= (int)avail.size())
                 RAD_ERR("models.%s: tp %d needs %d cards of one GPU family; at most %zu share "

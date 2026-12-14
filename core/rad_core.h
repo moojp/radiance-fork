@@ -981,6 +981,11 @@ struct Config {
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
     int   tp = 1;
+    /* --pp N: pipeline-parallel stages. Each stage holds a contiguous run of the model's layers
+     * at full width and hands its rows to the next stage on another card; a step runs through
+     * the stages in turn. A stage is a group of ranks (Engine::Stage), one rank each today, so
+     * --pp and --tp > 1 are refused together. 1 (the default) is no pipeline. */
+    int   pp = 1;
     /* The tensor-parallel wire, a deployment choice. 1 is the exact bf16 all-reduce. 0 accepts a
      * lossy wire: at two ranks libr4d sends a Walsh-Hadamard-rotated 6-bit payload (6 bits per
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
@@ -1451,6 +1456,8 @@ struct Config {
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
+    /* The ranks, and so the cards, the model takes: --tp in each of --pp stages. */
+    int  n_ranks() const { return (tp > 1 ? tp : 1) * (pp > 1 ? pp : 1); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
      *

@@ -653,6 +653,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
+        opt_int("--pp", "N",
+                "pipeline-parallel stages: each card holds a contiguous run\n"
+                "                                    of the layers at full width and a step passes through\n"
+                "                                    the cards in turn. Not with --tp > 1 or speculation",
+                &Config::pp, 1, INT32_MAX),
         opt_bin("--tp-wire", "MODE",
                 "cross-rank all-reduce payload: exact (default) or wht6, a\n"
                 "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
@@ -826,7 +831,7 @@ const std::vector<ConfigOpt>& config_opts() {
                     if (!parse_int(f, v, 0, INT64_MAX / ((int64_t)1 << 20), &c->host_pool_mib)) return false;
                     ctx->pool_all = true; return true;
                 },
-                [](const Config& c) { return num_s(c.host_pool_mib * std::max(c.tp, 1)); }),
+                [](const Config& c) { return num_s(c.host_pool_mib * c.n_ranks()); }),
         opt_int("--host-headroom-mib", "N",
                 "host RAM to leave free for the system when radiance\n"
                 "                                    pins its host memory at startup (default 4096)",
@@ -2107,9 +2112,33 @@ int config_parse(int argc, char** argv, Config* c) {
                 "law Q, which only a coupled draft carries");
         return RAD_E_INVAL;
     }
+    /* --pp: the stages run one after another over the whole model, one rank each. What a stage
+     * cannot carry yet is refused here rather than served wrong. */
+    if (c->pp > 1) {
+        if (c->tp > 1) {
+            RAD_ERR("--pp %d with --tp %d: a stage of several tensor-parallel ranks is not served "
+                    "yet; give one or the other", c->pp, c->tp);
+            return RAD_E_INVAL;
+        }
+        if (c->n_spec > 0 || c->spec_ngram > 0) {
+            RAD_ERR("--pp %d does not speculate yet: a verify step and its drafter read rows of "
+                    "layers other stages hold; --num-speculative-tokens 0", c->pp);
+            return RAD_E_INVAL;
+        }
+        if (c->n_spec < 0) {
+            RAD_INFO("--pp %d: speculation off (--num-speculative-tokens auto resolves to 0 "
+                     "under a pipeline)", c->pp);
+            c->n_spec = 0;
+        }
+        if (c->kld() || c->calib()) {
+            RAD_ERR("--pp %d: %s reads every layer on one card; run it without --pp", c->pp,
+                    c->kld() ? "KL mode" : "calibration");
+            return RAD_E_INVAL;
+        }
+    }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */
-    if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
+    if (ctx.pool_all) c->host_pool_mib /= c->n_ranks();
 
     return RAD_OK;
 }

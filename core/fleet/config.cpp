@@ -960,8 +960,8 @@ int Reader::run(FleetConfig* out) {
                 std::find(out->cards.begin(), out->cards.end(), c) == out->cards.end())
                 return fail(doc, "models." + e.name + ".cards lists " + std::to_string(c) +
                                  ", which the top-level cards: leaves out");
-        if (std::max(e.cfg.tp, 1) > (int)e.cards.size())
-            return fail(doc, "models." + e.name + ": tp " + std::to_string(std::max(e.cfg.tp, 1)) +
+        if (e.cfg.n_ranks() > (int)e.cards.size())
+            return fail(doc, "models." + e.name + ": tp " + std::to_string(e.cfg.n_ranks()) +
                              " needs that many cards and its cards: lists " +
                              std::to_string(e.cards.size()));
     }
