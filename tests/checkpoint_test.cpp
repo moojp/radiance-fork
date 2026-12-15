@@ -4024,7 +4024,7 @@ TEST(raon_mhc_fuses_the_release_selectors_into_the_plugin_triple) {
  * planes and packed again, come back unchanged (every bit pattern is a valid block of these
  * types: codes, scales and signs are copied, never interpreted). */
 TEST(ggml_pack_inverts_unpack_for_every_block) {
-    const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
+    const uint32_t types[] = { 2 /* q4_0 */, 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
                                16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {

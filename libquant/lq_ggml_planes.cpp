@@ -521,6 +521,18 @@ inline uint8_t nib(const uint8_t* row, int64_t k) {
     return (uint8_t)((row[k / 2] >> (4 * (k % 2))) & 15);
 }
 
+/* unpack_q4_0 run backwards: the stored code c = q - 8 is q ^ 8 in four bits, value j the low
+ * nibble of qs[j] and value j + 16 the high one, d as stored. */
+void pack_q4_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_0* b = (block_q4_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)((nib(row[0], 32 * i + j) ^ 8) |
+                                   (nib(row[0], 32 * i + j + 16) ^ 8) << 4);
+        b[i].d = get16(row[1], i);
+    }
+}
+
 void pack_q8_0(const uint8_t* const* row, int64_t nb, void* v) {
     block_q8_0* b = (block_q8_0*)v;
     for (int64_t i = 0; i < nb; ++i) {
@@ -651,6 +663,7 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
 
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
+    { GGML_TYPE_Q4_0,    pack_q4_0 },
     { GGML_TYPE_Q8_0,    pack_q8_0 },
     { GGML_TYPE_Q5_K,    pack_q5_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },

@@ -1116,6 +1116,7 @@ TEST(token_map_and_stream_gate_add) {
 TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q4_0",    2,  { offsetof(lq::ggml::block_q4_0, d) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
         { "q5_K",    13, { offsetof(lq::ggml::block_q5_K, d), offsetof(lq::ggml::block_q5_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
@@ -1169,6 +1170,43 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     }
 }
 
+/* llama.cpp's Q4_0 experts by hand, the numbers a gfx906 row is checked against: one block of 32
+ * a row, value j = (q_j - 8) * d with q_j the low nibble of qs[j] for j < 16 and the high nibble of
+ * qs[j - 16] above. Expert 0 row 0 has qs[j] = j | (15 - j) << 4 and d = 0.5, so its values are
+ * j - 8 then 7 - j, summing to -16, and against an all-ones activation y = -8. Row 1 is all q = 8
+ * (zero) but value 0 at 15, so (15 - 8) * d with d = -2: y = -14. Expert 1 is expert 0 with d
+ * doubled. Token 0 routes to expert 1 then 0, token 1 to expert 0 alone (its second slot
+ * dropped), so the sorted rows are expert 0's tokens 0 and 1, then expert 1's token 0. */
+TEST(moe_gemm_ggml_q4_0_by_hand) {
+    const int64_t M = 2, TK = 2, NE = 2, N = 2, K = 32;
+    std::vector<uint8_t> blocks((size_t)(NE * N * 18), 0);
+    auto put = [&](int64_t e, int64_t n, uint16_t d, auto qs) {
+        uint8_t* b = blocks.data() + (e * N + n) * 18;
+        std::memcpy(b, &d, 2);
+        for (int j = 0; j < 16; ++j) b[2 + j] = qs(j);
+    };
+    for (int64_t e = 0; e < NE; ++e) {
+        put(e, 0, e ? 0x3C00 /* 1.0 */ : 0x3800 /* 0.5 */,
+            [](int j) { return (uint8_t)(j | (15 - j) << 4); });
+        put(e, 1, e ? 0xC400 /* -4.0 */ : 0xC000 /* -2.0 */,
+            [](int j) { return (uint8_t)(j ? 0x88 : 0x8F); });
+    }
+    T w(RAD_U8, {NE, N, 18}); w.raw(blocks);
+    T ids(RAD_I32, {M, TK}); ids.n({1, 0, 0, 1});
+    T sorted(RAD_I32, {M * TK}), off(RAD_I32, {NE + 1}), cnt(RAD_I32, {NE});
+    REQUIRE_EQ(run("moe_scatter", A().t(ids).t(sorted).t(off).t(cnt).i("M", M).i("n_expert", NE).i("top_k", TK)), RAD_OK);
+    REQUIRE_EQ(off.iat(1), (int64_t)2);
+    st_int(sorted.t.dtype, sorted.t.data, 3, -1);    /* token 1's slot at expert 1 is dropped */
+    T x(RAD_F32, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) x.set(i, 1.0f);
+    T y(RAD_F32, {M * TK, N});
+    REQUIRE_EQ(run("moe_gemm_ggml", A().t(x).t(w).t(sorted).t(off).t(y).i("M", M).i("N", N).i("K", K)
+                   .i("n_expert", NE).i("top_k", TK).s("a_order", "token").s("type", "q4_0").s("dtype", "f32")), RAD_OK);
+    const float want[4][2] = { { -8.0f, -14.0f }, { -8.0f, -14.0f }, { -16.0f, -28.0f }, { 0.0f, 0.0f } };
+    for (int64_t i = 0; i < M * TK; ++i)
+        for (int64_t n = 0; n < N; ++n) CHECK_EQ(y.at(i * N + n), want[i][n]);
+}
+
 /* moe_gemm_ggml over native blocks of every type it reads: real routing from moe_scatter (one slot
  * then dropped), both activation orders, and the float logical form. Each live row must equal the
  * f32 index-order dot of its activation row with its expert's dequantised weight row, bit for bit;
@@ -1176,6 +1214,7 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
 TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q4_0",    2,  { offsetof(lq::ggml::block_q4_0, d) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
