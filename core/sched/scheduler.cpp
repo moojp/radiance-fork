@@ -889,6 +889,15 @@ int64_t Scheduler::reset_prefix_cache() {
     return dropped;
 }
 
+bool Scheduler::admitting_locked() const {
+    if (!waiting_.empty()) return true;
+    for (int32_t slot : running_) {
+        const SchedReq& rs = *reqs_[(size_t)slot];
+        if (rs.req && rs.req->n_computed < (int64_t)rs.req->prompt.size()) return true;
+    }
+    return false;
+}
+
 int64_t Scheduler::drop_vram_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
@@ -1930,8 +1939,9 @@ void Scheduler::set_span_min(int64_t tokens) {
     }
 }
 
-void Scheduler::set_stage_rows(int64_t rows) {
+void Scheduler::set_stage_rows(int64_t rows, int64_t arm_rows) {
     stage_rows_ = rows > 0 ? rows : 0;
+    stage_arm_rows_ = arm_rows > 0 && arm_rows < stage_rows_ ? arm_rows : stage_rows_;
     const int64_t n = cfg_.busy_prefill_chunk;
     if (n == 0) {
         RAD_INFO("scheduler: --busy-prefill-chunk off: a prefill chunk takes every token the step "
@@ -3545,20 +3555,33 @@ const RadBatch* Scheduler::step(int* status) {
 }
 
 /* ------------------------------------------------------------------ media */
-bool Scheduler::prefill_continues() const {
+bool Scheduler::prefill_continues(bool next_plan) const {
     std::lock_guard<std::mutex> lk(mu_);
     /* Only the step being released has a plan to read. Between a commit and the next step (an
      * encoder pass is prepared there) `plan_` is the committed step's, whose requests in_step() no
-     * longer holds: a cancel and reap may have released one. */
-    if (stage_rows_ <= 0 || !step_open_) return false;
+     * longer holds: a cancel and reap may have released one. A step issued ahead is released
+     * against `plan_next_`, the plan it runs. */
+    if (stage_rows_ <= 0) return false;
+    if (next_plan ? !next_open_ : !step_open_) return false;
+    const StepPlan& p = next_plan ? plan_next_ : plan_;
     /* The next step is held to decode rows (--prefill-interleave): experts staged for a chunk now
      * would be dropped by that step. */
-    if (interleave_left_ > 0) return false;
-    for (const StepEntry& e : plan_.e) {
+    int64_t hold = interleave_left_;
+    if (next_plan && cfg_.prefill_interleave != 0) {
+        int64_t n_dec = 0;
+        bool continues = false;
+        for (const StepEntry& e : p.e) {
+            if (e.is_prefill) { if (!e.produces_token) continues = true; }
+            else ++n_dec;
+        }
+        hold = n_dec && continues ? interleave_steps() : 0;
+    }
+    if (hold > 0) return false;
+    for (const StepEntry& e : p.e) {
         if (!e.is_prefill || e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot])
             continue;
         const int64_t left = reqs_[(size_t)e.slot]->seq_len() - ((int64_t)e.ctx_len + e.n_tokens);
-        if (left >= stage_rows_) return true;
+        if (left >= stage_arm_rows_) return true;
     }
     return false;
 }
@@ -5080,6 +5103,7 @@ SchedMetrics Scheduler::metrics_locked() const {
         m.kv[i].bytes_used   = kv_->pool_bytes_used(i);
         m.kv[i].bytes_carved = kv_->pool_bytes_carved(i);
     }
+    m.kv_spare = kv_->kv_spare_split();
     /* Zero on a server whose groups are all resident. */
     m.kv_resident_blocks = kv_->stream_resident_blocks();
     m.kv_stream_misses   = kv_->stream_misses();

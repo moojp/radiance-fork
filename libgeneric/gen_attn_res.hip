@@ -33,9 +33,15 @@ constexpr int kMaxElem    = 12;   /* 12 * 256 = 3072 */
 constexpr int kVec8Elem   = 2;    /* 2 * 8 * 256 = 4096 */
 
 __device__ __forceinline__ void lds_barrier() {
+#if defined(__GFX12__)
+    // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }

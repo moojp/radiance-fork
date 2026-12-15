@@ -13,7 +13,13 @@
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 /* A build without HIP has no kernels to launch: rad_xp_supported is 0 there, so nothing calls these. */
-extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, float*, uint32_t, uint32_t, uint32_t, void*) {
+extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, const float*, float*, uint32_t,
+                                    uint32_t, uint32_t, uint32_t, void*) {
+    return -1;
+}
+extern "C" int rad_xp_logits_q8_launch(const int8_t*, const float*, const int8_t*, const uint16_t*,
+                                       const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t,
+                                       uint32_t, void*) {
     return -1;
 }
 extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, void** const*, const int32_t*,
@@ -351,13 +357,15 @@ void Ctx::xp_judge(XpState& x) {
 
 /* When recording, each of the three calls becomes its own tape step and is re-run at every play:
  * its stream work and rides are issued afresh, not recorded. */
-int Ctx::xp_predict(const RadPrefetchNext* nx, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) {
+int Ctx::xp_predict(const RadPrefetchNext* nx, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                    rad_buf h_s8) {
     /* Too wide to predict; keep the tape free of an empty step. */
     if (!xp_ || !nx || rows <= 0 || rows > kXpMaxRows) return RAD_OK;
-    if (!rec_) return xp_predict_run(*nx, h, r0, rows, n_embd);
+    if (!rec_) return xp_predict_run(*nx, h, r0, rows, n_embd, h_s8);
     TapeXp p;
     p.next = *nx;
     p.h = h;
+    p.h_s8 = h_s8;
     p.r0 = r0;
     p.rows = rows;
     p.n_embd = n_embd;
@@ -365,7 +373,7 @@ int Ctx::xp_predict(const RadPrefetchNext* nx, rad_buf h, int64_t r0, int64_t ro
     st.kind = kTapeXp;
     st.a = (int32_t)rec_->xp.size();
     rec_->xp.push_back(p);
-    return tape_host(st, [&] { return xp_predict_run(*nx, h, r0, rows, n_embd); });
+    return tape_host(st, [&] { return xp_predict_run(*nx, h, r0, rows, n_embd, h_s8); });
 }
 
 int Ctx::xp_mark() {
@@ -385,13 +393,16 @@ int Ctx::xp_step(int layer) {
     return tape_host(st, [&] { return xp_step_run(layer); });
 }
 
-int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd) {
+int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                        rad_buf h_s8) {
     XpState& x = *xp_;
     const int layer = nx.layer;
     if (rows <= 0 || rows > kXpMaxRows || nx.top_k <= 0 || nx.top_k > kXpMaxK || nx.n_expert <= 0 ||
         nx.n_expert > kXpMaxNe || nx.n_parts <= 0 || nx.n_parts > kXpParts || !nx.parts || n_embd % 256 ||
-        n_embd > 4096 || layer < 0 || layer >= (int)x.layers.size())
+        n_embd > 4096 || layer < 0 || layer >= (int)x.layers.size() || (nx.dual != 0 && nx.dual != 1))
         return RAD_OK;
+    const bool is_q8 = (h_s8 != RAD_NULL_HANDLE);
+    if (is_q8 && ((nx.g8 != 128 && nx.g8 != 256) || (n_embd % nx.g8) != 0)) return RAD_OK;
     XpLayer& L = x.layers[(size_t)layer];
     if (!L.bound) {
         L.next = nx;
@@ -400,6 +411,18 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const void* w = weight_ptr(nx.router);
     const char* hb = (const char*)buf_ptr(h);
     if (!w || !hb) return RAD_OK;
+    const void* ws = nullptr;
+    const char* hs8 = nullptr;
+    if (is_q8) {
+        ws = weight_ptr(nx.router_s);
+        hs8 = (const char*)buf_ptr(h_s8);
+        if (!ws || !hs8) return RAD_OK;
+    }
+    const float* bias = nullptr;
+    if (nx.bias != RAD_NULL_HANDLE) {
+        bias = (const float*)weight_ptr(nx.bias);
+        if (!bias) return RAD_OK;
+    }
     const RadStream cs = cur_stream();
     /* A new pass waits for the prefetch stream's work from the last pass, so that stream is never a
      * pass behind: the records and mailboxes a request reuses are three layers old. */
@@ -440,13 +463,22 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     for (XpLayer& other : x.layers)
         if (other.want && other.g == g) other.want = false;
     const uint32_t seq = ++x.seq[g];
-    const uint16_t* hg = (const uint16_t*)(hb + r0 * n_embd * 2);
     float* lg = x.logits + (size_t)g * kXpMaxRows * kXpMaxNe;
     const int32_t* cnt = route_n_expert_ > 0 && nx.n_expert <= route_n_expert_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
     const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
-    if (rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd, (uint32_t)nx.n_expert,
-                             (void*)x.stream) ||
+    const int lrc = is_q8
+                        ? rad_xp_logits_q8_launch(
+                              (const int8_t*)(hb + r0 * n_embd),
+                              (const float*)(hs8 + r0 * (n_embd / nx.g8) * (int64_t)sizeof(float)),
+                              (const int8_t*)w, (const uint16_t*)ws, bias, lg, (uint32_t)rows,
+                              (uint32_t)n_embd, (uint32_t)nx.n_expert, (uint32_t)nx.g8,
+                              (uint32_t)nx.dual, (void*)x.stream)
+                        : rad_xp_logits_launch((const uint16_t*)(hb + r0 * n_embd * 2),
+                                               (const uint16_t*)w, bias, lg, (uint32_t)rows,
+                                               (uint32_t)n_embd, (uint32_t)nx.n_expert,
+                                               (uint32_t)nx.dual, (void*)x.stream);
+    if (lrc ||
         rad_xp_plan_launch(lg, (uint32_t)rows, (uint32_t)nx.n_expert, (uint32_t)nx.top_k, (void** const*)L.map,
                            L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * kXpSlots, x.nrec + g,
                            (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, (void*)x.stream))

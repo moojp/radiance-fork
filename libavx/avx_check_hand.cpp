@@ -836,6 +836,46 @@ void shape_cases(std::vector<Hand>& hs) {
             .df(RAD_BF16, { M, 2 * 256 }, 44, 3.0f).z(RAD_I8, { M, 256 }).z(RAD_F32, { M, 2 })
             .z(RAD_BF16, { M, 256 }).pi("M", M).pi("n", 256)
             .pi("group", 128).ps("dtype", "bf16").ps("act", "silu");
+
+        add(hs, "situ group 256, no out_bf16", "gated_had_quant_i8g", 1e-3)
+            .df(RAD_BF16, { M, 2 * 512 }, 45, 0.25f).z(RAD_I8, { M, 512 }).z(RAD_F32, { M, 2 })
+            .none().pi("M", M).pi("n", 512).pi("group", 256).ps("dtype", "bf16")
+            .ps("act", "situ").pf("gate_cap", 4.0).pf("up_cap", 25.0);
+    }
+
+    /* ---- hca_attn with raw_kv = i8 ([K_i8[D/2], V_i8[D/2], f16 k_scale, f16 v_scale]) -------- */
+    {
+        const int64_t M = 4, H = 4, D = 64, bs = 4, rp = 4, rb = 4;
+        const int64_t rts = D + 4;
+        std::vector<uint8_t> rkv((size_t)(rp * bs * rts), 0);
+        for (int64_t p = 0; p < rp; ++p)
+            for (int64_t t = 0; t < bs; ++t) {
+                uint8_t* row = &rkv[(size_t)((p * bs + t) * rts)];
+                for (int64_t d = 0; d < D; ++d) {
+                    int v = (int)((p * 37 + t * 13 + d * 7) % 201) - 100;
+                    row[d] = (uint8_t)(int8_t)v;
+                }
+                const uint16_t ks = 0x2400u + (uint16_t)((p + t) % 3) * 0x0400u; /* 0.015625, 0.03125, 0.0625 */
+                const uint16_t vs = 0x2800u + (uint16_t)((p * 2 + t) % 3) * 0x0400u;
+                row[D + 0] = (uint8_t)(ks & 0xffu); row[D + 1] = (uint8_t)(ks >> 8);
+                row[D + 2] = (uint8_t)(vs & 0xffu); row[D + 3] = (uint8_t)(vs >> 8);
+            }
+        const int32_t cbt_v[2] = { 1, 0 };
+        const int32_t rbt_v[4] = { 2, 0, 3, 1 };
+        add(hs, "raw_kv i8", "hca_attn", 1e-4)
+            .df(RAD_BF16, { M, H, D }, 80, 0.5f)
+            .df(RAD_BF16, { 2, D }, 81, 0.5f)
+            .raw(RAD_I32, { 1, 2 }, cbt_v)
+            .bytes(RAD_I8, { rp, 1, bs, rts }, { bs * rts, bs * rts, rts, 1 }, rp * bs * rts,
+                   std::move(rkv), false)
+            .raw(RAD_I32, { 1, 4 }, rbt_v)
+            .none()
+            .idx({ 0, 5, 11, 15 })
+            .idx({ 0, 4 })
+            .df(RAD_F32, { H }, 82, 1.0f)
+            .z(RAD_BF16, { M, H, D })
+            .pi("M", M).pi("heads", H).pi("latent_dim", D).pi("ratio", 4)
+            .pi("window", 8).pi("block_size", bs).pf("scale", 0.125).ps("dtype", "bf16");
     }
 
     /* ---- scale_rows without its optional residual (the table always passes `add`) ---------- */

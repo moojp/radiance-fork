@@ -88,6 +88,26 @@ __device__ __forceinline__ float ti8_from_bits16(unsigned short u) {
   return ti8_to_f(c.t);
 }
 
+// Cross-lane XOR within a 4-lane cluster (m in {1, 2}): 1-cycle DPP on gfx12, __shfl_xor elsewhere.
+template <int M>
+__device__ __forceinline__ float ti8_xor_f(float v) {
+#if defined(__GFX12__)
+  constexpr int ctrl = (M == 1) ? 0x161 : 0x162;
+  return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xF, 0xF, true));
+#else
+  return __shfl_xor(v, M);
+#endif
+}
+template <int M>
+__device__ __forceinline__ int ti8_xor_i(int v) {
+#if defined(__GFX12__)
+  constexpr int ctrl = (M == 1) ? 0x161 : 0x162;
+  return __builtin_amdgcn_update_dpp(0, v, ctrl, 0xF, 0xF, true);
+#else
+  return __shfl_xor(v, M);
+#endif
+}
+
 // orthonormal WHT-32 over one group (4 lanes x 8 elements): h=1,2,4 in-register,
 // h=8,16 cross-lane; its own inverse (1/sqrt(32) each way). Must be reached by all
 // 4 lanes of the group together.
@@ -101,13 +121,18 @@ __device__ __forceinline__ void ti8_wht32(float* v, int lig) {
         v[i] = x + y;
         v[i ^ h] = x - y;
       }
-#pragma unroll
-  for (int m = 1; m < TI8_LPG; m <<= 1) {
-    const bool lo = (lig & m) == 0;
+  {
+    const unsigned int sm1 = (lig & 1) ? 0x80000000u : 0u;
 #pragma unroll
     for (int i = 0; i < TI8_EPL; ++i) {
-      const float o = __shfl_xor(v[i], m);
-      v[i] = lo ? (v[i] + o) : (o - v[i]);
+      const float o = ti8_xor_f<1>(v[i]);
+      v[i] = __int_as_float(__float_as_int(v[i]) ^ sm1) + o;
+    }
+    const unsigned int sm2 = (lig & 2) ? 0x80000000u : 0u;
+#pragma unroll
+    for (int i = 0; i < TI8_EPL; ++i) {
+      const float o = ti8_xor_f<2>(v[i]);
+      v[i] = __int_as_float(__float_as_int(v[i]) ^ sm2) + o;
     }
   }
   const float nrm = 0.17677669529663687f;               // 1/sqrt(32)
@@ -136,17 +161,13 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
   }
   int gidx = lig * TI8_EPL + li;
   float mval = v[li];
-#pragma unroll
-  for (int m = 1; m < TI8_LPG; m <<= 1) {
-    const float om1 = __shfl_xor(m1, m);
-    const float om2 = __shfl_xor(m2, m);
-    const float osq = __shfl_xor(sumsq, m);
-    const int ogidx = __shfl_xor(gidx, m);
-    const float omval = __shfl_xor(mval, m);
+  auto merge_m1 = [&](float om1, float om2, float osq, int ogidx, float omval) {
     m2 = fmaxf(fminf(m1, om1), fmaxf(m2, om2));
     if (om1 > m1) { m1 = om1; gidx = ogidx; mval = omval; }
     sumsq += osq;
-  }
+  };
+  merge_m1(ti8_xor_f<1>(m1), ti8_xor_f<1>(m2), ti8_xor_f<1>(sumsq), ti8_xor_i<1>(gidx), ti8_xor_f<1>(mval));
+  merge_m1(ti8_xor_f<2>(m1), ti8_xor_f<2>(m2), ti8_xor_f<2>(sumsq), ti8_xor_i<2>(gidx), ti8_xor_f<2>(mval));
   const float rms_rest = sqrtf(fmaxf(0.f, sumsq - m1 * m1) * (1.0f / 31.0f));
   const float delta = rms_rest * TI8_FLOOR_INV;
   float mn = FLT_MAX;
@@ -155,8 +176,8 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
     const float a = fabsf(v[i]);
     if (a >= delta && a > 0.f && a < mn) mn = a;
   }
-#pragma unroll
-  for (int m = 1; m < TI8_LPG; m <<= 1) mn = fminf(mn, __shfl_xor(mn, m));
+  mn = fminf(mn, ti8_xor_f<1>(mn));
+  mn = fminf(mn, ti8_xor_f<2>(mn));
 
   // tier choice; degenerate groups (all zero / nothing significant) hit Tier 1
   float amax;
@@ -173,8 +194,8 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
     float a = 0.f;
 #pragma unroll
     for (int i = 0; i < TI8_EPL; ++i) a = fmaxf(a, fabsf(v[i]));
-#pragma unroll
-    for (int m = 1; m < TI8_LPG; m <<= 1) a = fmaxf(a, __shfl_xor(a, m));
+    a = fmaxf(a, ti8_xor_f<1>(a));
+    a = fmaxf(a, ti8_xor_f<2>(a));
     amax = a;
     *rec = 2u;
   } else {

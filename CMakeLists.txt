@@ -20,6 +20,7 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_BUILD_FULL_R4D "Build the full libr4d kernel library"         ON)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
@@ -377,8 +378,11 @@ add_subdirectory(libquant)
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
   add_subdirectory(libgeneric)
 endif()
-if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
+if(RAD_HIP_FOUND AND RAD_BUILD_FULL_R4D AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
+endif()
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d_ernie55/CMakeLists.txt)
+  add_subdirectory(libr4d_ernie55)
 endif()
 # libr3d: the RDNA3 kernel library, same shape as libr4d and same guard -- device code needs a HIP
 # toolchain. It declares itself for `^gfx11` and returns without a target when the build's
@@ -480,6 +484,7 @@ install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/radiance-config-version.cmake
         # The config includes this exact file, so there is one copy for both builds.
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RadAddPlugin.cmake
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/rad_kernel_override.cpp
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/radiance)
 
 # (d) License and notices. Apache-2.0 and the bundled components' licenses require them to travel

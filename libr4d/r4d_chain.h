@@ -30,11 +30,28 @@
 struct r4dchain     { static constexpr bool on = true; };
 struct R4dUnchained { static constexpr bool on = false; };
 
+#if !defined(__HIP__)
+/* The host SIMT emulator (tests/r4d_emu) compiles some of these sources as C++: no engine record
+ * ever reaches a launch there, so a chained form is its plain form. */
+__device__ __forceinline__ void r4d_chain_wait() {}
+__device__ __forceinline__ void r4d_chain_wait_vec() {}
+__device__ __forceinline__ void r4d_chain_done() {}
+#else
+
 struct R4dChainRec {
     unsigned long long  magic, target;
     unsigned long long* ctr;
     unsigned long long  check;
 };
+
+// Empty the scalar data cache ahead of the deciding record read at kernarg offset 992 (PR #1104):
+// the kernarg ring reuses slots a lap later, and a whole stale record from the previous lap passes
+// the XOR check before the acquire behind the wait runs.
+__device__ __forceinline__ void r4d_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
 
 // The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
 // at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
@@ -99,6 +116,9 @@ __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
 // The wait itself; `Scalar` false leaves the scalar data cache alone (see r4d_chain_wait_vec).
 template <bool Scalar>
 __device__ __forceinline__ void r4d_chain_wait_impl() {
+#ifndef R4D_CHAIN_SURVEY_NO_SCALAR
+    r4d_chain_flush_scalar();
+#endif
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
@@ -154,6 +174,7 @@ __device__ __forceinline__ void r4d_chain_done() {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
+#endif
 
 /* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
  * a wide predecessor needs. */

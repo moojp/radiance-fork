@@ -177,6 +177,7 @@ REF_OP_DECL(ref_dflash_tree);
 REF_OP_DECL(ref_gram_accum);
 REF_OP_DECL(ref_rmsnorm_had_quant_i8);
 REF_OP_DECL(ref_gated_had_quant_i8);
+REF_OP_DECL(ref_gated_had_quant_i8g);
 REF_OP_DECL(ref_dequant);
 REF_OP_DECL(ref_dequant_w4);
 
@@ -369,8 +370,11 @@ REF_OP_DECL(ref_moe_gemm_w4a4);
 REF_OP_DECL(ref_scale_rows);
 REF_OP_DECL(ref_l2_clip);
 REF_OP_DECL(ref_moe_gather);
+REF_OP_DECL(ref_moe_gather_inv);
+REF_OP_DECL(ref_moe_gather_inv_i8g);
 REF_OP_DECL(ref_row_topk);
 REF_OP_DECL(ref_row_topk_merge);
+REF_OP_DECL(ref_dspark_walk_topk);
 REF_OP_DECL(ref_pair_argmax);
 REF_OP_DECL(ref_logit_rerank);
 

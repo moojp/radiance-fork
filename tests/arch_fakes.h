@@ -699,6 +699,11 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
     (void)c; (void)next; (void)h; (void)r0; (void)rows; (void)n_embd;
     return RAD_OK;
 }
+extern "C" int rad_expert_prefetch_q8(RadCtx* c, const RadPrefetchNext* next, rad_buf h_q8,
+                                      rad_buf h_s8, int64_t r0, int64_t rows, int64_t n_embd) {
+    (void)c; (void)next; (void)h_q8; (void)h_s8; (void)r0; (void)rows; (void)n_embd;
+    return RAD_OK;
+}
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
@@ -1098,7 +1103,8 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     /* A GEMM's input is read as contiguous rows unless the kernel takes row pitches
                      * (`gemm_nt_q` / `gemm_nt_q_short` over i8/fp8 codes and scales). */
                     const int64_t width = d.rank ? d.shape[d.rank - 1] : 0;
-                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short") &&
+                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short" ||
+                                            o->op == "gemm_nt_q_multi") &&
                         (pstr(o, "dtype") == "i8a8" || pstr(o, "dtype") == "i8a8h" ||
                          pstr(o, "dtype") == "fp8a8" || pstr(o, "dtype") == "fp8a8f32");
                     if (k == 0 && !q_pitched && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&

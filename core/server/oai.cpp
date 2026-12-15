@@ -1,6 +1,7 @@
 #include "oai_priv.h"
 #include "documents.h"
 #include "http.h"
+#include "ttc.h"
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
@@ -321,6 +322,8 @@ const char* kAcceptedChat[] = {
     "functions", "function_call",
     /* Unlimited-OCR's picture modes: which of the checkpoint's two a request's pictures get. */
     "images_config",
+    /* Native C++ KV-shared parallel Test-Time Compute overrides. */
+    "ttc",
 };
 
 /* `preserved_tokens` is llama-server's: control tokens a raw completion's text keeps. On chat the
@@ -2221,6 +2224,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
 
     RAD_TRY(parse_sampling(b, lim, out, err));
+    RAD_TRY(ttc_parse_json(b, &out->ttc, err));
     std::string schema_json;
     RAD_TRY(parse_output_format(b, d, out, err, &schema_json));
 
@@ -2263,15 +2267,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             if (cit == it->end()) break;
             /* Keep at most 160 bytes, copying no more than that from a possibly huge message,
              * and cut on a UTF-8 lead byte. */
+            constexpr size_t kKeepTtc = 4096;
+            std::string ttc_t;
+            auto take_ttc = [&ttc_t](const std::string& s) {
+                if (ttc_t.size() < kKeepTtc) ttc_t.append(s, 0, kKeepTtc - ttc_t.size());
+            };
             constexpr size_t kKeep = 160;
             std::string t;
             auto take = [&t](const std::string& s) {
                 if (t.size() <= kKeep) t.append(s, 0, kKeep + 1 - t.size());
             };
-            if (cit->is_string()) take(cit->get_ref<const std::string&>());
-            else if (cit->is_array())
+            if (cit->is_string()) {
+                take(cit->get_ref<const std::string&>());
+                take_ttc(cit->get_ref<const std::string&>());
+            } else if (cit->is_array())
                 for (const auto& part : *cit)
-                    if (str_or(part, "type") == "text") take(str_or(part, "text"));
+                    if (str_or(part, "type") == "text") {
+                        const std::string txt = str_or(part, "text");
+                        take(txt);
+                        take_ttc(txt);
+                    }
             for (char& c : t) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
             if (t.size() > kKeep) {
                 size_t cut = kKeep - 3;
@@ -2280,6 +2295,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                 t += "...";
             }
             out->last_user = std::move(t);
+            out->ttc_user_prompt = std::move(ttc_t);
             break;
         }
     }

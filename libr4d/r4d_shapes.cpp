@@ -653,4 +653,23 @@ extern "C" int r4d_shape_hc_cast_tgate_add(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_moe_gather_inv_i8g(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t k = pi(p, n_p, "top_k"), g = pi(p, n_p, "group");
+    if (M <= 0 || n <= 0 || k <= 0 || g <= 0 || n % g != 0) return RAD_E_UNSUPPORTED;
+    if (n % 256 != 0 || k != 16 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    long long mk = 0;
+    if (!r4d_mul_ok(M, k, &mk)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, mk, n),
+        opd(D, M, k),
+        opd_idx(mk, 0, mk, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+        opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

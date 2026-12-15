@@ -68,6 +68,8 @@ inline constexpr int64_t kControlVectorMaxRank = RAD_CONTROL_VECTOR_MAX_RANK;
 inline constexpr int64_t kCastMaxSlots         = 256;
 inline constexpr int64_t kMaxTokenGates        = RAD_CONTROL_VECTOR_MAX_TOKEN_GATES;
 
+enum class TtcMode : uint8_t;
+
 /* Sampler logit-bias exit for </think>. Operates on sampler logits while
  * `in_think && t_think >= min_think_tokens`, never mutating hidden states,
  * KV cache, or non-finite grammar masks. */
@@ -200,6 +202,10 @@ struct ControlVector {
     float                    cast_min_margin   = 0.0f;
     bool                     cast_skip_answer_on_tools = false;
     std::vector<std::string> cast_route_names;
+    /* Optional per-route TTC execution mode overrides from `cast.ttc_route_mode` (host-side only,
+     * zero impact on control_vector_salt or GPU buffers). */
+    std::vector<TtcMode>     cast_ttc_route_mode;
+    bool has_cast_ttc_route_mode() const { return !cast_ttc_route_mode.empty(); }
 
     /* CAST expert geometry and OOD router fields (empty / 0 when unused). */
     std::vector<int32_t>     cast_expert_mode;     /* [cast_n_experts] RAD_STEER_* */

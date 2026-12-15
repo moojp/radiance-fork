@@ -25,3 +25,28 @@ extern "C" int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operan
     };
     R4D_PICK(l);
 }
+
+extern "C" int r4d_shape_dspark_walk_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), step = pi(p, n_p, "step", -1), steps = pi(p, n_p, "steps");
+    const int64_t top_k = pi(p, n_p, "top_k"), R = pi(p, n_p, "rank"), V = pi(p, n_p, "n_vocab");
+    const int64_t N = pi(p, n_p, "N"), voff = pi(p, n_p, "vocab_off", 0);
+    const int64_t astr = pi(p, n_p, "anchor_stride", 1);
+    const int64_t form = pi(p, n_p, "form", 0), succ_sharded = pi(p, n_p, "succ_sharded", 0);
+    if (M <= 0 || steps <= 0 || step < 0 || step >= steps || top_k < 1 || top_k > 8 ||
+        R < 32 || R > 512 || (R % 32) != 0 || V <= 0 || N <= 0 || voff < 0 || voff + N > V ||
+        astr < 1 || form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M * steps, N),            /* logits, this rank's shard */
+        opd_idx((M - 1) * astr + 1, 0, V),               /* anchor */
+        opd_idx(M, 0, V),                                /* prev */
+        opd((uint32_t)RAD_BF16, V, R),                   /* pred */
+        opd((uint32_t)RAD_BF16, succ_sharded ? N : V, R), /* succ */
+        opd((uint32_t)RAD_F32, 4),                       /* mm_r, optional multimax boundaries */
+        opd((uint32_t)RAD_F32, 4),                       /* mm_t, optional multimax coefficients */
+        opd((uint32_t)RAD_I32, M, top_k),                /* idx */
+        opd((uint32_t)RAD_F32, M, top_k),                /* val */
+        opd((uint32_t)RAD_F32, M, top_k, 2),             /* pairs */
+    };
+    R4D_PICK(l);
+}

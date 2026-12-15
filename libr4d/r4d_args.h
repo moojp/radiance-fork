@@ -205,16 +205,18 @@ static inline int r4d_refused(int code, const char* file, int line) {
  * (seven explicit peers). */
 enum { R4D_MAX_RANKS = 8, R4D_MAX_PEERS = 7 };
 
-/* libr4d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32. Returns -1 for anything else. */
+/* libr4d's all-reduce/all-gather dtype code: 0 bf16, 1 fp16, 2 fp32, 3 1-byte (i8/u8/fp8_e4m3).
+ * Returns -1 for anything else. */
 static inline int r4d_ar_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;
     if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
     if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
+    if (!std::strcmp(s, "i8") || !std::strcmp(s, "u8") || !std::strcmp(s, "fp8_e4m3")) return 3;
     return -1;
 }
 
-static inline int r4d_ar_esize(int code) { return code == 2 ? 4 : 2; }
+static inline int r4d_ar_esize(int code) { return code == 2 ? 4 : code == 3 ? 1 : 2; }
 
 
 /* ================================================================== weight layout constants

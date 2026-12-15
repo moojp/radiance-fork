@@ -845,6 +845,11 @@ struct FakeScheduler : IScheduler {
     std::map<uint64_t, Sink*> sinks;     /* every issued id's sink */
     std::vector<std::thread> workers;
     std::atomic<uint64_t> next_id{1};
+    /* Optional simulated CAST prefill route published to each sink before token 0 (-2 = unset). */
+    int32_t     cast_route = -2;
+    const char* cast_route_name = nullptr;
+    /* Optional predicate checked under mu on the 0-based submit index to keep a branch running until cancelled. */
+    std::function<bool(size_t)> hang_if;
 
     ~FakeScheduler() override { join_all(); }
 
@@ -879,15 +884,18 @@ struct FakeScheduler : IScheduler {
         seen.push_back(r);
         if (manual) return id;
         std::string text = reply_for ? reply_for(r.prompt) : reply;
-        bool h = hang;
+        bool h = hang || (hang_if && hang_if(submitted.size() - 1));
         const int fst = fail_status;
         const char* fwhy = fail_why;
         const int32_t nd = drafts;
+        const int32_t cr = cast_route;
+        const char* crn = cast_route_name;
         std::vector<float> vec = embedding;
         if (embed_mark_length && !vec.empty()) vec[0] = (float)r.prompt.size();
-        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec] {
+        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, cr, crn, np, embed, vec] {
             sink_admitted(sink);
             sink_prompt_stats(sink, 8, 4);
+            if (cr != -2) sink_cast_route(sink, cr, crn);
             if (embed) {
                 if (fst) { sink_fail(sink, fst, fwhy); return; }
                 if (!vec.empty()) sink_embedding(sink, vec.data(), (int64_t)vec.size());
@@ -964,6 +972,9 @@ struct FakeScheduler : IScheduler {
     void push(size_t i, const std::string& bytes) {
         Sink* s = sink(i);
         for (unsigned char c : bytes) s->push((int32_t)c);
+    }
+    void set_cast_route(size_t i, int32_t route, const char* name = nullptr) {
+        sink(i)->set_cast_route(route, name);
     }
     void finish(size_t i, Finish f) { sink(i)->finish(f); }
 

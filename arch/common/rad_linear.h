@@ -655,10 +655,12 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
 struct NormQuantPair {
     rad_op   op_norm = 0;
     QuantAct q{};
+    int64_t  n = 0;
     bool     fused = false;
 
     int declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf src, const ActQ& a,
                 int64_t n) {
+        this->n = n;
         fused = false;
         if (a.q8_fed && a.q8_rot && rad_op_declared(b, "rmsnorm_had_quant_i8g") != 0) {
             op_norm = rw(b,
@@ -681,13 +683,28 @@ struct NormQuantPair {
         return q.declare(b, g, a, n);
     }
 
-    void step(RadCtx* c, int64_t T, rad_weight gain, rad_buf src, const ActQ& a) const {
+    void step(RadCtx* c, int64_t T, rad_weight gain, rad_buf src, const ActQ& a,
+              int64_t r0 = 0, int64_t rows = 0) const {
+        if (rows <= 0) rows = T;
+        if (r0 == 0 && rows == T) {
+            if (fused) {
+                RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_NONE, RAD_W(gain), brows(a.cq(), T),
+                            brows(a.cs(), T), brows(a.x, T));
+            } else {
+                RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_W(gain), brows(a.x, T));
+                q.step(c, T);
+            }
+            return;
+        }
         if (fused) {
-            RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_NONE, RAD_W(gain), brows(a.cq(), T),
-                        brows(a.cs(), T), brows(a.x, T));
+            RAD_ISSUE_N(c, op_norm, rows, brow_slice(src, r0, rows, n), RAD_NONE, RAD_W(gain),
+                        brow_slice(a.cq(), r0, rows, n),
+                        brow_slice(a.cs(), r0, rows, n / a.cg()),
+                        brow_slice(a.x, r0, rows, n));
         } else {
-            RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_W(gain), brows(a.x, T));
-            q.step(c, T);
+            RAD_ISSUE_N(c, op_norm, rows, brow_slice(src, r0, rows, n), RAD_W(gain),
+                        brow_slice(a.x, r0, rows, n));
+            q.step_n(c, T, r0, rows);
         }
     }
 };
@@ -763,7 +780,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     ungated = std::strcmp(act_name, "relu2") == 0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
-        if (!gate_up || !a.x || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
+        if (!gate_up || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
             !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.cq() || !a.cs()))) {
             fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
                             "then an activation quantiser; unclamped, unrotated E4M3, positive "
@@ -781,11 +798,16 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                        RAD_F64("up_cap", situ_linear_beta)),
                             RAD_NOWEIGHTS);
             if (op) {
+                if (want_x && !a.x) return RAD_E_INVAL;
                 const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
                 rad_op_reads(b, op, &gate_up, 1);
                 rad_op_writes(b, op, wr, want_x ? 3 : 2);
                 return RAD_OK;
             }
+        }
+        if (!a.x) {
+            fprintf(stderr, "radiance: a SiTU gate requires a.x without gated_had_quant_i8g\n");
+            return RAD_E_INVAL;
         }
         want_x = true;
         op = rw(b, RAD_OP(b, "situ_mul",

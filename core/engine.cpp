@@ -15,6 +15,7 @@
 #include "mm/media.h"
 
 #include "build/startup.h"
+#include "runtime/kvmove.h"
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "format/radfile.h"
@@ -1020,6 +1021,38 @@ void Engine::quiet_service() {
     quiet_cv_.notify_all();
 }
 
+int Engine::hooks_check(const HookReload& r, std::string* why) const {
+    if (!device_is_host() && !(reg_ && reg_->no_device_code()) && !ranks_.empty()) {
+        for (const HookReload::Lib& l : r.libs) {
+            if (l.code_to <= l.code_from) continue;
+            bool has_device_row = false;
+            for (const auto& op : ranks_[0]->program.ops) {
+                for (const Band& b : op.bands) {
+                    const Resolved& dr = b.dom[RAD_DOMAIN_DEVICE];
+                    if (dr && dr.row->plugin == l.name) { has_device_row = true; break; }
+                }
+                if (has_device_row) break;
+            }
+            if (!has_device_row) continue;
+            for (const auto& rk : ranks_) {
+                std::string no_code;
+                if (dev_code_runs(l.code_from, l.code_to, rk->device, &no_code) == 0) {
+                    *why = l.name + ": the rebuilt " + l.path + " has no device code for device " +
+                           std::to_string(rk->device) + ": " + no_code;
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+        }
+    }
+    for (const auto& rk : ranks_)
+        if (const int st = rk->ctx.hooks_check(r, why); st < 0) return st;
+    return RAD_OK;
+}
+
+void Engine::hooks_refresh() {
+    for (auto& rk : ranks_) rk->ctx.hooks_refresh();
+}
+
 int32_t* Engine::Readback::reserve(int64_t count) {
     if (count <= n) return p;
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
@@ -1209,6 +1242,11 @@ Engine::~Engine() {
                       r->index, rad_dev_last_error());
             r->ctx.shutdown();
         }
+        for (size_t i = 0; i < compact_ev_.size() && i < ranks_.size(); ++i) {
+            if (!compact_ev_[i] || !ranks_[i] || rad_dev_set(ranks_[i]->device) < 0) continue;
+            rad_event_destroy(compact_ev_[i]);
+            compact_ev_[i] = nullptr;
+        }
         if (cards_claimed_) {
             const std::vector<int> cards = rank_devices();
             (void)rad_dev_cards_claim(cards.data(), (int)cards.size(), 0);
@@ -1279,7 +1317,8 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
             return RAD_E_INVAL;
         }
     }
-    sc.max_seqs      = cfg_.max_seqs;
+    const int64_t slot_seqs = cfg_.effective_slot_seqs();
+    sc.max_seqs      = slot_seqs;
     sc.max_spec      = cfg_.n_spec;
     /* The real step bound, not the sizing declare's level: the sampler's planes must be the same
      * buffers in every declare of the program (plan_level compares them), and a step can sample
@@ -1299,9 +1338,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     RadBufDecl d{};
     d.dtype    = RAD_I32;
     d.rank     = 1;
-    d.shape[0] = cfg_.max_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+    d.shape[0] = slot_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
     if (cfg_.max_tok > 0)
-        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
+        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, slot_seqs));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     if (!tok) return RAD_E_STATE;
@@ -1454,14 +1493,16 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * Fill after the swaps: swaps are the policy's decisions, fills only use spare memory, and a
      * fill must not take a move record the next swap needs. The turnover slots stay free behind
      * a staged pass as behind any other, since its swaps use them. */
-    std::vector<Swap> swaps;
-    if (r.heat.step(&swaps) < 0) return;
-    /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-    r.mover.swap_demand((int64_t)swaps.size());
-    for (const Swap& s : swaps) {
-        /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
-         * a dropped proposal stays busy forever. */
-        if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+    if (stage_swaps(r.stager.staged(), r.stager.staged_below_min())) {
+        std::vector<Swap> swaps;
+        if (r.heat.step(&swaps) < 0) return;
+        /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
+        r.mover.swap_demand((int64_t)swaps.size());
+        for (const Swap& s : swaps) {
+            /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
+             * a dropped proposal stays busy forever. */
+            if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+        }
     }
     (void)r.mover.balance(&r.heat);
 }
@@ -1618,10 +1659,10 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
-int Engine::prepare_release(const RadBatch* b) {
+int Engine::prepare_release(const RadBatch* b, bool ahead) {
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
-    if (const int as = arena_step(b); as < 0) return as;
+    if (const int as = arena_step(b, ahead); as < 0) return as;
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
@@ -1691,7 +1732,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
-    RAD_TRY(prepare_release(nb));
+    RAD_TRY(prepare_release(nb, /*ahead=*/true));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();
@@ -2206,18 +2247,25 @@ int Engine::step_loop() {
         /* Buffer probe after the trunk step; drafters dump after their own passes. */
         dump_buffers(ranks_[0]->ctx, b->step);
 
-        /* Optional CAST route trace (RADIANCE_CAST_TRACE=1): read back latched routes and scores. */
-        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route &&
-            cvec_views_[0].cast_route_trace) {
+        /* Latched CAST route publication (for TTC --ttc-cast-routes) + optional trace log. */
+        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
             auto routed = cvec_take_cast_route_slots(&cvec_cast_, b->step);
             if (!routed.empty()) {
+                static const bool cast_trace = [] {
+                    const char* e = std::getenv("RADIANCE_CAST_TRACE");
+                    return e && *e && e[0] != '0';
+                }();
                 const int64_t ms = cvec_views_[0].cast_max_slots;
                 std::vector<int32_t> h_routes((size_t)ms, -99);
-                std::vector<float> h_trace((size_t)(ms * 6), 0.0f);
+                std::vector<float> h_trace;
+                bool has_trace = false;
                 const RadStream st0 = ranks_[0]->ctx.stream();
-                if (rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
-                                     ms * 6 * 4, st0) >= 0 &&
-                    rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route,
+                if (cast_trace && cvec_views_[0].cast_route_trace) {
+                    h_trace.assign((size_t)(ms * 6), 0.0f);
+                    has_trace = rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
+                                                 ms * 6 * 4, st0) >= 0;
+                }
+                if (rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route,
                                      ms * 4, st0) >= 0 &&
                     rad_stream_sync(st0) >= 0) {
                     for (int32_t sl : routed) {
@@ -2225,12 +2273,24 @@ int Engine::step_loop() {
                         const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
                                                 ? cvec_.cast_route_names[(size_t)rt].c_str()
                                                 : (rt == -1 ? "abstained" : "?");
-                        if (sl >= 0 && sl < ms) {
-                            const float* tr = &h_trace[(size_t)sl * 6];
-                            RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d "
-                                     "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d",
-                                     (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
-                                     (int)tr[5]);
+                        for (const auto& pe : plan.e) {
+                            const int32_t pslot = pe.card >= 0 ? pe.card : (pe.slot >= 0 ? pe.slot : 0);
+                            if (pslot == sl && pe.req && pe.req->sink) {
+                                server::sink_cast_route(pe.req->sink, rt, rname);
+                                break;
+                            }
+                        }
+                        if (cast_trace) {
+                            if (has_trace && sl >= 0 && sl < ms) {
+                                const float* tr = &h_trace[(size_t)sl * 6];
+                                RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d "
+                                         "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d",
+                                         (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                         (int)tr[5]);
+                            } else {
+                                RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d",
+                                         (int)sl, (int)rt, rname, b->step);
+                            }
                         }
                     }
                 }
@@ -2345,6 +2405,7 @@ int Engine::step_loop() {
             xflex_tick(/*busy=*/true);
         }
         const uint64_t now = rad_mono_ns();
+        arena_collected(b->step, /*latest=*/ahead == nullptr);
         arena_tick(now);
         expire_tick(now);
         drain_completed();
@@ -3485,6 +3546,10 @@ void Engine::loan_tick(bool idle) {
     const auto lk = sched_.hold();
     Rank& lead = *ranks_[0];
 
+    /* A compaction pass that has landed gives its sources back first, so the spare read below
+     * already reaches the space it freed (M-15b). */
+    compact_tick();
+
     /* tier_tick has already released every entry whose host copy landed, so `spare` counts
      * finished conversations. The loan grows only in steps of at least a prefill chunk, so small
      * fluctuations do not move the boundary; it shrinks at once, the cache regaining blocks as the
@@ -3518,6 +3583,61 @@ void Engine::loan_tick(bool idle) {
     (void)rad_dev_set(ranks_[0]->device);
 }
 
+void Engine::compact_tick() {
+    if (!compactor_init_) {
+        compactor_init_ = true;
+        const KvCompactConfig cfg = kv_compact_config(std::getenv("RADIANCE_KV_COMPACT_MIB"),
+                                                      std::getenv("RADIANCE_KV_COMPACT_BLOCKS"));
+        compact_ev_.assign(ranks_.size(), nullptr);
+        KvCompactor::Hooks h;
+        h.issue = [this](const std::vector<BlockCopy>& copies) {
+            bool ok = true;
+            for (size_t i = 0; i < ranks_.size() && ok; ++i) {
+                Rank& r = *ranks_[i];
+                if (rad_dev_set(r.device) < 0) { ok = false; break; }
+                if (!compact_ev_[i] && rad_event_create(&compact_ev_[i]) < 0) {
+                    compact_ev_[i] = nullptr;
+                    ok = false;
+                    break;
+                }
+                const RadStream st = r.ctx.stream();
+                if (issue_block_copies(r.kv, copies, st) < 0) { ok = false; break; }
+                if (rad_event_record(compact_ev_[i], st) < 0) ok = false;
+            }
+            (void)rad_dev_set(ranks_[0]->device);
+            return ok;
+        };
+        h.landed = [this]() {
+            int out = 1;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (!compact_ev_[i] || rad_dev_set(ranks_[i]->device) < 0) { out = RAD_E_DEVICE; break; }
+                const int q = rad_event_query(compact_ev_[i]);
+                if (q < 0) { out = q; break; }
+                if (q == 0) out = 0;
+            }
+            (void)rad_dev_set(ranks_[0]->device);
+            return out;
+        };
+        h.drain = [this]() {
+            for (auto& r : ranks_)
+                if (rad_dev_set(r->device) >= 0) (void)rad_stream_sync(r->ctx.stream());
+            (void)rad_dev_set(ranks_[0]->device);
+        };
+        h.slab_ceiling = [this]() {
+            int64_t c = 0;
+            for (auto& r : ranks_) c = std::max(c, r->mover.loan_ceiling(Mover::kLendKV));
+            return c;
+        };
+        h.busy = [this]() { return sched_.admitting_locked(); };
+        compactor_.configure(cfg, &ranks_[0]->kv, &ranks_[0]->prefix, std::move(h));
+        if (compactor_.on())
+            RAD_INFO("kv loan: compaction on above %lld MiB of holes under eviction pressure, at "
+                     "most %lld blocks a pass", (long long)(cfg.min_bytes >> 20),
+                     (long long)cfg.max_blocks);
+    }
+    (void)compactor_.tick();
+}
+
 /* ------------------------------------------------------------------ the arena's level */
 /* Pick the step's arena level and how much of the arena the slab may keep. A step's rows are its
  * tokens or, for the drafter's passes, one per drafted position per sequence; the smallest level
@@ -3527,7 +3647,7 @@ void Engine::loan_tick(bool idle) {
  * in those slots revert to their host copies (an address change, not a copy) and both streams
  * that can read a slot are drained. A prefill pays this on its first chunk only, since the loan
  * does not regrow until steps have been small for a while (arena_tick). */
-int Engine::arena_step(const RadBatch* b) {
+int Engine::arena_step(const RadBatch* b, bool ahead) {
     if (arena_rows_.size() <= 1 || !b) return RAD_OK;
     /* An encoder pass needs the full plan: its activations are sized by the pass, and a plugin
      * declares them small under shape_probe. */
@@ -3537,15 +3657,30 @@ int Engine::arena_step(const RadBatch* b) {
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
-    if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
-    /* Whether the next step continues a prompt, so the stager stages its first layers at this
-     * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
-     * hold). */
-    const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+    const ArenaFloor reached =
+        arena_floor_reach({ arena_floor_, arena_floor_ns_ }, arena_last_, now);
+    arena_floor_ = reached.rows;
+    arena_floor_ns_ = reached.since_ns;
+    if (arena_back_step_ >= 0) arena_back_ = arena_floor_reach(arena_back_, arena_last_, now);
+    const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues(ahead);
+    bool ring_step = false;
     for (auto& r : ranks_) {
-        const int64_t allow = r->arena_lent[(size_t)level];
-        if (r->mover.loan(Mover::kLendArena) > allow ||
-            r->mover.loan_held(Mover::kLendArena) > allow) {
+        ArenaStep as;
+        as.full_plan  = level == 0;
+        as.span_level = level != 0 && arena_last_ == arena_span_rows_;
+        as.has_low    = r->arena_low_off >= 0;
+        as.arms       = r->stager.arms_for(b);
+        as.adopts     = r->stager.adopts(b);
+        as.floor_rows = arena_floor_;
+        as.full_rows  = arena_rows_[0];
+        as.loan       = r->mover.loan(Mover::kLendArena);
+        as.loan_held  = r->mover.loan_held(Mover::kLendArena);
+        as.full_lent  = r->arena_lent[0];
+        as.level_lent = r->arena_lent[(size_t)level];
+        as.ring_lent  = r->arena_ring_lent;
+        const ArenaStepRing sr = arena_step_ring(as);
+        const int64_t allow = sr.allow;
+        if (as.loan > allow || as.loan_held > allow) {
             RAD_TRY(rad_dev_set(r->device));
             const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
             if (st < 0) {
@@ -3554,22 +3689,46 @@ int Engine::arena_step(const RadBatch* b) {
                 return st;
             }
         }
+        r->arena_allow = allow;
         RAD_TRY(r->ctx.set_level(level));
-        /* The full plan lends nothing, so its top (the staging region) is the step's ring; the
-         * span's shared level keeps a place of its own for it (stager.h); every other level
-         * lends both. */
-        char* const ring = level == 0 ? r->stager.ring_full()
-                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0
-                               ? r->stager.ring_low() : nullptr;
-        r->stager.set_ring(ring);
+        r->stager.set_ring(sr.ring == ArenaRing::Top ? r->stager.ring_full()
+                           : sr.ring == ArenaRing::Low ? r->stager.ring_low() : nullptr);
+        ring_step = ring_step || sr.holds;
         /* The next step's first layers go ahead only from the full plan, into the region at the
-         * top that no level's buffers use. At the shared level the ring is memory the full plan
-         * computes in, and a copy still going there when such a step starts would race it; a
-         * pass's own copies are behind its own ops, which wait for them. */
+         * top that no level's buffers use. */
         r->stager.set_next_prefill(more && level == 0);
+    }
+    arena_ring_step_ = ring_step;
+    if (ring_step) {
+        if (arena_back_step_ < 0) arena_back_ = { arena_floor_, arena_floor_ns_ };
+        arena_back_step_ = b->step;
+        arena_floor_ = arena_rows_[0];
+        arena_floor_ns_ = now;
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
+}
+
+void Engine::arena_collected(int step, bool latest) {
+    if (arena_rows_.size() <= 1) return;
+    if (latest) {
+        arena_ring_step_ = false;
+        const int level = arena_level(arena_last_);
+        for (auto& r : ranks_) r->arena_allow = r->arena_lent[(size_t)level];
+    }
+    if (step != arena_back_step_) return;
+    arena_back_step_ = -1;
+    arena_floor_ = arena_back_.rows;
+    arena_floor_ns_ = arena_back_.since_ns;
+}
+
+void Engine::stager_floors(int64_t* stage_rows, int64_t* arm_rows) const {
+    *stage_rows = *arm_rows = 0;
+    for (auto& rk : ranks_)
+        if (rk->stager.enabled()) {
+            *stage_rows = std::max(*stage_rows, rk->stager.min_rows());
+            *arm_rows = std::max(*arm_rows, rk->stager.arm_rows());
+        }
 }
 
 /* Starts the planned tier copy on every rank's transfer stream; a rank that fails to start keeps
@@ -3592,13 +3751,13 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
  * step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    if (arena_floor_falls(arena_last_, arena_floor_, arena_ring_step_, now_ns - arena_floor_ns_)) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }
     const int level = arena_level(arena_floor_);
     for (auto& r : ranks_) {
-        const int64_t want = r->arena_lent[(size_t)level];
+        const int64_t want = std::min(r->arena_lent[(size_t)level], r->arena_allow);
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
         (void)r->mover.set_loan(Mover::kLendArena, want);
@@ -4373,7 +4532,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else {
-        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        Config sched_cfg = cfg_;
+        sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         sched_.set_cvec_cast(&cvec_cast_);
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
@@ -4381,10 +4542,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
      * ranks, since the step waits for the slowest. */
     {
-        int64_t stage_rows = 0;
-        for (auto& rk : ranks_)
-            if (rk->stager.enabled()) stage_rows = std::max(stage_rows, rk->stager.min_rows());
-        sched_.set_stage_rows(stage_rows);
+        int64_t stage_rows = 0, arm_rows = 0;
+        stager_floors(&stage_rows, &arm_rows);
+        sched_.set_stage_rows(stage_rows, arm_rows);
         /* The shortest prompt a span pays for where routed experts are read from host memory: a
          * spanned step runs at the full plan, which lends the expert slab nothing, while every
          * other step runs at the span's shared level and lends it the span's extra rows. On
@@ -4412,7 +4572,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     ranks_stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);
-    done_.reserve((size_t)cfg_.max_seqs);
+    done_.reserve((size_t)cfg_.effective_slot_seqs());
 
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);

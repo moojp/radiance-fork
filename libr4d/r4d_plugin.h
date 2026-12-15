@@ -567,6 +567,7 @@ int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
@@ -657,6 +658,7 @@ int r4d_rad_ar_rmsnorm_quant_i8   (const RadArgs*, RadStream);
 int r4d_rad_ar_rmsnorm_quant_i8g  (const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_mhc_post_2rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_3rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_post_4rank(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
@@ -896,6 +898,8 @@ int r4d_rad_moe_scatter_inv(const RadArgs*, RadStream);
 int r4d_shape_moe_scatter_inv(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_moe_gather_inv(const RadArgs*, RadStream);
 int r4d_shape_moe_gather_inv(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_moe_gather_inv_i8g(const RadArgs*, RadStream);
+int r4d_shape_moe_gather_inv_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 /* The same row choosing the per-(token, pair) angles form when it serves (`rope_rows`). */
 /* -- the vision tower's ops (r4d_vit_bf16.hip) -- */

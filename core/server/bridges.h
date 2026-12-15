@@ -97,6 +97,18 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     /* vLLM's gpu_prefix_cache_hit_rate means attention caching. The linear-checkpoint hit
      * rate has a different granularity (spec §7.3) and is reported separately, not averaged
      * in. */
+    if (m.kv_spare.group >= 0) {
+        o.kv_loan.group         = m.kv_spare.group < m.n_kv_groups ? m.kv[m.kv_spare.group].name : "";
+        o.kv_loan.block_tokens  = m.kv_spare.block_tokens;
+        o.kv_loan.block_bytes   = m.kv_spare.block_bytes;
+        o.kv_loan.held          = m.kv_spare.held;
+        o.kv_loan.held_top      = m.kv_spare.held_top;
+        o.kv_loan.buffer_blocks = m.kv_spare.buffer_blocks;
+        o.kv_loan.live          = m.kv_spare.live;
+        o.kv_loan.spare_tokens  = m.kv_spare.spare_tokens;
+        o.kv_loan.loan_tokens   = m.kv_spare.loan_tokens;
+        o.kv_loan.compacted     = m.kv_spare.compacted;
+    }
     o.prefix_hit_rate = m.attn_hit_rate;
     o.prefix_queries = m.prompt_tokens;
     /* What only the cache holds (SchedMetrics::prefix_held_tokens), clamped to the pool's

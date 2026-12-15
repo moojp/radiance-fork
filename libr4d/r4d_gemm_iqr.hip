@@ -154,7 +154,6 @@ __global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
                      GatedOut go) {
-    if (CH::on) r4d_chain_wait();
     using D = Dec<F, true>;
     constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
@@ -181,7 +180,9 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     for (uint32_t m = 0; m < MT; ++m) fsum[m] = 0.0f;
     uint32_t nflush = 0;
 
+    /* Preload constant table + first weight tile before waiting on the preceding chained kernel. */
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    if (CH::on) r4d_chain_wait();
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         uint32_t xv[MT];
@@ -355,7 +356,6 @@ __global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) R4D_WAVES(6)
 void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                     uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld, uint32_t xs_ld,
                     GatedOut go) {
-    if (CH::on) r4d_chain_wait_vec();
     using D = Dec<F>;
     static_assert(!GATED || NT == 1u, "the gated form serves one token tile");
     constexpr bool BIAS = F::SC == kRowF32;
@@ -406,9 +406,10 @@ void iqr_m16_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restric
             b[ks][1] = (int)v.y;
         }
     };
-    /* The weight and the first token tile are asked for a unit ahead of their WMMA steps, each
-     * further tile's fragments a tile ahead (gemm_i8_kpar_kernel's order). */
+    /* Preload constant table + first weight tile before waiting on the preceding chained kernel
+     * (zero extra VGPRs; hides first K-block weight read under the preceding chained op). */
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    if (CH::on) r4d_chain_wait_vec();
     i2v bc[8], bn[8], bq[2][8];
     bload(0u, wave, bc, wave < c.nkb);
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {

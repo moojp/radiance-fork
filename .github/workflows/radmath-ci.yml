@@ -1,0 +1,146 @@
+name: radisa + CPU CTests CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: radisa-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  radisa-gfx12-isa-gate:
+    name: radisa GFX1201 CPU ISA Gate
+    runs-on: ubuntu-latest
+    container:
+      image: rocm/dev-ubuntu-24.04
+    steps:
+      - name: Checkout RadianceErnie55
+        uses: actions/checkout@v4
+        with:
+          path: radiance
+          fetch-depth: 0
+
+      - name: Checkout radiance-rdna4-isa-suite (pure radisa)
+        uses: actions/checkout@v4
+        with:
+          repository: Code000-211/radiance-rdna4-isa-suite
+          path: radiance-rdna4-isa-suite
+          fetch-depth: 1
+
+      - name: Ensure Python 3 & Git are present
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq python3 git >/dev/null
+
+      - name: Compile changed .hip units to GFX1201 ASM & run radisa ISA gate
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          git config --global --add safe.directory '*'
+          BASE_REF="${PR_BASE_SHA:-${PUSH_BEFORE_SHA:-}}"
+          if [[ "${BASE_REF}" =~ ^0+$ ]]; then
+            BASE_REF=""
+          fi
+          EXTRA_FLAGS=()
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            if ! git -C "${PWD}/radiance" diff --name-only "${BASE_REF}...HEAD" | grep -qE '^(scripts/ci/|\.github/workflows/radmath-ci\.yml)'; then
+              EXTRA_FLAGS+=(--skip-if-unchanged)
+            fi
+          fi
+          bash radiance/scripts/ci/run_radmath_ci.sh \
+            --stage 2 \
+            --radiance-dir "${PWD}/radiance" \
+            --suite-dir "${PWD}/radiance-rdna4-isa-suite" \
+            --python "$(command -v python3)" \
+            --base-ref "${BASE_REF}" \
+            --out-dir /tmp/radisa-ci-stage2 \
+            "${EXTRA_FLAGS[@]}"
+
+      - name: Publish Stage 2 GitHub Step Summary & PR metadata
+        if: always()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p /tmp/radisa-ci-stage2
+          if [[ -n "${PR_NUMBER}" ]]; then
+            printf '%s\n' "${PR_NUMBER}" > /tmp/radisa-ci-stage2/pr-number.txt
+          fi
+          if [[ -f /tmp/radisa-ci-stage2/stage2_summary.md ]]; then
+            cat /tmp/radisa-ci-stage2/stage2_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Stage 2 summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radisa-stage2-summary
+          path: |
+            /tmp/radisa-ci-stage2/stage2_summary.md
+            /tmp/radisa-ci-stage2/pr-number.txt
+          if-no-files-found: ignore
+
+      - name: Upload radisa ISA JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radisa-gfx1201-report
+          path: /tmp/radisa-ci-stage2/isa/radisa_pr_report.json
+          if-no-files-found: ignore
+
+  cpu-schema-and-arch-tests:
+    name: CPU Schema, Arch & Core CTests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RadianceErnie55
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build tools (cmake, ninja)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build pkg-config >/dev/null
+
+      - name: Configure, build & run CPU schema/arch/core/emu tests
+        run: |
+          bash scripts/ci/run_radmath_ci.sh \
+            --stage 3 \
+            --radiance-dir "${{ github.workspace }}" \
+            --build-dir "${{ github.workspace }}/build-cpu-ci" \
+            --out-dir /tmp/radisa-ci-stage3
+
+      - name: Publish Stage 3 GitHub Step Summary & PR metadata
+        if: always()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p /tmp/radisa-ci-stage3
+          if [[ -n "${PR_NUMBER}" ]]; then
+            printf '%s\n' "${PR_NUMBER}" > /tmp/radisa-ci-stage3/pr-number.txt
+          fi
+          if [[ -f /tmp/radisa-ci-stage3/stage3_summary.md ]]; then
+            cat /tmp/radisa-ci-stage3/stage3_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Stage 3 summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radisa-stage3-summary
+          path: |
+            /tmp/radisa-ci-stage3/stage3_summary.md
+            /tmp/radisa-ci-stage3/pr-number.txt
+          if-no-files-found: ignore

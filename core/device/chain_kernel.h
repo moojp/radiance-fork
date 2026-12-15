@@ -19,6 +19,12 @@ struct RadChainRec {
     unsigned long long  check;
 };
 
+__device__ __forceinline__ void rad_chain_flush_scalar() {
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
     const RadChainRec* r = (const RadChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
@@ -30,6 +36,7 @@ __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
 }
 
 __device__ __forceinline__ void rad_chain_wait_vec() {
+    rad_chain_flush_scalar();
     const RadChainRec* r = rad_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
@@ -40,6 +47,7 @@ __device__ __forceinline__ void rad_chain_wait_vec() {
 }
 
 __device__ __forceinline__ void rad_chain_wait() {
+    rad_chain_flush_scalar();
     const RadChainRec* r = rad_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)

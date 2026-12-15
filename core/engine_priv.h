@@ -68,9 +68,10 @@ struct Engine::Rank {
     /* Per Ctx level (0 is the full plan): the bytes at the top of this rank's arena that level
      * leaves to the expert slab. */
     std::vector<int64_t>    arena_lent;
-    /* Where the prefill stager's ring is at the span's shared level, from the arena's base; -1
-     * without that level. */
+    /* Where the prefill stager's second place is (arena_ring_above); -1 without one. */
     int64_t                 arena_low_off = -1;
+    int64_t                 arena_ring_lent = 0;
+    int64_t                 arena_allow = 0;
     /* Expert flex (docs/MULTIMODEL.md §6.7): address space for the slab slots the fleet may lend,
      * one slot for every expert in the pinned pool, backed from the top as the loan grows. */
     VMem                    xflex;

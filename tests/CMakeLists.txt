@@ -24,7 +24,7 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
-    expert_restore_test r4d_ar_links_test v20_signed_iqr_test)
+    expert_restore_test r4d_ar_links_test r4d_ar2_coded_u4_test v20_signed_iqr_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -326,7 +326,9 @@ rad_add_test_suite(rad_suite_core
   EXTRA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c
   EXTRA_INCS ${CMAKE_SOURCE_DIR}/plugin/spechub)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c PROPERTIES
-  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra")
+  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra;-ffp-contract=off")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_layout_test.cpp PROPERTIES
+  COMPILE_OPTIONS "-ffp-contract=off")
 rad_add_test_suite(rad_suite_text   TESTS ${RAD_SUITE_TEXT_TESTS})
 rad_add_test_suite(rad_suite_format TESTS ${RAD_SUITE_FORMAT_TESTS} EXTRA_INCS ${CMAKE_SOURCE_DIR}/libquant)
 rad_add_test_suite(rad_suite_misc   TESTS ${RAD_SUITE_MISC_TESTS})
@@ -398,6 +400,7 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/adapters/nemotron35.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/oai.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/ttc.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/documents.cpp)
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
@@ -792,6 +795,22 @@ if(TARGET spechub)
   # sample_test (in rad_suite_gbnf) needs spechub's host verify row for its coupling case.
   add_dependencies(rad_suite_gbnf spechub)
 endif()
+
+if(TARGET kernel_reload_e2e_test)
+  target_compile_definitions(kernel_reload_e2e_test PRIVATE
+    RAD_E2E_SERVER="$<TARGET_FILE:radiance>" RAD_E2E_CONVERT="$<TARGET_FILE:rad-convert>"
+    RAD_E2E_SIDECAR="$<TARGET_FILE:rad-sidecar>"
+    RAD_E2E_HOME="${RAD_PLUGIN_OUT}" RAD_E2E_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  foreach(_dep radiance libref qwen35_bf16)
+    if(TARGET ${_dep})
+      add_dependencies(kernel_reload_e2e_test ${_dep})
+    endif()
+  endforeach()
+  set_tests_properties(kernel_reload_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
+endif()
+
+# kernel_override_test's libraries: a kernel library and overrides of it (rad_add_kernel_override).
+add_subdirectory(override)
 
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16

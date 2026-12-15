@@ -1076,6 +1076,8 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert);
  * slot. The arrays must outlive the context; the core reads the routing counts only to rank and
  * count, never to choose an expert's bytes. `layer` is the next layer's index as rad_route_report
  * and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd] bf16. */
+#define RAD_XP_DUAL_ROUTER 1
+
 typedef struct RadPrefetchNext {
     int               layer;
     rad_weight        router;
@@ -1085,12 +1087,22 @@ typedef struct RadPrefetchNext {
     const int32_t*    count_at;   /* [n_expert]: where the expert's count is in the layer's routing
                                      counts (rad_route_counts), -1 for nowhere; null when each
                                      expert's count is at its own index */
+    rad_weight        router_s;   /* [n_router_rows, K/g8] r4d.iq8r.s.t16 bf16, or RAD_NULL_HANDLE */
+    rad_weight        bias;       /* [n_expert] f32 routing bias (dual == 1), or RAD_NULL_HANDLE */
+    int64_t           g8;         /* IQ8R group size (128 or 256) when router is i8a8h; 0 for bf16 */
+    int32_t           dual;       /* 0 = linear, 1 = sigmoid(l0) + sigmoid(l1) + bias */
+    int32_t           pad_xp;
 } RadPrefetchNext;
 
 /* At this layer's router input: `h` rows [r0, r0 + rows) of n_embd bf16, read in place on another
  * stream -- the block must not overwrite them before this layer's routed GEMMs. */
 int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows,
                         int64_t n_embd);
+
+/* Dual-router / IQ8R quantized variant: `h_q8` [rows_total, n_embd] int8 and `h_s8`
+ * [rows_total, n_embd / g8] fp32 scales, sliced at [r0, r0 + rows). */
+int rad_expert_prefetch_q8(RadCtx* c, const RadPrefetchNext* next, rad_buf h_q8, rad_buf h_s8,
+                           int64_t r0, int64_t rows, int64_t n_embd);
 /* After this layer's routed down GEMM: the copies cross the link from here, overlapping the next
  * layer's attention rather than this layer's own streamed experts. */
 int rad_expert_prefetch_mark(RadCtx* c);

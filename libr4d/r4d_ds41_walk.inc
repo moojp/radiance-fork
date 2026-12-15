@@ -14,6 +14,12 @@ static const RadConstraint cDs41Walk[] = {
     C_IN("dtype", "f32"),
 };
 
+static const RadConstraint cDs41WalkTopk[] = {
+    C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_GE("top_k", 1), C_LE("top_k", 8),
+    C_GE("rank", 32), C_LE("rank", 512), C_DIV("rank", 32), C_GE("n_vocab", 1), C_GE("N", 0),
+    C_GE("vocab_off", 0), C_IN("dtype", "f32"),
+};
+
 #elif defined(R4D_DS41_ROWS)
 
 { "dspark_walk_step_f32", "dspark_walk_step", "dflash",
@@ -28,5 +34,17 @@ static const RadConstraint cDs41Walk[] = {
   ROW(cDs41Walk), NOTUNE,
   nullptr, nullptr, r4d_rad_dspark_walk_step, nullptr, nullptr, nullptr,
   r4d_shape_dspark_walk_step },
+
+{ "dspark_walk_topk_f32", "dspark_walk_topk", "dflash",
+  "one step of the full-vocabulary DSpark Markov walk returning the top-top_k (<= 8) descending global vocabulary ids, "
+  "exact f32 scores, and optional packed [M, top_k, 2] pairs on one rank's vocabulary shard in two chained stages",
+  "1 <= top_k <= 8, rank a multiple of 32 up to 512, 0 <= step < steps, vocab_off + N <= n_vocab, succ 16-byte aligned, "
+  "caller-sized scratch",
+  "f32 logits, bf16 pred / succ (widened exactly), f32 fma in rank order + optional multimax, -0 == +0 preserving float bits, "
+  "NaN skipped, unfilled (-1, -inf)",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41WalkTopk), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspark_walk_topk, r4d_rad_dspark_walk_topk_scratch, nullptr, nullptr,
+  r4d_shape_dspark_walk_topk },
 
 #endif

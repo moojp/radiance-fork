@@ -344,6 +344,9 @@ public:
     }
     /* The same lock, held for the rest of the caller's scope. */
     [[nodiscard]] std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(mu_); }
+    /* True while waiting requests or active prefilling could recall blocks via grow_for. Caller
+     * holds `mu_` (hold()). */
+    bool admitting_locked() const;
 
     /* ---------------------------------------------------------- work the device still owes
      *
@@ -659,7 +662,7 @@ public:
     /* The smallest step the prefill stager overlaps, in tokens (0 = no stager), set once by the
      * engine after init. --busy-prefill-chunk keeps a held-back chunk at or above it (busy_cap).
      * Also logs the resolved policy at startup. */
-    void    set_stage_rows(int64_t rows);
+    void    set_stage_rows(int64_t rows, int64_t arm_rows = 0);
     /* The shortest prefill that spans, in tokens (0: every one alone in its step), set once by
      * the engine after init. Where routed experts are read from host memory, the arena a spanned
      * step takes is room the experts lose for it, which on a short prompt costs more than the span
@@ -672,7 +675,7 @@ public:
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
-    bool    prefill_continues() const;
+    bool    prefill_continues(bool next_plan = false) const;
     /* Visible for tests: the most a prefill chunk at `n_computed` of a `n_target`-token sequence
      * may take of `budget` when `reserve` tokens of other work are still to be planned in the step
      * and `shared` says rows are already planned ahead of it. Returns `budget` when
@@ -701,8 +704,10 @@ private:
     KVGeom        kvgeom_{};
     /* Does this model carry recurrent state a prefix hit would have to restore? See admit_one. */
     bool          has_linear_state_ = false;
-    /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
+    /* set_stage_rows: the prefill stager's smallest pass (`stage_rows_`) and cold arm floor
+     * (`stage_arm_rows_`), 0 when it is not armed. */
     int64_t       stage_rows_ = 0;
+    int64_t       stage_arm_rows_ = 0;
     /* set_span_min: the shortest prefill a span is taken for, 0 for any. */
     int64_t       span_min_ = 0;
     /* set_ckpt_inside */

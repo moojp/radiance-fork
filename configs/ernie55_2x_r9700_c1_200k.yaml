@@ -1,0 +1,42 @@
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
+cards: all
+memory:
+  # Leaves maximum 640 GB/s VRAM (~45 GiB across 2x R9700) for resident hot experts.
+  gpu-headroom-mib: 256
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 2
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-span-min: 0
+    prefill-tail-snapshot: off
+    # Default to bf16 KV cache (preserves full 0.501 DSpark acceptance on long decode); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
+    placement: expert_tiered
+    # Keeps 1.57 GiB embedding table in host RAM so hot routed experts stay in VRAM.
+    embedding-placement: ram
+    draft-expert-placement: auto
+    # On >= 144 GiB RAM hosts use host-pool-mib: 112640 + copyless-residents: true;
+    # on 120-128 GiB RAM hosts use host-pool-mib: 92160 + copyless-residents: false.
+    host-pool-mib: 92160
+    copyless-residents: false
+    weight-prefetch: off
+    weights-disk-tier: false
+    tp-wire: exact
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65

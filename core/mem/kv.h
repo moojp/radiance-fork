@@ -412,6 +412,12 @@ public:
     int  retain_block(int32_t group, int32_t block);
     /* A reserved block's reference handed to the cache as it stands: marked, not counted again. */
     void cache_reserved_block(int32_t group, int32_t block);
+    /* Moves a cache-only block at `src` (refcount 1, cache-marked) down to a lower free block
+     * `*dst` below `src` and below the buffer floor so the top of the pool shrinks toward `held`.
+     * Transfers the cache mark to `*dst` and leaves `src` as a raw reservation (refcount 1,
+     * unmarked) for the caller to release once the copy drains. */
+    int     relocate_cached_block(int32_t group, int32_t src, int32_t* dst);
+    int64_t relocated_blocks(int32_t group) const;
     /* Releases the cache's reference on a marked block, or a reservation's on any other. */
     void release_block(int32_t group, int32_t block);
     int32_t block_refcount(int32_t group, int32_t block) const;
@@ -507,6 +513,23 @@ public:
      * the carve down to the highest held block plus the buffer. Rank 0 only (a follower tracks no
      * held blocks). Also decays the buffer's shortfall term, so call it once per arbiter tick. */
     int64_t spare_tokens();
+
+    /* What spare_tokens() is made of, for the group that lends least (M-15 / M-15b). Reports
+     * without decaying the shortfall peak, so /stats and the compactor can read it every tick. */
+    struct SpareSplit {
+        int32_t group         = -1;
+        int64_t block_tokens  = 0;
+        int64_t block_bytes   = 0;
+        int64_t n_blocks      = 0;
+        int64_t held          = 0;
+        int64_t held_top      = 0;
+        int64_t buffer_blocks = 0;
+        int64_t live          = 0;
+        int64_t spare_tokens  = 0;
+        int64_t loan_tokens   = 0;
+        int64_t compacted     = 0;
+    };
+    SpareSplit spare_split() const;
 
     /* Lends `tokens` from the top, or takes back what a smaller number no longer covers. Lending
      * past a held block is refused (RAD_E_STATE). Taking back always succeeds here; the caller
@@ -866,6 +889,7 @@ private:
     std::function<int(int64_t, bool*)> reclaim_;
     std::vector<int64_t>  live_;            /* per group: blocks the cache may hand out */
     std::vector<int64_t>  free_usable_;     /* per group: free ids below live_ */
+    std::vector<int64_t>  relocated_;       /* per group: blocks moved down by compaction */
     std::vector<int64_t>  bucket_blocks_;   /* per group: blocks one held_hist_ bucket covers */
     std::vector<std::vector<int32_t>> held_hist_;   /* per group, per bucket: held blocks */
 

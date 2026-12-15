@@ -11,6 +11,20 @@ namespace rad {
 
 enum { RAD_SCHED_MAX_KV_GROUPS = 16 };
 
+/* The pieces of the KV loan's headroom for the group that lends least (M-15 / M-15b). */
+struct KvSpareSplit {
+    int32_t group         = -1;
+    int64_t block_tokens  = 0;
+    int64_t block_bytes   = 0;
+    int64_t held          = 0;
+    int64_t held_top      = 0;
+    int64_t buffer_blocks = 0;
+    int64_t live          = 0;
+    int64_t spare_tokens  = 0;
+    int64_t loan_tokens   = 0;
+    int64_t compacted     = 0;
+};
+
 struct SchedMetrics : SchedMetricsCommon {
     int64_t step = 0;
 
@@ -49,6 +63,7 @@ struct SchedMetrics : SchedMetricsCommon {
          * difference is the VRAM the elastic pool released behind unheld blocks. */
         int64_t bytes_carved = 0;
     } kv[RAD_SCHED_MAX_KV_GROUPS];
+    KvSpareSplit kv_spare;
 
     /* Prefix caching (§7.3) scheduler-only fields and float rates. */
     int64_t prompt_tokens = 0;

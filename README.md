@@ -1,4 +1,208 @@
-# radiance
+# RadianceErnie55 (RDNA4 `gfx1201` Optimized Fork)
+
+Optimized fork of [Radiance 2.9.0](https://codeberg.org/StillDeadcode/radiance) for serving **ERNIE-5.5-Flash (`ernie55-u21.rad`, 121.4 GiB: IQ8R trunk + IQR-V4 routed experts + bundled DSpark block-7 drafter)** on **AMD RDNA4 (`gfx1201`, e.g. 2× / 4× AMD Radeon AI PRO R9700 32 GiB)**.
+
+Synthesized, formally verified via Z3 (`0` bit-diffs on Decode/Verify, exact **Ozaki-BF16×3** `FP32 -> 3×BF16` decomposition + `v_wmma_f32_16x16x16_bf16` Prefill fastpaths at `max_ulp = 1`), and hardware-benchmarked with [`radmath`](https://github.com/Code000-211/radiance-rdna4-isa-suite). Full kernel & microbenchmark details live in [`ERNIE55_RDNA4.md`](ERNIE55_RDNA4.md).
+
+### Live Performance on 2× R9700 (`64 GiB` VRAM, `c=1`, `32k–200k` Context)
+
+| Workload (`ernie55-u21.rad`, `c=1`, `TP=2` `expert_tiered` PCIe Gen4) | Stock Radiance 2.9.0 | **RadianceErnie55 (`TP=2` Optimal)** | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Prefill `2k / 3.3k` (`2,048` / `3,302` tok)** | `522.9 tok/s` | **`1,339.7` / `1,437.4 tok/s`** | **`2.56× – 2.75×`** |
+| **Prefill `4k` (`4,096` tok) Mean** | `~515 tok/s` | **`1,483.7 tok/s`** | **`~2.88×`** |
+| **Prefill `8k` (`8,192` tok) Mean** | `507.0 tok/s` | **`2,061.1 tok/s`** (`prefill-span: 2`) | **`4.07×` (`+306.5%`)** |
+| **Decode (`temp=0`, `4×512` tok) Median / Weighted / Peak** | `61.3` / `66.8` / `138.5 tok/s` | **`69.0` / `73.3` / `149.2 tok/s`** (`0` bit-diff SHA) | **`+12.6%` med** |
+| **Decode (`temp=1.0, p=0.95, k=20`) Median (`512t` / `1024t`) / Weighted / Peak** | — / `74.6` / `81.9` / `125.2 tok/s` | **`80.9` / `76.9` / `83.0` / `131.6 tok/s`** (`acc=0.501`) | **`+8.5%` @ 512t** |
+
+---
+
+## Optimal ERNIE-5.5 Configurations (`c=1`, `200k` Context)
+
+### 1. `2× R9700` (`TP=2`, `64 GiB` VRAM, `>= 120–178 GiB` Host RAM)
+File: [`configs/ernie55_2x_r9700_c1_200k.yaml`](configs/ernie55_2x_r9700_c1_200k.yaml)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
+cards: all
+memory:
+  gpu-headroom-mib: 256
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 2
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-span-min: 0
+    prefill-tail-snapshot: off
+    # Default to bf16 KV cache (preserves full 0.501 DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
+    placement: expert_tiered
+    embedding-placement: ram
+    draft-expert-placement: auto
+    # On >= 144 GiB RAM hosts you can also use host-pool-mib: 112640 + copyless-residents: true
+    host-pool-mib: 92160
+    copyless-residents: false
+    weight-prefetch: off
+    weights-disk-tier: false
+    tp-wire: exact
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
+```
+
+**Why these settings matter:**
+- **Fused Push-First `r4dchain_ar_mhc_post_2rank_reg<512, 4>` + `RADIANCE_HCA_SPLITK_MIN_M=8` + `copy2d_vec16_kernel<r4dchain>`:** Overlaps the `32 KiB/row` 4-stream HyperConn residual read directly with PCIe Gen4 P2P AllReduce across all `86` trunk & DSpark junctions (`1,633.7 -> 747.4 µs/pass`, `-886 µs`), enables WMMA split-K attention at `M=8` DSpark verify (`1,339.8 -> 810.8 µs/pass`, `-529 µs`), and eliminates all 6 DSA `hipMemcpy2DAsync` AQL chain breaks (`95.06%` chained trunk PassTape).
+- **`max-num-batched-tokens: 8192` + `checkpoint-interval: 4096` + `prefill-span: 2` (`prefill-span-pass: step`):** Combines full `4096`-token WMMA prefill chunks (`auto_pt = 10` packed-tile trellis decode at `TP=2`) with span-2 step batching to reach **`2,061.1 tok/s` at `8k` prefill** while Radiance's multilevel arena lends unused activation memory back to resident VRAM experts during Decode.
+- **`embedding-placement: ram` + `gpu-headroom-mib: 256` + `weight-prefetch: off`:** Frees `+3.07 GiB` of `640 GB/s` VRAM across both cards for hot routed experts (`~45 GiB` resident VRAM slab) and avoids speculative host-to-device prefetch contention. On `120–128 GiB` RAM servers (`ki01-gpu`), `host-pool-mib: 92160` + `copyless-residents: false` avoids OS page-cache/NUMA contention; on `>= 144 GiB` RAM hosts `host-pool-mib: 112640` + `copyless-residents: true` is equally supported.
+- **`kv-cache-dtype: bf16`:** Preserves full DSpark block-7 draft acceptance (`0.501` vs `0.447` on `i8` KV; `1.67 GiB` VRAM/card for `200k` context).
+- **`tp-wire: exact`:** 100% lossless TP AllReduce (uses `128 KiB` PCIe Gen4 crossover `coded_u4` wire compression for large prefill AllReduces and exact push-first BF16 for decode).
+- **`num-speculative-tokens: 7` + `draft-hybrid: on` + `draft-coupling: on` + `draft-verify: traversal` + `draft-depth: adaptive` (`draft-depth-stop: 0.65`):** Activates the coupled `dspark_walk_topk` (`spechub`) Markov walk with Traversal Verification and confidence-gated adaptive verify depth (`+8.6%` combined decode in official `GGZ14/BetterBench`: `79.1 -> 85.9 tok/s`, `math 104.2 -> 129.0 tok/s`).
+
+### 2. `4× R9700` (`TP=4`, `128 GiB` VRAM)
+File: [`configs/ernie55_4x_r9700_tp4_200k.yaml`](configs/ernie55_4x_r9700_tp4_200k.yaml)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 4
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 8192
+    # Default to bf16 KV cache (preserves full DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
+    placement: expert_tiered
+    draft-expert-placement: vram
+    host-pool-mib: 32768
+    copyless-residents: true
+    weights-disk-tier: false
+    tp-wire: exact
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
+```
+
+### Build & Run (`gfx1201`)
+
+```sh
+cmake -S . -B build_gfx1201 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_GPU_TARGETS='gfx1201'
+ninja -C build_gfx1201
+
+export RADIANCE_HOME=$PWD/build_gfx1201/radiance_home
+build_gfx1201/bin/radiance --check --config configs/ernie55_2x_r9700_c1_200k.yaml
+build_gfx1201/bin/radiance --config configs/ernie55_2x_r9700_c1_200k.yaml
+```
+
+---
+
+## Native Shared-KV Test-Time Compute (TTC)
+
+**RadianceErnie55** includes an in-process C++ **Shared-KV parallel Test-Time Compute (TTC)** engine in `core/server/` (strictly opt-in and off by default). Instead of prefilling a prompt `N` times, the server prefills the prompt **once** and forks up to `N` parallel decode branches that share prefix KV pages in VRAM.
+
+```mermaid
+flowchart TD
+    Req["Chat Request (/v1/chat/completions)"] --> Gate{"Bypass (non-chat, N<=1)?"}
+    Gate -- Yes --> Single["Run standard N=1 decode"]
+    Gate -- No --> Elastic["Elastic N Admission (max-ttc-seqs & KV headroom)"]
+    Elastic --> Prefill["1x Shared Prompt Prefill"]
+    Prefill --> Cast{"ttc-cast-routes set?"}
+    Cast -- "No match" --> SingleCont["Continue branch 0 only (N=1)"]
+    Cast -- "Match / unset" --> Fork["Fork N Parallel Decode Branches (shared KV)"]
+    Fork --> RouteMode{"Resolved Mode (auto / math / general / patch / refine)"}
+    RouteMode -- Math --> Maj{"Strict majority >= N/2 + 1?"}
+    Maj -- Yes --> Cancel["Early-cancel running siblings (math_majority)"]
+    Maj -- "Exact tie" --> Tie["Spawn +1 Shared-KV Tie-Break Branch"]
+    Maj -- Split --> JudgeM["1-shot Math Judge"]
+    RouteMode -- "Patch / Refine" --> ToolChk{"Tool calls emitted?"}
+    ToolChk -- Yes --> JudgeG["Downgrade to General Critic Judge (preserves tool_calls)"]
+    ToolChk -- No --> Agree{"All valid drafts agree?"}
+    Agree -- Yes --> Fast["Ship Complete Draft (agree_fast, 0 extra calls)"]
+    Agree -- "No (Patch)" --> CriticPatch["Critic Winner + Bounded Search/Replace Patcher"]
+    Agree -- "No (Refine)" --> Synth["1-shot Union Synthesizer (meta-leak & context-guarded)"]
+    RouteMode -- General --> JudgeG
+```
+
+### Key Features
+
+- **1× Shared Prompt Prefill & Elastic Concurrency (`--ttc-elastic`, `--max-ttc-seqs`):** Branch `0` prefills the prompt once; sibling branches share the prefix KV pages. Elastic gating scales `N` down dynamically under live scheduler load or tight KV headroom (`<= 2` below 30% free KV, `1` below 15%), while `--max-ttc-seqs` raises lightweight decode slots without inflating `max-num-seqs` buffers.
+- **Adaptive CAST-Route Gating (`--ttc-cast-routes`):** When paired with a CAST v3 control vector (`core/cvec.cpp`), branch `0` latches the prompt's CAST route during prefill and forks parallel branches only when the route is listed in `--ttc-cast-routes` (e.g. `deep_reasoning,code_tech,code_review`).
+- **Per-Route Mode Resolution (`--ttc-route-mode` / `cast.ttc_route_mode`):** In `auto` mode, `math*` prompts run `math`, `code_review`/`critical_review` run `refine`, `code_tech`/`professional_writing`/`source_grounded`/non-math `deep_reasoning` run `patch`, and others run `general`. Per-route overrides can be set in `--ttc-route-mode` or in the control vector JSON under `cast.ttc_route_mode`.
+- **Math Majority Early Cancel & +1 Tie-Break Branch:** Normalized `\boxed{...}` / `\fbox{...}` / `FINAL ANSWER:` answers are checked incrementally; strict majorities (`>= N/2 + 1`) cancel remaining sibling branches immediately when `--ttc-early-cancel` is enabled, freeing KV slots. Even-`N` exact 2-way ties spawn a single shared-KV `+1` tie-breaker branch before invoking a fallback judge.
+- **Disagreement-Gated Pick+Patch & 1-Shot Refine:** Agreeing valid drafts bypass extra calls via the agreement fast-path. When branches diverge:
+  - **`patch` (Pick+Patch):** Runs a grammar-constrained critic (`WINNER: k`) and applies a bounded `<<<SEARCH ... === ... >>>REPLACE` patch (`--ttc-patch-max-hunks`, `--ttc-patch-max-delta`), checking code fence/delimiter balance and rejecting meta-chatter, falling back safely to the unpatched winner on rejection.
+  - **`refine`:** Synthesizes a clean unified response from all complete candidates that fit whole in context (dropping to top-2 whole if tight), clamping temperature `<= 0.3` and rejecting meta-references (`Draft 1`, `Candidate #2`, etc.), supporting both blocking and SSE streaming (`refine_streaming`).
+- **Tool-Call Preservation:** Tool-equipped requests participate in parallel branching and preserve `tool_calls` verbatim — if any branch emits a tool call, `patch` and `refine` automatically downgrade to the listwise critic judge (`general_judge`) instead of overwriting structured tool arguments.
+
+### TTC CLI / YAML Configuration & Per-Request Overrides
+
+| Key / CLI flag | Default | Description |
+|---|---|---|
+| `--ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` \| `patch` \| `refine` |
+| `--ttc-max-n` | `1` | Parallel branch ceiling (`1..16`) |
+| `--max-ttc-seqs` | `0` (`2 × max-num-seqs` when active) | Total slot ceiling for shared-KV TTC branches (`0..256`) |
+| `--ttc-elastic` | `true` | Dynamically clamp `N` under scheduler load / free KV |
+| `--ttc-early-cancel` | `true` | Cancel running sibling branches once a strict math majority forms |
+| `--ttc-effort-n` | *(unset)* | Per-`reasoning_effort` map, e.g. `low=1,medium=2,high=4,xhigh=8` |
+| `--ttc-cast-routes` | *(empty = all)* | Comma-separated CAST routes allowed to trigger multi-branch TTC |
+| `--ttc-route-mode` | *(unset)* | Comma-separated per-route TTC modes (`off\|auto\|math\|general\|patch\|refine`) |
+| `--ttc-patch-max-hunks` | `5` | Max search/replace hunks allowed in `patch` mode (`1..20`) |
+| `--ttc-patch-max-delta` | `0.15` | Max relative length delta ratio allowed in `patch` mode (`0.01..0.50`) |
+
+Per-request overrides work via the JSON `"ttc"` object in `/v1/chat/completions` (`{"n":4,"mode":"patch","elastic":true,"early_cancel":true}`) or HTTP headers `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, and `X-TTC-Early-Cancel` (precedence: JSON body > HTTP headers > server defaults). Diagnostics headers (`X-TTC-Strategy`, `X-TTC-Effective-N`, `X-TTC-Cancelled`, `X-TTC-Judge-Calls`, `X-TTC-Cast-Route`) and SSE comments (`: ttc-meta ...`) report the execution path.
+
+---
+
+## `0.1 s` Live Kernel Hot-Reload (`R4D_OVERRIDE_UNITS`)
+
+When iterating on individual RDNA4 HIP kernel units without rebuilding all device units or restarting a loaded 121 GiB ERNIE-5.5 server, build an override kernel library containing only the modified unit(s) and hot-swap row hooks at a scheduler step boundary:
+
+```sh
+# 1. Build a single-unit override over your baseline kernel build
+cmake -S . -B build_override -G Ninja \
+  -DRAD_GPU_TARGETS='gfx1201' \
+  -DR4D_OVERRIDE_UNITS=r4d_gemm_iqr \
+  -DR4D_OVERRIDE_BASE=$PWD/build_gfx1201/radiance_home/kernels/libr4d.so
+cmake --build build_override --target libr4d_override
+
+# 2. Launch the server with the override directory first in RADIANCE_HOME
+RADIANCE_HOME=$PWD/build_override/override_home:$PWD/build_gfx1201/radiance_home \
+  build_gfx1201/bin/radiance --config configs/ernie55_2x_r9700_c1_200k.yaml
+
+# 3. Rebuild the edited unit in place and hot-reload in ~0.1 s (no model reload)
+cmake --build build_override --target libr4d_override
+curl -X POST http://127.0.0.1:8000/admin/kernels/reload
+```
+
+> **Note:** Hook swaps require identical row declarations, shapes, and scratch sizes (changes to row declarations or shared headers require rebuilding the full kernel library, e.g. `libr4d` / `libr4d_ernie55` and `libr4d_ernie55_override`). Always replace the override `.so` atomically (linker output / `mv` / `install`, not `cp` in place). See [`docs/PLUGIN.md`](docs/PLUGIN.md) §14 for details.
+
+---
+
+# Upstream Radiance Overview
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 

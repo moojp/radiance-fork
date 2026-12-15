@@ -65,6 +65,22 @@ struct SchedMetrics : rad::SchedMetricsCommon {
      * one token axis; windowed groups are excluded, since their carve bounds lookback, not fit. */
     int64_t kv_tokens_max = 0;
 
+    /* Where the KV loan stops and what keeps it there (rad::SchedMetrics::kv_spare). `group` is
+     * empty when the engine cannot answer. */
+    struct KvLoan {
+        std::string group;
+        int64_t block_tokens  = 0;
+        int64_t block_bytes   = 0;
+        int64_t held          = 0;
+        int64_t held_top      = 0;
+        int64_t buffer_blocks = 0;
+        int64_t live          = 0;
+        int64_t spare_tokens  = 0;
+        int64_t loan_tokens   = 0;
+        int64_t compacted     = 0;
+    };
+    KvLoan kv_loan;
+
     double  prefix_hit_rate = 0.0;    /* 0..1 */
     /* Decoupled prefix caching (spec §7.3). `prefix_hit_rate` is the attention hit rate, as in
      * vLLM. The linear side hits at a different granularity (whole checkpoints, not blocks), so

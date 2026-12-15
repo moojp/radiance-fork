@@ -636,7 +636,8 @@ extern "C" int RAD_SHAPES_FN(shape_router_ernie_topk)(const RadParam* p, int n_p
     if (ne <= 0 || ne > 512 || k <= 0 || k > 32 || k > ne) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, 2 * ne), opd((uint32_t)RAD_F32, ne),
-                             opd((uint32_t)RAD_F32, ne), opd_idx(M, k, ne), opd(D, M, k) };
+                             opd((uint32_t)RAD_F32, ne), opd_idx(M, k, ne),
+                             opd((uint32_t)RAD_F32, M, k) };
     RAD_SHAPE_PICK(l);
 }
 #else
@@ -683,7 +684,7 @@ extern "C" int RAD_SHAPES_FN(shape_router_ernie_topk_scatter)(const RadParam* p,
                              opd((uint32_t)RAD_F32, ne),
                              opd((uint32_t)RAD_F32, ne),
                              opd_idx(M, k, ne),
-                             opd(D, M, k),
+                             opd((uint32_t)RAD_F32, M, k),
                              opd((uint32_t)RAD_I32, M * k),
                              opd((uint32_t)RAD_I32, nl + 1),
                              opd((uint32_t)RAD_I32, nl),

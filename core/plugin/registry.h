@@ -169,6 +169,30 @@ struct SelectionTrace {
     bool other_domain_has_rows = false;   /* the op exists, just not in the domain asked for */
 };
 
+/* What a kernel hook reload stages across every reloadable library (core/plugin/reload.cpp) so
+ * every engine can check its own plans before commit. */
+struct HookReload {
+    struct Lib {
+        std::string       name, path;
+        RadKernelReloadFn step = nullptr;
+        int               rows = 0;
+        size_t            code_from = 0, code_to = 0;
+    };
+    std::vector<Lib> libs;
+    /* Keyed by the KernelRow::info pointer currently served; maps to the staged RadKernelInfo. */
+    std::unordered_map<const RadKernelInfo*, const RadKernelInfo*> next;
+
+    const RadKernelInfo* rebuilt(const RadKernelInfo* served) const {
+        auto it = next.find(served);
+        return it == next.end() ? nullptr : it->second;
+    }
+};
+
+/* Returns the name of the first fixed hook (`init`, `fini`, `layout`, `relayout`, `opd_shape`,
+ * `unrelayout`, `replaces`, `capabilities`) that differs between `served` and `rebuilt`, or null if
+ * only `launch`/`scratch`/`tune_valid` changed. */
+const char* hook_reload_fixed(const RadKernelInfo& served, const RadKernelInfo& rebuilt);
+
 /* ------------------------------------------------------------------ the registry */
 class Registry {
 public:
@@ -255,6 +279,11 @@ public:
     /* Fini this registry's instances and forget its selections. The last registry holding the
      * set also runs the plugins' close hooks, dlcloses them and forgets everything. */
     void close();
+
+    /* Stage hook reloads from every override library on disk (`reload_prepare`), then commit or
+     * abort (`reload_finish`). Only libraries built by rad_add_kernel_override participate. */
+    int         reload_prepare(HookReload* out, std::string* why);
+    static void reload_finish(HookReload& r, bool commit);
 
     const std::vector<Plugin>&      plugins() const { return set_->plugins; }
     const Plugin*                   plugin(std::string_view name) const;

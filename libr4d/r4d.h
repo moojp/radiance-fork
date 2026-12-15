@@ -259,6 +259,16 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
                                 long acq, long stage = 0, long chain = 0);
+// Lossless 12.125-bit DPP16 exponent-delta (coded_u4) 2-rank one-shot all-reduce (bf16 only,
+// n_elem % 64 == 0). Preserves exact BF16 bits (-0.0f, subnormals, +-Inf, NaN via 0xFF spill)
+// and sums rank 0 + rank 1 in ascending rank order.
+void r4d_ar_oneshot_2rank_coded_u4(long peer_scratch, long my_scratch, long peer_flags,
+                                   long my_flags, long seq_ctrs, long slot_stride_bytes,
+                                   long inp, long out, long n_elem, long dtype, long rank,
+                                   long stream, long nblocks, long nthreads, long drain, long acq,
+                                   long stage = 0, long chain = 0);
+int  r4d_ar_coded_u4_2rank_ok(long n_elem, long dtype, long slot_stride_bytes);
+long r4d_ar_coded_u4_2rank_bytes(long n_elem);
 // Same topology, with the wire payload Walsh-Hadamard rotated and quantised to 6 bits per element
 // in groups of 64 (plus a bf16 scale per group). Lossy; bf16 / fp16 payload only. loc_pack is this
 // rank's own packed copy, so the reduce folds exactly the bytes it sent.
@@ -267,6 +277,14 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                                long scale_off_bytes, long inp, long out, long n_elem, long dtype,
                                long stream, long nblocks, long nthreads, long drain, long acq,
                                long stage = 0);
+// Zero-spill, wave-barriered 12-bit WHT-64 2-rank one-shot all-reduce (bf16 / fp16, n_elem % 64 == 0).
+void r4d_ar_oneshot_2rank_wht12(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                                long seq_ctrs, long slot_stride_bytes, long inp, long out,
+                                long n_elem, long dtype, long rank, long stream, long nblocks,
+                                long nthreads, long drain, long acq, long stage = 0,
+                                long chain = 0);
+int  r4d_ar_wht12_2rank_ok(long n_elem, long dtype, long slot_stride_bytes);
+long r4d_ar_wht12_2rank_bytes(long n_elem);
 // The exact all-reduce of `y` [M][n] bf16 with hc_write as its epilogue: h[r][c*n + i] +=
 // inj[r][c] * y[r][i] over the reduced y, byte-identical to all_reduce then hc_write. `irow` and
 // `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight. A non-zero `gate`
@@ -352,7 +370,7 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub, long gate, long gate_ctr);
+                                long pub, long gate, long gate_ctr, long chain = 0);
 // The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
 // launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
 // `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank
@@ -448,6 +466,8 @@ void r4d_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long p
 // same bytes out; r4d_ar_twoshot_Nrank_exact.hip). r4d_ar_twoshot_coded_ok says whether a message
 // and slot fit the coded form: bf16, shards of whole 256-value waves, two coded regions a slot.
 int r4d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16);
+int r4d_ar_twoshot_coded_ok_w(long n_elem, long dtype, long world, long slot_stride16,
+                              const int* shard_weights);
 void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                       long peer_flags0, long peer_flags1, long peer_flags2,
                                       long my_scratch, long my_flags, long seq_ctrs,
@@ -455,6 +475,13 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long rank, long stream, long nblocks, long nthreads,
                                       long drain, long acq, long pub, long gate, long gate_ctr,
                                       long chain);
+void r4d_ar_twoshot_4rank_exact_coded_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_stride16, long inp, long out, long n_elem,
+                                        long rank, long stream, long nblocks, long nthreads,
+                                        long drain, long acq, long pub, long gate, long gate_ctr,
+                                        long chain, const int* shard_weights, long pieces);
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -490,6 +517,13 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
                               long gate_ctr);
+void r4d_ar_twoshot_4rank_ti8_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                long peer_flags0, long peer_flags1, long peer_flags2,
+                                long my_scratch, long my_flags, long seq_ctrs,
+                                long slot_stride_bytes, long inp, long out, long n_elem,
+                                long dtype, long rank, long stream, long nblocks,
+                                long nthreads, long drain, long acq, long pub, long gate,
+                                long gate_ctr, const int* shard_weights, long pieces = 1L);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------
@@ -761,6 +795,15 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
                                   int group = 128, int chain = 0);
+int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_stride16, long x, long res, long w, long y,
+                                        long q, long s, int M, int n, float eps, float wadd,
+                                        int w_f32, int r_ld, int y_ld, int q_ld, int s_ld,
+                                        int rank, long stream, int nblocks, int drain, int acq,
+                                        int pub, long gate, long gate_ctr, int group = 256,
+                                        int chain = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
 // width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.

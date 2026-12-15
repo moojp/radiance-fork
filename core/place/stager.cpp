@@ -45,7 +45,7 @@ PrefillStager::~PrefillStager() {
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
-                        char* low, int64_t bytes, int64_t min_rows) {
+                        char* low, int64_t bytes, int64_t min_rows, int64_t arm_rows) {
     layers_.clear();
     if (!mover || !region || bytes <= 0) return RAD_OK;
 
@@ -85,7 +85,10 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     ring_ = bytes / 2 / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT * 2;
     head_ = 0;
     min_rows_ = min_rows;
+    arm_rows_ = arm_rows > 0 ? arm_rows : 0;
     n_early_ = 0;
+    take_only_ = false;
+    staged_ = staged_below_min_ = false;
     ring_order_.clear();
     spare_.clear();
     for (int i = kPlaces - 1; i >= 0; --i) {
@@ -120,7 +123,11 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
  * are, and withdrawn if not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
-    armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
+    armed_ = want_ != nullptr && enabled() && (b->n_tok >= min_rows_ || arms_for(b));
+    staged_ = armed_;
+    staged_below_min_ = staged_ && b->n_tok < min_rows_;
+    take_only_ = !armed_ && want_ != nullptr && want_ == base_ && enabled() && adopts(b);
+    armed_ = armed_ || take_only_;
     if (!armed_) {
         withdraw_early();
         return false;
@@ -290,7 +297,7 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
             }
             next_ = std::max(next_, n_early_);
             n_early_ = 0;
-            RAD_TRY(stage_ahead(first_li_ - 1, resync));
+            if (!take_only_) RAD_TRY(stage_ahead(first_li_ - 1, resync));
         }
     }
 
@@ -318,7 +325,8 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         Place& p = place_[i];
         if (!p.retired && p.li < li && p.read) retire(p);
     }
-    /* Stage further ahead into the freed room. */
+    /* Stage further ahead into the freed room, unless the pass only takes what was staged. */
+    if (take_only_) return RAD_OK;
     if (next_ <= li) next_ = li + 1;
     const bool was = *resync;
     RAD_TRY(stage_ahead(li, resync));
@@ -358,7 +366,11 @@ int PrefillStager::end_pass(RadStream s) {
         p.free_rec = r >= 0 || p.free_rec;
         retire(p);
     }
-    if (rc < 0 || !next_prefill_) return rc;
+    if (rc < 0) return rc;
+    if (!next_prefill_ || take_only_) {
+        n_early_ = 0;
+        return rc;
+    }
     const int32_t n = (int32_t)layers_.size();
     for (int32_t k = 0; k < kLead && k < n; ++k) {
         const int32_t g = n - kLead + k;

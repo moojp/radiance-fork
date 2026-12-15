@@ -1,5 +1,6 @@
 /* fleet/fleet.cpp -- the models of one configuration, served by one process (fleet/fleet.h). */
 #include "fleet/fleet.h"
+#include "build/startup.h"
 #include "fleet/broker.h"
 #include "fleet/caps_cache.h"
 #include "fleet/policy.h"
@@ -649,6 +650,7 @@ private:
      * POST /admin/reload/check answers with it. */
     std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
     std::string reload();
+    std::string reload_kernels(json* done);
     void   stop_all();
     void   add_routes();
     /* Whether `q`'s caller may reach the fleet's admin routes: everyone who pays the api key, or
@@ -3301,6 +3303,53 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
     return {};
 }
 
+/* A rebuilt override's hooks taken by every serving (and parked/ended) engine at a quiet step
+ * boundary (docs/PLUGIN.md §15). Holds all serving engines quietly together before committing. */
+std::string Fleet::reload_kernels(json* done) {
+    std::vector<Engine*> serving, held;
+    for (auto& mp : models_) {
+        const Model& m = *mp;
+        if (m.op.load() != kIdle)
+            return "model '" + m.entry.name + "' is loading, restoring or leaving; ask again once "
+                   "it is done";
+        if (!m.engine) continue;
+        if (!m.parked && m.spilling())
+            return "model '" + m.entry.name + "' is still moving its weights onto its cards; ask "
+                   "again once it is done";
+        const bool ended = m.ended && m.ended->load();
+        (m.parked || ended ? held : serving).push_back(m.engine.get());
+    }
+    HookReload rl;
+    std::string why;
+    if (rad_tools_registry().reload_prepare(&rl, &why) < 0) return why;
+    json libs = json::array();
+    for (const HookReload::Lib& l : rl.libs)
+        libs.push_back(json{ { "library", l.name }, { "file", l.path }, { "rows", l.rows } });
+
+    bool committed = false;
+    std::function<int(size_t)> hold = [&](size_t i) -> int {
+        if (i < serving.size()) return serving[i]->run_quiet([&] { return hold(i + 1); });
+        for (Engine* e : serving)
+            if (const int st = e->hooks_check(rl, &why); st < 0) return st;
+        for (Engine* e : held)
+            if (const int st = e->hooks_check(rl, &why); st < 0) return st;
+        Registry::reload_finish(rl, true);
+        committed = true;
+        for (Engine* e : serving) e->hooks_refresh();
+        for (Engine* e : held) e->hooks_refresh();
+        return RAD_OK;
+    };
+    const int st = hold(0);
+    if (!committed) {
+        Registry::reload_finish(rl, false);
+        return why.empty() ? std::string("an engine stopped before it came to rest: ") +
+                                 rad_strerror(st)
+                           : why;
+    }
+    *done = json{ { "reloaded", libs }, { "engines", (int64_t)(serving.size() + held.size()) } };
+    return std::string();
+}
+
 std::string Fleet::reload() {
     std::string text;
     if (!read_file_bytes(fc_.path, &text))
@@ -3961,6 +4010,24 @@ void Fleet::add_routes() {
                         { "waiting", act.waiting } });
         }
         return bad(q, 404, "no admin action '" + action + "'; load, park, unload, pin, unpin or max-in-flight");
+    });
+    /* A rebuilt override's hooks into the running engines (docs/PLUGIN.md §15). A refusal names
+     * why and leaves every engine as it was. */
+    front_.route("POST", "/admin/kernels/reload",
+                 [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        auto done = std::make_shared<json>();
+        const auto r = run_cmd([this, done] {
+            const std::string why = reload_kernels(done.get());
+            if (!why.empty()) RAD_WARN("kernel reload refused: %s", why.c_str());
+            else RAD_INFO("kernel reload: %s", done->dump().c_str());
+            return why;
+        }, 600000);
+        if (!r.first)
+            return bad(q, 503, "the kernel reload is still waiting for the engines to come to "
+                               "rest; its outcome goes to the log");
+        if (!r.second.empty()) return bad(q, 409, "kernel reload refused: " + r.second);
+        return ok(*done);
     });
     front_.route("POST", "/admin/reload", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;

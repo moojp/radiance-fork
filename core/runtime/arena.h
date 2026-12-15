@@ -78,4 +78,51 @@ int64_t arena_host_bytes(const Program& P);
  * full plan) when none does. `level_rows[k]` is the largest step level k serves; entry 0 is the
  * full plan and is never chosen by size. */
 int arena_level_for(const std::vector<int64_t>& level_rows, int64_t rows);
+
+/* M-19: smaller-level ring placement, floor pin/release, and per-step arena ring selection. */
+struct ArenaStepLevel {
+    int64_t rows = 0;
+    int64_t end = 0;
+};
+
+int64_t arena_ring_above(const std::vector<ArenaStepLevel>& levels, int64_t arm_rows,
+                         int64_t span_rows);
+int64_t arena_ring_offset(int64_t above, int64_t guard, int64_t stage_off);
+int64_t arena_lent_above_ring(int64_t top, int64_t low_off, int64_t stage_bytes);
+int64_t arena_step_lent(int64_t level_lent, int64_t ring_lent, bool staged);
+
+constexpr uint64_t kArenaFloorNs = 2000000000ull;
+
+bool arena_ring_kept(int64_t floor_rows, int64_t full_rows, int64_t loan, int64_t loan_held,
+                     int64_t full_lent);
+bool arena_floor_falls(int64_t last_rows, int64_t floor_rows, bool ring_going, uint64_t since_ns);
+
+struct ArenaFloor {
+    int64_t  rows = 0;
+    uint64_t since_ns = 0;
+};
+ArenaFloor arena_floor_reach(ArenaFloor floor, int64_t rows, uint64_t now_ns);
+bool stage_swaps(bool staged, bool below_min);
+
+enum class ArenaRing { None, Top, Low };
+struct ArenaStep {
+    bool    full_plan = false;
+    bool    span_level = false;
+    bool    has_low = false;
+    bool    arms = false;
+    bool    adopts = false;
+    int64_t floor_rows = 0;
+    int64_t full_rows = 0;
+    int64_t loan = 0;
+    int64_t loan_held = 0;
+    int64_t full_lent = 0;
+    int64_t level_lent = 0;
+    int64_t ring_lent = 0;
+};
+struct ArenaStepRing {
+    ArenaRing ring = ArenaRing::None;
+    int64_t   allow = 0;
+    bool      holds = false;
+};
+ArenaStepRing arena_step_ring(const ArenaStep& s);
 }  /* namespace rad */

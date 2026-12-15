@@ -39,6 +39,7 @@ struct RadCtx { };
 namespace rad {
 
 class Registry;
+struct HookReload;
 struct XpState;
 struct CtState;
 struct XpLayer;
@@ -248,6 +249,12 @@ public:
     /* Call once on the rank thread before its first run_step: the backend's current device is
      * thread-local, and init may have run on another thread. */
     int bind_thread();
+    /* With the engine quiet (Engine::run_quiet), docs/PLUGIN.md §15: hooks_check answers whether
+     * every op this rank uses can take the staged rebuild (only `launch`, `scratch` matching
+     * declare, and `tune_valid` may change, never under the kernel oracle). hooks_refresh, after
+     * commit, refreshes issue_table_ launch pointers and drops recorded pass tapes. */
+    int  hooks_check(const HookReload& r, std::string* why) const;
+    void hooks_refresh();
     /* The runtime LoRA slot every row of the generator passes that follow runs with, -1 for none
      * (Ctx::issue_lora). Set by the pass loop before it releases the rank for a pass. */
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
@@ -373,7 +380,8 @@ public:
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
      * recomputed its experts) and an ERR when the tail switched itself off. */
     void ct_poll();
-    int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
+    int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                    rad_buf h_s8 = RAD_NULL_HANDLE);
     int  xp_mark();
     int  xp_step(int layer);
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
@@ -645,6 +653,7 @@ private:
     struct TapeXp {
         RadPrefetchNext next{};
         rad_buf         h = 0;
+        rad_buf         h_s8 = 0;
         int64_t         r0 = 0, rows = 0, n_embd = 0;
     };
     struct TapeStep {
@@ -836,7 +845,8 @@ private:
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);
     bool xp_bind(XpLayer& L, int layer);
-    int  xp_predict_run(const RadPrefetchNext& next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
+    int  xp_predict_run(const RadPrefetchNext& next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                        rad_buf h_s8 = RAD_NULL_HANDLE);
     int  xp_mark_run();
     int  xp_step_run(int layer);
 

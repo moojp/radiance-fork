@@ -710,6 +710,27 @@ typedef int  (*RadPluginGenericFn)(void);
  * `rad_plugin_uses_generic`. */
 typedef int  (*RadPluginUsesGenericFn)(void);
 
+/* Optional: hot-reload of a kernel library's hooks under a running engine (docs/PLUGIN.md §15).
+ * Only a library built by rad_add_kernel_override exports these; a base library leaves them
+ * absent.
+ *
+ * Three-step two-phase protocol:
+ *   RAD_RELOAD_PREPARE  reads the file on disk under a unique name, resolves every row, checks
+ *                       that the rebuilt file still matches non-hook metadata, and stages the new
+ *                       hooks without touching what rad_kernel_at serves. Returns the count of
+ *                       replaced rows (>= 0) or negative RAD_E_* with `why` explaining the refusal.
+ *   RAD_RELOAD_COMMIT   publishes the staged hooks into rad_kernel_at's table once every engine
+ *                       has checked scratch/hooks/device code at a quiet step boundary.
+ *   RAD_RELOAD_ABORT    drops the staged hooks when any engine refused.
+ * Symbol names: `rad_kernel_reload` and `rad_kernel_reload_at`. */
+enum {
+    RAD_RELOAD_PREPARE = 0,
+    RAD_RELOAD_COMMIT  = 1,
+    RAD_RELOAD_ABORT   = 2,
+};
+typedef int                  (*RadKernelReloadFn)(int step, char* why, int why_bytes);
+typedef const RadKernelInfo* (*RadKernelReloadAtFn)(int i);
+
 #ifdef __cplusplus
 }   /* extern "C" */
 #endif

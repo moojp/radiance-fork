@@ -16,7 +16,7 @@ enum { QF_X = 0, QF_Q = 1, QF_S = 2 };
 /* The fused forms follow their int8 siblings (`rmsnorm_had_quant_i8`, `gated_had_quant_i8`)
  * minus the rotation's operands, so switching activation format changes op names only. */
 enum { RQ_X = 0, RQ_RES = 1, RQ_W = 2, RQ_Q = 3, RQ_S = 4, RQ_Y = 5 };
-enum { GQ_GU = 0, GQ_Q = 1, GQ_S = 2, GQ_Y = 3 };
+enum { GQ_GU = 0, GQ_Q = 1, GQ_S = 2, GQ_Y = 3, GQ_LIVE = 4 };
 enum { TQ_G = 0, TQ_X = 1, TQ_Q = 2, TQ_S = 3, TQ_Y = 4 };
 enum { SC_LOGITS = 0, SC_QUERY = 1, SC_U = 2, SC_DRAW = 3 };
 

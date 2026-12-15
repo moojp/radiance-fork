@@ -433,7 +433,9 @@ TEST(the_sampler_yields_every_charted_figure_from_the_stats_route) {
 TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     rad::SchedMetrics m;
     m.n_kv_groups = 4;
+    static const char* const kNames[] = { "g0", "g1", "g2", "g3" };
     auto group = [&](int i, int64_t bt, int64_t total, int64_t free_, bool window, int64_t bytes) {
+        m.kv[i].name = kNames[i];
         m.kv[i].block_tokens = bt;
         m.kv[i].blocks_total = total;
         m.kv[i].blocks_free = free_;
@@ -453,7 +455,22 @@ TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     m.draft_depth_seen = 70;
     for (int j = 0; j < 64; ++j) { m.draft_pos_reached[j] = 100 - j; m.draft_pos_accepted[j] = j; }
 
+    m.kv_spare.group = 1;
+    m.kv_spare.block_tokens = 16;
+    m.kv_spare.block_bytes = 4096;
+    m.kv_spare.held = 80;
+    m.kv_spare.held_top = 86;
+    m.kv_spare.buffer_blocks = 4;
+    m.kv_spare.live = 94;
+    m.kv_spare.spare_tokens = (100 - 90) * 16;
+    m.kv_spare.loan_tokens = 6 * 16;
+    m.kv_spare.compacted = 12;
+
     const server::SchedMetrics o = bridge_metrics(m);
+    CHECK_EQ(o.kv_loan.group, std::string("g1"));
+    CHECK_EQ(o.kv_loan.held, (int64_t)80);
+    CHECK_EQ(o.kv_loan.held_top, (int64_t)86);
+    CHECK_EQ(o.kv_loan.compacted, (int64_t)12);
     CHECK_NEAR(o.kv_util, 1.0, 1e-6);
     CHECK_EQ(o.kv_tokens_total, (int64_t)(100 * 16));
     CHECK_EQ(o.kv_tokens_used, (int64_t)(90 * 16));

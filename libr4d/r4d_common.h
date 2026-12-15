@@ -284,9 +284,17 @@ __device__ __forceinline__ void sched_barrier() { __builtin_amdgcn_sched_barrier
 // KV loads would hit. These barriers only order LDS traffic, so the fence is scoped to the local
 // address space and the invalidate disappears.
 __device__ __forceinline__ void lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 // Two-dword form of swap16.
@@ -313,7 +321,7 @@ __device__ __forceinline__ uint2 swap16_u2p(uint2 v) {
 // below are those crossovers.
 __host__ __device__ __forceinline__ int r4d_act_threads(int M, int K) {
     if (M <= 32) return 1024;
-    const int lim = K >= 8192 ? (1 << 24) : (K >= 4096 ? 120 : 72);
+    const int lim = K >= 8192 ? 256 : (K >= 4096 ? 120 : 72);
     return M <= lim ? 512 : 256;
 }
 

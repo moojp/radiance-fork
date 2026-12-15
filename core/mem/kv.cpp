@@ -464,7 +464,7 @@ int KVManager::carve(Pool& kv_pool) {
 
 void KVManager::forget() {
     plans_.clear(); free_blocks_.clear(); refcount_.clear(); free_states_.clear();
-    live_.clear(); free_usable_.clear(); bucket_blocks_.clear(); held_hist_.clear();
+    live_.clear(); free_usable_.clear(); relocated_.clear(); bucket_blocks_.clear(); held_hist_.clear();
     chunk_blocks_.clear(); short_peak_.clear();
     pool_ = nullptr;
     stage_ = nullptr;
@@ -700,6 +700,7 @@ int KVManager::carve_into(Pool& kv_pool) {
     }
     live_.assign(plans_.size(), 0);
     free_usable_.assign(plans_.size(), 0);
+    relocated_.assign(plans_.size(), 0);
     bucket_blocks_.assign(plans_.size(), 1);
     chunk_blocks_.assign(plans_.size(), 0);
     short_peak_.assign(plans_.size(), 0);
@@ -999,19 +1000,38 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
 }
 
 int64_t KVManager::spare_tokens() {
+    /* Decay the shortfall peak by 1/8 a tick (a half-life of about half a second), so one large
+     * admission does not pin its size of buffer for the life of the process. */
+    for (size_t i = 0; i < short_peak_.size(); ++i) short_peak_[i] -= short_peak_[i] / 8;
+    return spare_split().spare_tokens;
+}
+
+KVManager::SpareSplit KVManager::spare_split() const {
+    SpareSplit o;
+    o.loan_tokens = loan_;
     int64_t spare = -1;
     for (size_t i = 0; i < plans_.size(); ++i) {
-        /* Decay the shortfall peak by 1/8 a tick (a half-life of about half a second), so one
-         * large admission does not pin its size of buffer for the life of the process. */
-        if (i < short_peak_.size()) short_peak_[i] -= short_peak_[i] / 8;
         if (!lendable(plans_[i].index)) continue;
         const KVGroupPlan& p = plans_[i];
-        int64_t keep = held_top(i) + buf_blocks(i);
+        const int64_t top = held_top(i);
+        int64_t keep = top + buf_blocks(i);
         if (keep > p.n_blocks) keep = p.n_blocks;
         const int64_t t = (p.n_blocks - keep) * p.block_size;
-        if (spare < 0 || t < spare) spare = t;
+        if (spare >= 0 && t >= spare) continue;
+        spare = t;
+        o.group         = p.index;
+        o.block_tokens  = p.block_size;
+        o.block_bytes   = p.bytes_per_block;
+        o.n_blocks      = p.n_blocks;
+        o.held          = held_blocks(p.index);
+        o.held_top      = top;
+        o.buffer_blocks = buf_blocks(i);
+        o.live          = live_[i];
+        o.spare_tokens  = t;
+        o.compacted     = i < relocated_.size() ? relocated_[i] : 0;
     }
-    return spare > 0 ? spare : 0;
+    if (spare < 0) o.spare_tokens = 0;
+    return o;
 }
 
 int KVManager::set_loan(int64_t tokens) {
@@ -1496,6 +1516,33 @@ void KVManager::release_block(int32_t g, int32_t b) {
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
     if (mark && refcount_[(size_t)g][(size_t)b] > 1) mark = 0;
     drop_block(g, b);
+}
+
+int KVManager::relocate_cached_block(int32_t g, int32_t src, int32_t* dst) {
+    if (!dst) return RAD_E_INVAL;
+    *dst = -1;
+    if (g < 0 || g >= (int32_t)plans_.size() || !lendable(g)) return RAD_E_INVAL;
+    if (src < 0 || src >= plans_[(size_t)g].n_blocks) return RAD_E_INVAL;
+    auto& rc = refcount_[(size_t)g];
+    auto& mk = cached_[(size_t)g];
+    if (rc[(size_t)src] != 1 || !mk[(size_t)src]) return RAD_E_STATE;
+    if (free_usable_[(size_t)g] <= buf_blocks((size_t)g)) return RAD_E_FULL;
+    int32_t b = -1;
+    const int st = grab_block(g, &b);
+    if (st < 0) return st;
+    if (b >= src) {
+        drop_block(g, b);
+        return RAD_E_FULL;
+    }
+    mk[(size_t)b] = 1;
+    mk[(size_t)src] = 0;
+    ++relocated_[(size_t)g];
+    *dst = b;
+    return RAD_OK;
+}
+
+int64_t KVManager::relocated_blocks(int32_t g) const {
+    return (g >= 0 && g < (int32_t)relocated_.size()) ? relocated_[(size_t)g] : 0;
 }
 
 int64_t KVManager::cache_only_blocks(int32_t g) const {

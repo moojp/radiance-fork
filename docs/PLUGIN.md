@@ -589,3 +589,24 @@ declared option, so the code does not repeat the defaults:
 
 A setting that changes what the model computes should be an option, not an environment variable,
 and the plugin should say what it did with `auto` when it logs.
+
+---
+
+## 15. Rebuilding and live-reloading one kernel unit
+
+`rad_add_kernel_override()` (`cmake/RadAddPlugin.cmake`, `cmake/rad_kernel_override.cpp`) builds a
+single-unit or multi-unit override library (`-DR4D_OVERRIDE_UNITS=<unit>[;<unit>]`, optional
+`-DR4D_OVERRIDE_BASE=<path/to/base.so>`) into `override_home/kernels/libr4d_ernie55.so` (or
+`libr4d.so`) with the exact same `-cuid=` compilation unit ID and `RadKernelInfo` metadata as the
+base library. Putting that directory ahead of the base home on `$RADIANCE_HOME` shadows the base
+without touching any configuration.
+
+### 15.1 Live reload (`POST /admin/kernels/reload`)
+
+Once an override library is loaded, `cmake --build <dir> --target libr4d_ernie55_override`
+(followed by an atomic `mv` / `rename` into place) can be picked up without restarting the model:
+`POST /admin/kernels/reload` runs `Registry::reload_prepare` (`RAD_RELOAD_PREPARE`), checks that
+only `launch`/`scratch`/`tune_valid` changed and that scratch bytes and device code match every
+loaded rank (`Engine::hooks_check`), commits via `RAD_RELOAD_COMMIT` while all serving engines are
+held quietly between steps, and refreshes `issue_table_` launch pointers and pass tapes
+(`Engine::hooks_refresh`). Refusals return HTTP 409 and leave the running hooks untouched.

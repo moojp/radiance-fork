@@ -461,9 +461,18 @@ void Planner::build_units(const Program& prog, Plan* p) {
               (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
-        /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
-         * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
-        if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
+        /* The drafter's own weights: single-layer "mtp." heads always take initial residency ahead
+         * of the profile, while multi-layer DSpark ("blk.43..45", 3.4 GiB/rank at TP=2) only
+         * preempts the container's profiled trunk experts when --draft-expert-placement vram was
+         * explicitly requested (under `auto`, heat promotes only the hot DSpark experts dynamically
+         * without evicting 750 hot trunk experts during prefill and decode). */
+        const bool force_draft_vram = in_.config && in_.config->draft_expert_placement == "vram";
+        if (wi.name.rfind("mtp.", 0) == 0 ||
+            (force_draft_vram &&
+             (wi.name.rfind("dspark.", 0) == 0 ||
+              (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+               layer >= (int32_t)prog.meta.n_layers))))
+            mu.draft_head = true;
         if (wi.first_use_op >= 0 && (mu.first_use_op < 0 || wi.first_use_op < mu.first_use_op))
             mu.first_use_op = wi.first_use_op;
         if (wi.last_use_op > mu.last_use_op) mu.last_use_op = wi.last_use_op;
@@ -1256,6 +1265,25 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
+    if (cfg.draft_expert_placement == "vram") {
+        int64_t draft_pinned = 0, draft_bytes = 0, draft_missed = 0;
+        for (MoveUnit& mu : p->units) {
+            if (!mu.draft_head || mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced)
+                continue;
+            if (mu.tier != Tier::VRAM) { ++draft_missed; continue; }
+            mu.pinned = true;
+            mu.movable = false;
+            mu.reason = "--draft-expert-placement vram; pinned resident on the card";
+            ++draft_pinned;
+            draft_bytes += mu.bytes;
+        }
+        if (draft_pinned > 0 || draft_missed > 0) {
+            RAD_INFO("placement: --draft-expert-placement vram pins %lld drafter expert units "
+                     "(%s) permanently resident in VRAM (%lld had no VRAM slot)",
+                     (long long)draft_pinned, humanb(draft_bytes).c_str(),
+                     (long long)draft_missed);
+        }
+    }
     if (cfg.expert_pin_top <= 0.0f) return;
     std::vector<float> shares;
     for (const MoveUnit& mu : p->units)

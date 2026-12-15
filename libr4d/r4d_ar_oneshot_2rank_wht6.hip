@@ -18,6 +18,24 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                      nthreads, drain, acq, stage);
 }
 
+int r4d_ar_wht12_2rank_ok(long n_elem, long dtype, long slot_stride_bytes) {
+  if ((dtype != 0 && dtype != 1) || n_elem <= 0 || (n_elem % GROUP) != 0) return 0;
+  return wht12_slot_bytes(n_elem) <= slot_stride_bytes ? 1 : 0;
+}
+
+long r4d_ar_wht12_2rank_bytes(long n_elem) {
+  return n_elem > 0 ? wht12_slot_bytes(n_elem) : 0L;
+}
+
+void r4d_ar_oneshot_2rank_wht12(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                                long seq_ctrs, long slot_stride_bytes, long inp, long out,
+                                long n_elem, long dtype, long rank, long stream, long nblocks,
+                                long nthreads, long drain, long acq, long stage, long chain) {
+  r4d_ar_wht12_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs, slot_stride_bytes,
+                      inp, out, n_elem, dtype, rank, stream, nblocks, nthreads, drain, acq,
+                      stage, chain);
+}
+
 // Block cap of both all-reduce kernels (the flag array is sized from it).
 int r4d_ar_max_blocks(void) { return R4D_AR_MAX_BLOCKS; }
 

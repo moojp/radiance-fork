@@ -288,7 +288,7 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                     const int32_t reset   = (pos == (int64_t) e.req->prompt.size()) ? 0x10 : 0;
                     const int32_t prefill = e.is_prefill ? 0x20 : 0;
                     out[k] = (1 << 20) | ((slot & 0xFFF) << 8) | prefill | reset | (f & 0xF);
-                    if (st.trace && st.has_router && f == 1 && in.plan && in.plan->draft_pass == 0)
+                    if (st.has_router && f == 1 && in.plan && in.plan->draft_pass == 0)
                         in.cvec_cast->route_slots.push_back({ in.step, slot });
                 } else {
                     out[k] = 0;

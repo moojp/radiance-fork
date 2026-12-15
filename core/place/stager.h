@@ -108,11 +108,12 @@ public:
      * there is one (null otherwise). `min_rows` is the smallest pass it arms for. Leaves enabled()
      * false when no routed layer has a pooled unit to stage. */
     int init(const Program& prog, const Plan& plan, Mover* mover, char* region, char* low,
-             int64_t bytes, int64_t min_rows);
+             int64_t bytes, int64_t min_rows, int64_t arm_rows = 0);
 
     /* Per pass, before release: where the ring is for the step -- the region at the full plan,
      * `low` at the span's shared level -- or null when the step's level lends both. */
     void set_ring(char* base) { want_ = base; }
+    char* ring() const { return want_; }
     /* The ring's two places: at the full plan, and at the span's shared level (the same one when
      * there is no such level). */
     char*   ring_full() const { return region_; }
@@ -127,7 +128,13 @@ public:
      * place. The scheduler keeps a held-back prefill chunk at or above it
      * (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
+    /* The smallest prompt chunk, in tokens, it arms for below min_rows() (M-19); 0 for none. */
+    int64_t arm_rows() const { return arm_rows_; }
+    bool    arms_for(const RadBatch* b) const { return enabled() && stage_arms(b, arm_rows_); }
+    bool    adopts(const RadBatch* b) const { return n_early_ > 0 && stage_arms(b, 1); }
     size_t  n_layers() const { return layers_.size(); }
+    bool    staged() const { return staged_; }
+    bool    staged_below_min() const { return staged_below_min_; }
     static constexpr int32_t lead() { return kLead; }
 
     bool begin_pass(const RadBatch* b) override;
@@ -175,6 +182,7 @@ private:
     int64_t  ring_ = 0;
     int64_t  head_ = 0;                /* bytes handed out since bring-up */
     int64_t  min_rows_ = 0;
+    int64_t  arm_rows_ = 0;
 
     /* The pace (see the file header): layer k's copies wait on the compute-stream event recorded
      * at the first op of layer k - kLead. A layer within kLead of the pass's first routed layer
@@ -187,6 +195,9 @@ private:
     int32_t  last_li_ = -1;            /* the routed layer the pass started last */
 
     bool     armed_ = false;
+    bool     staged_ = false;
+    bool     staged_below_min_ = false;
+    bool     take_only_ = false;
     bool     next_prefill_ = false;
     bool     first_op_ = false;        /* the pass has issued nothing yet */
     int32_t  next_ = 0;                /* the next layer to stage this pass */

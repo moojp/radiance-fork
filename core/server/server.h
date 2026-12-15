@@ -27,6 +27,7 @@
 #include "oai.h"
 #include "documents.h"
 #include "sink.h"
+#include "ttc.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -209,6 +210,9 @@ struct ServerOptions {
      * requests hold. */
     int64_t     queue_depth = 0;
     int64_t     max_seqs = 256;
+    /* Lightweight decode slot pool ceiling for native C++ KV-shared TTC (0 => auto). */
+    int64_t     max_ttc_seqs = 0;
+    TtcConfig   ttc{};
     int         retry_after_s = 1;
 
     int64_t     max_ctx = 0;
@@ -621,6 +625,40 @@ private:
 
     HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);
     HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r);
+
+    /* Native C++ KV-shared parallel Test-Time Compute (server.cpp). */
+    struct TtcRunState;
+    static ChoiceOut ttc_build_choice(const OaiRequest& r, const Generation& g);
+    static ChoiceOut ttc_build_text_choice(const OaiRequest& r, std::string text, Finish finish);
+    static int       ttc_pick_fallback_branch(const std::vector<TtcBranchSnapshot>& snaps,
+                                              const std::vector<Generation>& gens);
+    static std::vector<TtcJudgeCandidate> ttc_collect_candidates(
+        TtcMode mode, const std::vector<TtcBranchSnapshot>& snaps,
+        const std::vector<Generation>& gens,
+        const std::vector<int>* admitted_indices = nullptr);
+    int  ttc_start_judge(const OaiRequest& r, TtcMode mode,
+                         const std::vector<TtcJudgeCandidate>& candidates,
+                         std::string_view route_name,
+                         OaiRequest* judge_req, std::vector<Generation>* judge_gens,
+                         ApiError* err);
+    int  ttc_start_math_tiebreak(const OaiRequest& r, int seed_offset,
+                                 OaiRequest* tb_req, std::vector<Generation>* tb_gens,
+                                 ApiError* err);
+    int  ttc_start_patch(const OaiRequest& r, std::string_view route_name,
+                         std::string_view winner_text,
+                         const std::vector<TtcJudgeCandidate>& competing,
+                         int max_hunks, float max_delta,
+                         OaiRequest* patch_req, std::vector<Generation>* patch_gens,
+                         ApiError* err);
+    int  ttc_start_refine(const OaiRequest& r, std::string_view route_name,
+                          const std::vector<TtcJudgeCandidate>& drafts,
+                          OaiRequest* refine_req, std::vector<Generation>* refine_gens,
+                          ApiError* err);
+    bool ttc_can_admit_tiebreak(const TtcResolved& tr, int current_n) const;
+    HttpResponse ttc_blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                         TtcResolved tr);
+    HttpResponse ttc_streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                          TtcResolved tr);
 
     /* `quiet` says the request's line at the debug level: one of the many small passes a
      * realtime session makes, which its own lines account for. */

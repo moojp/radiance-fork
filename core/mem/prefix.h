@@ -392,6 +392,20 @@ public:
      * references. */
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
 
+    /* Compacts cache-only blocks (refcount 1) down into lower holes so the KV loan can grow past
+     * held_top toward `held`. Skipped while a host tier is active (`tiers_->host_on()`). */
+    struct Move {
+        BlockHash key;
+        int32_t   slot  = -1;
+        int32_t   group = -1;
+        int32_t   src   = -1;
+        int32_t   dst   = -1;
+    };
+    int64_t plan_compaction(int64_t max_blocks, std::vector<Move>* out);
+    /* Called when a compaction pass fails after planning: drops the entries whose blocks never
+     * received copies and releases their cache references; sources remain for the caller to free. */
+    int64_t forget_moved(const std::vector<Move>& moves);
+
 
     /* ---------------- a handoff's parcel (core/mem/parcel.h, docs/DISAGG.md) ----------------
      *
@@ -615,6 +629,7 @@ public:
          * (radiance:kv_dropped_tokens_total): kDropVram and kDropHost lose the KV, kDropToHost
          * only moves it off the card. In entries; an entry is block_size() tokens. */
         int64_t drop[kDropFroms][kDropWhys] = {};
+        int64_t compacted = 0;
     };
     const Stats& stats() const { return stats_; }
 

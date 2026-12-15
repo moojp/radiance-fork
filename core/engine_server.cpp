@@ -511,7 +511,11 @@ int Engine::run_server() {
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
+    o.max_seqs = cfg_.effective_slot_seqs();
+    o.max_ttc_seqs = cfg_.effective_max_ttc_seqs();
+    o.ttc = cfg_.ttc;
+    if (cvec_.is_cast() && o.ttc.route_mode.empty() && cvec_.has_cast_ttc_route_mode())
+        o.ttc.route_mode = cvec_.cast_ttc_route_mode;
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
      * floor of 8 keeps a small batch from refusing what it would queue. */
     o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);

@@ -769,6 +769,217 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::sched_max_wait_ms, 1, INT64_MAX),
         opt_int("--max-num-seqs", "N", "the largest number of sequences one step may carry",
                 &Config::max_seqs, 1, INT64_MAX),
+        opt_int("--max-ttc-seqs", "N",
+                "lightweight decode slot ceiling for parallel KV-shared TTC\n"
+                "                                    branches (decoupled from --max-num-seqs KV reservation;\n"
+                "                                    0 = auto: 2 x --max-num-seqs when TTC is enabled)",
+                &Config::max_ttc_seqs, 0, 256,
+                [](const Config& c) {
+                    return c.max_ttc_seqs > 0
+                               ? num_s(c.max_ttc_seqs)
+                               : std::string("0 (auto: ") + num_s(c.effective_max_ttc_seqs()) + ")";
+                }),
+        opt_custom("--ttc-default-mode", "MODE",
+                "off (default) | auto | math | general | patch | refine --\n"
+                "                                    native C++ KV-shared parallel Test-Time Compute mode\n"
+                "                                    (patch picks best draft + bounded diff patch; refine\n"
+                "                                    synthesizes a deduplicated union from parallel branches)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    std::string lo = v;
+                    for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                    if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") c->ttc.mode = TtcMode::Off;
+                    else if (lo == "auto")                                              c->ttc.mode = TtcMode::Auto;
+                    else if (lo == "math")                                              c->ttc.mode = TtcMode::Math;
+                    else if (lo == "general" || lo == "code")                           c->ttc.mode = TtcMode::General;
+                    else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") c->ttc.mode = TtcMode::Patch;
+                    else if (lo == "refine" || lo == "synthesize" || lo == "synth")     c->ttc.mode = TtcMode::Refine;
+                    else { RAD_ERR("--ttc-default-mode takes off, auto, math, general, patch or refine -- got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    switch (c.ttc.mode) {
+                        case TtcMode::Auto:    return std::string("auto");
+                        case TtcMode::Math:    return std::string("math");
+                        case TtcMode::General: return std::string("general");
+                        case TtcMode::Patch:   return std::string("patch");
+                        case TtcMode::Refine:  return std::string("refine");
+                        default:               return std::string("off");
+                    }
+                }),
+        opt_custom("--ttc-max-n", "N",
+                "default/ceiling branch count for native TTC (1..16; default 1)",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    int64_t n = 1;
+                    if (!parse_int(f, v, 1, 16, &n)) return false;
+                    c->ttc.max_n = (int)n;
+                    return true;
+                },
+                [](const Config& c) { return num_s(c.ttc.max_n); }),
+        opt_custom("--ttc-elastic", "BOOL",
+                "true (default) | false -- dynamically clamp TTC N under live\n"
+                "                                    scheduler concurrency and KV headroom",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    std::string lo = v;
+                    for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                    if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->ttc.elastic = true;
+                    else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->ttc.elastic = false;
+                    else { RAD_ERR("--ttc-elastic takes true/false or on/off -- got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) { return onoff(c.ttc.elastic); }),
+        opt_custom("--ttc-early-cancel", "BOOL",
+                "true (default) | false -- immediately cancel running sibling\n"
+                "                                    branches once a strict math majority forms",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    std::string lo = v;
+                    for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                    if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->ttc.early_cancel = true;
+                    else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->ttc.early_cancel = false;
+                    else { RAD_ERR("--ttc-early-cancel takes true/false or on/off -- got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) { return onoff(c.ttc.early_cancel); }),
+        opt_custom("--ttc-effort-n", "MAP",
+                "EFFORT=N[,EFFORT=N...]: per-reasoning_effort branch count\n"
+                "                                    (low, medium, high, xhigh -> 1..16)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    const std::string all = v;
+                    size_t at = 0;
+                    while (at <= all.size()) {
+                        const size_t end = std::min(all.find(',', at), all.size());
+                        const std::string pair = all.substr(at, end - at);
+                        if (!pair.empty()) {
+                            const size_t eq = pair.find('=');
+                            if (eq == std::string::npos || eq == 0 || eq + 1 == pair.size()) {
+                                RAD_ERR("--ttc-effort-n takes EFFORT=N pairs separated by commas, not '%s'",
+                                        pair.c_str());
+                                return false;
+                            }
+                            std::string ek = pair.substr(0, eq);
+                            for (char& ch : ek) ch = (char)std::tolower((unsigned char)ch);
+                            if (ek != "low" && ek != "medium" && ek != "high" && ek != "xhigh") {
+                                RAD_ERR("--ttc-effort-n key '%s' must be low, medium, high or xhigh", ek.c_str());
+                                return false;
+                            }
+                            int64_t nv = 1;
+                            if (!parse_int("--ttc-effort-n", pair.substr(eq + 1).c_str(), 1, 16, &nv))
+                                return false;
+                            c->ttc.effort_n[ek] = (int)nv;
+                        }
+                        at = end + 1;
+                    }
+                    return true;
+                },
+                [](const Config& c) {
+                    if (c.ttc.effort_n.empty()) return std::string("(none)");
+                    std::string s;
+                    for (const auto& kv : c.ttc.effort_n) {
+                        if (!s.empty()) s += ", ";
+                        s += kv.first + "=" + std::to_string(kv.second);
+                    }
+                    return s;
+                }),
+        opt_custom("--ttc-cast-routes", "ROUTES",
+                "comma-separated CAST route names that trigger parallel TTC\n"
+                "                                    (e.g. deep_reasoning,ml_research_ideation,code_tech;\n"
+                "                                    empty = all routes). Prefills once, forks only on match",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    c->ttc.cast_routes.clear();
+                    const std::string all = v;
+                    size_t at = 0;
+                    while (at <= all.size()) {
+                        const size_t end = std::min(all.find(',', at), all.size());
+                        std::string tok = all.substr(at, end - at);
+                        while (!tok.empty() && std::isspace((unsigned char)tok.front())) tok.erase(tok.begin());
+                        while (!tok.empty() && std::isspace((unsigned char)tok.back()))  tok.pop_back();
+                        if (!tok.empty()) c->ttc.cast_routes.push_back(std::move(tok));
+                        at = end + 1;
+                    }
+                    return true;
+                },
+                [](const Config& c) {
+                    if (c.ttc.cast_routes.empty()) return std::string("(all)");
+                    std::string s;
+                    for (const auto& rn : c.ttc.cast_routes) {
+                        if (!s.empty()) s += ", ";
+                        s += rn;
+                    }
+                    return s;
+                }),
+        opt_custom("--ttc-route-mode", "LIST",
+                "M0,M1,...: optional per-CAST-route TTC modes\n"
+                "                                    (off|auto|math|general|patch|refine; overrides cast.ttc_route_mode)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    c->ttc.route_mode.clear();
+                    const std::string all = v;
+                    size_t at = 0;
+                    while (at <= all.size()) {
+                        const size_t end = std::min(all.find(',', at), all.size());
+                        std::string lo = all.substr(at, end - at);
+                        while (!lo.empty() && std::isspace((unsigned char)lo.front())) lo.erase(lo.begin());
+                        while (!lo.empty() && std::isspace((unsigned char)lo.back()))  lo.pop_back();
+                        if (!lo.empty()) {
+                            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                            if (c->ttc.route_mode.size() >= 16) {
+                                RAD_ERR("--ttc-route-mode accepts at most 16 route entries");
+                                return false;
+                            }
+                            if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") c->ttc.route_mode.push_back(TtcMode::Off);
+                            else if (lo == "auto")                                              c->ttc.route_mode.push_back(TtcMode::Auto);
+                            else if (lo == "math")                                              c->ttc.route_mode.push_back(TtcMode::Math);
+                            else if (lo == "general" || lo == "code")                           c->ttc.route_mode.push_back(TtcMode::General);
+                            else if (lo == "patch" || lo == "pick_patch" || lo == "pick-patch") c->ttc.route_mode.push_back(TtcMode::Patch);
+                            else if (lo == "refine" || lo == "synthesize" || lo == "synth")     c->ttc.route_mode.push_back(TtcMode::Refine);
+                            else { RAD_ERR("--ttc-route-mode invalid entry '%s'", lo.c_str()); return false; }
+                        }
+                        at = end + 1;
+                    }
+                    if (c->ttc.route_mode.empty()) {
+                        RAD_ERR("--ttc-route-mode requires at least one mode entry");
+                        return false;
+                    }
+                    return true;
+                },
+                [](const Config& c) {
+                    if (c.ttc.route_mode.empty()) return std::string("(from control vector / auto)");
+                    std::string s;
+                    for (TtcMode m : c.ttc.route_mode) {
+                        if (!s.empty()) s += ",";
+                        switch (m) {
+                            case TtcMode::Auto:    s += "auto"; break;
+                            case TtcMode::Math:    s += "math"; break;
+                            case TtcMode::General: s += "general"; break;
+                            case TtcMode::Patch:   s += "patch"; break;
+                            case TtcMode::Refine:  s += "refine"; break;
+                            default:               s += "off"; break;
+                        }
+                    }
+                    return s;
+                }),
+        opt_custom("--ttc-patch-max-hunks", "N",
+                "maximum Search/Replace hunks allowed in patch mode (1..20;\n"
+                "                                    default 5)",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    int64_t n = 5;
+                    if (!parse_int(f, v, 1, 20, &n)) return false;
+                    c->ttc.patch_max_hunks = (int)n;
+                    return true;
+                },
+                [](const Config& c) { return num_s(c.ttc.patch_max_hunks); }),
+        opt_custom("--ttc-patch-max-delta", "RATIO",
+                "maximum mutated character ratio allowed in patch mode\n"
+                "                                    (0.01..0.50; default 0.15)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    char* e = nullptr;
+                    const double d = std::strtod(v, &e);
+                    if (e == v || *e || !(d >= 0.01 && d <= 0.50)) {
+                        RAD_ERR("--ttc-patch-max-delta takes a ratio in [0.01, 0.50] -- got '%s'", v);
+                        return false;
+                    }
+                    c->ttc.patch_max_delta = (float)d;
+                    return true;
+                },
+                [](const Config& c) { return std::to_string(c.ttc.patch_max_delta); }),
         opt_int_z("--max-model-len", "N", "context bound; 0 takes the model's training context",
                 &Config::max_ctx, 0, INT64_MAX, "0 (the model's training context)"),
         opt_custom("--rope-scaling", "SPEC",
@@ -1727,12 +1938,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
+                "                                    `vram` pins all drafter experts permanently resident on the card\n"
+                "                                    (heat and KV lending never demote them to PCIe).\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"
                 "                                    place like a pooled expert: the drafter's experts fit beside a trunk\n"
                 "                                    that already fills the card, instead of the strategy having to make\n"
                 "                                    room on the card. `auto` (the default) leaves them to the strategy",
-                &Config::draft_expert_placement, { "auto", "host" },
-                "auto or host", &Config::draft_expert_placement_given),
+                &Config::draft_expert_placement, { "auto", "vram", "host" },
+                "auto, vram or host", &Config::draft_expert_placement_given),
         opt_flag("--live",
                 "the live view: cards, throughput, draft acceptance, the expert plane.\n"
                 "                                    Redirected it prints one greppable key=value line instead",

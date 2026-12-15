@@ -1305,6 +1305,75 @@ TEST(cast_v3_span_expert_targets_and_gate_layer_validation) {
     CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 1], 3.0f, 1e-6);
     CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 2], 0.40f, 1e-6);
     CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 3], 1.0f, 1e-6);
+
+    /* Optional cast.ttc_route_mode parses valid modes, preserves control_vector_salt, and rejects invalid/mismatched arrays. */
+    const char* rmode_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["code_tech", "code_review"],
+            "ttc_route_mode": ["patch", "refine"]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const char* rmode_base_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "route_names": ["code_tech", "code_review"]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded ok_rm = load(w, n, n_layers, "cast-ttc-rmode.gguf", rmode_json, "hyv4flash");
+    const Loaded ok_rm_base = load(w, n, n_layers, "cast-ttc-rmode-base.gguf", rmode_base_json, "hyv4flash");
+    REQUIRE_EQ(ok_rm.rc, RAD_OK);
+    REQUIRE_EQ(ok_rm_base.rc, RAD_OK);
+    CHECK(ok_rm.cv.has_cast_ttc_route_mode());
+    REQUIRE_EQ(ok_rm.cv.cast_ttc_route_mode.size(), (size_t)2);
+    CHECK(ok_rm.cv.cast_ttc_route_mode[0] == rad::TtcMode::Patch);
+    CHECK(ok_rm.cv.cast_ttc_route_mode[1] == rad::TtcMode::Refine);
+    /* Host-side TTC mode metadata must NOT invalidate control_vector_salt! */
+    CHECK_EQ(rad::control_vector_salt(ok_rm.cv), rad::control_vector_salt(ok_rm_base.cv));
+
+    const char* rmode_bad_len = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "ttc_route_mode": ["patch"]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded bad_len = load(w, n, n_layers, "cast-ttc-rmode-len.gguf", rmode_bad_len, "hyv4flash");
+    CHECK(bad_len.rc < 0);
+    CHECK(bad_len.err.find("ttc_route_mode") != std::string::npos);
+
+    const char* rmode_bad_val = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "ttc_route_mode": ["patch", "bogus"]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded bad_val = load(w, n, n_layers, "cast-ttc-rmode-val.gguf", rmode_bad_val, "hyv4flash");
+    CHECK(bad_val.rc < 0);
+    CHECK(bad_val.err.find("ttc_route_mode") != std::string::npos);
 }
 
 TEST(cast_v3_single_stream_hc1_and_think_exit) {

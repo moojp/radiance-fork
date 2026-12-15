@@ -775,7 +775,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     /* The headers a cross-origin client sends: the body type, either form of the API key, and the
      * anthropic-version and anthropic-beta headers of Anthropic's clients, which nothing reads. */
     static const char* const kCorsHeaders =
-        "Content-Type, Authorization, X-Api-Key, anthropic-version, anthropic-beta";
+        "Content-Type, Authorization, X-Api-Key, X-Control-Vector, "
+        "X-TTC-N, X-TTC-Mode, X-TTC-Elastic, X-TTC-Early-Cancel, "
+        "anthropic-version, anthropic-beta";
     static const char* const kCorsMethods = "GET, POST, DELETE, OPTIONS";
 
     /* Whether a request carries the API key: `Authorization: Bearer` (OpenAI; the scheme is

@@ -1205,7 +1205,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.slot_base  = slot_base_;
     bc.world_size = cfg_.tp;
     bc.max_tok    = max_tok;
-    bc.max_seqs   = cfg_.max_seqs;
+    bc.max_seqs   = cfg_.effective_slot_seqs();
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
     bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
@@ -2248,7 +2248,7 @@ void Engine::probe_arena_levels() {
     }
     int64_t lo = 1;
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
-    const int64_t rows_min = cfg_.max_seqs * per_seq;
+    const int64_t rows_min = cfg_.effective_slot_seqs() * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;
@@ -2705,6 +2705,22 @@ int Engine::plan() {
                          "rank in the host pool; --host-pool-mib grows by %lld to hold them, and "
                          "the card places only the trunk's experts",
                          humanb(draft_max).c_str(), (long long)add);
+            }
+        } else if (cfg_.draft_expert_placement == "vram") {
+            int64_t draft_max = 0;
+            for (const WeightFootprint& wf : wfs) draft_max = std::max(draft_max, wf.draft_experts);
+            if (draft_max == 0 && cfg_.draft_expert_placement_given) {
+                RAD_ERR("--draft-expert-placement vram: this model declares no draft head with "
+                        "routed experts");
+                return RAD_E_INVAL;
+            }
+            if (draft_max > 0) {
+                for (size_t i = 0; i < facts.size(); ++i)
+                    facts[i].expert_floor = std::max(facts[i].expert_floor,
+                                                     wfs[i].draft_experts + wfs[i].expert_spare);
+                RAD_INFO("placement: --draft-expert-placement vram reserves at least %s of VRAM a "
+                         "rank so all drafter experts stay permanently resident on the card",
+                         humanb(draft_max).c_str());
             }
         }
         /* The n-gram table was counted off the card; on it, every rank holds the whole table. */
@@ -3547,33 +3563,37 @@ int Engine::start() {
          * after the compute stream is bound, since the copy is ordered on a stream. */
         RAD_TRY(r->mover.seed_host_copies());
 
-        /* The prefill stager, where the budget made room. Only a step larger than every smaller
-         * arena level finds the region unlent, so that is the smallest pass it arms for. */
+        /* The prefill stager (M-19): smallest pass `top_level + 1` always finds the region unlent;
+         * smaller passes arm for a prompt chunk of at least `kStageArmRows` rows, keeping the
+         * ring's second place above every smaller level that can stage. */
+        static constexpr int64_t kStageArmRows = 640;
         if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
-            /* The smallest pass is one past every level that lends the ring. The span's shared
-             * level does not: it keeps its own place for it, right above its buffers and the
-             * guard, wherever that is below the region at the top (stager.h). */
             int64_t top_level = 0;
-            r->arena_low_off = -1;
+            std::vector<ArenaStepLevel> levels;
+            levels.reserve(r->arena_levels.size());
             for (const ArenaLevel& lv : r->arena_levels) {
-                if (lv.rows != arena_span_rows_) { top_level = std::max(top_level, lv.rows); continue; }
-                const int64_t off = (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) /
-                                    RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
-                r->arena_low_off = std::min(off, r->program.arena_stage_off);
+                top_level = std::max(top_level, lv.rows);
+                levels.push_back({ lv.rows, lv.end });
             }
+            r->arena_low_off = arena_ring_offset(
+                arena_ring_above(levels, kStageArmRows, arena_span_rows_),
+                kArenaGuard, r->program.arena_stage_off);
             char* const base = (char*)r->ctx.arena_base();
             RAD_TRY(r->stager.init(r->program, r->plan, &r->mover,
                                    base + r->program.arena_stage_off,
                                    r->arena_low_off >= 0 ? base + r->arena_low_off : nullptr,
-                                   r->program.arena_stage_bytes, top_level + 1));
+                                   r->program.arena_stage_bytes, top_level + 1, kStageArmRows));
             /* Once, from the first rank with a ring (an uneven world's ranks size their own). */
             if (r->stager.enabled() && !stage_logged) {
                 stage_logged = true;
+                const std::string below = kStageArmRows <= top_level
+                    ? fmt(", or from %lld tokens of prompt", (long long)kStageArmRows)
+                    : std::string();
                 RAD_INFO("prefill staging: a %s ring at the top of the arena; a step of more "
-                         "than %lld tokens copies the pooled experts of %zu routed layers onto "
+                         "than %lld tokens%s copies the pooled experts of %zu routed layers onto "
                          "the card up to %d layers ahead of the layers that read them",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
-                         r->stager.n_layers(), (int)PrefillStager::lead());
+                         below.c_str(), r->stager.n_layers(), (int)PrefillStager::lead());
             }
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
@@ -3731,19 +3751,24 @@ int Engine::start() {
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             r->arena_lent.assign(1, 0);
+            r->arena_ring_lent = 0;
             const Program& P = r->program;
             const int64_t top = P.arena_bytes;
+            if (r->stager.enabled() && r->arena_low_off >= 0)
+                r->arena_ring_lent = arena_lent_above_ring(top, r->arena_low_off, P.arena_stage_bytes);
             for (const ArenaLevel& lv : r->arena_levels) {
                 if (r->ctx.add_level(lv.rows, lv.offset, lv.decl) < 0) { ok = false; break; }
                 /* The span's shared level keeps the stager's ring above its buffers: it lends
                  * what is above the ring. */
                 const bool ring = lv.rows == arena_span_rows_ && r->arena_low_off >= 0 &&
                                   r->stager.enabled();
-                const int64_t edge = ring
-                    ? (r->arena_low_off + P.arena_stage_bytes + RAD_ALIGN_UNIT - 1) /
-                          RAD_ALIGN_UNIT * RAD_ALIGN_UNIT
-                    : (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
-                r->arena_lent.push_back(top > edge ? top - edge : 0);
+                if (ring) {
+                    r->arena_lent.push_back(r->arena_ring_lent);
+                } else {
+                    const int64_t edge = (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) /
+                                         RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+                    r->arena_lent.push_back(top > edge ? top - edge : 0);
+                }
             }
             if (!ok) break;
             int64_t most = 0;

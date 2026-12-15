@@ -35,7 +35,9 @@
 #include <cstdint>
 #include <stdexcept>
 #include "r4d_ar_seq.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"   // r4d_xor_lane
+#include "r4d_emit.h"
 
 #define R4D_AR_SPIN_MAX 4000000000ULL
 #define R4D_AR_MAX_BLOCKS 512
@@ -383,12 +385,295 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
-#define LF(T) r4d_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
-    (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, (T*)out, \
-    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
-    (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq, \
-    (unsigned)R4D_AR_MAX_BLOCKS, (long)stage)
+#define LF(T)                                                                               \
+  do {                                                                                      \
+    const int rc = R4D_EMIT((RadStream)st, r4d_ar_oneshot_2rank_wht6_kernel<T>,             \
+        dim3((unsigned)nb), dim3((unsigned)nt), 0,                                          \
+        (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack,       \
+        (T*)out, (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, \
+        n_chunks, (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq,     \
+        (unsigned)R4D_AR_MAX_BLOCKS, (long)stage);                                          \
+    if (rc != RAD_OK) throw std::runtime_error("pack ar: hipLaunchKernel failed");        \
+  } while (0)
   if (dtype == 0) LF(__hip_bfloat16);
   else LF(__half);
 #undef LF
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-spill, wave-barriered 2-rank WHT-64 12-bit near-lossless wire (wht12, 12.25 b/elem):
+//   * Uses bf16_ceil_f32 scale rounding to guarantee zero clipping across [-2047..+2047].
+//   * Streaming 3 x uint4 coalesced payload bursts (16 groups = 1024 elems / wave-chunk,
+//     1536 B payload + 32 B bf16 scales = 1568 B / chunk, -23.4% wire vs raw).
+//   * Recomputes local dequantized WHT in reduce (matching push bit-for-bit, 0 loc_pack needed)
+//     and folds rank 0 + rank 1 in ascending rank order for 0 ULP cross-rank symmetry.
+//   * Uses __builtin_amdgcn_wave_barrier() around all cross-lane LDS s_sc / s_psc32 accesses.
+//   * Supports both P2P VRAM (stage == 0) and host mailbox (stage != 0), plus r4dchain.
+// ---------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float wht12_bf16_ceil_f32(float v) {
+  unsigned u = __float_as_uint(v);
+  if (u & 0xffffu) u = (u & 0xffff0000u) + 0x00010000u;
+  return __uint_as_float(u);
+}
+
+template <bool WRITE_DEQ>
+__device__ __forceinline__ uint3 wht12_quant_u3(float* v, unsigned short* sc16_out) {
+  float a = 0.f;
+#pragma unroll
+  for (int i = 0; i < EPL; ++i) a = fmaxf(a, fabsf(v[i]));
+  a = fmaxf(a, r4d_xor_lane<1>(a));
+  a = fmaxf(a, r4d_xor_lane<2>(a));
+  a = fmaxf(a, r4d_xor_lane<4>(a));
+  float sc = (a > 0.f && isfinite(a)) ? wht12_bf16_ceil_f32(a * (1.0f / 2047.0f)) : 1.0f;
+  if (!(sc > 0.f) || !isfinite(sc)) sc = 1.0f;
+  *sc16_out = (unsigned short)(__float_as_uint(sc) >> 16);
+  const float inv = 1.0f / sc;
+  const bool a_fin = isfinite(a);
+  unsigned int u[EPL];
+#pragma unroll
+  for (int i = 0; i < EPL; ++i) {
+    int qi;
+    if (__builtin_expect(a_fin, 1)) {
+      const float sv = (v[i] == v[i]) ? (v[i] * inv) : 0.f;
+      qi = (int)fminf(fmaxf(rintf(sv), -2047.f), 2047.f);
+    } else {
+      const float sv = isfinite(v[i]) ? (v[i] * inv)
+                                      : (v[i] > 0.f ? 2047.f : (v[i] < 0.f ? -2047.f : 0.f));
+      qi = (int)rintf(sv);
+      qi = qi < -2047 ? -2047 : (qi > 2047 ? 2047 : qi);
+    }
+    if constexpr (WRITE_DEQ) v[i] = (float)qi * sc;
+    u[i] = (unsigned int)(qi + 2048);
+  }
+  const unsigned int w0 = u[0] | (u[1] << 12) | ((u[2] & 0xFFu) << 24);
+  const unsigned int w1 = (u[2] >> 8) | (u[3] << 4) | (u[4] << 16) | ((u[5] & 0xFu) << 28);
+  const unsigned int w2 = (u[5] >> 4) | (u[6] << 8) | (u[7] << 20);
+  return make_uint3(w0, w1, w2);
+}
+
+__device__ __forceinline__ void wht12_dequant_u3(unsigned int w0, unsigned int w1, unsigned int w2,
+                                                 float sc, float* v) {
+  v[0] = (float)((int)(w0 & 0xFFFu) - 2048) * sc;
+  v[1] = (float)((int)((w0 >> 12) & 0xFFFu) - 2048) * sc;
+  v[2] = (float)((int)((w0 >> 24) | ((w1 & 0xFu) << 8)) - 2048) * sc;
+  v[3] = (float)((int)((w1 >> 4) & 0xFFFu) - 2048) * sc;
+  v[4] = (float)((int)((w1 >> 16) & 0xFFFu) - 2048) * sc;
+  v[5] = (float)((int)((w1 >> 28) | ((w2 & 0xFFu) << 4)) - 2048) * sc;
+  v[6] = (float)((int)((w2 >> 8) & 0xFFFu) - 2048) * sc;
+  v[7] = (float)((int)(w2 >> 20) - 2048) * sc;
+}
+
+__host__ __device__ constexpr long wht12_slot_bytes(long n_elem) {
+  const long n_groups = (n_elem + GROUP - 1) / GROUP;
+  const long n_chunks = (n_groups + 15) / 16;
+  return n_chunks * 1568L;
+}
+
+template <typename T, class CH>
+__global__ void r4d_ar_oneshot_2rank_wht12_kernel(
+    const T* __restrict__ in, char* peer_scratch, const char* my_scratch,
+    T* __restrict__ out, unsigned int* peer_flags, unsigned int* my_flags,
+    unsigned int* seq_ctrs, int n_groups, int n_chunks, long slot_stride_bytes,
+    long sc_off_bytes, int rank, int drain, int acq, unsigned int nbw, long stage) {
+  if (CH::on) r4d_chain_wait();
+  constexpr int kCg = 16;
+  constexpr int kNu4 = 3;
+  constexpr unsigned int kScSalt = 0x40000000u;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane = tid & (WAVE - 1), wid = tid / WAVE, nwarp = nt / WAVE;
+  const int lig = lane & (LPG - 1), gw = lane / LPG;
+
+  __shared__ unsigned int s_seq, s_slot;
+  __shared__ unsigned short s_sc[32][kCg];
+  __shared__ unsigned int s_psc32[32][8];
+  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+
+  char* pbase = peer_scratch + (size_t)slot * (size_t)slot_stride_bytes;
+  const char* mbase = my_scratch + (size_t)slot * (size_t)slot_stride_bytes;
+  uint4* p_pay = (uint4*)pbase;
+  unsigned int* p_sc32 = (unsigned int*)(pbase + sc_off_bytes);
+  const uint4* m_pay = (const uint4*)mbase;
+  const unsigned int* m_sc32 = (const unsigned int*)(mbase + sc_off_bytes);
+  const long md = r4d_archk_md(stage, my_scratch);
+
+  const int cpb = (n_chunks + nb - 1) / nb;
+  const int c0 = b * cpb;
+  int c1 = c0 + cpb; if (c1 > n_chunks) c1 = n_chunks;
+
+  if (drain == 4) {
+    if (tid == 0) store_sys_rel(&peer_flags[b], s);
+    const unsigned long long t0 = wall_clock64();
+    while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);
+  }
+
+  auto load_wht = [&](int c, int t, float* v) {
+    const int g = c * kCg + t * GPW + gw;
+    if (g < n_groups) {
+      const long off = (long)g * GROUP + (long)lig * EPL;
+#pragma unroll
+      for (int i = 0; i < EPL; ++i) v[i] = rd_to_f(in[off + i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < EPL; ++i) v[i] = 0.f;
+    }
+    wht(v, lig);
+  };
+
+  unsigned int hck = 0u;
+  for (int c = c0 + wid; c < c1; c += nwarp) {
+    const long cbase = (long)c * (kNu4 * WAVE) + lane;
+    float v[EPL];
+    unsigned short sc16;
+    load_wht(c, 0, v);
+    const uint3 p0 = wht12_quant_u3<false>(v, &sc16);
+    if (lig == 0) s_sc[wid][0 * GPW + gw] = sc16;
+    load_wht(c, 1, v);
+    const uint3 p1 = wht12_quant_u3<false>(v, &sc16);
+    if (lig == 0) s_sc[wid][1 * GPW + gw] = sc16;
+    const uint4 q0 = make_uint4(p0.x, p0.y, p0.z, p1.x);
+    p_pay[cbase + 0 * WAVE] = q0;
+    hck += r4d_archk_u4(q0, 4u * (unsigned)(cbase + 0 * WAVE));
+
+    load_wht(c, 2, v);
+    const uint3 p2 = wht12_quant_u3<false>(v, &sc16);
+    if (lig == 0) s_sc[wid][2 * GPW + gw] = sc16;
+    const uint4 q1 = make_uint4(p1.y, p1.z, p2.x, p2.y);
+    p_pay[cbase + 1 * WAVE] = q1;
+    hck += r4d_archk_u4(q1, 4u * (unsigned)(cbase + 1 * WAVE));
+
+    load_wht(c, 3, v);
+    const uint3 p3 = wht12_quant_u3<false>(v, &sc16);
+    if (lig == 0) s_sc[wid][3 * GPW + gw] = sc16;
+    const uint4 q2 = make_uint4(p2.z, p3.x, p3.y, p3.z);
+    p_pay[cbase + 2 * WAVE] = q2;
+    hck += r4d_archk_u4(q2, 4u * (unsigned)(cbase + 2 * WAVE));
+
+    __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    if (lane < kCg / 2) {
+      const unsigned int s2 =
+          (unsigned int)s_sc[wid][2 * lane] | ((unsigned int)s_sc[wid][2 * lane + 1] << 16);
+      p_sc32[(long)c * (kCg / 2) + lane] = s2;
+      hck += r4d_archk_mix(s2, kScSalt + (unsigned)((long)c * (kCg / 2) + lane));
+    }
+    __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+  }
+
+  r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
+  do_drain(drain);
+  __syncthreads();
+  if (tid == 0) {
+    if (drain == 2) __threadfence_system();
+    if (drain != 4) store_sys_rel(&peer_flags[b], s);
+    unsigned long long z = 0;
+    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  __syncthreads();
+  if (acq) __threadfence_system();
+
+  r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& h) {
+    for (int c = c0 + wid; c < c1; c += nwarp) {
+      const long cbase = (long)c * (kNu4 * WAVE) + lane;
+      const uint4 q0 = r4d_archk_keep(&m_pay[cbase + 0 * WAVE], md);
+      const uint4 q1 = r4d_archk_keep(&m_pay[cbase + 1 * WAVE], md);
+      const uint4 q2 = r4d_archk_keep(&m_pay[cbase + 2 * WAVE], md);
+      h += r4d_archk_u4(q0, 4u * (unsigned)(cbase + 0 * WAVE)) +
+           r4d_archk_u4(q1, 4u * (unsigned)(cbase + 1 * WAVE)) +
+           r4d_archk_u4(q2, 4u * (unsigned)(cbase + 2 * WAVE));
+      if (lane < kCg / 2) {
+        const unsigned int s2 = r4d_archk_keep(&m_sc32[(long)c * (kCg / 2) + lane], md);
+        h += r4d_archk_mix(s2, kScSalt + (unsigned)((long)c * (kCg / 2) + lane));
+      }
+    }
+  });
+  m_pay  = r4d_archk_moved(m_pay, md);
+  m_sc32 = r4d_archk_moved(m_sc32, md);
+
+  for (int c = c0 + wid; c < c1; c += nwarp) {
+    const long cbase = (long)c * (kNu4 * WAVE) + lane;
+    if (lane < kCg / 2) s_psc32[wid][lane] = m_sc32[(long)c * (kCg / 2) + lane];
+    __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    const uint4 q0 = m_pay[cbase + 0 * WAVE];
+    const uint4 q1 = m_pay[cbase + 1 * WAVE];
+    const uint4 q2 = m_pay[cbase + 2 * WAVE];
+    const unsigned short* psc_w = reinterpret_cast<const unsigned short*>(s_psc32[wid]);
+    auto red_t = [&](int t, unsigned int w0, unsigned int w1, unsigned int w2) {
+      const int g = c * kCg + t * GPW + gw;
+      if (g < n_groups) {
+        const long off = (long)g * GROUP + (long)lig * EPL;
+        float my_v[EPL];
+#pragma unroll
+        for (int i = 0; i < EPL; ++i) my_v[i] = rd_to_f(in[off + i]);
+        wht(my_v, lig);
+        unsigned short dummy_sc;
+        (void)wht12_quant_u3<true>(my_v, &dummy_sc);
+        const float psc = __uint_as_float((unsigned int)psc_w[t * GPW + gw] << 16);
+        float peer_v[EPL];
+        wht12_dequant_u3(w0, w1, w2, psc, peer_v);
+        float sum[EPL];
+#pragma unroll
+        for (int i = 0; i < EPL; ++i)
+          sum[i] = (rank == 0) ? (my_v[i] + peer_v[i]) : (peer_v[i] + my_v[i]);
+        wht(sum, lig);
+#pragma unroll
+        for (int i = 0; i < EPL; ++i) rd_from_f(sum[i], out[off + i]);
+      }
+    };
+    red_t(0, q0.x, q0.y, q0.z);
+    red_t(1, q0.w, q1.x, q1.y);
+    red_t(2, q1.z, q1.w, q2.x);
+    red_t(3, q2.y, q2.z, q2.w);
+    __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+  }
+  if (CH::on) r4d_chain_done();
+}
+
+static void r4d_ar_wht12_launch(int64_t peer_scratch, int64_t my_scratch, int64_t peer_flags,
+                                int64_t my_flags, int64_t seq_ctrs, int64_t slot_stride_bytes,
+                                int64_t inp, int64_t out, int64_t n_elem, int64_t dtype,
+                                int64_t rank, int64_t stream_i, int64_t nblocks, int64_t nthreads,
+                                int64_t drain, int64_t acq, int64_t stage = 0, int64_t chain = 0) {
+  hipStream_t st = (hipStream_t)stream_i;
+  if (dtype != 0 && dtype != 1) throw std::runtime_error("wht12 ar: only bf16/fp16 payloads");
+  if (n_elem <= 0 || n_elem % GROUP != 0)
+    throw std::runtime_error("wht12 ar: n_elem not a multiple of GROUP");
+  if (rank != 0 && rank != 1)
+    throw std::runtime_error("wht12 ar: rank must be 0 or 1");
+  const int n_groups = (int)(n_elem / GROUP);
+  const int n_chunks = (n_groups + 15) / 16;
+  const long sc_off_bytes = (long)n_chunks * 1536L;
+  const long need_bytes = sc_off_bytes + (long)n_chunks * 32L;
+  if (need_bytes > slot_stride_bytes)
+    throw std::runtime_error("wht12 ar: slot stride too small");
+  const int nb = clamp_blocks((int)nblocks, n_chunks);
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+  nt &= ~31;
+#define LF12(T, CH_)                                                                     \
+  do {                                                                                   \
+    const int rc = R4D_EMIT((RadStream)st, (r4d_ar_oneshot_2rank_wht12_kernel<T, CH_>),  \
+        dim3((unsigned)nb), dim3((unsigned)nt), 0,                                       \
+        (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (T*)out,            \
+        (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups,       \
+        n_chunks, (long)slot_stride_bytes, sc_off_bytes, (int)rank, (int)drain, (int)acq,\
+        (unsigned)R4D_AR_MAX_BLOCKS, (long)stage);                                       \
+    if (rc != RAD_OK) throw std::runtime_error("wht12 ar: hipLaunchKernel failed");    \
+  } while (0)
+  if (dtype == 0) {
+    if (chain) LF12(__hip_bfloat16, r4dchain);
+    else LF12(__hip_bfloat16, R4dUnchained);
+  } else {
+    if (chain) LF12(__half, r4dchain);
+    else LF12(__half, R4dUnchained);
+  }
+#undef LF12
 }

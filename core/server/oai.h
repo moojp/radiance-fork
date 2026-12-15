@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,15 @@ struct PromptInput {
     /* Where the rendered chat history ends in `tokens`, before the template's generation prompt
      * (Request::history_end); 0 when unknown or not a chat prompt. */
     int64_t              history_end = 0;
+};
+
+/* Per-request native C++ TTC overrides (JSON `"ttc"` and/or `X-TTC-*` HTTP headers). */
+struct TtcRequestOptions {
+    std::optional<int>     n;
+    std::optional<TtcMode> mode;
+    std::optional<bool>    elastic;
+    std::optional<bool>    early_cancel;
+    bool                   internal = false; /* recursion guard for internal judge completions */
 };
 
 struct OaiRequest {
@@ -186,6 +196,10 @@ struct OaiRequest {
      * sizes it states (Unlimited-OCR's gundam and base modes). 0 keeps the processor's choice
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
+
+    /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
+    std::string       ttc_user_prompt;
+    TtcRequestOptions ttc;
 
     int64_t n_choices() const {
         if (n <= 0 || prompts.empty()) return 0;

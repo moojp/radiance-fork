@@ -98,6 +98,12 @@ struct Server {
         return listening();
     }
 
+    /* A command line and environment of the caller's, which binds a free loopback port itself. */
+    bool start_child(const std::vector<std::string>& argv, const std::vector<std::string>& env) {
+        if (!child.start(argv, env)) return false;
+        return listening();
+    }
+
     /* A whole configuration file, for a process of several models. */
     bool start_yaml(const std::string& yaml, const std::vector<std::string>& env = {}) {
         static int seq = 0;

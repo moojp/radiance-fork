@@ -23,6 +23,7 @@
 #include "r4d_ar_seq.h"
 #include "r4d_ar_hc.h"      // the gather word and the hc write word, shared with the rotated wire
 #include "r4d_ar_arc.h"     // the lossless chunk codec of the coded pushes
+#include "r4d_ar_oneshot_2rank_coded_u4.h"
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -908,14 +909,16 @@ long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len
   // The handle is for an out-of-process peer. libr4d's ranks are threads of one process and share
   // the pointer itself (r4d_ar_entry.hip), so a refused export is not fatal: beside another engine
   // on the same cards hipIpcGetMemHandle answers invalid argument while the allocation is fine.
-  hipIpcMemHandle_t h;
-  if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
-    std::memcpy(out_handle, &h, sizeof(h));
-    *out_len = (int)sizeof(h);
-  } else {
-    (void)hipGetLastError();
-    std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
-    *out_len = 0;
+  if (out_handle && out_len) {
+    hipIpcMemHandle_t h;
+    if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
+      std::memcpy(out_handle, &h, sizeof(h));
+      *out_len = (int)sizeof(h);
+    } else {
+      (void)hipGetLastError();
+      std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
+      *out_len = 0;
+    }
   }
   return (long)p;
 }
@@ -1251,5 +1254,25 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
   else throw std::runtime_error("all_reduce: bad dtype");
 #undef L
 #undef LK
+}
+
+int r4d_ar_coded_u4_2rank_ok(long n_elem, long dtype, long slot_stride_bytes) {
+  return r4d_coded2::coded_u4_ok(n_elem, dtype, slot_stride_bytes);
+}
+
+long r4d_ar_coded_u4_2rank_bytes(long n_elem) {
+  return n_elem > 0 ? r4d_coded2::coded_u4_slot_bytes(n_elem) : 0L;
+}
+
+void r4d_ar_oneshot_2rank_coded_u4(long peer_scratch, long my_scratch, long peer_flags,
+                                   long my_flags, long seq_ctrs, long slot_stride_bytes,
+                                   long inp, long out, long n_elem, long dtype, long rank,
+                                   long stream_i, long nblocks, long nthreads, long drain,
+                                   long acq, long stage, long chain) {
+  const unsigned nbw = (unsigned)r4d_ar_max_blocks();
+  r4d_coded2::launch_2rank_coded_u4(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
+                                    slot_stride_bytes, inp, out, n_elem, dtype, rank, stream_i,
+                                    nblocks, nthreads, drain, acq, stage, chain, nbw,
+                                    g_ar_late_push != 0);
 }
 

@@ -122,6 +122,7 @@ set(R4D_UNITS
   "r4d_dsa|"
   "r4d_mla|"
   "r4d_hca|"
+  "r4d_hca_mf|"
   "r4d_ernie_dsa|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
@@ -287,3 +288,35 @@ install(TARGETS r4d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # C++17: at C++20 clang tightens the address-space check on
 # __builtin_amdgcn_global_load_tr_b128_v8i16 in r4d_common.h. Kernel cost figures are for C++17.
 set_target_properties(libr4d PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+
+# One-unit override target for full libr4d (-DR4D_OVERRIDE_UNITS=... [-DR4D_OVERRIDE_BASE=...]).
+if(R4D_OVERRIDE_UNITS)
+  set(_r4d_full_want ON)
+  if(R4D_OVERRIDE_BASE)
+    get_filename_component(_r4d_full_ov_stem "${R4D_OVERRIDE_BASE}" NAME_WE)
+    if(NOT _r4d_full_ov_stem STREQUAL "libr4d")
+      set(_r4d_full_want OFF)
+    endif()
+  endif()
+  if(_r4d_full_want)
+    set(_r4d_full_ov_srcs "")
+    foreach(_u ${R4D_OVERRIDE_UNITS})
+      set(_s "${CMAKE_CURRENT_SOURCE_DIR}/${_u}.hip")
+      if(NOT EXISTS "${_s}")
+        message(FATAL_ERROR "R4D_OVERRIDE_UNITS: unit '${_u}.hip' not found in ${CMAKE_CURRENT_SOURCE_DIR}")
+      endif()
+      list(APPEND _r4d_full_ov_srcs "${_s}")
+    endforeach()
+    set(_r4d_full_base libr4d)
+    if(R4D_OVERRIDE_BASE)
+      set(_r4d_full_base "${R4D_OVERRIDE_BASE}")
+    endif()
+    rad_add_kernel_override(libr4d_override
+      BASE        "${_r4d_full_base}"
+      CUID_NAME   libr4d
+      HIP_SOURCES ${_r4d_full_ov_srcs}
+      GPU_TARGETS ${R4D_GPU_TARGETS}
+      INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+    set_target_properties(libr4d_override PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  endif()
+endif()

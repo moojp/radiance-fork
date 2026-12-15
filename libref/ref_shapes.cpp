@@ -988,7 +988,7 @@ SHAPE_FN(router_ernie_topk) {
     if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, 2 * ne }).f32({ ne }).f32({ ne })
-        .idx({ M, k }, ne).t(D, { M, k }).finish("router_ernie_topk", operand, out);
+        .idx({ M, k }, ne).f32({ M, k }).finish("router_ernie_topk", operand, out);
 }
 SHAPE_ALIAS(swiglu_step, silu_mul)
 SHAPE_ALIAS(swiglu_oss, silu_mul)
@@ -1316,6 +1316,13 @@ SHAPE_FN(gated_had_quant_i8) {
     /* The packed form the MLP issues: `b` absent, `a` [M, 2n] with the gate first. */
     return o.t(D, { M, 2 * n }).skip().i8({ M, n }).f32({ M, 1 })
         .finish("gated_had_quant_i8", operand, out);
+}
+
+SHAPE_FN(gated_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, 2 * n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+        .finish("gated_had_quant_i8g", operand, out);
 }
 
 SHAPE_FN(dequant) {
@@ -2264,6 +2271,24 @@ SHAPE_FN(moe_gather) {
     return o.finish("moe_gather", operand, out);
 }
 
+SHAPE_FN(moe_gather_inv) {
+    const int64_t M = G("M"), n = G("n"), k = G("top_k");
+    if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * k, n }).t(D, { M, k })
+        .idx_u({ M * k }, M * k).t(D, { M, n }).t(D, { M }).t(D, { M, n })
+        .finish("moe_gather_inv", operand, out);
+}
+
+SHAPE_FN(moe_gather_inv_i8g) {
+    const int64_t M = G("M"), n = G("n"), k = G("top_k"), g = G("group");
+    if (M <= 0 || n <= 0 || k <= 0 || g <= 0 || n % g != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * k, n }).t(D, { M, k })
+        .idx_u({ M * k }, M * k).i8({ M, n }).f32({ M, n / g }).t(D, { M, n })
+        .finish("moe_gather_inv_i8g", operand, out);
+}
+
 SHAPE_FN(row_topk) {
     const int64_t M = G("M"), N = G("N"), R = G("R");
     if (M <= 0 || N <= 0 || R <= 0) return RAD_E_UNSUPPORTED;
@@ -2389,6 +2414,30 @@ SHAPE_FN(dflash_markov_greedy) {
 }
 SHAPE_FN(dflash_markov_greedy_f32) {
     return ref_markov_shape(p, n_p, operand, out, RAD_F32, "dflash_markov_greedy_f32");
+}
+
+SHAPE_FN(dspark_walk_topk) {
+    const int64_t M = G("M"), step = G("step"), steps = G("steps"), top_k = G("top_k");
+    const int64_t R = G("rank"), V = G("n_vocab"), N = G("N");
+    const int64_t voff = GD("vocab_off", 0), astr = GD("anchor_stride", 1);
+    const int64_t form = GD("form", 0), succ_sharded = GD("succ_sharded", 0);
+    if (M <= 0 || steps <= 0 || step < 0 || step >= steps || top_k < 1 || top_k > 8 ||
+        R < 32 || R > 512 || (R % 32) != 0 || V <= 0 || N <= 0 || voff < 0 || voff + N > V ||
+        astr < 1 || form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1 ||
+        act_dt(p, n_p) != (uint32_t)RAD_F32)
+        return RAD_E_UNSUPPORTED;
+    return Opd()
+        .f32({ M * steps, N })
+        .idx({ (M - 1) * astr + 1 }, V)
+        .idx({ M }, V)
+        .bf16({ V, R })
+        .bf16({ succ_sharded ? N : V, R })
+        .f32({ 4 })
+        .f32({ 4 })
+        .i32({ M, top_k })
+        .f32({ M, top_k })
+        .f32({ M, top_k, 2 })
+        .finish("dspark_walk_topk", operand, out);
 }
 
 /* dflash_select's operands, then `nodes` tokens and parents a sequence. */

@@ -408,6 +408,7 @@ __global__ __launch_bounds__(kThreads) void r4dchain_probe_ask(const u32x4* __re
                                                                u32x4* __restrict__ dst, uint64_t n,
                                                                unsigned* __restrict__ seen, unsigned v,
                                                                unsigned long long* __restrict__ ctr) {
+    rad_chain_flush_scalar();
     const bool found = rad_chain_rec() != nullptr;
     rad_chain_wait();
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;

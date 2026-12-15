@@ -34,7 +34,7 @@ template <typename S, int NPEERS>
 struct RAD_ARW_PEERS_T {
   S* scratch[NPEERS];
   unsigned int* flags[NPEERS];
-  int rank[NPEERS];
+  int rank[(NPEERS + 1) & ~1];
 };
 
 __device__ __forceinline__ void RAD_ARW_F(store_sys_rel)(unsigned int* p, unsigned int v) {

@@ -15,6 +15,14 @@
 
 namespace rad {
 
+/* Whether a pass carries a prompt chunk of at least `rows` rows (RAD_PHASE_PREFILL or
+ * RAD_PHASE_MIXED): what a prefill stager arms for below the size at which it stages any pass
+ * (place/stager.h). */
+inline bool stage_arms(const RadBatch* b, int64_t rows) {
+    return b != nullptr && b->draft_pass == 0 && b->phase != RAD_PHASE_DECODE && rows > 0 &&
+           b->n_tok >= rows;
+}
+
 class OpStager {
 public:
     virtual ~OpStager() = default;

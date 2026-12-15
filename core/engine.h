@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
+#include "mem/kvcompact.h"
 #include "mem/parcel.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
@@ -192,6 +193,10 @@ public:
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
     int  run_quiet(const std::function<int()>& fn);
+    /* A reload of rebuilt kernel hooks (Registry::reload_prepare, docs/PLUGIN.md §15), with the
+     * engine quiet: inside run_quiet, or on a parked engine from the fleet's thread. */
+    int  hooks_check(const HookReload& r, std::string* why) const;
+    void hooks_refresh();
     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
      * allocations under it. */
     int  owner() const { return owner_; }
@@ -325,6 +330,7 @@ public:
 private:
     friend struct EngineBaseWeightsTestAccess;
     friend struct EngineQuietTestAccess;
+    friend struct EngineArenaTestAccess;
     /* One thread per tensor-parallel rank, each owning one device. Ranks share the address
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
@@ -998,7 +1004,7 @@ private:
      * wants this step committed first. See Scheduler::step_next. */
     int  issue_ahead(const RadBatch** out);
     /* The arena level and the followers' pools, before any release that runs a forward pass. */
-    int  prepare_release(const RadBatch* b);
+    int  prepare_release(const RadBatch* b, bool ahead = false);
     /* Whether a step may be issued ahead: requires that the drafter, if any, runs on the card (the
      * prompt-lookup drafter reads the committed sequence). */
     bool pipelining_ = false;
@@ -1240,12 +1246,19 @@ private:
     void loan_tick(bool idle);
     bool     lending_ = false;
     uint64_t loan_last_ns_ = 0;
+    /* KV loan compaction (M-15b): policy/state in mem/kvcompact.h; engine hooks issue/drain. */
+    void compact_tick();
+    KvCompactor           compactor_;
+    bool                  compactor_init_ = false;
+    std::vector<RadEvent> compact_ev_;
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
-    int  arena_step(const RadBatch* b);
+    int  arena_step(const RadBatch* b, bool ahead = false);
     void arena_tick(uint64_t now_ns);
+    void arena_collected(int step, bool latest);
+    void stager_floors(int64_t* stage_rows, int64_t* arm_rows) const;
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* The span's shared level (Engine::probe_arena_levels): the rows of the level a step of one
@@ -1255,6 +1268,9 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    bool     arena_ring_step_ = false;
+    int      arena_back_step_ = -1;
+    ArenaFloor arena_back_{};
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

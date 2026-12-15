@@ -72,6 +72,7 @@
 #include <arch/rad_block_glm_mhc.h>
 #include "rad_block_ernie_hca.h"
 #include "rad_block_ernie_moe.h"
+#include "rad_spechub.h"
 
 #include <cstdio>
 
@@ -80,7 +81,7 @@ namespace arch {
 
 struct ErnieDspark {
     static constexpr int     kStages = 3, kTaps = 3, kStreams = 4;
-    static constexpr int64_t kEmbd = 4096, kBlock = 7, kRank = 256, kWindow = 128;
+    static constexpr int64_t kEmbd = 4096, kBlock = 7, kRank = 256, kWindow = 128, kCoupleR = 8;
     static constexpr int32_t kNoise = 1024;   /* dspark_noise_token_id */
 
     struct Config {
@@ -89,6 +90,10 @@ struct ErnieDspark {
         int     base_layer = 43;
         /* History-only calibration pass (RAD_DRAFT_HISTORY, max_spec == 0). */
         bool    calib_history = false;
+        /* --draft-coupling on: sample each chain step from its merged top-8 shortlist via
+         * mtp_couple_propose and populate mtp_couple_state for coupled / traversal verify. */
+        bool    coupled = false;
+        double  q_temp = 1.0;
     };
 
     /* The trunk's buffers, wires and weights the drafter runs over. The stages are the trunk's own
@@ -103,7 +108,8 @@ struct ErnieDspark {
         /* Non-null when the shared lm_head is IQ8R: the drafter reuses its views and declares
          * its own quant, GEMM and f32 cast. Null keeps logits_gemm over `head`. */
         const LinearQ* head_q = nullptr;
-        rad_buf taps = 0;            /* [max_tok, 3 * 4096] bf16 PERSIST, written by the trunk */
+        rad_buf taps = 0;            /* [max_tok, 3 * 4096] bf16 written by the trunk */
+        bool    per_stage_pack = false; /* declare per-stage non-overlapping wires & qrows MoE */
     };
 
     /* One draft stage: model.mtp.i, the trunk's H+MoE layer without the compressor. */
@@ -140,10 +146,12 @@ struct ErnieDspark {
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
-               gath = 0, prev = 0, wkeys = 0, wgath = 0, tokens = 0;
+               gath = 0, prev = 0, wkeys = 0, wgath = 0, tokens = 0,
+               couple_draws = 0, couple_state = 0;
     rad_weight w_mk1 = 0, w_mk2 = 0;
     rad_op     op_mk_all = 0, op_mk_anc = 0, op_mk = 0, op_bias = 0, op_add = 0, op_mm = 0,
-               op_cast = 0, op_prev = 0, op_wfill = 0, op_wag = 0, op_wstep[kBlock + 1]{};
+               op_cast = 0, op_prev = 0, op_wfill = 0, op_wag = 0, op_wstep[kBlock + 1]{},
+               op_wtopk[kBlock]{}, op_wgather[kBlock]{}, op_wmerge[kBlock]{}, op_couple[kBlock]{};
     DraftTopK  topk{};
 
     /* The tap op the trunk issues after layer 40, 41 or 42: the mean of the stream row `h0`
@@ -156,8 +164,32 @@ struct ErnieDspark {
                          RAD_NOWEIGHTS),
                   { h0 }, { taps });
     }
-    static void issue_tap(RadCtx* c, rad_op op, rad_buf h0, rad_buf taps, int tap, int64_t T) {
-        RAD_ISSUE_N(c, op, T, brows(h0, T), bcol(taps, (int64_t)tap * kEmbd, kEmbd, T));
+    /* DSpark attends only over its 128-token sliding window; on single-sequence long prefill
+     * chunks without a mid-step checkpoint cut, rows before the final (kWindow + kRawBlock)
+     * suffix are immediately evicted from the window and never read. Stateless on `batch` so
+     * PassTape replay stays invariant. */
+    static constexpr int64_t kContextKeep = kWindow + ErnieHca::kRawBlock;
+    static void context_span(const RadBatch* batch, int64_t* r0_out, int64_t* rn_out) {
+        const int64_t T = batch ? batch->n_tok : 0;
+        if (batch && batch->n_seq == 1 && T > kContextKeep &&
+            batch->ckpt_cut <= 0 && batch->n_checkpoints <= 0) {
+            *r0_out = T - kContextKeep;
+            *rn_out = kContextKeep;
+        } else {
+            *r0_out = 0;
+            *rn_out = T;
+        }
+    }
+
+    static void issue_tap(RadCtx* c, rad_op op, rad_buf h0, rad_buf taps, int tap, int64_t T,
+                          int64_t r0 = 0, int64_t rn = 0) {
+        if (rn <= 0) rn = T - r0;
+        if (r0 == 0 && rn == T) {
+            RAD_ISSUE_N(c, op, T, brows(h0, T), bcol(taps, (int64_t)tap * kEmbd, kEmbd, T));
+            return;
+        }
+        RAD_ISSUE_N(c, op, rn, brow_slice(h0, r0, rn, kStreams * kEmbd),
+                    bcol_at(taps, r0, kTaps * kEmbd, (int64_t)tap * kEmbd, kEmbd, rn));
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, const Trunk& trunk);
@@ -239,8 +271,18 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     hc.theta = 8000000.0;
     hc.yarn = false;
     ErnieHca::Wire hw = t.hw;
-    hw.in = t.act;
-    hw.out = t.y;
+    if (t.per_stage_pack && !g.attn_zero) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof pfx, "dspark.%d.hca", i);
+        hw = ErnieHca::Wire{};
+        hw.in = t.act;
+        hw.out = t.y;
+        hw.part = t.hw.part;
+        RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, hc, &hw, pfx, /*skip_dead_x=*/true));
+    } else {
+        hw.in = t.act;
+        hw.out = t.y;
+    }
     RAD_ARCH_TRY(s.hca.declare(b, nm, g, l, hc, hw, nm.ckpt("%s.self_attn", pre), &kv));
     RAD_ARCH_TRY(s.attn_hc.declare_post(b));
     RAD_ARCH_TRY(connection(b, nm, s.ffn_hc, pre, "mlp", l,
@@ -250,9 +292,25 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
                             &s.ffn_nq));
     RAD_ARCH_TRY(s.ffn_hc.declare_pre_nq(b, s.ffn_gain, t.act));
     ErnieMoe::Wire mw = t.mw;
-    mw.in = t.act;
-    mw.out = t.y;
-    RAD_ARCH_TRY(s.moe.declare(b, nm, g, l, t.moe_cfg, mw,
+    Geom mg_moe = g;
+    ErnieMoe::Config mcfg_moe = t.moe_cfg;
+    if (t.per_stage_pack && !g.attn_zero) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof pfx, "dspark.%d.moe", i);
+        if (!cfg.calib_history) {
+            mg_moe.max_tok = qrows;
+            mcfg_moe.rows = std::min<int64_t>(t.moe_cfg.rows, qrows);
+        }
+        mw = ErnieMoe::Wire{};
+        mw.in = t.act;
+        mw.out = t.y;
+        RAD_ARCH_TRY(ErnieMoe::declare_wire(b, nm, mg_moe, mcfg_moe, &mw, pfx,
+                                            t.mw.moe.ecnt, /*skip_dead_x=*/true));
+    } else {
+        mw.in = t.act;
+        mw.out = t.y;
+    }
+    RAD_ARCH_TRY(s.moe.declare(b, nm, mg_moe, l, mcfg_moe, mw,
                                nm.ckpt("%s.block_sparse_moe", pre)));
     return s.ffn_hc.declare_post(b);
 }
@@ -276,7 +334,13 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         return RAD_E_UNSUPPORTED;
     }
     qrows = cfg.calib_history ? g.max_tok : smax * kBlock;
-    walk_r = g.world > 1 ? 2 : 1;   /* a gathered pair row is whole 16-byte words (OPS.md) */
+    const bool coupled = !c.calib_history && c.coupled;
+    if (coupled && !rad_op_declared(b, "mtp_couple_propose")) {
+        fprintf(stderr, "radiance: ernie55: --draft-coupling on requires spechub "
+                        "(mtp_couple_propose) in --kernels\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    walk_r = coupled ? kCoupleR : (g.world > 1 ? 2 : 1);   /* paired rows stay 16-byte aligned */
     const int64_t T = g.max_tok, Vs = g.n_vocab, S = smax;
     const auto mg = grp_model();
     const bool rep_kv = !(g.attn_world > 0 && g.attn_world < g.world);
@@ -285,9 +349,14 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
      * One RAD_KV_WINDOW group for the three stages, the trunk HCA window's layout (a 512-wide
      * latent as K | V halves of 256, block 16). */
     {
+        const bool dsa_only_i8 = [] {
+            const char* e = std::getenv("RADIANCE_ERNIE_DSA_ONLY_I8");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool i8_kv = !dsa_only_i8 && g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
         RadKVGroupDecl d{};
         d.kind = RAD_KV_WINDOW;
-        d.dtype = RAD_BF16;
+        d.dtype = i8_kv ? RAD_I8 : RAD_BF16;
         d.n_head_kv = 1;
         d.head_dim = ErnieHca::kHeadDim / 2;
         d.window = kWindow;
@@ -301,7 +370,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                          RAD_INT("head_dim", ErnieHca::kHeadDim / 2),
                                          RAD_INT("n_head_kv", 1),
                                          RAD_INT("block_size", ErnieHca::kRawBlock),
-                                         RAD_STR("kv_dtype", "bf16")),
+                                         RAD_STR("kv_dtype", i8_kv ? "i8" : "bf16")),
                               RAD_NOWEIGHTS),
                     {}, {}))
                 return RAD_E_INVAL;
@@ -354,16 +423,26 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         RAD_ARCH_TRY(feat.declare_trunk(b, nm, g, "dspark.feat", kTaps * kEmbd));
         if (!feat.cq() || !feat.cs()) return RAD_E_INVAL;
     }
-    const bool use_walk = !c.calib_history && rad_op_declared(b, "dspark_walk_step") != 0 &&
+    const bool use_walk_topk = coupled && rad_op_declared(b, "dspark_walk_topk") != 0 &&
+                               kRank % 32 == 0 && kRank <= 512;
+    const bool use_walk = !c.calib_history && !coupled &&
+                          rad_op_declared(b, "dspark_walk_step") != 0 &&
                           kRank % 32 == 0 && kRank <= 512;
     if (!c.calib_history) {
         dh     = decl_b(b, nm.f("dspark.hidden"), RAD_BF16, { qrows, kEmbd });
         hs     = decl_b(b, nm.f("dspark.head_in"), RAD_BF16, { qrows, kEmbd });
         dlog   = decl_b(b, nm.f("dspark.logits"), RAD_F32,
-                        use_walk ? std::initializer_list<int64_t>{ qrows, Vs }
-                                 : std::initializer_list<int64_t>{ S, kBlock * Vs });
+                        (use_walk || use_walk_topk) ? std::initializer_list<int64_t>{ qrows, Vs }
+                                                    : std::initializer_list<int64_t>{ S, kBlock * Vs });
         tokens = decl_b(b, nm.f("dspark.tokens"), RAD_I32, { S, kBlock });
         if (!dh || !hs || !dlog || !tokens) return RAD_E_INVAL;
+        if (coupled) {
+            couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                  { S, (int64_t)RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+            couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                  { kBlock, S, (int64_t)RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
+            if (!couple_draws || !couple_state) return RAD_E_INVAL;
+        }
         if (use_walk) {
             wkeys = decl_b(b, nm.f("dspark.walk_keys"), RAD_F32, { kBlock * S, 4 });
             if (!wkeys) return RAD_E_INVAL;
@@ -371,24 +450,48 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                 wgath = decl_b(b, nm.f("dspark.walk_gath"), RAD_F32, { kBlock * S, 4 * g.world });
                 if (!wgath) return RAD_E_INVAL;
             }
+        } else if (use_walk_topk) {
+            tidx = decl_b(b, nm.f("dspark.top_idx"), RAD_I32, { S, walk_r });
+            tval = decl_b(b, nm.f("dspark.top_val"), RAD_F32, { S, walk_r });
+            prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S });
+            if (!tidx || !tval || !prev) return RAD_E_INVAL;
+            if (g.world > 1) {
+                pairs = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r, 2 });
+                gath  = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32,
+                               { S, g.world * walk_r, 2 });
+                if (!pairs || !gath) return RAD_E_INVAL;
+            }
         } else {
             memb   = decl_b(b, nm.f("dspark.markov_rows"), RAD_BF16, { qrows, kRank });
             e      = decl_b(b, nm.f("dspark.markov_prev"), RAD_BF16, { S, kRank });
             bias   = decl_b(b, nm.f("dspark.markov_bias"), RAD_F32, { S, Vs });
             lg     = decl_b(b, nm.f("dspark.score"), RAD_F32, { S, Vs });
-            lgb    = decl_b(b, nm.f("dspark.score_bf16"), RAD_BF16, { S, Vs });
+            if (!coupled)
+                lgb = decl_b(b, nm.f("dspark.score_bf16"), RAD_BF16, { S, Vs });
             tidx   = decl_b(b, nm.f("dspark.top_idx"), RAD_I32, { S, walk_r });
             tval   = decl_b(b, nm.f("dspark.top_val"), RAD_F32, { S, walk_r });
-            pairs  = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r * 2 });
-            if (g.world > 1) {
-                gath = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32, { S, g.world * walk_r * 2 });
-                prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S, 1 });
-                if (!gath || !prev) return RAD_E_INVAL;
+            if (coupled) {
+                prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S });
+                if (g.world > 1) {
+                    pairs = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r, 2 });
+                    gath  = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32,
+                                   { S, g.world * walk_r, 2 });
+                    if (!pairs || !gath) return RAD_E_INVAL;
+                }
+                if (!prev) return RAD_E_INVAL;
             } else {
-                prev = tidx;   /* R = 1: row_topk's id is the winner */
+                pairs = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r * 2 });
+                if (g.world > 1) {
+                    gath = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32,
+                                  { S, g.world * walk_r * 2 });
+                    prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S, 1 });
+                    if (!gath || !prev) return RAD_E_INVAL;
+                } else {
+                    prev = tidx;   /* R = 1: row_topk's id is the winner */
+                }
+                if (!lgb || !pairs) return RAD_E_INVAL;
             }
-            if (!memb || !e || !bias || !lg || !lgb || !tidx || !tval || !pairs)
-                return RAD_E_INVAL;
+            if (!memb || !e || !bias || !lg || !tidx || !tval) return RAD_E_INVAL;
         }
     }
 
@@ -440,22 +543,28 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
              { t.x }, { t.h0 });
     if (!op_embed || (g.world > 1 && !op_embed_ar) || !op_expand) return RAD_E_INVAL;
     if (ErnieHca::split_of(g).out) {
-        op_attn_ar = GlmTp::reduce(b, g, t.y, true);
+        op_attn_ar = GlmTp::reduce(b, g, t.y, g.wire_exact);
         if (!op_attn_ar) return RAD_E_INVAL;
-        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
-            const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
+        const bool ar2_post_on = []() {
+            const char* s = std::getenv("RADIANCE_ERNIE_AR2_MHC_POST");
+            return !(s && *s && std::atoi(s) == 0);
+        }();
+        if (((g.world == 2 && ar2_post_on) || g.world == 3 || g.world == 4) &&
+            rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t ar_cap = (g.world == 4 || g.world == 2) ? 64 : 32;
+            const int64_t fuse_max = g.max_tok < ar_cap ? g.max_tok : ar_cap;
+            const int ar_wire = (g.world == 4 && !g.wire_exact && g.wire_min_bytes == 0) ? 6 : 0;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
-                return rw(b,
-                          RAD_OP(b, "ar_mhc_post",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
-                                            RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
-                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
-                                 RAD_NOWEIGHTS),
-                          { t.y, h, t.post, t.comb }, { t.y, out });
+                rad_op op = RAD_OP_OPT(b, "ar_mhc_post",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
+                                                  RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
+                                                  RAD_STR("dtype", g.dtype), RAD_INT("wire", ar_wire)),
+                                       RAD_NOWEIGHTS);
+                return op ? rw(b, op, { t.y, h, t.post, t.comb }, { t.y, out }) : 0;
             };
             op_attn_ar_post = decl_ar_post(t.h0, t.h1);
             op_ffn_ar_post = decl_ar_post(t.h1, t.h0);
-            if (!op_attn_ar_post || !op_ffn_ar_post) return RAD_E_INVAL;
+            if (!op_attn_ar_post || !op_ffn_ar_post) op_attn_ar_post = op_ffn_ar_post = 0;
         }
         if (g.attn_zero) {
             op_zero_y = rw(b, RAD_OP(b, "fill",
@@ -467,6 +576,10 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         }
     }
     for (int i = 0; i < kStages; ++i) RAD_ARCH_TRY(declare_stage(b, nm, i));
+    const char* xp_env = std::getenv("RADIANCE_ERNIE_XP");
+    const bool xp_on = xp_env && std::atoi(xp_env) > 0;
+    if (!c.calib_history && xp_on)
+        for (int i = 0; i + 1 < kStages; ++i) st[i].moe.xp_next = &st[i + 1].moe;
     /* The kv_stores read the window group's block size back once its first op resolved it. */
     if (!g.attn_zero && rad_kv_block_size(b, kv.raw) != ErnieHca::kRawBlock) return RAD_E_INVAL;
     if (c.calib_history) return RAD_OK;
@@ -530,6 +643,12 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                         { wkeys }, { wgath });
             if (!op_wag) return RAD_E_INVAL;
         }
+        const int64_t walk_step_form = []() -> int64_t {
+            const char* s = std::getenv("RADIANCE_DSPARK_WALK_FORM");
+            if (!s || !*s) return 1;
+            const long long v = std::strtoll(s, nullptr, 10);
+            return v == 0 ? 0 : 1;
+        }();
         for (int64_t l = 0; l <= kBlock; ++l) {
             const rad_op wop = RAD_OP(
                 b, "dspark_walk_step",
@@ -537,12 +656,69 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                            RAD_INT("rank", kRank), RAD_INT("n_vocab", g.n_vocab_all),
                            RAD_INT("N", Vs), RAD_INT("vocab_off", g.vocab_off),
                            RAD_INT("world", g.world), RAD_INT("anchor_stride", kBlock),
-                           RAD_STR("dtype", "f32"), RAD_INT("form", 0),
+                           RAD_STR("dtype", "f32"), RAD_INT("form", walk_step_form),
                            RAD_INT("succ_sharded", 1)),
                 RAD_WEIGHTS(w_mk1, w_mk2, t.mm_r, t.mm_t));
             op_wstep[l] = g.world > 1 ? rw(b, wop, { dlog, wgath, wkeys }, { wkeys, tokens })
                                       : rw(b, wop, { dlog, wkeys }, { wkeys, tokens });
             if (!op_wstep[l]) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+    auto decl_couple = [&](int64_t l) -> rad_op {
+        const rad_op cop = RAD_OP(
+            b, "mtp_couple_propose",
+            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n_vocab", g.n_vocab_all),
+                       RAD_INT("round", l + 1), RAD_INT("max_rounds", kBlock),
+                       RAD_F64("q_temp", c.q_temp)),
+            RAD_NOWEIGHTS);
+        return (l + 1 < kBlock)
+            ? rw(b, cop, { tidx, tval, couple_draws }, { tidx, couple_state, tokens, prev })
+            : rw(b, cop, { tidx, tval, couple_draws }, { tidx, couple_state, tokens });
+    };
+    if (use_walk_topk) {
+        const int64_t walk_topk_form = []() -> int64_t {
+            const char* s = std::getenv("RADIANCE_DSPARK_WALK_FORM");
+            if (!s || !*s) return 2;
+            const long long v = std::strtoll(s, nullptr, 10);
+            return (v >= 0 && v <= 2) ? (int64_t)v : 2;
+        }();
+        for (int64_t l = 0; l < kBlock; ++l) {
+            const rad_op wop = RAD_OP(
+                b, "dspark_walk_topk",
+                RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("step", l), RAD_INT("steps", kBlock),
+                           RAD_INT("top_k", walk_r), RAD_INT("rank", kRank),
+                           RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("N", Vs),
+                           RAD_INT("vocab_off", g.vocab_off), RAD_INT("anchor_stride", kBlock),
+                           RAD_STR("dtype", "f32"), RAD_INT("form", walk_topk_form),
+                           RAD_INT("succ_sharded", 1)),
+                RAD_WEIGHTS(w_mk1, w_mk2, t.mm_r, t.mm_t));
+            op_wtopk[l] = (l == 0)
+                ? (g.world > 1 ? rw(b, wop, { dlog }, { tidx, tval, pairs })
+                               : rw(b, wop, { dlog }, { tidx, tval }))
+                : (g.world > 1 ? rw(b, wop, { dlog, prev }, { tidx, tval, pairs })
+                               : rw(b, wop, { dlog, prev }, { tidx, tval }));
+            if (!op_wtopk[l]) return RAD_E_INVAL;
+            if (g.world > 1) {
+                op_wgather[l] = rw(
+                    b,
+                    RAD_OP(b, "all_gather",
+                           RAD_PARAMS(RAD_INT("world_size", g.world),
+                                      RAD_INT("numel", S * walk_r * 2), RAD_STR("dtype", "f32"),
+                                      RAD_INT("row", walk_r * 2)),
+                           RAD_NOWEIGHTS),
+                    { pairs }, { gath });
+                op_wmerge[l] = rw(
+                    b,
+                    RAD_OP(b, "row_topk_merge",
+                           RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("R", walk_r),
+                                      RAD_INT("world_size", g.world), RAD_STR("dtype", "f32")),
+                           RAD_NOWEIGHTS),
+                    { gath }, { tidx, tval });
+                if (!op_wgather[l] || !op_wmerge[l]) return RAD_E_INVAL;
+            }
+            op_couple[l] = decl_couple(l);
+            if (!op_couple[l]) return RAD_E_INVAL;
         }
         return RAD_OK;
     }
@@ -584,6 +760,19 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                       RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", Vs), RAD_STR("dtype", "f32")),
                       RAD_WEIGHTS(t.mm_r, t.mm_t)),
                { lg }, { lg });
+    if (coupled) {
+        RAD_ARCH_TRY(topk.declare_merge(b, g, S, Vs, walk_r, "f32", "f32", g.world > 1,
+                                        lg, tidx, tval, pairs, gath));
+        for (int64_t l = 0; l < kBlock; ++l) {
+            op_couple[l] = decl_couple(l);
+            if (!op_couple[l]) return RAD_E_INVAL;
+        }
+        if (!op_mk_all || !op_mk_anc || !op_mk || !op_bias || !op_add || !op_mm) return RAD_E_INVAL;
+        const rad_buf live[] = { dlog, memb, e, bias, lg, tidx, tval, prev,
+                                 g.world > 1 ? pairs : dlog, g.world > 1 ? gath : dlog };
+        return rad_op_reads(b, op_couple[kBlock - 1], live,
+                            (int)(sizeof live / sizeof live[0]));
+    }
     op_cast = rw(b,
                  RAD_OP(b, "cast",
                         RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", Vs), RAD_STR("from", "f32"),
@@ -619,11 +808,13 @@ inline void ErnieDspark::context(RadCtx* c, const RadBatch* batch) const {
     if (g.attn_zero) return;
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
-    feat_q.step(c, T);
-    feat_proj.step(c, feat, t.x, T);
-    RAD_ISSUE_N(c, op_fnorm, T, brows(t.x, T), RAD_W(w_fnorm), brows(t.act.x, T));
-    act_q.step(c, T);
-    for (int i = 0; i < kStages; ++i) st[i].hca.store_kv(c, batch);
+    int64_t r0 = 0, rn = T;
+    context_span(batch, &r0, &rn);
+    feat_q.step_n(c, T, r0, rn);
+    feat_proj.step(c, feat, t.x, T, r0, rn, 0);
+    RAD_ISSUE_N(c, op_fnorm, rn, brows(t.x, rn), RAD_W(w_fnorm), brows(t.act.x, rn));
+    act_q.step(c, rn);
+    for (int i = 0; i < kStages; ++i) st[i].hca.store_kv(c, batch, r0, rn, 0);
 }
 
 inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T) const {
@@ -651,7 +842,8 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             }
             s.hca.step(c, batch);
         }
-        if (op_attn_ar_post && T <= 32) {
+        const int64_t ar_post_max = (g.world == 4 || g.world == 2) ? 64 : 32;
+        if (op_attn_ar_post && T <= ar_post_max) {
             RAD_ISSUE_N(c, op_attn_ar_post, T, brows(t.y, T), brows(t.h0, T), brows(t.post, T),
                         brows(t.comb, T), brows(t.h1, T));
         } else {
@@ -664,7 +856,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             s.ffn_hc.read(c, T);
             s.ffn_nq.step(c, T, s.ffn_gain, t.x, t.act);
         }
-        const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= 32;
+        const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= ar_post_max;
         s.moe.step(c, batch, ffn_take_ar);
         if (ffn_take_ar)
             RAD_ISSUE_N(c, op_ffn_ar_post, T, brows(t.y, T), brows(t.h1, T), brows(t.post, T),
@@ -701,7 +893,8 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
     /* [S, 7 * Vs] read as the head's [S * 7, Vs] rows. An IQ8R head quantises, projects to
      * bf16, then widens into that view; a bf16 head writes the view directly. */
     const RadOperand logit_out =
-        op_wstep[0] ? brows(dlog, R) : RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs);
+        (op_wstep[0] || op_wtopk[0]) ? brows(dlog, R)
+                                    : RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs);
     if (t.head_q) {
         RAD_ISSUE_N(c, op_head_q, R, brow_slice(hs, 0, R, kEmbd),
                     brow_slice(head_act.q8, 0, R, kEmbd),
@@ -738,6 +931,25 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
         return;
     }
 
+    if (op_wtopk[0]) {
+        const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
+        for (int64_t l = 0; l < kBlock; ++l) {
+            RAD_ISSUE_N(c, op_wtopk[l], S, brows(dlog, R), anchor,
+                        l == 0 ? RAD_NONE : brows(prev, S), RAD_W(w_mk1), RAD_W(w_mk2),
+                        RAD_W(t.mm_r), RAD_W(t.mm_t), brows(tidx, S), brows(tval, S),
+                        g.world > 1 ? brows(pairs, S) : RAD_NONE);
+            if (op_wgather[l]) {
+                RAD_ISSUE(c, op_wgather[l], brows(pairs, S), brows(gath, S));
+                RAD_ISSUE_N(c, op_wmerge[l], S, brows(gath, S), brows(tidx, S), brows(tval, S));
+            }
+            RAD_ISSUE_N(c, op_couple[l], S, brows(tidx, S), brows(tval, S),
+                        praw(batch->seq_ids, RAD_I32, S), brows(couple_draws, S),
+                        RAD_B(couple_state), bcol(tokens, l, 1, S),
+                        (l + 1 < kBlock) ? brows(prev, S) : RAD_NONE);
+        }
+        return;
+    }
+
     for (int64_t i = 0; i < kBlock; ++i) {
         if (i == 0) {
             /* The anchors are each sequence's first row (cu_seqlens). */
@@ -751,12 +963,24 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_bias, S, brows(e, S), RAD_W(w_mk2), brows(bias, S));
         RAD_ISSUE_N(c, op_add, S, bcol(dlog, i * Vs, Vs, S), brows(bias, S), brows(lg, S));
         RAD_ISSUE_N(c, op_mm, S, brows(lg, S), RAD_W(t.mm_r), RAD_W(t.mm_t), brows(lg, S));
-        RAD_ISSUE_N(c, op_cast, S, brows(lg, S), brows(lgb, S));
-        topk.step_topk(c, S, lgb, tidx, tval, pairs);
-        if (topk.op_gather) RAD_ISSUE(c, topk.op_gather, brows(pairs, S), brows(gath, S));
-        const RadOperand src = topk.op_gather ? brows(gath, S) : brows(pairs, S);
-        RAD_ISSUE_N(c, topk.op_merge, S, src, bcol(tokens, i, 1, S), RAD_NONE);
-        if (op_prev && i + 1 < kBlock) RAD_ISSUE_N(c, op_prev, S, src, brows(prev, S), RAD_NONE);
+        if (op_cast) {
+            RAD_ISSUE_N(c, op_cast, S, brows(lg, S), brows(lgb, S));
+            topk.step_topk(c, S, lgb, tidx, tval, pairs);
+        } else {
+            topk.step_topk(c, S, lg, tidx, tval, pairs);
+        }
+        if (op_couple[i]) {
+            topk.step_merge(c, S, pairs, gath, tidx, tval);
+            RAD_ISSUE_N(c, op_couple[i], S, brows(tidx, S), brows(tval, S),
+                        praw(batch->seq_ids, RAD_I32, S), brows(couple_draws, S),
+                        RAD_B(couple_state), bcol(tokens, i, 1, S),
+                        (i + 1 < kBlock) ? brows(prev, S) : RAD_NONE);
+        } else {
+            if (topk.op_gather) RAD_ISSUE(c, topk.op_gather, brows(pairs, S), brows(gath, S));
+            const RadOperand src = topk.op_gather ? brows(gath, S) : brows(pairs, S);
+            RAD_ISSUE_N(c, topk.op_merge, S, src, bcol(tokens, i, 1, S), RAD_NONE);
+            if (op_prev && i + 1 < kBlock) RAD_ISSUE_N(c, op_prev, S, src, brows(prev, S), RAD_NONE);
+        }
     }
 }
 

@@ -164,8 +164,8 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     push1(0);
     r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub, tl ? tl + 1 : nullptr);
     for (int j = 0; j < pieces; ++j) {
-      if (j + 1 < pieces) push1(j + 1);
       reduce2(j);
+      if (j + 1 < pieces) push1(j + 1);
       if (j > 0) assemble(j - 1);
       r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub,
                            tl ? tl + 3 + 2 * j : nullptr);
@@ -295,46 +295,34 @@ __device__ __forceinline__ int4 r4d_arc_get(const R4dArcRegion& src, int k0, boo
   return r4d_arc_dec(w, base);
 }
 
-// The coded two-shot, bf16 only; the launcher checks that each shard is a whole number of waves'
-// 32 chunks and that a slot holds two regions.
-template <int WS, bool CHAIN>
+// The coded two-shot, bf16 only; supports asymmetric shard weights (every shard a whole multiple
+// of 32 int4 chunks = 256 bf16 values) and full-duplex reduce2-first pipelined pieces.
+template <int WS, bool PIECED, bool CHAIN>
 __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
-    int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n16,
+    int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R4DArShardOff<WS> sh,
     int slot_stride16, int rank, int drain, int acq, int pub,
-    long long* gate, unsigned int* gate_ctr) {
+    long long* gate, unsigned int* gate_ctr, int pieces_arg) {
   if (CHAIN) r4d_chain_wait_vec();
   constexpr int NPEERS = WS - 1;
+  const int pieces = PIECED ? pieces_arg : 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
-  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
-  const unsigned int s = s_seq;
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, (unsigned int)pieces);
+  const unsigned int v0 = 2u * s_seq - 1u;
   const int parity = (int)s_slot;
-  const int SL = n16 / WS;                       /* every shard: a multiple of 32 chunks */
+  const int SL = sh.sh_max;                      /* every shard: a multiple of 32 chunks */
   int w = (SL + nb - 1) / nb;
   w = (w + 31) & ~31;
   const int w0 = b * w;
   int w1 = w0 + w; if (w1 > SL) w1 = SL;
+  int pw = PIECED ? ((w + pieces - 1) / pieces) : w;
+  pw = (pw + 31) & ~31;
   const size_t RB = r4d_arc_region_bytes(SL);
   const int lane = tid & 31;
 
-  // phase 1: my contribution to each peer-owned shard, coded, into the owner's region A for me
-  for (int p = 0; p < NPEERS; ++p) {
-    const int owner = peers.rank[p];
-    const int4* src = in4 + (size_t)owner * SL;
-    R4dArcRegion dst[1] = {r4d_arc_region(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16, SL)};
-    for (int k = w0 + tid; k - lane < w1; k += nt) {
-      const bool valid = k < w1;
-      const int4 v = valid ? src[k] : make_int4(0, 0, 0, 0);
-      r4d_arc_put<1>(dst, k - lane, r4d_arc_enc(v, valid), v, valid);
-    }
-  }
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
-
-  // reduce my shard (fp32, ascending rank, my own contribution raw from the input), code it once,
-  // and push it to every peer's region B
   R4dArcRegion srcA[WS], dstB[NPEERS];
 #pragma unroll
   for (int r = 0; r < WS; ++r)
@@ -342,42 +330,87 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
     dstB[p] = r4d_arc_region((const char*)(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16) + RB, SL);
-  const int4* own = in4 + (size_t)rank * SL;
-  int4* my_out = out4 + (size_t)rank * SL;
-  for (int k = w0 + tid; k - lane < w1; k += nt) {
-    const bool valid = k < w1;
-    const int k0 = k - lane;
-    float acc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-#pragma unroll
-    for (int r = 0; r < WS; ++r) {
-      const int4 v = (r == rank) ? (valid ? own[k] : make_int4(0, 0, 0, 0)) : r4d_arc_get(srcA[r], k0, valid);
-      const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&v);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) acc[j] += (float)pv[j];
+  const int my_len = sh.off[rank + 1] - sh.off[rank];
+  const int4* own = in4 + (size_t)sh.off[rank];
+  int4* my_out = out4 + (size_t)sh.off[rank];
+
+  // phase 1: my contribution to each peer-owned shard, coded, in ring peer order
+  auto push1 = [&](int j) {
+    const int p0 = PIECED ? (w0 + j * pw) : w0;
+    const int p1 = PIECED ? (p0 + pw < w1 ? p0 + pw : w1) : w1;
+    for (int i = 0; i < NPEERS; ++i) {
+      const int p = (i + rank) % NPEERS;
+      const int owner = peers.rank[p];
+      const int olen = sh.off[owner + 1] - sh.off[owner];
+      const int lim = p1 < olen ? p1 : olen;
+      if (p0 >= lim) continue;
+      const int4* src = in4 + (size_t)sh.off[owner];
+      R4dArcRegion dst[1] = {r4d_arc_region(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16, SL)};
+      for (int k = p0 + tid; k - lane < lim; k += nt) {
+        const bool valid = k < lim;
+        const int4 v = valid ? src[k] : make_int4(0, 0, 0, 0);
+        r4d_arc_put<1>(dst, k - lane, r4d_arc_enc(v, valid), v, valid);
+      }
     }
-    int4 o;
-    __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+  };
+
+  // reduce my shard (fp32, ascending rank, own contribution raw from input), code once, push B
+  auto reduce2 = [&](int j) {
+    const int p0 = PIECED ? (w0 + j * pw) : w0;
+    const int p1 = PIECED ? (p0 + pw < w1 ? p0 + pw : w1) : w1;
+    const int lim = p1 < my_len ? p1 : my_len;
+    if (p0 >= lim) return;
+    for (int k = p0 + tid; k - lane < lim; k += nt) {
+      const bool valid = k < lim;
+      const int k0 = k - lane;
+      float acc[8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) po[j] = (__hip_bfloat16)acc[j];
-    if (valid) my_out[k] = o;
-    r4d_arc_put<NPEERS>(dstB, k0, r4d_arc_enc(o, valid), o, valid);
-  }
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
-  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      for (int idx = 0; idx < 8; ++idx) acc[idx] = 0.0f;
+#pragma unroll
+      for (int r = 0; r < WS; ++r) {
+        const int4 v = (r == rank) ? (valid ? own[k] : make_int4(0, 0, 0, 0)) : r4d_arc_get(srcA[r], k0, valid);
+        const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&v);
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) acc[idx] += (float)pv[idx];
+      }
+      int4 o;
+      __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+      for (int idx = 0; idx < 8; ++idx) po[idx] = (__hip_bfloat16)acc[idx];
+      if (valid) my_out[k] = o;
+      r4d_arc_put<NPEERS>(dstB, k0, r4d_arc_enc(o, valid), o, valid);
+    }
+  };
 
   // assemble: every peer-owned shard from my region B
-  for (int p = 0; p < NPEERS; ++p) {
-    const int owner = peers.rank[p];
-    const R4dArcRegion src = r4d_arc_region((const char*)(my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16) + RB, SL);
-    int4* dst = out4 + (size_t)owner * SL;
-    for (int k = w0 + tid; k - lane < w1; k += nt) {
-      const bool valid = k < w1;
-      const int4 v = r4d_arc_get(src, k - lane, valid);
-      if (valid) dst[k] = v;
+  auto assemble = [&](int j) {
+    const int p0 = PIECED ? (w0 + j * pw) : w0;
+    const int p1 = PIECED ? (p0 + pw < w1 ? p0 + pw : w1) : w1;
+    for (int p = 0; p < NPEERS; ++p) {
+      const int owner = peers.rank[p];
+      const int olen = sh.off[owner + 1] - sh.off[owner];
+      const int lim = p1 < olen ? p1 : olen;
+      if (p0 >= lim) continue;
+      const R4dArcRegion src = r4d_arc_region((const char*)(my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16) + RB, SL);
+      int4* dst = out4 + (size_t)sh.off[owner];
+      for (int k = p0 + tid; k - lane < lim; k += nt) {
+        const bool valid = k < lim;
+        const int4 v = r4d_arc_get(src, k - lane, valid);
+        if (valid) dst[k] = v;
+      }
     }
+  };
+
+  push1(0);
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub);
+  for (int j = 0; j < pieces; ++j) {
+    reduce2(j);
+    if (j + 1 < pieces) push1(j + 1);
+    if (j > 0) assemble(j - 1);
+    r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
   }
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+  assemble(pieces - 1);
   if (CHAIN) r4d_chain_done();
 }
 
@@ -402,17 +435,18 @@ __global__ void r4dchain_ar_twoshot_wide_exact(R4D_ARTS_PARAMS) {
 // it takes the message length, not the plain form's shard table and pieces.
 #define R4D_ARTC_PARAMS const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,       \
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,                      \
-    int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16,   \
-    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr
-#define R4D_ARTC_ARGS in4, peers, my_base, my_flags, out4, seq_ctrs, n16, slot_stride16, rank,   \
-    drain, acq, pub, gate, gate_ctr
-template <int WS>
+    int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R4DArShardOff<WS> sh,         \
+    int slot_stride16, int rank, int drain, int acq, int pub, long long* gate,                  \
+    unsigned int* gate_ctr, int pieces_arg
+#define R4D_ARTC_ARGS in4, peers, my_base, my_flags, out4, seq_ctrs, sh, slot_stride16, rank,   \
+    drain, acq, pub, gate, gate_ctr, pieces_arg
+template <int WS, bool PIECED>
 __global__ void r4d_ar_twoshot_coded_kernel(R4D_ARTC_PARAMS) {
-  r4d_ar_twoshot_coded_body<WS, false>(R4D_ARTC_ARGS);
+  r4d_ar_twoshot_coded_body<WS, PIECED, false>(R4D_ARTC_ARGS);
 }
-template <int WS>
+template <int WS, bool PIECED>
 __global__ void r4dchain_ar_twoshot_coded(R4D_ARTC_PARAMS) {
-  r4d_ar_twoshot_coded_body<WS, true>(R4D_ARTC_ARGS);
+  r4d_ar_twoshot_coded_body<WS, PIECED, true>(R4D_ARTC_ARGS);
 }
 #undef R4D_ARTC_ARGS
 #undef R4D_ARTC_PARAMS
@@ -573,39 +607,64 @@ void r4d_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long p
                                   const int* shard_weights) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  /* When shard weights are asymmetric (e.g. a slower x8 PCIe slot given weight 0), pipeline
+   * the message in pieces so the slow rank's TX (phase 1 of j+1) and RX (phase 2 of j) overlap
+   * full-duplex instead of idling half the link each phase. */
+  const long pieces = shard_weights ? r4d_ar8_auto_pieces(n_elem) : 1L;
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
-                       shard_weights, 1L, 0L, 0L, chain != 0);
+                       shard_weights, pieces, 0L, 0L, chain != 0);
 }
 
-/* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks
- * (256 values) a rank, and a slot that holds two coded regions. */
+/* The coded form's conditions: bf16, shards of whole 32-chunk (256-value) waves, and a slot
+ * that holds two coded regions of the longest shard. */
+int r4d_ar_twoshot_coded_ok_w(long n_elem, long dtype, long world, long slot_stride16,
+                              const int* shard_weights) {
+  constexpr int kMaxW = R4D_AR_WIDE_MAX_PEERS + 1;
+  if (dtype != 0 || world <= 0 || world > kMaxW || n_elem < 256 || n_elem % 256 != 0)
+    return 0;
+  if (!shard_weights && n_elem % (world * 256) != 0) return 0;
+  const long ng = n_elem / 256;
+  if (!shard_weights && ng < world) return 0;
+  long g_off[kMaxW + 1];
+  const long g_max = r4d_ar_shard_table(ng, (int)world, shard_weights, g_off);
+  const long SL = g_max * 32;
+  return SL > 0 && 2 * r4d_arc_region_bytes(SL) <= (size_t)slot_stride16 * 16 ? 1 : 0;
+}
+
 int r4d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16) {
-  if (dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
-  const long SL = n_elem / 8 / world;
-  return 2 * r4d_arc_region_bytes(SL) <= (size_t)slot_stride16 * 16 ? 1 : 0;
+  return r4d_ar_twoshot_coded_ok_w(n_elem, dtype, world, slot_stride16, nullptr);
 }
 
-void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
-                                      long peer_flags0, long peer_flags1, long peer_flags2,
-                                      long my_scratch, long my_flags, long seq_ctrs,
-                                      long slot_stride16, long inp, long out, long n_elem,
-                                      long rank, long stream, long nblocks, long nthreads,
-                                      long drain, long acq, long pub, long gate, long gate_ctr,
-                                      long chain) {
+void r4d_ar_twoshot_4rank_exact_coded_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_stride16, long inp, long out, long n_elem,
+                                        long rank, long stream, long nblocks, long nthreads,
+                                        long drain, long acq, long pub, long gate, long gate_ctr,
+                                        long chain, const int* shard_weights, long pieces) {
   constexpr int WS = 4;
-  if (!r4d_ar_twoshot_coded_ok(n_elem, 0, WS, slot_stride16))
+  if (!r4d_ar_twoshot_coded_ok_w(n_elem, 0, WS, slot_stride16, shard_weights))
     throw std::runtime_error("all_reduce (coded): message or slot outside the coded form");
   if (rank < 0 || rank >= WS) throw std::runtime_error("all_reduce (coded): rank out of range");
-  const long n16 = n_elem / 8, SL = n16 / WS;
+  const long ng = n_elem / 256;
+  long g_off[WS + 1];
+  const long g_max = r4d_ar_shard_table(ng, WS, shard_weights, g_off);
+  R4DArShardOff<WS> sh{};
+  for (int s = 0; s <= WS; ++s) sh.off[s] = (int)(g_off[s] * 32);
+  sh.sh_max = (int)(g_max * 32);
   int nb = (int)nblocks;
   if (nb < 1) nb = 4;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
-  if (nb > SL / 32) nb = (int)(SL / 32);
+  if (nb > g_max) nb = (int)g_max;
   int nt = (int)nthreads;
   if (nt < 256) nt = 256;
   if (nt > 1024) nt = 1024;
   nt &= ~31;
+  if (pieces < 1) pieces = 1;
+  if (pieces > R4D_AR_TS_MAX_PIECES) pieces = R4D_AR_TS_MAX_PIECES;
+  const long waves_a_block = (g_max + nb - 1) / nb;
+  const int np = (int)(pieces < waves_a_block ? pieces : waves_a_block);
   R4DArWidePeers<int4, WS - 1> peers{};
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
@@ -616,10 +675,30 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
     peers.rank[i] = (i < (int)rank) ? i : i + 1;
   }
   hipStream_t st = (hipStream_t)stream;
-  (chain ? r4dchain_ar_twoshot_coded<WS> : r4d_ar_twoshot_coded_kernel<WS>)<<<nb, nt, 0, st>>>(
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-      (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
-      (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+  if (np > 1) {
+    (chain ? r4dchain_ar_twoshot_coded<WS, true> : r4d_ar_twoshot_coded_kernel<WS, true>)<<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, sh, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)gate, (unsigned int*)gate_ctr, np);
+  } else {
+    (chain ? r4dchain_ar_twoshot_coded<WS, false> : r4d_ar_twoshot_coded_kernel<WS, false>)<<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, sh, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)gate, (unsigned int*)gate_ctr, 1);
+  }
+}
+
+void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                      long peer_flags0, long peer_flags1, long peer_flags2,
+                                      long my_scratch, long my_flags, long seq_ctrs,
+                                      long slot_stride16, long inp, long out, long n_elem,
+                                      long rank, long stream, long nblocks, long nthreads,
+                                      long drain, long acq, long pub, long gate, long gate_ctr,
+                                      long chain) {
+  r4d_ar_twoshot_4rank_exact_coded_w(peer_scratch0, peer_scratch1, peer_scratch2, peer_flags0,
+                                     peer_flags1, peer_flags2, my_scratch, my_flags, seq_ctrs,
+                                     slot_stride16, inp, out, n_elem, rank, stream, nblocks,
+                                     nthreads, drain, acq, pub, gate, gate_ctr, chain, nullptr, 1L);
 }
 
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

@@ -149,6 +149,16 @@ public:
     int64_t n_drafted() const        { return n_draft_.load(std::memory_order_acquire); }
     int64_t n_draft_accepted() const { return n_draft_acc_.load(std::memory_order_acquire); }
 
+    /* Latched CAST route published by the engine right after prefill (before commit pushes the
+     * first token). `route_idx` is -2 until latched, -1 if abstained, >= 0 for a route index.
+     * `route_name` points into immutable engine metadata or a string literal. */
+    void set_cast_route(int32_t route_idx, const char* route_name) {
+        cast_route_name_.store(route_name, std::memory_order_relaxed);
+        cast_route_.store(route_idx, std::memory_order_release);
+    }
+    int32_t     cast_route() const      { return cast_route_.load(std::memory_order_acquire); }
+    const char* cast_route_name() const { return cast_route_name_.load(std::memory_order_acquire); }
+
     int64_t n_produced() const { return (int64_t)head_.load(std::memory_order_acquire); }
     int32_t n_prompt() const { return n_prompt_.load(std::memory_order_acquire); }
     int32_t n_cached() const { return n_cached_.load(std::memory_order_acquire); }
@@ -207,6 +217,8 @@ private:
     std::mutex              m_;
     std::condition_variable cv_;
     std::atomic<bool>       asleep_{false};   /* the consumer is inside cv_.wait_for */
+    std::atomic<int32_t>    cast_route_{-2};
+    std::atomic<const char*> cast_route_name_{nullptr};
 };
 
 /* The scheduler's call sites, so core/sched needs no casts. A null sink means nobody is
@@ -242,6 +254,9 @@ inline void sink_drafts(void* s, int32_t n, int32_t accepted) {
 }
 inline void sink_embedding(void* s, const float* v, int64_t n) {
     if (s) static_cast<Sink*>(s)->set_embedding(v, n);
+}
+inline void sink_cast_route(void* s, int32_t route_idx, const char* route_name) {
+    if (s) static_cast<Sink*>(s)->set_cast_route(route_idx, route_name);
 }
 
 }  /* namespace server */

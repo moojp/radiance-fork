@@ -1666,6 +1666,12 @@ int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64
                         int64_t n_embd) {
     return c ? static_cast<rad::Ctx*>(c)->xp_predict(next, h, r0, rows, n_embd) : RAD_E_INVAL;
 }
+
+int rad_expert_prefetch_q8(RadCtx* c, const RadPrefetchNext* next, rad_buf h_q8, rad_buf h_s8,
+                           int64_t r0, int64_t rows, int64_t n_embd) {
+    return c ? static_cast<rad::Ctx*>(c)->xp_predict(next, h_q8, r0, rows, n_embd, h_s8)
+             : RAD_E_INVAL;
+}
 int rad_expert_prefetch_mark(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->xp_mark() : RAD_E_INVAL;
 }

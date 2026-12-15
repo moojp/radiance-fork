@@ -79,8 +79,13 @@ inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
 
 }  /* namespace rad */
 
-extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float* logits, uint32_t rows,
-                                    uint32_t n_embd, uint32_t ne, void* stream);
+extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, const float* bias,
+                                    float* logits, uint32_t rows, uint32_t n_embd, uint32_t ne,
+                                    uint32_t dual, void* stream);
+extern "C" int rad_xp_logits_q8_launch(const int8_t* h_q8, const float* h_s8, const int8_t* w,
+                                       const uint16_t* w_s, const float* bias, float* logits,
+                                       uint32_t rows, uint32_t n_embd, uint32_t ne, uint32_t g8,
+                                       uint32_t dual, void* stream);
 extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t ne, uint32_t k,
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,

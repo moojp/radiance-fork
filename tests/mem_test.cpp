@@ -15,6 +15,8 @@
 #include "mem/prefix.h"
 #include "mem/vram_budget.h"
 #include "mem/kvtier.h"
+#include "mem/kvcompact.h"
+#include "runtime/kvmove.h"
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
@@ -8225,7 +8227,14 @@ TEST(vram_budget_kv_zero_dense_offload_gets_1mib_kv_pool) {
         CHECK(has(err, "38.00 GiB"));
 
         Pools p;
-        CHECK_OK(configure_pools(p, c, /*vram_capacity=*/0));
+        int prc = configure_pools(p, c, /*vram_capacity=*/0);
+        if (prc == RAD_E_NOMEM) {
+            /* Low-RAM CI runners (e.g. 16 GiB GitHub VMs) cannot host-malloc a 30.74 GiB fake
+             * weight slab; keep the resolved 1 MiB KV budget intact so KV carving is still tested. */
+            c.vram_weights_mib = 64;
+            prc = configure_pools(p, c, /*vram_capacity=*/0);
+        }
+        CHECK_OK(prc);
         KVManager kv;
         CHECK_OK(kv.plan_groups({ KVGroupInfo{} }, c));
         CHECK_OK(kv.carve(p.kv()));
@@ -9817,6 +9826,561 @@ TEST(a_restore_plan_follows_the_requests_slot_salt) {
     CHECK(b.restore_plan(via(5, 0), 0).empty());
     CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
 }
+
+/* ================================================================== compaction (M-15b) */
+
+/* The move one block makes: the cache's reference goes to the lowest free block below it, and the
+ * source stays reserved, out of the free list and the loan's reach, until the caller has copied
+ * it. Only a block the cache alone holds moves, never past the buffer, never by recalling. */
+TEST(a_cached_block_moves_to_the_lowest_hole_and_its_source_waits_for_the_copy) {
+    Lender e;
+    CHECK_OK(e.build());
+    const int64_t all = e.kv.total_blocks(G_FULL);
+    std::vector<int32_t> got;
+    for (int64_t i = 0; i < all / 2; ++i) {
+        int32_t b = -1;
+        CHECK_OK(e.kv.reserve_block(G_FULL, &b));
+        e.kv.cache_reserved_block(G_FULL, b);
+        got.push_back(b);
+    }
+    REQUIRE(got.size() >= 8);
+    CHECK_EQ(got[0], 0);
+    /* Two holes at the bottom, as an eviction leaves them. */
+    e.kv.release_block(G_FULL, got[0]);
+    e.kv.release_block(G_FULL, got[1]);
+    const int64_t held = e.kv.held_blocks(G_FULL);
+    const int64_t only = e.kv.cache_only_blocks(G_FULL);
+    const int64_t top  = e.kv.held_top_blocks(G_FULL);
+    const int32_t hi   = got.back();
+
+    int32_t dst = -1;
+    CHECK_OK(e.kv.relocate_cached_block(G_FULL, hi, &dst));
+    CHECK_EQ(dst, got[0]);                                /* the lowest hole */
+    CHECK_EQ(e.kv.block_refcount(G_FULL, dst), 1);
+    CHECK_EQ(e.kv.block_refcount(G_FULL, hi), 1);         /* reserved until the copy lands */
+    CHECK_EQ(e.kv.held_blocks(G_FULL), held + 1);
+    CHECK_EQ(e.kv.cache_only_blocks(G_FULL), only);       /* one cache-only block for another */
+    CHECK_EQ(e.kv.held_top_blocks(G_FULL), top);          /* the source still holds the top */
+    CHECK_EQ(e.kv.relocated_blocks(G_FULL), 1);
+    CHECK_EQ(e.kv.spare_split().compacted, 1);
+    /* The source is the cache's no longer: a second move of it is refused. */
+    int32_t again = -1;
+    CHECK_EQ(e.kv.relocate_cached_block(G_FULL, hi, &again), RAD_E_STATE);
+    CHECK_EQ(again, -1);
+
+    /* A block a sequence also holds stays where its table names it. */
+    const int32_t shared = got[got.size() - 2];
+    CHECK_OK(e.kv.retain_block(G_FULL, shared));
+    CHECK_EQ(e.kv.relocate_cached_block(G_FULL, shared, &again), RAD_E_STATE);
+
+    /* The second hole goes to the next block down; then nothing free lies below the rest. */
+    CHECK_OK(e.kv.relocate_cached_block(G_FULL, got[got.size() - 3], &dst));
+    CHECK_EQ(dst, got[1]);
+    const int64_t free_now = e.kv.free_blocks(G_FULL);
+    CHECK_EQ(e.kv.relocate_cached_block(G_FULL, got[4], &again), RAD_E_FULL);
+    CHECK_EQ(e.kv.free_blocks(G_FULL), free_now);         /* it took nothing */
+    CHECK_EQ(e.kv.block_refcount(G_FULL, got[4]), 1);
+
+    /* The copy has landed: the sources go back and the top comes down. */
+    e.kv.release_block(G_FULL, hi);
+    e.kv.release_block(G_FULL, got[got.size() - 3]);
+    CHECK(e.kv.held_top_blocks(G_FULL) <= top);
+    CHECK_EQ(e.kv.held_blocks(G_FULL), held);             /* two holes filled, two freed */
+}
+
+TEST(a_compaction_move_keeps_the_buffer_and_never_recalls_the_loan) {
+    Lender e;
+    CHECK_OK(e.build());
+    /* Lend everything but the buffer, then hold two blocks and free the lower one. */
+    CHECK_OK(e.kv.set_loan(e.kv.spare_tokens()));
+    const int64_t loan = e.kv.loan_tokens();
+    REQUIRE(loan > 0);
+    int32_t a = -1, b = -1;
+    CHECK_OK(e.kv.reserve_block(G_FULL, &a));
+    CHECK_OK(e.kv.reserve_block(G_FULL, &b));
+    e.kv.cache_reserved_block(G_FULL, a);
+    e.kv.cache_reserved_block(G_FULL, b);
+    e.kv.release_block(G_FULL, a);
+    REQUIRE(e.kv.free_blocks(G_FULL) <= e.kv.spare_split().buffer_blocks);
+    int32_t dst = -1;
+    CHECK_EQ(e.kv.relocate_cached_block(G_FULL, b, &dst), RAD_E_FULL);
+    CHECK_EQ(e.kv.loan_tokens(), loan);
+    CHECK_EQ(e.kv.block_refcount(G_FULL, b), 1);
+    CHECK_EQ(e.kv.relocated_blocks(G_FULL), 0);
+}
+
+/* The pool M-15 measured on iks-A, in miniature: a conversation published low, a second above
+ * it, the first evicted. The holes it leaves are under the second, where no loan reaches. A pass
+ * moves the second down into them, keeps every one of its hits, and once the sources go back
+ * the loan reaches what the first held. */
+TEST(the_highest_cache_only_entries_move_down_into_the_holes_and_keep_their_hits) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false, 0));
+    REQUIRE_EQ(f.pc.cached_groups().size(), (size_t)1);
+    const auto older = tok_run(1000, 16 * 100 + 16);
+    publish(f, 1, older, 16 * 100);
+    f.kv.free_sequence(1);
+    const auto newer = tok_run(5000, 16 * 100 + 16);
+    publish(f, 2, newer, 16 * 100);
+    f.kv.free_sequence(2);
+    std::vector<std::vector<int32_t>> before;
+    CHECK_EQ(f.pc.lookup(newer, {}, &before).n_attn_tokens, 16 * 100);
+    REQUIRE_EQ(before[0].size(), (size_t)100);
+    CHECK(*std::min_element(before[0].begin(), before[0].end()) >= 100);
+
+    CHECK_EQ(f.pc.evict_lru(100), 100);                 /* the older one, oldest first */
+    CHECK_EQ(f.pc.resident(), 100);
+    const KVManager::SpareSplit frag = f.kv.spare_split();
+    CHECK(frag.held_top - frag.held >= 100);
+    const int64_t spare0 = f.kv.spare_tokens();
+
+    std::vector<PrefixCache::Move> mv;
+    CHECK_EQ(f.pc.plan_compaction(1 << 20, &mv), 100);
+    REQUIRE_EQ(mv.size(), (size_t)100);
+    std::set<int32_t> dsts;
+    for (const PrefixCache::Move& m : mv) {
+        CHECK_EQ(m.group, (int32_t)G_FULL);
+        CHECK(m.dst < m.src);
+        CHECK(m.dst < 100);
+        dsts.insert(m.dst);
+    }
+    CHECK_EQ(dsts.size(), (size_t)100);
+    /* Ascending sources took ascending holes, so the pass is one run. */
+    for (size_t i = 1; i < mv.size(); ++i)
+        CHECK(mv[i].src > mv[i - 1].src && mv[i].dst > mv[i - 1].dst);
+    CHECK_EQ(f.pc.stats().compacted, 100);
+    CHECK_EQ(f.pc.stats().evictions, 100);              /* the move lost nothing */
+
+    /* Every hit now hands out the new ids. */
+    std::vector<std::vector<int32_t>> after;
+    CHECK_EQ(f.pc.lookup(newer, {}, &after).n_attn_tokens, 16 * 100);
+    CHECK(std::set<int32_t>(after[0].begin(), after[0].end()) == dsts);
+    /* Until the copies land the sources hold the top, so the loan reaches no further. */
+    CHECK_EQ(f.kv.held_top_blocks(G_FULL), frag.held_top);
+    CHECK_EQ(f.kv.spare_tokens(), spare0);
+
+    for (const PrefixCache::Move& m : mv) f.kv.release_block(m.group, m.src);
+    CHECK(f.kv.held_top_blocks(G_FULL) < frag.held_top);
+    CHECK(f.kv.held_top_blocks(G_FULL) - f.kv.held_blocks(G_FULL) <
+          frag.held_top - frag.held);
+    CHECK(f.kv.spare_tokens() > spare0);
+    CHECK_EQ(f.kv.held_blocks(G_FULL), 100);
+    /* Dense now: the next pass finds nothing to move. */
+    std::vector<PrefixCache::Move> none;
+    CHECK_EQ(f.pc.plan_compaction(1 << 20, &none), 0);
+    /* And an adopt of the moved prefix gets the new blocks. */
+    CHECK_OK(f.kv.add_sequence(3));
+    CHECK_OK(f.kv.adopt(3, G_FULL, after[0], 16 * 100));
+    CHECK(f.kv.block_table(3, G_FULL) == after[0]);
+}
+
+/* A pass is bounded, and takes the highest blocks first: what it moves is what lowers the top. */
+TEST(a_compaction_pass_moves_at_most_its_budget_from_the_top) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false, 0));
+    const auto older = tok_run(1000, 16 * 40 + 16);
+    publish(f, 1, older, 16 * 40);
+    f.kv.free_sequence(1);
+    const auto newer = tok_run(5000, 16 * 40 + 16);
+    publish(f, 2, newer, 16 * 40);
+    f.kv.free_sequence(2);
+    std::vector<std::vector<int32_t>> bo;
+    (void)f.pc.lookup(newer, {}, &bo);
+    const int32_t top = *std::max_element(bo[0].begin(), bo[0].end());
+    CHECK_EQ(f.pc.evict_lru(40), 40);
+    std::vector<PrefixCache::Move> mv;
+    CHECK_EQ(f.pc.plan_compaction(8, &mv), 8);
+    int32_t lo_src = INT32_MAX;
+    for (const PrefixCache::Move& m : mv) lo_src = std::min(lo_src, m.src);
+    CHECK_EQ(lo_src, top - 7);                          /* the eight highest */
+}
+
+/* What the pass may not touch: blocks a running sequence reads (its table names them), and a
+ * cache with the host tier on, where an entry above the holes is written back and dropped for
+ * the loan instead, and a write-back in flight reads the ids it was planned with. */
+TEST(a_compaction_moves_nothing_a_sequence_reads_or_a_host_tier_copies) {
+    {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/false, 0));
+        const auto older = tok_run(1000, 16 * 20 + 16);
+        publish(f, 1, older, 16 * 20);
+        f.kv.free_sequence(1);
+        const auto newer = tok_run(5000, 16 * 20 + 16);
+        publish(f, 2, newer, 16 * 20);                  /* sequence 2 still reads it */
+        CHECK_EQ(f.pc.evict_lru(20), 20);
+        std::vector<PrefixCache::Move> mv;
+        CHECK_EQ(f.pc.plan_compaction(1 << 20, &mv), 0);
+        CHECK(mv.empty());
+        f.kv.free_sequence(2);
+        CHECK_EQ(f.pc.plan_compaction(1 << 20, &mv), 20);
+    }
+    {
+        Stragglers x;
+        CHECK_OK(x.build(/*slots=*/4, /*under=*/0));
+        const auto older = tok_run(1000, 16 * 20 + 16);
+        publish(x.f, 1, older, 16 * 20);
+        x.f.kv.free_sequence(1);
+        const auto newer = tok_run(5000, 16 * 20 + 16);
+        publish(x.f, 2, newer, 16 * 20);
+        x.f.kv.free_sequence(2);
+        CHECK_EQ(x.f.pc.evict_lru(20), 20);
+        std::vector<PrefixCache::Move> mv;
+        CHECK_EQ(x.f.pc.plan_compaction(1 << 20, &mv), 0);
+        CHECK_EQ(x.f.kv.relocated_blocks(G_FULL), 0);
+    }
+}
+
+/* A pass whose copies could not be issued: the moved entries are forgotten with their new blocks,
+ * and the sources stay the caller's to release. */
+TEST(a_compaction_that_could_not_copy_forgets_what_it_moved) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false, 0));
+    const auto older = tok_run(1000, 16 * 10 + 16);
+    publish(f, 1, older, 16 * 10);
+    f.kv.free_sequence(1);
+    const auto newer = tok_run(5000, 16 * 10 + 16);
+    publish(f, 2, newer, 16 * 10);
+    f.kv.free_sequence(2);
+    CHECK_EQ(f.pc.evict_lru(10), 10);
+    std::vector<PrefixCache::Move> mv;
+    CHECK_EQ(f.pc.plan_compaction(1 << 20, &mv), 10);
+    CHECK_EQ(f.pc.forget_moved(mv), 10);
+    CHECK_EQ(f.pc.resident(), 0);
+    CHECK_EQ(f.pc.lookup(newer, {}).n_attn_tokens, 0);
+    CHECK_EQ(f.kv.held_blocks(G_FULL), 10);             /* only the reserved sources */
+    for (const PrefixCache::Move& m : mv) f.kv.release_block(m.group, m.src);
+    CHECK_EQ(f.kv.held_blocks(G_FULL), 0);
+    CHECK_EQ(f.kv.pool_bytes_used(G_FULL), 0);
+}
+
+/* The device side: every layer's fragment of a source lands at its destination, nothing else in
+ * the pool changes, and neighbours on both sides go as one copy. */
+TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
+    Lender e;
+    CHECK_OK(e.build());
+    const KVGroupPlan* p = e.kv.plan(G_FULL);
+    REQUIRE(p && p->base && p->n_layers >= 2);
+    const int64_t frag = p->layer_bytes_per_block(), stride = p->layer_stride();
+    const int64_t span = p->n_layers * stride;
+    std::vector<unsigned char> was((size_t)span);
+    for (int64_t l = 0; l < p->n_layers; ++l)
+        for (int64_t b = 0; b < p->pool_blocks(); ++b)
+            std::memset(was.data() + l * stride + b * frag, (int)((b * 7 + l * 13) & 0xff),
+                        (size_t)frag);
+
+    const std::vector<BlockCopy> copies = {
+        { G_FULL, 12, 2 }, { G_FULL, 10, 0 }, { G_FULL, 11, 1 },   /* one run, out of order */
+        { G_FULL, 30, 5 },
+    };
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    REQUIRE_EQ(rad_memcpy_async(p->base, was.data(), span, st), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(st), RAD_OK);
+    CHECK_EQ(issue_block_copies(e.kv, copies, st), 2);
+    CHECK_OK(rad_stream_sync(st));
+    std::vector<unsigned char> got((size_t)span);
+    REQUIRE_EQ(rad_memcpy_async(got.data(), p->base, span, st), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(st), RAD_OK);
+    rad_stream_destroy(st);
+
+    std::map<int64_t, int64_t> moved = { { 0, 10 }, { 1, 11 }, { 2, 12 }, { 5, 30 } };
+    int64_t wrong = 0;
+    for (int64_t l = 0; l < p->n_layers; ++l)
+        for (int64_t b = 0; b < p->pool_blocks(); ++b) {
+            auto it = moved.find(b);
+            const int64_t from = it == moved.end() ? b : it->second;
+            wrong += std::memcmp(got.data() + l * stride + b * frag,
+                                 was.data() + l * stride + from * frag, (size_t)frag) != 0;
+        }
+    CHECK_EQ(wrong, 0);
+    /* An id past the pool is refused before anything is issued for it. */
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    CHECK_EQ(issue_block_copies(e.kv, { { G_FULL, (int32_t)p->pool_blocks(), 0 } }, st),
+             (int64_t)RAD_E_INVAL);
+    rad_stream_destroy(st);
+}
+
+/* ------------------------------------------------------------------ KvCompactor (M-15b) */
+
+/* The device a compaction pass runs on, as the engine's hooks present it: what was issued, how
+ * often everything was drained, and the answer landed() gives, which each test sets. */
+struct FakeCompactDevice {
+    int issued = 0, drains = 0, queries = 0;
+    bool issue_ok = true;
+    bool busy = false;
+    int landed = 0;
+    int64_t ceiling = int64_t(1) << 40;
+    std::vector<BlockCopy> last;
+    KvCompactor::Hooks hooks() {
+        KvCompactor::Hooks h;
+        h.issue = [this](const std::vector<BlockCopy>& c) { ++issued; last = c; return issue_ok; };
+        h.landed = [this]() { ++queries; return landed; };
+        h.drain = [this]() { ++drains; };
+        h.slab_ceiling = [this]() { return ceiling; };
+        h.busy = [this]() { return busy; };
+        return h;
+    }
+};
+
+/* A pool with 100 blocks of holes (200 KiB at this fixture's 2 KiB block) under 100 cached
+ * blocks. `evicted` makes the holes by an eviction (an older conversation, oldest first), else
+ * by a sequence that held the bottom and finished, which evicts nothing. */
+struct CompactCase {
+    Fixture f;
+    FakeCompactDevice dev;
+    KvCompactor c;
+    std::vector<int32_t> newer = tok_run(5000, 16 * 100 + 16);
+    int build(bool evicted, int64_t min_bytes = 64 << 10, int64_t max_blocks = 1 << 20) {
+        int st = f.build(/*with_linear=*/false, 0);
+        if (st < 0) return st;
+        if (evicted) {
+            publish(f, 1, tok_run(1000, 16 * 100 + 16), 16 * 100);
+            f.kv.free_sequence(1);
+        } else {
+            st = f.kv.add_sequence(9);
+            if (st >= 0) st = f.kv.ensure(9, 16 * 100);
+            if (st < 0) return st;
+        }
+        publish(f, 2, newer, 16 * 100);
+        f.kv.free_sequence(2);
+        /* Configured before the eviction, as the engine configures at its first loan tick: the
+         * compactor counts evictions from there. */
+        KvCompactConfig cfg;
+        cfg.min_bytes = min_bytes;
+        cfg.max_blocks = max_blocks;
+        c.configure(cfg, &f.kv, &f.pc, dev.hooks());
+        if (evicted) { if (f.pc.evict_lru(100) != 100) return RAD_E_STATE; }
+        else f.kv.free_sequence(9);
+        return RAD_OK;
+    }
+    int64_t holes() const {
+        const KVManager::SpareSplit s = f.kv.spare_split();
+        return (s.held_top - s.held) * s.block_bytes;
+    }
+    int64_t hit() { return f.pc.lookup(newer, {}).n_attn_tokens; }
+};
+
+TEST(the_compaction_switches_read_as_the_engine_reads_them) {
+    const KvCompactConfig d = kv_compact_config(nullptr, nullptr);
+    CHECK_EQ(d.min_bytes, int64_t(256) << 20);
+    CHECK_EQ(d.max_blocks, (int64_t)1024);
+    CHECK(d.on());
+    const KvCompactConfig e = kv_compact_config("", "");
+    CHECK_EQ(e.min_bytes, d.min_bytes);
+    CHECK_EQ(e.max_blocks, d.max_blocks);
+    const KvCompactConfig s = kv_compact_config("64", "16");
+    CHECK_EQ(s.min_bytes, int64_t(64) << 20);
+    CHECK_EQ(s.max_blocks, (int64_t)16);
+    CHECK(!kv_compact_config("0", nullptr).on());
+    CHECK(!kv_compact_config(nullptr, "0").on());
+    /* Not a number, negative, or trailing junk: off, never a threshold nobody asked for. */
+    CHECK(!kv_compact_config("lots", nullptr).on());
+    CHECK(!kv_compact_config("-5", nullptr).on());
+    CHECK(!kv_compact_config("64MiB", nullptr).on());
+    CHECK(!kv_compact_config(nullptr, "1e3").on());
+}
+
+TEST(a_compactor_that_is_switched_off_touches_nothing) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/0));
+    CHECK(!x.c.on());
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(x.dev.issued, 0);
+    /* A missing hook is no device: off as well. */
+    CompactCase y;
+    CHECK_OK(y.build(/*evicted=*/true));
+    KvCompactor::Hooks h = y.dev.hooks();
+    h.drain = nullptr;
+    y.c.configure(KvCompactConfig{ 64 << 10, 1024 }, &y.f.kv, &y.f.pc, h);
+    CHECK(y.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(y.dev.issued, 0);
+    KvCompactor::Hooks nb = y.dev.hooks();
+    nb.busy = nullptr;                         /* no way to see admission: off, never blind */
+    y.c.configure(KvCompactConfig{ 64 << 10, 1024 }, &y.f.kv, &y.f.pc, nb);
+    CHECK(!y.c.on());
+    CHECK_EQ(y.dev.issued, 0);
+}
+
+/* Holes alone are not pressure: a pool whose holes came from a sequence that finished, with
+ * nothing evicted, is never walked. The first eviction latches it. */
+TEST(a_compactor_waits_for_an_eviction_before_it_moves_anything) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/false));
+    REQUIRE(x.holes() >= (int64_t)(64 << 10));
+    CHECK_EQ(x.f.pc.stats().evictions, 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* One pass from issue to release: the sources stay held while any rank's copy is pending, so the
+ * held top does not move; once every rank has landed they go back, the top comes down, and every
+ * entry is still a hit at its new blocks. */
+TEST(a_compaction_pass_gives_its_sources_back_only_once_every_copy_has_landed) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    const KVManager::SpareSplit before = x.f.kv.spare_split();
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    REQUIRE_EQ(x.dev.last.size(), (size_t)100);
+    CHECK(x.c.in_flight());
+    for (const BlockCopy& b : x.dev.last) {
+        CHECK(b.dst_block < b.src_block);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 1);   /* reserved */
+    }
+    x.dev.landed = 0;
+    CHECK(x.c.tick() == KvCompactor::Tick::Waiting);
+    CHECK(x.c.tick() == KvCompactor::Tick::Waiting);
+    CHECK_EQ(x.dev.issued, 1);                                     /* no second pass meanwhile */
+    CHECK_EQ(x.f.kv.held_top_blocks(G_FULL), before.held_top);
+    CHECK_EQ(x.c.stats().passes, 0);
+
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);
+    CHECK(!x.c.in_flight());
+    for (const BlockCopy& b : x.dev.last) CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+    CHECK(x.f.kv.held_top_blocks(G_FULL) < before.held_top);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 100);
+    CHECK_EQ(x.c.stats().passes, 1);
+    CHECK_EQ(x.c.stats().moved, 100);
+    CHECK_EQ(x.dev.drains, 0);
+    CHECK_EQ(x.hit(), 16 * 100);
+    /* Compact now: under the bar, so the pressure is spent and the next tick does nothing. */
+    CHECK(!x.c.pressure());
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* A pass is at most max_blocks; a pool still over the bar after one lands plans the next in the
+ * same tick. */
+TEST(a_pool_far_over_the_bar_compacts_a_bounded_pass_a_tick) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/16 << 10, /*max_blocks=*/40));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.last.size(), (size_t)40);
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);   /* landed, and the next pass at once */
+    CHECK_EQ(x.c.stats().passes, 1);
+    CHECK_EQ(x.dev.issued, 2);
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 3);
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);   /* 100 moved; under the bar */
+    CHECK_EQ(x.c.stats().moved, 100);
+    CHECK_EQ(x.hit(), 16 * 100);
+}
+
+/* A pass takes free blocks and lends what it frees, so it waits while admission is busy (a request
+ * waiting, or one still placing its prompt) and keeps its pressure for the first quiet tick. M-15b
+ * measured passes running through a burst of returning conversations as fewer resume hits. */
+TEST(a_compaction_pass_waits_for_admission_to_go_quiet) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.busy = true;
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(x.c.pressure());                     /* kept for after the burst */
+    x.dev.busy = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* A pass already in flight when admission turns busy still lands and gives its sources back; only
+ * the next one waits. */
+TEST(a_pass_in_flight_lands_while_admission_is_busy_and_the_next_one_waits) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/16 << 10, /*max_blocks=*/40));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    const std::vector<BlockCopy> first = x.dev.last;
+    x.dev.busy = true;
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);
+    CHECK_EQ(x.c.stats().passes, 1);
+    for (const BlockCopy& b : first) CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+    CHECK_EQ(x.dev.issued, 1);                 /* no second pass while busy */
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    x.dev.busy = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 2);
+}
+
+TEST(holes_under_the_bar_are_left_alone_until_the_next_eviction) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/1 << 20));   /* 1 MiB against 200 KiB */
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());                                       /* spent until an eviction */
+}
+
+/* Space the slab has no slot for would sit empty: with the ceiling at the spare the pass waits,
+ * and the pressure stays for when the slab can take it. */
+TEST(a_compaction_waits_while_the_slab_could_not_use_the_space) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.ceiling = x.f.kv.spare_split().spare_tokens;
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(x.c.pressure());
+    x.dev.ceiling = x.f.kv.spare_split().spare_tokens + 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+}
+
+/* Blocks a running sequence reads cannot move: the pass finds nothing and spends the pressure,
+ * so the resident list is not walked again every tick. */
+TEST(a_pass_with_nothing_it_may_move_spends_the_pressure) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    CHECK_OK(x.f.kv.add_sequence(3));
+    std::vector<std::vector<int32_t>> bo;
+    CHECK_EQ(x.f.pc.lookup(x.newer, {}, &bo).n_attn_tokens, 16 * 100);
+    CHECK_OK(x.f.kv.adopt(3, G_FULL, bo[0], 16 * 100));            /* every block shared */
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());
+}
+
+/* The two failures. Nothing says which copies ran, so the compactor drains every rank before a
+ * block changes hands, forgets the moved entries (a hit would read a destination that may hold
+ * nothing), releases every block and stops. */
+TEST(a_pass_that_could_not_be_issued_is_drained_forgotten_and_stops_the_compactor) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.issue_ok = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Failed);
+    CHECK_EQ(x.dev.drains, 1);
+    CHECK(!x.c.on());
+    CHECK(!x.c.in_flight());
+    CHECK_EQ(x.c.stats().failures, 1);
+    CHECK_EQ(x.hit(), 0);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+TEST(a_pass_the_device_failed_is_drained_forgotten_and_stops_the_compactor) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    const std::vector<BlockCopy> moved = x.dev.last;
+    x.dev.landed = RAD_E_DEVICE;
+    CHECK(x.c.tick() == KvCompactor::Tick::Failed);
+    CHECK_EQ(x.dev.drains, 1);
+    CHECK(!x.c.on());
+    CHECK_EQ(x.c.stats().failures, 1);
+    CHECK_EQ(x.c.stats().passes, 0);
+    /* No hit on a destination whose copy may not have run. */
+    CHECK_EQ(x.hit(), 0);
+    for (const BlockCopy& b : moved) {
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.dst_block), 0);
+    }
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
+}
+
 
 RAD_TEST_MAIN()
 

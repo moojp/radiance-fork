@@ -1,0 +1,134 @@
+name: radisa CI Sticky PR Comment
+
+on:
+  workflow_run:
+    workflows: ["radisa + CPU CTests CI"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  actions: read
+
+jobs:
+  post-pr-comment:
+    name: Post Sticky PR Comment
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    steps:
+      - name: Download CI stage summaries & upsert sticky PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const run = context.payload.workflow_run;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const tmpRoot = '/tmp/radisa-pr-comment';
+            fs.mkdirSync(tmpRoot, { recursive: true });
+
+            const wanted = [
+              'radisa-stage2-summary',
+              'radisa-stage3-summary',
+            ];
+
+            const { data: artList } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner,
+              repo,
+              run_id: run.id,
+              per_page: 50,
+            });
+
+            let prNumber = (run.pull_requests && run.pull_requests.length > 0)
+              ? run.pull_requests[0].number
+              : null;
+
+            const extracted = {};
+            for (const name of wanted) {
+              const art = artList.artifacts.find((a) => a.name === name && !a.expired);
+              if (!art) continue;
+              const dl = await github.rest.actions.downloadArtifact({
+                owner,
+                repo,
+                artifact_id: art.id,
+                archive_format: 'zip',
+              });
+              const zipPath = path.join(tmpRoot, `${name}.zip`);
+              const dirPath = path.join(tmpRoot, name);
+              fs.mkdirSync(dirPath, { recursive: true });
+              fs.writeFileSync(zipPath, Buffer.from(dl.data));
+              await exec.exec('unzip', ['-oq', zipPath, '-d', dirPath]);
+              extracted[name] = dirPath;
+
+              const prFile = path.join(dirPath, 'pr-number.txt');
+              if (!prNumber && fs.existsSync(prFile)) {
+                const parsed = parseInt(fs.readFileSync(prFile, 'utf8').trim(), 10);
+                if (!Number.isNaN(parsed) && parsed > 0) {
+                  prNumber = parsed;
+                }
+              }
+            }
+
+            if (!prNumber) {
+              core.info('No PR number found in workflow_run payload or artifacts; skipping comment.');
+              return;
+            }
+
+            const readSummary = (artName, fileName, fallback) => {
+              const dir = extracted[artName];
+              if (!dir) return fallback;
+              const fp = path.join(dir, fileName);
+              return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8').trim() : fallback;
+            };
+
+            const s2 = readSummary(
+              'radisa-stage2-summary',
+              'stage2_summary.md',
+              '### ⚠️ GFX1201 (`radisa`) ISA Gate — Summary artifact not available'
+            );
+            const s3 = readSummary(
+              'radisa-stage3-summary',
+              'stage3_summary.md',
+              '### ⚠️ CPU Schema, Arch & Core CTests — Summary artifact not available'
+            );
+
+            const badge = run.conclusion === 'success' ? '✅ PASS' : `❌ ${(run.conclusion || 'FAILURE').toUpperCase()}`;
+            const shortSha = (run.head_sha || '').slice(0, 7);
+            const marker = '<!-- radmath-ci-report -->';
+            const body = [
+              marker,
+              `## ${badge} — \`radisa\` + CPU CTests CI (\`${shortSha}\`)`,
+              '',
+              `Workflow run: [#${run.run_number}](${run.html_url})`,
+              '',
+              s2,
+              '',
+              s3,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated sticky PR comment #${existing.id} on PR #${prNumber}`);
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+              core.info(`Created sticky PR comment on PR #${prNumber}`);
+            }
