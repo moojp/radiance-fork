@@ -27,7 +27,7 @@ template <int HD, int BITS, int STREAMED>
 __device__ __forceinline__ void kv_store_i4r_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
     uint32_t k_ld, uint32_t v_ld, float nrm, int rot) {
     constexpr int VPL = HD / 32;
@@ -44,9 +44,14 @@ __device__ __forceinline__ void kv_store_i4r_body(
     constexpr size_t row = (size_t)HD * BITS / 4 + 4;
     const int rot_h = (rot >> half) & 1;
     if constexpr (STREAMED) {
+        __shared__ int32_t s_sl;
+        if (threadIdx.x == 0)
+            s_sl = r3d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                       r3d_kv_stream_first(slot, t, s, off));
+        __syncthreads();
+        const int32_t sl = s_sl;
         const size_t brow = (size_t)kv_heads * block_size * row;
         const size_t o = ((size_t)h * block_size + off) * row;
-        const int32_t sl = res[blk];
         r3d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h, host + (size_t)blk * brow + o,
                                       (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * brow + o
                                                                         : nullptr);
@@ -60,10 +65,11 @@ __device__ __forceinline__ void kv_store_i4r_body(
 #define R3D_KVR_PARAMS                                                                           \
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,                              \
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,                                 \
+    int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,     \
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,                     \
     uint32_t k_ld, uint32_t v_ld, float nrm, int rot
-#define R3D_KVR_ARGS k, v, slot, kv, res, host, kv_heads, block_size, blocks, slots, k_ld, v_ld, nrm, rot
+#define R3D_KVR_ARGS k, v, slot, kv, res, host, slot_block, kv_heads, block_size, blocks, slots, \
+                     k_ld, v_ld, nrm, rot
 // CH `r4dchain` is the chained form (r3dh_chain.h): the body is a __device__ function, so every
 // block reaches r3dh_chain_done once whatever it stores.
 template <int HD, int BITS, int STREAMED, class CH>
@@ -75,7 +81,7 @@ __global__ __launch_bounds__(64) void r3d_kv_store_i4r_kernel(R3D_KVR_PARAMS) {
 #undef R3D_KVR_ARGS
 #undef R3D_KVR_PARAMS
 
-enum { KS_K = 0, KS_V, KS_SLOT, KS_CACHE, KS_RES, KS_HOST };
+enum { KS_K = 0, KS_V, KS_SLOT, KS_CACHE, KS_RES, KS_HOST, KS_SBLK };
 
 }  // namespace
 
@@ -116,16 +122,19 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
      * ring (`kv`) [slots, ...] as kv_store_streamed_i8 takes them */
     const RadTensor* res  = streamed ? r3dh_opt(a, KS_RES) : nullptr;
     const RadTensor* host = streamed ? r3dh_opt(a, KS_HOST) : nullptr;
+    const RadTensor* sb   = streamed ? r3dh_opt(a, KS_SBLK) : nullptr;
     long long blocks = n_blocks;
     if (streamed) {
         if (!res || !host) return R3DH_NO(RAD_E_INVAL);
         if (res->dtype != RAD_I32 || !r3dh_contig(res)) return R3DH_NO(RAD_E_STRIDE);
         if (host->dtype != RAD_U8 || !r3dh_contig(host) || host->rank != 2) return R3DH_NO(RAD_E_STRIDE);
+        if (sb && (sb->dtype != RAD_I32 || !r3dh_contig(sb))) return R3DH_NO(RAD_E_STRIDE);
         const long long brow = kv_heads * block_size * rad_kvr_row_bytes(head_dim, bits);
         blocks = host->shape[0];
         if (blocks <= 0 || n_blocks <= 0) return R3DH_NO(RAD_E_SHAPE);
         if (host->shape[1] != brow || host->stride[0] != brow) return R3DH_NO(RAD_E_STRIDE);
         if (r3dh_numel(res) < blocks) return R3DH_NO(RAD_E_SHAPE);
+        if (sb && r3dh_numel(sb) < n_blocks) return R3DH_NO(RAD_E_SHAPE);
     }
     hipStream_t st = (hipStream_t)stream;
     /* the chained form at decode heights only (r3dh_chain_small's rule); the streamed form has none */
@@ -137,7 +146,9 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
     hipLaunchKernelGGL((KER<HD, B, ST, CH>), dim3((uint32_t)T, (uint32_t)kv_heads), dim3(64), 0, st, \
                        (const uint16_t*)r3dh_p(k), (const uint16_t*)r3dh_p(v),                   \
                        (const int32_t*)r3dh_p(sm), (uint8_t*)r3dh_wp(kv),                        \
-                       (const int32_t*)r3dh_p(res), (uint8_t*)r3dh_wp(host),                     \
+                       (int32_t*)(res ? r3dh_wp(res) : nullptr),                                 \
+                       (uint8_t*)(host ? r3dh_wp(host) : nullptr),                               \
+                       (int32_t*)(sb ? r3dh_wp(sb) : nullptr),                                   \
                        (uint32_t)kv_heads, (uint32_t)block_size, (uint32_t)blocks,               \
                        (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld, nrm, rot)
 #define R3D_KVR_HD(HD)                                                                           \
@@ -179,9 +190,10 @@ struct QkKvrStore {
     int   v_pitch, block_size, n_blocks;
     float nrm;
     int   rot;
-    /* The streamed form only: the residency map and the host mirror; `blocks` is the mirror's
-     * block count (the id space) while `n_blocks` stays the ring depth. */
-    const int32_t*  res;
+    /* The streamed form only: the residency map, slot_block, and the host mirror; `blocks` is the
+     * mirror's block count (the id space) while `n_blocks` stays the ring depth. */
+    int32_t*        res;
+    int32_t*        slot_block;
     uint8_t*        host;
     int             blocks;
 };
@@ -252,14 +264,28 @@ __device__ __forceinline__ void r3d_qk_norm_rope_gate_kv_i4r_body(R3D_QKR_PARAMS
     }
     if (isk) {   // uniform over the block, so every thread meets the barrier
         __shared__ float s_y[2][HD];
+        __shared__ int32_t s_rs;
+        const int32_t sl = kvs.slot[tok];
+        const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
         if (t < HD) {
             s_y[0][t] = bf16_to_f32(rb);
             s_y[1][t] = bf16_to_f32(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]);
         }
+        if constexpr (STREAMED) {
+            if (t == 0) {
+                if (sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
+                    const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
+                    const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
+                    s_rs = r3d_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                               (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                               r3d_kv_stream_first(kvs.slot, tok, sl, off));
+                } else {
+                    s_rs = -1;
+                }
+            }
+        }
         __syncthreads();
         const int wv = t >> 5, lane = t & 31;
-        const int32_t sl = kvs.slot[tok];
-        const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
         if (wv < 2 && sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
             constexpr int VPL = HD / 32;
             float x[VPL];
@@ -272,7 +298,7 @@ __device__ __forceinline__ void r3d_qk_norm_rope_gate_kv_i4r_body(R3D_QKR_PARAMS
             if constexpr (STREAMED) {
                 const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
                 const size_t brow = (size_t)nkv * kvs.block_size * rowb;
-                const int32_t rs = kvs.res[blk];
+                const int32_t rs = s_rs;
                 r3d_i4r::store_head<HD, BITS>(x, lane, wv, kvs.nrm, rh, kvs.host + (size_t)blk * brow + o,
                                               (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
                                                   ? kvs.cache + (size_t)rs * brow + o : nullptr);
@@ -294,7 +320,7 @@ __global__ __launch_bounds__(256) void r3d_qk_norm_rope_gate_kv_i4r_kernel(R3D_Q
 }
 #undef R3D_QKR_PARAMS
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
-       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
+       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST, QK_SBLK };
 }  // namespace
 
 static int qk_kv_i4r_launch(const RadArgs* args, RadStream stream, bool streamed) {
@@ -362,17 +388,22 @@ static int qk_kv_i4r_launch(const RadArgs* args, RadStream stream, bool streamed
     if (streamed) {
         const RadTensor* res = r3dh_opt(args, QK_RES);
         const RadTensor* ho  = r3dh_opt(args, QK_HOST);
+        const RadTensor* sb  = r3dh_opt(args, QK_SBLK);
         if (!res || !ho) return R3DH_NO(RAD_E_INVAL);
-        if (res->dtype != RAD_I32 || ho->dtype != RAD_U8) return R3DH_NO(RAD_E_DTYPE);
-        if (!r3dh_contig(res) || !r3dh_contig(ho) || ho->rank != 2) return R3DH_NO(RAD_E_STRIDE);
+        if (res->dtype != RAD_I32 || ho->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
+            return R3DH_NO(RAD_E_DTYPE);
+        if (!r3dh_contig(res) || !r3dh_contig(ho) || ho->rank != 2 || (sb && !r3dh_contig(sb)))
+            return R3DH_NO(RAD_E_STRIDE);
         const long long brow = nkv * bs * rad_kvr_row_bytes(hd, bits);
         const long long blocks = ho->shape[0];
         if (blocks <= 0 || kvs.n_blocks <= 0) return R3DH_NO(RAD_E_SHAPE);
         if (ho->shape[1] != brow || ho->stride[0] != brow) return R3DH_NO(RAD_E_STRIDE);
         if (r3dh_numel(res) < blocks) return R3DH_NO(RAD_E_SHAPE);
-        kvs.res    = (const int32_t*)r3dh_p(res);
-        kvs.host   = (uint8_t*)r3dh_wp(ho);
-        kvs.blocks = (int)blocks;
+        if (sb && r3dh_numel(sb) < kvs.n_blocks) return R3DH_NO(RAD_E_SHAPE);
+        kvs.res        = (int32_t*)r3dh_wp(res);
+        kvs.slot_block = sb ? (int32_t*)r3dh_wp(sb) : nullptr;
+        kvs.host       = (uint8_t*)r3dh_wp(ho);
+        kvs.blocks     = (int)blocks;
     }
     hipStream_t st = (hipStream_t)stream;
     /* the chained form at decode heights only (r3dh_chain_small's rule); the streamed form has none */

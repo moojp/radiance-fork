@@ -83,8 +83,12 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     const size_t row = (size_t)kv_heads * block_size * 2 * head_dim * EB;
     const size_t so  = (size_t)off * 2 * head_dim * EB;
     uint8_t* const m = host + (size_t)blk * row + so;
-    const int32_t sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
-                                           r4d_kv_stream_first(slot, t, s, off));
+    __shared__ int32_t s_sl;
+    if (threadIdx.x == 0)
+        s_sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+                                   r4d_kv_stream_first(slot, t, s, off));
+    __syncthreads();
+    const int32_t sl = s_sl;
     /* A map entry outside [-1, slots) is not an address: treat it as absent. */
     uint8_t* const c = (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * row + so : nullptr;
     const size_t head_step = (size_t)block_size * 2 * head_dim * EB;

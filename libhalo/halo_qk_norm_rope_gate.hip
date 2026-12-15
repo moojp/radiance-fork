@@ -55,7 +55,8 @@ struct QkKvStore {
   /* QK_KV_STREAMED only: the group's host mirror and per-layer residency map, as
    * kv_store_streamed takes them (libhalo/halo_model_bf16.hip). `blocks` is the mirror's block
    * count (the id space) while `n_blocks` stays the ring depth. */
-  const int32_t*        res;
+  int32_t*              res;
+  int32_t*              slot_block;
   void*                 host;
   int                   blocks;
 };
@@ -216,7 +217,7 @@ void halo_qk_norm_rope_gate_kernel(HALO_QK_NORM_ROPE_GATE_PARAMS) {
 #undef HALO_QK_NORM_ROPE_GATE_PARAMS
 
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
-       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
+       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST, QK_SBLK };
 
 /* The body of both forms; KVF is the kv_store fold and `kvs` its cache, already checked. */
 template <int KVF>

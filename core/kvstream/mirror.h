@@ -9,6 +9,7 @@
 #pragma once
 #include "mem/pools.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -44,7 +45,11 @@ class KVStreamStore {
 public:
     using Map = RadKVStream;
 
-    KVStreamStore() = default;
+    KVStreamStore() {
+        for (auto& x : cov_gate_)  x.store(0, std::memory_order_relaxed);
+        for (auto& x : cov_ident_) x.store(1, std::memory_order_relaxed);
+        for (auto& x : cov_pr_)    x.store(0, std::memory_order_relaxed);
+    }
     ~KVStreamStore();
 
     /* The tokens of `group`'s context its device pool backs; 0 (the default) is all of it. Only the
@@ -124,9 +129,10 @@ private:
     MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
     std::atomic<uint64_t> misses_{0};         /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
-    mutable std::vector<uint8_t> cov_gate_;   /* by group handle: 1 after identity hand-off fill */
-    mutable std::vector<uint8_t> cov_ident_;  /* by group handle: 1 while ring identity intact */
-    mutable std::vector<uint8_t> cov_pr_;     /* [group*2 + (step&1)]: 1 when step went past ring */
+    static constexpr size_t kCovMaxGroups = 32;
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_gate_;  /* by group handle: 1 after identity hand-off fill */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_ident_; /* by group handle: 1 while ring identity intact */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups * 2> cov_pr_;    /* [group*2 + (step&1)]: 1 when step went past ring */
 };
 
 }  /* namespace rad */

@@ -157,9 +157,9 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
         RAD_ERR("kv streaming: the maps must be filled on a stream, and none was given");
         return RAD_E_INVAL;
     }
-    cov_gate_.assign(plans.size(), 0);
-    cov_ident_.assign(plans.size(), 1);
-    cov_pr_.assign(2 * plans.size(), 0);
+    for (auto& x : cov_gate_)  x.store(0, std::memory_order_release);
+    for (auto& x : cov_ident_) x.store(1, std::memory_order_release);
+    for (auto& x : cov_pr_)    x.store(0, std::memory_order_release);
     for (const auto& p : plans) {
         const Map* m = map(p.index);
         if (!m || !m->host || !m->res) continue;
@@ -200,41 +200,35 @@ KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const 
     return st;
 }
 
-namespace {
-void cov_set(std::vector<uint8_t>& v, int32_t group, uint8_t def, uint8_t val) {
-    if (group < 0) return;
-    if (v.size() < (size_t)group + 1) v.resize((size_t)group + 1, def);
-    v[(size_t)group] = val;
-}
-uint8_t cov_get(const std::vector<uint8_t>& v, int32_t group, uint8_t def) {
-    return group >= 0 && (size_t)group < v.size() ? v[(size_t)group] : def;
-}
-}  /* namespace */
-
 void KVStreamStore::set_covered_gate(int32_t group, bool open) const {
-    cov_set(cov_gate_, group, 0, open ? 1 : 0);
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_gate_[(size_t)group].store(open ? 1 : 0, std::memory_order_release);
 }
 bool KVStreamStore::covered_gate(int32_t group) const {
-    return cov_get(cov_gate_, group, 0) != 0;
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return false;
+    return cov_gate_[(size_t)group].load(std::memory_order_acquire) != 0;
 }
 bool KVStreamStore::identity_intact(int32_t group) const {
-    return cov_get(cov_ident_, group, 1) != 0;
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return true;
+    return cov_ident_[(size_t)group].load(std::memory_order_acquire) != 0;
 }
 void KVStreamStore::reset_identity(int32_t group) const {
-    cov_set(cov_ident_, group, 1, 1);
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_ident_[(size_t)group].store(1, std::memory_order_release);
 }
 void KVStreamStore::note_stream_past_ring(int32_t group, int step_parity, bool past) const {
-    if (group < 0) return;
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
     const size_t at = (size_t)group * 2 + (size_t)(step_parity & 1);
-    if (cov_pr_.size() < at + 1) cov_pr_.resize(at + 1, 0);
-    cov_pr_[at] = past ? 1 : 0;
+    cov_pr_[at].store(past ? 1 : 0, std::memory_order_release);
 }
 bool KVStreamStore::stream_past_ring(int32_t group, int step_parity) const {
-    const size_t at = group >= 0 ? (size_t)group * 2 + (size_t)(step_parity & 1) : 0;
-    return group >= 0 && at < cov_pr_.size() && cov_pr_[at] != 0;
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return false;
+    const size_t at = (size_t)group * 2 + (size_t)(step_parity & 1);
+    return cov_pr_[at].load(std::memory_order_acquire) != 0;
 }
 void KVStreamStore::break_identity(int32_t group) {
-    cov_set(cov_ident_, group, 1, 0);
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_ident_[(size_t)group].store(0, std::memory_order_release);
 }
 
 }  /* namespace rad */
