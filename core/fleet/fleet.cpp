@@ -539,10 +539,11 @@ private:
      * restoring or leaving on those cards, or its reserved room), up to the load timeout (or
      * `max_ms`, when shorter). Called without room_mu_ held. `commit` runs under the room lock in
      * the same hold as the make_room that found the room, so no other load can take that room
-     * before the caller's reservation says it is taken. */
+     * before the caller's reservation says it is taken. `settle`: the commit sizes the claim by
+     * the cards' room, so it waits for their free figure as the fallback does. */
     int    make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit = {}, int64_t max_ms = -1,
-                             const std::function<bool()>& fallback = {});
+                             const std::function<bool()>& fallback = {}, bool settle = false);
     /* 2: something on those cards is passing (a load, restore or park in flight, reserved room, a
      * model inside its quantum); 1: only other models waiting for room are; 0: nothing. */
     int    passing_on(const Model& m, const std::map<int, int64_t>& need);
@@ -1620,7 +1621,7 @@ int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
 
 int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::string* why,
                              const std::function<void()>& commit, int64_t max_ms,
-                             const std::function<bool()>& fallback) {
+                             const std::function<bool()>& fallback, bool settle) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto until = t0 + std::chrono::milliseconds(
         max_ms >= 0 ? std::min<int64_t>(max_ms, fc_.load_timeout_ms) : fc_.load_timeout_ms);
@@ -1635,13 +1636,52 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
      * way. A figure still rising is something passing. */
     std::map<int, int64_t> free_was;
     for (auto& [c, n] : need) free_was[c] = free_on(c);
+    /* The fallback (the cap on an empty card) and a `settle` commit size the claim by the room,
+     * and the room an unload made can still be arriving when it returns: of a parked model it
+     * waits only for what the model held past its park, and the card got GiB more back after it
+     * (891 MiB free before, 5.6 GiB as it returned, 11.5 GiB 60 ms later). Read then, the cap
+     * left a model short of its need and its load ran out of memory. So they go ahead only once
+     * the figure of the cards they size by has not risen for a quarter of a second, each look in
+     * a hold of its own: the wait is outside room_mu_, and the room made stays free meanwhile, since no
+     * other model may be placed on those cards (try_empty_card_cap, cards_to_itself). Where
+     * nothing came free they go ahead at once; with no time to wait (a warm load), as well. */
+    auto rose = t0 - std::chrono::seconds(1);
+    std::chrono::steady_clock::time_point held{};
+    std::map<int, int64_t> free_last = free_was;
     for (;;) {
         int rc;
+        bool hold = false;
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
+            auto look = [&] {
+                const auto now = std::chrono::steady_clock::now();
+                for (auto& [c, f] : free_last) {
+                    const int64_t n = free_on(c);
+                    if (n > f + 16 * kMiB) rose = now;
+                    f = n;
+                }
+                return now;
+            };
+            (void)look();
             rc = make_room(m, need, why);
-            if (rc >= 0 && commit) commit();
-            else if (rc < 0 && fallback && fallback()) rc = RAD_OK;
+            const auto now = look();
+            bool still = max_ms == 0 || g_stop.load() ||
+                         now - rose >= std::chrono::milliseconds(250) ||
+                         now + std::chrono::milliseconds(100) > until;
+            /* A raise read early is only smaller, so a commit waits two seconds at most; a cap
+             * read early can leave the model short, so the fallback waits for as long as the
+             * figure rises (tens of GiB come back for longer than that), within the timeout. */
+            if (!still && rc >= 0 && settle) {
+                if (held == std::chrono::steady_clock::time_point{}) held = now;
+                still = now - held >= std::chrono::seconds(2);
+            }
+            if (rc >= 0 && settle && !still) hold = true;
+            else if (rc >= 0 && commit) commit();
+            else if (rc < 0 && fallback && still && fallback()) rc = RAD_OK;
+        }
+        if (hold) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
         }
         if (rc >= 0 || g_stop.load() || std::chrono::steady_clock::now() > until) return rc;
         for (auto& [c, was] : free_was) {
@@ -2287,11 +2327,12 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
      * as its cards have room, as a one-model process takes its card: held to its need, it loaded
      * with a few GiB of experts and grew the rest 1 GiB at a time only after its first prompts
      * (#1262). Measured once make_room has made room for `need`, under the same room_mu_ hold, so
-     * the room it looks for and waits on is unchanged, and no other load lands on it meanwhile.
-     * The raise is the card's room now, not its next load's plan: m.claim keeps the claim without
-     * it, and the charge is what the engine backs. Not on an integrated GPU, whose room is the
-     * host memory the others pin. A model a reload later lets beside it makes room from it as
-     * from any resident, by its park or unload. */
+     * the room it looks for and waits on is unchanged, and no other load lands on it meanwhile;
+     * after a figure still rising has settled (make_room_waiting's `settle`). The raise is the
+     * card's room now, not its next load's plan: m.claim keeps the claim without it, and the
+     * charge is what the engine backs. Not on an integrated GPU, whose room is the host memory
+     * the others pin. A model a reload later lets beside it makes room from it as from any
+     * resident, by its park or unload. */
     bool may_raise = !cfg.given.count("--gpu-memory-mib") && ask.want > claim &&
                      !ask.cards.empty() && cards_to_itself(m.entry.name, ask.cards);
     for (int c : ask.cards)
@@ -2370,7 +2411,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     Engine* const eng = m.engine.get();
     if (eng) eng->bringup_pause();
     int wrc = make_room_waiting(m, need, why, [&] { commit_claim(widened()); },
-                                m.warm.load() ? 0 : -1, try_empty_card_cap);
+                                m.warm.load() ? 0 : -1, try_empty_card_cap, may_raise);
     if (wrc < 0 && !g_stop.load() && cards_of(m).size() > ask.cards.size()) {
         /* If another card can now serve this model (either because we just learned a larger real
          * claim than the initial file-size guess, or because a higher-priority/pinned model landed
