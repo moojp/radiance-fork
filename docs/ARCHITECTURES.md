@@ -108,6 +108,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/fishomni` | `/v1/audio/speech` | Fish Audio drama-3 (int8, 44.1 kHz mono, speaker tags & voice cloning) |
 | `arch/ming3tts` | `/v1/audio/speech` | Ming-3.0-TTS 0.5B (BF16, 44.1 kHz mono, streaming; preset, IP and designed voices, `instructions`, `language`, zero-shot cloning from `references`; long inputs read 24 words a piece) |
 | `arch/minimaxmusic3` | `/v1/audio/speech` | MiniMax-Music3 (BF16, 44.1 kHz stereo songs from lyrics + prompt) |
+| `arch/voxcpm2` | `/v1/audio/speech` | VoxCPM2 (BF16 / IQ8R, 48 kHz mono, streaming; plain TTS, voice design via `instructions`, continuation and isolated reference cloning from `references`) |
 | `arch/hunyuan3d2` | `/generate`, `/send` | Hunyuan3D-2 3D shape generation |
 
 ## Embeddings, Rerankers & ASR

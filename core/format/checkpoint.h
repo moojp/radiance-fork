@@ -342,6 +342,10 @@ private:
      * (`ming.rope`, `ming.drope`, `ming.dt`, `ming.temb`, `ming.tok_zero`, `ming.tok_spk`, and
      * CAM++ batch-norm/filterbank tables when campplus.onnx is present). */
     int ming3tts_tables();
+    /* VoxCPM2's fixed tables, computed at convert from config.json and model buffers
+     * (`voxcpm2.rope`, `voxcpm2.dit_rope`, `voxcpm2.dt`, `voxcpm2.temb`, and the 48 kHz
+     * SampleRateConditionLayer scale/bias slices when audiovae.pth is present). */
+    int voxcpm2_tables();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;

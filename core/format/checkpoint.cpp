@@ -253,12 +253,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
 
     flatten_json(j, "", out);
 
-    /* Alias text_config.X (or llm_config.X) to a bare X where no bare X exists, so plugins read
-     * the same free-form keys (e.g. `partial_rotary_factor`) with or without a vision tower. A
-     * bare key wins where both exist. */
+    /* Alias text_config.X (or llm_config.X, lm_config.X) to a bare X where no bare X exists, so
+     * plugins read the same free-form keys (e.g. `partial_rotary_factor`) with or without a vision
+     * tower. A bare key wins where both exist. */
     {
         const size_t n = out->keys.size();
-        for (const char* pre : { "text_config.", "llm_config." }) {
+        for (const char* pre : { "text_config.", "llm_config.", "lm_config." }) {
             const size_t len = std::strlen(pre);
             for (size_t i = 0; i < n; ++i) {
                 const std::string& k = out->keys[i];
@@ -273,10 +273,11 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     }
 
     auto gs = [&](const char* k) -> const char* { return out->get(k); };
-    /* text_config first, then llm_config, then the top level. */
+    /* text_config first, then llm_config, then lm_config, then the top level. */
     auto nested = [&](const char* k) -> const char* {
         const char* v = gs((std::string("text_config.") + k).c_str());
         if (!v) v = gs((std::string("llm_config.") + k).c_str());
+        if (!v) v = gs((std::string("lm_config.") + k).c_str());
         return v ? v : gs(k);
     };
     auto gi = [&](const char* k, int64_t dflt) -> int64_t {
@@ -289,8 +290,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     };
 
     /* HuggingFace's model_type minus underscores is the architecture id, matching GGUF's spelling
-     * (`qwen3_5` is `qwen35`). */
-    if (const char* mt = gs("model_type")) {
+     * (`qwen3_5` is `qwen35`). Checkpoints without model_type (VoxCPM2) name it in `architecture`. */
+    if (const char* mt = gs("model_type") ? gs("model_type") : gs("architecture")) {
         out->arch.clear();
         for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
@@ -2887,6 +2888,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
     if (meta_.arch == "ming3tts") RAD_TRY(ming3tts_tables());
+    if (meta_.arch == "voxcpm2") RAD_TRY(voxcpm2_tables());
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
@@ -6769,6 +6771,176 @@ int Checkpoint::ming3tts_tables() {
                 }
             }
             add_f32("ming.fbank_mel", { Nm, Kb }, std::move(M));
+        }
+    }
+    return RAD_OK;
+}
+
+/* VoxCPM2 (checkpoint.h). Every table matches OpenBMB/VoxCPM's reference inference:
+ *
+ *   voxcpm2.rope       [8192, 128]  MiniCPMLongRoPE cos | sin in f32 using `short_factor` (64
+ *                                   floats from lm_config.rope_scaling.short_factor; scaling_factor
+ *                                   is 1 because max_position_embeddings == original = 32768)
+ *   voxcpm2.dit_rope   [11, 128]    rows 0..10 of the same table, for LocalDiT (11 rows: 2 mu,
+ *                                   1 time, 4 cond, 4 x) and LocalEncoder (first 5 rows)
+ *   voxcpm2.dt         [9]          sway Euler step sizes bf16(t_span[k + 1] - t_span[k + 2]) for
+ *                                   the 9 non-zero CFG-Zero* steps (step 0 is zero-init)
+ *   voxcpm2.temb       [9, 1024]    time_mlp(sinusoid(t)) + delta_time_mlp(sinusoid(0)) per step
+ *   voxcpm2.sr_scale.I / .sr_bias.I [C] f32  bucket 3 (48 kHz) slice of AudioVAE V2's
+ *                                   decoder.sr_cond_model.{2..7}.{scale,bias}_embed.weight */
+int Checkpoint::voxcpm2_tables() {
+    auto bf = [](float v) -> float {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+        float r;
+        std::memcpy(&r, &u, 4);
+        return r;
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float>&& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_F32;
+        s.shape = std::move(shape);
+        s.owned = std::move(v);
+        s.data = s.owned.data();
+        s.bytes = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+
+    /* 1. MiniCPMLongRoPE tables (head_dim 128, half 64, theta from config, short_factor[64]). */
+    {
+        constexpr int64_t P = 8192, half = 64, D = 128;
+        const double theta = meta_.m.rope_theta > 0.0f ? (double)meta_.m.rope_theta : 10000.0;
+        double sf[half];
+        for (int i = 0; i < half; ++i) sf[i] = 1.0;
+        if (const char* s = meta_.get("lm_config.rope_scaling.short_factor")) {
+            const char* p = s;
+            int idx = 0;
+            while (*p && idx < half) {
+                while (*p == ' ') ++p;
+                if (!*p) break;
+                char* end = nullptr;
+                const double val = std::strtod(p, &end);
+                if (end == p || !(val > 0.0)) {
+                    RAD_ERR("voxcpm2: lm_config.rope_scaling.short_factor has a bad entry at %d",
+                            idx);
+                    return RAD_E_FORMAT;
+                }
+                sf[idx++] = val;
+                p = end;
+            }
+            if (idx != half) {
+                RAD_ERR("voxcpm2: lm_config.rope_scaling.short_factor has %d entries, expected %d",
+                        idx, (int)half);
+                return RAD_E_FORMAT;
+            }
+        }
+        std::vector<float> t((size_t)(P * D));
+        double inv[half];
+        for (int i = 0; i < half; ++i)
+            inv[i] = (1.0 / std::pow(theta, (double)(2 * i) / (double)D)) / sf[i];
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const double a = (double)p * inv[i];
+                t[(size_t)(p * D + i)] = (float)std::cos(a);
+                t[(size_t)(p * D + half + i)] = (float)std::sin(a);
+            }
+        std::vector<float> dt(t.begin(), t.begin() + 11 * D);
+        add_f32("voxcpm2.rope", { P, D }, std::move(t));
+        add_f32("voxcpm2.dit_rope", { 11, D }, std::move(dt));
+    }
+
+    /* 2. LocalDiT 10-step sway Euler schedule (step 0 is CFG-Zero* zero-init; 9 active steps). */
+    {
+        constexpr int kSteps = 10, kActive = 9;
+        constexpr int64_t D = 1024, half = 512;
+        const double pi = 3.14159265358979323846;
+        float tspan[kSteps + 1];
+        for (int k = 0; k <= kSteps; ++k) {
+            const float lin = bf(1.0f - (float)k / (float)kSteps);
+            const float c = bf((float)std::cos(0.5 * pi * (double)lin));
+            tspan[k] = bf(lin + bf(c - 1.0f + lin));
+        }
+        std::vector<float> dts((size_t)kActive);
+        for (int k = 0; k < kActive; ++k) dts[(size_t)k] = bf(tspan[k + 1] - tspan[k + 2]);
+        add_f32("voxcpm2.dt", { kActive }, std::move(dts));
+
+        auto run_mlp = [&](const char* pre, const float* x, float* out) -> int {
+            const SrcTensor* w1 = find(std::string(pre) + "linear_1.weight");
+            const SrcTensor* b1 = find(std::string(pre) + "linear_1.bias");
+            const SrcTensor* w2 = find(std::string(pre) + "linear_2.weight");
+            const SrcTensor* b2 = find(std::string(pre) + "linear_2.bias");
+            if (!w1 || !b1 || !w2 || !b2 || w1->numel() != D * D || b1->numel() != D ||
+                w2->numel() != D * D || b2->numel() != D) {
+                RAD_ERR("voxcpm2: %slinear_{1,2}.{weight,bias} missing or not [1024, 1024]", pre);
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> W1((size_t)(D * D)), B1((size_t)D);
+            std::vector<float> W2((size_t)(D * D)), B2((size_t)D), h((size_t)D);
+            RAD_TRY(piece_f32(*w1, 0, D * D, W1.data()));
+            RAD_TRY(piece_f32(*b1, 0, D, B1.data()));
+            RAD_TRY(piece_f32(*w2, 0, D * D, W2.data()));
+            RAD_TRY(piece_f32(*b2, 0, D, B2.data()));
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)x[i] * W1[(size_t)(o * D + i)];
+                const float v = bf((float)acc + B1[(size_t)o]);
+                h[(size_t)o] = bf(v / (1.0f + std::exp(-v)));
+            }
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)h[i] * W2[(size_t)(o * D + i)];
+                out[o] = bf((float)acc + B2[(size_t)o]);
+            }
+            return RAD_OK;
+        };
+        auto sinusoid = [&](float tv, float* out) {
+            const double step = std::log(10000.0) / (double)(half - 1);
+            for (int64_t i = 0; i < half; ++i) {
+                const double a = 1000.0 * (double)tv * std::exp(-(double)i * step);
+                out[i] = bf((float)std::sin(a));
+                out[half + i] = bf((float)std::cos(a));
+            }
+        };
+
+        std::vector<float> z_sin((size_t)D), dt_emb((size_t)D);
+        sinusoid(0.0f, z_sin.data());
+        RAD_TRY(run_mlp("feat_decoder.estimator.delta_time_mlp.", z_sin.data(), dt_emb.data()));
+
+        std::vector<float> temb((size_t)(kActive * D)), t_sin((size_t)D), t_out((size_t)D);
+        for (int k = 0; k < kActive; ++k) {
+            sinusoid(tspan[k + 1], t_sin.data());
+            RAD_TRY(run_mlp("feat_decoder.estimator.time_mlp.", t_sin.data(), t_out.data()));
+            for (int64_t o = 0; o < D; ++o)
+                temb[(size_t)(k * D + o)] = bf(t_out[(size_t)o] + dt_emb[(size_t)o]);
+        }
+        add_f32("voxcpm2.temb", { kActive, D }, std::move(temb));
+    }
+
+    /* 3. AudioVAE V2 48 kHz sample-rate conditioning (bucket 3 of [20000, 30000, 40000]). */
+    if (find("audiovae.state_dict.decoder.sr_cond_model.2.scale_embed.weight")) {
+        static const int kIdx[6] = { 2, 3, 4, 5, 6, 7 };
+        for (int idx : kIdx) {
+            for (int kind = 0; kind < 2; ++kind) {
+                const char* src_k = kind == 0 ? "scale_embed.weight" : "bias_embed.weight";
+                const char* dst_k = kind == 0 ? "sr_scale" : "sr_bias";
+                const std::string sn = "audiovae.state_dict.decoder.sr_cond_model." +
+                                       std::to_string(idx) + "." + src_k;
+                const SrcTensor* t = find(sn);
+                if (!t || t->shape.size() != 2 || t->shape[0] < 4 || t->shape[1] <= 0) {
+                    RAD_ERR("voxcpm2: %s missing or not [>=4, C]", sn.c_str());
+                    return RAD_E_FORMAT;
+                }
+                const int64_t C = t->shape[1];
+                std::vector<float> row((size_t)C);
+                RAD_TRY(piece_f32(*t, 3 * C, C, row.data()));
+                add_f32("voxcpm2." + std::string(dst_k) + "." + std::to_string(idx),
+                        { C }, std::move(row));
+            }
         }
     }
     return RAD_OK;
