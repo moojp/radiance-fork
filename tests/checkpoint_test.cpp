@@ -182,6 +182,19 @@ TEST(a_qwen4_moe_checkpoint_is_the_qwen4exp_architecture) {
     CHECK_EQ(ck.meta().m.n_layers, (int64_t)40);
 }
 
+/* DeepSeek-V4.1 (`model_type: deepseek_v41`) strips underscores to `deepseekv41` and is served by
+ * the `deepseek41` plugin. */
+TEST(a_deepseek_v41_checkpoint_is_the_deepseek41_architecture) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"deepseek_v41\",\"text_config\":{\"model_type\":\"deepseek_v41_text\","
+        "\"hidden_size\":5120,\"num_hidden_layers\":40}}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("deepseek41"));
+    CHECK_EQ(ck.meta().m.n_embd, (int64_t)5120);
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)40);
+}
+
 /* The release's tokenizer-compat/ directory is the tokenizer when nothing sits beside the weights,
  * and a tokenizer.json beside them still wins (the case from Radiance PR #802). */
 TEST(a_qwen4_moe_checkpoint_reads_the_releases_compat_tokenizer) {

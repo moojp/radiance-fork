@@ -306,6 +306,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "inkling2loop") out->arch = "inkling2";
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
+        /* DeepSeek-V4.1 (`deepseek_v41`) strips underscores to `deepseekv41`, served by
+         * `deepseek41`. */
+        if (out->arch == "deepseekv41") out->arch = "deepseek41";
         /* Qwen4 MoE (`qwen4_moe`, Qwen4-35B-A3B) is Qwen4-Exp's architecture at other widths: the
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
