@@ -747,3 +747,59 @@ TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_g
         CHECK(seen > 0);
     }
 }
+
+/* The HF vision checkpoint stores vision.patch_embed.proj.weight at 3*14*14 = 588 columns, while
+ * gemm_nt_bias requires 8-aligned K = 592. v.patch.weight must declare a RAD_MAP_PAD name map along
+ * dim 1 to patch_dim so rad-convert zero-pads the 4 tail columns automatically. */
+TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
+    Ds41Meta dm(2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    const RecMap* patch_map = nullptr;
+    for (const auto& mp : b.maps) {
+        if (mp.declared == "v.patch.weight") patch_map = &mp;
+    }
+    REQUIRE(patch_map != nullptr);
+    CHECK_EQ(patch_map->mode, (int)RAD_MAP_PAD);
+    REQUIRE_EQ(patch_map->src.size(), (size_t)1);
+    CHECK_EQ(patch_map->src[0], std::string("vision.patch_embed.proj.weight"));
+    CHECK_EQ(patch_map->concat_dim, 1);
+    CHECK_EQ(patch_map->src_rows[0], (int64_t)592);
+
+    const RecWeight* patch_w = nullptr;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.patch.weight") patch_w = &w;
+    }
+    REQUIRE(patch_w != nullptr);
+    CHECK_EQ(patch_w->d.rank, (uint32_t)2);
+    CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
+    CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
+}

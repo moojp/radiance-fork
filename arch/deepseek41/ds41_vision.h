@@ -127,8 +127,14 @@ struct Ds41Vision {
                       {from}, {to});
         };
 
-        patch = weight(nm.f("v.patch.weight"), nm.ckpt("vision.patch_embed.proj.weight"), RAD_BF16,
-                       {width, patch_dim}, grp_model());
+        /* The HF checkpoint stores vision.patch_embed.proj.weight at unpadded 3*ps*ps (588) cols,
+         * while stem GEMM needs 8-aligned patch_dim (592); RAD_MAP_PAD zero-pads the tail columns
+         * (and passes an already-padded tensor through unchanged). */
+        if (map_pad(b, nm.f("v.patch.weight"), nm.ckpt("vision.patch_embed.proj.weight"), 1,
+                    patch_dim) < 0)
+            return RAD_E_INVAL;
+        patch = decl_w(b, nm.f("v.patch.weight"), RAD_BF16, {width, patch_dim},
+                       RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
         patch_b = weight(nm.f("v.patch.bias"), nm.ckpt("vision.patch_embed.proj.bias"), RAD_BF16,
                          {width}, grp_model());
         stem = rw(b, gemm(P, width, patch_dim, "none", patch, patch_b), {}, {x});
