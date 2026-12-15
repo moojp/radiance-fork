@@ -34229,9 +34229,43 @@ static void embed_lookup_planes_fp8_case(const Plugin& pl) {
     ts[3] = T(d_tab, RAD_F32, { 256 });
     RadArgs at = make_args(ts, ps);
     const int rt = r->launch(&at, nullptr);
-    ok(what, rc == RAD_OK && wrong == 0 && nz > M * E / 2 && rt == RAD_E_DTYPE,
-       fmt("rc=%d, %lld of %lld entries differ, %lld nonzero; with a table rc=%d", rc,
-           (long long)wrong, (long long)(M * E), (long long)nz, rt));
+
+    /* The whole grid as deepseek41 issues it (no mult): row e holds all 256 codes under the scale
+     * 2^(e-127), e = 0..254, against the bf16 table a recipe's cast writes on the host, the code's
+     * f32 times the scale's, rounded once (rad_f32_to_bf16 is lq::f32_to_bf16's rounding). Its
+     * low rows give f32 subnormal products down to 2^-136, which the card must keep, not flush. A
+     * NaN code only has to come out NaN: its sign and payload through a multiply are the
+     * hardware's. */
+    const int64_t GV = 255;
+    std::vector<uint8_t> gcd((size_t)(GV * E)), gsc((size_t)(GV * E / G));
+    std::vector<int32_t> gid((size_t)GV);
+    for (int64_t i = 0; i < GV * E; ++i) gcd[(size_t)i] = (uint8_t)(i % E);
+    for (int64_t i = 0; i < GV * E / G; ++i) gsc[(size_t)i] = (uint8_t)(i / (E / G));
+    for (int64_t m = 0; m < GV; ++m) gid[(size_t)m] = (int32_t)m;
+    void* d_gx = dalloc((size_t)(GV * E * 2));
+    std::vector<RadParam> gps = { PI("M", GV), PI("n_embd", E), PI("n_vocab", GV), PI("group", G),
+                                  PS("dtype", "bf16") };
+    std::vector<RadTensor> gts = { T(dput(gid), RAD_I32, { GV }), T(dput(gcd), RAD_F8E4M3, { GV, E }),
+        T(dput(gsc), RAD_E8M0, { GV, E / G }), T(nullptr, RAD_F32, { 256 }), T(d_gx, RAD_BF16, { GV, E }) };
+    RadArgs ag = make_args(gts, gps);
+    const int rg = r->launch(&ag, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> gg((size_t)(GV * E), 0);
+    dget_into(d_gx, gg);
+    int64_t gwrong = 0, sub = 0;
+    for (int64_t i = 0; i < GV * E; ++i) {
+        const float p = rad_fp8e4m3_to_f32(gcd[(size_t)i]) * rad_e8m0_to_f32(gsc[(size_t)(i / G)]);
+        const uint16_t want = rad_f32_to_bf16(p), g = gg[(size_t)i];
+        const bool nan = (want & 0x7FFF) > 0x7F80;
+        gwrong += nan ? (g & 0x7FFF) <= 0x7F80 : g != want;
+        sub += p != 0.0f && std::fabs(p) < 0x1p-126f;
+    }
+    ok(what, rc == RAD_OK && wrong == 0 && nz > M * E / 2 && rt == RAD_E_DTYPE && rg == RAD_OK &&
+                 gwrong == 0 && sub > 0,
+       fmt("rc=%d, %lld of %lld entries differ, %lld nonzero; with a table rc=%d; grid rc=%d, "
+           "%lld of %lld differ from the cast table, %lld subnormal products", rc,
+           (long long)wrong, (long long)(M * E), (long long)nz, rt, rg, (long long)gwrong,
+           (long long)(GV * E), (long long)sub));
 }
 
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
