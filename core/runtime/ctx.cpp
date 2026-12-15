@@ -470,6 +470,7 @@ int Ctx::bind_ops() {
             if (all_host) dom = RAD_DOMAIN_HOST;
         }
         op_domain_[i].store((uint8_t)dom, std::memory_order_relaxed);
+        if (oi.optional_declined || oi.lora_declined) continue;
 
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
