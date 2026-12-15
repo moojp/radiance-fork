@@ -331,8 +331,8 @@ private:
             return key + " belongs under server:";
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
-        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
-                                  key == "pinned-numa-node"))
+        if (level != "memory" && (key == "host-mib" || key == "host-floor-mib" || key == "disk-tier" ||
+                                  key == "card-headroom-mib" || key == "pinned-numa-node"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -412,6 +412,13 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             if (int s = integer(it, 1, kMaxMib, &out->host_mib); s < 0) return s;
             continue;
         }
+        /* The bounds are config.h's (kMinHostFloorMib, kMaxHostFloorMib); the fleet warns below
+         * the default. */
+        if (k == "host-floor-mib") {
+            if (int s = integer(it, kMinHostFloorMib, kMaxHostFloorMib, &out->host_floor_mib); s < 0)
+                return s;
+            continue;
+        }
         if (k == "disk-tier") {
             if (int s = scalar_text(it, &out->disk_tier); s < 0) return s;
             continue;
@@ -449,6 +456,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
         if (!in(kMemoryFlagKeys, k)) {
             std::vector<std::string> valid = as_vector(kMemoryFlagKeys);
             valid.push_back("host-mib");
+            valid.push_back("host-floor-mib");
             valid.push_back("disk-tier");
             valid.push_back("card-headroom-mib");
             valid.push_back("pinned-numa-node");
@@ -1195,6 +1203,11 @@ void print_reference(FILE* to) {
         "\ncards: all | [N, ...]                  the cards models may use\n"
         "\nmemory:\n"
         "  host-mib: N                          pinned host RAM the process may hold\n"
+        "  host-floor-mib: N                    host RAM loads and parks leave free beside what is\n"
+        "                                       pinned, with more than one model; 2048 or more\n"
+        "                                       (8192). Pinned memory cannot be reclaimed: too little\n"
+        "                                       free while models swap can leave the host unable to\n"
+        "                                       respond\n"
         "  queue-reserve: N                     hardware queues each card keeps ready for its next\n"
         "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"

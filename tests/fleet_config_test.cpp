@@ -153,6 +153,32 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
 }
 
+TEST(host_floor_is_a_memory_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 8192);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 2048\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 2048);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 16384\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 16384);
+    const std::string top = std::to_string(fleet::kMaxHostFloorMib);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: " + top + "\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, fleet::kMaxHostFloorMib);
+    /* Below the minimum, past the top (the floor plus the loads' reservations stay in an int64_t)
+     * and anything but a whole number of MiB. */
+    CHECK(refused("memory:\n  host-floor-mib: 2047\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 0\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: -1\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: " + std::to_string(fleet::kMaxHostFloorMib + 1) +
+                  "\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 8G\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 4096.5\nmodels:\n  a: {model: /m/a.rad}\n"));
+    /* The fleet's own key: not a model's, not the defaults', not the server's. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad, host-floor-mib: 4096}\n"));
+    CHECK(refused("defaults:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("server:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
+}
+
 TEST(structured_values_are_spelled_for_their_flag) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n"

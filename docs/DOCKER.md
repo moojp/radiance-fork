@@ -167,10 +167,11 @@ The entries carry no `priority`, so the model used least recently gives way to t
 asks for. Priorities are strict: a model never displaces an idle one of higher priority, so with
 priorities on the small models MiniMax-Music3 and Hunyuan3D-2 waited out `scheduler.load-timeout`.
 On `tp1.yaml`, Flash-Next pins a 42 GiB expert pool in host memory and the fleet keeps 8 GiB of the
-host free; on a host with 61 GB of memory it is unloaded when another model loads and answered its
-next request after 17 to 19 s, loaded from its container again (its entry's `prefix-cache-mib: 1024`
-keeps its host pins within that host). Qwen-Image's `max-model-len` in both files keeps its cache
-grant within the cards beside the other models ([`README.md`](../README.md#run-without-docker)).
+host free (`memory.host-floor-mib`); on a host with 61 GB of memory it is unloaded when another
+model loads and answered its next request after 17 to 19 s, loaded from its container again (its
+entry's `prefix-cache-mib: 1024` keeps its host pins within that host). Qwen-Image's `max-model-len`
+in both files keeps its cache grant within the cards beside the other models
+([`README.md`](../README.md#run-without-docker)).
 
 Copy the directory to the serving host and fill in `.env` from `.env.example`. It sets the image,
 the models directory (mounted read-only at `/models`), the API key, the user and GPU

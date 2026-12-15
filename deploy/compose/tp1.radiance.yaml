@@ -15,13 +15,13 @@
 # which each take most of the card while they are on it.
 #
 # Flash-Next on one card pins its expert pool in host memory, 42 GiB, and the fleet keeps
-# 8 GiB of the host free beside what it pins. On a 64 GB host that leaves no room for another
-# model's host copy or host tables, so Flash-Next is unloaded when another model loads and
-# takes 17 to 19 s to answer the next request for it, read from its container again (10 s
-# of that is the read of 65 GiB); the other models then come back from their containers
-# too. A host with 96 GB or more keeps both. Measured on one Radeon AI PRO R9700 (32 GB) and
-# 61 GB of host memory: three rounds of one request to each model, in changing order, all
-# answered.
+# 8 GiB of the host free beside what it pins (memory.host-floor-mib). On a 64 GB host that
+# leaves no room for another model's host copy or host tables, so Flash-Next is unloaded
+# when another model loads and takes 17 to 19 s to answer the next request for it, read from
+# its container again (10 s of that is the read of 65 GiB); the other models then come back
+# from their containers too. A host with 96 GB or more keeps both. Measured on one Radeon AI
+# PRO R9700 (32 GB) and 61 GB of host memory: three rounds of one request to each model, in
+# changing order, all answered.
 server:
   host: "::"
   port: 8000

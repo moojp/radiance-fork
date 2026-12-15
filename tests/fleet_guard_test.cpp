@@ -68,11 +68,61 @@ struct FleetConfigCheckTestAccess {
                  "server: and cards: changes need a restart");
         CHECK(!fleet.check("memory:\n  host-mib: 4096\n" + original, path, &nf).empty());
         CHECK(!fleet.check("memory:\n  queue-reserve: 4\n" + original, path, &nf).empty());
+        CHECK_EQ(fleet.check("memory:\n  host-floor-mib: 4096\n" + original, path, &nf),
+                 "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart");
+        /* The default spelled out is no change. */
+        CHECK_EQ(fleet.check("memory:\n  host-floor-mib: 8192\n" + original, path, &nf), "");
+        /* The fleet's own key, named where it is misplaced or misspelled. */
+        CHECK(fleet.check(original + "    host-floor-mib: 4096\n", path, &nf).find(
+                  "host-floor-mib belongs under memory:") != std::string::npos);
+        CHECK(fleet.check("memory:\n  host-flor-mib: 4096\n" + original, path, &nf).find(
+                  "did you mean host-floor-mib?") != std::string::npos);
+        CHECK(fleet.check("memory:\n  host-floor-mib: 1024\n" + original, path, &nf).find(
+                  "memory.host-floor-mib must be in [2048, ") != std::string::npos);
         unchanged();
 
         const std::string bad_utf8 = original + "    metadata:\n      note: \"caf\xe9\"\n";
         CHECK(!fleet.check(bad_utf8, "<request body>", &nf).empty());
         unchanged();
+    }
+};
+
+/* memory.host-floor-mib is the margin every host check keeps: the one a load's engine is handed
+ * (its broker's host_margin, beside the reservations of loads in flight) and the one host_room
+ * subtracts from what the host has free. */
+struct FleetHostFloorTestAccess {
+    static void floor_is_the_host_margin() {
+        const std::string text = "memory:\n  host-floor-mib: 4096\nmodels:\n  primary:\n    model: /m/primary.rad\n";
+        FleetConfig config;
+        REQUIRE_EQ(parse(text, "floor.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* model = fleet.find("primary");
+        REQUIRE(model != nullptr);
+        Fleet::LoadBroker broker;
+        broker.f = &fleet;
+        broker.m = model;
+        CHECK_EQ(fleet.host_floor_, 4096 * kMiB);
+        CHECK_EQ(broker.host_margin(), 4096 * kMiB);
+        /* Another load's reservation is kept free too; this model's own is not counted twice. */
+        fleet.host_reserve_.fetch_add(512 * kMiB);
+        CHECK_EQ(broker.host_margin(), 4608 * kMiB);
+        model->pools_held.fetch_add(512 * kMiB);
+        CHECK_EQ(broker.host_margin(), 4096 * kMiB);
+        model->pools_held.store(0);
+        fleet.host_reserve_.store(0);
+
+        FleetConfig stock;
+        REQUIRE_EQ(parse("models:\n  primary:\n    model: /m/primary.rad\n", "floor.yaml", &stock), RAD_OK);
+        Fleet unchanged(stock);
+        CHECK_EQ(unchanged.host_floor_, (int64_t)8 << 30);
+
+        /* A floor past what any host has leaves no room, whatever the budget says. */
+        FleetConfig huge;
+        REQUIRE_EQ(parse("memory:\n  host-mib: 1048576\n  host-floor-mib: " +
+                         std::to_string(kMaxHostFloorMib) + "\nmodels:\n  primary:\n    model: /m/primary.rad\n",
+                         "floor.yaml", &huge), RAD_OK);
+        Fleet none(huge);
+        CHECK_EQ(none.host_room(), 0);
     }
 };
 
@@ -599,6 +649,9 @@ struct FleetSwapHoldTestAccess {
 
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
+}
+TEST(host_floor_is_the_host_margin) {
+    rad::fleet::FleetHostFloorTestAccess::floor_is_the_host_margin();
 }
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();

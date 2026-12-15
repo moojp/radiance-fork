@@ -359,9 +359,9 @@ namespace {
 
 /* The host memory still to be had, in bytes: the host's MemAvailable, or less where a memory
  * cgroup the process is in (a container's --memory) leaves less, since its OOM killer acts on
- * the cgroup's limit whatever the host has free. A park never leaves less than kHostFloor of it,
- * whatever the budget says: pinned pages cannot be reclaimed, and a host out of them stops
- * responding. */
+ * the cgroup's limit whatever the host has free. A park never leaves less than the host floor
+ * (memory.host-floor-mib, Fleet::host_floor_) of it, whatever the budget says: pinned pages cannot
+ * be reclaimed, and a host out of them stops responding. */
 int64_t host_available() {
     long long kb = -1;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
@@ -372,7 +372,6 @@ int64_t host_available() {
     }
     return std::min(kb < 0 ? INT64_MAX : (int64_t)kb * 1024, cgroup_least_room());
 }
-constexpr int64_t kHostFloor = (int64_t)8 << 30;
 /* Host room a fill from the drive leaves for the next load's pools and staging. */
 constexpr int64_t kFillSlack = (int64_t)2 << 30;
 /* dev_page_promote's unit: the paging chunk. */
@@ -386,6 +385,7 @@ public:
 private:
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
+    friend struct FleetHostFloorTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -404,7 +404,7 @@ private:
             return f->load_host_room(*m, own, own);
         }
         int64_t host_margin() override {
-            return kHostFloor + std::max<int64_t>(f->host_reserve_.load() - m->pools_held.load(), 0);
+            return f->host_floor_ + std::max<int64_t>(f->host_reserve_.load() - m->pools_held.load(), 0);
         }
         int64_t flex_kv_max_tokens() override {
             return m->entry.flex.kv_max_tokens >= 0 ? m->entry.flex.kv_max_tokens : -1;
@@ -691,6 +691,9 @@ private:
     /* Startup-immutable (reload refuses card-headroom-mib changes), read locklessly from engines
      * and background threads so `fc_ = std::move(nf)` in reload() cannot race on it. */
     const std::map<int, int64_t> card_headroom_mib_;
+    /* memory.host-floor-mib in bytes: host memory loads and parks leave free. Startup-immutable
+     * (reload refuses a change), for the same reason. */
+    const int64_t      host_floor_;
     mutable std::mutex view_mu_;
     View               view_;
     View   view() const { std::lock_guard<std::mutex> lk(view_mu_); return view_; }
@@ -741,6 +744,7 @@ Fleet::Fleet(FleetConfig fc)
            fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
       caps_cache_(fc_.capabilities_cache),
       card_headroom_mib_(fc_.card_headroom_mib),
+      host_floor_(fc_.host_floor_mib * kMiB),
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -764,18 +768,34 @@ Fleet::Fleet(FleetConfig fc)
         queue_reserve_ = (int)std::min<int64_t>(fc_.queue_reserve, kMaxQueuesAhead);
         queue_keep_ = std::min(kKeepQueues, queue_reserve_);
     }
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    const int64_t host = pages > 0 && page > 0 ? (int64_t)pages * page : 0;
+    const int64_t room = std::min(host, cgroup_least_room());
     if (fc_.host_mib > 0) {
         host_budget_ = fc_.host_mib * kMiB;
     } else {
-        const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
         /* Three quarters of the host for everything the process pins (parked copies and the
          * engines' own pinned pools); the rest is the system's. Loads read the container with
-         * direct I/O, so the page cache needs little, and host_room keeps kHostFloor of
+         * direct I/O, so the page cache needs little, and host_room keeps the host floor of
          * MemAvailable free whatever the budget says. In a memory cgroup with less room than the
          * host has (a container's --memory), three quarters of that room. */
-        const int64_t host = pages > 0 && page > 0 ? (int64_t)pages * page : 0;
-        host_budget_ = std::min(host, cgroup_least_room()) / 4 * 3;
+        host_budget_ = room / 4 * 3;
     }
+    /* The floor holds while the fleet serves more than one model (use_broker); a reload can add
+     * the second, so the file's value is checked whatever the count. A floor the host cannot leave
+     * free pins nothing: every load is refused, each with the floor as its reason, and this says
+     * so once before the first. */
+    if (room > 0 && host_floor_ >= room)
+        RAD_WARN("memory: memory.host-floor-mib keeps %s of host memory free and %s has %s: while "
+                 "more than one model is configured, no model can pin host memory and every load "
+                 "will be refused", humanb(host_floor_).c_str(),
+                 room < host ? "the process's memory cgroup" : "the host", humanb(room).c_str());
+    else if (fc_.host_floor_mib < kDefaultHostFloorMib)
+        RAD_WARN("memory: the fleet keeps %s of host memory free beside what it pins "
+                 "(memory.host-floor-mib, while more than one model is configured), below the "
+                 "default %s; pinned memory cannot be reclaimed, so with too little free while "
+                 "models swap the host can stop responding",
+                 humanb(host_floor_).c_str(), humanb(kDefaultHostFloorMib * kMiB).c_str());
 }
 
 void Fleet::publish_view() {
@@ -1956,7 +1976,7 @@ int64_t Fleet::host_held() {
 
 int64_t Fleet::host_room() {
     return std::max<int64_t>(std::min(host_budget_ - host_held(),
-                                      host_available() - host_reserve_.load() - kHostFloor), 0);
+                                      host_available() - host_reserve_.load() - host_floor_), 0);
 }
 
 bool Fleet::release_spares(const std::vector<Model*>& parked, int64_t need) {
@@ -2008,7 +2028,7 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     {
         /* There already: a warm-up needs no budget for a pin that leaves the host its floor. */
         std::lock_guard<std::recursive_mutex> room(room_mu_);
-        if (host_available() - host_reserve_.load() + own - kHostFloor >= need) {
+        if (host_available() - host_reserve_.load() + own - host_floor_ >= need) {
             commit_reservation();
             return true;
         }
@@ -2043,15 +2063,16 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
         if (ok || i + 1 >= tries) break;
         if (i == 0)
             RAD_INFO("model %s: waiting for %s of host memory to pin (%s available, %s of it kept "
-                     "free)", m.entry.name.c_str(), humanb(need).c_str(),
-                     humanb(host_available()).c_str(), humanb(kHostFloor).c_str());
+                     "free, memory.host-floor-mib)", m.entry.name.c_str(), humanb(need).c_str(),
+                     humanb(host_available()).c_str(), humanb(host_floor_).c_str());
         /* A host that every other model has left has no more to give, and the rest of the load
          * timeout would pass with nothing changing. */
         if ((i >= 150 || (exact && i >= 10)) && alone_on_host(m)) {
             RAD_INFO("model %s: %s of host memory to pin is not there with every other model "
-                     "unloaded (%s available, %s of it kept free)", m.entry.name.c_str(),
+                     "unloaded (%s available, %s of it kept free, memory.host-floor-mib)",
+                     m.entry.name.c_str(),
                      humanb(need).c_str(), humanb(host_available()).c_str(),
-                     humanb(kHostFloor).c_str());
+                     humanb(host_floor_).c_str());
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2066,7 +2087,7 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
     /* A load is held to the host's floor alone; the budget (--host-mib) is what parks' copies may
      * fill, and pinned tables past it are no reason to clear out the other models. */
     auto fits = [&] {
-        return force ? host_available() - host_reserve_.load() + own - kHostFloor >= need
+        return force ? host_available() - host_reserve_.load() + own - host_floor_ >= need
                      : host_room() >= need;
     };
     if (fits()) return true;
@@ -2694,7 +2715,7 @@ void Fleet::load_op(Model& m) {
                 const bool exact = !loading_beside(m);
                 (void)make_host_room(pools, &m, !warm, !warm && (exact || i >= 50),
                                      !warm && (i >= 150 || (exact && i >= 10)));
-                free_host = host_available() - host_reserve_.load() - kHostFloor;
+                free_host = host_available() - host_reserve_.load() - host_floor_;
                 if (free_host >= pools || g_stop.load() || warm) break;
                 /* Every other model is unloaded: the host has no more to give. */
                 if (exact && i >= 10 && alone_on_host(m)) break;
@@ -2705,7 +2726,8 @@ void Fleet::load_op(Model& m) {
             if (free_host < pools) {
                 const std::string w = "it pins " + humanb(pools) + " of host memory and only " +
                                       humanb(std::max<int64_t>(free_host, 0)) +
-                                      " can be made free above the host's floor";
+                                      " can be made free above the host's floor (" + humanb(host_floor_) +
+                                      ", memory.host-floor-mib)";
                 room.unlock();
                 fail(m, w);
                 return;
@@ -3269,8 +3291,9 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
-    if (nf.host_mib != fc_.host_mib || nf.queue_reserve != fc_.queue_reserve)
-        return "memory.host-mib and memory.queue-reserve changes need a restart";
+    if (nf.host_mib != fc_.host_mib || nf.host_floor_mib != fc_.host_floor_mib ||
+        nf.queue_reserve != fc_.queue_reserve)
+        return "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart";
     for (const ModelEntry& e : nf.models) {
         for (int c : e.cards)
             if (std::find(cards_.begin(), cards_.end(), c) == cards_.end())

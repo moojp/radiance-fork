@@ -1003,6 +1003,7 @@ utilisation fraction:
 | `memory.gpu-memory-mib` | VRAM claimed on every card; inverse of `gpu-headroom-mib` (headroom is the card less N). The two cannot be combined |
 | `host-pool-mib` | the pinned host tier for weights, all ranks' shares together |
 | `memory.host-headroom-mib` | host RAM left free for the system at startup (default 4096); a snapshot store's floor takes back the shortfall from it, down to 1 GiB |
+| `memory.host-floor-mib` | a fleet's, with more than one model: host RAM its loads and parks leave free beside what it pins (default 8192, 2048 or more); a model's bringup keeps the larger of its own `host-headroom-mib` and the floor plus what loads in flight will pin |
 | `weights-disk-tier` | the file tier for weights, read from the container; needs `O_DIRECT` |
 | `max-model-len`, `max-num-seqs` | the KV cache's bound |
 | `kv-resident` | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card; off by default. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing; ignored with a warning on an architecture that cannot stream (docs/KV-STREAMING.md) |

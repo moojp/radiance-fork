@@ -2598,9 +2598,10 @@ int Engine::plan() {
                     emb_on_card_why_ = "the host cannot pin it beside what the fleet holds";
                 } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram) {
                     RAD_ERR("model %s: the tables placed in host memory cannot be pinned: %s of memory "
-                            "is available and the fleet keeps %s free beside them",
+                            "is available and the fleet keeps %s free beside them "
+                            "(memory.host-floor-mib and the loads in flight)",
                             cfg_.served_model_name.c_str(),
-                            humanb(meminfo_bytes("MemAvailable")).c_str(),
+                            humanb(std::min(meminfo_bytes("MemAvailable"), cgroup_least_room())).c_str(),
                             humanb(broker_->host_margin()).c_str());
                     return RAD_E_NOMEM;
                 }
@@ -2637,8 +2638,10 @@ int Engine::plan() {
             /* All that was counted on still has to be there. */
             if (!broker_->host_pools_room()) {
                 RAD_ERR("model %s: the host memory it counted on cannot be pinned: %s of memory is "
-                        "available and the fleet keeps %s free beside it",
-                        cfg_.served_model_name.c_str(), humanb(meminfo_bytes("MemAvailable")).c_str(),
+                        "available and the fleet keeps %s free beside it (memory.host-floor-mib and "
+                        "the loads in flight)",
+                        cfg_.served_model_name.c_str(),
+                        humanb(std::min(meminfo_bytes("MemAvailable"), cgroup_least_room())).c_str(),
                         humanb(broker_->host_margin()).c_str());
                 return RAD_E_NOMEM;
             }

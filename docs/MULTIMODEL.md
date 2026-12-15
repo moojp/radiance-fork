@@ -143,5 +143,5 @@ While a model loads, its `/admin/fleet` row and its card in `GET /v1/models` car
 ## Current Limitations
 
 - A model's `tp` and `cards` assignment is fixed per YAML entry (a `tp: 2` entry will not dynamically shrink to `tp: 1` when one card is busy).
-- Changing `server.host`, `server.port`, `cards`, or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
+- Changing `server.host`, `server.port`, `cards`, `memory.host-floor-mib` or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
 - In-flight requests are drained up to `scheduler.drain-timeout` before a model is evicted or unloaded.
