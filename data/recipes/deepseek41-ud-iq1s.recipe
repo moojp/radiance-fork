@@ -1,9 +1,9 @@
 # deepseek41-ud-iq1s.recipe -- DeepSeek-V4.1-Flash-1017 from the official release at Unsloth's UD-IQ1_S per-tensor mix:
 # routed experts iq1_s / iq2_xxs (gate_up iq1_s in 34 layers and iq2_xxs in 6, down iq1_s in 20 and iq2_xxs in 20),
 # attention and shared expert q6_K / q5_K / q8_0, the Engram table iq4_nl, norms and small tensors cast to their stored
-# float type, the DSpark drafter's experts kept as the release's MXFP4 (no rule; MXFP4 is not served, so the container
-# serves with num-speculative-tokens: 0). The `ggml` quantiser runs llama.cpp's own searches, so the encodings are the
-# ones the GGUF gives; iq1_s and iq2_xxs need --imatrix. 251.07 GiB.
+# float type, the DSpark drafter's experts iq4_nl (the release stores them as MXFP4, which is not served, so declare
+# refuses them as they are). The `ggml` quantiser runs llama.cpp's own searches, so the encodings are the ones the GGUF
+# gives; iq1_s and iq2_xxs need --imatrix. About 251.5 GiB.
 #
 #   scripts/engram_tables.py <DeepSeek-V4.1-Flash-1017 dir> engram-tables.safetensors   (the release ships none)
 #   scripts/imatrix_merge.py imatrix_unsloth.gguf_file imatrix-merged.gguf
@@ -1241,7 +1241,9 @@ blk.40.attn_q_a.weight  cast  dtype=bf16
 blk.40.attn_q_a_norm.weight  cast  dtype=f32
 blk.40.attn_q_b.weight  cast  dtype=bf16
 blk.40.attn_sinks.weight  cast  dtype=f32
+blk.40.ffn_down_exps.*.weight  ggml  type=iq4_nl
 blk.40.ffn_down_shexp.weight  cast  dtype=bf16
+blk.40.ffn_gate_up_exps.*.weight  ggml  type=iq4_nl
 blk.40.ffn_gate_up_shexp.weight  cast  dtype=bf16
 blk.40.ffn_norm.weight  cast  dtype=f32
 blk.40.glm_router.correction  cast  dtype=f32
@@ -1268,7 +1270,9 @@ blk.41.attn_q_a.weight  cast  dtype=bf16
 blk.41.attn_q_a_norm.weight  cast  dtype=f32
 blk.41.attn_q_b.weight  cast  dtype=bf16
 blk.41.attn_sinks.weight  cast  dtype=f32
+blk.41.ffn_down_exps.*.weight  ggml  type=iq4_nl
 blk.41.ffn_down_shexp.weight  cast  dtype=bf16
+blk.41.ffn_gate_up_exps.*.weight  ggml  type=iq4_nl
 blk.41.ffn_gate_up_shexp.weight  cast  dtype=bf16
 blk.41.ffn_norm.weight  cast  dtype=f32
 blk.41.glm_router.correction  cast  dtype=f32
@@ -1295,7 +1299,9 @@ blk.42.attn_q_a.weight  cast  dtype=bf16
 blk.42.attn_q_a_norm.weight  cast  dtype=f32
 blk.42.attn_q_b.weight  cast  dtype=bf16
 blk.42.attn_sinks.weight  cast  dtype=f32
+blk.42.ffn_down_exps.*.weight  ggml  type=iq4_nl
 blk.42.ffn_down_shexp.weight  cast  dtype=bf16
+blk.42.ffn_gate_up_exps.*.weight  ggml  type=iq4_nl
 blk.42.ffn_gate_up_shexp.weight  cast  dtype=bf16
 blk.42.ffn_norm.weight  cast  dtype=f32
 blk.42.glm_router.correction  cast  dtype=f32
