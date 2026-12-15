@@ -489,6 +489,10 @@ struct GtState {
      * allocation however the class shapes differ. */
     uint64_t slab = 0;
     int64_t  slab_bytes = 0;
+    /* Whether this tail's bytes are in the process's per-card ledger (GtClaims::committed). Set
+     * when the arm succeeds, and only then does the teardown give them back: an open that fails
+     * half-way must not subtract a slab it never added. */
+    bool     ledger_added = false;
     int      slots = 0;              /* experts mirrored */
     int64_t  stride = 0;             /* the widest layer's stride */
     std::vector<GtLayer> layers;     /* [kCtMaxLayers] */
