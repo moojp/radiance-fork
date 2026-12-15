@@ -230,6 +230,124 @@ struct FleetReloadTestAccess {
     }
 };
 
+/* #1262: a model no other model can be beside is granted what it can use, not its need alone. */
+struct FleetClaimTestAccess {
+    static std::unique_ptr<Fleet> fleet_of(const std::string& yaml) {
+        FleetConfig cfg;
+        CHECK_EQ(parse(yaml, "claim.yaml", &cfg), RAD_OK);
+        auto fleet = std::make_unique<Fleet>(cfg);
+        fleet->cards_ = { 0, 1 };
+        fleet->auto_cards_ = { 0, 1 };
+        return fleet;
+    }
+    static bool alone(Fleet& fleet, const char* name, const std::vector<int>& cards) {
+        CHECK(fleet.find(name) != nullptr);
+        return fleet.cards_to_itself(name, cards);
+    }
+
+    static void cards_to_itself_follows_groups_and_cards() {
+        /* Two models that may both be placed on every card share them. */
+        auto f = fleet_of("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        /* Exclusive partners never stand beside each other. */
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 0, 1 }));
+        /* A third model outside the group may come onto the cards. */
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                     "  c: {model: /m/c.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        /* Unless its own cards are elsewhere, for a and b on theirs. */
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad, cards: [0]}\n"
+                     "  c: {model: /m/c.rad, cards: [1]}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "c", { 1 }));
+        /* No group: each model on a card of its own. */
+        f = fleet_of("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad, cards: [1]}\n");
+        CHECK(alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 1 }));
+        /* An unpinned model may be placed on both: beside a on card 0, alone on card 1. */
+        f = fleet_of("models:\n  a: {model: /m/a.rad, cards: [0]}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        CHECK(!alone(*f, "b", { 0 }));
+        CHECK(alone(*f, "b", { 1 }));
+        CHECK(!alone(*f, "b", { 0, 1 }));
+        /* A together group loads its members side by side. */
+        f = fleet_of("groups:\n  pair: {together: [a, b]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        /* Exclusive with b but not with c: c may still be beside a. */
+        f = fleet_of("groups:\n  one: {exclusive: [a, b]}\n  two: {exclusive: [b, c]}\n"
+                     "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                     "  c: {model: /m/c.rad}\n");
+        CHECK(!alone(*f, "a", { 0 }));
+        CHECK(alone(*f, "b", { 0 }));
+    }
+
+    /* grant() on the card: the claim comes from the room there, so it needs a discrete device
+     * with some. */
+    static bool room_for_test(int64_t bytes) {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || dev_integrated(0) || p.vram_free < bytes) {
+            radtest::skip("needs a discrete device with free VRAM");
+            return false;
+        }
+        return true;
+    }
+    static int64_t grant_of(const std::string& yaml, int64_t need, int64_t want) {
+        FleetConfig cfg;
+        CHECK_EQ(parse(yaml, "claim-grant.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        for (const auto& entry : cfg.models)
+            fleet.front_.add(entry.name, {}, cfg.load_timeout_ms, false);
+        fleet.cards_ = { 0 };
+        fleet.auto_cards_ = { 0 };
+        Fleet::Model* m = fleet.find("a");
+        CHECK(m != nullptr);
+        if (!m) return -1;
+        /* Not waited on: a warm load takes the room there is or none. */
+        m->warm.store(true);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = need;
+        ask.want = want;
+        int64_t granted = 0;
+        std::string why;
+        CHECK_EQ(fleet.grant(*m, ask, &granted, &why), (int)RAD_OK);
+        /* The fleet plans its next load on the claim without the raise. */
+        CHECK(m->claim == granted || m->claim == need);
+        CHECK(m->claim <= granted);
+        return granted;
+    }
+
+    static void grant_gives_want_to_a_model_alone_on_its_cards() {
+        constexpr int64_t MiB = (int64_t)1 << 20;
+        if (!room_for_test(2048 * MiB)) return;
+        const std::string excl = "groups:\n  one: {exclusive: [a, b]}\n"
+                                 "models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n";
+        /* Alone: what it can use. Beside another model: its need, as before. */
+        CHECK_EQ(grant_of(excl, 256 * MiB, 1024 * MiB), 1024 * MiB);
+        CHECK_EQ(grant_of("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n", 256 * MiB,
+                          1024 * MiB),
+                 256 * MiB);
+        /* More than the card has: as much as there is room for, less the cushion. */
+        RadDeviceProps p{};
+        REQUIRE_EQ(rad_dev_props(0, &p), RAD_OK);
+        const int64_t most = grant_of(excl, 256 * MiB, p.vram_bytes * 2);
+        CHECK(most > 256 * MiB);
+        CHECK(most <= p.vram_free - 256 * MiB);
+        /* A claim the configuration fixes stays as it is. */
+        CHECK_EQ(grant_of("groups:\n  one: {exclusive: [a, b]}\n"
+                          "models:\n  a: {model: /m/a.rad, gpu-memory-mib: 512}\n"
+                          "  b: {model: /m/b.rad}\n",
+                          256 * MiB, 1024 * MiB),
+                 512 * MiB);
+    }
+};
+
 struct FleetSwapHoldTestAccess {
     struct Fixture {
         std::unique_ptr<Fleet> fleet;
@@ -597,6 +715,12 @@ struct FleetSwapHoldTestAccess {
 }  // namespace
 }  // namespace rad::fleet
 
+TEST(cards_to_itself_follows_groups_and_cards) {
+    rad::fleet::FleetClaimTestAccess::cards_to_itself_follows_groups_and_cards();
+}
+TEST(grant_gives_want_to_a_model_alone_on_its_cards) {
+    rad::fleet::FleetClaimTestAccess::grant_gives_want_to_a_model_alone_on_its_cards();
+}
 TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
     rad::fleet::FleetConfigCheckTestAccess::exercise();
 }

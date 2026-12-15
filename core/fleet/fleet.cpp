@@ -384,6 +384,7 @@ public:
     int run();
 
 private:
+    friend struct FleetClaimTestAccess;
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
@@ -451,7 +452,7 @@ private:
         /* Under mu_ (HTTP threads read them). */
         std::vector<int> cards, last_cards;
         int64_t     charge = 0;          /* bytes it holds on each card when wholly on the cards */
-        int64_t     claim = 0;           /* its grant, or the guess before one */
+        int64_t     claim = 0;           /* its grant, or the guess before one; never the raise */
         /* A one-step model serving with weights read in place from host memory because its cards
          * had no room for them (§7.5): they are not room owed to its cards, and they move on only
          * into free memory. */
@@ -663,6 +664,7 @@ private:
     std::vector<std::string> adapters_of(const std::string& name);
     std::string metrics();
     std::vector<std::string> group_partners(const std::string& name, Group::Kind kind) const;
+    bool   cards_to_itself(const std::string& name, const std::vector<int>& cards) const;
     void   keep_partners(const Model& m, std::vector<Resident>* res) const;
     std::vector<size_t> exclusive_victims(const Model& m);
     int64_t free_on(int card) const;
@@ -982,6 +984,24 @@ std::vector<std::string> Fleet::group_partners(const std::string& name, Group::K
             if (o != name && std::find(out.begin(), out.end(), o) == out.end()) out.push_back(o);
     }
     return out;
+}
+
+/* No other model can be resident on `cards` beside model `name`: each one that may be placed on
+ * any of them (its models.NAME.cards, else the auto-placement pool) is an exclusive partner of
+ * it. From the configuration alone, which a reload replaces only once the load workers are
+ * joined. */
+bool Fleet::cards_to_itself(const std::string& name, const std::vector<int>& cards) const {
+    std::vector<std::string> excl;
+    for (const Group& g : fc_.groups)
+        if (g.kind == Group::Kind::Exclusive &&
+            std::find(g.members.begin(), g.members.end(), name) != g.members.end())
+            excl.insert(excl.end(), g.members.begin(), g.members.end());
+    for (const ModelEntry& e : fc_.models) {
+        if (e.name == name || std::find(excl.begin(), excl.end(), e.name) != excl.end()) continue;
+        for (int c : e.cards.empty() ? default_cards() : e.cards)
+            if (std::find(cards.begin(), cards.end(), c) != cards.end()) return false;
+    }
+    return true;
 }
 
 std::vector<size_t> Fleet::exclusive_victims(const Model& m) {
@@ -2250,15 +2270,46 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     std::map<int, int64_t> need;
     for (int c : ask.cards)
         need[c] = std::max<int64_t>(claim - dev_owner_bytes(m.engine ? m.engine->owner() : 0, c), 0);
+    /* `granted` is what the card holds for it; `claim` stays what its next load plans on. */
+    int64_t granted_bytes = claim;
     auto commit_claim = [&](int64_t granted) {
         std::lock_guard<std::mutex> lk(mu_);
-        m.claim = granted;
+        m.claim = claim;
+        granted_bytes = granted;
         for (Reservation& r : reserved_)
             if (r.m == &m) {
                 r.owner = m.engine ? m.engine->owner() : 0;
                 r.cards = ask.cards;
                 r.claim = granted;
             }
+    };
+    /* A model no other model can be beside (cards_to_itself) is granted what it can use, as far
+     * as its cards have room, as a one-model process takes its card: held to its need, it loaded
+     * with a few GiB of experts and grew the rest 1 GiB at a time only after its first prompts
+     * (#1262). Measured once make_room has made room for `need`, under the same room_mu_ hold, so
+     * the room it looks for and waits on is unchanged, and no other load lands on it meanwhile.
+     * The raise is the card's room now, not its next load's plan: m.claim keeps the claim without
+     * it, and the charge is what the engine backs. Not on an integrated GPU, whose room is the
+     * host memory the others pin. A model a reload later lets beside it makes room from it as
+     * from any resident, by its park or unload. */
+    bool may_raise = !cfg.given.count("--gpu-memory-mib") && ask.want > claim &&
+                     !ask.cards.empty() && cards_to_itself(m.entry.name, ask.cards);
+    for (int c : ask.cards)
+        if (dev_integrated(c)) may_raise = false;
+    auto widened = [&]() -> int64_t {
+        if (!may_raise) return claim;
+        trim_spares(ask.cards);
+        /* room_on alone: the claim's split allocates on top of what the engine holds already. */
+        int64_t avail = INT64_MAX;
+        for (int c : ask.cards) avail = std::min(avail, room_on(c));
+        /* The cushion try_empty_card_cap leaves for VRAM fragmentation when paging back in. */
+        const int64_t w = std::min(ask.want, avail - 256 * kMiB);
+        if (w <= claim) return claim;
+        RAD_INFO("model %s: fleet claim raised from %s to %s on card(s) %s (no other model can be "
+                 "on them; it could use %s)",
+                 m.entry.name.c_str(), humanb(claim).c_str(), humanb(w).c_str(),
+                 cards_str(ask.cards).c_str(), humanb(ask.want).c_str());
+        return w;
     };
     /* A model whose one-sequence KV floor (kv_one) pushes its claim past an entire empty card
      * (e.g. an image generator with default max-model-len 33600 on a 32 GiB card) cannot satisfy
@@ -2318,7 +2369,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
      * before it carries on). */
     Engine* const eng = m.engine.get();
     if (eng) eng->bringup_pause();
-    int wrc = make_room_waiting(m, need, why, [&] { commit_claim(claim); },
+    int wrc = make_room_waiting(m, need, why, [&] { commit_claim(widened()); },
                                 m.warm.load() ? 0 : -1, try_empty_card_cap);
     if (wrc < 0 && !g_stop.load() && cards_of(m).size() > ask.cards.size()) {
         /* If another card can now serve this model (either because we just learned a larger real
@@ -2359,7 +2410,7 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
         }
         return wrc;
     }
-    *grant = claim;
+    *grant = granted_bytes;
     return RAD_OK;
 }
 
@@ -2840,7 +2891,7 @@ void Fleet::load_op(Model& m) {
         fail(m, "it stopped before it served (see the log)");
         return;
     }
-    /* What it holds on each card: everything its engine allocated, never below the grant. */
+    /* What it holds on each card: everything its engine allocated, never below its claim. */
     int64_t charge = 0;
     for (int c : chosen) charge = std::max(charge, dev_owner_bytes(raw->owner(), c));
     const double took = secs_since(t0);

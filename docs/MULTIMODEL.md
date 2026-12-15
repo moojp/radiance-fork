@@ -10,6 +10,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
 - **Card ledger (fixed vs. flex memory):**
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.
+  - A model no other model can share its cards with (every model that may be placed on them is an `exclusive` partner, or none may) loads with the memory it would take alone, as far as the cards have room (not on an integrated GPU); others load with their fixed memory and flex floors and grow from there.
 - **Parking & eviction:** When a requested model needs VRAM held by an idle model, the fleet either **parks** the idle model (moving weights to host RAM or `memory.disk-tier` for fast restore) or **unloads** it.
 - **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving.
 - **Hot reload:** Send `SIGHUP` or `POST /admin/reload` to re-read `radiance.yaml` (adding/removing models and updating fleet parameters without restarting the front).
