@@ -1128,12 +1128,14 @@ int body(const RadArgs* a, RadStream stream) {
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
     if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
-#define MX_SMALL_AG32(CH)                                                                          \
-    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true, CH>), dim3(((long)m.N + 63) / 64, rows),\
-             dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,           \
-             s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
+#define MX_SMALL_AG32(CT, CH)                                                                      \
+    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, CT, true, CH>),                                  \
+             dim3(((long)m.N + 64 * CT - 1) / (64 * CT), rows), dim3(128), 0,                      \
+             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
+             w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
-        return chain ? MX_SMALL_AG32(r4dchain) : MX_SMALL_AG32(R4dUnchained);
+        if (m.T > 32) return chain ? MX_SMALL_AG32(2, r4dchain) : MX_SMALL_AG32(2, R4dUnchained);
+        return chain ? MX_SMALL_AG32(1, r4dchain) : MX_SMALL_AG32(1, R4dUnchained);
 #undef MX_SMALL_AG32
     }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
