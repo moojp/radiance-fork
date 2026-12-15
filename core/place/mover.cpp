@@ -852,7 +852,12 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.h2d_bytes += (uint64_t)p.bytes;
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
-    /* The DMA engine does the waiting and no queue is ordered with the list: on the compute
+    /* Prefill staging is itself step-critical: yielding the whole upstream link to lane-1 P2P
+     * collectives leaves it idle and delays every later layer. On 4x gfx1201, a 20K ERNIE-5.5
+     * prompt takes 12.45 s against 13.89 s with RAD_COPY_YIELD, at identical staged and collective
+     * bytes. Decode's mover swaps still yield in flush_moves().
+     *
+     * The DMA engine does the waiting and no queue is ordered with the list: on the compute
      * stream it would run between the kernels instead of beside them, and a stream of its own
      * costs a hardware queue (rad_memcpy_list_event). Each list also goes behind the one before,
      * so stage_read_ stands for every list issued (wait_stage). */
@@ -861,7 +866,7 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
     if (after) stage_after_.assign(after->begin(), after->end());
     stage_after_.push_back(stage_read_);
     const RadEvent fin[2] = {done, stage_read_};
-    RAD_TRY(rad_memcpy_list_event(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
+    RAD_TRY(rad_memcpy_list_event(stage_segs_.data(), (int)stage_segs_.size(), 0,
                                   stage_after_.data(), (int)stage_after_.size(), fin, 2, mover_));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
