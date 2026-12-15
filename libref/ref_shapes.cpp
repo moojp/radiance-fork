@@ -2342,11 +2342,16 @@ SHAPE_FN(gemm_nt_q_gated) {
     const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group");
     const char* q = gs(p, n_p, "dtype");
     const bool a8 = q && std::strcmp(q, "fp8a8") == 0;
-    if (!a8 || N <= 0 || K <= 0 || group <= 0 || (N & 1)) return RAD_E_UNSUPPORTED;
+    /* i8a8h: the rotated int8 trunk's form, a bf16 weight scale per (row, 128 of K). */
+    const bool i8h = q && std::strcmp(q, "i8a8h") == 0;
+    if ((!a8 && !i8h) || N <= 0 || K <= 0 || group <= 0 || (N & 1)) return RAD_E_UNSUPPORTED;
     const int64_t n  = N / 2;
     const int64_t kb = (K + group - 1) / group;
     const int64_t nb = (N + group - 1) / group;
     const int64_t ng = scale_groups(n, group);
+    if (i8h)
+        return Opd().t(RAD_I8, { M, K }).f32({ M, kb }).t(RAD_I8, { N, K }).bf16({ N, kb })
+            .t(RAD_I8, { M, n }).f32({ M, ng }).bf16({ M, n }).finish("gemm_nt_q_gated", operand, out);
     return Opd().fp8({ M, K }).f32({ M, kb }).fp8({ N, K }).bf16({ nb, kb })
         .fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).finish("gemm_nt_q_gated", operand, out);
 }

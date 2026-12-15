@@ -645,6 +645,12 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
 
     const bool mx = B->dtype == RAD_FP4E2M1;
+    /* At i8a8h (the rotated int8 trunk) the codes are the next linear's input in the Hadamard
+     * domain: each 128-column group is rotated before its int8 codes, as gated_had_quant_i8g
+     * writes them (had_quant_act_i8g's arithmetic over the gated product). */
+    const char* dt = p_str(a, "dtype", nullptr);
+    const bool rot = dt && std::strcmp(dt, "i8a8h") == 0;
+    if (rot && (q->dtype != RAD_I8 || g != 128 || n % 128)) return RAD_E_UNSUPPORTED;
     const Scales SA = make_scales(as_, M, K, false);
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
@@ -664,6 +670,8 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
             if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
             v[(size_t)i] = bf16_to_f32(h);
         }
+        if (rot)
+            for (int64_t k0 = 0; k0 < n; k0 += 128) fwht(v.data() + k0, 128);
         fp8_row(v.data(), n, g, q, s, m);
     }
     return RAD_OK;

@@ -5895,6 +5895,61 @@ TEST(op_gemm_nt_q_gated_is_the_pair) {
     CHECK(differs > M * nout / 4);
 }
 
+/* The same fold at i8a8h, the rotated int8 trunk (Qwen4-35B-A3B's shared expert): int8 codes and a
+ * bf16 weight scale per (row, 128 of K), and the gated product's codes rotated 128 wide before
+ * quantising. Its pair in libref is gemm_nt_q at i8a8h, gated_quant_fp8 for the bf16 product, then
+ * had_quant_act_i8g over that product (the device's gated_had_quant_i8g in two steps); every byte
+ * must agree, and the codes must differ from an unrotated quantiser's, or the case could not tell
+ * the rotation was applied. */
+TEST(op_gemm_nt_q_gated_i8a8h_is_the_pair) {
+    const int64_t M = 3, K = 256, nout = 256, N = 2 * nout;
+    const int64_t kb = K / 128, ng = nout / 128;
+    uint32_t rs = 0x930u;
+    auto rnd = [&]() {
+        rs = rs * 1664525u + 1013904223u;
+        return (int32_t)((rs >> 13) & 0xffu) - 128;
+    };
+    T a_(RAD_I8, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) a_.mem[(size_t)i] = (uint8_t)(int8_t)std::max(-127, rnd());
+    T b_(RAD_I8, {N, K});
+    for (int64_t i = 0; i < N * K; ++i) b_.mem[(size_t)i] = (uint8_t)(int8_t)std::max(-127, rnd());
+    T as(RAD_F32, {M, kb});
+    for (int64_t i = 0; i < M * kb; ++i) st_dt(RAD_F32, as.t.data, i, 0.01f + 0.005f * (float)i);
+    T bs(RAD_BF16, {N, kb});
+    for (int64_t i = 0; i < N * kb; ++i) st_dt(RAD_BF16, bs.t.data, i, 0.002f + 0.0001f * (float)(i % 37));
+
+    T q1(RAD_I8, {M, nout}), s1(RAD_F32, {M, ng}), y1(RAD_BF16, {M, nout});
+    CHECK_OK(run("gemm_nt_q_gated", A().t(a_).t(as).t(b_).t(bs).t(q1).t(s1).t(y1)
+          .i("M", M).i("N", N).i("K", K).i("group", 128)
+          .s("dtype", "i8a8h").s("act", "silu")));
+
+    T y(RAD_BF16, {M, N});
+    CHECK_OK(run("gemm_nt_q", A().t(a_).t(as).t(b_).t(bs).t(y)
+          .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h")));
+    T qx(RAD_I8, {M, nout}), sx(RAD_F32, {M, ng}), y2(RAD_BF16, {M, nout});
+    CHECK_OK(run("gated_quant_fp8", A().t(y).t(qx).t(sx).t(y2)
+          .i("M", M).i("n", nout).i("group", 128).s("dtype", "bf16").s("act", "silu")));
+    T q2(RAD_I8, {M, nout}), s2(RAD_F32, {M, ng});
+    CHECK_OK(run("had_quant_act_i8g", A().t(y2).t(q2).t(s2)
+          .i("M", M).i("n", nout).i("group", 128).s("dtype", "bf16")));
+
+    int64_t nz = 0;
+    for (int64_t i = 0; i < M * nout; ++i) if (q1.mem[(size_t)i]) ++nz;
+    REQUIRE(nz > M * nout / 2);
+    int64_t bad_q = 0, bad_s = 0, bad_y = 0, unrot = 0;
+    for (int64_t i = 0; i < M * nout; ++i) {
+        if (q1.mem[(size_t)i] != q2.mem[(size_t)i]) ++bad_q;
+        if (q1.mem[(size_t)i] != qx.mem[(size_t)i]) ++unrot;
+        if (y1.mem[(size_t)(2 * i)]     != y2.mem[(size_t)(2 * i)] ||
+            y1.mem[(size_t)(2 * i + 1)] != y2.mem[(size_t)(2 * i + 1)]) ++bad_y;
+    }
+    for (int64_t i = 0; i < M * ng; ++i) if (s1.at(i) != s2.at(i)) ++bad_s;
+    CHECK_EQ(bad_q, (int64_t)0);
+    CHECK_EQ(bad_s, (int64_t)0);
+    CHECK_EQ(bad_y, (int64_t)0);
+    CHECK(unrot > M * nout / 4);
+}
+
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
  * ActQ::q8_fed) writes quant_act_i8g's codes over the bf16 product, as libr4d's kernel does:
  * scale amax / 127 per group, not E4M3's amax / 448 saturated into int8. Checked against the pair
