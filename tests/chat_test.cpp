@@ -1715,6 +1715,55 @@ TEST(dict_builds_a_mapping_as_python_does) {
     CHECK_EQ(render("{{ obj.b }}"), std::string("1"));   /* the copy left the original alone */
 }
 
+/* DeepSeek-V4.1's official release chat_template.jinja builds each tool schema via
+ * `dict(schema.d, **{k: v})`. Support **mapping unpacking in call arguments as well as
+ * Python's dict.update() so the official template loads and reports tool support unmodified. */
+TEST(dict_unpacks_kwargs_mapping_and_supports_update) {
+    auto render = [](const char* body) {
+        return render_inline(std::string("{% set obj = {'a': 1, 'b': 2} %}") + body);
+    };
+    CHECK_EQ(render("{{ dict(obj, **{'b': 9, 'c': 3})|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":1,"b":9,"c":3})"));
+    CHECK_EQ(render(
+                 "{%- set s = namespace(d={}) -%}"
+                 "{%- for k, v in {'name': 'fn', 'namespace': 'ns', 'x': 4}.items() if k != 'namespace' -%}"
+                 "{%- set s.d = dict(s.d, **{k: v}) -%}"
+                 "{%- endfor -%}"
+                 "{%- set s.d = dict(s.d, name='ns::fn') -%}"
+                 "{{ s.d|tojson(separators=(',',':')) }}"),
+             std::string(R"({"name":"ns::fn","x":4})"));
+    CHECK_EQ(render(
+                 "{%- set d = {'a': 1} -%}"
+                 "{%- set _ = d.update({'b': 2}, c=3) -%}"
+                 "{%- set _ = d.update([('a', 9)], **{'d': 4}) -%}"
+                 "{{ d|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":9,"b":2,"c":3,"d":4})"));
+
+    /* Non-mapping and non-string keys in **expr are refused cleanly (never throw out of load/apply). */
+    ChatTemplate bad_type;
+    CHECK_EQ(bad_type.load("{{ dict(**[1, 2]) }}", "", ""), RAD_E_FORMAT);
+    ChatTemplate bad_key;
+    CHECK_EQ(bad_key.load("{{ dict(**{1: 'a'}) }}", "", ""), RAD_E_FORMAT);
+
+    /* A template using **kwargs inside its tools block reports tools=true during capability probing. */
+    ChatTemplate ds41_like;
+    CHECK_OK(ds41_like.load(
+        "{%- if tools -%}"
+        "{%- for tool in tools -%}"
+        "{%- set fn = tool.function if tool.function is defined else tool -%}"
+        "{%- set schema = namespace(d={}) -%}"
+        "{%- for k, v in fn.items() if k != 'namespace' -%}"
+        "{%- set schema.d = dict(schema.d, **{k: v}) -%}"
+        "{%- endfor -%}"
+        "{{ schema.d | tojson }}"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- endfor %}"
+        "{%- if add_generation_prompt %}<assistant>{% endif %}", "", ""));
+    CHECK(ds41_like.caps().tools);
+    CHECK(ds41_like.caps().probe_error.empty());
+}
+
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which
  * the vendored engine threw "tojson sort_keys=true not implemented" on: the probe swallowed the
  * throw, reported the model without tool support, and tools were off for it. */

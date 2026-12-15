@@ -764,3 +764,14 @@ headings name the removed patch files, whose diffs are in git history.
       budget even though Number.MAX_SAFE_INTEGER succeeded as unbounded. Keep exact enforcement for
       maxLength/maxItems up to 65536 (and keep minLength/minItems exact) while relaxing larger
       finite upper bounds (when max >= min) to unbounded so legal tool schemas compile cleanly.
+
+  patches/0027-jinja-kwargs-unpack-and-dict-update.patch
+
+      DeepSeek-V4.1's official release chat_template.jinja merges tool schema fields with
+      `dict(schema.d, **{k: v})`. The vendored Jinja parser only recognized single-star `*expr`
+      in call arguments and rejected `**expr` at compile time ("Unexpected token: *"), and
+      `value_object_t` lacked Python's `dict.update()` method. Add `kwargs_spread_expression`
+      in parser.cpp / runtime.{h,cpp} to unpack `**mapping` arguments into `value_kwarg` entries
+      (validating mapping type and string keys), and implement `update()` on `value_object_t`
+      (supporting a positional mapping or pair iterable plus keyword arguments).
+      tests/chat_test.cpp (dict_unpacks_kwargs_mapping_and_supports_update).

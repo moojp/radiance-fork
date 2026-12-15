@@ -936,6 +936,19 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (auto * kw_spread = cast_stmt<kwargs_spread_expression>(arg_stmt)) {
+            auto mapping = kw_spread->argument->execute(ctx);
+            if (!is_val<value_object>(mapping)) {
+                throw raised_exception("argument after ** must be a mapping, not " + mapping->type());
+            }
+            for (const auto & pair : mapping->as_ordered_object()) {
+                if (!is_val<value_string>(pair.first)) {
+                    throw raised_exception("keywords must be strings, not " + pair.first->type());
+                }
+                args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

@@ -1446,6 +1446,43 @@ const func_builtins & value_object_t::get_builtins() const {
             const value key = args.get_pos(1);
             return obj->at(key, default_val);
         }},
+        {"update", [](const func_args & args) -> value {
+            args.ensure_count(1);
+            if (!is_val<value_object>(args.get_pos(0))) {
+                throw raised_exception("update: first argument must be an object");
+            }
+            value obj = args.get_pos(0);
+            bool saw_pos = false;
+            const auto & all = args.get_args();
+            for (size_t i = 1; i < all.size(); ++i) {
+                const value & arg = all[i];
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    obj->insert(mk_val<value_string>(kwarg->key), kwarg->val);
+                } else if (!saw_pos) {
+                    saw_pos = true;
+                    if (is_val<value_object>(arg)) {
+                        for (const auto & pair : arg->as_ordered_object()) {
+                            obj->insert(pair.first, pair.second);
+                        }
+                    } else if (is_val<value_array>(arg)) {
+                        for (const auto & it : arg->as_array()) {
+                            if (is_val<value_array>(it) && it->as_array().size() == 2) {
+                                const auto & pair = it->as_array();
+                                obj->insert(pair[0], pair[1]);
+                            } else {
+                                throw raised_exception("update: iterable argument must consist of pairs, not " + it->type());
+                            }
+                        }
+                    } else {
+                        throw raised_exception("update: argument must be a mapping or iterable of pairs, not " + arg->type());
+                    }
+                } else {
+                    throw raised_exception("update: expected at most 1 positional argument");
+                }
+            }
+            return mk_val<value_none>();
+        }},
         {"keys", [](const func_args & args) -> value {
             args.ensure_vals<value_object>();
             const auto & obj = args.get_pos(0)->as_ordered_object();
