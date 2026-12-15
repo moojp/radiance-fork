@@ -9,7 +9,7 @@ name. This tool reads the imatrix, sums the two halves (the fused weight's input
 gate's and the up's: llama.cpp sums them for fused tensors too), and writes a new imatrix with those
 entries added. Everything else is carried through unchanged.
 
-usage: python3 scripts/imatrix_merge.py IMATRIX IN OUT
+usage: python3 scripts/imatrix_merge.py IMATRIX OUT
 """
 import sys
 import numpy as np
@@ -33,7 +33,7 @@ def base_parts(name):
 
 
 def main() -> None:
-    im, out = sys.argv[1], sys.argv[3]
+    im, out = sys.argv[1], sys.argv[2]
     r, tensors = load(im)
     if any(v is None for v in tensors.values()):
         sys.exit("every imatrix tensor must be f32")
