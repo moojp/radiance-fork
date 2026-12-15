@@ -2397,6 +2397,7 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     r3d_i8_gemm::halo_iq8r_tiled,
     r3d_i8_gemm::halo_i8a8_m16,
     r3d_i8_gemm::halo_i8a8_tiled,
+    r3d_i8_gemm::halo_i8a8_gated_m16,
 
     
 
@@ -3468,6 +3469,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_nt_bf16_m16_halo", "gemm_nt_bf16_m64_halo",
         /* int8 GEMM at the decode heights (r3dh_gemm_i8a8.hip) */
         "gemm_nt_q_i8a8_halo_m16", "gemm_nt_q_iq8r_halo_m16",
+        "gemm_nt_q_gated_i8a8_halo_m16",
         "gemm_nt_q_w2a8_halo",
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",

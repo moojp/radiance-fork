@@ -2229,11 +2229,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
-        /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
-         * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
-         * stays declared for longer steps, other encodings and a clamped product. */
-        if (sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
-            w.sff.q8_rot)
+        /* An IQR or plain rotated int8 gate_up between the rotated int8 trunk's fed pairs folds
+         * SwiGLU and the rotating quantiser into its epilogue, to 16 rows: one launch a layer less
+         * than the pair, which stays declared for longer steps, other encodings and a clamped
+         * product. The two weights take the same op; the library tells them apart by the stored
+         * form (Qwen4-35B-A3B's recipes keep the trunk's shared expert plain int8 and its MTP
+         * layer's IQR). Optional: where no row serves it the pair runs. */
+        if (sh_limit <= 0 && !c.situ && (sh_gate_up.iqr || sh_gate_up.plain_i8h()) && w.h.q8_fed &&
+            w.h.q8_rot && w.sff.q8_fed && w.sff.q8_rot)
             op_sh_gated = decl_gated_fold_iqr(
                 b, c.rows, sh_gate_up.N, sh_gate_up.K, sh_gate_up.w, sh_gate_up.ws,
                 { w.h.q8, w.h.s8 },

@@ -114,6 +114,31 @@ inline constexpr RadKernelInfo halo_i8a8_tiled{
     "as gemm_nt_q_i8a8_halo_m16: I8 a with an f32 scale per (row, 128 of K), the weight in libhalo's stored form, bf16 y",
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 5, halo_i8a8_tiled_constraints, std::size(halo_i8a8_tiled_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_i8a8_tiled, nullptr, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
+/* ---- gemm_nt_q_gated over a plain rotated int8 gate_up (r3dh_gemm_i8a8.hip) --------------------
+ *
+ * The gated MLP's gate_up GEMM and gated_had_quant_i8g in one launch, over the weight in the stored
+ * form gemm_nt_q_i8a8_halo_m16 reads (the same hooks, so a weight the pair's GEMM also reads above 16
+ * rows is stored once). The layout hook refuses an IQR encoding, as the IQR rows' refuse this one, so
+ * the weight's stored form picks between this row and gemm_nt_q_gated_iqr_m16. Qwen4-35B-A3B's
+ * shared expert (rtn codes=i8 group=128 transform=fwht128) on its 40 trunk layers is the case. */
+extern "C" int r3dh_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_gemm_i8a8_gated_scratch(const RadArgs*);
+inline constexpr RadConstraint halo_i8a8_gated_m16_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 16},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 256}, {"N", RAD_C_DIV, 256},
+    {"act", RAD_C_IN, 0, "silu"}};
+inline constexpr RadKernelInfo halo_i8a8_gated_m16{
+    "gemm_nt_q_gated_i8a8_halo_m16", "gemm_nt_q_gated", "gemm",
+    "gemm_nt_q_i8a8_halo_m16's GEMV (or 16-row tile) over a gate_up weight at its full N into the op's scratch ([M, N] bf16), and per 128-column group of the "
+    "gated width the last block to arrive computes silu(gate) * up rounded once to bf16, the 128-wide Hadamard and the int8 codes, as gated_had_quant_i8g: "
+    "one launch where the pair takes two",
+    "M <= 16, K a multiple of 128, N (gate rows then up rows) a multiple of 256, dtype i8a8h, group 128, act silu; the weight in the stored form "
+    "gemm_nt_q_i8a8_halo_m16's relayout hook writes",
+    "I8 a with an f32 scale per (row, 128 K) (had_quant_act_i8g's), the rotated I8 weight in the 64-byte fragment order with a bf16 scale per (row, 128 K) "
+    "tile-major, an i8 q [M, N/2] with an f32 scale per (row, 128) and an optional bf16 product; byte-identical to gemm_nt_q_i8a8_halo_m16 followed by "
+    "gated_had_quant_i8g_g128_bf16 (same body, geometry and split law; the tail transcribed from that kernel)",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 10, halo_i8a8_gated_m16_constraints, std::size(halo_i8a8_gated_m16_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_gated, r3dh_rad_gemm_i8a8_gated_scratch, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
 #ifdef R3D_DENSE_IQR
 extern "C" int r3d_rad_gemm_iqr(const RadArgs*, RadStream);
 extern "C" int r3d_shape_gemm_iqr(const RadParam*, int, int, RadOpdDesc*);

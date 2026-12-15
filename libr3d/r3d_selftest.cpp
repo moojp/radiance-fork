@@ -8525,6 +8525,102 @@ static void check_gdn_conv_recurrent_tree_numerics() {
 #endif
 }
 
+/* ---- gemm_nt_q_gated over a plain rotated int8 gate_up, against its pair ----------------------
+ * gemm_nt_q_gated_i8a8_halo_m16 is defined as gemm_nt_q_i8a8_halo_m16 at the weight's full N followed by
+ * gated_had_quant_i8g_g128_bf16, and must equal that pair byte for byte: the codes, the scales and the
+ * optional bf16 product. Both read the same stored-form weight (random fragment-order codes, random
+ * tile-major bf16 scales), so no relayout is needed to compare them. Every case runs the fold twice
+ * (the second launch finds the arrival counters the first reset) and alternates the bf16 product.
+ * The shapes take the GEMV (M <= 8, every split law at these N), the 16-row tile (9..16, and M 8 at
+ * K 8192, whose staging the GEMV declines), blocks that meet two groups and groups that span blocks. */
+static void check_i8_gated() {
+    std::printf("== gemm_nt_q_gated over plain rotated int8 against gemm_nt_q + gated_had_quant_i8g, byte for byte\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto gfn = (Launch)dlsym(g_h, "r3dh_rad_gemm_i8a8_m16");
+    auto qfn = (Launch)dlsym(g_h, "r3dh_rad_gated_had_quant_i8g");
+    auto ffn = (Launch)dlsym(g_h, "r3dh_rad_gemm_i8a8_gated");
+    auto sfn = (int64_t (*)(const RadArgs*))dlsym(g_h, "r3dh_rad_gemm_i8a8_gated_scratch");
+    if (!gfn || !qfn || !ffn || !sfn) { fail("an entry point of the gated int8 fold or its pair is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct GC { long long N, K; std::vector<long long> Ms; };
+    const std::vector<GC> cases = {
+        { 1024, 2048, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 } },   /* Qwen4-35B-A3B's shared gate_up */
+        { 512, 2048, { 1, 3, 8, 16 } },                          /* the same at two ranks */
+        { 256, 128, { 1, 2, 9, 16 } },                           /* one group, one 128 of K */
+        { 768, 640, { 1, 4, 8, 13 } },                           /* 48 tiles: groups across blocks */
+        { 2560, 2560, { 1, 2, 8, 16 } },
+        { 6144, 4096, { 1, 4, 16 } },
+        { 2816, 8192, { 1, 8, 16 } },                            /* M 8: the GEMV declines its staging */
+    };
+    StXorShift32 rnd(0x930u);
+    long long n_cases = 0, n_bad = 0;
+    for (const GC& gc : cases) {
+        const long long N = gc.N, K = gc.K, n = N / 2, G = n / 128, KB = K / 128;
+        std::vector<int8_t> w((size_t)(N * K));
+        for (auto& v : w) v = (int8_t)((int)(rnd() % 255u) - 127);
+        std::vector<uint16_t> ws((size_t)(N * KB));
+        for (auto& v : ws) v = f32_to_bf16(0.0005f + 0.004f * (float)(rnd() & 0xffff) / 65536.0f);
+        for (const long long M : gc.Ms) {
+            ++n_cases;
+            char what[128];
+            std::snprintf(what, sizeof(what), "M %lld, N %lld, K %lld", M, N, K);
+            std::vector<int8_t> a((size_t)(M * K));
+            for (auto& v : a) v = (int8_t)((int)(rnd() % 255u) - 127);
+            std::vector<float> as((size_t)(M * KB));
+            for (auto& v : as) v = 0.002f + 0.02f * (float)(rnd() & 0xffff) / 65536.0f;
+            std::vector<uint16_t> y0((size_t)(M * N), 0xffffu);
+            std::vector<int8_t> q0((size_t)(M * n), (int8_t)0x55);
+            std::vector<float> s0((size_t)(M * G), -1.0f);
+            std::vector<uint16_t> h0((size_t)(M * n), 0xffffu);
+            Dev dv;
+            const RadTensor ta = dense(dv.put_vec(a), RAD_I8, M, K), tas = dense(dv.put_vec(as), RAD_F32, M, KB);
+            const RadTensor tw = dense(dv.put_vec(w), RAD_I8, N, K), tws = dense(dv.put_vec(ws), RAD_BF16, N, KB);
+            /* The pair. */
+            const RadTensor ty = dense(dv.put_vec(y0), RAD_BF16, M, N);
+            const RadTensor pq = dense(dv.put_vec(q0), RAD_I8, M, n), psc = dense(dv.put_vec(s0), RAD_F32, M, G),
+                            ph = dense(dv.put_vec(h0), RAD_BF16, M, n);
+            RadTensor t1[5] = { ta, tas, tw, tws, ty };
+            std::vector<RadParam> p1 = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128), ps("dtype", "i8a8h") };
+            int rc = launch_sync(gfn, t1, 5, p1);
+            if (rc != 0) { fail("%s: the pair's GEMM returned %d", what, rc); ++n_bad; continue; }
+            RadTensor t2[4] = { ty, pq, psc, ph };
+            std::vector<RadParam> p2 = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"), ps("act", "silu") };
+            rc = launch_sync(qfn, t2, 4, p2);
+            if (rc != 0) { fail("%s: the pair's gated_had_quant_i8g returned %d", what, rc); ++n_bad; continue; }
+            /* The fold, twice: with the bf16 product, then (counters as the first left them) without. */
+            std::vector<RadParam> pf = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128), ps("dtype", "i8a8h"), ps("act", "silu") };
+            RadArgs pa{ nullptr, 0, pf.data(), (int)pf.size(), nullptr, 0, nullptr, 0, 1 };
+            const int64_t sb = sfn(&pa);
+            if (sb < M * N * 2) { fail("%s: the scratch hook gives %lld bytes", what, (long long)sb); ++n_bad; continue; }
+            void* scr = dv.put(nullptr, (size_t)sb);
+            bool good = true;
+            for (int rep = 0; rep < 2 && good; ++rep) {
+                const RadTensor fq = dense(dv.put_vec(q0), RAD_I8, M, n), fsc = dense(dv.put_vec(s0), RAD_F32, M, G),
+                                fh = dense(dv.put_vec(h0), RAD_BF16, M, n);
+                RadTensor t3[7] = { ta, tas, tw, tws, fq, fsc, rep == 0 ? fh : RadTensor{} };
+                rc = launch_sync(ffn, t3, rep == 0 ? 7 : 6, pf, scr, sb);
+                if (rc != 0) { fail("%s: the fold returned %d (launch %d)", what, rc, rep + 1); good = false; break; }
+                const long long dq = dev_byte_diffs(pq.data, fq.data, (size_t)(M * n), true);
+                const long long ds = dev_byte_diffs(psc.data, fsc.data, (size_t)(M * G * 4), true);
+                const long long dh = rep == 0 ? dev_byte_diffs(ph.data, fh.data, (size_t)(M * n * 2), true) : 0;
+                if (dq || ds || dh) {
+                    fail("%s, launch %d: %lld code bytes, %lld scale bytes, %lld product bytes differ from the pair",
+                         what, rep + 1, dq, ds, dh);
+                    good = false;
+                }
+            }
+            if (good) ok("%s: codes, scales and product byte-identical to the pair, twice", what);
+            else ++n_bad;
+        }
+    }
+    if (n_bad == 0) ok("gated int8 fold: %lld of %lld cases byte-identical", n_cases, n_cases);
+#endif
+}
+
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic
  * (had_quant_act_q8 / q8_group, quant_dot). The quantiser's scale must be amax / 127 of the
@@ -9654,6 +9750,7 @@ int main(int argc, char** argv) {
         check_kv_i4r();
         check_attn_qrow_tree_numerics();
         check_i8a8_numerics();
+        check_i8_gated();
         check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_qk_norm_rope_gate_kv_store_bf16_numerics();
         check_kv_store_i8_numerics();
@@ -9761,6 +9858,12 @@ int main(int argc, char** argv) {
      * one-card protocol test needs ten runs, not ten full selftests). */
     if (!std::strcmp(g_case, "ar_two_rank")) {
         check_ar_two_rank();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case i8_gated: the plain int8 gated fold against its pair alone. */
+    if (!std::strcmp(g_case, "i8_gated")) {
+        check_i8_gated();
         dlclose(h);
         return g_fail ? 1 : 0;
     }

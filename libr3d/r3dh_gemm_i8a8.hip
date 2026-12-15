@@ -5,6 +5,9 @@ int r3dh_gemm_fp8a8_block(void);   /* defined below (the scale block r3dh_fp8_ar
 #include "r3dh_fp8_args.h"
 #include "r3dh_wmma.h"
 #include "r3dh_gdn_wmma.h"
+#include "r3dh_common.h"
+#include "r3dh_fwht.h"
+#include "r3dh_q8.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -436,6 +439,167 @@ __global__ __launch_bounds__(512) void r3dh_gemm_i8v_kernel(
     if constexpr (CH::on) r3dh_chain_done();
 }
 
+/* ---- the gated fold (gemm_nt_q_gated at i8a8h over a plain rotated int8 gate_up) -------------
+ *
+ * The pair it replaces is gemm_nt_q (this file's GEMV or 16-row tile, at the gate_up weight's full
+ * N) followed by gated_had_quant_i8g (r3dh_gated_quant.hip). The fold runs the same body with the
+ * same launch geometry and split law into the op's scratch ([M, N] bf16, the tensor the pair
+ * writes and re-reads), so every bf16 value is the pair's. Then, per 128-column group of the gated
+ * width, the last block to arrive of those that wrote the group's gate or up columns computes
+ * silu(gate) * up, rounded once to bf16, the 128-wide Hadamard and the int8 codes with an f32
+ * scale, transcribed from gated_quant_fp8_kernel<silu, ROT, I8>: so the codes and scales are the
+ * pair's bytes too. libr4d's gemm_iqr_gated (gated_tail) is the model; its arrival counters are a
+ * keyed block (r3dh_keyed_ctr), reset by each group's last arriver.
+ *
+ * r3dh_gated_quant.hip keeps its DPP exchanges (r3dh_fwht_wave, the wave max) out of loop bodies,
+ * which miscompile on gfx1102; the tail does the same: a fixed, unrolled count of (group, token)
+ * pairs a wave, each guarded, and the launcher refuses a grid whose pairs exceed it. */
+struct I8Gated {
+    uint8_t* Q;             /* [M][q_ld] int8 codes */
+    float* S;               /* [M][s_ld] one scale per (token, 128 gated columns) */
+    uint16_t* Yb;           /* [M][y_ld] the bf16 product, unrotated, or null */
+    unsigned int* cnt;      /* an arrival counter per 128-column group */
+    int n, q_ld, s_ld, y_ld;
+};
+#define I8G_PAIRS 8         /* (group, token) pairs a wave closes, unrolled */
+#define I8G_MAX_TOUCH 8     /* groups one block may close */
+
+/* gated_had_quant_i8g's wave max and int8 group (r3dh_gated_quant.hip, quant_group<true>). */
+__device__ __forceinline__ float i8g_wave_max(float v) {
+    v = fmaxf(v, r3dh_xor_lane<16>(v));
+    v = fmaxf(v, r3dh_xor_lane<8>(v));
+    v = fmaxf(v, r3dh_xor_lane<4>(v));
+    v = fmaxf(v, r3dh_xor_lane<2>(v));
+    v = fmaxf(v, r3dh_xor_lane<1>(v));
+    return v;
+}
+__device__ __forceinline__ float i8g_bf2f(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
+__device__ __forceinline__ uint16_t i8g_f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+/* The blocks whose tiles [b T, b T + T) meet group g's gate tiles [8g, 8g + 8) or its up tiles
+ * [half + 8g, half + 8g + 8); a block meeting both counts once. */
+__device__ __forceinline__ unsigned i8g_expected(int g, int half, int T) {
+    const int g0 = 8 * g, u0 = half + 8 * g;
+    const int bg0 = g0 / T, bg1 = (g0 + 7) / T, bu0 = u0 / T, bu1 = (u0 + 7) / T;
+    return (unsigned)((bg1 - bg0 + 1) + (bu1 - bu0 + 1) - (bg1 == bu0 ? 1 : 0));
+}
+
+/* After the body's stores: block b (tiles [t0, t0 + T)) arrives at every group it wrote, and for
+ * each group it is last at, its waves rotate and quantise the group's tokens. */
+__device__ __forceinline__ void i8g_tail(const I8Gated& go, const uint16_t* __restrict__ C, int M,
+                                         int N, int t0, int T) {
+    __shared__ int s_grp[I8G_MAX_TOUCH];
+    __shared__ int s_n;
+    const int tiles = N / 16, half = tiles / 2;
+    const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, nw = blockDim.x / WAVE;
+    /* Every thread's stores visible device-wide before the arrival is published. */
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int touch[I8G_MAX_TOUCH], nt = 0, nc = 0;
+        const int t1 = t0 + T < tiles ? t0 + T : tiles;
+        for (int t = t0; t < t1; ++t) {
+            const int g = (t < half ? t : t - half) / 8;
+            bool seen = false;
+            for (int i = 0; i < nt; ++i) seen |= touch[i] == g;
+            if (!seen && nt < I8G_MAX_TOUCH) touch[nt++] = g;
+        }
+        for (int i = 0; i < nt; ++i) {
+            const int g = touch[i];
+            const unsigned was = __hip_atomic_fetch_add(&go.cnt[g], 1u, __ATOMIC_ACQ_REL,
+                                                        __HIP_MEMORY_SCOPE_AGENT);
+            if (was + 1u == i8g_expected(g, half, T)) {
+                __hip_atomic_store(&go.cnt[g], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                s_grp[nc++] = g;
+            }
+        }
+        s_n = nc;
+    }
+    __syncthreads();
+    const int closing = s_n;
+    if (closing == 0) return;
+    __threadfence();   /* acquire the other blocks' columns */
+    const int pairs = closing * M;
+#pragma unroll
+    for (int k = 0; k < I8G_PAIRS; ++k) {
+        const int p = k * nw + wave;
+        if (p < pairs) {
+            const int g = s_grp[p / M], m = p % M;
+            const uint16_t* __restrict__ gr = C + (size_t)m * N;
+            const int c0 = g * 128 + lane * 4;
+            float v[4];
+            uint16_t gb[4], ub[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                gb[j] = gr[c0 + j];
+                ub[j] = gr[go.n + c0 + j];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float gv = i8g_bf2f(gb[j]);
+                const float a = gv / (1.0f + expf(-gv));
+                const uint16_t h = i8g_f2bf(a * i8g_bf2f(ub[j]));
+                if (go.Yb) go.Yb[(size_t)m * go.y_ld + c0 + j] = h;
+                v[j] = i8g_bf2f(h);
+            }
+            r3dh_fwht_wave<128>(v, lane);
+            float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            mx = i8g_wave_max(mx);
+            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+            if (lane == 0) go.S[(size_t)m * go.s_ld + g] = sc;
+            const float inv = 1.0f / sc;
+            *(uint32_t*)(go.Q + (size_t)m * go.q_ld + c0) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+        }
+    }
+}
+
+template <int MR, int D, int SB, class CH>
+__global__ __launch_bounds__(512) void r3dh_gemm_i8v_gated_kernel(
+        const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        __hip_bfloat16* __restrict__ C,
+        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT, I8Gated go) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    r3dh_gemm_i8v_body<MR, D, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
+    i8g_tail(go, (const uint16_t*)C, M, N, blockIdx.x * TPB, TPB);
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
+template <int MT, int BW, int SB, class CH>
+__global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_gated_kernel(
+        const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        __hip_bfloat16* __restrict__ C,
+        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, I8Gated go) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    r3dh_gemm_i8a8_body<MT, BW, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK);
+    i8g_tail(go, (const uint16_t*)C, M, N, blockIdx.x * (BW / SK), BW / SK);
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
+/* Host side: the most groups a block of T tiles can close, times M, against what its waves
+ * unroll. */
+static bool i8g_fits(int M, int N, int T, int waves) {
+    const int half = N / 32;
+    int worst = 0;
+    for (int t0 = 0; t0 < N / 16; t0 += T) {
+        int touch[64], nt = 0;
+        const int t1 = t0 + T < N / 16 ? t0 + T : N / 16;
+        for (int t = t0; t < t1; ++t) {
+            const int g = (t < half ? t : t - half) / 8;
+            bool seen = false;
+            for (int i = 0; i < nt; ++i) seen |= touch[i] == g;
+            if (!seen && nt < 64) touch[nt++] = g;
+        }
+        worst = nt > worst ? nt : worst;
+    }
+    return worst <= I8G_MAX_TOUCH && worst * M <= I8G_PAIRS * waves;
+}
+
 /* Whether the GEMV serves a launch: a few rows, the activation small enough to stage (eight waves
  * of STG loads cover it), 16-byte rows. */
 static bool i8v_takes(int M, int K, int a_ld, const void* A) {
@@ -445,7 +609,7 @@ static bool i8v_takes(int M, int K, int a_ld, const void* A) {
 template <int SB>
 static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
-                      int SK, hipStream_t stream, bool chain) {
+                      int SK, hipStream_t stream, bool chain, const I8Gated* go = nullptr) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
     const int MR = M <= 4 ? M : 8, stg = MR > 4 ? 16 : 8;
     /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
@@ -462,6 +626,23 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
      * which needs no staging, instead of launching a block that cannot fit. */
     if (smem >= 64u * 1024u) return -1;
     const int rotf = 1;
+    if (go) {
+        /* The fold: the same grid, block and LDS, the tail behind the body (see I8Gated). */
+        /* The tail's few words of static LDS on top: decline to the tile as the plain launch
+         * would, rather than launch a block that cannot fit. */
+        if (smem + 64u >= 64u * 1024u) return -1;
+        if (!i8g_fits(M, N, tpb, waves)) return -2;
+#define I8VGG(MR_, CH_) hipLaunchKernelGGL((r3dh_gemm_i8v_gated_kernel<MR_, I8V_D, SB, CH_>),        \
+                                           dim3(nblocks), dim3(waves * 32), smem, stream, A, As, W,  \
+                                           Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, tpb, rotf, *go)
+#define I8VGM(CH_) do { switch (MR) { case 1: I8VGG(1, CH_); break; case 2: I8VGG(2, CH_); break; \
+                                      case 3: I8VGG(3, CH_); break; case 4: I8VGG(4, CH_); break; \
+                                      default: I8VGG(8, CH_); break; } } while (0)
+        if (chain) I8VGM(r4dchain); else I8VGM(HaloUnchained);
+#undef I8VGM
+#undef I8VGG
+        return hipGetLastError() == hipSuccess ? 0 : -5;
+    }
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((r3dh_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
@@ -492,7 +673,7 @@ static int i8v_sk(int K, int N, int sb) {
 template <int MT, int SB = 128>
 static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                      __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
-                     int SK, hipStream_t stream, bool chain = false) {
+                     int SK, hipStream_t stream, bool chain = false, const I8Gated* go = nullptr) {
     if (SK < 1 || (16 % SK) != 0) SK = 1;
     const int mtiles = (M + MT * 16 - 1) / (MT * 16);
     /* The fp8 kernel's block rule (fp8_launch): narrow the block on a small grid. */
@@ -503,6 +684,18 @@ static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const 
     const int wpb = bw / SK;
     const int nblocks = (N / 16 + wpb - 1) / wpb;
     const size_t smem = SK > 1 ? (size_t)bw * WAVE * 8 * sizeof(float) : 0;
+    if (go) {
+        /* The fold at one row tile only (M <= 16), as declared: the same grid and block. */
+        if (MT != 1 || mtiles != 1 || !i8g_fits(M, N, wpb, bw)) return -2;
+#define I8GBWC(V, CH_) hipLaunchKernelGGL((r3dh_gemm_i8a8_gated_kernel<1, V, SB, CH_>),            \
+                                          dim3(nblocks, 1), dim3(V * 32), smem, stream, A, As, W, \
+                                          Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, *go)
+#define I8GBW(V) do { if (chain) I8GBWC(V, r4dchain); else I8GBWC(V, HaloUnchained); } while (0)
+        switch (bw) { case 4: I8GBW(4); break; case 8: I8GBW(8); break; default: I8GBW(16); break; }
+#undef I8GBW
+#undef I8GBWC
+        return hipGetLastError() == hipSuccess ? 0 : -5;
+    }
 #define I8BWC(V, CH_) hipLaunchKernelGGL((r3dh_gemm_i8a8_kernel<MT, V, SB, CH_>), dim3(nblocks, mtiles), \
                                    dim3(V * 32), smem, stream, A, As, W, Ws, C, M, K, N, a_ld, sa_ld, \
                                    c_ld, SK)
@@ -515,7 +708,7 @@ static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const 
 
 static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                    int a_ld, int sa_ld, int c_ld, int sk_want, hipStream_t stream, int sb = 128,
-                   bool chain = false) {
+                   bool chain = false, const I8Gated* go = nullptr) {
     if (sb != 128 && sb != 256) return -1;
     if (M < 1 || K < sb || (K % sb) || N < 16 || (N % 16)) return -1;
     auto A = (const uint8_t*)a; auto As = (const float*)ascale;
@@ -534,8 +727,8 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
             while (sv > 1 && (K / sb) % sv) sv /= 2;
         }
         const int rc = sb == 256
-            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain)
-            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain);
+            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, go)
+            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, go);
         if (rc != -1) return rc;
     }
     int sk = sk_want > 0 ? sk_want
@@ -550,10 +743,11 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
     /* Whole scale groups a split: at SB 256 a split the 128-unit law allows may halve a group.
      * The same cap on the law's count for a split_n slice, so the slice still agrees. */
     while (sk > 1 && (K / sb) % sk) sk /= 2;
+    if (go && MT != 1) return -2;
 #define I8MT(SB_)                                                                              \
     switch (MT) {                                                                              \
       case 1: return i8_launch<1, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
-                                       chain);                                                 \
+                                       chain, go);                                             \
       case 2: return i8_launch<2, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
                                        chain);                                                 \
       case 3: return i8_launch<3, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
@@ -819,6 +1013,74 @@ extern "C" int64_t r3dh_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {
     (void)a;
     return 0;   /* split-K is in-block, as in the fp8 kernel; declare-time sizing has
                  * no tensors to read, and libr4d's hook just forwards to its m16 one */
+}
+
+/* gemm_nt_q_gated at i8a8h over a plain rotated int8 [2n, K] gate_up weight (gate rows, then up rows),
+ * in the stored form gemm_nt_q_i8a8_halo_m16 reads: [0] a [1] a_scale [2] b [3] b_scale [4] q [5] scale
+ * [6] out_bf16. One launch: that row's GEMV (or 16-row tile) at the full N into the op's scratch, with
+ * gated_had_quant_i8g's pass as the tail of each group's last block (I8Gated). M <= 16. */
+extern "C" unsigned int* r3dh_keyed_ctr(RadStream s, const void* out, unsigned* cap);
+
+extern "C" int r3dh_rad_gemm_i8a8_gated(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r3dh_opt(a, 0);
+    const RadTensor* q = r3dh_opt(a, 4);
+    const RadTensor* sc = r3dh_opt(a, 5);
+    const RadTensor* yb = r3dh_opt(a, 6);
+    const RadTensor* b = r3dh_opt(a, 2);
+    if (!x || !q || !sc || !b || b->rank != 2 || x->rank < 1) return R3DH_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_I8 || sc->dtype != RAD_F32 || (yb && yb->dtype != RAD_BF16))
+        return R3DH_NO(RAD_E_DTYPE);
+    const long long M = x->shape[0], N = b->shape[0], n = N / 2;
+    if (M < 1 || M > 16 || N % 256) return R3DH_NO(RAD_E_SHAPE);
+    if (r3dh_numel(q) != M * n || r3dh_numel(sc) != M * (n / 128) || (yb && r3dh_numel(yb) != M * n))
+        return R3DH_NO(RAD_E_SHAPE);
+    const long long q_ld = r3dh_row_pitch(q), s_ld = r3dh_row_pitch(sc), y_ld = yb ? r3dh_row_pitch(yb) : 0;
+    if (q_ld < 0 || s_ld < 0 || y_ld < 0) return R3DH_NO(RAD_E_STRIDE);
+    if (((uintptr_t)q->data % 4) || q_ld % 4) return R3DH_NO(RAD_E_ALIGN);
+    if (r3dh_gets(a, "act") && std::strcmp(r3dh_gets(a, "act"), "silu") != 0)
+        return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (!a->scratch || (long long)a->scratch_bytes < M * N * 2) return R3DH_NO(RAD_E_SCRATCH);
+    /* The GEMM's operands as gemm_nt_q's, its output the scratch. */
+    RadTensor y{};
+    y.data = a->scratch;
+    y.dtype = RAD_BF16;
+    y.rank = 2;
+    y.shape[0] = M;
+    y.shape[1] = N;
+    y.stride[0] = N;
+    y.stride[1] = 1;
+    RadTensor t[5] = { a->t[0], a->t[1], a->t[2], a->t[3], y };
+    RadArgs ga = *a;
+    ga.t = t;
+    ga.n_t = 5;
+    Fp8Ops g;
+    int rc = fp8_ops(&ga, &g, 1, FP8_OPS_ROW_SCALE);
+    if (rc != RAD_OK) return rc;
+    if (g.group != 128 || (g.K % 128)) return R3DH_NO(RAD_E_SHAPE);
+    if (g.a->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
+    unsigned cap = 0;
+    I8Gated go{};
+    go.cnt = r3dh_keyed_ctr(s, q->data, &cap);
+    if (!go.cnt || (unsigned long long)(n / 128) > cap) return R3DH_NO(RAD_E_DEVICE);
+    go.Q = (uint8_t*)q->data;
+    go.S = (float*)sc->data;
+    go.Yb = yb ? (uint16_t*)yb->data : nullptr;
+    go.n = (int)n;
+    go.q_ld = (int)q_ld;
+    go.s_ld = (int)s_ld;
+    go.y_ld = (int)y_ld;
+    /* The split the plain row takes at this shape: no split_n (a rotated int8 linear never sets it). */
+    rc = i8_gemm(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
+                 r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.N,
+                 law_sk(&ga, g.M, g.K, g.N), (hipStream_t)s, 128,
+                 r3dh_geti_or(a, "chain", 0) != 0, &go);
+    return rc ? R3DH_NO(rc == -2 ? RAD_E_SHAPE : RAD_E_DEVICE) : RAD_OK;
+}
+
+extern "C" int64_t r3dh_rad_gemm_i8a8_gated_scratch(const RadArgs* a) {
+    const long long M = r3dh_geti_or(a, "M", 0), N = r3dh_geti_or(a, "N", 0);
+    if (M < 1 || N < 2) return 0;
+    return (int64_t)((M * N * 2 + 255) / 256 * 256);
 }
 
 extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {

@@ -1144,6 +1144,12 @@ struct LinearQ {
                  const ActQ& a, rad_buf y, int64_t max_rows = 0,
                  std::initializer_list<int64_t> row_parts = {},
                  int64_t span_lo = 0, int64_t span_hi = 0);
+    /* A plain rotated int8 weight: gemm_nt_q at i8a8h over int8 codes with a bf16 scale per (row,
+     * 128), no IQR form, no zero point, no trellis rows. Valid after declare(). */
+    bool plain_i8h() const {
+        return i8 && i8_rot && !iqr && w_group == RAD_SCALE_GROUP && w_rb_val == 0 &&
+               std::strcmp(qdt_name, "i8a8h") == 0;
+    }
     /* gemm_nt_q over this weight, M in [lo, hi]. */
     rad_op decl_gemm_q(RadBuilder* b, int64_t lo, int64_t hi, int64_t group, const char* dtype,
                        std::initializer_list<rad_weight> wts, std::initializer_list<rad_buf> reads,
@@ -2322,8 +2328,10 @@ inline rad_op decl_gated_fold_mx(RadBuilder* b, int64_t rows, int64_t N, int64_t
  * at i8a8h: the codes and scale views gemm_nt_q reads, the input's and the output's int8 pairs, both
  * in the Hadamard domain), declared for M up to min(rows, 16): libr4d's gemm_iqr_gated serves its
  * GEMV and 16-token tile, each byte-identical to the GEMM row of its band followed by
- * gated_had_quant_i8g. Optional like decl_gated_fold, and asked for only when a loaded library
- * declares the op at that dtype: a CPU-only engine takes the pair. */
+ * gated_had_quant_i8g. Also over a plain rotated int8 gate_up (LinearQ::plain_i8h), the same op
+ * and views: libr3d's gemm_nt_q_gated_i8a8_halo_m16. A row tells the two apart by the weight's
+ * stored form. Optional like decl_gated_fold, and asked for only when a loaded library declares the
+ * op at that dtype: a CPU-only engine takes the pair. */
 inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
                                   rad_weight ws, std::initializer_list<rad_buf> reads,
                                   std::initializer_list<rad_buf> writes, int64_t* gated_rows) {

@@ -249,6 +249,15 @@ static unsigned int* ru_conv_ctr(RadStream s, const void* out) {
   return (unsigned int*)p;
 }
 
+// The same keyed blocks for another kernel's last-arriver tail (gemm_nt_q_gated over plain rotated
+// int8, r3dh_gemm_i8a8.hip), under the same rule: launches sharing a block never overlap, since two
+// launches on one stream with the same output are ordered by their dependency. `cap` gets the
+// counters a block holds.
+extern "C" unsigned int* r3dh_keyed_ctr(RadStream s, const void* out, unsigned* cap) {
+  if (cap) *cap = kMaxConvCtr;
+  return ru_conv_ctr(s, out);
+}
+
 extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
   const char* lo = static_cast<const char*>(base);
   const char* hi = lo + bytes;
