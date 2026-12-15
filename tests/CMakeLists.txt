@@ -598,6 +598,12 @@ if(TARGET nemotronh_test)
   target_link_libraries(nemotronh_test PRIVATE rad_test_lq_ggml)
   target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
 endif()
+# arch_test declares qwen4exp over llama.cpp's Q4_0 experts, which the plugin names only with the
+# GGUF encodings compiled in (arch/common/rad_ggml.h), as every in-tree plugin build has them.
+if(TARGET arch_test AND TARGET rad_test_lq_ggml)
+  target_link_libraries(arch_test PRIVATE rad_test_lq_ggml)
+  target_compile_definitions(arch_test PRIVATE RAD_ARCH_HAVE_GGML=1)
+endif()
 
 # mtp_rrs_test runs 14 chi-square Monte Carlo shards (~5 CPU minutes total): keep it in host/full
 # CI (unit;slow) rather than the fast inner loop.

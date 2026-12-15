@@ -1676,13 +1676,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * GGUF-block experts (expert_ggml) take the same tables declared at their codes' dtype and
          * logical extents, every plane selected, and `moe_gemm_ggml` with the projection's type:
          * the kernel's layout hook packs the planes into llama.cpp's blocks at load. A block's
-         * values run along K, so both projections' K must be whole blocks. */
+         * values run along K, so both projections' K must be whole blocks. Under tensor
+         * parallelism an even slice is served (each rank's rows of gate and up and columns of
+         * down, as the quantised tables are cut); the uneven parity split (`split`) has no
+         * single-table form here and is refused. */
         const bool gg = c.expert_ggml != 0;
         if (split || rot || c.expert_w4) {
             fprintf(stderr, "radiance: %s experts are whole on their rank (expert parallel, or "
-                            "one rank) and unrotated; this configuration %s\n",
+                            "one rank) or an even slice of every expert, and unrotated; this "
+                            "configuration %s\n",
                     gg ? "GGUF-block" : "bf16",
-                    split ? "slices every expert" : "rotates or packs them");
+                    split ? "slices every expert unevenly" : "rotates or packs them");
             return RAD_E_INVAL;
         }
         uint32_t edt[2] = { RAD_BF16, RAD_BF16 };

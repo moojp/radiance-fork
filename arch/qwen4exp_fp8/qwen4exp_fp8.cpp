@@ -999,7 +999,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * ones do not: under them the connections keep E4M3 codes, as for unrotated experts. */
     const bool exp8 = m.moecfg.expert_rot && !m.moecfg.expert_w5 && !m.moecfg.expert_w6 &&
                       (!m.moecfg.expert_nl || m.moecfg.expert_g64);
-    m.hccfg.codes_i8 = ((m.trunk_i8 || iqr_bf16_bridge) && (exp8 || m.moecfg.expert_bf16)) ? 1 : 0;
+    /* llama.cpp's blocks (a GGUF's or `ggml type=q4_0`'s experts, moe_gemm_ggml) read the bf16
+     * plane as plain bf16 experts do, so beside an int8 trunk the connections still write its
+     * codes and the routed arm takes neither. */
+    const bool exp_x = m.moecfg.expert_bf16 || m.moecfg.expert_ggml;
+    m.hccfg.codes_i8 = ((m.trunk_i8 || iqr_bf16_bridge) && (exp8 || exp_x)) ? 1 : 0;
     m.a_x.q8_fed     = m.hccfg.codes_i8 != 0;
     m.arm8           = m.hccfg.codes_i8 != 0 && exp8;
     /* A rotated trunk and the routed experts read one pair: the connections write the block

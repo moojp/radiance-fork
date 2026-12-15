@@ -2148,7 +2148,9 @@ TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     CHECK_EQ(qwen4exp_fp8::pass_key(&ctx, &batch, used), (uint64_t)0);
 }
 
-TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+/* Qwen4-35B-A3B's text config as the release states it (the MI50 bring-up's model): 256 experts
+ * of 512, eight routed, 2048 wide; four layers of the 40. */
+RadModelMeta qwen4_35b_a3b_meta() {
     static const char* q4m_keys[] = {
         "model_type", "hc_count", "hc_lowrank", "full_attention_interval",
         "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
@@ -2194,6 +2196,12 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
     meta.kv_key      = q4m_keys;
     meta.kv_val      = q4m_vals;
 
+    return meta;
+}
+
+TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+    RadModelMeta meta = qwen4_35b_a3b_meta();
+
     for (const int world : { 1, 2, 4 }) {
         RadBuildCtx build = build_ctx(0, world);
         build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
@@ -2233,6 +2241,78 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
         CHECK(qwen4exp_fp8::pass_key(&ctx, &batch, used) != key);
     }
 }
+
+#ifdef RAD_ARCH_HAVE_GGML
+/* Qwen4-35B-A3B with llama.cpp's Q4_0 routed experts (`ggml type=q4_0`, the GGUF type a Q4_0
+ * release stores them in, i4*f16[1x32]) beside the IQ8R trunk: the experts are llama.cpp's
+ * blocks, read by moe_gemm_ggml at type q4_0 against the bf16 plane, and every routed GEMM is
+ * that op (no moe_gemm_q, no int8 routed arm). An expert of 512 is four 128-column blocks, so at
+ * tp2 and tp4 each rank takes an even slice of every expert, gate and up rows and down columns,
+ * and the down slice (256 or 128 of K) is whole 32-value blocks. The connections still write the
+ * trunk's rotated int8 codes; the step is lint-clean on every rank. */
+TEST(qwen4_35b_a3b_serves_llama_cpp_q4_0_experts_at_tp1_tp2_tp4) {
+    RadModelMeta meta = qwen4_35b_a3b_meta();
+    const RadEncoding q40 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_0);
+    char en[64];
+    rad_enc_format(&q40, en, sizeof en);
+    CHECK_EQ(std::string(en), std::string("i4*f16[1x32]"));
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    for (const int world : { 1, 2, 4 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuildCtx c = build_ctx(rank, world);
+            c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 65536;
+            RadBuilder b;
+            b.encs = { { "ffn_gate_up_exps", q40 }, { "ffn_down_exps", q40 },
+                       { "_hc_", rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128) },
+                       { "attn_", r8 }, { "ssm_inz", r8 }, { "ssm_out", r8 }, { "_shexp", r8 },
+                       { "ple_key", r8 }, { "ple_value", r8 },
+                       { "weight", rad_enc_plain(RAD_BF16) } };
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+            const auto& m = qwen4exp_fp8::g_model[rad_build_slot(&c)];
+            CHECK_EQ(m.hccfg.codes_i8, 1);
+            CHECK(!m.arm8);
+            CHECK_EQ(m.layers[0].mlp.fmt[0], 13);
+            CHECK_EQ(m.layers[0].mlp.fmt[1], 13);
+            int q40_ops = 0, other_moe = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op.rfind("moe_gemm", 0) != 0) continue;
+                std::string ty;
+                for (const RecParam& q : o.p)
+                    if (q.key == "type") ty = q.sval;
+                if (o.op == "moe_gemm_ggml" && ty == "q4_0") ++q40_ops;
+                else ++other_moe;
+            }
+            CHECK_EQ(q40_ops, 2 * ((int)meta.n_layers + 1));   /* every layer and the MTP layer */
+            CHECK_EQ(other_moe, 0);
+            int seen = 0;
+            for (const RecWeight& w : b.weights) {
+                if (w.name == "blk.0.ffn_gate_up_exps.0.weight") {
+                    CHECK_EQ((int)w.d.dtype, (int)RAD_I4);
+                    CHECK_EQ(w.d.shape[0], (int64_t)(2 * 512 / world));
+                    CHECK_EQ(w.d.shape[1], (int64_t)2048);
+                    ++seen;
+                } else if (w.name == "blk.0.ffn_down_exps.0.weight") {
+                    CHECK_EQ((int)w.d.dtype, (int)RAD_I4);
+                    CHECK_EQ(w.d.shape[0], (int64_t)2048);
+                    CHECK_EQ(w.d.shape[1], (int64_t)(512 / world));
+                    ++seen;
+                }
+            }
+            CHECK_EQ(seen, 2);
+            auto km = kit(b, { 1, 4 }, { 8 }, 16);
+            RadCtx run{ .b = &b, .batch = &km->b, .rank = rank, .world = world };
+            qwen4exp_fp8::step(&run, &km->b);
+            CHECK(run.step_fail.empty());
+            const auto lint = lint_step(b, { &run });
+            for (const std::string& problem : lint)
+                std::fprintf(stderr, "q4_0 experts world %d rank %d lint: %s\n", world, rank,
+                             problem.c_str());
+            CHECK(lint.empty());
+        }
+    }
+}
+#endif
 
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
