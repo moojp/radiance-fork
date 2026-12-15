@@ -774,12 +774,14 @@ static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w,
               { w }, { x }, { y });
 }
 static rad_op rope_rows(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
-                        int inverse, rad_buf x, rad_buf cs) {
-    return op(b, "ds41_rope_rows",
+                        int inverse, rad_buf x, rad_buf cs, rad_buf pos = 0) {
+    const rad_op h = op(b, "ds41_rope_rows",
               { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
                 RAD_INT("rot", m.c.rope), RAD_INT("off", hd - m.c.rope), RAD_STR("mode", "gptj"),
                 RAD_INT("inverse", inverse), RAD_STR("dtype", "bf16") },
               {}, { x, cs }, { x });
+    if (h && pos) rad_op_reads(b, h, &pos, 1);
+    return h;
 }
 static rad_op roundtrip(RadBuilder* b, int64_t rows, int64_t n, int64_t block, const char* fmt,
                         const char* scale, rad_buf x) {
@@ -804,35 +806,37 @@ static rad_op entry_store(RadBuilder* b, int64_t rows, int64_t n, int64_t bs, ra
  * declares and serves it, and returns 0 otherwise, and the caller then declares the chain. */
 static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
                     std::vector<rad_weight> ws, std::initializer_list<rad_buf> rd,
-                    std::initializer_list<rad_buf> wr) {
+                    std::initializer_list<rad_buf> wr, rad_buf pos = 0) {
     if (!rad_op_declared(b, name)) return 0;
     const rad_op h = rad_decl_op(b, name, ps.data(), (int)ps.size(),
                                  ws.empty() ? nullptr : ws.data(), (int)ws.size());
     if (!h || !rad_op_resolved(b, h)) return 0;
+    /* `positions` from a work buffer (the compressor tail's comp_bpos) is a read like any other */
+    if (pos) rad_op_reads(b, h, &pos, 1);
     return rw(b, h, rd, wr);
 }
 /* rmsnorm (x, w -> y) then rope_rows and roundtrip over y, as one op: one head of n columns. */
 static rad_op norm_rope_rt(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
                            int64_t block, const char* fmt, const char* scale, rad_buf x, rad_buf y,
-                           rad_buf cs) {
+                           rad_buf cs, rad_buf pos = 0) {
     return fused(b, "rmsnorm_rope_roundtrip",
                  { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
                    RAD_INT("n_head", 1), RAD_INT("head_dim", n), RAD_INT("rot", m.c.rope),
                    RAD_INT("off", n - m.c.rope), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
                    RAD_INT("block", block), RAD_STR("format", fmt), RAD_STR("scale", scale),
                    RAD_STR("dtype", "bf16") },
-                 { w }, { x, cs }, { y });
+                 { w }, { x, cs }, { y }, pos);
 }
 /* rope_rows then roundtrip over all heads * hd columns of x, in place, as one op. */
 static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
                       int inverse, int64_t block, const char* fmt, const char* scale, rad_buf x,
-                      rad_buf cs) {
+                      rad_buf cs, rad_buf pos = 0) {
     return fused(b, "rope_rows_roundtrip",
                  { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
                    RAD_INT("rot", m.c.rope), RAD_INT("off", hd - m.c.rope), RAD_STR("mode", "gptj"),
                    RAD_INT("inverse", inverse), RAD_INT("block", block), RAD_STR("format", fmt),
                    RAD_STR("scale", scale), RAD_STR("dtype", "bf16") },
-                 {}, { x, cs }, { x });
+                 {}, { x, cs }, { x }, pos);
 }
 /* mhc_collapse (h, pre -> x) then rmsnorm (x, w -> y), as one op. */
 static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, rad_buf h,
@@ -1515,10 +1519,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.k_gemm = linear(b, m, rows, L.ik_w, c.idim, hd, m.lat, m.ik);
             t_pin_rows = r > 1;
             L.k_f = norm_rope_rt(b, m, rows, L.ik_norm, c.idim, 32, "fp4_e2m1", "ue8m0", m.ik, m.ikn,
-                                 m.cs_b);
+                                 m.cs_b, m.bpos);
             if (!L.k_f) {
                 L.k_norm = rmsnorm(b, m, rows, L.ik_norm, c.idim, m.ik, m.ikn);
-                L.k_rope = rope_rows(b, m, rows, 1, c.idim, 0, m.ikn, m.cs_b);
+                L.k_rope = rope_rows(b, m, rows, 1, c.idim, 0, m.ikn, m.cs_b, m.bpos);
                 L.k_q = roundtrip(b, rows, c.idim, 32, "fp4_e2m1", "ue8m0", m.ikn);
             }
             const int ikf = kv_fmt(m.idx_kvf, c.idim, r), lkf = kv_fmt(m.lat_kvf, hd, r);
@@ -1526,9 +1530,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, kv_fmt_name(ikf));
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
-            L.l_f = rope_rt(b, m, rows, 1, hd, 0, 16, "fp4_e2m1", "e4m3", m.lat, m.cs_b);
+            L.l_f = rope_rt(b, m, rows, 1, hd, 0, 16, "fp4_e2m1", "e4m3", m.lat, m.cs_b, m.bpos);
             if (!L.l_f) {
-                L.l_rope = rope_rows(b, m, rows, 1, hd, 0, m.lat, m.cs_b);
+                L.l_rope = rope_rows(b, m, rows, 1, hd, 0, m.lat, m.cs_b, m.bpos);
                 L.l_q = roundtrip(b, rows, hd, 16, "fp4_e2m1", "e4m3", m.lat);
             }
             if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", hd, r, lkf))) return RAD_E_INVAL;
