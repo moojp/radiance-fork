@@ -1423,8 +1423,9 @@ bool anchor_replays_per_candidate(const Check& ck, int64_t K, int64_t V, int64_t
 /* embed_lookup_planes over the forms libref's description does not draw (it draws i8 codes and no
  * table): u4 codes through a 16-entry table, the served form libavx decodes sixteen at a time,
  * with group 32 and 16, a multiplier, a padded and out-of-slice id; u4 without a table and i4
- * (signed, element loop); a group of 8 (element loop). Bit for bit: both sides multiply the same
- * f32 operands in the same order. */
+ * (signed, element loop); a group of 8 (element loop); E4M3 codes (no table, every code but the
+ * NaNs) under an e8m0 scale per 32 from 2^-127 to 2^7, DeepSeek-V4.1-Flash-1214's Engram table.
+ * Bit for bit: both sides multiply the same f32 operands in the same order. */
 void planes_gather_cases(std::vector<Hand>& hs) {
     static const float kNl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
                                    1, 13, 25, 38, 53, 69, 89, 113 };
@@ -1435,19 +1436,28 @@ void planes_gather_cases(std::vector<Hand>& hs) {
         { "u4, no table", RAD_U4, false, 64, 32, 0, 1.0f },
         { "i4, no table", RAD_I4, false, 64, 32, 0, 2.0f },
         { "u4 + table, group 8 (element loop)", RAD_U4, true, 64, 8, 0, 1.0f },
+        { "fp8_e4m3, e8m0 scale per 32", RAD_F8E4M3, false, 256, 32, 0, 1.0f },
     };
     for (const F& f : fs) {
         const int64_t V = 61, M = 37;
-        std::vector<uint8_t> codes((size_t)(V * f.E / 2));
+        const bool fp8 = f.cdt == RAD_F8E4M3;
+        std::vector<uint8_t> codes(dt_bytes(f.cdt, V * f.E));
         uint32_t st = 0x9e3779b9u ^ (uint32_t)f.E;
-        for (auto& c : codes) { st = st * 1664525u + 1013904223u; c = (uint8_t)(st >> 24); }
+        for (auto& c : codes) {
+            st = st * 1664525u + 1013904223u;
+            c = (uint8_t)(st >> 24);
+            if (fp8 && (c & 0x7F) == 0x7F) c ^= 1;   /* 0x7F and 0xFF are NaN */
+        }
+        std::vector<uint8_t> e8((size_t)(V * f.E / f.G));
+        for (size_t i = 0; i < e8.size(); ++i) e8[i] = (uint8_t)((i * 7) % 135);
         std::vector<int64_t> ids((size_t)M);
         for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (m * 17 + 3) % (V + f.voff) ;
         ids[3] = -1;
         Hand hd((std::string("embed_lookup_planes: ") + f.name).c_str(), "embed_lookup_planes",
                 0.0);
-        hd.idx(ids).raw(f.cdt, { V, f.E }, codes.data())
-          .dense(RAD_F16, { V, f.E / f.G }, [](int64_t i) { return 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f); });
+        hd.idx(ids).raw(f.cdt, { V, f.E }, codes.data());
+        if (fp8) hd.raw(RAD_E8M0, { V, f.E / f.G }, e8.data());
+        else     hd.dense(RAD_F16, { V, f.E / f.G }, [](int64_t i) { return 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f); });
         if (f.tab) hd.dense(RAD_F32, { 16 }, [](int64_t i) { return kNl[i]; });
         else       hd.none();
         hd.z(RAD_BF16, { M, f.E })

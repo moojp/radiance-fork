@@ -1378,6 +1378,45 @@ TEST(embed_lookup_planes_gathers_imported_ggml_tables_in_place) {
     CHECK(ran >= 2);
 }
 
+/* embed_lookup_planes over E4M3 codes with an e8m0 scale per 32, the Engram table as
+ * DeepSeek-V4.1-Flash-1214 ships it, gathers the bytes embed_lookup gathers from the same table
+ * cast to bf16 at conversion (code times scale in f32, rounded once to nearest even). Every code
+ * but the two NaNs appears, under scales from 2^-127 (subnormal products) to 2^7; padding and the
+ * last row as embed_lookup. A table beside E4M3 codes is refused. */
+TEST(embed_lookup_planes_reads_e4m3_codes_as_their_bf16_cast) {
+    const int64_t V = 64, E = 256, G = 32, M = 6;
+    std::vector<uint8_t> cb((size_t)(V * E)), sb((size_t)(V * E / G)), wb((size_t)(V * E * 2));
+    for (int64_t i = 0; i < V * E; ++i) {
+        uint8_t c = (uint8_t)(i * 167 + i / 256);
+        if ((c & 0x7F) == 0x7F) c ^= 1;
+        cb[(size_t)i] = c;
+    }
+    for (int64_t i = 0; i < V * E / G; ++i) sb[(size_t)i] = (uint8_t)((i * 7) % 135);
+    for (int64_t i = 0; i < V * E; ++i) {
+        const uint16_t h = rad_f32_to_bf16(rad_fp8e4m3_to_f32(cb[(size_t)i]) *
+                                           rad_e8m0_to_f32(sb[(size_t)(i / G)]));
+        std::memcpy(&wb[(size_t)(2 * i)], &h, 2);
+    }
+    T codes(RAD_F8E4M3, {V, E}); codes.raw(cb);
+    T scale(RAD_E8M0, {V, E / G}); scale.raw(sb);
+    T wte(RAD_BF16, {V, E}); wte.raw(wb);
+    T tok(RAD_I32, {M}); tok.n({5, -1, 63, 0, 17, 40});
+    T x(RAD_BF16, {M, E}), y(RAD_BF16, {M, E});
+    REQUIRE_EQ(run("embed_lookup", A().t(tok).t(wte).t(x).i("M", M).i("n_embd", E)
+                                      .i("n_vocab", V).s("dtype", "bf16")), RAD_OK);
+    REQUIRE_EQ(run("embed_lookup_planes", A().t(tok).t(codes).t(scale).tnull().t(y).i("M", M)
+                                             .i("n_embd", E).i("n_vocab", V).i("group", G)
+                                             .s("dtype", "bf16")), RAD_OK);
+    CHECK(x.mem == y.mem);
+    int64_t nz = 0;
+    for (int64_t i = 0; i < M * E; ++i) nz += y.at(i) != 0.0f;
+    CHECK(nz > M * E / 2);
+    T tab(RAD_F32, {1, 256});
+    CHECK_EQ(run("embed_lookup_planes", A().t(tok).t(codes).t(scale).t(tab).t(y).i("M", M)
+                                            .i("n_embd", E).i("n_vocab", V).i("group", G)
+                                            .s("dtype", "bf16")), RAD_E_DTYPE);
+}
+
 TEST(manifold_sinkhorn_first_pass_and_epsilon_are_distinct) {
     T h(RAD_F32, {1, 2}); h.f({1, 3});
     T fn(RAD_F32, {8, 2}), scale(RAD_F32, {3}); scale.f({1, 1, 1});

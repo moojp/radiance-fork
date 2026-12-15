@@ -34174,6 +34174,66 @@ static void embed_lookup_q_case(const Plugin& pl) {
     ok(what, bad.empty(), bad);
 }
 
+/* embed_lookup_planes over E4M3 codes with an e8m0 scale per 32 (DeepSeek-V4.1-Flash-1214's Engram
+ * table as it ships) against a host gather through the host side's own conversions, to the bit:
+ * rad_f32_to_bf16(rad_fp8e4m3_to_f32(code) * rad_e8m0_to_f32(scale) * mult), libref's product.
+ * Every code but the two NaNs, scales from 2^-127 (subnormal products) to 2^7, a multiplier, a
+ * vocabulary slice, padding (-1) and an id past the slice, both writing a zero row. A table beside
+ * E4M3 codes is refused. */
+static void embed_lookup_planes_fp8_case(const Plugin& pl) {
+    if (!sel("embed_lookup_planes_bf16")) return;
+    const char* what = "embed_lookup_planes E4M3 codes, e8m0 scale vs a host gather, to the bit";
+    const RadKernelInfo* r = require_row(pl, "embed_lookup_planes_bf16", what); if (!r) return;
+
+    const int64_t V = 1031, E = 256, G = 32, M = 37, voff = 5;
+    const float mult = 0.375f;
+    std::vector<uint8_t> codes((size_t)(V * E)), sc((size_t)(V * E / G));
+    for (int64_t i = 0; i < V * E; ++i) {
+        uint8_t c = (uint8_t)(i * 167 + i / 256);
+        if ((c & 0x7F) == 0x7F) c ^= 0x01;                    /* 0x7F and 0xFF are NaN */
+        codes[(size_t)i] = c;
+    }
+    for (int64_t i = 0; i < V * E / G; ++i) sc[(size_t)i] = (uint8_t)((i * 7) % 135);
+    std::vector<int32_t> ids((size_t)M);
+    for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (int32_t)(voff + (m * 131 + 7) % V);
+    ids[3] = -1;
+    ids[7] = (int32_t)(voff + V);
+    ids[11] = (int32_t)(voff + V - 1);
+
+    void *d_tok = dput(ids), *d_cd = dput(codes), *d_sc = dput(sc);
+    void* d_tab = dalloc(256 * 4);
+    void* d_x = dalloc((size_t)(M * E * 2));
+    st_memset(d_x, 0xFF, (size_t)(M * E * 2));                /* zero rows must be written */
+    std::vector<RadParam> ps = { PI("M", M), PI("n_embd", E), PI("n_vocab", V), PI("group", G),
+                                 PS("dtype", "bf16"), PI("vocab_offset", voff), PF("mult", mult) };
+    std::vector<RadTensor> ts = { T(d_tok, RAD_I32, { M }), T(d_cd, RAD_F8E4M3, { V, E }),
+        T(d_sc, RAD_E8M0, { V, E / G }), T(nullptr, RAD_F32, { 256 }), T(d_x, RAD_BF16, { M, E }) };
+    RadArgs a = make_args(ts, ps);
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> got((size_t)(M * E), 0);
+    dget_into(d_x, got);
+
+    int64_t wrong = 0, nz = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = (int64_t)ids[(size_t)m] - voff;
+        for (int64_t i = 0; i < E; ++i) {
+            uint16_t want = 0;
+            if (id >= 0 && id < V)
+                want = rad_f32_to_bf16(rad_fp8e4m3_to_f32(codes[(size_t)(id * E + i)]) *
+                                       rad_e8m0_to_f32(sc[(size_t)((id * E + i) / G)]) * mult);
+            wrong += got[(size_t)(m * E + i)] != want;
+            nz += (want & 0x7FFF) != 0;
+        }
+    }
+    ts[3] = T(d_tab, RAD_F32, { 256 });
+    RadArgs at = make_args(ts, ps);
+    const int rt = r->launch(&at, nullptr);
+    ok(what, rc == RAD_OK && wrong == 0 && nz > M * E / 2 && rt == RAD_E_DTYPE,
+       fmt("rc=%d, %lld of %lld entries differ, %lld nonzero; with a table rc=%d", rc,
+           (long long)wrong, (long long)(M * E), (long long)nz, rt));
+}
+
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
  * [5, 6] and [11, 42], with three more tokens of the last sequence, [7, 8, 9], in `tok` behind
  * them. Their ids must equal what step two computes for [7, 8, 9] against the window step one
@@ -37292,6 +37352,7 @@ static void device_phase(const Plugin& pl) {
     ngram_ahead_case(pl);
     ngram_hint_case(pl);
     embed_lookup_q_case(pl);
+    embed_lookup_planes_fp8_case(pl);
     lora_case(pl);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */

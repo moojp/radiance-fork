@@ -463,8 +463,9 @@ struct Model {
     int64_t win_bs = 0;
     /* model-wide weights and ops */
     rad_weight token = 0, head = 0, final_gain = 0, tmap = 0, ple_table = 0;
-    /* The Engram table stored as affine planes (a GGUF's IQ4_NL): views gathered in place by
-     * embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16 table. */
+    /* The Engram table stored as affine planes (a GGUF's IQ4_NL, the 1214 release's E4M3): views
+     * gathered in place by embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16
+     * table. */
     rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
     int64_t ple_group = 0;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
@@ -2273,9 +2274,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!c.ple.empty()) {
         m.tmap = wt(b, "deepseek41.engram.token_map", RAD_I32, { c.n_vocab }, grp_model());
         /* Bf16, or a single-level affine encoding (codes, a scale per group, an optional
-         * codebook: a GGUF's IQ4_NL, Q8_0, Q4_0) read in place from its stored planes, since the
-         * table (103 GiB in DeepSeek-V4.1-Flash-1017) is too large to relayout or copy; it stays on
-         * whatever tier holds the container's bytes. */
+         * codebook: a GGUF's IQ4_NL, Q8_0, Q4_0, or the 1214 release's E4M3 codes with an e8m0
+         * scale per 32) read in place from its stored planes, since the table (103 GiB in
+         * DeepSeek-V4.1-Flash-1017) is too large to relayout or copy; it stays on whatever tier
+         * holds the container's bytes. */
         const char* tn = nm.f("per_layer_token_embd.weight");
         if (m.release) {
             /* Every Engram layer's table, joined in layer order (the GGUF's one table). */

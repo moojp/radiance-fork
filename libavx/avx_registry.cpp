@@ -783,7 +783,7 @@ SIMPLE("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather", DT_FLOAT
 SIMPLE("avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
        "embedding gather from a table's affine planes in place: u4 codes through a 16-entry table "
        "sixteen at a time at AVX-512, every other form element by element",
-       "i8 u8 i4 u4 codes, any float scale and table, per operand", L(embed_lookup_planes)),
+       "i8 u8 i4 u4 fp8_e4m3 codes, any float scale and table, per operand", L(embed_lookup_planes)),
 /* Its layout hook only validates: the table is read as stored and other encodings are refused
  * (avx_ngram.cpp). An E4M3 table into bf16 goes through the row cache; other dtype pairs take
  * the general gather. The init hook refuses, at declare, a process that cannot create the
