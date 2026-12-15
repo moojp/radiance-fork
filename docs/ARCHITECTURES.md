@@ -101,7 +101,7 @@ Convert with `data/recipes/flint-iq8r.recipe`, adding `data/flint-zero-bias.safe
 Its upstream chat template expects structured language-pair turns and rejects plain health-check turns at startup; set `override-chat-template: deploy/chat-templates/gemma3.jinja` and send formatted prompts to `/v1/completions` if needed.
 
 ### DeepSeek-V4.1-Flash (`deepseek41`) & GLM-5.3-Flash (`glm5next`)
-- **DeepSeek-V4.1:** Serve with `placement: expert_tiered`, `kv-cache-dtype: fp8`, `ngram-placement: disk`, `expert-profile: data/deepseek41-expert-profile.json`, and `expert-split` on asymmetric PCIe links.
+- **DeepSeek-V4.1:** Serve with `placement: expert_tiered`, `kv-cache-dtype: fp8`, `ngram-placement: disk`, `expert-profile: data/deepseek41-expert-profile.json`, and `expert-split` on asymmetric PCIe links. For DeepSeek-V4.1-Flash-1214 with vision (`vision-tower-placement: ram`) and native DSpark block speculation (`num-speculative-tokens: 5`, `dspark-walk: "on"`), use `AustinM731/deepseek-v4.1-flash-1214-iq2xxs-vision-dspark` (uniform `IQ2_XXS` routed experts, `IQ4_NL` DSpark/Engram, BF16/F32 vision tower).
 - **GLM-5.3:** Ensure `plugin/glm` is ahead of `libr4d` (`server.kernels: glm,libr4d,libavx,libref`) for fused SwiGLU and int8 MLA kernels. For native serial MTP speculative decoding (`num-speculative-tokens: 3`), use the MTP-enabled container (`AustinM731/glm-5.3-flash-iqr-v4-mtp`, which appends layer 45's 599 `mtp.*` weights to the base IQR-V4 container).
 
 ### Krea 2 Instruction Editing & Outfill (`krea2`)
