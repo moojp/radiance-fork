@@ -74,6 +74,10 @@ The table holds 284 rows over 126 schemas (with generic ops delegated to `libgen
 the `libref.so` beside the plugin. Eighty-seven rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
+`attn_decode_h128_gqa8_i8` handles BF16 queries over an int8 KV cache with 16-token pages,
+head dimension 128 and eight query heads per KV head. It accepts a positive causal window and
+one to eight query positions, including DFlash2's four-position block (anchor plus three drafts).
+
 There are two int8 activation rows because the reference has two ops and they are not
 interchangeable. `quant_act_i8` writes one scale per row, with codes in the order an int8 matrix
 operand is read (`i8_step_pos`, bits 2 and 3 of the column swapped); that is what
