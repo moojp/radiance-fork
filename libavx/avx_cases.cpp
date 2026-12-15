@@ -993,6 +993,10 @@ std::vector<Case> build_cases() {
     add("dflash_tree", { HI("M", 5), HI("steps", 3), HI("top_k", 12), HI("rank", 37),
                          HI("n_vocab", 97), HI("anchor_stride", 2), HI("nodes", 2),
                          HS("dtype", "bf16") });
+    add("dspark_walk_topk", { HI("M", 3), HI("step", 0), HI("steps", 2), HI("top_k", 4),
+                              HI("rank", 32), HI("n_vocab", 20), HI("N", 10), HI("vocab_off", 0),
+                              HI("anchor_stride", 2), HI("form", 0), HI("succ_sharded", 1),
+                              HS("dtype", "f32") });
     /* DFlash2's convolution: the 27B drafter's form (2 taps, groups of 16) over a narrower row,
      * then groups that are no multiple of a vector, three taps and a one-row block. f16 rows take
      * the path through f32 copies, bf16 and f32 the fused one. */
