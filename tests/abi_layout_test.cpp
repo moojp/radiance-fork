@@ -231,7 +231,10 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    /* --pp appends the stage fields (pp_stage, pp_stages, layer_lo, layer_hi) past 240. */
+    CHECK_EQ(offsetof(RadBuildCtx, pp_stage), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, layer_hi), (size_t)252);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
