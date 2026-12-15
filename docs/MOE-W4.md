@@ -395,6 +395,68 @@ mean and tail percentiles, and the top-1 agreement. It needs the **full 48-layer
 4-layer bring-up slice cannot resolve a difference this small (its residual probe reads the same to
 within 1% for fp8, `w4a8`, `w4a8h` and GPTQ alike).
 
+## llama.cpp's Q4_0 experts
+
+For a comparison with llama.cpp on the same expert bytes, the routed experts can be llama.cpp's
+Q4_0 itself (`data/recipes/qwen4-35b-a3b-q4_0.recipe`: libquant's `ggml type=q4_0`, which is
+llama.cpp's `quantize_row_q4_0_ref`; `tests/quant_ggml_test.cpp` restates it and pins it). Per 32
+values of a row along K: `max` is the value of largest magnitude with its sign, `d = max / -8`
+stored f16, `q = min(15, (int8_t)(x / d + 8.5f))`, value `(q - 8) * d`. No zero point, no
+rotation. A GGUF imported by the converter stores its Q4_0 tensors the same way.
+
+**This is not a `moe_gemm_q` dtype.** The container's encoding is `i4*f16[1x32]` (the code `q - 8`
+as two's-complement int4, element 2k the low nibble; the f16 `d` per row and 32 of K), which is
+exactly llama.cpp's type, so the plugin names it `q4_0` (arch/common/rad_ggml.h) and serves it as
+it serves any GGUF type's experts: format 13 in `MoeQ`, one `moe_gemm_ggml` per projection at
+`type=q4_0`, reading the bf16 plane. `moe_gemm_q`'s int8 rows meet only **rotated** experts: the
+routed input and the gated product reach them through Hadamard quantisers (`had_quant_act_i8g`,
+`gated_had_quant_i8g`), and an exact Q4_0 plane is unrotated by definition, so an int8 `moe_gemm_q`
+form would need a new unrotated gated quantiser on every backend and an unrotated int8 routed arm
+in the plugin. The bf16 operand costs nothing that matters: a kernel that wants integer dots
+quantises its activation tile itself, as llama.cpp does (below).
+
+On Qwen4-35B-A3B an expert is 512 columns, sixteen blocks, so at tp2 and tp4 each rank takes an
+even slice of every expert (gate and up rows `[r * 512/W, (r+1) * 512/W)` each, down columns the
+same) and every slice is whole blocks; the uneven parity split (Flash-Next's 640 over two ranks)
+has no one-table form and is refused. A pipeline stage holds its layers' experts whole. The trunk
+is the IQ8R recipe's; its connections still write the rotated int8 codes the trunk reads, and the
+routed arm reads the bf16 plane beside them.
+
+### The kernel contract (a device row for `moe_gemm_ggml` at `type=q4_0`)
+
+Parameters: `M` (range: the pass's token count), `N`, `K`, `n_expert`, `top_k`, `a_order`,
+`type = "q4_0"`, `dtype = "bf16"`. Operands, in order:
+
+| operand | shape, dtype | |
+|---|---|---|
+| `a` | `[M, K]` bf16 for `a_order = "token"` (gate_up), `[M * top_k, K]` for `"sorted"` (down) | row `i` of the output reads `a[sorted_tok[i] / top_k]` or `a[i]` |
+| `w` | WEIGHT TABLE of `n_expert` entries, each declared `[N, K]` i4 | stored as the layout hook says (below) |
+| `sorted_tok` | `[M * top_k]` i32 | the scatter's order; `< 0` is a dropped slot |
+| `expert_offset` | `[n_expert + 1]` i32 prefix | expert `e`'s rows are `[off[e], off[e+1])` |
+| `y` | `[M * top_k, N]` bf16 | a dropped slot's row is zeros; rows outside `[off[0], off[n_expert])` are not written |
+
+On Qwen4-35B-A3B at `W` ranks: gate_up `N = 1024 / W`, `K = 2048`, `a_order = "token"`; down
+`N = 2048`, `K = 512 / W`, `a_order = "sorted"`; `n_expert = 256` (a whole layer: every rank holds a
+slice of every expert), `top_k = 8`.
+
+**The stored weight.** libref's layout hook (`lq_ggml_layout` / `lq_ggml_relayout` /
+`lq_ggml_unrelayout`, libquant/lq_ggml_layout.h; tag `ggml_q4_0`) packs an expert's two planes into
+llama.cpp's own rows of `block_q4_0` at load: `[N, K / 32 * 18]` u8, each block `{ f16 d; u8
+qs[16]; }`, value `j` the low nibble of `qs[j]` and value `j + 16` the high one, `q` unsigned
+0..15. A gfx906 row that takes the same hook (tag and all) shares the bytes with libref, and
+llama.cpp's own gfx906 Q4_0 code reads them as they are. A row may instead declare its own hook
+(scales split from the nibbles, a permuted nibble order) and say so in its row; the oracle inverts
+either through its unrelayout.
+
+**The arithmetic the reference states.** Each weight row is dequantised to f32 as
+`dequantize_row_q4_0` does, `(q - 8) * d`, dotted with the activation row in f32 in index order,
+and rounded once to bf16. A device row is held to that by the op oracle at the grouped GEMMs'
+tolerance (rad-kbench, `moe_gemm*` 3e-2). llama.cpp's own arithmetic is inside it: the activation
+quantised per 32 to int8 (`d_a = amax / 127`, round to nearest), `isum = sum (q - 8) * a_q` in
+int32 per block (`v_dot4_i32_i8` on gfx906, or `sum q * a_q - 8 * sum a_q` with the activation's
+block sums), and `d * d_a * isum` accumulated over blocks in f32. Hand-checkable numbers:
+`tests/ref_test.cpp`, `moe_gemm_ggml_q4_0_by_hand`.
+
 ## Six-bit candidate: `w6nl64a8h`
 
 `w6nl64a8h` extends the scalar codebook to 6 bits (64 E4M3-exact symmetric entries, bit 5 = sign,

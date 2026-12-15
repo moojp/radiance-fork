@@ -913,6 +913,36 @@ TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
             kept(n);
     }
 
+    /* The Q4_0-expert recipe is the iq8r recipe with only the routed experts (the MTP layer's
+     * too) changed, to llama.cpp's Q4_0. */
+    {
+        Recipe q4, i8;
+        REQUIRE(load("qwen4-35b-a3b-q4_0.recipe", &q4));
+        REQUIRE(load("qwen4-35b-a3b-iq8r.recipe", &i8));
+        auto said = [](const Recipe& r, const std::string& name) {
+            const RecipeRule* m = r.match(name);
+            return m ? m->quantizer + ":" + m->options_text() : std::string("<no rule>");
+        };
+        for (int l : { 0, 1, 3, 39, 40 }) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            for (const char* e : { "ffn_gate_up_exps.0.weight", "ffn_gate_up_exps.255.weight",
+                                   "ffn_down_exps.0.weight", "ffn_down_exps.255.weight" })
+                CHECK_EQ("q4_0 " + b + e + ": " + said(q4, b + e),
+                         "q4_0 " + b + e + ": ggml:type=q4_0");
+            for (const char* n : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                                   "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                                   "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight",
+                                   "attn_hc_down.weight", "ffn_hc_up.weight", "ffn_gate_inp.weight",
+                                   "qsa_qk.weight", "ple_key.weight", "ple_ngram.weight" })
+                CHECK_EQ("q4_0 " + b + n + ": " + said(q4, b + n),
+                         "q4_0 " + b + n + ": " + said(i8, b + n));
+        }
+        for (const char* n : { "output.weight", "output_hc_down.weight", "mtp.fc_hidden.weight",
+                               "mtp.draft_head.weight", "token_embd.weight" })
+            CHECK_EQ(said(q4, n), said(i8, n));
+        CHECK_EQ(q4.rules().size(), i8.rules().size());
+    }
+
     {
         const char* prev = std::getenv("CALIB");
         const std::string saved = prev ? prev : "";

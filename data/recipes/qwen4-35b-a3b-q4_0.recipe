@@ -1,0 +1,54 @@
+# qwen4-35b-a3b-q4_0.recipe -- Qwen4-35B-A3B (`qwen4_moe`) from its bf16 release with the routed
+# experts in llama.cpp's Q4_0, code for code and scale for scale what llama-quantize writes for
+# them, and the trunk as qwen4-35b-a3b-iq8r.recipe has it. Data-free; served by qwen4exp_fp8.
+#
+#   rad-convert <Qwen4-35B-A3B bf16 checkpoint> \
+#       --recipe data/recipes/qwen4-35b-a3b-q4_0.recipe -o qwen4-35b-a3b-q4_0.rad
+#
+# For a speed comparison with llama.cpp on the same expert bytes: a 32-value block of an expert
+# row is `d = max / -8` (max the value of largest magnitude, with its sign), `q = min(15,
+# (int8_t)(x / d + 8.5f))`, d stored f16 -- llama.cpp's quantize_row_q4_0_ref, which
+# llama-quantize runs for Q4_0 without an imatrix (libquant's `ggml` quantiser is llama.cpp's own
+# code; tests/quant_ggml_test.cpp pins it). The container stores them as `i4*f16[1x32]` (code q - 8,
+# value code * d), which the plugin names Q4_0 (arch/common/rad_ggml.h) and serves through
+# `moe_gemm_ggml` at `type=q4_0` against the bf16 plane, the planes rebuilt into llama.cpp's
+# block_q4_0 at load (docs/MOE-W4.md, "llama.cpp's Q4_0 experts"). A GGUF quantised WITH an
+# imatrix chose other codes; add the same imatrix to rad-convert to match it.
+#
+# An expert is 512 columns, sixteen blocks of 32, so tp1/tp2/tp4 slices are whole blocks.
+# Everything else is qwen4-35b-a3b-iq8r.recipe's, rule for rule.
+
+# The n-gram layer's key and value projections.
+blk.*.ple_key.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The trunk (and the MTP layer).
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The routed experts (and the MTP layer's): llama.cpp's Q4_0.
+blk.*.ffn_gate_up_exps.*.weight      ggml type=q4_0
+blk.*.ffn_down_exps.*.weight         ggml type=q4_0
+
+# The hyper-connection mixing matrices and the draft head's entry.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# The lm_head, int8 with a bf16 scale a row per 128 columns (logits_gemm_i8).
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The n-gram table (160M rows x 128) as E4M3 under ONE fixed scale: the table streams, so its
+# absmax was measured beforehand over all 128 bf16 shards -- 2.296875 -- and the scale is bf16 0x3C0F
+# = 2^-7 x 1.1171875 = 8.72802734375e-3, giving 448 x scale = 3.91, 1.70x headroom over it.
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=8.72802734375e-3
+
+# The MTP head's 2-bit draft head.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16

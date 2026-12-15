@@ -65,6 +65,16 @@ build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
 
 A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).
 
+## llama.cpp's Q4_0 experts
+
+The [Q4_0 recipe](../data/recipes/qwen4-35b-a3b-q4_0.recipe) is the IQ8R recipe with the routed
+experts (the MTP layer's too) in llama.cpp's Q4_0, the codes and f16 scales llama-quantize writes
+for them without an imatrix. They are served as llama.cpp's blocks through `moe_gemm_ggml` at
+`type=q4_0`, so a speed comparison with llama.cpp reads the same expert bytes; see
+[llama.cpp's Q4_0 experts](MOE-W4.md#llamacpps-q4_0-experts) for the format and the kernel
+contract. A device row for it is needed: today libref and libavx serve that op at Q4_0 and libr4d's
+native-block rows do not claim it.
+
 ## Self-calibrated IQ5R & IQ6R with a BF16 PLE table
 
 [IQ5R](../data/recipes/qwen4-35b-a3b-iq5r-df2.recipe) and [IQ6R](../data/recipes/qwen4-35b-a3b-iq6r-df2.recipe)

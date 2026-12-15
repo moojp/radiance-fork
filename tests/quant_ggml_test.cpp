@@ -209,6 +209,44 @@ TEST(q8_0_is_round_to_nearest_against_amax_over_127) {
     CHECK_EQ(off, 0);
 }
 
+TEST(q4_0_is_the_signed_amax_over_minus_8_and_stores_q_minus_8) {
+    NEED_LIBQUANT();
+    /* Restated from llama.cpp's definition (quantize_row_q4_0_ref, which llama-quantize runs for
+     * Q4_0 without an imatrix): per 32 values, `max` is the value of largest magnitude WITH its
+     * sign, d = max / -8, q = min(15, (int8_t)(x / d + 8.5f)), d stored as f16 and the code as
+     * q - 8 in four bits (-8..7, two's complement, element 2k the low nibble). The value is then
+     * code * d exactly: a Q4_0 routed expert in a container is llama.cpp's to the bit. The weight
+     * is bf16 first, as a checkpoint's is, and carries ties and an all-zero block. */
+    const int64_t R = 3, C = 256;
+    std::vector<float> w = draw(R * C, 47, 5.0f);
+    for (float& x : w) x = rad_bf16_to_f32(rad_f32_to_bf16(x));
+    for (int64_t j = 0; j < 32; ++j) w[(size_t)(C + 32 + j)] = 0.0f;         /* row 1, block 1 */
+    w[(size_t)(2 * C + 5)] = 1000.0f;   /* row 2, block 0: a +-amax tie, the first one wins */
+    w[(size_t)(2 * C + 6)] = -1000.0f;
+    Quantised q = quantise_ggml("q4_0", R, C, w, nullptr);
+    REQUIRE_EQ(q.status, RAD_OK);
+    REQUIRE_EQ(q.planes.size(), (size_t)2);
+    int off = 0;
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t b = 0; b < C / 32; ++b) {
+            const float* x = w.data() + r * C + 32 * b;
+            float amax = 0.0f, max = 0.0f;
+            for (int64_t j = 0; j < 32; ++j)
+                if (amax < std::fabs(x[j])) { amax = std::fabs(x[j]); max = x[j]; }
+            const float d = max / -8, id = d ? 1.0f / d : 0.0f;
+            uint16_t s;
+            std::memcpy(&s, q.planes[1].data() + 2 * (r * (C / 32) + b), 2);
+            off += s != rad_f32_to_f16(d);
+            for (int64_t j = 0; j < 32; ++j) {
+                const int qv = std::min(15, (int)(int8_t)(x[j] * id + 8.5f));
+                const int64_t k = r * C + 32 * b + j;
+                const int nib = (q.planes[0][(size_t)(k / 2)] >> (4 * (k % 2))) & 15;
+                off += (nib >= 8 ? nib - 16 : nib) != qv - 8;
+            }
+        }
+    CHECK_EQ(off, 0);
+}
+
 TEST(quantisation_is_deterministic_and_rows_are_independent) {
     NEED_LIBQUANT();
     /* A row's planes do not depend on which call carried it, nor on the thread that ran it. */
