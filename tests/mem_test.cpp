@@ -11410,7 +11410,8 @@ TEST(a_block_local_tail_sized_by_speculation_is_left_behind_on_the_block_grid) {
     slice_parcel_snapshot(dst.data(), dec, src.data(), pre);
     CHECK_EQ(std::memcmp(dst.data(), src.data(), (size_t)(2 * gdn)), 0);
     bool tail_untouched = true;
-    for (size_t i = (size_t)(2 * gdn); i < dst.size(); ++i) tail_untouched &= dst[i] == 0xA5;
+    /* Left behind means a fresh slot's state: zeros, never the reused slot's old bytes. */
+    for (size_t i = (size_t)(2 * gdn); i < dst.size(); ++i) tail_untouched &= dst[i] == 0;
     CHECK(tail_untouched);
 
     ParcelLayout off_grid_pre = pre, off_grid_dec = dec;

@@ -404,7 +404,16 @@ void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
                 }
             }
         } else {
-            if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) continue;
+            if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) {
+                /* Zeros, as a fresh slot holds: the destination is a reused store slot. */
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    const int64_t nb = dg.rank_layer_bytes[(size_t)dr] * nl;
+                    if (nb > 0)
+                        std::memset(dbase + dec.rank_ck_off[(size_t)dr] + dg.rank_off[(size_t)dr],
+                                    0, (size_t)nb);
+                }
+                continue;
+            }
             const int64_t n_units = (dg.kind == RAD_KV_WINDOW ? dg.window_blocks : 1) * nl;
             if (!ParcelLayout::snap_slice_spans(pg, pre.tp, dg, dec.tp, &spans)) continue;
             for (const ParcelSnapSpan& sp : spans) {

@@ -1857,7 +1857,18 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
         if (slot < 0) return RAD_E_STATE;
         char* st = (char*)state_ptr((int32_t)g, 0, slot);
         if (!st || p.n_layers <= 0) return RAD_E_STATE;
-        if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) continue;
+        if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) {
+            /* Left behind is a fresh slot's state, zeros: the P2P snapshot ring slot is reused, so
+             * without this the consumer restores the previous hand-off's rows for this group. */
+            if (pre_rank == 0)
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    char* d = (char*)p2p.snap_at(dr, p2p_snap_slot);
+                    const int64_t nb = dg.rank_layer_bytes[(size_t)dr] * dg.n_layers;
+                    if (!d) return RAD_E_INVAL;
+                    if (nb > 0) RAD_TRY(rad_memset_async(d + dg.rank_off[(size_t)dr], 0, nb, s));
+                }
+            continue;
+        }
         const int64_t nl = p.n_layers, spitch = p.layer_stride();
         const bool narrow = (p.ck_dtype != 0 && p.ck_dtype != p.dtype);
         if (pg.ck_dtype != 0 && pg.ck_dtype != p.ck_dtype) return RAD_E_STATE;
