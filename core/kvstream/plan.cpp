@@ -174,9 +174,10 @@ void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t s
 
 /* `cfg.kv_streams` is set by kvstream_cap_probe only when a group really streams. */
 int64_t kvstream_prefix_host_off(Config& cfg) {
-    if (!cfg.kv_streams || cfg.prefix_cache_mib <= 0) return 0;
-    const int64_t was = cfg.prefix_cache_mib;
+    if (!cfg.kv_streams || (cfg.prefix_cache_mib <= 0 && cfg.prefix_cache_nvme_mib <= 0)) return 0;
+    const int64_t was = cfg.prefix_cache_mib > 0 ? cfg.prefix_cache_mib : cfg.prefix_cache_nvme_mib;
     cfg.prefix_cache_mib = 0;
+    cfg.prefix_cache_nvme_mib = 0;
     return was;
 }
 

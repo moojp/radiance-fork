@@ -96,7 +96,7 @@ struct SessionStat {
     int64_t     bytes = 0;
     double      idle_s = 0;       /* since its last turn */
     double      age_s = 0;        /* since it was first seen */
-    int64_t     on_device = 0, on_host = 0;   /* blocks */
+    int64_t     on_device = 0, on_host = 0, on_nvme = 0;   /* blocks */
     /* Linear-state snapshots on a hybrid model, counted apart from blocks: a session with its
      * blocks kept but no snapshot re-runs every recurrent layer over its transcript, though the
      * hit rate reports a hit. Zero on a model with no recurrent state. */
@@ -115,6 +115,8 @@ struct SessionStat {
 struct SessionOccupancy {
     int64_t host_bytes = 0;
     int64_t host_cap_bytes = 0;
+    int64_t nvme_bytes = 0;
+    int64_t nvme_cap_bytes = 0;
 };
 
 /* What a release took out of the store and what it left (PrefixCache::release_session). The
@@ -222,18 +224,21 @@ public:
         /* `to_host` counts copies; `dropped` is VRAM given up after one (a conversation that
          * returns before its VRAM is wanted is copied but never dropped). `host_drops` is entries
          * a full host tier gave up; `promoted` counts restores. */
-        int64_t to_host = 0, dropped = 0, promoted = 0;
-        int64_t host_drops = 0, failures = 0;
-        /* Copies a full host tier did not take, every host entry being worth as much; their
+        int64_t to_host = 0, to_nvme = 0, dropped = 0, promoted = 0;
+        int64_t host_drops = 0, nvme_drops = 0, failures = 0;
+        /* Copies a full tier did not take, every off-device entry being worth as much; their
          * entries stay in VRAM only (IdleTiers::Stats::held_back). */
         int64_t held_back = 0;
         int64_t host_bytes = 0;
+        int64_t nvme_bytes = 0;
+        int64_t nvme_hits = 0;
         /* The snapshot store, in host memory; it moves nothing. */
         int64_t ck_bytes = 0;      /* one snapshot; 0 on a model with no recurrent state */
         int64_t ck_slots = 0;
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;   /* IdleTiers::Stats */
-        /* Whether a host tier exists; an idle tier and an unconfigured one have equal counters. */
+        /* Whether an off-device tier exists; an idle tier and an unconfigured one have equal counters. */
         bool host_on = false;
+        bool nvme_on = false;
     };
     virtual TierCounters tier_counters() const { return TierCounters{}; }
 };

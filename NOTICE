@@ -463,6 +463,7 @@ license text is in the file named beside each.
                   libquant/lq_ggml_*
   yyjson          Copyright (c) 2020 YaoYuan                       vendor/yyjson/LICENSE
   cpp-httplib     Copyright (c) 2017 yhirose                        vendor/cpp-httplib/LICENSE
+  MFlashKV        Copyright (c) 2026 MiniMax-AI, Inscora            vendor/mflashkv/LICENSE
 
 The dashboard's page, compiled into the server from core/server/dashboard_page.h, carries
 third-party software built into it: React, Base UI and Floating UI, uPlot, shadcn/ui's components

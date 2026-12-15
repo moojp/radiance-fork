@@ -336,7 +336,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
     SessionOccupancy occ;
     if (deps_.sched) deps_.sched->sessions(&v, &occ);
 
-    int64_t dev = 0, host = 0, bytes = 0;
+    int64_t dev = 0, host = 0, nvme = 0, bytes = 0;
     int64_t snaps = 0;
     json a = json::array();
     for (const SessionStat& s : v) {
@@ -351,6 +351,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
         e["age_s"]     = s.age_s;
         e["on_device"] = s.on_device;
         e["on_host"]   = s.on_host;
+        e["on_nvme"]   = s.on_nvme;
         e["moving"]    = s.moving;
         /* On a hybrid model a session also needs its linear-state snapshots back: a different
          * object size, kept in a separate store in host memory. */
@@ -358,14 +359,14 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
         e["snap_bytes"]  = s.snap_bytes;
         e["resume_tokens"] = s.resume_tokens;
         a.push_back(std::move(e));
-        dev += s.on_device; host += s.on_host;
+        dev += s.on_device; host += s.on_host; nvme += s.on_nvme;
         snaps += s.snapshots;
         bytes += s.bytes;
     }
     o["sessions"] = std::move(a);
     /* Sessions sharing a prefix share its blocks, so these sums over-count (by more than an order
      * of magnitude with long agent transcripts); the field names say so. */
-    o["blocks_sum_overlapping"] = { { "device", dev }, { "host", host } };
+    o["blocks_sum_overlapping"] = { { "device", dev }, { "host", host }, { "nvme", nvme } };
     o["snapshots_sum_overlapping"] = snaps;
     o["bytes_sum_overlapping"] = bytes;
     const SchedMetrics sm = deps_.sched ? deps_.sched->metrics() : SchedMetrics{};
@@ -379,8 +380,10 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
                   { "bytes_total",     sm.kv_bytes_total } };
     const IScheduler::TierCounters c =
         deps_.sched ? deps_.sched->tier_counters() : IScheduler::TierCounters{};
-    o["moved"] = { { "to_host", c.to_host }, { "dropped", c.dropped },
-                   { "promoted", c.promoted }, { "host_drops", c.host_drops },
+    o["moved"] = { { "to_host", c.to_host }, { "to_nvme", c.to_nvme },
+                   { "dropped", c.dropped }, { "promoted", c.promoted },
+                   { "host_drops", c.host_drops }, { "nvme_drops", c.nvme_drops },
+                   { "nvme_hits", c.nvme_hits },
                    { "held_back", c.held_back },
                    { "restore_cuts", sm.prefix_restore_cuts },
                    { "failures", c.failures } };
@@ -409,14 +412,16 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
                     { "hit_cut_tokens", sm.hit_cut_tokens } };
     /* Whether a tier exists to move sessions to. A session is recorded whether or not it can be
      * demoted, so a non-empty table only says something is held. */
-    o["tiers"] = { { "host", c.host_on } };
+    o["tiers"] = { { "host", c.host_on }, { "nvme", c.nvme_on } };
     /* Off-card bytes, counted once; see SessionOccupancy. */
     o["occupancy"] = { { "host_bytes", occ.host_bytes },
-                       { "host_cap_bytes", occ.host_cap_bytes } };
+                       { "host_cap_bytes", occ.host_cap_bytes },
+                       { "nvme_bytes", occ.nvme_bytes },
+                       { "nvme_cap_bytes", occ.nvme_cap_bytes } };
     /* The attention hit rate: the whole answer on a model with no recurrent state. On a hybrid
      * model, read `linear.hit_rate`. */
     o["prefix_hit_rate"] = sm.prefix_hit_rate;
-    o["enabled"] = c.host_on;
+    o["enabled"] = c.host_on || c.nvme_on;
     return HttpResponse::json_body(200, json_dump(o));
 }
 

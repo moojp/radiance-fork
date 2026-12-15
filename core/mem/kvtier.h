@@ -50,6 +50,7 @@
 #pragma once
 #include "mem/hostarena.h"
 #include "mem/kv.h"
+#include "mem/nvmearena.h"
 #include "mem/prefix.h"
 #include "rad_core.h"
 
@@ -66,23 +67,27 @@
 
 namespace rad {
 
-enum class KVTier : uint8_t { Device = 0, Host = 1 };
+enum class KVTier : uint8_t { Device = 0, Host = 1, Nvme = 2 };
 const char* kv_tier_name(KVTier t);
 
 /* One entry moving one step. Block ids travel in the job because the record is `pending` and
  * must not be read until the job reports. */
 struct TierJob {
     enum class Kind : uint8_t {
-        WriteBack,      /* gather_rows out of the pool into a host slot; the entry stays in VRAM */
-        ToDevice,       /* allocate blocks, scatter_rows in; the host copy is kept */
-        DropHost,       /* the arena is full: this record's bytes go */
+        WriteBack,      /* gather_rows out of the pool into Host (or Nvme if host off); stays in VRAM */
+        ToDevice,       /* allocate blocks, scatter_rows in from Host or Nvme; off-device copy kept */
+        DemoteToNvme,   /* copy Host slot -> Nvme slot, then free Host slot (3-tier mode) */
+        DropHost,       /* the host arena is full: this record's host bytes go */
+        DropNvme,       /* the nvme arena is full: this record's nvme bytes go */
     };
     Kind      kind = Kind::WriteBack;
+    KVTier    tier = KVTier::Host; /* target for WriteBack, source for ToDevice */
     BlockHash key;
     /* One per entry block, in PrefixCache::entry_groups() order: the blocks to read for a
      * write-back, or the blocks the engine allocated for a promotion. */
     std::vector<int32_t> blocks;
     int32_t   host_slot = -1;
+    int32_t   nvme_slot = -1;
     int64_t   bytes = 0;
 
     /* Whether a promotion's scatter may have run. A restore reserves every block first and cuts
@@ -99,6 +104,10 @@ public:
         /* One host slot: every cached group's bytes_per_block, under tensor parallelism every
          * rank's own shard end to end and a replicated group once (TierExec::SlotLayout). */
         int64_t entry_bytes     = 0;
+        /* Raw NVMe cold KV tier (MFlashKV): 4 KiB-aligned slot size across all ranks and total
+         * NVMe capacity in bytes (0 is off). */
+        int64_t nvme_cap_bytes  = 0;
+        int64_t nvme_slot_bytes = 0;
         /* ---- the linear half ----
          * `ckpt_bytes` is one snapshot including every rank's shard, like `entry_bytes`. The
          * snapshots live in the engine's checkpoint store, `ckpt_slots` deep; reported here, not
@@ -112,7 +121,9 @@ public:
 
     int  configure(const Config& c);
     void close();
-    bool host_on() const { return cfg_.host_cap_bytes > 0 && arena_.enabled(); }
+    bool host_on()      const { return cfg_.host_cap_bytes > 0 && arena_.enabled(); }
+    bool nvme_on()      const { return cfg_.nvme_cap_bytes > 0 && nvme_arena_.enabled(); }
+    bool offdevice_on() const { return host_on() || nvme_on(); }
     std::string report() const;
 
     /* PrefixCache published this entry with these blocks. A record without a host copy is queued
@@ -169,7 +180,10 @@ public:
      * Make room for the copies refused since the last plan, one DropHost job each, taking the
      * least valuable host-only entries and only ones worth less than the copy they make room
      * for; `budget` bounds one plan. */
-    void plan(int budget, std::vector<TierJob>* out);
+    /* Make room for the copies refused since the last plan. In host-only mode emits DropHost;
+     * in direct-NVMe mode emits DropNvme; in 3-tier mode (host + nvme) emits DemoteToNvme (up to
+     * `demote_budget`, defaulting to `budget` when < 0) or DropNvme/DropHost when NVMe is full. */
+    void plan(int budget, std::vector<TierJob>* out, int demote_budget = -1);
 
     /* ---------------- expiry ----------------
      *
@@ -223,7 +237,7 @@ public:
         int64_t     bytes = 0;
         uint64_t    first_seen_ns = 0;
         uint64_t    last_used_ns = 0;
-        int64_t     on_device = 0, on_host = 0;                /* blocks, by tier */
+        int64_t     on_device = 0, on_host = 0, on_nvme = 0;   /* blocks, by tier */
         /* Linear state on a hybrid model, counted apart from blocks: a snapshot is thousands of
          * blocks' worth of bytes and there are only --checkpoint-slots of them. */
         int64_t     snapshots = 0;                             /* this session holds */
@@ -240,6 +254,8 @@ public:
     struct Occupancy {
         int64_t host_bytes = 0;
         int64_t host_cap_bytes = 0;
+        int64_t nvme_bytes = 0;
+        int64_t nvme_cap_bytes = 0;
     };
     /* Record one request's published chain (from PrefixCache::insert). Kept even with every tier
      * off, since a VRAM-only server still stores conversations. A session is a leaf, so a chain a
@@ -287,12 +303,14 @@ public:
     struct Stats {
         /* `to_host` counts copies to host memory (link traffic); `dropped` counts VRAM copies
          * then given up. An entry can be copied and never dropped. */
-        int64_t to_host = 0, dropped = 0, promoted = 0;
-        /* `host_drops` is entries the full arena gave up; `held_back` copies it did not take,
-         * because every host entry was worth as much (their entries stay in VRAM only). */
-        int64_t host_drops = 0, failures = 0, held_back = 0;
+        int64_t to_host = 0, to_nvme = 0, dropped = 0, promoted = 0;
+        /* `host_drops` / `nvme_drops` are entries the full arenas gave up; `held_back` copies
+         * refused because every off-device entry was worth as much. */
+        int64_t host_drops = 0, nvme_drops = 0, failures = 0, held_back = 0;
         int64_t host_bytes = 0;
+        int64_t nvme_bytes = 0;
         int64_t host_hits = 0;
+        int64_t nvme_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
          * copies landed synchronously under pressure. Not link time. */
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;
@@ -303,8 +321,11 @@ public:
     /* A copy taken under the lock; HTTP threads read it while the engine moves records. */
     Stats        stats() const;
     HostArena&   arena() { return arena_; }
+    NvmeArena&   nvme_arena() { return nvme_arena_; }
+    const NvmeArena& nvme_arena() const { return nvme_arena_; }
     /* Bytes per slot; under tensor parallelism one slot holds every rank's shard. */
     int64_t      entry_bytes() const { return cfg_.entry_bytes; }
+    int64_t      nvme_slot_bytes() const { return cfg_.nvme_slot_bytes; }
 
 private:
     /* save() and load() (prefix_file.cpp) read and rebuild the records and rows directly. */
@@ -323,19 +344,22 @@ private:
     };
     using HostLru = std::multimap<LruKey, BlockHash, LruOrder>;
 
+    enum class LruList : uint8_t { None = 0, Host = 1, Nvme = 2 };
+
     struct Rec {
         KVTier   tier = KVTier::Device;
         uint64_t used_ns = 0;
         int64_t  depth = 0;         /* block index in its chain (note_used) */
-        /* Host copy: on a device record it makes the record clean; on a host record it is the
-         * only copy. */
+        /* Off-device copy: on a device record it makes the record clean; on a host/nvme record
+         * it is the only copy. */
         int32_t  host_slot = -1;
+        int32_t  nvme_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
         bool     reborn  = false;   /* note_used() arrived while pending && doomed */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
-        bool     listed  = false;   /* on host_lru_; `it` is valid */
+        LruList  listed_in = LruList::None; /* host_lru_ or nvme_lru_; `it` is valid */
         uint8_t  wb_fails = 0;      /* consecutive WriteBack failures (capped to avoid spin-storm) */
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
@@ -349,14 +373,19 @@ private:
         HostLru::iterator it;
     };
 
-    /* Blocks in VRAM with no host copy yet. */
+    bool has_offdevice_copy(const Rec& r) const { return r.host_slot >= 0 || r.nvme_slot >= 0; }
+    bool first_arena_full() const { return host_on() ? arena_.full() : nvme_arena_.full(); }
+    /* Blocks in VRAM with no off-device copy yet. */
     bool wants_copy(const Rec& r) const;
     void queue_copy(const BlockHash& key, Rec& r);
     void queue_clean(const BlockHash& key, Rec& r);
-    /* Every block-arena free goes through give_slot, because a freed slot unblocks a stuck
-     * write-back. free_host frees the record's own slot. */
+    /* Every arena free goes through give_slot / give_nvme_slot, because a freed slot unblocks
+     * a stuck write-back. */
     void give_slot(int32_t slot);
+    void give_nvme_slot(int32_t slot);
     void free_host(Rec& r);
+    void free_nvme(Rec& r);
+    void free_offdevice(Rec& r);
     void unlist(Rec& r);
     void relist(const BlockHash& key, Rec& r);
     void touch(const BlockHash& key, Rec& r, uint64_t now_ns);
@@ -408,13 +437,15 @@ private:
     };
     mutable YieldingMutex mu_;
 
-    Config   cfg_;
+    Config    cfg_;
     HostArena arena_;
+    NvmeArena nvme_arena_;
     std::unordered_map<BlockHash, Rec, BlockHashHash> recs_;
-    /* Host-only records by value, begin() least valuable (LruOrder). Keyed by the clock, not
-     * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last
-     * use. */
+    /* Off-device records by value, begin() least valuable (LruOrder). Keyed by the clock, not
+     * arrival order: a record arrives when its VRAM/host copy goes, which says nothing about its
+     * last use. */
     HostLru host_lru_;
+    HostLru nvme_lru_;
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */

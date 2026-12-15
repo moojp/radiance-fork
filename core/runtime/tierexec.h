@@ -38,9 +38,11 @@
 namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
+#include "runtime/mflashkv_nvme.h"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -90,9 +92,20 @@ public:
      * tiers' copies stay four batches (kBatchesPerCopy) so a promotion never waits long behind
      * one. Only the index buffers grow. */
     static Sizes   sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size,
-                         bool whole_copy = false);
+                         bool whole_copy = false, bool nvme = false);
     static constexpr int64_t kBatchesPerCopy = 4;
-    static int64_t device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s);
+    static int64_t device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s,
+                                bool nvme = false);
+
+    /* Raw NVMe cold KV transport (MFlashKV). Either configure lazy local open via set_nvme_local()
+     * (claimed on first transfer inside device_init()) or attach a pre-opened link (used by
+     * host-only tests with MFlashKVLink::open_memory). Must be called after configure() and before
+     * the first transfer. */
+    int  set_nvme_local(const MFlashKVLink::LocalConfig& cfg);
+    int  attach_nvme(std::unique_ptr<MFlashKVLink> link);
+    bool nvme_enabled() const { return nvme_local_pending_ || (nvme_ && nvme_->enabled()); }
+    int64_t stage_stride() const { return stage_stride_; }
+    const MFlashKVLink* nvme_link() const { return nvme_.get(); }
 
     /* Planning and transfer are separate for tensor parallelism. The policy describes conversations,
      * which are not sharded; the transfer is per rank, since each rank holds its own shard of every
@@ -133,6 +146,9 @@ public:
      * only after this one reports, so the staging and index buffers are reused without a wait. */
     int  issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into = nullptr,
                     const P2PPush* p2p_out = nullptr, RadEvent compute_ev = nullptr);
+    /* Enqueues a batch of DemoteToNvme jobs (HostArena -> stage_ -> raw NVMe) asynchronously on
+     * this rank's transfer stream; polled through copy_state() / wait_copy(). */
+    int  issue_demote(std::vector<TierJob>& jobs);
     /* 1 when nothing is out or the last batch has landed, 0 while it is in flight, negative when
      * the transfer stream reported an error. Taking the answer clears it. */
     int  copy_state();
@@ -253,6 +269,8 @@ private:
 
     /* Pre-allocates staging and index buffers at configure() time (no extra hardware queue). */
     int  alloc_buffers();
+    /* Grows pre-allocated `stage_` when NVMe 4 KiB-aligned staging widens `stage_stride_`. */
+    int  ensure_stage_stride(int64_t new_stride);
     /* Builds the events and transfer stream lazily on the first pass with a job, never at bringup
      * (creating an extra hardware queue eagerly slows decode even when nothing moves). */
     int  device_init();
@@ -265,7 +283,7 @@ private:
     bool blocks_backed(const std::vector<int32_t>& blocks, const char* what);
     void warn_once(const char* what, int st);
     int  run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int64_t layer,
-                  void* stage_base, const int32_t* d_idx, int64_t n_jobs);
+                  void* stage_base, const int32_t* d_idx, int64_t n_jobs, int64_t stage_stride);
     /* One strided copy per window per run of consecutive arena slots, `n` entries starting at job
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
      * host otherwise. */
@@ -307,10 +325,16 @@ private:
     IdleTiers* tiers_ = nullptr;
     std::vector<GroupInfo> gi_;
     int64_t   entry_bytes_ = 0;
+    int64_t   stage_stride_ = 0;    /* == entry_bytes_ without NVMe, 4 KiB-aligned with NVMe */
+    int64_t   nvme_slot_blocks_ = 0;
     int       max_batch_ = 0;
     int64_t   max_copy_ = 0;
     int64_t   max_chain_ = 0;
-    void*     stage_ = nullptr;     /* device, max_batch_ * entry_bytes_ */
+    void*     stage_ = nullptr;     /* device, max_batch_ * stage_stride_ */
+    bool      nvme_local_pending_ = false;
+    MFlashKVLink::LocalConfig nvme_cfg_{};
+    std::unique_ptr<MFlashKVLink> nvme_;
+    std::vector<MFlashKVLink::SlabReq> nvme_reqs_;
     /* ---- the block indices ----
      *
      * One region for the copy out and a ring of kRing for restores, pinned on the host and mirrored

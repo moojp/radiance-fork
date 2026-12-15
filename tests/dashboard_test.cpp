@@ -55,6 +55,7 @@ struct StatsScheduler : FakeScheduler {
         s.age_s = 300.0;
         s.on_device = 40;
         s.on_host = 10;
+        s.on_nvme = 5;
         s.snapshots = 2;
         s.snap_bytes = 4096;
         s.resume_tokens = 4096;
@@ -62,6 +63,8 @@ struct StatsScheduler : FakeScheduler {
         out->assign(1, s);
         occ->host_bytes = 8 << 20;
         occ->host_cap_bytes = 64 << 20;
+        occ->nvme_bytes = 16 << 20;
+        occ->nvme_cap_bytes = 256 << 20;
         return 1;
     }
     /* The one stored conversation is "conv-7" (engine id 7); "busy" has a request in flight. */
@@ -83,10 +86,12 @@ struct StatsScheduler : FakeScheduler {
     }
     TierCounters tier_counters() const override {
         TierCounters c;
-        c.to_host = 3; c.dropped = 2; c.promoted = 1; c.host_drops = 4; c.failures = 0;
-        c.host_bytes = 8 << 20; c.ck_bytes = 2048; c.ck_slots = 16;
+        c.to_host = 3; c.to_nvme = 2; c.dropped = 2; c.promoted = 1;
+        c.host_drops = 4; c.nvme_drops = 1; c.nvme_hits = 7; c.failures = 0;
+        c.host_bytes = 8 << 20; c.nvme_bytes = 16 << 20; c.ck_bytes = 2048; c.ck_slots = 16;
         c.restores = 5; c.restore_ns = 2000000; c.flushes = 6; c.flush_ns = 3000000;
         c.host_on = true;
+        c.nvme_on = true;
         return c;
     }
 };
@@ -255,14 +260,22 @@ TEST(sessions_lists_each_conversation_and_what_the_tiers_did) {
     const json& e = s["sessions"][0];
     CHECK_EQ(e.value("label", ""), std::string("conv-7"));
     CHECK_EQ(e.value("on_device", (int64_t)0), (int64_t)40);
+    CHECK_EQ(e.value("on_nvme", (int64_t)0), (int64_t)5);
     CHECK_EQ(e.value("resume_tokens", (int64_t)0), (int64_t)4096);
     CHECK_EQ(s["blocks_sum_overlapping"].value("host", (int64_t)0), (int64_t)10);
+    CHECK_EQ(s["blocks_sum_overlapping"].value("nvme", (int64_t)0), (int64_t)5);
     CHECK_EQ(s["pool"].value("tokens_used", (int64_t)0), (int64_t)1000);
     CHECK_EQ(s["pool"].value("unshared_tokens", (int64_t)0), (int64_t)300);
     CHECK_EQ(s["moved"].value("to_host", (int64_t)0), (int64_t)3);
+    CHECK_EQ(s["moved"].value("to_nvme", (int64_t)0), (int64_t)2);
+    CHECK_EQ(s["moved"].value("nvme_drops", (int64_t)0), (int64_t)1);
+    CHECK_EQ(s["moved"].value("nvme_hits", (int64_t)0), (int64_t)7);
     CHECK_EQ(s["snapshot_store"].value("bytes_each", (int64_t)0), (int64_t)2048);
     CHECK_NEAR(s["stall"].value("restore_ms", 0.0), 2.0, 1e-9);
     CHECK_EQ(s["occupancy"].value("host_cap_bytes", (int64_t)0), (int64_t)(64 << 20));
+    CHECK_EQ(s["occupancy"].value("nvme_bytes", (int64_t)0), (int64_t)(16 << 20));
+    CHECK_EQ(s["occupancy"].value("nvme_cap_bytes", (int64_t)0), (int64_t)(256 << 20));
+    CHECK(s["tiers"].value("nvme", false));
     CHECK(s.value("enabled", false));
     CHECK_EQ(s["linear"]["evictions"].value("store_full", (int64_t)0), (int64_t)3);
     CHECK_EQ(s["linear"]["hit_cuts"].value("no_snapshot", (int64_t)0), (int64_t)2);

@@ -215,15 +215,19 @@ public:
         TierCounters c;
         if (!tiers_) return c;
         const IdleTiers::Stats& s = tiers_->stats();
-        c.to_host = s.to_host; c.dropped = s.dropped; c.promoted = s.promoted;
-        c.host_drops = s.host_drops; c.failures = s.failures;
+        c.to_host = s.to_host; c.to_nvme = s.to_nvme;
+        c.dropped = s.dropped; c.promoted = s.promoted;
+        c.host_drops = s.host_drops; c.nvme_drops = s.nvme_drops; c.failures = s.failures;
         c.held_back = s.held_back;
         c.host_bytes = s.host_bytes;
+        c.nvme_bytes = s.nvme_bytes;
+        c.nvme_hits  = s.nvme_hits;
         c.restores = s.restores; c.restore_ns = s.restore_ns;
         c.flushes = s.flushes; c.flush_ns = s.flush_ns;
         c.ck_bytes = tiers_->ckpt_bytes();
         c.ck_slots = tiers_->ckpt_slots();
         c.host_on = tiers_->host_on();
+        c.nvme_on = tiers_->nvme_on();
         return c;
     }
 
@@ -235,6 +239,8 @@ public:
         if (occ) {
             occ->host_bytes = held.host_bytes;
             occ->host_cap_bytes = held.host_cap_bytes;
+            occ->nvme_bytes = held.nvme_bytes;
+            occ->nvme_cap_bytes = held.nvme_cap_bytes;
         }
         const uint64_t now = rad_mono_ns();
         const std::vector<std::string> lnames = lora_names();
@@ -252,6 +258,7 @@ public:
             o.age_s     = now > s.first_seen_ns ? (double)(now - s.first_seen_ns) / 1e9 : 0.0;
             o.on_device = s.on_device;
             o.on_host   = s.on_host;
+            o.on_nvme   = s.on_nvme;
             o.moving    = s.moving;
             o.snapshots   = s.snapshots;
             o.snap_bytes  = s.snap_bytes;

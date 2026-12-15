@@ -3506,8 +3506,10 @@ int Engine::arena_step(const RadBatch* b) {
 void Engine::issue_planned_copy(TierPump& P) {
     std::lock_guard<std::mutex> tlk(tierx_mu_);
     P.copy_st.assign(ranks_.size(), 0);
+    const bool demote = !P.copy.empty() && P.copy[0].kind == TierJob::Kind::DemoteToNvme;
     for (size_t i = 0; i < ranks_.size(); ++i) {
-        const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
+        const int st = demote ? ranks_[i]->tierx.issue_demote(P.copy)
+                              : ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
         if (st < 0) P.copy_st[i] = st;
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
@@ -3766,15 +3768,31 @@ void Engine::tier_tick() {
     }
 
     /* ---- capacity ---------------------------------------------------------------------------- */
-    /* When the host arena refused copies, drop host-only entries worth less than them to make
-     * room (IdleTiers::plan). Drops move no bytes, so the plan is reported at once. */
+    /* When the primary arena refused copies, drop coldest entries or demote them to raw NVMe
+     * (IdleTiers::plan). Instant drops (DropHost/DropNvme) are reported at once; async
+     * DemoteToNvme jobs run on TierExec::stream_ via the copy pump slot. */
     if (lead.tiers.starved()) {
+        const bool can_demote =
+            export_inflight_.load(std::memory_order_acquire) == 0 && P.copy.empty();
         std::vector<TierJob> jobs;
-        lead.tiers.plan(P.slow_budget, &jobs);
+        lead.tiers.plan(P.slow_budget, &jobs, can_demote ? (int)P.max_copy : 0);
         if (!jobs.empty()) {
-            const std::vector<char> ok(jobs.size(), 1);
-            const auto lk = sched_.hold();
-            if (report_tier_jobs(jobs, ok, now) < 0) return;
+            std::vector<TierJob> drops;
+            bool issued_demote = false;
+            for (TierJob& j : jobs) {
+                if (j.kind == TierJob::Kind::DemoteToNvme) {
+                    P.copy.push_back(std::move(j));
+                    issued_demote = true;
+                } else {
+                    drops.push_back(std::move(j));
+                }
+            }
+            if (!drops.empty()) {
+                const std::vector<char> ok(drops.size(), 1);
+                const auto lk = sched_.hold();
+                if (report_tier_jobs(drops, ok, now) < 0) return;
+            }
+            if (issued_demote) issue_planned_copy(P);
         }
     }
 }
@@ -3804,10 +3822,32 @@ bool Engine::flush_copies() {
      * relieved in one step. */
     for (int round = 0; round < 64; ++round) {
         if (P.copy.empty()) {
-            if (!lead.tiers.writeback_waiting()) break;
-            lead.tiers.plan_writeback(P.max_copy, &P.copy);
-            if (P.copy.empty()) break;
-            issue_planned_copy(P);
+            if (lead.tiers.starved()) {
+                std::vector<TierJob> jobs, drops;
+                lead.tiers.plan(P.slow_budget, &jobs, (int)P.max_copy);
+                for (TierJob& j : jobs) {
+                    if (j.kind == TierJob::Kind::DemoteToNvme) P.copy.push_back(std::move(j));
+                    else                                       drops.push_back(std::move(j));
+                }
+                if (!drops.empty()) {
+                    const std::vector<char> ok(drops.size(), 1);
+                    if (report_tier_jobs(drops, ok, rad_mono_ns()) < 0) return false;
+                }
+                if (!P.copy.empty()) {
+                    issue_planned_copy(P);
+                } else if (!drops.empty()) {
+                    continue;
+                }
+            }
+            if (P.copy.empty()) {
+                if (!lead.tiers.writeback_waiting()) break;
+                lead.tiers.plan_writeback(P.max_copy, &P.copy);
+                if (P.copy.empty()) {
+                    if (lead.tiers.starved()) continue;
+                    break;
+                }
+                issue_planned_copy(P);
+            }
         }
         note.worked = true;
         bool good = true;

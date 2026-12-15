@@ -2532,7 +2532,7 @@ int Engine::plan() {
              * The cached groups are settled later, so every paged group is counted (an upper
              * bound), each with the blocks an entry at the lcm of their block sizes holds
              * (PrefixCache::entry_groups). */
-            if (cfg_.prefix_cache_mib > 0) {
+            if (cfg_.prefix_cache_mib > 0 || cfg_.prefix_cache_nvme_mib > 0) {
                 int64_t entry = 0, bs = 0;
                 int ng = 0;
                 for (size_t g = 0; g < r->program.kv_groups.size(); ++g) {
@@ -2546,8 +2546,11 @@ int Engine::plan() {
                     entry += p->bytes_per_block * (bs / p->block_size);
                     ng += (int)(bs / p->block_size);
                 }
+                const bool nvme_on = cfg_.prefix_cache_nvme_mib > 0;
                 const int64_t tier = TierExec::device_bytes(
-                    entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
+                    entry, ng,
+                    TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0, nvme_on),
+                    nvme_on);
                 f.staging += tier;
                 if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
                     f.staging += cfg_.handoff_p2p_mib << 20;

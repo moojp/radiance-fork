@@ -11283,3 +11283,481 @@ TEST(parcel_slices_into_replicated_kv_heads_by_head_span) {
     CHECK(!pre.can_slice_to(end_to_end, &why));
     CHECK(why.find("whole-layer bytes differ") != std::string::npos);
 }
+
+/* ================================================================== MFlashKV raw NVMe KV tier */
+
+TEST(nvme_arena_alignment_runs_and_wraparound) {
+    NvmeArena a;
+    /* Must reject non-4 KiB-aligned slot sizes and undersized capacities. */
+    CHECK_EQ(a.open(1024, 65536), RAD_E_INVAL);
+    CHECK_EQ(a.open(0, 65536), RAD_E_INVAL);
+    CHECK_EQ(a.open(4096, 2048), RAD_E_INVAL);
+    CHECK(!a.enabled());
+
+    /* 56 KiB slots (14 x 4 KiB blocks, matching Flash-Next's 55.66 KiB entry rounded up). */
+    const int64_t slot_b = 56 * 1024;
+    CHECK_OK(a.open(slot_b, 8 * slot_b + 4096));
+    CHECK(a.enabled());
+    CHECK_EQ(a.capacity(), 8);
+    CHECK_EQ(a.slot_bytes(), slot_b);
+    CHECK_EQ(a.cap_bytes(), 8 * slot_b);
+    CHECK_EQ(a.used_slots(), 0);
+    CHECK(!a.full());
+
+    int32_t got = 0;
+    CHECK_EQ(a.alloc_run(4, &got), 0);
+    CHECK_EQ(got, 4);
+    CHECK_EQ(a.alloc(), 4);
+    CHECK_EQ(a.alloc_run(10, &got), 5);
+    CHECK_EQ(got, 3);
+    CHECK(a.full());
+    CHECK_EQ(a.alloc(), -1);
+
+    /* Free a middle hole [2, 4) and slot 0 to verify wraparound + run splitting. */
+    a.free(2);
+    a.free(3);
+    a.free(0);
+    CHECK_EQ(a.free_slots(), 3);
+    CHECK_EQ(a.alloc_run(4, &got), 0);
+    CHECK_EQ(got, 1);
+    CHECK_EQ(a.alloc_run(4, &got), 2);
+    CHECK_EQ(got, 2);
+    CHECK(a.full());
+    a.close();
+    CHECK(!a.enabled());
+}
+
+TEST(idle_tiers_direct_nvme_lifecycle) {
+    Fixture f;
+    IdleTiers t;
+    CHECK_OK(f.build(/*with_linear=*/false, 0));
+    IdleTiers::Config cfg;
+    cfg.host_cap_bytes = 0;
+    cfg.nvme_cap_bytes = 12 * 4096;
+    cfg.entry_bytes    = 1024;  /* auto-aligned to 4096-byte NVMe slot */
+    cfg.block_tokens   = 16;
+    CHECK_OK(t.configure(cfg));
+    CHECK(!t.host_on());
+    CHECK(t.nvme_on());
+    CHECK(t.offdevice_on());
+    CHECK_EQ(t.nvme_arena().capacity(), 12);
+    CHECK_EQ(t.nvme_arena().slot_bytes(), 4096);
+    f.pc.set_tiers(&t);
+
+    /* Publish 8 blocks (128 tokens) -> WriteBack directly to KVTier::Nvme. */
+    const auto a = tok_run(61000, 144);
+    publish(f, 1, a, 128);
+    f.kv.free_sequence(1);
+    auto wb = writeback_jobs(t, 64);
+    REQUIRE_EQ(wb.size(), 8u);
+    for (const TierJob& j : wb) {
+        CHECK(j.kind == TierJob::Kind::WriteBack);
+        CHECK(j.tier == KVTier::Nvme);
+        CHECK_EQ(j.host_slot, -1);
+        CHECK(j.nvme_slot >= 0);
+        t.report(j, true, 100 * SEC);
+    }
+    CHECK_EQ(t.stats().to_nvme, 8ll);
+    CHECK_EQ(t.stats().to_host, 0ll);
+
+    /* Drop clean VRAM copies -> entries reside on KVTier::Nvme and appear in /sessions. */
+    CHECK_EQ(f.pc.drop_clean(), 8);
+    const auto a_hs = f.pc.restorable_from(a, {});
+    REQUIRE_EQ(a_hs.size(), 8u);
+    for (const BlockHash& h : a_hs) CHECK(t.tier_of(h) == KVTier::Nvme);
+
+    IdleTiers::Occupancy occ;
+    const auto sess = t.sessions(&occ);
+    REQUIRE_EQ(sess.size(), 1u);
+    CHECK_EQ(sess[0].on_nvme, 8ll);
+    CHECK_EQ(sess[0].on_host, 0ll);
+    CHECK_EQ(occ.nvme_bytes, 8ll * 4096);
+    CHECK_EQ(occ.nvme_cap_bytes, 12ll * 4096);
+
+    /* Promote directly from NVMe -> keeps clean NVMe slot on Device. */
+    TierJob pj;
+    REQUIRE(t.plan_promote(a_hs[0], &pj));
+    CHECK(pj.kind == TierJob::Kind::ToDevice);
+    CHECK(pj.tier == KVTier::Nvme);
+    CHECK(pj.nvme_slot >= 0);
+    pj.blocks = { 0 };
+    t.report(pj, true, 150 * SEC);
+    CHECK_EQ(t.stats().nvme_hits, 1ll);
+    CHECK(t.tier_of(a_hs[0]) == KVTier::Device);
+    CHECK(t.droppable(a_hs[0]));
+    t.drop_commit(a_hs[0]);
+    CHECK(t.tier_of(a_hs[0]) == KVTier::Nvme);
+
+    /* Fill past 12-slot NVMe capacity with newer session `b` (8 blocks) -> DropNvme evicts coldest `a`. */
+    const auto b = tok_run(62000, 144);
+    publish(f, 2, b, 128);
+    f.kv.free_sequence(2);
+    auto wb2 = writeback_jobs(t, 64);
+    CHECK_EQ(wb2.size(), 4u);  /* 4 free slots taken immediately */
+    for (const TierJob& j : wb2) t.report(j, true, 200 * SEC);
+    CHECK(t.starved());
+
+    std::vector<TierJob> drops;
+    t.plan(16, &drops);
+    REQUIRE_EQ(drops.size(), 4u);
+    for (const TierJob& d : drops) {
+        CHECK(d.kind == TierJob::Kind::DropNvme);
+        t.report(d, true, 200 * SEC);
+    }
+    CHECK_EQ(t.stats().nvme_drops, 4ll);
+    auto wb3 = writeback_jobs(t, 64);
+    CHECK_EQ(wb3.size(), 4u);
+    for (const TierJob& j : wb3) t.report(j, true, 200 * SEC);
+    CHECK_EQ(t.stats().to_nvme, 16ll);
+
+    /* Expiry walk includes NVMe records. */
+    const uint64_t t_now = rad_mono_ns();
+    std::vector<BlockHash> exp;
+    t.expired(t_now + 1000 * SEC, 64, &exp);
+    CHECK(!exp.empty());
+
+    /* Forget mid-transfer frees NVMe slot cleanly (no leak). */
+    const BlockHash mid = bh(999001);
+    for (const BlockHash& h : a_hs) {
+        if (t.tier_of(h) == KVTier::Nvme) { t.forget(h); break; }
+    }
+    t.note_used(mid, { 1 }, t_now + 500 * SEC, 0);
+    auto mid_wb = writeback_jobs(t, 4);
+    REQUIRE(!mid_wb.empty());
+    const int32_t used_before = t.nvme_arena().used_slots();
+    t.forget(mid_wb[0].key);
+    t.report(mid_wb[0], true, t_now + 500 * SEC);
+    CHECK_EQ(t.nvme_arena().used_slots(), used_before - 1);
+}
+
+TEST(idle_tiers_three_tier_host_demote_to_nvme_and_fallback) {
+    IdleTiers t;
+    IdleTiers::Config cfg;
+    cfg.host_cap_bytes = 4 * 1024;
+    cfg.nvme_cap_bytes = 4 * 4096;
+    cfg.entry_bytes    = 1024;
+    cfg.block_tokens   = 16;
+    CHECK_OK(t.configure(cfg));
+    CHECK(t.host_on());
+    CHECK(t.nvme_on());
+
+    /* 1. Fill Host RAM with 4 entries `a0..a3` at t=100s and drop VRAM copies so they enter host_lru_. */
+    for (int i = 0; i < 4; ++i) t.note_used(bh(100 + i), { i }, 100 * SEC, i);
+    auto wb_a = writeback_jobs(t, 16);
+    REQUIRE_EQ(wb_a.size(), 4u);
+    for (const TierJob& j : wb_a) {
+        CHECK(j.tier == KVTier::Host);
+        t.report(j, true, 100 * SEC);
+        t.drop_commit(j.key);
+    }
+    REQUIRE(t.arena().full());
+
+    /* 2. Add 4 fresher entries `b0..b3` at t=200s -> Host is starved -> plan() emits DemoteToNvme. */
+    for (int i = 0; i < 4; ++i) t.note_used(bh(200 + i), { 10 + i }, 200 * SEC, i);
+    auto wb_b0 = writeback_jobs(t, 16);
+    CHECK(wb_b0.empty());
+    CHECK(t.starved());
+
+    /* If demote_budget == 0 (copy pump busy), plan() waits without dropping Host data. */
+    std::vector<TierJob> none;
+    t.plan(16, &none, /*demote_budget=*/0);
+    CHECK(none.empty());
+    CHECK(t.starved());
+
+    std::vector<TierJob> demotes;
+    t.plan(16, &demotes, /*demote_budget=*/4);
+    REQUIRE_EQ(demotes.size(), 4u);
+    for (size_t i = 0; i < demotes.size(); ++i) {
+        CHECK(demotes[i].kind == TierJob::Kind::DemoteToNvme);
+        CHECK(demotes[i].tier == KVTier::Nvme);
+        CHECK(demotes[i].host_slot >= 0);
+        CHECK_EQ(demotes[i].nvme_slot, (int32_t)i); /* contiguous slot run */
+    }
+
+    /* Inject failure on demotes[0]: Host copy stays intact, NVMe slot is freed, failure counted. */
+    t.report(demotes[0], false, 200 * SEC);
+    CHECK_EQ(t.stats().failures, 1ll);
+    CHECK(t.tier_of(demotes[0].key) == KVTier::Host);
+    CHECK_EQ(t.nvme_arena().used_slots(), 3);
+
+    /* Report remaining 3 demotes OK -> 3 Host slots freed, 3 entries move to NVMe. */
+    for (size_t i = 1; i < demotes.size(); ++i) t.report(demotes[i], true, 200 * SEC);
+    CHECK_EQ(t.stats().to_nvme, 3ll);
+    CHECK_EQ(t.arena().used_slots(), 1);
+    CHECK_EQ(t.nvme_arena().used_slots(), 3);
+
+    /* Now `b0..b2` land in Host, and `b3` triggers demotion of the last `a` entry into the 4th NVMe slot. */
+    auto wb_b1 = writeback_jobs(t, 16);
+    CHECK_EQ(wb_b1.size(), 3u);
+    for (const TierJob& j : wb_b1) {
+        t.report(j, true, 200 * SEC);
+        t.drop_commit(j.key);
+    }
+    CHECK(t.starved());
+    demotes.clear();
+    t.plan(16, &demotes, 4);
+    REQUIRE_EQ(demotes.size(), 1u);
+    CHECK(demotes[0].kind == TierJob::Kind::DemoteToNvme);
+    t.report(demotes[0], true, 200 * SEC);
+    CHECK(t.nvme_arena().full());
+
+    auto wb_b2 = writeback_jobs(t, 16);
+    REQUIRE_EQ(wb_b2.size(), 1u);
+    t.report(wb_b2[0], true, 200 * SEC);
+    t.drop_commit(wb_b2[0].key);
+    CHECK(t.arena().full());
+    CHECK(t.nvme_arena().full());
+
+    /* 3. Both Host (`b` @ t=200s) and NVMe (`a` @ t=100s) are full.
+     *    Adding `c0` @ t=300s must evict colder NVMe victim (`DropNvme`) rather than dropping warmer Host `b`. */
+    t.note_used(bh(300), { 20 }, 300 * SEC, 0);
+    auto wb_c = writeback_jobs(t, 16);
+    CHECK(wb_c.empty());
+    CHECK(t.starved());
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs, 4);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DropNvme);
+    t.report(jobs[0], true, 300 * SEC);
+    CHECK_EQ(t.stats().nvme_drops, 1ll);
+    CHECK_EQ(t.nvme_arena().free_slots(), 1);
+
+    /* Next tick demotes coldest Host `b` into the newly freed NVMe slot. */
+    jobs.clear();
+    t.plan(16, &jobs, 4);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DemoteToNvme);
+    t.report(jobs[0], true, 300 * SEC);
+    CHECK(t.nvme_arena().full());
+
+    /* 4. If all NVMe entries are WARMER than the Host victim, plan() falls back to DropHost. */
+    for (int i = 0; i < 4; ++i) {
+        const BlockHash k = bh(100 + i);
+        if (t.tier_of(k) == KVTier::Nvme) t.note_hits(&k, 1, 900 * SEC);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const BlockHash k = bh(200 + i);
+        if (t.tier_of(k) == KVTier::Nvme) t.note_hits(&k, 1, 900 * SEC);
+    }
+    auto wb_c2 = writeback_jobs(t, 16);
+    REQUIRE_EQ(wb_c2.size(), 1u);
+    t.report(wb_c2[0], true, 300 * SEC);
+    t.drop_commit(wb_c2[0].key);
+
+    t.note_used(bh(400), { 21 }, 400 * SEC, 0);
+    CHECK(writeback_jobs(t, 16).empty());
+    jobs.clear();
+    t.plan(16, &jobs, 4);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    t.report(jobs[0], true, 400 * SEC);
+    CHECK_EQ(t.stats().host_drops, 1ll);
+}
+
+TEST(tier_exec_direct_nvme_and_three_tier_roundtrip_unaligned_entry) {
+    if (!device_is_host())
+        SKIP("MFlashKV open_memory transfer test needs the host backend (%s here)",
+             device_backend_name());
+
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+
+    /* two_paged_groups() produces entry_bytes = 1408 B (non-4 KiB-aligned -> 4096 B stage stride). */
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(two_paged_groups()), RAD_OK);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    std::vector<const KVManager*> kvs = { &f.kv };
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+    const int64_t entry_b = L.slot_bytes;
+    REQUIRE(entry_b % 4096 != 0);
+    const int64_t nvme_slot_b = align_up(entry_b, (int64_t)MFlashKVLink::kBlockBytes);
+
+    /* ---- Phase A: Direct NVMe (host=0, nvme>0) ---- */
+    {
+        IdleTiers t;
+        IdleTiers::Config cfg;
+        cfg.host_cap_bytes  = 0;
+        cfg.nvme_cap_bytes  = 32 * nvme_slot_b;
+        cfg.nvme_slot_bytes = nvme_slot_b;
+        cfg.entry_bytes     = entry_b;
+        cfg.block_tokens    = 16;
+        REQUIRE_EQ(t.configure(cfg), RAD_OK);
+        f.pc.set_tiers(&t);
+
+        RadStream compute = nullptr;
+        REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+        TierExec x;
+        REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/3, /*max_copy=*/64,
+                               /*max_chain=*/64, /*leader=*/true, /*device=*/0,
+                               /*slot_off=*/0, /*shared=*/nullptr), RAD_OK);
+        auto link = std::make_unique<MFlashKVLink>();
+        REQUIRE_EQ(link->open_memory(32 * (uint64_t)(nvme_slot_b / 4096), 8), RAD_OK);
+        REQUIRE_EQ(x.attach_nvme(std::move(link)), RAD_OK);
+        CHECK_EQ(x.stage_stride(), nvme_slot_b);
+
+        const auto prompt = tok_run(71000, 176);
+        publish(f, 1, prompt, 160);
+        f.kv.free_sequence(1);
+        std::vector<std::vector<int32_t>> was;
+        REQUIRE_EQ(f.pc.lookup(prompt, {}, &was).n_attn_tokens, 160);
+        fill(f, 0);
+
+        auto wb = writeback_jobs(t, 64);
+        REQUIRE_EQ(wb.size(), 10u);
+        CHECK_OK(x.issue_copy(wb, compute));
+        CHECK_EQ(x.wait_copy(), 1);
+        CHECK_OK(x.report_pass(wb, std::vector<char>(wb.size(), 1), 100 * SEC));
+        CHECK_EQ(t.stats().to_nvme, 10ll);
+
+        CHECK_EQ(f.pc.drop_clean(), 10);
+        scribble(f);
+
+        /* Occupy the lowest block so restore lands on fresh block ids. */
+        int32_t hold = -1;
+        CHECK_OK(f.kv.reserve_block(cg[0], &hold));
+
+        const auto hs = f.pc.restorable_from(prompt, {});
+        REQUIRE_EQ(hs.size(), 10u);
+        std::vector<TierJob> rj(hs.size());
+        for (size_t i = 0; i < hs.size(); ++i) REQUIRE(x.plan_promote(hs[i], &rj[i]));
+        std::vector<char> ok;
+        CHECK_OK(x.issue_restore(rj, compute, &ok));
+        CHECK_OK(x.quiesce_restore());
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(x.report_pass(rj, ok, 200 * SEC));
+
+        std::vector<std::vector<int32_t>> now(cg.size());
+        for (const TierJob& j : rj) {
+            REQUIRE_EQ(j.blocks.size(), cg.size());
+            for (size_t g = 0; g < cg.size(); ++g) now[g].push_back(j.blocks[g]);
+        }
+        CHECK_EQ(same_bytes(f, 0, was, now), 10ll);
+
+        f.kv.release_block(cg[0], hold);
+        for (const TierJob& j : rj)
+            for (size_t g = 0; g < cg.size(); ++g) f.kv.release_block(cg[g], j.blocks[g]);
+        f.pc.clear();
+        x.close();
+        rad_stream_destroy(compute);
+    }
+
+    /* ---- Phase B: 3-Tier (Host -> NVMe demote + mixed Host/NVMe restore + fault injection) ---- */
+    {
+        Fixture f2;
+        f2.cfg.checkpoint_slots = 0;
+        REQUIRE_EQ(f2.build_groups(two_paged_groups()), RAD_OK);
+        const std::vector<int32_t>& cg2 = f2.pc.entry_groups();
+
+        IdleTiers t;
+        IdleTiers::Config cfg;
+        cfg.host_cap_bytes  = 10 * entry_b;
+        cfg.nvme_cap_bytes  = 16 * nvme_slot_b;
+        cfg.nvme_slot_bytes = nvme_slot_b;
+        cfg.entry_bytes     = entry_b;
+        cfg.block_tokens    = 16;
+        REQUIRE_EQ(t.configure(cfg), RAD_OK);
+        f2.pc.set_tiers(&t);
+
+        RadStream compute = nullptr;
+        REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+        TierExec x;
+        REQUIRE_EQ(x.configure(&reg, &f2.kv, &t, cg2, /*max_batch=*/3, /*max_copy=*/64,
+                               /*max_chain=*/64, /*leader=*/true, /*device=*/0,
+                               /*slot_off=*/0, /*shared=*/nullptr), RAD_OK);
+        auto link = std::make_unique<MFlashKVLink>();
+        REQUIRE_EQ(link->open_memory(16 * (uint64_t)(nvme_slot_b / 4096), 8), RAD_OK);
+        MFlashKVLink* raw_link = link.get();
+        REQUIRE_EQ(x.attach_nvme(std::move(link)), RAD_OK);
+
+        const auto prompt = tok_run(72000, 176);
+        publish(f2, 1, prompt, 160);
+        f2.kv.free_sequence(1);
+        std::vector<std::vector<int32_t>> was;
+        REQUIRE_EQ(f2.pc.lookup(prompt, {}, &was).n_attn_tokens, 160);
+        fill(f2, 0);
+
+        /* Write all 10 entries to Host RAM, drop VRAM, scribble VRAM. */
+        auto wb = writeback_jobs(t, 64);
+        REQUIRE_EQ(wb.size(), 10u);
+        CHECK_OK(x.issue_copy(wb, compute));
+        CHECK_EQ(x.wait_copy(), 1);
+        CHECK_OK(x.report_pass(wb, std::vector<char>(wb.size(), 1), 100 * SEC));
+        CHECK_EQ(f2.pc.drop_clean(), 10);
+        scribble(f2);
+
+        /* Trigger 5 DemoteToNvme jobs by introducing 5 newer entries while Host is full. */
+        const uint64_t t_future = rad_mono_ns() + 60 * SEC;
+        for (int i = 0; i < 5; ++i) t.note_used(bh(800 + i), { i }, t_future, i);
+        CHECK(writeback_jobs(t, 64).empty());
+        CHECK(t.starved());
+        std::vector<TierJob> dem;
+        t.plan(16, &dem, /*demote_budget=*/5);
+        REQUIRE_EQ(dem.size(), 5u);
+
+        /* Fault injection: issue_demote fails with RAD_E_IO, reporting keeps Host intact & frees NVMe slots. */
+        raw_link->set_inject_fail(true);
+        CHECK_EQ(x.issue_demote(dem), RAD_E_IO);
+        CHECK_OK(x.report_pass(dem, std::vector<char>(dem.size(), 0), t_future));
+        CHECK_EQ(t.stats().failures, 5ll);
+        CHECK_EQ(t.nvme_arena().used_slots(), 0);
+        CHECK_EQ(t.arena().used_slots(), 10);
+
+        /* Clear fault, re-plan demote, and succeed: 5 entries now live on NVMe, 5 remain on Host. */
+        raw_link->set_inject_fail(false);
+        CHECK(writeback_jobs(t, 64).empty());
+        dem.clear();
+        t.plan(16, &dem, /*demote_budget=*/5);
+        REQUIRE_EQ(dem.size(), 5u);
+        CHECK_OK(x.issue_demote(dem));
+        CHECK_EQ(x.wait_copy(), 1);
+        CHECK_OK(x.report_pass(dem, std::vector<char>(dem.size(), 1), t_future));
+        CHECK_EQ(t.stats().to_nvme, 5ll);
+        CHECK_EQ(t.nvme_arena().used_slots(), 5);
+        CHECK_EQ(t.arena().used_slots(), 5);
+
+        /* Single mixed restore: 5 jobs come from KVTier::Host, 5 from KVTier::Nvme. */
+        const auto hs = f2.pc.restorable_from(prompt, {});
+        REQUIRE_EQ(hs.size(), 10u);
+        std::vector<TierJob> rj(hs.size());
+        int n_host = 0, n_nvme = 0;
+        for (size_t i = 0; i < hs.size(); ++i) {
+            REQUIRE(x.plan_promote(hs[i], &rj[i]));
+            if (rj[i].tier == KVTier::Host) ++n_host;
+            else if (rj[i].tier == KVTier::Nvme) ++n_nvme;
+        }
+        CHECK_EQ(n_host, 5);
+        CHECK_EQ(n_nvme, 5);
+
+        std::vector<char> ok;
+        CHECK_OK(x.issue_restore(rj, compute, &ok));
+        CHECK_OK(x.quiesce_restore());
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(x.report_pass(rj, ok, 300 * SEC));
+
+        std::vector<std::vector<int32_t>> now(cg2.size());
+        for (const TierJob& j : rj) {
+            for (size_t g = 0; g < cg2.size(); ++g) now[g].push_back(j.blocks[g]);
+        }
+        CHECK_EQ(same_bytes(f2, 0, was, now), 10ll);
+
+        for (const TierJob& j : rj)
+            for (size_t g = 0; g < cg2.size(); ++g) f2.kv.release_block(cg2[g], j.blocks[g]);
+        f2.pc.clear();
+        x.close();
+        rad_stream_destroy(compute);
+    }
+}
+
+TEST(mflashkv_host_build_open_local_returns_unsupported) {
+#ifdef RAD_HAVE_HIP
+    SKIP("host-only unsupported check");
+#else
+    MFlashKVLink link;
+    MFlashKVLink::LocalConfig cfg;
+    cfg.device_path = "/dev/mflashkv_target";
+    CHECK_EQ(link.open_local(cfg, 64, nullptr), RAD_E_UNSUPPORTED);
+#endif
+}

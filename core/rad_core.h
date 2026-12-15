@@ -1324,6 +1324,13 @@ struct Config {
      *
      * The tier is off until it has a size. */
     int64_t prefix_cache_mib = 0;             /* the host tier's size. 0 is off */
+    /* Raw NVMe cold KV tier via MFlashKV (GPU-initiated local NVMe slab I/O, zero host RAM).
+     * Works alone (VRAM <-> NVMe) or beneath the host tier (VRAM -> Host -> NVMe). 0 is off. */
+    int64_t     prefix_cache_nvme_mib = 0;
+    std::string prefix_cache_nvme_device = "/dev/mflashkv_target";
+    int         prefix_cache_nvme_index = 0;
+    int         prefix_cache_nvme_qid = 1;
+    int         prefix_cache_nvme_chunk_kib = 128;
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;

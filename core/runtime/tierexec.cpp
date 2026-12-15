@@ -93,6 +93,8 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         return RAD_E_UNSUPPORTED;
     }
     entry_bytes_ = off;
+    stage_stride_ = off;
+    nvme_slot_blocks_ = 0;
 
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
@@ -186,13 +188,50 @@ int TierExec::slot_layout(const std::vector<const KVManager*>& ranks,
     return RAD_OK;
 }
 
+int TierExec::ensure_stage_stride(int64_t new_stride) {
+    if (new_stride <= stage_stride_) return RAD_OK;
+    if (stage_) {
+        RAD_TRY(rad_dev_set(device_));
+        rad_dev_free(stage_, RAD_MEM_DEVICE);
+        stage_ = rad_dev_alloc((int64_t)max_batch_ * new_stride, RAD_MEM_DEVICE);
+        if (!stage_) return RAD_E_NOMEM;
+    }
+    stage_stride_ = new_stride;
+    return RAD_OK;
+}
+
+int TierExec::set_nvme_local(const MFlashKVLink::LocalConfig& cfg) {
+    if (!enabled_ || stream_) return RAD_E_STATE;
+    const int64_t aligned = align_up(entry_bytes_, MFlashKVLink::kBlockBytes);
+    RAD_TRY(ensure_stage_stride(aligned));
+    nvme_cfg_ = cfg;
+    nvme_local_pending_ = true;
+    nvme_slot_blocks_ = stage_stride_ / MFlashKVLink::kBlockBytes;
+    report_ += fmt("; raw NVMe via MFlashKV (qid=%u, %s 4 KiB-aligned stage stride, %u KiB chunks)",
+                   cfg.qid, humanb(stage_stride_).c_str(), cfg.chunk_blocks * 4u);
+    return RAD_OK;
+}
+
+int TierExec::attach_nvme(std::unique_ptr<MFlashKVLink> link) {
+    if (!enabled_ || stream_ || !link || !link->enabled()) return RAD_E_STATE;
+    const int64_t aligned = align_up(entry_bytes_, MFlashKVLink::kBlockBytes);
+    RAD_TRY(ensure_stage_stride(aligned));
+    nvme_ = std::move(link);
+    nvme_local_pending_ = false;
+    nvme_slot_blocks_ = stage_stride_ / MFlashKVLink::kBlockBytes;
+    report_ += fmt("; raw NVMe attached (%s 4 KiB-aligned stage stride)",
+                   humanb(stage_stride_).c_str());
+    return RAD_OK;
+}
+
 TierExec::Sizes TierExec::sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size,
-                                bool whole_copy) {
+                                bool whole_copy, bool nvme) {
     Sizes s;
     if (entry_bytes <= 0) return s;
+    const int64_t stride = nvme ? align_up(entry_bytes, MFlashKVLink::kBlockBytes) : entry_bytes;
     /* 16 MiB of staging per rank, clamped to 64..4096 entries (rationale at the bringup call site).
      * A copy out is four batches; a restore is a whole chain as long as the longest context. */
-    s.max_batch = (int)std::min<int64_t>(4096, std::max<int64_t>(64, (16ll << 20) / entry_bytes));
+    s.max_batch = (int)std::min<int64_t>(4096, std::max<int64_t>(64, (16ll << 20) / stride));
     s.max_copy  = kBatchesPerCopy * s.max_batch;
     const int64_t bs = std::max<int64_t>(1, block_size);
     s.max_chain = (std::max<int64_t>(1, max_ctx) + bs - 1) / bs + 1;
@@ -201,17 +240,27 @@ TierExec::Sizes TierExec::sizes(int64_t entry_bytes, int64_t max_ctx, int64_t bl
 }
 
 /* What device_init() allocates, each allocation rounded to the VRAM pool granule. */
-int64_t TierExec::device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s) {
+int64_t TierExec::device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s, bool nvme) {
     if (entry_bytes <= 0 || n_groups <= 0 || s.max_batch <= 0) return 0;
+    const int64_t stride = nvme ? align_up(entry_bytes, MFlashKVLink::kBlockBytes) : entry_bytes;
     const int64_t idx_n = (int64_t)n_groups * (s.max_copy + (int64_t)kRing * s.max_chain);
-    return align_up((int64_t)s.max_batch * entry_bytes, (int64_t)RAD_ALIGN_POOL) +
-           align_up(idx_n * (int64_t)sizeof(int32_t), (int64_t)RAD_ALIGN_POOL);
+    const int64_t nvme_ctrl = nvme ? (256ll << 10) : 0; /* DeviceLink + kDescRing slab descriptors */
+    return align_up((int64_t)s.max_batch * stride, (int64_t)RAD_ALIGN_POOL) +
+           align_up(idx_n * (int64_t)sizeof(int32_t), (int64_t)RAD_ALIGN_POOL) +
+           nvme_ctrl;
 }
 
 void TierExec::close() {
-    /* Drain before freeing buffers the stream may still read. */
+    /* Drain before freeing buffers or unmapping MFlashKV target queues the stream may still read. */
     if (stream_ && rad_stream_sync(stream_) < 0)
         fatal("refusing to free KV transfer buffers after an unsuccessful device fence");
+    if (nvme_) {
+        nvme_->close(stream_);
+        nvme_.reset();
+    }
+    nvme_local_pending_ = false;
+    nvme_cfg_ = {};
+    nvme_reqs_.clear();
     if (stream_ && own_stream_) rad_stream_destroy(stream_);
     stream_ = nullptr; shared_ = nullptr; own_stream_ = false;
     release_device();
@@ -221,6 +270,8 @@ void TierExec::close() {
     order_.clear();
     verify_pending_.clear();
     entry_bytes_ = 0;
+    stage_stride_ = 0;
+    nvme_slot_blocks_ = 0;
     rep_bytes_ = own_bytes_ = 0;
     verify_ = verify_rep_ = false;
     out_sum_.clear();
@@ -253,7 +304,8 @@ int TierExec::alloc_buffers() {
     copy_idx_  = max_copy_;
     chain_idx_ = max_chain_;
     const int64_t idx_n = ng * (copy_idx_ + (int64_t)kRing * chain_idx_);
-    stage_    = rad_dev_alloc((int64_t)max_batch_ * entry_bytes_, RAD_MEM_DEVICE);
+    const int64_t stage_bytes = (int64_t)max_batch_ * stage_stride_;
+    stage_    = rad_dev_alloc(stage_bytes, RAD_MEM_DEVICE);
     idx_dev_  = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
     idx_host_ = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
@@ -311,13 +363,34 @@ int TierExec::device_init() {
         cleanup_events();
         return RAD_E_DEVICE;
     }
+    /* Zero padding tails once when 4 KiB-strided staging is active so NVMe writes are deterministic. */
+    if (stage_stride_ != entry_bytes_)
+        (void)rad_memset_async(stage_, 0, (int64_t)max_batch_ * stage_stride_, stream_);
+    /* Pre-size scratch request vectors so copy_runs and issue_demote never heap-allocate on the
+     * step/maintenance path. */
+    copy_segs_.reserve((size_t)max_batch_ * 2);
+    nvme_reqs_.reserve((size_t)max_batch_);
+    /* Claim the MFlashKV local NVMe queue pair lazily here on TierExec::stream_ (zero extra queues). */
+    if (nvme_local_pending_) {
+        auto link = std::make_unique<MFlashKVLink>();
+        const int nst = link->open_local(nvme_cfg_, max_batch_, stream_);
+        if (nst != RAD_OK) {
+            if (own_stream_) rad_stream_destroy(stream_);
+            stream_ = nullptr; own_stream_ = false;
+            cleanup_events();
+            return nst;
+        }
+        nvme_ = std::move(link);
+        nvme_local_pending_ = false;
+    }
     return RAD_OK;
 }
 
-/* One (group, layer) launch. Staging rows are at stride entry_bytes_ from `stage_base` (the first
+/* One (group, layer) launch. Staging rows are at stride `stage_stride` from `stage_base` (the first
  * entry's slot), so each fragment lands inside its own contiguous staging entry. */
 int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int64_t layer,
-                       void* stage_base, const int32_t* d_idx, int64_t n_jobs) {
+                       void* stage_base, const int32_t* d_idx, int64_t n_jobs,
+                       int64_t stage_stride) {
     RadTensor pool{};
     pool.dtype = RAD_U8;
     pool.rank = 2;
@@ -334,7 +407,7 @@ int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int
     pack.dtype = RAD_U8;
     pack.rank = 2;
     pack.shape[0] = n_jobs;      pack.shape[1] = gi.frag;
-    pack.stride[0] = entry_bytes_;   /* one entry's stride, not one row's */
+    pack.stride[0] = stage_stride;   /* one entry's stride, not one row's */
     pack.stride[1] = 1;
     pack.data = (char*)stage_base + gi.off + layer * gi.frag;
 
@@ -452,6 +525,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
          * RAD_COPY_YIELD) instead of 2048-block compute blits (rad_memcpy_2d_async), avoiding
          * compute CU starvation during X-01 host KV tiering while yielding to TP2 collectives. */
         copy_segs_.clear();
+        nvme_reqs_.clear();
         auto push_seg = [&](const void* src, void* dst, int64_t bytes) {
             if (bytes <= 0) return;
             if (!copy_segs_.empty()) {
@@ -466,10 +540,28 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
         };
 
         for (int64_t k = 0; k < n; ++k) {
-            const int32_t s0 = order[first + (size_t)k]->host_slot;
+            const TierJob* job = order[first + (size_t)k];
+            char* dev = (char*)stage_ + k * stage_stride_;
+            if (job->tier == KVTier::Nvme) {
+                if (!nvme_ || !nvme_->enabled() || job->nvme_slot < 0 || nvme_slot_blocks_ <= 0)
+                    return RAD_E_STATE;
+                const uint64_t blk = (uint64_t)job->nvme_slot * (uint64_t)nvme_slot_blocks_;
+                const uint32_t cnt = (uint32_t)nvme_slot_blocks_;
+                if (!nvme_reqs_.empty()) {
+                    MFlashKVLink::SlabReq& prev = nvme_reqs_.back();
+                    if (static_cast<char*>(prev.address) +
+                            (int64_t)prev.block_count * MFlashKVLink::kBlockBytes == dev &&
+                        prev.first_block + prev.block_count == blk) {
+                        prev.block_count += cnt;
+                        continue;
+                    }
+                }
+                nvme_reqs_.push_back(MFlashKVLink::SlabReq{ dev, blk, cnt });
+                continue;
+            }
+            const int32_t s0 = job->host_slot;
             char* host = arena ? (char*)arena->at(s0) : nullptr;
             if (!host) return RAD_E_STATE;
-            char* dev = (char*)stage_ + k * entry_bytes_;
             if (out) {
                 /* The replicated window is the leader's to write; a verifying follower keeps its
                  * own gather beside the copy, indexed by the job's place in the pass. */
@@ -482,9 +574,16 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                 if (own_bytes_ > 0) push_seg(host + slot_off_, dev + rep_bytes_, own_bytes_);
             }
         }
-        if (copy_segs_.empty()) return RAD_OK;
-        return rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(), RAD_COPY_YIELD,
-                                     stream_);
+        if (!copy_segs_.empty()) {
+            const int st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
+                                                 RAD_COPY_YIELD, stream_);
+            if (st != RAD_OK) return st;
+        }
+        if (!nvme_reqs_.empty()) {
+            return nvme_->enqueue_slabs(nvme_reqs_.data(), (int64_t)nvme_reqs_.size(),
+                                        /*is_write=*/out, stream_);
+        }
+        return RAD_OK;
     }
 
     int64_t k = 0;
@@ -492,7 +591,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
         const int32_t s0 = order[first + (size_t)k]->host_slot;
         int64_t run = 1;
         while (k + run < n && order[first + (size_t)(k + run)]->host_slot == s0 + run) ++run;
-        char* dev = (char*)stage_ + k * entry_bytes_;
+        char* dev = (char*)stage_ + k * stage_stride_;
         int st = RAD_OK;
         if (out && p2p_out) {
             /* Direct GPU-to-GPU P2P posted-write push into each decode rank's VRAM slab. */
@@ -501,8 +600,12 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                 char* dst = (char*)t.arena->rank_at(t.dec_rank, s0);
                 if (!dst) return RAD_E_STATE;
                 if (t.groups.empty()) {
-                    if (entry_bytes_ > 0)
-                        st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
+                    if (entry_bytes_ > 0) {
+                        st = (stage_stride_ == entry_bytes_)
+                                 ? rad_memcpy_async(dst, dev, run * entry_bytes_, stream_)
+                                 : rad_memcpy_2d_async(dst, entry_bytes_, dev, stage_stride_,
+                                                       entry_bytes_, run, stream_);
+                    }
                 } else {
                     for (const P2PPush::Group& g : t.groups) {
                         const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
@@ -513,7 +616,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                             const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes +
                                                     g.dec_slice_off;
                             st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
-                                                     dev + src_off, entry_bytes_,
+                                                     dev + src_off, stage_stride_,
                                                      width, run, stream_);
                         }
                         if (st != RAD_OK) break;
@@ -525,8 +628,12 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
             /* Local HBM VRAM-to-VRAM copy from this decode rank's P2P staging slab into stage_. */
             char* src = (char*)p2p_in->rank_at(p2p_rank, s0);
             if (!src) return RAD_E_STATE;
-            if (entry_bytes_ > 0)
-                st = rad_memcpy_async(dev, src, run * entry_bytes_, stream_);
+            if (entry_bytes_ > 0) {
+                st = (stage_stride_ == entry_bytes_)
+                         ? rad_memcpy_async(dev, src, run * entry_bytes_, stream_)
+                         : rad_memcpy_2d_async(dev, stage_stride_, src, entry_bytes_,
+                                               entry_bytes_, run, stream_);
+            }
         } else {
             char* host = arena ? (char*)arena->at(s0) : nullptr;
             if (!host) return RAD_E_STATE;
@@ -542,7 +649,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                         const int64_t src_off = pc.pre_group_off + l * pc.pre_layer_bytes +
                                                 pc.pre_slice_off;
                         const int64_t dst_off = gi.off + l * gi.frag + pc.dec_slice_off;
-                        st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
+                        st = rad_memcpy_2d_async(dev + dst_off, stage_stride_,
                                                  host + src_off, slice->pre_slot_bytes,
                                                  pc.bytes, run, stream_);
                     }
@@ -610,15 +717,20 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
                  "the block-index upload");
         for (int64_t s = 0; s < n; s += max_batch_) {
             const int64_t c = std::min<int64_t>(max_batch_, n - s);
+            const bool nvme_batch = order_[(size_t)s]->tier == KVTier::Nvme;
             for (size_t gidx = 0; gidx < gi_.size(); ++gidx) {
-                const bool do_gather = p2p_out ? !gi_[gidx].zero : gathers(gi_[gidx]);
+                /* In NVMe mode every rank writes its own full staging (rep + own) to its own
+                 * LBA partition so restores are 100% GPU-direct with zero cross-rank host copies. */
+                const bool do_gather = (p2p_out || nvme_batch) ? !gi_[gidx].zero : gathers(gi_[gidx]);
                 for (int64_t l = 0; l < gi_[gidx].n_layers && do_gather; ++l)
                     TIER_TRY(run_rows(gi_[gidx].gather, /*scatter=*/false, gi_[gidx], l, stage_,
-                                      idx_dev_ + (int64_t)gidx * n + s, c),
+                                      idx_dev_ + (int64_t)gidx * n + s, c, stage_stride_),
                              "the gather out of the pool");
             }
             TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena, nullptr, p2p_out),
-                     p2p_out ? "the P2P copy to decode VRAM" : "the copy to host memory");
+                     p2p_out    ? "the P2P copy to decode VRAM"
+                     : nvme_batch ? "the copy to raw NVMe"
+                                  : "the copy to host memory");
         }
         st_.bytes_out += n * ((p2p_out || leader_) ? entry_bytes_ : own_bytes_);
     }
@@ -632,10 +744,82 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
         int64_t ord = 0;
         for (const TierJob& j : jobs) {
             const bool moved = !j.blocks.empty();
-            verify_pending_.push_back({j.key, moved ? j.host_slot : -1, moved ? ord : -1});
+            verify_pending_.push_back(
+                {j.key, (moved && j.tier == KVTier::Host) ? j.host_slot : -1, moved ? ord : -1});
             if (moved) ++ord;
         }
     }
+    return RAD_OK;
+}
+
+int TierExec::issue_demote(std::vector<TierJob>& jobs) {
+    if (!enabled_ || jobs.empty()) return RAD_OK;
+    if (!nvme_enabled()) return RAD_E_STATE;
+    const HostArena& arena = tiers_->arena();
+    if (!arena.enabled()) return RAD_E_STATE;
+    TIER_TRY(rad_dev_set(device_), "selecting the rank device");
+    TIER_TRY(device_init(), "building the transfer staging");
+    if (!nvme_ || !nvme_->enabled() || nvme_slot_blocks_ <= 0) return RAD_E_STATE;
+
+    const int64_t n = (int64_t)jobs.size();
+    int st = RAD_OK;
+    for (int64_t s = 0; s < n && st == RAD_OK; s += max_batch_) {
+        const int64_t c = std::min<int64_t>(max_batch_, n - s);
+        copy_segs_.clear();
+        nvme_reqs_.clear();
+        auto push_seg = [&](const void* src, void* dst, int64_t bytes) {
+            if (bytes <= 0) return;
+            if (!copy_segs_.empty()) {
+                RadCopySeg& prev = copy_segs_.back();
+                if (static_cast<const char*>(prev.src) + prev.bytes == static_cast<const char*>(src) &&
+                    static_cast<char*>(prev.dst) + prev.bytes == static_cast<char*>(dst)) {
+                    prev.bytes += bytes;
+                    return;
+                }
+            }
+            copy_segs_.push_back(RadCopySeg{ src, dst, bytes });
+        };
+
+        for (int64_t k = 0; k < c; ++k) {
+            const TierJob& j = jobs[(size_t)(s + k)];
+            if (j.host_slot < 0 || j.nvme_slot < 0) { st = RAD_E_INVAL; break; }
+            const char* host = (const char*)arena.at(j.host_slot);
+            if (!host) { st = RAD_E_STATE; break; }
+            char* dev = (char*)stage_ + k * stage_stride_;
+            if (rep_bytes_ > 0) push_seg(host, dev, rep_bytes_);
+            if (own_bytes_ > 0) push_seg(host + slot_off_, dev + rep_bytes_, own_bytes_);
+
+            const uint64_t blk = (uint64_t)j.nvme_slot * (uint64_t)nvme_slot_blocks_;
+            const uint32_t cnt = (uint32_t)nvme_slot_blocks_;
+            if (!nvme_reqs_.empty()) {
+                MFlashKVLink::SlabReq& prev = nvme_reqs_.back();
+                if (static_cast<char*>(prev.address) +
+                        (int64_t)prev.block_count * MFlashKVLink::kBlockBytes == dev &&
+                    prev.first_block + prev.block_count == blk) {
+                    prev.block_count += cnt;
+                    continue;
+                }
+            }
+            nvme_reqs_.push_back(MFlashKVLink::SlabReq{ dev, blk, cnt });
+        }
+        if (st != RAD_OK) break;
+        if (!copy_segs_.empty())
+            st = rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(),
+                                       RAD_COPY_YIELD, stream_);
+        if (st == RAD_OK && !nvme_reqs_.empty())
+            st = nvme_->enqueue_slabs(nvme_reqs_.data(), (int64_t)nvme_reqs_.size(),
+                                      /*is_write=*/true, stream_);
+    }
+    if (st != RAD_OK) {
+        warn_once("demoting host KV to raw NVMe", st);
+        (void)rad_stream_sync(stream_);
+        return st;
+    }
+    TIER_TRY(rad_event_record(ev_copy_, stream_), "marking the NVMe demotion");
+    copy_out_ = true;
+    ++st_.passes;
+    st_.jobs += n;
+    st_.bytes_out += n * entry_bytes_;
     return RAD_OK;
 }
 
@@ -645,7 +829,9 @@ int TierExec::copy_state() {
     const int q = rad_event_query(ev_copy_);
     if (q == 0) return 0;
     copy_out_ = false;
-    if (q > 0 && verify_) {
+    int nv_st = RAD_OK;
+    if (q > 0 && nvme_) nv_st = nvme_->check_completed();
+    if (q > 0 && nv_st == RAD_OK && verify_) {
         for (const VerifyNote& v : verify_pending_) {
             if (v.host_slot < 0) continue;
             if (leader_)
@@ -655,8 +841,15 @@ int TierExec::copy_state() {
         }
     }
     verify_pending_.clear();
-    if (q < 0) warn_once("the copy to host memory", q);
-    return q > 0 ? 1 : q;
+    if (q < 0) {
+        warn_once("the off-device copy", q);
+        return q;
+    }
+    if (nv_st != RAD_OK) {
+        warn_once("the raw NVMe copy", nv_st);
+        return nv_st;
+    }
+    return 1;
 }
 
 int TierExec::wait_copy() {
@@ -683,7 +876,9 @@ int TierExec::quiesce() {
 int TierExec::quiesce_restore() {
     if (!enabled_ || !ev_restore_) return RAD_OK;
     RAD_TRY(rad_dev_set(device_));
-    return rad_event_sync(ev_restore_);
+    RAD_TRY(rad_event_sync(ev_restore_));
+    if (nvme_) RAD_TRY(nvme_->check_completed());
+    return RAD_OK;
 }
 
 /* Block ids are shared across ranks (one block table indexes every shard), so only the leader
@@ -768,7 +963,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     for (size_t i = 0; i < m; ++i) order_.push_back(&jobs[i]);
     if (!from && !p2p_in && arena)
         for (size_t i = 0; i < m; ++i)
-            verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
+            if (jobs[i].tier == KVTier::Host && jobs[i].host_slot >= 0)
+                verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
 
     /* Order restores on `stream_` after prior work on `compute` (e.g. a non-final prefill chunk
      * whose window/cancelled blocks were just recycled) so scatter writes cannot race in-flight
@@ -835,7 +1031,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                             for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                                 st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l,
                                               p2p_base, d + (int64_t)gidx * c + b + runs[rr].k,
-                                              runs[rr].len);
+                                              runs[rr].len, entry_bytes_);
                     }
                     continue;
                 }
@@ -846,7 +1042,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,
-                                  d + (int64_t)gidx * c + b, cc);
+                                  d + (int64_t)gidx * c + b, cc, stage_stride_);
         }
         if (st == RAD_OK) done = s + (size_t)c;
     }

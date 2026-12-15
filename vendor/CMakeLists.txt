@@ -78,13 +78,21 @@ add_library(rad_vendor_yyjson STATIC yyjson/yyjson.c)
 target_compile_options(rad_vendor_yyjson PRIVATE -w)
 target_include_directories(rad_vendor_yyjson SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# MFlashKV-PLE-RDNA: header-only local NVMe UAPI and GPU-initiated slab transport (MIT).
+# Exposed as SYSTEM so vendored headers do not emit warnings in core/ translation units.
+add_library(rad_vendor_mflashkv INTERFACE)
+target_include_directories(rad_vendor_mflashkv SYSTEM INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/mflashkv/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/mflashkv/src/hip)
+
 # ---------------------------------------------------------------- the public face
 # Header-only vendors need only a path:
 #   <cpp-httplib/httplib.h>      vendor/cpp-httplib/httplib.h   (or plain "httplib.h")
 #   "llama/src/unicode.h"        the tokeniser's codepoint tables
 #   "llama/common/jinja/*.h"     the jinja engine
 #   <ryml.hpp>                   vendor/rapidyaml/ryml.hpp
+#   <mflashkv/*.h(pp)>           vendor/mflashkv/include/mflashkv/*
 add_library(rad_vendor INTERFACE)
 target_include_directories(rad_vendor INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(rad_vendor INTERFACE rad_vendor_llama rad_vendor_httplib rad_vendor_ryml
-                      rad_vendor_yyjson)
+                      rad_vendor_yyjson rad_vendor_mflashkv)

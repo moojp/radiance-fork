@@ -12,6 +12,7 @@ const char* kv_tier_name(KVTier t) {
     switch (t) {
         case KVTier::Device: return "device";
         case KVTier::Host:   return "host";
+        case KVTier::Nvme:   return "nvme";
     }
     return "?";
 }
@@ -34,21 +35,56 @@ int IdleTiers::configure(const Config& c) {
         cfg_.host_cap_bytes = 0;
     }
 
-    char buf[512];
-    if (!host_on()) {
-        report_ = "kv tiers: off (no --prefix-cache-mib); a finished conversation's KV stays in "
-                  "VRAM until the cache evicts it";
+    if (cfg_.nvme_cap_bytes > 0 && cfg_.entry_bytes > 0) {
+        if (cfg_.nvme_slot_bytes <= 0) {
+            cfg_.nvme_slot_bytes =
+                ((cfg_.entry_bytes + NvmeArena::kBlockBytes - 1) / NvmeArena::kBlockBytes) *
+                NvmeArena::kBlockBytes;
+        }
+        const int st = nvme_arena_.open(cfg_.nvme_slot_bytes, cfg_.nvme_cap_bytes);
+        if (st != RAD_OK) {
+            RAD_WARN("kv tiers: could not size raw NVMe tier for %s, the NVMe tier is off",
+                     humanb(cfg_.nvme_cap_bytes).c_str());
+            cfg_.nvme_cap_bytes = 0;
+            cfg_.nvme_slot_bytes = 0;
+        }
     } else {
-        std::snprintf(buf, sizeof buf,
-                      "kv tiers: a finished conversation's KV is copied to host memory at once "
-                      "(%s, %lld entries, %lld tokens of context) and its VRAM is given up when "
-                      "the expert loan or a request wants it; a full host tier drops its least "
-                      "recently used entries, the end of a conversation before its start. One "
-                      "entry is %s",
-                      humanb(arena_.cap_bytes()).c_str(), (long long)arena_.capacity(),
-                      (long long)(arena_.capacity() * cfg_.block_tokens),
-                      humanb(cfg_.entry_bytes).c_str());
-        report_ = buf;
+        cfg_.nvme_cap_bytes = 0;
+        cfg_.nvme_slot_bytes = 0;
+    }
+
+    char buf[768];
+    if (!offdevice_on()) {
+        report_ = "kv tiers: off (no --prefix-cache-mib or --prefix-cache-nvme-mib); a finished "
+                  "conversation's KV stays in VRAM until the cache evicts it";
+    } else {
+        report_.clear();
+        if (host_on()) {
+            std::snprintf(buf, sizeof buf,
+                          "kv tiers: a finished conversation's KV is copied to host memory at once "
+                          "(%s, %lld entries, %lld tokens of context) and its VRAM is given up when "
+                          "the expert loan or a request wants it; %s. One entry is %s",
+                          humanb(arena_.cap_bytes()).c_str(), (long long)arena_.capacity(),
+                          (long long)(arena_.capacity() * cfg_.block_tokens),
+                          nvme_on()
+                              ? "a full host tier demotes its least recently used entries to raw NVMe"
+                              : "a full host tier drops its least recently used entries, the end of a "
+                                "conversation before its start",
+                          humanb(cfg_.entry_bytes).c_str());
+            report_ = buf;
+        }
+        if (nvme_on()) {
+            if (!report_.empty()) report_ += "\n";
+            std::snprintf(buf, sizeof buf,
+                          "kv tiers: raw NVMe cold tier via MFlashKV (%s, %lld entries, %lld tokens "
+                          "of context, %s 4 KiB-aligned slot%s)",
+                          humanb(nvme_arena_.cap_bytes()).c_str(), (long long)nvme_arena_.capacity(),
+                          (long long)(nvme_arena_.capacity() * cfg_.block_tokens),
+                          humanb(cfg_.nvme_slot_bytes).c_str(),
+                          host_on() ? "; spills from host RAM, restores directly NVMe -> VRAM"
+                                    : "; direct VRAM <-> NVMe, zero host RAM");
+            report_ += buf;
+        }
         if (cfg_.ckpt_bytes > 0) {
             std::snprintf(buf, sizeof buf,
                           "\nkv tiers: a session's linear state is saved to host memory -- %lld "
@@ -71,11 +107,13 @@ void IdleTiers::reset() {
     sessions_.clear();
     roots_.clear();
     host_lru_.clear();
+    nvme_lru_.clear();
     wb_q_.clear();
     clean_q_.clear();
     room_.clear();
     wb_stuck_ = false;
     arena_.close();
+    nvme_arena_.close();
     cfg_ = Config{};
     report_.clear();
 }
@@ -83,39 +121,48 @@ void IdleTiers::reset() {
 std::string IdleTiers::report() const { return report_; }
 
 void IdleTiers::unlist(Rec& r) {
-    if (!r.listed) return;
-    host_lru_.erase(r.it);
-    r.listed = false;
+    if (r.listed_in == LruList::Host) {
+        host_lru_.erase(r.it);
+    } else if (r.listed_in == LruList::Nvme) {
+        nvme_lru_.erase(r.it);
+    }
+    r.listed_in = LruList::None;
 }
 
-/* Host records only: device records, clean or not, are ordered by the prefix cache's LRU (see the
- * one-record rule in the header). */
-/* A use: stamps the record and moves a listed (host) one to the back of its list. */
+/* Off-device records only: device records, clean or not, are ordered by the prefix cache's LRU
+ * (see the one-record rule in the header). */
+/* A use: stamps the record and moves a listed (host/nvme) one to its new LRU position. */
 void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
     r.used_ns = now_ns;
-    if (r.listed) {
+    if (r.listed_in != LruList::None) {
         unlist(r);
         relist(key, r);
     }
 }
 
 void IdleTiers::relist(const BlockHash& key, Rec& r) {
-    if (r.pending || r.tier == KVTier::Device || r.listed) return;
-    r.it = host_lru_.emplace_hint(host_lru_.end(), LruKey{ r.used_ns, r.depth }, key);
-    r.listed = true;
+    if (r.pending || r.tier == KVTier::Device || r.listed_in != LruList::None) return;
+    if (r.tier == KVTier::Host) {
+        r.it = host_lru_.emplace_hint(host_lru_.end(), LruKey{ r.used_ns, r.depth }, key);
+        r.listed_in = LruList::Host;
+    } else if (r.tier == KVTier::Nvme) {
+        r.it = nvme_lru_.emplace_hint(nvme_lru_.end(), LruKey{ r.used_ns, r.depth }, key);
+        r.listed_in = LruList::Nvme;
+    }
 }
 
 bool IdleTiers::wants_copy(const Rec& r) const {
     if (r.pending || r.doomed || r.wb_fails >= 3) return false;
-    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty();
+    return offdevice_on() && r.tier == KVTier::Device && !has_offdevice_copy(r) && !r.blocks.empty();
 }
 
 void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
     if (!wants_copy(r)) return;
-    /* A fresh entry worth more than the coldest host entry can make room via plan_writeback,
-     * even if it was already queued while the tier was stuck. */
-    if (wb_stuck_ && !host_lru_.empty() &&
-        LruOrder()(host_lru_.begin()->first, LruKey{ r.used_ns, r.depth }))
+    /* A fresh entry worth more than the coldest off-device entry in the primary tier can make room
+     * via plan_writeback, even if it was already queued while the tier was stuck. */
+    const HostLru& primary = host_on() ? host_lru_ : nvme_lru_;
+    if (wb_stuck_ && !primary.empty() &&
+        LruOrder()(primary.begin()->first, LruKey{ r.used_ns, r.depth }))
         wb_stuck_ = false;
     if (r.queued) return;
     wb_q_.push_back(key);
@@ -125,12 +172,28 @@ void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
 void IdleTiers::give_slot(int32_t slot) {
     if (slot < 0) return;
     arena_.free(slot);
-    wb_stuck_ = false;
+    if (host_on()) wb_stuck_ = false;
+}
+
+void IdleTiers::give_nvme_slot(int32_t slot) {
+    if (slot < 0) return;
+    nvme_arena_.free(slot);
+    if (!host_on()) wb_stuck_ = false;
 }
 
 void IdleTiers::free_host(Rec& r) {
     give_slot(r.host_slot);
     r.host_slot = -1;
+}
+
+void IdleTiers::free_nvme(Rec& r) {
+    give_nvme_slot(r.nvme_slot);
+    r.nvme_slot = -1;
+}
+
+void IdleTiers::free_offdevice(Rec& r) {
+    free_host(r);
+    free_nvme(r);
 }
 
 void IdleTiers::queue_clean(const BlockHash& key, Rec& r) {
@@ -158,7 +221,7 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
     /* A record that only existed for the snapshot goes with it. note_snapshot creates one
      * mid-request; a request that never publishes (a rebased block table, a cancel before the
      * first whole block) would otherwise leave an unreachable empty record. */
-    if (!r.pending && r.tier == KVTier::Device && r.blocks.empty() && r.host_slot < 0)
+    if (!r.pending && r.tier == KVTier::Device && r.blocks.empty() && !has_offdevice_copy(r))
         recs_.erase(it);
 }
 
@@ -166,7 +229,7 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 
 void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
                           int64_t depth) {
-    if (!host_on()) return;
+    if (!offdevice_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
     if (r.pending && r.doomed) {
@@ -177,7 +240,7 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
         return;
     }
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
-    /* Before touch, which files a host record under it. */
+    /* Before touch, which files an off-device record under it. */
     r.depth = depth;
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
      * path. */
@@ -186,7 +249,7 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
 }
 
 void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
-    if (!host_on() || !keys || n <= 0) return;
+    if (!offdevice_on() || !keys || n <= 0) return;
     std::lock_guard lk(mu_);
     for (int64_t i = 0; i < n; ++i) {
         auto it = recs_.find(keys[i]);
@@ -196,12 +259,12 @@ void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
 
 void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
                         int64_t depth) {
-    if (!host_on()) return;
+    if (!offdevice_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
     if (r.pending) return;
     unlist(r);
-    free_host(r);
+    free_offdevice(r);
     r.tier = KVTier::Device;
     r.wb_fails = 0;
     r.blocks = blocks;
@@ -219,8 +282,9 @@ bool IdleTiers::doomed(const BlockHash& key) const {
 IdleTiers::Stats IdleTiers::stats() const {
     std::lock_guard lk(mu_);
     Stats s = stats_;
-    /* Derived from the arena, clean copies included, so no separate counter can drift. */
+    /* Derived from the arenas, clean copies included, so no separate counter can drift. */
     s.host_bytes = arena_.used_slots() * cfg_.entry_bytes;
+    s.nvme_bytes = nvme_arena_.used_slots() * cfg_.nvme_slot_bytes;
     return s;
 }
 
@@ -247,7 +311,7 @@ void IdleTiers::forget(const BlockHash& key) {
         return;
     }
     unlist(r);
-    free_host(r);
+    free_offdevice(r);
     recs_.erase(it);
 }
 
@@ -268,10 +332,10 @@ bool IdleTiers::resident_off_device(const BlockHash& key) const {
 
 bool IdleTiers::writeback_waiting() const {
     std::lock_guard lk(mu_);
-    /* Not while nothing can move: an arena full of copies of entries still in VRAM offers nothing
-     * to drop, so wait until a slot is freed or a VRAM copy is given up. */
-    if (wb_stuck_ && arena_.full()) return false;
-    return !wb_q_.empty() && host_on();
+    /* Not while nothing can move: a primary arena full of copies of entries still in VRAM offers
+     * nothing to drop, so wait until a slot is freed or a VRAM copy is given up. */
+    if (wb_stuck_ && first_arena_full()) return false;
+    return !wb_q_.empty() && offdevice_on();
 }
 
 bool IdleTiers::starved() const {
@@ -280,8 +344,10 @@ bool IdleTiers::starved() const {
 }
 
 void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
-    if (!host_on() || max_entries <= 0) return;
+    if (!offdevice_on() || max_entries <= 0) return;
     std::lock_guard lk(mu_);
+    const bool to_host = host_on();
+    const KVTier dst_tier = to_host ? KVTier::Host : KVTier::Nvme;
     const size_t first = out->size();
     while (!wb_q_.empty() && (int64_t)(out->size() - first) < max_entries) {
         const BlockHash key = wb_q_.front();
@@ -293,20 +359,22 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         if (!wants_copy(r)) continue;
         TierJob j;
         j.kind = TierJob::Kind::WriteBack;
+        j.tier = dst_tier;
         j.key = key;
         j.bytes = cfg_.entry_bytes;
         j.blocks = r.blocks;
         out->push_back(std::move(j));
     }
 
-    /* Allocate host slots for the whole batch as runs, so each run crosses the link as one copy.
-     * Jobs past where the arena ran out are refused; see below. */
+    /* Allocate slots for the whole batch as runs, so each run crosses the link as one copy
+     * (or one MFlashKV SlabRequest in direct-NVMe mode). */
     const int64_t want = (int64_t)(out->size() - first);
     std::vector<int32_t> slots;
     slots.reserve((size_t)want);
     while ((int64_t)slots.size() < want) {
         int32_t got = 0;
-        const int32_t s = arena_.alloc_run((int32_t)(want - (int64_t)slots.size()), &got);
+        const int32_t req = (int32_t)(want - (int64_t)slots.size());
+        const int32_t s = to_host ? arena_.alloc_run(req, &got) : nvme_arena_.alloc_run(req, &got);
         if (s < 0) break;
         for (int32_t k = 0; k < got; ++k) slots.push_back(s + k);
     }
@@ -315,7 +383,8 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     for (size_t i = first; i < out->size();) {
         TierJob& j = (*out)[i];
         if (next < slots.size()) {
-            j.host_slot = slots[next++];
+            if (to_host) j.host_slot = slots[next++];
+            else         j.nvme_slot = slots[next++];
             ++i;
             continue;
         }
@@ -329,11 +398,8 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     }
     if (refused.empty()) return;
 
-    /* A refused copy is worth making room for only by dropping a host entry worth less than it.
-     * The most valuable refused copies are matched with the least valuable host entries; one
-     * that finds none leaves the queue, since any room made for it would cost more than it
-     * saves: it would drop a conversation's start to keep its end, or a newer conversation to
-     * keep an older one. Its entry stays in VRAM only and is copied again when a turn uses it. */
+    /* A refused copy is worth making room for only by demoting/dropping an entry worth less than
+     * it from the primary off-device tier. */
     const LruOrder less;
     std::vector<std::pair<LruKey, BlockHash>> by_value;
     by_value.reserve(refused.size());
@@ -346,9 +412,11 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
     bool saw_pinned = false;
-    auto victim = host_lru_.begin();
+    HostLru& primary_lru = to_host ? host_lru_ : nvme_lru_;
+    auto victim = primary_lru.begin();
     auto next_unpinned = [&]() {
-        while (victim != host_lru_.end()) {
+        if (!to_host) return;
+        while (victim != primary_lru.end()) {
             auto ri = recs_.find(victim->second);
             if (ri != recs_.end() && arena_.is_pinned(ri->second.host_slot)) {
                 saw_pinned = true;
@@ -361,13 +429,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     const bool had_room = !room_.empty();
     next_unpinned();
     for (const auto& kv : by_value) {
-        if (victim != host_lru_.end() && less(victim->first, kv.first)) {
+        if (victim != primary_lru.end() && less(victim->first, kv.first)) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
             ++victim;
             next_unpinned();
-        } else if (saw_pinned && victim == host_lru_.end() &&
-                   !host_lru_.empty() && less(host_lru_.begin()->first, kv.first)) {
+        } else if (saw_pinned && victim == primary_lru.end() &&
+                   !primary_lru.empty() && less(primary_lru.begin()->first, kv.first)) {
             /* Colder host entries exist, but an off-lock prefix-cache save currently pins them.
              * Defer rather than discarding fresh VRAM entries as held_back. */
             keep.insert(kv.second);
@@ -378,7 +446,7 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     if (had_room && room_.size() > 1) {
         std::sort(room_.begin(), room_.end(),
                   [&less](const LruKey& a, const LruKey& b) { return less(b, a); });
-        if (room_.size() > host_lru_.size()) room_.resize(host_lru_.size());
+        if (room_.size() > primary_lru.size()) room_.resize(primary_lru.size());
     }
     /* Requeue at the front, in order, so the oldest is still copied first. */
     for (auto it = refused.rbegin(); it != refused.rend(); ++it) {
@@ -388,28 +456,24 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         wb_q_.push_front(*it);
         ri->second.queued = true;
     }
-    /* Pause writeback polling only once nothing more in wb_q_ can make room right now: either
-     * room_ is already queued for plan() to drop, no unpinned host entry is available to drop,
-     * or wb_q_ has been drained. no_copy_coming() checks room_.empty() so pending room_ entries
-     * are never prematurely treated as un-copyable. */
     if (want > 0 && slots.empty() &&
-        (!room_.empty() || host_lru_.empty() || wb_q_.empty() || saw_pinned))
+        (!room_.empty() || primary_lru.empty() || wb_q_.empty() || saw_pinned))
         wb_stuck_ = true;
     if (held == 0) return;
     stats_.held_back += held;
     const uint64_t now = rad_mono_ns();
     if (held_back_warned_ns_ == 0 || now - held_back_warned_ns_ >= 60ull * 1000000000ull) {
         held_back_warned_ns_ = now;
-        RAD_WARN("kv tiers: %lld entries (%lld tokens of context) got no host copy: the host "
-                 "tier (--prefix-cache-mib, %s, %lld tokens) is full of context used more "
+        const int64_t cap_b = to_host ? arena_.cap_bytes() : nvme_arena_.cap_bytes();
+        const int64_t cap_s = to_host ? arena_.capacity() : nvme_arena_.capacity();
+        RAD_WARN("kv tiers: %lld entries (%lld tokens of context) got no %s copy: the %s "
+                 "tier (%s, %s, %lld tokens) is full of context used more "
                  "recently or nearer the start of its conversation. They stay in VRAM only and "
-                 "are prefilled again once VRAM gives them up, which it does for a request that "
-                 "needs the room, or where a few of them keep the expert loan from most of the "
-                 "pool; a larger --prefix-cache-mib holds more. "
-                 "Counted in /sessions moved.held_back",
+                 "are prefilled again once VRAM gives them up. Counted in /sessions moved.held_back",
                  (long long)held, (long long)(held * cfg_.block_tokens),
-                 humanb(arena_.cap_bytes()).c_str(),
-                 (long long)(arena_.capacity() * cfg_.block_tokens));
+                 to_host ? "host" : "NVMe", to_host ? "host" : "NVMe",
+                 to_host ? "--prefix-cache-mib" : "--prefix-cache-nvme-mib",
+                 humanb(cap_b).c_str(), (long long)(cap_s * cfg_.block_tokens));
     }
 }
 
@@ -429,8 +493,8 @@ bool IdleTiers::no_copy_coming(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    if (r.pending || r.doomed || r.tier != KVTier::Device || r.host_slot >= 0) return false;
-    return !r.queued || (wb_stuck_ && room_.empty() && arena_.full());
+    if (r.pending || r.doomed || r.tier != KVTier::Device || has_offdevice_copy(r)) return false;
+    return !r.queued || (wb_stuck_ && room_.empty() && first_arena_full());
 }
 
 bool IdleTiers::droppable(const BlockHash& key) const {
@@ -438,7 +502,7 @@ bool IdleTiers::droppable(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    return !r.pending && !r.doomed && r.tier == KVTier::Device && r.host_slot >= 0;
+    return !r.pending && !r.doomed && r.tier == KVTier::Device && has_offdevice_copy(r);
 }
 
 void IdleTiers::drop_commit(const BlockHash& key) {
@@ -447,56 +511,196 @@ void IdleTiers::drop_commit(const BlockHash& key) {
     if (it == recs_.end()) return;
     Rec& r = it->second;
     if (r.tier != KVTier::Device) return;
-    r.tier = KVTier::Host;
+    if (r.host_slot >= 0)      r.tier = KVTier::Host;
+    else if (r.nvme_slot >= 0) r.tier = KVTier::Nvme;
+    else return;
     ++stats_.dropped;
-    wb_stuck_ = false;       /* a host record is what a capacity drop takes */
+    wb_stuck_ = false;       /* an off-device record is what a capacity drop/demote takes */
     relist(key, r);
 }
 
 /* ------------------------------------------------------------------ capacity and expiry */
 
-void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
-    if (!host_on() || budget <= 0) return;
+void IdleTiers::plan(int budget, std::vector<TierJob>* out, int demote_budget) {
+    if (!offdevice_on() || budget <= 0) return;
     std::lock_guard lk(mu_);
-    /* Drop one entry for each copy refused, least valuable first, and only one worth less than
-     * the copy it makes room for (room_ runs most valuable first, the list least valuable first,
-     * so the first pair that fails ends the plan). Looping until the arena has room would empty
-     * the tier, since a queued drop frees its slot only when the engine reports it. */
-    const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
+    if (room_.empty()) return;
     const LruOrder less;
-    auto it = host_lru_.begin();
-    int64_t k = 0;
+
+    /* Direct-NVMe mode (no host RAM tier): evict coldest nvme_lru_ entries. */
+    if (!host_on()) {
+        const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
+        auto it = nvme_lru_.begin();
+        for (int64_t k = 0; k < want && it != nvme_lru_.end();) {
+            if (!less(it->first, room_[(size_t)k])) break;
+            auto ri = recs_.find(it->second);
+            if (ri == recs_.end()) { it = nvme_lru_.erase(it); continue; }
+            Rec& r = ri->second;
+            ++it;
+            TierJob j;
+            j.kind = TierJob::Kind::DropNvme;
+            j.tier = KVTier::Nvme;
+            j.key = ri->first;
+            j.nvme_slot = r.nvme_slot;
+            j.bytes = cfg_.entry_bytes;
+            unlist(r);
+            r.pending = true;
+            out->push_back(std::move(j));
+            ++k;
+        }
+        room_.clear();
+        return;
+    }
+
+    /* Host-only mode (no NVMe tier): unchanged upstream behavior (DropHost). */
+    if (!nvme_on()) {
+        const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
+        auto it = host_lru_.begin();
+        int64_t k = 0;
+        bool saw_pinned = false;
+        for (; k < want && it != host_lru_.end();) {
+            if (!less(it->first, room_[(size_t)k])) break;
+            auto ri = recs_.find(it->second);
+            if (ri == recs_.end()) { it = host_lru_.erase(it); continue; }
+            Rec& r = ri->second;
+            if (arena_.is_pinned(r.host_slot)) { saw_pinned = true; ++it; continue; }
+            ++it;
+            TierJob j;
+            j.kind = TierJob::Kind::DropHost;
+            j.tier = KVTier::Host;
+            j.key = ri->first;
+            j.host_slot = r.host_slot;
+            j.bytes = cfg_.entry_bytes;
+            unlist(r);
+            r.pending = true;
+            out->push_back(std::move(j));
+            ++k;
+        }
+        if (k < want && saw_pinned) {
+            room_.erase(room_.begin(), room_.begin() + k);
+        } else {
+            room_.clear();
+        }
+        return;
+    }
+
+    /* 3-tier mode (Host RAM + Raw NVMe): demote coldest host_lru_ victims to NVMe in contiguous
+     * slot runs; if NVMe is also full, drop colder NVMe victims first (or fall back to DropHost if
+     * nothing on NVMe is colder than the host victim). */
+    const int dbudget = (demote_budget < 0) ? budget : std::min(budget, demote_budget);
+    if (dbudget <= 0) return; /* wait until the in-flight copy on TierExec::stream_ clears */
+
+    const int64_t want = std::min<int64_t>((int64_t)room_.size(), dbudget);
+    std::vector<std::pair<LruKey, BlockHash>> victims;
+    victims.reserve((size_t)want);
     bool saw_pinned = false;
-    for (; k < want && it != host_lru_.end();) {
+    auto it = host_lru_.begin();
+    for (int64_t k = 0; k < want && it != host_lru_.end();) {
         if (!less(it->first, room_[(size_t)k])) break;
         auto ri = recs_.find(it->second);
         if (ri == recs_.end()) { it = host_lru_.erase(it); continue; }
-        Rec& r = ri->second;
-        if (arena_.is_pinned(r.host_slot)) { saw_pinned = true; ++it; continue; }
+        if (arena_.is_pinned(ri->second.host_slot)) { saw_pinned = true; ++it; continue; }
+        victims.push_back({ it->first, it->second });
         ++it;
+        ++k;
+    }
+    if (victims.empty()) {
+        if (!saw_pinned) room_.clear();
+        return;
+    }
+
+    /* Allocate NVMe slots in runs so the batch demotes via coalesced SlabRequests. */
+    std::vector<int32_t> nslots;
+    nslots.reserve(victims.size());
+    while (nslots.size() < victims.size()) {
+        int32_t got = 0;
+        const int32_t s = nvme_arena_.alloc_run((int32_t)(victims.size() - nslots.size()), &got);
+        if (s < 0) break;
+        for (int32_t i = 0; i < got; ++i) nslots.push_back(s + i);
+    }
+
+    int64_t consumed = 0;
+    for (size_t i = 0; i < nslots.size(); ++i) {
+        auto ri = recs_.find(victims[i].second);
+        if (ri == recs_.end()) { give_nvme_slot(nslots[i]); continue; }
+        Rec& r = ri->second;
         TierJob j;
-        j.kind = TierJob::Kind::DropHost;
+        j.kind = TierJob::Kind::DemoteToNvme;
+        j.tier = KVTier::Nvme;
         j.key = ri->first;
         j.host_slot = r.host_slot;
+        j.nvme_slot = nslots[i];
         j.bytes = cfg_.entry_bytes;
         unlist(r);
         r.pending = true;
         out->push_back(std::move(j));
-        ++k;
+        ++consumed;
     }
-    if (k < want && saw_pinned) {
-        room_.erase(room_.begin(), room_.begin() + k);
-    } else {
+
+    /* Any remaining host victims did not get an NVMe slot because NVMe is full: drop colder NVMe
+     * victims to free slots for the next tick, or fall back to DropHost if NVMe holds warmer data. */
+    auto nv_it = nvme_lru_.begin();
+    int64_t dropped_nvme = 0;
+    for (size_t i = nslots.size(); i < victims.size(); ++i) {
+        if (nv_it != nvme_lru_.end() && less(nv_it->first, victims[i].first)) {
+            auto nri = recs_.find(nv_it->second);
+            if (nri == recs_.end()) { nv_it = nvme_lru_.erase(nv_it); --i; continue; }
+            Rec& nr = nri->second;
+            ++nv_it;
+            TierJob j;
+            j.kind = TierJob::Kind::DropNvme;
+            j.tier = KVTier::Nvme;
+            j.key = nri->first;
+            j.nvme_slot = nr.nvme_slot;
+            j.bytes = cfg_.entry_bytes;
+            unlist(nr);
+            nr.pending = true;
+            out->push_back(std::move(j));
+            ++dropped_nvme;
+        } else {
+            auto ri = recs_.find(victims[i].second);
+            if (ri == recs_.end()) continue;
+            Rec& r = ri->second;
+            TierJob j;
+            j.kind = TierJob::Kind::DropHost;
+            j.tier = KVTier::Host;
+            j.key = ri->first;
+            j.host_slot = r.host_slot;
+            j.bytes = cfg_.entry_bytes;
+            unlist(r);
+            r.pending = true;
+            out->push_back(std::move(j));
+            ++consumed;
+        }
+    }
+
+    if (consumed > 0 && consumed < (int64_t)room_.size()) {
+        room_.erase(room_.begin(), room_.begin() + consumed);
+    } else if (consumed >= (int64_t)room_.size()) {
+        room_.clear();
+    } else if (dropped_nvme == 0 && !saw_pinned) {
         room_.clear();
     }
 }
 
 void IdleTiers::expired(uint64_t cutoff_ns, size_t max, std::vector<BlockHash>* out) const {
     std::lock_guard lk(mu_);
-    /* The list holds no pending record (relist), so every key here can go now. */
-    for (auto it = host_lru_.begin();
-         it != host_lru_.end() && it->first.used_ns < cutoff_ns && out->size() < max; ++it)
-        out->push_back(it->second);
+    /* Both lists hold only non-pending records, ordered oldest first. Merge-walk both so the
+     * oldest expired entries across host and NVMe go first. */
+    auto hi = host_lru_.begin();
+    auto ni = nvme_lru_.begin();
+    while (out->size() < max) {
+        const bool h_ok = hi != host_lru_.end() && hi->first.used_ns < cutoff_ns;
+        const bool n_ok = ni != nvme_lru_.end() && ni->first.used_ns < cutoff_ns;
+        if (!h_ok && !n_ok) break;
+        if (h_ok && (!n_ok || LruOrder()(hi->first, ni->first))) {
+            out->push_back(hi->second);
+            ++hi;
+        } else {
+            out->push_back(ni->second);
+            ++ni;
+        }
+    }
 }
 
 bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
@@ -504,14 +708,17 @@ bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     Rec& r = it->second;
-    if (r.pending || r.doomed || r.tier != KVTier::Host) return false;
+    if (r.pending || r.doomed || r.tier == KVTier::Device) return false;
 
     *out = TierJob{};
     out->kind = TierJob::Kind::ToDevice;
+    out->tier = r.tier;
     out->key = key;
     out->host_slot = r.host_slot;
+    out->nvme_slot = r.nvme_slot;
     out->bytes = cfg_.entry_bytes;
-    ++stats_.host_hits;
+    if (r.tier == KVTier::Host) ++stats_.host_hits;
+    else if (r.tier == KVTier::Nvme) ++stats_.nvme_hits;
     unlist(r);
     r.pending = true;
     return true;
@@ -521,8 +728,12 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
     std::lock_guard lk(mu_);
     auto it = recs_.find(job.key);
     if (it == recs_.end()) {
-        /* Only the job names a write-back's slot. */
-        if (job.kind == TierJob::Kind::WriteBack) give_slot(job.host_slot);
+        if (job.kind == TierJob::Kind::WriteBack) {
+            give_slot(job.host_slot);
+            give_nvme_slot(job.nvme_slot);
+        } else if (job.kind == TierJob::Kind::DemoteToNvme) {
+            give_nvme_slot(job.nvme_slot);
+        }
         return;
     }
     Rec& r = it->second;
@@ -532,10 +743,9 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
     /* A record forgotten mid-transfer is finished off here, before the per-kind handling. */
     if (r.doomed) {
-        /* The job's slot may or may not be the record's: a write-back's slot belongs to the job
-         * until it reports. Free each distinct slot once. */
         if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
-        free_host(r);
+        if (job.nvme_slot >= 0 && job.nvme_slot != r.nvme_slot) give_nvme_slot(job.nvme_slot);
+        free_offdevice(r);
         if (r.reborn) {
             r.doomed = false;
             r.reborn = false;
@@ -554,7 +764,20 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
     switch (job.kind) {
         case TierJob::Kind::WriteBack: {
-            if (job.host_slot >= 0) {
+            if (job.tier == KVTier::Nvme) {
+                if (job.nvme_slot >= 0) {
+                    if (ok && r.tier == KVTier::Device && r.nvme_slot < 0) {
+                        r.nvme_slot = job.nvme_slot;
+                        r.wb_fails = 0;
+                        ++stats_.to_nvme;
+                    } else {
+                        give_nvme_slot(job.nvme_slot);
+                        if (!ok && r.wb_fails < 3) ++r.wb_fails;
+                    }
+                } else if (!ok && r.wb_fails < 3) {
+                    ++r.wb_fails;
+                }
+            } else if (job.host_slot >= 0) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
                     r.wb_fails = 0;
@@ -568,9 +791,23 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             }
             relist(job.key, r);
             /* Clean now: the cache is asked whether the VRAM copy can go. */
-            if (r.tier == KVTier::Device && r.host_slot >= 0) queue_clean(job.key, r);
+            if (r.tier == KVTier::Device && has_offdevice_copy(r)) queue_clean(job.key, r);
             /* Retry transient failures up to the cap; persistent failures leave the entry in VRAM. */
             queue_copy(job.key, r);
+            return;
+        }
+
+        case TierJob::Kind::DemoteToNvme: {
+            if (ok && r.tier == KVTier::Host && job.nvme_slot >= 0) {
+                free_host(r);
+                r.nvme_slot = job.nvme_slot;
+                r.tier = KVTier::Nvme;
+                ++stats_.to_nvme;
+                relist(job.key, r);
+            } else {
+                give_nvme_slot(job.nvme_slot);
+                relist(job.key, r);
+            }
             return;
         }
 
@@ -578,24 +815,20 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (ok) {
                 r.tier = KVTier::Device;
                 r.blocks = job.blocks;
-                /* The host copy is kept, so the entry is clean on landing. */
-                r.host_slot = job.host_slot;
-                /* A request is about to hit it. */
+                if (job.tier == KVTier::Nvme) r.nvme_slot = job.nvme_slot;
+                else                          r.host_slot = job.host_slot;
                 if (now_ns) r.used_ns = now_ns;
                 ++stats_.promoted;
                 queue_clean(job.key, r);
                 return;
             }
             if (!job.started) {
-                /* Never started: the reservation ran out first. It stays on the host tier. */
                 relist(job.key, r);
                 return;
             }
-            /* A started promotion that failed may have scattered some layers and not others, so
-             * the entry is dropped to force a miss, and the cache is told so it stops naming the
-             * blocks. */
             if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
-            free_host(r);
+            if (job.nvme_slot >= 0 && job.nvme_slot != r.nvme_slot) give_nvme_slot(job.nvme_slot);
+            free_offdevice(r);
             recs_.erase(it);
             drop_rooted(job.key);
             if (on_drop_) on_drop_(job.key);
@@ -604,6 +837,14 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
         case TierJob::Kind::DropHost:
             free_host(r);
             ++stats_.host_drops;
+            recs_.erase(it);
+            drop_rooted(job.key);
+            if (on_drop_) on_drop_(job.key);
+            return;
+
+        case TierJob::Kind::DropNvme:
+            free_nvme(r);
+            ++stats_.nvme_drops;
             recs_.erase(it);
             drop_rooted(job.key);
             if (on_drop_) on_drop_(job.key);
@@ -825,6 +1066,7 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
                 switch (rr.tier) {
                     case KVTier::Device: ++si.on_device; break;
                     case KVTier::Host:   ++si.on_host;   break;
+                    case KVTier::Nvme:   ++si.on_nvme;   break;
                 }
                 /* Snapshots are in host memory whatever tier the blocks are on. */
                 if (rr.ck_slot >= 0) {
@@ -852,6 +1094,8 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
         /* Block arena plus snapshot store, the same scope as `host_bytes`. */
         occ->host_cap_bytes = (host_on() ? cfg_.host_cap_bytes : 0) +
                               cfg_.ckpt_slots * cfg_.ckpt_bytes;
+        occ->nvme_bytes = nvme_arena_.used_slots() * cfg_.nvme_slot_bytes;
+        occ->nvme_cap_bytes = nvme_on() ? nvme_arena_.cap_bytes() : 0;
     }
     return out;
 }

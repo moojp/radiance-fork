@@ -264,7 +264,7 @@ int Engine::configure_kv() {
      * size, but the tiers are configured anyway because they also hold the session record the
      * sessions view reads. The flags gate only the mover, below. */
     {
-        const bool tier_asked = cfg_.prefix_cache_mib > 0;
+        const bool tier_asked = cfg_.prefix_cache_mib > 0 || cfg_.prefix_cache_nvme_mib > 0;
         /* An entry's blocks, one group per block: a cached group whose blocks are shorter than
          * the entry appears once for each of its blocks (PrefixCache::entry_groups). */
         const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
@@ -280,18 +280,19 @@ int Engine::configure_kv() {
         const std::vector<int64_t>& entry_off = layout.own_off;
         const int64_t entry_bytes = layout.entry_bytes, slot_bytes = layout.slot_bytes;
 
-        /* Snapshots live in the checkpoint store (--checkpoint-slots); --prefix-cache-mib is for
-         * blocks only. */
+        /* Snapshots live in the checkpoint store (--checkpoint-slots); --prefix-cache-mib and
+         * --prefix-cache-nvme-mib are for blocks only. */
         const int64_t ck_slot_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
         if (cg.empty() || entry_bytes <= 0) {
             /* Warn only when a tier was asked for. */
             if (tier_asked)
                 RAD_WARN("kv tiers: the prefix cache indexes no paged group, so there is nothing "
-                         "to move. --prefix-cache-mib does nothing here.");
+                         "to move. --prefix-cache-mib / --prefix-cache-nvme-mib do nothing here.");
         } else {
             IdleTiers::Config tc;
             /* Unified memory: the host tier is the same RAM as the device tier, so the
-             * tiers collapse to resident -- no capacity on the host side, nothing moves. */
+             * host tier collapses to resident. The raw NVMe tier remains available even on
+             * unified-memory APUs because NVMe storage is separate from RAM. */
             RadDeviceProps tprops{};
             rad_dev_props(ranks_[0]->device, &tprops);
             tc.host_cap_bytes  = tprops.unified ? 0 : (cfg_.prefix_cache_mib << 20);
@@ -300,67 +301,121 @@ int Engine::configure_kv() {
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
 
+            /* Raw NVMe tier sizing & validation via read-only MFLASHKV_LOCAL_QUERY (zero GPU
+             * queues created at bringup; QIDs are claimed lazily in TierExec::device_init()). */
+            std::vector<int64_t> nvme_rank_blocks(ranks_.size(), 0);
+            int64_t nvme_total_slot_blocks = 0;
+            int64_t nvme_cap_slots = 0;
+            uint32_t nvme_chunk_blocks = 32;
+            uint64_t ssd_blocks = 0;
+            uint32_t ssd_depth = 0;
+            if (cfg_.prefix_cache_nvme_mib > 0) {
+                if ((cfg_.prefix_cache_nvme_chunk_kib % 4) != 0 ||
+                    cfg_.prefix_cache_nvme_chunk_kib < 4 ||
+                    cfg_.prefix_cache_nvme_chunk_kib > 512) {
+                    RAD_ERR("--prefix-cache-nvme-chunk-kib %d must be a multiple of 4 in [4, 512]",
+                            cfg_.prefix_cache_nvme_chunk_kib);
+                    return RAD_E_INVAL;
+                }
+                nvme_chunk_blocks = (uint32_t)(cfg_.prefix_cache_nvme_chunk_kib / 4);
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    const int64_t rb = layout.rep_bytes + layout.own_bytes[i];
+                    nvme_rank_blocks[i] =
+                        align_up(rb, MFlashKVLink::kBlockBytes) / MFlashKVLink::kBlockBytes;
+                    nvme_total_slot_blocks += nvme_rank_blocks[i];
+                }
+                const int qrc = MFlashKVLink::query_capacity_blocks(
+                    cfg_.prefix_cache_nvme_device, (uint32_t)cfg_.prefix_cache_nvme_index,
+                    (uint32_t)cfg_.prefix_cache_nvme_qid, &ssd_blocks, &ssd_depth);
+                if (qrc != RAD_OK) {
+                    RAD_ERR("--prefix-cache-nvme-mib %lld: cannot query MFlashKV target %s "
+                            "(index=%d, qid=%d): %s",
+                            (long long)cfg_.prefix_cache_nvme_mib,
+                            cfg_.prefix_cache_nvme_device.c_str(),
+                            cfg_.prefix_cache_nvme_index, cfg_.prefix_cache_nvme_qid,
+                            rad_strerror(qrc));
+                    return qrc;
+                }
+                const int64_t slot_nvme_bytes = nvme_total_slot_blocks * MFlashKVLink::kBlockBytes;
+                const int64_t want_slots = (cfg_.prefix_cache_nvme_mib << 20) / slot_nvme_bytes;
+                const int64_t max_slots = (int64_t)(ssd_blocks / (uint64_t)nvme_total_slot_blocks);
+                nvme_cap_slots = std::min(want_slots, max_slots);
+                if (nvme_cap_slots <= 0) {
+                    RAD_ERR("--prefix-cache-nvme-mib %lld is smaller than one 4 KiB-aligned NVMe "
+                            "KV slot (%s)",
+                            (long long)cfg_.prefix_cache_nvme_mib,
+                            humanb(slot_nvme_bytes).c_str());
+                    return RAD_E_INVAL;
+                }
+                if (nvme_cap_slots < want_slots) {
+                    RAD_WARN("kv tiers: --prefix-cache-nvme-mib %lld exceeds NVMe namespace "
+                             "capacity (%s); clamped to %lld entries (%s)",
+                             (long long)cfg_.prefix_cache_nvme_mib,
+                             humanb((int64_t)(ssd_blocks * MFlashKVLink::kBlockBytes)).c_str(),
+                             (long long)nvme_cap_slots,
+                             humanb(nvme_cap_slots * slot_nvme_bytes).c_str());
+                }
+                tc.nvme_slot_bytes = slot_nvme_bytes;
+                tc.nvme_cap_bytes  = nvme_cap_slots * slot_nvme_bytes;
+                RAD_INFO("kv tiers: MFlashKV target %s (index=%d, depth=%u, %s namespace) ready "
+                         "for %lld KV entries (%lld tokens, %s)",
+                         cfg_.prefix_cache_nvme_device.c_str(), cfg_.prefix_cache_nvme_index,
+                         ssd_depth,
+                         humanb((int64_t)(ssd_blocks * MFlashKVLink::kBlockBytes)).c_str(),
+                         (long long)nvme_cap_slots,
+                         (long long)(nvme_cap_slots * tc.block_tokens),
+                         humanb(tc.nvme_cap_bytes).c_str());
+            }
+
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
             RAD_TRY(T.configure(tc));
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
-            if (T.host_on()) {
-                /* A conversation longer than the tier keeps only its start on the host; the rest
-                 * is prefilled again once VRAM gives it up, which on a card whose experts do not
-                 * fit is right after the turn. */
-                const int64_t held = T.arena().capacity() * tc.block_tokens;
+            if (T.offdevice_on()) {
                 const int64_t ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
-                if (layout.rep_bytes > 0 && ranks_.size() > 1) {
-                    /* What the slot would be with every rank's copy of the replicated groups. */
-                    const int64_t each = slot_bytes + layout.rep_bytes * (int64_t)(ranks_.size() - 1);
-                    std::string names;
-                    for (const std::string& n : layout.replicated)
-                        names += (names.empty() ? "" : ", ") + n;
-                    RAD_INFO("kv tiers: %s (%s of each entry) is the same on every rank and held "
-                             "once a slot: %s a slot rather than %s, so --prefix-cache-mib %lld "
-                             "holds %lld tokens rather than %lld",
-                             names.c_str(), humanb(layout.rep_bytes).c_str(),
-                             humanb(slot_bytes).c_str(), humanb(each).c_str(),
-                             (long long)cfg_.prefix_cache_mib, (long long)held,
-                             (long long)(tc.host_cap_bytes / each * tc.block_tokens));
+                if (T.host_on()) {
+                    const int64_t held = T.arena().capacity() * tc.block_tokens;
+                    if (layout.rep_bytes > 0 && ranks_.size() > 1) {
+                        /* What the slot would be with every rank's copy of the replicated groups. */
+                        const int64_t each = slot_bytes + layout.rep_bytes * (int64_t)(ranks_.size() - 1);
+                        std::string names;
+                        for (const std::string& n : layout.replicated)
+                            names += (names.empty() ? "" : ", ") + n;
+                        RAD_INFO("kv tiers: %s (%s of each entry) is the same on every rank and held "
+                                 "once a slot: %s a slot rather than %s, so --prefix-cache-mib %lld "
+                                 "holds %lld tokens rather than %lld",
+                                 names.c_str(), humanb(layout.rep_bytes).c_str(),
+                                 humanb(slot_bytes).c_str(), humanb(each).c_str(),
+                                 (long long)cfg_.prefix_cache_mib, (long long)held,
+                                 (long long)(tc.host_cap_bytes / each * tc.block_tokens));
+                    }
+                    if (held < ctx && !T.nvme_on())
+                        RAD_WARN("kv tiers: --prefix-cache-mib %lld holds %lld tokens of context (%s "
+                                 "per %lld-token block), less than one --max-model-len %lld "
+                                 "conversation: a longer one keeps its first %lld tokens in host "
+                                 "memory and is prefilled again past them once VRAM gives it up. "
+                                 "%lld MiB would hold one.",
+                                 (long long)cfg_.prefix_cache_mib, (long long)held,
+                                 humanb(slot_bytes).c_str(), (long long)tc.block_tokens,
+                                 (long long)ctx, (long long)held,
+                                 (long long)((ctx + tc.block_tokens - 1) / tc.block_tokens *
+                                             slot_bytes / (1 << 20) + 1));
                 }
-                if (held < ctx)
-                    RAD_WARN("kv tiers: --prefix-cache-mib %lld holds %lld tokens of context (%s "
-                             "per %lld-token block), less than one --max-model-len %lld "
-                             "conversation: a longer one keeps its first %lld tokens in host "
-                             "memory and is prefilled again past them once VRAM gives it up. "
-                             "%lld MiB would hold one.",
-                             (long long)cfg_.prefix_cache_mib, (long long)held,
-                             humanb(slot_bytes).c_str(), (long long)tc.block_tokens,
-                             (long long)ctx, (long long)held,
-                             (long long)((ctx + tc.block_tokens - 1) / tc.block_tokens *
-                                         slot_bytes / (1 << 20) + 1));
-                /* Pass sizes are in bytes, not entries: an entry (one block per cached group) is
-                 * 29 KiB on a 4-token-block hybrid and 4x that at 16 tokens, and a fixed 64-entry
-                 * batch would take ~13 minutes to move a 200K session. A batch is 16 MiB of device
-                 * staging per rank (about 1 ms of PCIe per pass), one gather per (group, layer)
-                 * regardless of entry count. A copy out is four batches (~64 MiB per rank); it
-                 * shares the transfer stream with the expert mover, so promotions wait at most a
-                 * few milliseconds behind it. A restore is a whole chain up to the longest
-                 * context. TierExec::sizes holds the arithmetic, which the VRAM budget uses. */
                 const TierExec::Sizes tz = TierExec::sizes(
-                    entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
-                    ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
+                    entry_bytes, ctx, ranks_[0]->prefix.block_size(),
+                    /*whole_copy=*/cfg_.handoff_pool_mib > 0, /*nvme=*/T.nvme_on());
                 const int max_batch = tz.max_batch;
                 const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
                 bool all = true;
-                for (auto& r : ranks_) {
-                    /* Configure on the rank's own device (rad_dev_alloc uses the current one; a
-                     * cross-card pointer fails as an opaque device error). When the card has a
-                     * prefetch DMA queue, the mover drops its own compute stream when start()
-                     * binds it to the compute stream, so the tier opens its own in the queue
-                     * slot the mover gives up. */
+                uint64_t rank_lba = 0;
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    auto& r = ranks_[ri];
                     RAD_TRY(rad_dev_set(r->device));
                     if (r->tierx.configure(reg_.get(), &r->kv, &T, cg,
                                            max_batch, max_copy, max_chain,
-                                           /*leader=*/&r == &ranks_[0],
+                                           /*leader=*/ri == 0,
                                            r->device,
-                                           entry_off[(size_t)(&r - &ranks_[0])],
+                                           entry_off[ri],
                                            /*shared=*/rad_xp_supported(r->device)
                                                ? nullptr
                                                : r->mover.transfer_stream())
@@ -368,21 +423,33 @@ int Engine::configure_kv() {
                         all = false;
                         break;
                     }
+                    if (T.nvme_on()) {
+                        MFlashKVLink::LocalConfig ncfg;
+                        ncfg.device_path  = cfg_.prefix_cache_nvme_device;
+                        ncfg.gpu          = r->device;
+                        ncfg.index        = (uint32_t)cfg_.prefix_cache_nvme_index;
+                        ncfg.qid          = (uint32_t)cfg_.prefix_cache_nvme_qid + (uint32_t)ri;
+                        ncfg.first_block  = rank_lba;
+                        ncfg.block_count  = (uint64_t)nvme_cap_slots * (uint64_t)nvme_rank_blocks[ri];
+                        ncfg.chunk_blocks = nvme_chunk_blocks;
+                        rank_lba += ncfg.block_count;
+                        if (r->tierx.set_nvme_local(ncfg) != RAD_OK) {
+                            all = false;
+                            break;
+                        }
+                    }
                 }
                 RAD_TRY(rad_dev_set(ranks_[0]->device));
                 if (!all) {
-                    /* Close any ranks that succeeded before the failed rank so rank 0's
-                     * `tierx.enabled()` does not remain true with unconfigured follower ranks. */
                     for (auto& r : ranks_) {
                         (void)rad_dev_set(r->device);
                         r->tierx.close();
                     }
                     (void)rad_dev_set(ranks_[0]->device);
-                    /* The mover is off but the bookkeeping stays: close() forgets the entry and
-                     * snapshot sizes that session sizes are computed from, so re-configure with
-                     * zero caps. */
                     T.close();
                     tc.host_cap_bytes = 0;
+                    tc.nvme_cap_bytes = 0;
+                    tc.nvme_slot_bytes = 0;
                     RAD_TRY(T.configure(tc));
                 } else {
                     /* The tiers can drop an entry on their own (capacity drop, failed promotion);
@@ -398,6 +465,28 @@ int Engine::configure_kv() {
                     pump_->slow_budget = (int)std::min<int64_t>(
                         1 << 20, std::max<int64_t>(64, (512ll << 20) / std::max<int64_t>(1, slot_bytes)));
                     RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
+                    if (T.nvme_on()) {
+                        const int64_t cap_slots = T.nvme_arena().capacity();
+                        const int64_t cap_toks  = cap_slots * tc.block_tokens;
+                        const std::string qid_str =
+                            ranks_.size() > 1
+                                ? fmt("%d..%d", cfg_.prefix_cache_nvme_qid,
+                                      cfg_.prefix_cache_nvme_qid + (int)ranks_.size() - 1)
+                                : fmt("%d", cfg_.prefix_cache_nvme_qid);
+                        decide("kv nvme tier",
+                               fmt("%s (%lld entries, %lld tokens)",
+                                   humanb(T.nvme_arena().cap_bytes()).c_str(),
+                                   (long long)cap_slots, (long long)cap_toks),
+                               fmt("%s via MFlashKV %s (index=%d, qid=%s, depth=%u, "
+                                   "chunk=%u KiB, slot=%s, namespace=%s, 0 B host RAM)",
+                                   T.host_on() ? "3-tier VRAM -> Host -> NVMe"
+                                               : "direct VRAM <-> NVMe",
+                                   cfg_.prefix_cache_nvme_device.c_str(),
+                                   cfg_.prefix_cache_nvme_index, qid_str.c_str(),
+                                   ssd_depth, nvme_chunk_blocks * 4u,
+                                   humanb(tc.nvme_slot_bytes).c_str(),
+                                   humanb((int64_t)(ssd_blocks * MFlashKVLink::kBlockBytes)).c_str()));
+                    }
 
                     /* ---- disaggregated prefill (docs/DISAGG.md) ----
                      * A parcel is this transfer's slots and the snapshot store's, so its layout

@@ -840,7 +840,7 @@ int64_t PrefixCache::restore_room() const {
 int64_t PrefixCache::trim_for(const std::vector<int32_t>& tokens,
                               const std::vector<MMContentKey>& mm, int64_t n_entries) {
     /* Without a host tier a trim erases, and making room for a restore must lose nothing. */
-    if (!enabled_ || n_entries <= 0 || !tiers_ || !tiers_->host_on()) return 0;
+    if (!enabled_ || n_entries <= 0 || !tiers_ || !tiers_->offdevice_on()) return 0;
     const std::vector<BlockHash> hs = chain_all(tokens, mm, (int64_t)tokens.size() / block_size_);
     std::unordered_set<BlockHash, BlockHashHash> spare(hs.begin(), hs.end());
     for (const auto& h : held_) spare.insert(h.first);
@@ -1203,7 +1203,7 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
                                   const std::unordered_set<BlockHash, BlockHashHash>* spare,
                                   bool lossless) {
     /* Tiers attached but off count as no tiers: no copy will ever land, so do not wait for one. */
-    const bool keep = tiers_ && tiers_->host_on();
+    const bool keep = tiers_ && tiers_->offdevice_on();
     const uint64_t now = rad_mono_ns();
     int64_t done = 0;
     /* Pass 0: drop host-backed entries (or evict directly without a host tier).
@@ -1295,7 +1295,7 @@ int64_t PrefixCache::drop_clean(int64_t loan_goal) {
  * above a group's mark, and then when a sequence has freed blocks (`recheck`) or the marks have
  * moved since the last walk, a second or more ago. */
 int64_t PrefixCache::drop_stragglers(int64_t loan_goal, bool recheck) {
-    if (loan_goal <= 0 || !tiers_->host_on()) return 0;
+    if (loan_goal <= 0 || !tiers_->offdevice_on()) return 0;
     const size_t ng = entry_groups_.size();
     strag_mark_.assign(2 * ng, 0);
     bool any = false;
@@ -1377,7 +1377,7 @@ void PrefixCache::clear() {
 }
 
 int64_t PrefixCache::drop_vram() {
-    if (!tiers_ || !tiers_->host_on() || !demotable_) {
+    if (!tiers_ || !tiers_->offdevice_on() || !demotable_) {
         const int64_t n = size();
         clear();
         return n;

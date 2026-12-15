@@ -900,6 +900,27 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    recently used entries. 0 is off. Off while a KV group\n"
                 "                                    streams (--kv-resident)",
                 &Config::prefix_cache_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int_z("--prefix-cache-nvme-mib", "N",
+                "raw NVMe cold KV tier via MFlashKV, up to N MiB on a local\n"
+                "                                    NVMe target (/dev/mflashkv_target). Works directly from\n"
+                "                                    VRAM (with --prefix-cache-mib 0) or beneath host memory\n"
+                "                                    as a 3-tier hierarchy (VRAM -> Host -> NVMe). 0 is off",
+                &Config::prefix_cache_nvme_mib, 0, INT32_MAX, "0 (off)"),
+        opt_str("--prefix-cache-nvme-device", "PATH",
+                "MFlashKV local NVMe target character device for\n"
+                "                                    --prefix-cache-nvme-mib (default /dev/mflashkv_target)",
+                &Config::prefix_cache_nvme_device, "/dev/mflashkv_target"),
+        opt_int("--prefix-cache-nvme-index", "N",
+                "MFlashKV target SSD index for --prefix-cache-nvme-mib (default 0)",
+                &Config::prefix_cache_nvme_index, 0, 64),
+        opt_int("--prefix-cache-nvme-qid", "N",
+                "starting MFlashKV NVMe queue ID (rank r claims qid + r;\n"
+                "                                    default 1)",
+                &Config::prefix_cache_nvme_qid, 1, 64),
+        opt_int("--prefix-cache-nvme-chunk-kib", "N",
+                "MFlashKV PRP-list slab chunk size in KiB (4..512, multiple of 4;\n"
+                "                                    default 128)",
+                &Config::prefix_cache_nvme_chunk_kib, 4, 512),
         opt_int_s("--prefix-cache-ttl", "S",
                 "seconds a cached conversation no request uses is kept, in VRAM\n"
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"

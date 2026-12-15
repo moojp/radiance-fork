@@ -33,6 +33,11 @@ UPSTREAM
               ("tests : add support for qwen3 SSM archs (#24031)")
               MIT.
 
+  MFlashKV    https://github.com/inscora-oss/MFlashKV-PLE-RDNA
+              commit 4103f7e2eefe46a22202e26ce3cc7be1d815b7d1
+              ("docs: remove CUDA and unsupported backend references from README")
+              MIT.
+
 To refresh the lifts still under the rule: check out the new upstream commit, re-copy the files
 listed below to the same paths, re-apply patches/*.patch with `patch -p1` from vendor/llama/,
 and update the commit above. Paths under vendor/llama/ mirror the upstream tree exactly so a
@@ -259,6 +264,23 @@ vendor/shim/ryml_impl.cpp                    ours: defines RYML_SINGLE_HDR_DEFIN
 
     The YAML configuration reader (core/fleet/config.cpp) is the only user. The amalgamated header
     carries c4core and fast_float inside it, so nothing else is fetched. MIT.
+
+    LOCAL CHANGES: none.
+
+
+vendor/mflashkv/LICENSE                        <- MFlashKV-PLE-RDNA LICENSE
+vendor/mflashkv/include/mflashkv/target_uapi.h
+vendor/mflashkv/include/mflashkv/local_uapi.h
+vendor/mflashkv/include/mflashkv/nvme.hpp
+vendor/mflashkv/include/mflashkv/batch.hpp
+vendor/mflashkv/include/mflashkv/hip_link.hpp
+vendor/mflashkv/src/hip/lanes.hpp
+vendor/mflashkv/src/hip/local.hpp              <- MFlashKV-PLE-RDNA include/mflashkv/*, src/hip/*
+
+    Header-only UAPI and HIP device-side sliding-window PRP-list NVMe slab transport, used by
+    core/runtime/mflashkv_nvme.{h,cpp,hip} for raw-NVMe cold KV block offload (--prefix-cache-nvme-mib).
+    Only the local transport headers are lifted; RDMA/InfiniBand, Python, and standalone target
+    module build files are excluded.
 
     LOCAL CHANGES: none.
 
