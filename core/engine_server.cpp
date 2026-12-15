@@ -139,6 +139,12 @@ int Engine::run_server() {
                 s.experts.no_record    = (int64_t)ms.no_record;
                 s.experts.starved_slab = (int64_t)ms.starved_slab;
                 s.experts.starved_pool = (int64_t)ms.starved_pool;
+                s.experts.pool_claims        = (int64_t)ms.pool_claims;
+                s.experts.pool_returns       = (int64_t)ms.pool_returns;
+                s.experts.pool_starved_full  = (int64_t)ms.pool_starved_full;
+                s.experts.pool_squeezes      = (int64_t)ms.pool_squeezes;
+                s.experts.pool_gap_bytes     = (int64_t)ms.pool_gap_bytes;
+                s.experts.pool_claimed_bytes = (int64_t)ms.pool_claimed_bytes;
                 s.experts.quarantined  = (int64_t)ms.quarantined;
                 s.experts.stage_layers   = (int64_t)ms.stage_layers;
                 s.experts.staged_units   = (int64_t)ms.staged_units;

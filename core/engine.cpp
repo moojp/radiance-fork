@@ -21,6 +21,7 @@
 #include "gen_config.h"
 #include "kvstream/bringup.h"
 #include "kvstream/stage.h"
+#include "runtime/xprefetch.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/bridges.h"
@@ -1581,6 +1582,15 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
+            if (what != kIssueSampler && r.ctx.xp_on()) {
+                const uint64_t ep = r.mover.pool_ranges_epoch();
+                if (ep != r.xp_pool_epoch) {
+                    uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                    const int n = r.mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                    r.ctx.xp_update_pools(lo, hi, st, n);
+                    r.xp_pool_epoch = ep;
+                }
+            }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());

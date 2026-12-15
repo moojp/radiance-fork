@@ -3654,7 +3654,10 @@ int Engine::start() {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            if (n > 0) r->ctx.xp_open(lo, hi, st, n);
+            if (n > 0) {
+                r->ctx.xp_open(lo, hi, st, n);
+                r->xp_pool_epoch = r->mover.pool_ranges_epoch();
+            }
         }
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
@@ -3666,8 +3669,8 @@ int Engine::start() {
         else
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
+                const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }

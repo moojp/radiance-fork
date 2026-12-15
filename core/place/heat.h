@@ -269,6 +269,9 @@ public:
     int step(std::vector<Swap>* out);
     void abandon(const Swap& s);
 
+    /* True when `unit` is a non-busy, non-pinned VRAM resident whose layer is above
+     * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
+    bool can_demote_unit(int32_t unit) const;
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
      * `res_count_`). `pick` uses it on an exact heat tie, and so must anything else that chooses. */

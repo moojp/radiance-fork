@@ -131,7 +131,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     auto x = std::make_unique<XpState>();
     x->device = device_;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] <= lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];
@@ -181,6 +181,19 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
              humanb(ring).c_str());
     xp_ = std::move(x);
+}
+
+void Ctx::xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
+    if (!xp_) return;
+    XpPools p{};
+    for (int i = 0; i < n && p.n < kXpMaxPools; ++i) {
+        if (stride[i] == 0 || stride[i] > xp_->slot || hi[i] < lo[i]) continue;
+        p.lo[p.n] = lo[i];
+        p.hi[p.n] = hi[i];
+        p.stride[p.n] = stride[i];
+        ++p.n;
+    }
+    xp_->pools = p;
 }
 
 void Ctx::xp_close() {
