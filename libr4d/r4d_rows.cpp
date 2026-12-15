@@ -1843,6 +1843,16 @@ static const RadConstraint cGemmNt64[] = {
 static const RadConstraint cGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cGemmNtF32M16[] = {
+    C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32M64[] = {
+    C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32Tiled[] = {
+    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64),
+    C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
 /* The same GEMM over a bf16x12 weight (r4d_gemm_bf16x12_nt_m64.hip): the skinny bands, K in whole
  * 32-blocks. The M <= 16 row is the m64 row under its own name, so decode has a tuning entry of
  * its own. */
@@ -4843,6 +4853,24 @@ ROW_DEV("gemm_bf16_nt_tiled", "gemm_nt", "gemm",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R4D_PRIO_GEMM_BF16_TILED, cGemmNtTiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt),
 
+ROW_DEV("gemm_bf16_nt_f32_m16", "gemm_nt_f32", "gemm",
+    "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T with f32 output, 16x16x16 WMMA split-K reduced in LDS",
+    "M <= 16; K divisible by SK and K/SK by 256; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C, deterministic reduction",
+    R4D_PRIO_GEMM_M16, cGemmNtF32M16, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_bf16_m16, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
+ROW_DEV("gemm_bf16_nt_f32_m64", "gemm_nt_f32", "gemm",
+    "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T with f32 output, 16x16x16 WMMA split-K reduced in LDS",
+    "signed-int M, bounded row launches; K divisible by SK*16; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C, deterministic reduction",
+    R4D_PRIO_GEMM_SKINNY, cGemmNtF32M64, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_bf16_m64, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
+ROW_DEV("gemm_bf16_nt_f32_tiled", "gemm_nt_f32", "gemm",
+    "the same f32-output GEMM at prefill row counts: eight waves a block over an LDS-staged 64-deep K tile",
+    "64 < M <= INT_MAX; N >= 128; K%64; bounded row launches; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C. BYTE-IDENTICAL to gemm_bf16_nt_f32_m64",
+    R4D_PRIO_GEMM_BF16_TILED, cGemmNtF32Tiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
 ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "up to three gemm_nt over one or two activations at one M and K, one launch",
     "M >= 1; K%16; N0, N1, N2 runtime; bf16",
@@ -6293,6 +6321,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
+        "gemm_bf16_nt_f32_m16", "gemm_bf16_nt_f32_m64",
         /* ...and its biased form (gemm_nt_bias at decode heights) */
         "gemm_bf16_nt_bias_m64",
         /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
