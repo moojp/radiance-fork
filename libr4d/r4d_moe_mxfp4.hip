@@ -314,33 +314,36 @@ __global__ __launch_bounds__(256)
  * roundings and an add (the unit is built -ffp-contract=off). The tiles of a wave are separate
  * accumulators, so no element sees another order. `stage_out` writes the output through LDS in
  * 16-byte rows instead of a lane's 2-byte column stores. */
-template <int BM, int BN, int StageK, int CT, bool Resident>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool AG32 = false>
 struct MxP64 {
     static constexpr int Threads = 256, WR = BM / 16, WC = 8 / WR, TC = BN / (16 * WC),
                          KB = StageK / 128;
     static constexpr int KR = 256, AK = Resident ? KR : StageK, PA = AK + 8, PB = StageK + 8,
                          PO = 2 * BN + 16;
     static constexpr int TPA = Threads / BM, ACh = StageK / 16 / TPA, RCh = KR / 16 / TPA;
-    static constexpr int TPW = Threads / BN, WCh = StageK / 32 / TPW,
-                         SAK = Resident ? KR / 128 : KB;
+    static constexpr int TPW = Threads / BN, WCh = StageK / 32 / TPW;
+    static constexpr int SStep = AG32 ? 32 : 128, KS = KB * (AG32 ? 4 : 1);
+    static constexpr int SAK = Resident ? KR / SStep : KS;
+    static constexpr int SACh = (BM * SAK + Threads - 1) / Threads;
     static constexpr int BB = BN * PB > BM * PO ? BN * PB : BM * PO;
     static constexpr int Lds = BM * PA + 16 * KB * BN + 4 * SAK * BM + BB + 4 * BM;
     // The waves a SIMD the LDS admits (128 KiB a WGP, a block's eight waves over four SIMDs):
     // stating it keeps the compiler from trading the stage registers for waves it cannot get.
     static constexpr int Waves = 2 * (131072 / Lds > 8 ? 8 : 131072 / Lds);
 };
-template <int BM, int BN, int StageK, int CT, bool Resident>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool AG32 = false>
 __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float* as,
                                                    const void* w0, const void* s0, const void* w1,
                                                    const void* s1, const int* sorted,
                                                    const int* offset, uint16_t* y, MxMeta m) {
-    using G = MxP64<BM, BN, StageK, CT, Resident>;
+    using G = MxP64<BM, BN, StageK, CT, Resident, AG32>;
     constexpr int Threads = G::Threads, WC = G::WC, TC = G::TC, KB = G::KB, AK = G::AK, PA = G::PA,
                   PB = G::PB;
-    constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK;
+    constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK, SStep = G::SStep,
+                  KS = G::KS, SACh = G::SACh;
     static_assert(BM % 16 == 0 && 8 % G::WR == 0 && TC >= 1 && TC * 16 * WC == BN &&
                       (Resident || CT == 1) && G::ACh >= 1 && G::WCh >= 1 && BN * KB <= Threads &&
-                      BM * SAK <= Threads && G::Lds <= 65536,
+                      Threads % BM == 0 && G::Lds <= 65536,
                   "stage chunks must divide evenly over the block, in 64 KiB of LDS");
     __shared__ __align__(16) uint8_t aa[BM * PA], bb[G::BB];
     __shared__ __align__(16) float ss[4 * KB * BN], sa[SAK * BM];
@@ -382,7 +385,7 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
     const int arow = tid / TPA, a0 = tid % TPA, a_src = src[arow];
     const uint8_t* ap = a + (long)max(a_src, 0) * m.ar + a0 * 16;
     const int wcol = tid / TPW, w0c = tid % TPW, ecol = tid / KB, ekb = tid % KB, skb = tid / BM;
-    const int sa_src = tid < BM * SAK ? src[tid % BM] : -1;
+    const int sa_src = (SACh > 1 || tid < BM * SAK) ? src[tid % BM] : -1;
     const float* asp = as + (long)max(sa_src, 0) * m.asr;
     const int rowbase = wave_row * 16 + (lane >> 4) * 8, colw = wave_col * 16 * TC;
     const bool live = first + wave_row * 16 < end;
@@ -403,13 +406,17 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
             if (a_src >= 0 && d < kc) __builtin_memcpy(&v, ap + i * TPA * 16, 16);
             *reinterpret_cast<r4d_u32x4*>(aa + arow * PA + d) = v;
         }
-        if (tid < BM * SAK) sa[tid] = sa_src >= 0 && skb * 128 < kc ? asp[skb] : 0;
+#pragma unroll
+        for (int i = 0; i < SACh; ++i) {
+            const int j = tid + i * Threads, sg = skb + i * (Threads / BM);
+            if (j < BM * SAK) sa[j] = sa_src >= 0 && sg * SStep < kc ? asp[sg] : 0;
+        }
     }
     const int ksn = (kc + StageK - 1) / StageK,
               tiles = Resident ? min(CT, (m.N - colb + BN - 1) / BN) : 1, S = tiles * ksn;
     r4d_u32x4 ra[Resident ? 1 : G::ACh], rw[G::WCh];
     uint32_t re = 0x7f7f7f7fu;
-    float rsa = 0;
+    float rsa[Resident ? 1 : SACh];
     int cur = -1;
     auto load = [&](int s) {
         const int tile = s / ksn, k0 = (s - tile * ksn) * StageK;
@@ -424,7 +431,12 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
                 if (a_src >= 0 && k0 + (a0 + i * TPA) * 16 < kc)
                     __builtin_memcpy(&ra[i], ap + k0 + i * TPA * 16, 16);
             }
-            if (tid < BM * KB) rsa = sa_src >= 0 && k0 + skb * 128 < kc ? asp[k0 / 128 + skb] : 0;
+#pragma unroll
+            for (int i = 0; i < SACh; ++i) {
+                const int j = tid + i * Threads, sg = skb + i * (Threads / BM);
+                if (j < BM * KS)
+                    rsa[i] = sa_src >= 0 && k0 + sg * SStep < kc ? asp[k0 / SStep + sg] : 0;
+            }
         }
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
@@ -440,7 +452,11 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
 #pragma unroll
             for (int i = 0; i < G::ACh; ++i)
                 *reinterpret_cast<r4d_u32x4*>(aa + arow * PA + (a0 + i * TPA) * 16) = ra[i];
-            if (tid < BM * KB) sa[tid] = rsa;
+#pragma unroll
+            for (int i = 0; i < SACh; ++i) {
+                const int j = tid + i * Threads;
+                if (j < BM * KS) sa[j] = rsa[i];
+            }
         }
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
@@ -470,13 +486,21 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
 #pragma unroll
         for (int kb = 0; kb < KB; ++kb) {
             if (k0 + kb * 128 >= kc) break;
-            const float* sar = sa + (Resident ? k0 / 128 + kb : kb) * BM + rowbase;
             float activation[8];
+            if constexpr (!AG32) {
+                const float* sar = sa + (Resident ? k0 / 128 + kb : kb) * BM + rowbase;
 #pragma unroll
-            for (int row = 0; row < 8; ++row) activation[row] = sar[row];
+                for (int row = 0; row < 8; ++row) activation[row] = sar[row];
+            }
             const int ka = (Resident ? k0 : 0) + kb * 128;
 #pragma unroll
             for (int group = 0; group < 4; ++group) {
+                if constexpr (AG32) {
+                    const float* sar =
+                        sa + ((Resident ? k0 / 32 : 0) + kb * 4 + group) * BM + rowbase;
+#pragma unroll
+                    for (int row = 0; row < 8; ++row) activation[row] = sar[row];
+                }
                 const auto fa0 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32, lane);
                 const auto fa1 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32 + 16, lane);
 #pragma unroll
@@ -552,13 +576,14 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
         }
     }
 }
-template <int BM, int BN, int StageK, int CT, bool Resident, class CH = R4dUnchained>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool AG32 = false, class CH = R4dUnchained>
 __global__ __launch_bounds__(256)
-    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
+    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident, AG32>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     if (CH::on) r4d_chain_wait();
-    moe_mxfp4_p64_body<BM, BN, StageK, CT, Resident>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    moe_mxfp4_p64_body<BM, BN, StageK, CT, Resident, AG32>(a, as, w0, s0, w1, s1, sorted, offset, y,
+                                                           m);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1086,12 +1111,12 @@ int body(const RadArgs* a, RadStream stream) {
         const long jobs = (m.T + bm - 1) / bm + m.experts;
 #define MX_P64(BM, BN, SK, CT, R)                                                                  \
     (chain                                                                                         \
-         ? R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, r4dchain>),                   \
+         ? R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, false, r4dchain>),            \
                     dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,               \
                     (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,      \
                     w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
                     (uint16_t*)y->data, m)                                                         \
-         : R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, R4dUnchained>),               \
+         : R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, false, R4dUnchained>),        \
                     dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,               \
                     (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,      \
                     w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
@@ -1122,20 +1147,42 @@ int body(const RadArgs* a, RadStream stream) {
         return m.K <= 256 ? MX_SMALL(256, 4) : MX_SMALL(512, 1);
 #undef MX_SMALL
     }
-    /* ERNIE-5.5 per-32 MXFP8 fast paths (ag32=1, uniform expert geometry): ballot-compacted
-     * small_kernel for decode/verify (K divisible by 512) and pipelined 32x64 prefill_kernel for
-     * M>=52 tokens. */
+    /* ERNIE-5.5 per-32 MXFP8 fast paths (ag32=1, uniform expert geometry):
+     * - Prefill (m.T >= 512): wide P64 (BM=64, BN=128, StageK=128, TC=4, staged 16B stores),
+     *   bit-identical to moe_mxfp4_prefill_kernel and 1.25-1.35x faster (75-84 TFLOP/s).
+     * - Decode/verify (m.T <= 511): ballot-compacted small_kernel; StageK=256, CT=2 at K <= 512
+     *   halves LDS for 2x occupancy and overlaps 4 stages (490-563 GB/s cold), while K > 512 keeps
+     *   StageK=512 with CT=1 (T <= 32) / CT=2 (T > 32). */
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
-    if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
+    if (ag32_fast && m.T >= 512) {
+        const long jobs = (m.T + 63) / 64 + m.experts;
+        if (jobs <= 65535) {
+            m.stage_out = 1;
+            m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
+#define MX_P64_AG32(CH)                                                                            \
+    R4D_EMIT(stream, (moe_mxfp4_p64_kernel<64, 128, 128, 1, false, true, CH>),                     \
+             dim3(((long)m.N + 127) / 128, jobs), dim3(256), 0, (const uint8_t*)aq->data,          \
+             (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,               \
+             (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m)
+            return chain ? MX_P64_AG32(r4dchain) : MX_P64_AG32(R4dUnchained);
+#undef MX_P64_AG32
+        }
+    }
+    if (ag32_fast && m.T <= 511 && kk[0] % 256 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
-#define MX_SMALL_AG32(CT, CH)                                                                      \
-    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, CT, true, CH>),                                  \
+#define MX_SMALL_AG32(SK, CT, CH)                                                                  \
+    R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, true, CH>),                                   \
              dim3(((long)m.N + 64 * CT - 1) / (64 * CT), rows), dim3(128), 0,                      \
              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
              w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
-        if (m.T > 32) return chain ? MX_SMALL_AG32(2, r4dchain) : MX_SMALL_AG32(2, R4dUnchained);
-        return chain ? MX_SMALL_AG32(1, r4dchain) : MX_SMALL_AG32(1, R4dUnchained);
+        if (kk[0] <= 512)
+            return chain ? MX_SMALL_AG32(256, 2, r4dchain) : MX_SMALL_AG32(256, 2, R4dUnchained);
+        if (kk[0] % 512 == 0) {
+            if (m.T > 32)
+                return chain ? MX_SMALL_AG32(512, 2, r4dchain) : MX_SMALL_AG32(512, 2, R4dUnchained);
+            return chain ? MX_SMALL_AG32(512, 1, r4dchain) : MX_SMALL_AG32(512, 1, R4dUnchained);
+        }
 #undef MX_SMALL_AG32
     }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
