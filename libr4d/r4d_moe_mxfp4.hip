@@ -4,6 +4,7 @@
  * scales fold in F32 per 32 values, matching the reference grouping. */
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
@@ -37,9 +38,10 @@ __device__ __forceinline__ uint2 mx_codes8(uint32_t packed) {
 }
 /* The row-group form: a one-wave block per (16 columns, 16 sorted rows), the rows split at each
  * expert boundary. */
-__global__ void moe_mxfp4_fp8_kernel(const uint8_t* a, const float* as, const void* w0,
-                                     const void* s0, const void* w1, const void* s1,
-                                     const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+__device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float* as,
+                                                   const void* w0, const void* s0, const void* w1,
+                                                   const void* s1, const int* sorted,
+                                                   const int* offset, uint16_t* y, MxMeta m) {
     __shared__ __align__(16) uint8_t aa[16 * 136], bb[16 * 136];
     const int tid = threadIdx.x, lane = tid & 31, col0 = blockIdx.x * 16;
     const int first = blockIdx.y * 16, group_end = min((int)(blockIdx.y + 1) * 16, m.T);
@@ -119,6 +121,14 @@ __global__ void moe_mxfp4_fp8_kernel(const uint8_t* a, const float* as, const vo
         start = end;
     }
 }
+template <class CH>
+__global__ void moe_mxfp4_fp8_kernel(const uint8_t* a, const float* as, const void* w0,
+                                     const void* s0, const void* w1, const void* s1,
+                                     const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_fp8_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
 
 /* An expert's weight and exponent rows reached through entry() are generic pointers, so their loads
  * compile to flat loads, which every LDS wait (s_wait_dscnt) also waits for: a barrier then stalls
@@ -147,11 +157,11 @@ __device__ __forceinline__ uint32_t mx_ldg4(const uint8_t* p) {
  * order LDS only (lds_barrier), so the prefetch stays in flight across them and L0 keeps the
  * activation rows the next column block reads. */
 template <bool AG32 = false>
-__global__ __launch_bounds__(256)
-    R4D_WAVES(16) void moe_mxfp4_prefill_kernel(const uint8_t* a, const float* as, const void* w0,
-                                                const void* s0, const void* w1, const void* s1,
-                                                const int* sorted, const int* offset, uint16_t* y,
-                                                MxMeta m) {
+__device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const float* as,
+                                                       const void* w0, const void* s0,
+                                                       const void* w1, const void* s1,
+                                                       const int* sorted, const int* offset,
+                                                       uint16_t* y, MxMeta m) {
     constexpr int BN = 64, BM = 32, Threads = 256, P = 136;
     constexpr int SA_N = AG32 ? 4 * BM : BM;
     static_assert(BM * 128 / 16 == Threads && BN * 64 / 16 == Threads && BN + SA_N <= Threads,
@@ -277,6 +287,16 @@ __global__ __launch_bounds__(256)
         if (r < end && n < m.N) y[(long)r * m.yr + n] = rv[row] ? f32_to_bf16(total[row]) : 0;
     }
 }
+template <bool AG32 = false, class CH = R4dUnchained>
+__global__ __launch_bounds__(256)
+    R4D_WAVES(16) void moe_mxfp4_prefill_kernel(const uint8_t* a, const float* as, const void* w0,
+                                                const void* s0, const void* w1, const void* s1,
+                                                const int* sorted, const int* offset, uint16_t* y,
+                                                MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_prefill_body<AG32>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
 
 /* The wide prefill form (P64): jobs of BM rows of one expert, blocks of BN columns, eight waves
  * as BM/16 row waves times 8/(BM/16) column waves, so a wave holds BN/(16*column waves) tiles of
@@ -310,10 +330,10 @@ struct MxP64 {
     static constexpr int Waves = 2 * (131072 / Lds > 8 ? 8 : 131072 / Lds);
 };
 template <int BM, int BN, int StageK, int CT, bool Resident>
-__global__ __launch_bounds__(256)
-    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
-        const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
-        const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+__device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float* as,
+                                                   const void* w0, const void* s0, const void* w1,
+                                                   const void* s1, const int* sorted,
+                                                   const int* offset, uint16_t* y, MxMeta m) {
     using G = MxP64<BM, BN, StageK, CT, Resident>;
     constexpr int Threads = G::Threads, WC = G::WC, TC = G::TC, KB = G::KB, AK = G::AK, PA = G::PA,
                   PB = G::PB;
@@ -532,6 +552,15 @@ __global__ __launch_bounds__(256)
         }
     }
 }
+template <int BM, int BN, int StageK, int CT, bool Resident, class CH = R4dUnchained>
+__global__ __launch_bounds__(256)
+    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
+        const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+        const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_p64_body<BM, BN, StageK, CT, Resident>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
 
 /* The decode form, expert-major: a block per (column block, expert) takes every row of its expert
  * in 16-row tiles, so an expert slice is read from memory once however its rows fall in the
@@ -561,7 +590,7 @@ struct MxStage {
     float sa;
 };
 template <int StageK, int ColTiles, bool AG32 = false>
-__global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
+__device__ __forceinline__ void moe_mxfp4_expert_body(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     using St = MxStage<StageK>;
@@ -709,6 +738,14 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
         }
     }
 }
+template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_expert_body<StageK, ColTiles, AG32>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
 
 /* The small-M form at GLM's TP8 slices: expert-major with the same per-element sequence as the two
  * forms above, so their bytes. A verify pass of one stream routes 8 to 48 rows over as many
@@ -738,7 +775,7 @@ struct MxSmall {
     uint32_t ok, sa_ok;
 };
 template <int StageK, int ColTiles, bool AG32 = false>
-__global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
+__device__ __forceinline__ void moe_mxfp4_small_body(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     using St = MxSmall<StageK, AG32>;
@@ -946,6 +983,14 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
         }
     }
 }
+template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_small_body<StageK, ColTiles, AG32>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
 
 int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k, long* step,
           int* row) {
@@ -1018,6 +1063,7 @@ int body(const RadArgs* a, RadStream stream) {
     m.ar = aq->stride[0];
     m.asr = as->stride[0];
     m.yr = y->stride[0];
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = !m.ag32 && ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
                              ((parts == 2 && (nn[0] == 1024 || nn[0] == 512) && kk[0] == 4096) ||
@@ -1039,10 +1085,17 @@ int body(const RadArgs* a, RadStream stream) {
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
         const long jobs = (m.T + bm - 1) / bm + m.experts;
 #define MX_P64(BM, BN, SK, CT, R)                                                                  \
-    R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R>),                                    \
-             dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,                      \
-             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, \
-             s[1]->data, (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m)
+    (chain                                                                                         \
+         ? R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, r4dchain>),                   \
+                    dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,               \
+                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,      \
+                    w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+                    (uint16_t*)y->data, m)                                                         \
+         : R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R, R4dUnchained>),               \
+                    dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,               \
+                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,      \
+                    w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+                    (uint16_t*)y->data, m))
         if (resident) return wide ? MX_P64(64, 128, 128, 4, true) : MX_P64(32, 64, 128, 4, true);
         if (wide) return MX_P64(64, 128, 128, 1, false);
         return bm == 64 ? MX_P64(64, 64, 256, 1, false) : MX_P64(32, 64, 256, 1, false);
@@ -1056,11 +1109,16 @@ int body(const RadArgs* a, RadStream stream) {
     if (tp8 && m.T <= (m.K <= 256 ? 32 : 384)) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
 #define MX_SMALL(SK, CT)                                                                           \
-    R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT>),                                             \
-             dim3(((long)m.N + 64 * CT - 1) / (64 * CT), rows), dim3(128), 0,                      \
-             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
-             w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
-             (uint16_t*)y->data, m)
+    (chain ? R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, false, r4dchain>),                   \
+                      dim3(((long)m.N + 64 * CT - 1) / (64 * CT), rows), dim3(128), 0,             \
+                      (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,    \
+                      w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,     \
+                      (uint16_t*)y->data, m)                                                       \
+           : R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, false, R4dUnchained>),               \
+                      dim3(((long)m.N + 64 * CT - 1) / (64 * CT), rows), dim3(128), 0,             \
+                      (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,    \
+                      w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,     \
+                      (uint16_t*)y->data, m))
         return m.K <= 256 ? MX_SMALL(256, 4) : MX_SMALL(512, 1);
 #undef MX_SMALL
     }
@@ -1070,11 +1128,13 @@ int body(const RadArgs* a, RadStream stream) {
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
     if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
-        return R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true>),
-                        dim3(((long)m.N + 63) / 64, rows), dim3(128), 0,
-                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,
-                        w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,
-                        (uint16_t*)y->data, m);
+#define MX_SMALL_AG32(CH)                                                                          \
+    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true, CH>), dim3(((long)m.N + 63) / 64, rows),\
+             dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,           \
+             s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
+             (uint16_t*)y->data, m)
+        return chain ? MX_SMALL_AG32(r4dchain) : MX_SMALL_AG32(R4dUnchained);
+#undef MX_SMALL_AG32
     }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
      * rows: down), measured at GLM's TP8 slices: gate_up up to 768 rows, where the prefill form
@@ -1082,16 +1142,18 @@ int body(const RadArgs* a, RadStream stream) {
      * 2.2 times less often and wins by a quarter). Other shapes keep the decode band. A K of 256
      * takes 128 stages over four column tiles, a longer K the 256 stage over one. */
     if (m.T <= (tp8 ? (m.sorted_a ? 6143 : 768) : 511)) {
-#define MX_EXPERTS(KERNEL, C)                                                                      \
-    R4D_EMIT(stream, KERNEL, dim3(((long)m.N + 64 * C - 1) / (64 * C), m.experts + 1), dim3(128),  \
-             0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,          \
+#define MX_EXPERTS(SK, CT, AG, CH)                                                                 \
+    R4D_EMIT(stream, (moe_mxfp4_expert_kernel<SK, CT, AG, CH>),                                    \
+             dim3(((long)m.N + 64 * CT - 1) / (64 * CT), m.experts + 1), dim3(128), 0,             \
+             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
              w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
-        if (m.K <= 256)
-            return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, true>), 4)
-                          : MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, false>), 4);
-        return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, true>), 1)
-                      : MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, false>), 1);
+        if (m.K <= 256) {
+            if (m.ag32) return chain ? MX_EXPERTS(128, 4, true, r4dchain) : MX_EXPERTS(128, 4, true, R4dUnchained);
+            return chain ? MX_EXPERTS(128, 4, false, r4dchain) : MX_EXPERTS(128, 4, false, R4dUnchained);
+        }
+        if (m.ag32) return chain ? MX_EXPERTS(256, 1, true, r4dchain) : MX_EXPERTS(256, 1, true, R4dUnchained);
+        return chain ? MX_EXPERTS(256, 1, false, r4dchain) : MX_EXPERTS(256, 1, false, R4dUnchained);
 #undef MX_EXPERTS
     }
     /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's
@@ -1099,23 +1161,24 @@ int body(const RadArgs* a, RadStream stream) {
     const bool pipe = (glm_prefill || ag32_fast) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (pipe && jobs <= 65535) {
-        if (ag32_fast)
-            return R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<true>),
-                            dim3(((long)m.N + 63) / 64, jobs), dim3(256), 0,
-                            (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
-                            s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                            (const int*)off->data, (uint16_t*)y->data, m);
-        return R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<false>),
-                        dim3(((long)m.N + 63) / 64, jobs), dim3(256), 0, (const uint8_t*)aq->data,
-                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
-                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+#define MX_PRE(AG, CH)                                                                             \
+    R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<AG, CH>), dim3(((long)m.N + 63) / 64, jobs),        \
+             dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,           \
+             s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
+             (uint16_t*)y->data, m)
+        if (ag32_fast) return chain ? MX_PRE(true, r4dchain) : MX_PRE(true, R4dUnchained);
+        return chain ? MX_PRE(false, r4dchain) : MX_PRE(false, R4dUnchained);
+#undef MX_PRE
     }
     const int fallback_jobs = (m.T + 15) / 16;
     if (fallback_jobs > 65535) return RAD_E_SHAPE;
-    return R4D_EMIT(stream, moe_mxfp4_fp8_kernel, dim3(((long)m.N + 15) / 16, fallback_jobs),
-                    dim3(32), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
-                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                    (const int*)off->data, (uint16_t*)y->data, m);
+#define MX_FB(CH)                                                                                  \
+    R4D_EMIT(stream, (moe_mxfp4_fp8_kernel<CH>), dim3(((long)m.N + 15) / 16, fallback_jobs),       \
+             dim3(32), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,            \
+             s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,  \
+             (uint16_t*)y->data, m)
+    return chain ? MX_FB(r4dchain) : MX_FB(R4dUnchained);
+#undef MX_FB
 }
 }
 extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return body(a, stream); }
