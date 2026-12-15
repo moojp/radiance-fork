@@ -935,8 +935,8 @@ SHAPE_FN(conv2d_unfold) {
 
 SHAPE_FN(conv1d_dw) {
     const uint32_t D = act_dt(p, n_p);
-    const int64_t M = G("M"), C = G("n"), K = G("k"), cdiv = GD("cu_div", 1);
-    if (M <= 0 || cdiv <= 0 || M % cdiv) return RAD_E_UNSUPPORTED;
+    const int64_t M = G("M"), C = G("n"), K = G("k"), cdiv = GD("cu_div", 1), dil = GD("dil", 1);
+    if (M <= 0 || cdiv <= 0 || dil <= 0 || M % cdiv) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { M / cdiv, C }).t(D, { C, 1, K }).cu(1).t(D, { M / cdiv, C });
     return o.skip().finish("conv1d_dw", operand, out);
@@ -4448,4 +4448,19 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
+}
+
+SHAPE_FN(fsq_tanh_round) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { M, n }).finish("fsq_tanh_round", operand, out);
+}
+
+SHAPE_FN(cfg_zero_euler) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p), F = (uint32_t)RAD_F32;
+    return Opd().t(D, { M, n }).t(D, { 2 * M, n }).t(F, { M }).t(F, { 1 }).t(D, { M, n })
+        .finish("cfg_zero_euler", operand, out);
 }

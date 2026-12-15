@@ -2805,6 +2805,8 @@ TEST(op_vocabulary) {
         "swiglu_oss", "moe_bias_add",
         /* Hy4-Flash ops. */
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
+        /* VoxCPM2 audio / flow-matching ops. */
+        "fsq_tanh_round", "cfg_zero_euler",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -14668,6 +14670,8 @@ std::vector<Geo> geometries() {
         G("grid_pos3", "M", 40, a.i("M", R).i("T", 2).i("H", 3).i("W", 4).i("period", 27)
                                 .d("scale", 1.0)),
         G("snake_aa", "M", 8, a.i("M", R).i("n", 8).i("ratio", 2).i("k", 12).s("dtype", "f32")),
+        G("fsq_tanh_round", "M", 4, a.i("M", R).i("n", 8).d("scale", 9.0).s("dtype", "f32")),
+        G("cfg_zero_euler", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         /* A 3 x 3 x 3 grid in boxes of 2 and two dense segments of its 27 rows; attn_vsa at
          * k = 1, the one selection its description draws. */
         G("vsa_select", "M", 81, a.i("M", R).i("head_dim", 8).i("tile_t", 2).i("tile_h", 2)

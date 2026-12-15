@@ -77,7 +77,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt `stride_w`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
 | `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
 | `pixtral_merge` | `M`(range) `n` `merge` `dtype` | `x`, `coord` → `y` |
-| `conv1d_dw` | `M`(range) `n` `k` `cu_div`/opt `dtype` | `x`, `w`w, `cu_seqlens` → `y`; `b`w? |
+| `conv1d_dw` | `M`(range) `n` `k` `cu_div`/opt `dil`/opt `dtype` | `x`, `w`w, `cu_seqlens` → `y`; `b`w? |
 | `rel_sinusoid` | `M`(range) `n` `max_timescale`:f64/opt `dtype` | → `y` |
 | `gelu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gelu·up, tanh approx) |
 | `seg_sinusoid` | `M`(range) `n` `period` `max_timescale`:f64/opt `cu_div`/opt `dtype` | `cu_seqlens` → `y` |
@@ -275,6 +275,8 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `chan_split` | `M`(range) `n` `parts` `dtype` | `x` → `y` |
 | `interleave2` | `M`(range) `dtype` | `a`, `b` → `y` |
 | `iota` | `M`(range) `start` `step` `period`/opt | → `y` |
+| `fsq_tanh_round` | `M`(range) `n` `scale`:f64 `dtype` | `x` → `y` |
+| `cfg_zero_euler` | `M`(range) `n` `dtype` | `x`, `vel`, `cfg`, `dt`w → `y` |
 | `cu_repeat` | `M`(range) `mult` | `len` → `y` |
 | `int_affine` | `M`(range) `src` `mul` `add` | `x` → `y` |
 | `sub_i32` | `M`(range) | `x`, `s` → `y` |

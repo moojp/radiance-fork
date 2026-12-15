@@ -102,6 +102,7 @@ std::vector<Case> build_cases() {
         add("conv1d_dw", { HI("M", 26), HI("n", 645), HI("k", 5), HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 24), HI("n", 64), HI("k", 5), HI("cu_div", 4),
                            HS("dtype", dt) });
+        add("conv1d_dw", { HI("M", 26), HI("n", 64), HI("k", 7), HI("dil", 3), HS("dtype", dt) });
         add("rel_sinusoid", { HI("M", 13), HI("n", 1024), HF("max_timescale", 10000.0),
                               HS("dtype", dt) });
         add("pool_rows",   { HI("M", 27), HI("n", 645), HI("k", 9), HF("mult", 27.712812921102035),
@@ -1415,6 +1416,8 @@ std::vector<Case> build_cases() {
         add("chan_split", { HI("M", 9), HI("n", 645), HI("parts", 2), HS("dtype", dt) });
         add("chan_split", { HI("M", 5), HI("n", 64), HI("parts", 3), HS("dtype", dt) });
         add("interleave2", { HI("M", 645), HS("dtype", dt) });
+        add("fsq_tanh_round", { HI("M", 6), HI("n", 512), HF("scale", 9.0), HS("dtype", dt) });
+        add("cfg_zero_euler", { HI("M", 4), HI("n", 256), HS("dtype", dt) });
     }
     for (int rep : { 1, 2 })
         for (int ck : { 0, 40 })

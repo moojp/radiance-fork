@@ -434,7 +434,8 @@ AVX_KERNEL(conv1d_dw) {
     const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[3];
     const RadTensor* B = rad_arg_in(a, 4);
     const int64_t C = p_int(a, "n", 0), K = p_int(a, "k", 0), cdiv = p_int(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || numel(Wt) < C * K || (B && numel(B) < C))
+    const int64_t dil = p_int(a, "dil", 1);
+    if (C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || numel(Wt) < C * K || (B && numel(B) < C))
         return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
@@ -461,7 +462,7 @@ AVX_KERNEL(conv1d_dw) {
             float* sx = scratch_f32_b((size_t)C);
             for (int64_t c = 0; c < C; ++c) acc[c] = 0.0f;
             for (int64_t j = 0; j < K; ++j) {
-                const int64_t tt = t - (K - 1) + j;
+                const int64_t tt = t - (K - 1 - j) * dil;
                 if (tt < t0) continue;
                 const float* xr = in_row(X, rowoff(X, tt, C), C, sx);
                 const float* wr = wt + j * C;

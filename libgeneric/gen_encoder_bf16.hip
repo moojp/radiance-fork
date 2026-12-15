@@ -602,9 +602,10 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
 }
 
 // ref_conv1d_dw. One thread per (row, channel).
+template <bool F32>
 __global__ __launch_bounds__(kThreads) void conv1d_dw_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const int* __restrict__ cu,
-    uint16_t* __restrict__ y, int C, int K, int cdiv, int S, uint32_t x_ld, uint32_t y_ld,
+    const void* __restrict__ xp, const void* __restrict__ wp, const int* __restrict__ cu,
+    void* __restrict__ yp, int C, int K, int cdiv, int dil, int S, uint32_t x_ld, uint32_t y_ld,
     int rows, const void* __restrict__ b, int b_f32) {
     const int c = (int)(blockIdx.x * kThreads + threadIdx.x);
     if (c >= C) return;
@@ -613,12 +614,19 @@ __global__ __launch_bounds__(kThreads) void conv1d_dw_kernel(
         if (t0 < 0) continue;
         float acc = 0.0f;
         for (int j = 0; j < K; ++j) {
-            const int tt = t - (K - 1) + j;
+            const int tt = t - (K - 1 - j) * dil;
             if (tt < t0) continue;
-            acc += bf2f(x[(size_t)tt * x_ld + c]) * bf2f(w[(size_t)c * K + j]);
+            if constexpr (F32) {
+                acc += ((const float*)xp)[(size_t)tt * x_ld + c] *
+                       ((const float*)wp)[(size_t)c * K + j];
+            } else {
+                acc += bf2f(((const uint16_t*)xp)[(size_t)tt * x_ld + c]) *
+                       bf2f(((const uint16_t*)wp)[(size_t)c * K + j]);
+            }
         }
         if (b) acc += b_f32 ? ((const float*)b)[c] : bf2f(((const uint16_t*)b)[c]);
-        y[(size_t)t * y_ld + c] = f32_to_bf16(acc);
+        if constexpr (F32) ((float*)yp)[(size_t)t * y_ld + c] = acc;
+        else ((uint16_t*)yp)[(size_t)t * y_ld + c] = f32_to_bf16(acc);
     }
 }
 
@@ -978,12 +986,25 @@ extern "C" int gen_conv2d_unfold_bf16(long x, long cu, long valid, long y, int r
 
 extern "C" int gen_conv1d_dw_bf16(long x, long w, long cu, long y, int rows, int C, int K,
                                   int cdiv, int S, int x_ld, int y_ld, long stream, long b = 0,
-                                  int b_f32 = 0) {
+                                  int b_f32 = 0, int dil = 1) {
     if (!x || !w || !cu || !y) return -1;
-    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || S <= 0) return -2;
-    hipLaunchKernelGGL(conv1d_dw_kernel, row_grid(C, rows), dim3(kThreads), 0, (hipStream_t)stream,
-                       (const uint16_t*)x, (const uint16_t*)w, (const int*)cu, (uint16_t*)y, C, K,
-                       cdiv, S, (uint32_t)x_ld, (uint32_t)y_ld, rows, (const void*)b, b_f32);
+    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || S <= 0) return -2;
+    hipLaunchKernelGGL((conv1d_dw_kernel<false>), row_grid(C, rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const void*)x, (const void*)w, (const int*)cu,
+                       (void*)y, C, K, cdiv, dil, S, (uint32_t)x_ld, (uint32_t)y_ld, rows,
+                       (const void*)b, b_f32);
+    return hip_rc();
+}
+
+extern "C" int gen_conv1d_dw_f32(long x, long w, long cu, long y, int rows, int C, int K,
+                                 int cdiv, int S, int x_ld, int y_ld, long stream, long b = 0,
+                                 int b_f32 = 1, int dil = 1) {
+    if (!x || !w || !cu || !y) return -1;
+    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || S <= 0) return -2;
+    hipLaunchKernelGGL((conv1d_dw_kernel<true>), row_grid(C, rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const void*)x, (const void*)w, (const int*)cu,
+                       (void*)y, C, K, cdiv, dil, S, (uint32_t)x_ld, (uint32_t)y_ld, rows,
+                       (const void*)b, b_f32);
     return hip_rc();
 }
 
@@ -1483,26 +1504,39 @@ extern "C" int gen_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     const RadTensor* X = gen_opt(a, 0), *Wt = gen_opt(a, 1), *cu = gen_opt(a, 2);
     const RadTensor* Y = gen_opt(a, 3), *B  = gen_opt(a, 4);
     if (!X || !Wt || !cu || !Y) return GEN_NO(RAD_E_INVAL);
-    GEN_NEED(dt_bf16(X));
-    GEN_NEED(dt_bf16(Wt));
-    GEN_NEED(dt_bf16(Y));
+    const bool f32 = X->dtype == RAD_F32;
+    if (f32) {
+        if (Wt->dtype != RAD_F32 || Y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    } else {
+        GEN_NEED(dt_bf16(X));
+        GEN_NEED(dt_bf16(Wt));
+        GEN_NEED(dt_bf16(Y));
+    }
     if (B && B->dtype != RAD_BF16 && B->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     GEN_NEED(check_cu(cu));
     if (!gen_contig(Wt) || (B && !gen_contig(B))) return GEN_NO(RAD_E_STRIDE);
     const long long C = gen_geti_or(a, "n", 0), K = gen_geti_or(a, "k", 0);
-    const long long cdiv = gen_geti_or(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || gen_numel(Wt) < C * K || (B && gen_numel(B) < C))
+    const long long cdiv = gen_geti_or(a, "cu_div", 1), dil = gen_geti_or(a, "dil", 1);
+    if (C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || gen_numel(Wt) < C * K ||
+        (B && gen_numel(B) < C))
         return GEN_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
     const long long x_ld = gen_rows_pitch(X, C, &Mx);
     const long long y_ld = gen_rows_pitch(Y, C, &My);
     if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (My <= 0 || Mx < My) return GEN_NO(RAD_E_SHAPE);
+    if (f32) {
+        return enc_status(gen_conv1d_dw_f32(gen_addr(X), gen_addr(Wt), gen_addr(cu), gen_addr(Y),
+                                            (int)My, (int)C, (int)K, (int)cdiv,
+                                            (int)(gen_numel(cu) - 1), (int)x_ld, (int)y_ld,
+                                            (long)(uintptr_t)s, B ? gen_addr(B) : 0,
+                                            B && B->dtype == RAD_F32 ? 1 : 0, (int)dil));
+    }
     return enc_status(gen_conv1d_dw_bf16(gen_addr(X), gen_addr(Wt), gen_addr(cu), gen_addr(Y),
                                          (int)My, (int)C, (int)K, (int)cdiv,
                                          (int)(gen_numel(cu) - 1), (int)x_ld, (int)y_ld,
                                          (long)(uintptr_t)s, B ? gen_addr(B) : 0,
-                                         B && B->dtype == RAD_F32 ? 1 : 0));
+                                         B && B->dtype == RAD_F32 ? 1 : 0, (int)dil));
 }
 
 extern "C" int gen_rad_rel_sinusoid(const RadArgs* a, RadStream s) {

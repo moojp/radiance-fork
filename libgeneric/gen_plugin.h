@@ -485,6 +485,8 @@ int gen_rad_unrelayout_iqr_logits(const RadParam*, int, int, const RadEncoding*,
 
 int gen_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
+int gen_rad_fsq_tanh_round(const RadArgs* a, RadStream s);
+int gen_rad_cfg_zero_euler(const RadArgs* a, RadStream s);
 
 #ifdef __cplusplus
 }

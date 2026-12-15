@@ -1051,6 +1051,10 @@ SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_
     SIMPLE("ref_swiglu_clamped_had_quant_i8g", "swiglu_clamped_had_quant_i8g", "quant",
        "swiglu_clamped, then the rotated int8 quantiser, the pair itself",
        "bf16 in, i8 out, f32 scale, bf16 out_bf16", ref_swiglu_clamped_had_quant_i8g),
+    SIMPLE("ref_fsq_tanh_round", "fsq_tanh_round", "elem",
+       "finite scalar quantisation round(tanh(x) * scale) / scale", DT_FLOAT, ref_fsq_tanh_round),
+    SIMPLE("ref_cfg_zero_euler", "cfg_zero_euler", "elem",
+       "CFG-Zero* flow-matching Euler step per lane", DT_FLOAT, ref_cfg_zero_euler),
 };
 
 /* ================================================================== plugin exports */

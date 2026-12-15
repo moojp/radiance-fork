@@ -494,6 +494,8 @@ REF_OP_DECL(ref_mla_kv_split);
 REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
+REF_OP_DECL(ref_fsq_tanh_round);
+REF_OP_DECL(ref_cfg_zero_euler);
 
 #undef REF_OP_DECL
 
