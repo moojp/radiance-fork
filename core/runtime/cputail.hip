@@ -416,7 +416,6 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
              * only exists when the GPU tail is on. */
             const uint64_t t0 = wall_clock64();
             uint64_t t1 = t0;
-            int which = 0;
             /* THE SAME GUARD FOR THE CPU ARM'S WORD, and for the same reason: `done` advances only
              * when a CPU worker claims the box, and an UNARMED CPU arm (`RADIANCE_CPU_TAIL` unset)
              * now starts no workers at all -- they were seven host threads burning two cores to
@@ -441,7 +440,6 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
              * then pays a wait for work that does not exist -- a per-layer constant that has
              * nothing to do with the tail's own cost. */
             if (ok && gdone && ctl->n_glist > 0) {
-                which = 1;
                 /* THE POLL IS COUNTED, AND THE ONLY CLOCK HERE IS SUBTRACTED AGAINST THE POST'S
                  * STAMP. Clocking the loop with two reads of its own was wrong twice over: the read
                  * before it and the read after it are one value to the compiler (a pure intrinsic),

@@ -319,8 +319,11 @@ inline int64_t gt_slot_of(const GtParts& st_a, const GtParts& st_b, const GtPart
      * the form the declarations state, which is what `*_st` counts. */
     const bool nat = src != GtSrc::GT_SRC_CONVERT;
     auto part = [&](int k, const GtParts& st, const GtParts& dec) -> int64_t {
-        if (!nat) { if (k == 0) return dec.gu; if (k == 1) return dec.gus; if (k == 2) return dec.dn; return dec.dns; }
-        if (k == 0) return st.gu_st; if (k == 1) return st.gus_st; if (k == 2) return st.dn_st; return st.dns_st;
+        const GtParts& p = nat ? st : dec;
+        if (k == 0) return nat ? p.gu_st : p.gu;
+        if (k == 1) return nat ? p.gus_st : p.gus;
+        if (k == 2) return nat ? p.dn_st : p.dn;
+        return nat ? p.dns_st : p.dns;
     };
     const int64_t align = 256;
     int64_t at = 0, r[4];
@@ -571,10 +574,6 @@ struct GtState {
  * the user decided. */
 struct GtReserveCfg {
     int     dev = -1;               /* the tail's HIP index for this rank, or -1 */
-    /* The ladder rung this card is (gputail.h, "the reserve"): 1 for the first tail of the rank, 2
-     * for the second. The claims it hands back carry it, so the plan and the mailbox agree about
-     * which device holds what -- and the device map the post reads is written with it. */
-    int     rung = 1;
     int64_t budget_mib = 0;         /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
     int64_t reserve_mib = 1024;     /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t max_experts = 0;        /* gpu-tail-max-experts: 0 = as many as fit */
@@ -598,7 +597,7 @@ struct GtReserveCfg {
  *
  * THE PLAN ASKS THIS BEFORE IT PLACES A UNIT, and reports the answer (VramFacts::expert_tail,
  * core/mem/vram_budget.cpp) so the budget line can say why the expert share stops short. It does
- * NOT come off the rank card's ceiling: the rungs are a stack, ordered by read rate, and the card
+ * NOT come off the rank card's ceiling: the homes are a stack, ordered by read rate, and the card
  * keeps every byte it can hold -- gt_reserve skips what already landed in VRAM. gt_open reads this
  * again and refuses a slab the plan made but the card no longer backs. */
 struct GtCapacity {
@@ -639,10 +638,6 @@ struct GtOpen {
     /* The tail's HIP index for THIS rank, already resolved from `gpu-tail:`'s comma list by the
      * engine (gt_device_of, engine_bringup.cpp). -1: this rank does not arm a tail. */
     int             device = -1;
-    /* This card's rung of the ladder, from the reserve that sized the pool net of it. It is what the
-     * slot map published to the rank card is tagged with (tail_limits.h, tail_map_encode), so the
-     * post can say which device holds an expert, not merely that some device does. */
-    int             rung = 1;
     int64_t         budget_mib = 0;     /* gpu-tail-budget-mib: the slab's ceiling; 0 = what fits */
     int64_t         reserve_mib = 1024; /* gpu-tail-reserve-mib: left on the card for everything else */
     int64_t         max_experts = 0;    /* gpu-tail-max-experts: 0 fills the slab */

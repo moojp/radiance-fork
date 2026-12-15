@@ -120,6 +120,19 @@ bool check_trellis(const GtCodec* row, const RadEncoding* enc, int64_t rows, int
                                               "L to count a seam in");
         return false;
     }
+    /* A REFINED TRELLIS IS NOT THIS ROW'S FORM. libquant stores `tcq_rb` -- the refinement ratio --
+     * in this plane's block[1] (libquant/lq_grid.cpp), and its own decode applies it as
+     * `B * rint(lut * ratio)`. A decode that read block[0] and ignored block[1] would write
+     * plausible codes that are not the weight's: exactly the failure property 4 exists to prevent.
+     * Every container in service has it at 0, so this names a form rather than refusing a model. */
+    const int64_t rb = enc->plane[t.it].block[1];
+    if (rb != 0) {
+        if (why)
+            *why = form_msg(enc->scheme, "its trellis carries a refinement ratio of %lld (block[1] "
+                                         "of the table plane) that this decode does not apply",
+                            (long long)rb);
+        return false;
+    }
     if (t.run <= 0 || t.run < t.seam) {
         if (why)
             *why = form_msg(enc->scheme, "a run of %lld rows cannot hold its own seam of %lld codes",
@@ -303,9 +316,11 @@ int decode_codebook(const GtCodec* row, const GtConvIn* in, const GtConvOut* out
                 const float gs = rad_load_f32(sr, sdt, b * per + g) * s2;
                 const int64_t j0 = b * kGtGroup + g * G;
                 float* o = buf + g * G;
-                if (bits == 4 && (G & 1) == 0) {
+                if (bits == 4 && (G & 1) == 0 && c.nlev == 16) {
                     /* The width every codebook in service is packed at: two codes a byte, one load
-                     * for both. Same codes, same arithmetic, one load instead of two. */
+                     * for both. Same codes, same arithmetic, one load instead of two. `nlev` must be
+                     * the full nibble for this: a 12-level table indexed by a nibble reads four
+                     * entries past its plane, so a smaller one takes the checked path below. */
                     for (int64_t jj = 0; jj < G; jj += 2) {
                         const uint8_t byte = cr[(j0 + jj) >> 1];
                         const float w0 = tab[byte & 15u] * gs;
@@ -318,7 +333,13 @@ int decode_codebook(const GtCodec* row, const GtConvIn* in, const GtConvOut* out
                     }
                 } else {
                     for (int64_t jj = 0; jj < G; ++jj) {
-                        const float w = tab[rad_load_bits(cr, bits, j0 + jj)] * gs;
+                        /* THE CODE IS A CONTAINER'S, not this decode's: `check_codebook` bounds the
+                         * table by the code width, but nothing bounds a code by the table. A code
+                         * past `nlev` reads past the plane -- the refusal core/format/encoding.cpp
+                         * makes for the same read in its own decoder. */
+                        const uint32_t code = rad_load_bits(cr, bits, j0 + jj);
+                        if ((int64_t)code >= c.nlev) return RAD_E_FORMAT;
+                        const float w = tab[code] * gs;
                         o[jj] = w;
                         const float aw = std::fabs(w);
                         if (aw > amax) amax = aw;

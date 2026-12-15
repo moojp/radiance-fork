@@ -655,12 +655,12 @@ public:
      * (MoveUnit::rung, gputail.cpp gt_reserve), so this rank has exactly one home for it -- that
      * device's slot -- and the container as its cold backup. Every site that could give it a second
      * home (a pool slot, a hot-cache slab slot, a published address) asks this, and only this: the
-     * mover must not read WeightInfo::tail_rung (the load phase's copy of the mark), and it must not
+     * mover must not read WeightInfo::tail (the load phase's copy of the mark), and it must not
      * use MoveUnit::movable as a substitute -- the heat engine's admit_hot never consults movability,
      * so `movable` stops proposals, not admissions. */
     bool netted(int32_t unit) const {
         return plan_ && unit >= 0 && (size_t)unit < plan_->units.size() &&
-               plan_->units[(size_t)unit].rung >= 0;
+               plan_->units[(size_t)unit].tail;
     }
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier

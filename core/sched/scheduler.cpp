@@ -2877,11 +2877,11 @@ const RadBatch* Scheduler::step(int* status) {
      * count that can never be posted. A geometry whose own minimum is past the tile keeps that
      * minimum (the engine is never handed a chunk that ends off a boundary); the tail then serves
      * decode only, which is the one case where a wider prefill is still the right call. */
-    if (!cfg_.gpu_tail.empty()) {
-        int64_t tile = std::max<int64_t>((int64_t)RAD_CPU_TAIL_MAX_ROWS, geo_.min_max_tok);
+    if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+        int64_t tile = std::max<int64_t>((int64_t)RAD_TAIL_TILE_ROWS, geo_.min_max_tok);
         const int64_t k = geo_.top_k;
         if (k > 0)
-            tile = std::min<int64_t>(tile, std::max<int64_t>(1, (int64_t)RAD_CPU_TAIL_MAX_SLOTS / k));
+            tile = std::min<int64_t>(tile, std::max<int64_t>(1, (int64_t)RAD_TAIL_TILE_SLOTS / k));
         budget = std::min(budget, tile);
     }
 

@@ -8,9 +8,9 @@
  * are something else -- a computed trellis, a codebook -- is dropped today, layer by layer. Some of
  * those forms can be *decoded* into the form the tail serves: the codes are already int8, or can be
  * put on int8's grid once with a bounded error, and the scales have the destination's own shape.
- * scripts/gt-convert/ measured that for the two forms this container holds, and it is the proof
- * harness. This unit is the production half of that study: the
- * decode, its preconditions, and its error bound, as a table the tail drives.
+ * The numbers in the table below were measured on one rig and one container (docs/GPU-TAIL.md,
+ * "What it serves, and what it needs"); this unit is what the tail drives at load -- the decode, its
+ * preconditions, and its error bound, as data.
  *
  * It is deliberately standalone. It includes no engine header, no gputail.h, and it logs nothing:
  * it answers with a name and a number, and the caller prints. That is what lets the proof harness
@@ -64,12 +64,14 @@
  *     and what the decode expected instead. The tail logs the string it is given; it does not
  *     compose its own sentence, so the two can never disagree.
  *
- * (5) Self-check stays runnable. `scripts/gt-convert/` is the study that produced these numbers. It
- *     still runs, and it now also drives *this* unit over N experts of each form: it asserts that
- *     the module's int8 image is bit-identical to the study's own reconstruction, and that the
- *     product's relative L2 stays inside `GtCodec::bound` -- the table's number, not a copy of it
- *     in the test. A module whose only evidence is the study that produced it is not verified; if
- *     the error moves, the harness fails and says by how much.
+ * (5) Verifiable without a container. `tests/gtconvert_test.cpp` drives both decodes over synthetic
+ *     encodings and compares the int8 image bit for bit against a SECOND implementation of each
+ *     form, written in the test from the format's own description (the trellis's state machine, the
+ *     codebook's re-quantisation) rather than from this file. It also asserts the refusals above,
+ *     including the two a well-formed container cannot produce. A module whose only evidence is a
+ *     one-rig study is not verified; this is the check that runs with no model, no card and no
+ *     study -- and the bound the table carries is what a real container's self-check compares
+ *     against when one is available.
  *
  * ---- the contract the caller must honour (the one thing that can go wrong silently) ------------
  *

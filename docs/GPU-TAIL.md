@@ -45,21 +45,27 @@ What this does not prove: the rates above are the ladder's stated ceilings, not 
 either card at these heights. The launch floor and the mailbox's fixed cost are not in the ratio;
 *What a layer costs* is where they are.
 
-## The ladder
+## The ladder, and why it has one tail rung
 
 Every routed expert of a rank's layer has one home, and the homes are a stack ordered by read rate:
 
 0. the rank card's VRAM — the mover's slab, filled first, and never given up for a slower rung
-1. each tail card, from `gpu-tail:`'s entry for this rank
+1. the tail card, from `gpu-tail:`'s entry for this rank
 2. the pinned host pool — the reservoir: it holds bytes and computes nothing
 3. the CPU arm, which holds nothing of its own and reads the pool
 
-Rung 0 needs no entry anywhere: "the rank card keeps it" is the absence of a claim. A claim is rung 1
-or more, and `TailClaim` (`core/runtime/tail_limits.h`) is its unit — one routed expert, keyed by
-(layer, expert), carrying the rung that holds it. The claim, the plan's per-rung counters, the
-weight tables' permission and the mailbox's view of an expert are all keyed by that one number, so a
-second card is a second rung rather than a second special case. `kTailMaxRungs` is 8; the engine arms
-one tail rung per rank today, rung 1, and the mailbox carries that rung's rows.
+Rung 0 needs no entry anywhere: "the rank card keeps it" is the absence of a claim. A claim is rung 1,
+and `TailClaim` (`core/runtime/tail_limits.h`) is its unit — one routed expert, keyed by (layer,
+expert). The claim, the plan's counter, the weight tables' permission and the mailbox's view of an
+expert are all keyed by that one pair.
+
+**This PR arms exactly one tail rung a rank.** `gpu-tail:`'s entry for a rank is one device; a comma
+list is one entry a rank, not a list of cards for one rank. Nothing here orders several tail cards,
+re-balances between them, or ranks one band of a slab against another: with one tail there is no
+order to choose, and the first PR is scoped so it can be reviewed and tested as one mechanism. A
+rank that named two cards would need the claim, the plan's counters, the map below and the mailbox
+to carry a rung id — the design has room for that, and this is where the room is stated rather than
+widened.
 
 **The two arms are exclusive on every rank that arms a tail.** The GPU tail lives inside the CPU
 arm's mailbox: `ct_post` decides per expert whether the rank card keeps it, the CPU arm computes it,
@@ -67,20 +73,21 @@ or the tail card does, and `ct_merge` copies both arms' rows out of one pinned p
 one per-layer fixed cost, and paying it twice measured worse than either arm alone, so bringup opens
 the machinery with `cpu_arm` false on those ranks — the CPU claims no expert there and
 `RADIANCE_CPU_TAIL` has no effect on them. A rank the list gives no card keeps the CPU arm, and that
-arm still needs `RADIANCE_CPU_TAIL` to claim anything (`docs/CPU-TAIL.md`). The engine logs a line
-when both are named.
+arm still needs `RADIANCE_CPU_TAIL` to claim anything (`docs/CPU-TAIL.md`). A rank whose entry names
+a card it cannot use (its own, or one past the device count) keeps the CPU arm as well: the arm is
+given up only where a tail actually opens. The engine logs a line when both are named.
 
-**The map is rung-tagged.** The rank card holds one int32 per (layer, expert) in its own VRAM
-(`GtBox::slot_dev`), written by `tail_map_encode`:
+**The map is a sign and a slot.** The rank card holds one int32 per (layer, expert) in its own VRAM
+(`GtBox::slot_dev`):
 
-    v <  0                                   no tail holds it; the rank card does
-    v >= 0   rung = (v - 1) / kTailSlotsPerRung, slot = (v - 1) % kTailSlotsPerRung
+    v <  0    this rank's card keeps the expert; no tail holds it
+    v >= 0    the tail holds it, in slab slot v (0-based)
 
-with `kTailSlotsPerRung` of 4 M, so eight rungs stay inside a positive int32 (a `static_assert` in
-`tail_limits.h` holds it). The encoding was chosen so that one rung writes exactly the values the
-shipped post reads, which is only the sign. The CPU rung is deliberately not in this map: it holds
-no bytes of its own, so "the CPU can read it here" is the pool test `ct_post` already makes against
-its pool ranges, not a slot, and a sentinel for it would collide with slot 0.
+`ct_post` reads only the sign (`gmap[...] >= 0`, `core/runtime/cputail.hip`), and with one tail card
+there is nothing further to encode; the slot is there for the readers that need the bytes (the
+ladder check at open, `gt_ladder_addr`). The CPU arm is deliberately not in this map: it holds no
+bytes of its own, so "the CPU can read it here" is the pool test `ct_post` already makes against its
+pool ranges, not a slot, and a sentinel for it would collide with slot 0.
 
 What this does not prove: the ladder is a plan, not a balancer. Which rung holds a given expert is
 decided at bring-up — *The memory trade*, below — and nothing re-balances it while the process runs.
@@ -333,7 +340,7 @@ silently ignored.
 
 | flag | fleet spelling | default | effect |
 |---|---|---|---|
-| `--gpu-tail DEV` | `gpu-tail:` | off | HIP index of the tail card, as `cards:` numbers them. A comma list is indexed by rank; a single index applies to every rank. Refused if it names the rank's own card, another rank's compute card, a card already holding another rank's tail, or a device with no accelerator. Ignored under `--deterministic` |
+| `--gpu-tail DEV` | `gpu-tail:` | off | HIP index of the tail card, as `cards:` numbers them. A comma list is indexed by rank (at most 16 entries, one a rank, and no two ranks may name the same card — refused at load); a single index applies to every rank. Ignored under `--deterministic`. A card that is the rank's own compute card, another rank's, one already holding another rank's tail, or one with no accelerator gets no tail: the tail does not open, the rank keeps the CPU arm, and the line says which of the five it was |
 | `--gpu-tail-budget-mib N` | `gpu-tail-budget-mib:` | 0 (what fits) | the slab's ceiling, on top of `gpu-tail-reserve-mib` and of what an earlier tail of this process committed to that card |
 | `--gpu-tail-reserve-mib N` | `gpu-tail-reserve-mib:` | 1024 | VRAM the tail leaves on its card for everything else — a card that also drives a desktop needs this |
 | `--gpu-tail-max-experts N` | `gpu-tail-max-experts:` | 0 (fills the slab) | the most experts to mirror; a cap, not a target |
@@ -457,6 +464,47 @@ than the stop above. The next step is the flash path itself: the relay form's fi
 card is the only shape that has not been made to work, and the two cards' rows for it are the same
 rows the one-card run already uses.
 
+### The 2026-12-14 re-measure, and the tile a row can take
+
+Both rows below are `scripts/experiments/gt_tail_bench.sh` on the same rig, one process an arm, one discarded
+generation and three measured, 32 tokens out, `temperature 0`, `ignore_eos`, the prompt cold (the
+response's own `cache_n` 0), the box shared (each arm's three generations spread ~27%, so a delta
+below that is not separable here):
+
+| model | arm | decode tok/s | vs streaming | pinned host pool | tail slab |
+|---|---|---|---|---|---|
+| qwen4-35b-a3b | rank card only | 138.95 | -- | 10.00 GiB | -- |
+| qwen4-35b-a3b | + tail, 1,365 experts | 127.42 | **-8.3%** | 7.05 GiB | 4.06 GiB |
+| qwen3.8-next-flash | rank card only | 55.69 | -- | 34.69 GiB | -- |
+| qwen3.8-next-flash | + tail, 3,874 experts | 43.76 | **-21.4%** | 25.70 GiB | 8.99 GiB |
+
+The two models run at different prefill tiles, and the reason is the defect this section opened
+with. The mailbox compacts the rank card's routing (ct_post_k empties the runs the tail holds and
+packs the survivors to the front), so the card's routed launch afterwards carries fewer live rows
+than the pass has slots, and the rows past the last live run become the run map's dropped-slot
+entries. `moe_gemm_i8a8` (qwen4's gate_up) serves that at the mailbox's full tile: 256-row passes,
+measured on both sides. The IQR trellis (`moe_gemm_iqr`, flash's gate_up) does not, above a width
+this document can only state empirically:
+
+| flash prefill chunk | what happened |
+|---|---|
+| 64 rows (1280-row prompt, then 14 requests to 4,244 tokens) | **works**: 5,131 layer-passes, no fault |
+| 128 rows | the card's queue faults on the first wide pass (3 of 3) |
+| 256 rows | same (3 of 3), and one sitting completed the 68-, 191- and 340-token prompts first |
+
+Every fault is the same one: `HSA_STATUS_ERROR_MEMORY_FAULT` in `moe_iqr_kernel` (MAP true, PK
+false) with `moe_blockmap_kernel` as the packet before it, on the rank card's compute queue. 64 rows
+is 640 slots, inside the trellis row's decode band (`2 * T <= 3 * n_expert` = 768 here,
+libr4d/r4d_moe.hip's `r4d_moe_decode_band`), and that is the only width measured to survive -- but
+the band is not the whole story: a 191-row pass (1,910 slots, outside it) completed, so what a
+compacted pass may be wide is a limit this sitting bounds and does not explain.
+
+So flash runs `max-num-batched-tokens: 64` and qwen4 runs at 2048, which the mailbox clamps to its
+256-row tile. At 64 rows a pass amortises each layer's expert reads over four times fewer rows than
+at 256, which is most of the 21.4% above and the reason flash's row is worse than the one the earlier
+sitting reported. Making the trellis row serve a compacted pass wider than 64 rows is the work that
+closes it, and it is the one thing in this document that is still open.
+
 ## Running it
 
 The tail is configured like the rest of the engine, in the fleet file:
@@ -481,7 +529,7 @@ Then:
 
 ```
 radiance --config radiance_gpu_tail.yaml
-tools/gt_tail_bench.sh --fleet radiance_gpu_tail.yaml --model qwen4-35b-a3b
+scripts/experiments/gt_tail_bench.sh --fleet radiance_gpu_tail.yaml --model qwen4-35b-a3b
 ```
 
 The bench derives both arms from the one fleet: the streaming arm is the same entry with every

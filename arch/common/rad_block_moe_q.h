@@ -2605,19 +2605,28 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
-    /* The mailbox: host-pool experts leave the GEMMs' runs and are computed on the CPU, and a tail
+    /* THE MAILBOX: host-pool experts leave the GEMMs' runs and are computed on the CPU, and a tail
      * card's experts leave them for that card. `ct_ok` is the CPU ARM's predicate -- plain int8
-     * planes, which its worker reads -- and it used to gate the whole mailbox, so a model whose gate_up
-     * is a trellis (`!gu_trellis` is in it) never posted a mailbox at all and a tail that had mirrored
-     * every expert of it was served nothing. The two arms answer to different tests: the tail serves a
-     * layer it mirrored, whatever form its rows read. */
+     * planes, which its worker reads -- and it used to gate the whole mailbox, so a model whose
+     * gate_up is a trellis (`!gu_trellis` is in it) never posted a mailbox at all and a tail that had
+     * mirrored every expert of it was served nothing. The two arms answer to different tests: the
+     * tail serves a layer it mirrored, whatever form its rows read.
+     *
+     * Both are asked only where a mailbox exists (`mail_ok`), so a run with neither arm configured
+     * pays exactly the one call it always paid. The tail is asked even when `ct_ok` holds -- and it
+     * must be, because the arms are exclusive per RANK and not per model: an int8-rotated model on a
+     * rank that arms a tail is `ct_ok` true, and its wide prefill passes are the tail's to serve. */
     bool ct_posted = false;
-    const bool gt_here = rad_gpu_tail_serves(c_, (int)layer) > 0;
-    /* The tile is the post's, not a literal here: see RAD_CPU_TAIL_MAX_ROWS. The CPU arm still
-     * refuses more than its own LDS-sized tile, and it does so at its worker (core/runtime/
-     * cputail.hip), where a refusal is the card's fallback and never a truncation. */
-    if ((ct_ok || gt_here) && rows <= RAD_CPU_TAIL_MAX_ROWS && rows * k <= RAD_CPU_TAIL_MAX_SLOTS &&
-        !op_pgu && rad_cpu_tail_on(c_)) {
+    const bool mail_ok = rad_cpu_tail_on(c_);
+    const bool gt_here = mail_ok && rad_tail_serves(c_, (int)layer) > 0;
+    /* THE TILE IS WHICHEVER ARM SERVES THE PASS (abi/rad_tail_tile.h). The CPU arm keeps its whole
+     * activation tile in LDS, so a pass wider than RAD_CPU_TAIL_MAX_ROWS is not its to serve and its
+     * post refuses one; testing its tile here keeps a run with no tail posting exactly the passes it
+     * posted before, instead of paying a post per routed prefill pass for an answer already known. */
+    const bool tile_ok = gt_here ? (rows <= RAD_TAIL_TILE_ROWS && rows * k <= RAD_TAIL_TILE_SLOTS)
+                                 : (rows <= RAD_CPU_TAIL_MAX_ROWS &&
+                                    rows * k <= RAD_CPU_TAIL_MAX_SLOTS);
+    if ((ct_ok || gt_here) && tile_ok && !op_pgu && mail_ok) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;

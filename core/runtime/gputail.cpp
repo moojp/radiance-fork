@@ -74,6 +74,7 @@
 #include "rad_internal.h"
 
 #include "device/device.h"
+#include "format/encoding.h"   /* enc_name: the form an admission test was asked about */
 #include "format/radfile.h"
 #include "format/tunecache.h"
 #include "place/planner.h"
@@ -529,6 +530,26 @@ Registry::RowFilter gt_weight_filter(const Program& P, const OpInfo& oi) {
     };
 }
 
+/* WHAT AN ADMISSION TEST WAS ASKED ABOUT, as a string: the encoding of every weight a row filter
+ * judges, in the op's own order.
+ *
+ * The kernel cache below is keyed by the question a row answered, and the geometry is only half of
+ * it. Two routed layers can share a geometry to the byte and store their experts differently -- a
+ * trellis and a codebook both DECLARE `i8a8h`, because the declaration says what the layer computes
+ * in, not how the bytes are stored (gtconvert.h, property 4) -- and a cache keyed on the geometry
+ * alone then hands the second layer the row selected for the first, whose filter is never asked.
+ * That row may refuse the second layer's planes, and the launch would read them anyway. */
+std::string gt_form_key(const Program& P, const OpInfo& oi) {
+    std::string s;
+    for (rad_weight h : oi.weights) {
+        if (!h || (size_t)h >= P.weights.size()) continue;
+        const WeightInfo& w = P.weights[(size_t)h];
+        s += enc_name(w.enc);
+        s += '|';
+    }
+    return s;
+}
+
 /* One row's hook, one weight's plane: defined with the form question below (gt_proj_form), declared
  * here because the mirror's per-expert check asks the same question. */
 static int gt_plane_layout(const RadKernelInfo* ki, const Geometry& g, int operand,
@@ -546,7 +567,7 @@ int gt_row_form(const GtKern& k, const WeightInfo& w, int operand, RadLayout* L)
 
 /* Defined below gt_dispatch (it holds the registry's selection path), declared here because the
  * compact expert space resolves a row of its own mid-pass, from the cached kernel set. */
-int gt_kern(GtState& x, std::string_view op, const Geometry& g,
+int gt_kern(GtState& x, std::string_view op, const Geometry& g, std::string_view form,
             const Registry::RowFilter* accept, int32_t* out);
 
 /* ------------------------------------------------------------------ the mirror's source
@@ -780,8 +801,10 @@ static GtProjForm gt_proj_form(const Program& P, Registry* reg, rad_weight hw, r
 
 
 /* The two geometries the dispatch will freeze, built here so the question is asked at the numbers
- * the launch reads: `M` is the tail's own upper bound, `a_order` is the order the tail gathers in
- * (not the architecture's -- moe_probe's note), and the classes are the layer's declared widths. */
+ * the launch reads: `M` is the tail's own upper bound (kCtMaxKernM, where the routed rows' stripe
+ * arm wins), `a_order` is the order the tail gathers in -- `sorted`, because the mailbox hands the
+ * kernel a run list, not the architecture's `token` -- and the classes are the layer's declared
+ * widths. */
 static Geometry gt_gu_geometry(const GtExpertGeom& g) {
     Geometry gg;
     gg.set_i("M", kCtMaxKernM);
@@ -943,8 +966,11 @@ GtOut gt_dispatch(GtState& x) {
      * one streaming pass over those lines; the validation below then runs out of L1. The bounds are
      * checked from the mailbox's own counts BEFORE the copy, so a broken count cannot overrun the
      * locals. */
-    if (ng > (int64_t)kCtMaxSlots)
-        return gt_fail(RAD_E_SHAPE, "the mailbox's row count exceeds kCtMaxSlots");
+    /* BOTH ENDS: the box is device-authored (cputail.hip writes it), so `ng` is a value this host
+     * did not compute, and the copies below size their destination from it. A negative count passes
+     * `ng > kCtMaxSlots` and reaches memcpy as ~2^64 entries. */
+    if (ng < 0 || ng > (int64_t)kCtMaxSlots)
+        return gt_fail(RAD_E_SHAPE, "the mailbox's row count is outside [0, kCtMaxSlots]");
     int32_t off_l[kCtMaxNe + 1];
     int32_t row_l[kCtMaxSlots];
     int32_t slot_l[kCtMaxSlots];
@@ -1122,7 +1148,8 @@ GtOut gt_dispatch(GtState& x) {
         gg.set_i("K_odd", L.n_embd);
         gg.set_i("parts", L.parts);
         gg.set_i("a_group", L.a_group);
-        if (gt_kern(x, "moe_gemm_q", gg, &fgu, &k_gu) < 0)
+        if (gt_kern(x, "moe_gemm_q", gg, L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.gu_op),
+                    &fgu, &k_gu) < 0)
             return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the gate_up at the compact expert count");
         Geometry gd;
         gd.set_i("M", kCtMaxKernM);
@@ -1137,7 +1164,8 @@ GtOut gt_dispatch(GtState& x) {
         gd.set_i("K_odd", L.DK1);
         gd.set_i("parts", 1);
         gd.set_i("a_group", L.qgroup);
-        if (gt_kern(x, "moe_gemm_q", gd, &fdn, &k_dn) < 0)
+        if (gt_kern(x, "moe_gemm_q", gd, L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.dn_op),
+                    &fdn, &k_dn) < 0)
             return gt_fail(RAD_E_UNSUPPORTED, "no moe_gemm_q row for the down projection at the compact expert count");
         GtLayer::Ck c;
         c.ne = (int32_t)ne_eff;
@@ -1494,9 +1522,9 @@ void gt_worker(GtState& x) {
 
 /* One resolved row for `op` at `g`, cached by the geometry's own spelling. Selections are host work
  * with a mutex in the registry: they happen here, at load, never at decode. */
-int gt_kern(GtState& x, std::string_view op, const Geometry& g,
+int gt_kern(GtState& x, std::string_view op, const Geometry& g, std::string_view form,
             const Registry::RowFilter* accept, int32_t* out) {
-    const std::string key = std::string(op) + " " + g.str();
+    const std::string key = std::string(op) + " " + g.str() + " " + std::string(form);
     for (size_t i = 0; i < x.kerns.size(); ++i)
         if (x.kerns[i]->key == key) { *out = (int32_t)i; return RAD_OK; }
     SelectionTrace why;
@@ -1798,7 +1826,7 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
         const int64_t slot = c.slot + 4096;      /* the tail's own layout, padded */
         if (spend + slot > budget) continue;
         spend += slot;
-        claims->push_back(TailClaim{ c.layer, c.expert, (int8_t)cfg.rung });
+        claims->push_back(TailClaim{ c.layer, c.expert });
     }
     if (claims->empty()) {
         if (why) *why = fmt("%s of free VRAM holds no expert of %s", humanb(budget).c_str(),
@@ -1997,25 +2025,20 @@ void Ctx::gt_open(const GtOpen& o) {
                      props.arch, rel.c_str());
     }
 
-    /* ---- the mirror: rank the host pool's routed experts, take the hottest that fit ----------
+    /* ---- the mirror: the PLAN's set, prepared and priced -------------------------------------
      *
-     * WHAT "HOTTEST" MEANS IS THE WHOLE MIRROR. The container's own profile (MoveUnit::profile_share)
-     * is measured on a CALIBRATION set, mostly prefill, and prefill routes differently from decode;
-     * worse, the experts it calls hot are exactly the ones the heat engine promotes into the rank
-     * card's VRAM within a step, so a mirror ranked by it holds experts the tail is never asked for.
-     * Measured on this rig: 30 of 64 mirrored experts never got a row.
+     * Nothing here ranks. The set was decided by `gt_reserve` from the plan's own expert order
+     * before the host pool was allocated, and it is handed in as `o.claim`; the only thing this
+     * function does with it is look up, per layer, the geometry and the unit a claimed expert lives
+     * in (so the fill below can reach its source and its slot). A tail that picked its own experts
+     * would leave the claimed ones with no pool slot -- the pool was sized net of them -- and keep
+     * a pool copy of the ones it chose, which is the duplication the reserve exists to end.
      *
-     * So the ranking is the previous run's DECODE histogram when one is named
-     * (gpu-tail-profile: <expert-stats.json>, the file `--expert-stats` writes and
-     * `--expert-profile` consumes -- one parser, xs_profile_load, so the tail and the planner can
-     * never disagree about what a count means), and the container's profile when one is not. One log
-     * line says which, because a mirror ranked by prefill is a different experiment from one ranked
-     * by decode and the numbers must say which was run.
-     *
-     * An expert is a candidate only if all four of its parts currently resolve inside the mover's
-     * host pool -- the same test ct_post applies a pass -- because that is the only copy source the
-     * tail card can read at its host address. Ties break on (layer, expert) so the resident set is a
-     * function of the input alone, never of timing.
+     * The rest of this block is preparation that must be done before anything is allocated: the
+     * layer geometries, the two projections' rows, the gated quantiser the tail runs, and where each
+     * claimed expert's bytes will come from (the container's own planes, the row's relay of them, or
+     * a decode). An expert is a candidate only if all four of its parts resolve to one of those
+     * sources, which is also why a claim the mirror cannot source is a hard error rather than a drop.
      */
     uint64_t lo[kGtMaxPools], hi[kGtMaxPools];
     int n_pool = 0;
@@ -2040,6 +2063,17 @@ void Ctx::gt_open(const GtOpen& o) {
     }
 
     /* One pass over the declared ops: per layer, the routed geometry. */
+    /* THE CARD THIS ALL BELONGS TO, bound before the first allocation and not after it. The
+     * pre-flight below resolves a row a layer, and a resolution allocates the row's scratch and runs
+     * its `init_instance`, both of which land on whatever device the calling thread has current --
+     * which is the RANK's card until this line runs. The tail's scratch was charged to the rank card
+     * and freed with the tail card current: a small mischarge here, and the exact rule this file
+     * states for its own buffers (that nothing is allocated on the wrong card) broken for theirs. */
+    rad_dev_set(dev);
+    struct DevRestore {
+        int home;
+        ~DevRestore() { if (home >= 0) rad_dev_set(home); }
+    } restore{ device_ };
     struct LayerPlan {
         GtGeom g;
         std::map<int32_t, int32_t> unit_of;      /* expert -> Plan unit index */
@@ -2205,8 +2239,8 @@ void Ctx::gt_open(const GtOpen& o) {
          * already placed somewhere other than the host pool -- and a tail's own claims are exactly
          * those (MoveUnit::tail, the file tier): a layer whose every expert is the tail's then had
          * no declared part sizes, fell back to the int8 formula, and the slab was priced at twice
-         * the bytes it mirrors. On qwen3.8 that refused 5,171 of the plan's 10,332 claims at a
-         * 24 GiB budget that holds them all (measured, GPU-TAIL-REPORT 5.9.7). */
+         * the bytes it mirrors. Measured on this rig: on the qwen3.8 container that refused 5,171 of
+         * the plan's 10,332 claims at a 24 GiB budget that holds them all. */
         GtGeom& g = it->second.g;
         /* The class this expert belongs to, and its own declared sizes; a class's region is the max
          * over its experts, so a class the plan holds no unit of keeps the formula. */
@@ -2421,7 +2455,8 @@ void Ctx::gt_open(const GtOpen& o) {
             gg.set_i("K_odd", L.n_embd);
             gg.set_i("parts", g.parts);
             gg.set_i("a_group", g.a_group);
-            if (gt_kern(*x, "moe_gemm_q", gg, &fgu_l, &L.k_gu) < 0) {
+            if (gt_kern(*x, "moe_gemm_q", gg, L.decoded ? kGtDestDtype : gt_form_key(*program_, *lp.gu),
+                        &fgu_l, &L.k_gu) < 0) {
                 RAD_WARN("rank %d: gpu tail off: card %d (%s) has no moe_gemm_q row that can read this "
                          "model's routed gate_up experts (layer %d, dtype '%s', ff %lld/%lld); the "
                          "tail takes no VRAM and serves nothing", rank_, dev, props.arch, l,
@@ -2441,7 +2476,8 @@ void Ctx::gt_open(const GtOpen& o) {
             gd.set_i("K_odd", L.DK1);
             gd.set_i("parts", 1);
             gd.set_i("a_group", q_group);
-            if (gt_kern(*x, "moe_gemm_q", gd, &fdn_l, &L.k_dn) < 0) {
+            if (gt_kern(*x, "moe_gemm_q", gd, L.decoded ? kGtDestDtype : gt_form_key(*program_, *lp.dn),
+                        &fdn_l, &L.k_dn) < 0) {
                 RAD_WARN("rank %d: gpu tail off: card %d (%s) has no moe_gemm_q row that can read this "
                          "model's routed down experts (layer %d, dtype '%s', K %lld/%lld); the tail "
                          "takes no VRAM and serves nothing", rank_, dev, props.arch, l,
@@ -2454,7 +2490,7 @@ void Ctx::gt_open(const GtOpen& o) {
             gq.set_i("group", q_group);
             gq.set_s("dtype", "bf16");
             gq.set_s("act", q_act);
-            if (gt_kern(*x, "gated_had_quant_i8g", gq, nullptr, &L.k_gq) < 0) {
+            if (gt_kern(*x, "gated_had_quant_i8g", gq, "bf16", nullptr, &L.k_gq) < 0) {
                 RAD_WARN("rank %d: gpu tail off: card %d (%s) has no gated_had_quant_i8g row for n %lld "
                          "group %lld act '%s'; the tail takes no VRAM and serves nothing", rank_, dev,
                          props.arch, (long long)L.wmax, (long long)q_group, q_act.c_str());
@@ -2463,15 +2499,10 @@ void Ctx::gt_open(const GtOpen& o) {
         }
     }
 
-    /* ---- bind the card, allocate the fixed buffers FIRST, then size the slab from what is left --
+    /* ---- the fixed buffers FIRST, then the slab from what is left -----------------------------
      *
      * (review finding 13: the pass buffers, the tables and the pinned staging used to be allocated
      * outside the budget the reserve is supposed to honour, on a card that also drives a desktop.) */
-    rad_dev_set(dev);
-    struct DevRestore {
-        int home;
-        ~DevRestore() { if (home >= 0) rad_dev_set(home); }
-    } restore{ device_ };
     int64_t nmax = 0, wmax_all = 0, topk_max = 1;
     for (auto& [l, lp] : layers) {
         if (!lp.g.ok) continue;
@@ -2575,6 +2606,20 @@ void Ctx::gt_open(const GtOpen& o) {
                 "gpu-tail-budget-mib or gpu-tail-reserve-mib", rank_, (long long)too_big,
                 o.claim->size(), dev, humanb(budget).c_str(),
                 humanb(o.slab_bytes > 0 ? o.slab_bytes : budget).c_str());
+        return;
+    }
+    /* NO CLAIM MAY BE LEFT UNPICKED, and the pick can stop early: every claim was marked `-2`
+     * above, and the fill mirrors whatever still carries that mark -- at `L.base + slot * stride`
+     * for a slot the pick never numbered, i.e. PAST THE SLAB'S END, through a device-side copy no
+     * bounds check sees. The one thing that stops the pick early is --gpu-tail-max-experts, and the
+     * plan already took every claimed expert out of the host pool, so the two disagree and this
+     * run cannot hold them either. Said as an error, which is what the option's own advice
+     * ("lower gpu-tail-max-experts") would have been the cause of. */
+    if ((int64_t)cands.size() != taken) {
+        RAD_ERR("rank %d: gpu tail: the plan claimed %zu experts and the pick took %lld "
+                "(--gpu-tail-max-experts %lld); the ones it did not take have no host-pool copy "
+                "either, so raise gpu-tail-max-experts to at least %zu or clear it", rank_,
+                cands.size(), (long long)taken, (long long)cap, cands.size());
         return;
     }
     {
@@ -3196,8 +3241,6 @@ void Ctx::gt_open(const GtOpen& o) {
             } else {
             int64_t off4[4] = { 0, 0, 0, 0 };
             slot_of(g, off4);
-            const uint64_t dst = L.base + (uint64_t)((int64_t)L.slot[(size_t)v_expert] * L.stride) +
-                                 (uint64_t)off4[0];
             /* EVERY PART, not just the codes. A slot holds four regions an expert (gate_up codes,
              * gate_up scales, down codes, down scales) and a wrong SCALE region is the silent kind
              * of wrong: int8 codes read back as bf16 scales dequantise to inf, which reaches the
@@ -3287,13 +3330,11 @@ void Ctx::gt_open(const GtOpen& o) {
         for (int l = 0; l < kCtMaxLayers; ++l) {
             const GtLayer& L = x->layers[(size_t)l];
             if (!L.bound) continue;
-            /* RUNG-TAGGED, not a bare slot: the map is the ladder's, and `>= 0` (which the post
-             * reads today) still means "a device of the ladder holds it". The tag is what lets a
-             * second tail card, or a merge that has to ask a particular device for its rows, tell
-             * which one it is (tail_limits.h, tail_map_encode / tail_map_rung). */
+            /* THE SLOT, AS IT IS (tail_limits.h's map note): `>= 0` is the whole test the post
+             * reads, and the value is the slab slot so the readers that need the bytes can find
+             * them. One tail card a rank, so there is nothing to tag. */
             for (size_t e = 0; e < L.slot.size(); ++e)
-                if (L.slot[e] >= 0)
-                    m[(size_t)l * kCtMaxNe + e] = tail_map_encode(o.rung, L.slot[e]);
+                if (L.slot[e] >= 0) m[(size_t)l * kCtMaxNe + e] = L.slot[e];
         }
         const uint64_t mp = (uint64_t)(uintptr_t)rad_dev_alloc((int64_t)n * 4, RAD_MEM_DEVICE);
         if (mp && rad_memcpy_async((void*)(uintptr_t)mp, m.data(), (int64_t)n * 4, stream_) >= 0 &&

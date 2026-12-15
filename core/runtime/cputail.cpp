@@ -702,7 +702,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
      * cannot run it -- and it is what the close-time line reports. */
     x->cpu_arm = o.cpu_arm && arm_ok;
     x->isa_off = o.cpu_arm && !arm_ok;
-    x->cap = x->cpu_arm ? std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs) : 0;
+    x->gpu_arm = o.gpu_arm;
+    x->cap = x->cpu_arm
+                 ? std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtCpuMaxJobs), 0, kCtMaxJobs)
+                 : 0;
     /* CHECK puts the MAILBOX in check mode, because the mode is a property of the pass (nothing is
      * permuted), not of an arm; both arms compare against the same rows. RADIANCE_CPU_TAIL_CHECK
      * stays as the CPU arm's own diagnostic switch. */
@@ -720,14 +723,20 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     }
     if (x->pools.n == 0) return;
     if (rad_dev_set(device_) < 0) return;
+    /* THE TILE THIS MAILBOX IS OPENED FOR (CtOpen::gpu_arm). With no tail on this rank the widest
+     * pass that can reach the mailbox is the CPU arm's 16 rows, so its plane, its fallback buffer
+     * and its host scratch keep the sizes they had before the mailbox grew: a CPU-tail run does not
+     * pay 20 MiB of pinned plane and 12 MiB of fallback for a pass it refuses. */
+    const int mrow  = o.gpu_arm ? kCtMaxRows  : kCtCpuRows;
+    const int mslot = o.gpu_arm ? kCtMaxSlots : kCtCpuSlots;
     x->limit = ct_watchdog_ticks(watchdog_ms, rad_ct_wall_clock_khz(device_), &x->wall_khz);
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
-    x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
+    x->plane = (uint16_t*)rad_dev_alloc((int64_t)mslot * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
     x->maps  = (void**)rad_dev_alloc((int64_t)kCtMaxLayers * kCtMaxNe * 4 * 8, RAD_MEM_HOST_PINNED);
     x->hst   = (CtStats*)rad_dev_alloc((int64_t)sizeof(CtStats), RAD_MEM_HOST_PINNED);
     x->ctl   = (CtCtl*)rad_dev_alloc((int64_t)sizeof(CtCtl), RAD_MEM_DEVICE);
-    x->fb    = (float*)rad_dev_alloc((int64_t)kCtMaxSlots * 2 * kCtFbFf * 4, RAD_MEM_DEVICE);
+    x->fb    = (float*)rad_dev_alloc((int64_t)mslot * 2 * kCtFbFf * 4, RAD_MEM_DEVICE);
     const bool ok = x->box && x->done && x->plane && x->maps && x->hst && x->ctl && x->fb &&
                     rad_dev_device_ptr(x->box) == (void*)x->box &&
                     rad_dev_device_ptr((void*)(uintptr_t)x->pools.lo[0]) ==
@@ -742,17 +751,17 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     }
     std::memset((void*)x->box, 0, sizeof(CtBox));
     std::memset(x->done, 0, 64);
-    std::memset(x->plane, 0, (size_t)kCtMaxSlots * kCtMaxEmbd * 2);
+    std::memset(x->plane, 0, (size_t)mslot * kCtMaxEmbd * 2);
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-    x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
-    x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
-    x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-    x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-    x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
-    x->q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
+    x->a_q.assign((size_t)mrow * kCtMaxEmbd, 0);
+    x->a_bias.assign((size_t)mrow * (kCtMaxEmbd / 8), 0);
+    x->a_sc.assign((size_t)mrow * (kCtMaxEmbd / 128), 0.f);
+    x->gbuf.assign((size_t)mslot * 2 * kCtMaxFf, 0.f);
+    x->q_q.assign((size_t)mslot * kCtMaxFf, 0);
+    x->q_bias.assign((size_t)mslot * (kCtMaxFf / 8), 0);
+    x->q_sc.assign((size_t)mslot * (kCtMaxFf / 128), 0.f);
     x->last_log_ns = rad_mono_ns();
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
@@ -774,9 +783,9 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     else if (xs->isa_off)
         RAD_INFO("rank %d: cpu tail arm off (int8 rotated experts, AVX-512 F/BW/VNNI): this host "
                  "has no AVX-512 F/BW/VNNI, so the CPU claims no expert and starts no worker; the "
-                 "mailbox is open for the GPU tail only: %d pool range(s), watchdog %llu ms "
-                 "(%llu kHz wall clock)%s",
-                 rank_, xs->pools.n, xs->limit / xs->wall_khz, xs->wall_khz, stall);
+                 "mailbox %s: %d pool range(s), watchdog %llu ms (%llu kHz wall clock)%s",
+                 rank_, xs->gpu_arm ? "is open for the GPU tail only" : "serves nothing here",
+                 xs->pools.n, xs->limit / xs->wall_khz, xs->wall_khz, stall);
     else
         RAD_INFO("rank %d: cpu tail mailbox opened (int8 rotated experts) for the GPU tail only: "
                  "the CPU arm claims no expert (gpu-tail is set, and the two arms are exclusive); "
@@ -836,13 +845,13 @@ void Ctx::ct_close() {
             const double k = 1000.0 / (double)x.wall_khz;   /* ticks -> us (CtCtl's clock) */
             RAD_INFO("rank %d: gpu tail: a layer-pass is %.1f us on the card's clock, publish to "
                      "publish, over %u pass(es); a mailbox reached this card's merge %.1f us after "
-                     "its publish and polled the tail's done word %.0f times (%u of %u layer-passes "
+                     "its publish and polled the tail's done word %.0f times (%u of %llu layer-passes "
                      "a mailbox was launched for)",
                      x.rank,
                      c.gpass_n ? (double)c.gpass_ticks * k / (double)c.gpass_n : 0.0, c.gpass_n,
                      c.gmerge_n ? (double)c.gwindow_ticks * k / (double)c.gmerge_n : 0.0,
                      c.gmerge_n ? (double)c.gmerge_spins / (double)c.gmerge_n : 0.0,
-                     c.gmerge_n, x.post_launched);
+                     c.gmerge_n, (unsigned long long)x.post_launched);
         }
     } else if (x.cpu_arm) {
         /* Armed and never asked: the block calls the tail only for the form ct_bind accepts, and a
@@ -858,9 +867,10 @@ void Ctx::ct_close() {
          * existed for the GPU tail, which may or may not have been asked for too -- either way this
          * arm ran nothing, and "RADIANCE_CPU_TAIL=1 changed nothing" has its reason in the log. */
         RAD_INFO("rank %d: cpu tail: arm off, this host has no AVX-512 F/BW/VNNI, so no expert was "
-                 "computed on the CPU and no worker ever started; the mailbox was opened for the "
-                 "GPU tail -- see docs/CPU-TAIL.md",
-                 x.rank);
+                 "computed on the CPU and no worker ever started%s -- see docs/CPU-TAIL.md",
+                 x.rank,
+                 x.gpu_arm ? "; the mailbox serves the GPU tail alone"
+                           : ", and no tail card is armed here either, so the mailbox serves nothing");
     } else {
         /* Opened for the GPU tail only (CtOpen::cpu_arm false): the mailbox exists so ct_post has
          * a plane to hand the tail's rows to, and this arm never claimed an expert. That is the

@@ -475,6 +475,24 @@ bool parse_ngram_placement(const char* f, const char* v, Config* c, ParseCtx*) {
 bool parse_gpu_tail(const char* f, const char* v, Config* c, ParseCtx*) {
     std::vector<int> devs;
     if (!parse_int_list(f, v, 0, 63, &devs) || devs.empty()) return false;
+    /* THE LIST IS ONE ENTRY A RANK, and gt_device_of holds sixteen (core/runtime/gputail.h): a
+     * longer one would give every rank past the sixteenth no tail -- silently, and after that rank's
+     * host pool had already been sized net of experts nothing then takes. */
+    if (devs.size() > 16) {
+        RAD_ERR("%s %s: at most 16 rank entries (one a rank); a longer list leaves the ranks past "
+                "the sixteenth with no tail", f, v);
+        return false;
+    }
+    /* TWO RANKS MAY NOT NAME THE SAME CARD: a tail is a card of its own, and the second rank would
+     * find it taken at bring-up -- after its plan netted the host pool for experts that tail then
+     * refuses to hold, which is a failed start rather than a warning. Refused here, at load. */
+    for (size_t i = 0; i < devs.size(); ++i)
+        for (size_t j = i + 1; j < devs.size(); ++j)
+            if (devs[i] == devs[j]) {
+                RAD_ERR("%s %s: ranks %zu and %zu name card %d, and a tail is a card of its own",
+                        f, v, i, j, devs[i]);
+                return false;
+            }
     c->gpu_tail = v;
     return true;
 }
@@ -1749,10 +1767,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    after --gpu-tail-reserve-mib and what an earlier tail of this\n"
                 "                                    process committed",
                 &Config::gpu_tail_budget_mib, 0, INT64_MAX / ((int64_t)1 << 20), "0 (what fits)"),
+        /* Capped well below the arithmetic's own limit: gt_capacity adds the mailbox's fixed
+         * buffers to this number (core/runtime/gputail.cpp), so a value near INT64_MAX / MiB would
+         * wrap the sum. 1 TiB of "reserved" is past every card this engine can address. */
         opt_int("--gpu-tail-reserve-mib", "N",
                 "VRAM the tail leaves on its card for everything else (a\n"
                 "                                    desktop may live there); default 1024",
-                &Config::gpu_tail_reserve_mib, 0, INT64_MAX / ((int64_t)1 << 20)),
+                &Config::gpu_tail_reserve_mib, 0, (int64_t)1 << 20),
         opt_int_z("--gpu-tail-max-experts", "N",
                 "the most experts to mirror on the tail card; 0 fills the slab",
                 &Config::gpu_tail_max_experts, 0, 1000000, "0 (as many as fit)"),

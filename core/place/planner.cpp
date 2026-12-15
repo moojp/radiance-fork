@@ -801,7 +801,8 @@ int Planner::assign_expert_tiered(Plan* p) {
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
-        for (int r = 0; r < kTailMaxRungs; ++r) { p->tail_experts[r] = 0; p->tail_bytes[r] = 0; }
+        p->tail_experts = 0;
+        p->tail_bytes = 0;
         /* One count an EXPERT, not an assembly unit: a model whose expert is several planes (two,
          * for qwen3.8) has one MoveUnit a plane, and the tail holds the expert. */
         std::map<std::pair<int32_t, int32_t>, bool> tail_counted;
@@ -821,18 +822,16 @@ int Planner::assign_expert_tiered(Plan* p) {
              * out, and already the address the file stager reads a routed layer from when the
              * tail cannot answer. A claim the file tier cannot serve is refused here rather than
              * silently kept: the plan has already taken the RAM away. */
-            if (mu.rung > 0) {
+            if (mu.tail) {
                 if (ssd_ && mu.file_direct) {
                     mu.tier = Tier::SSD;
                     mu.site = Site::DeviceStaged;
                     mu.movable = false;
                     mu.reason = "a tail card of the ladder holds it; read from the container if "
                                 "that rung stops answering";
-                    if (mu.rung < kTailMaxRungs) {
-                        if (tail_counted.emplace(std::make_pair(mu.layer, mu.expert), true).second)
-                            ++p->tail_experts[(int)mu.rung];
-                        p->tail_bytes[(int)mu.rung] += mu.slot_bytes;
-                    }
+                    if (tail_counted.emplace(std::make_pair(mu.layer, mu.expert), true).second)
+                        ++p->tail_experts;
+                    p->tail_bytes += mu.slot_bytes;
                 } else {
                     mu.tier = Tier::SSD;
                     mu.site = Site::DeviceStaged;
@@ -1370,16 +1369,16 @@ int Planner::plan(Plan* out) {
      * expert is what the unit, the weight table's permission and the mailbox's section all agree on.
      * One claim list may name several rungs. */
     if (in_.tail && !in_.tail->empty()) {
-        std::map<std::pair<int32_t, int32_t>, int8_t> claims;
+        std::map<std::pair<int32_t, int32_t>, bool> claims;
         for (const TailClaim& c : *in_.tail)
-            claims.emplace(std::make_pair(c.layer, c.expert), c.rung);
+            claims.emplace(std::make_pair(c.layer, c.expert), true);
         int32_t marked = 0;
         std::map<std::pair<int32_t, int32_t>, bool> seen;
         for (MoveUnit& mu : out->units) {
             if (mu.expert < 0) continue;
             auto it = claims.find(std::make_pair(mu.layer, mu.expert));
             if (it == claims.end()) continue;
-            mu.rung = it->second;
+            mu.tail = true;
             if (seen.emplace(std::make_pair(mu.layer, mu.expert), true).second) ++marked;
         }
         /* Every claim must find its unit: a tail that reserved RAM for an expert this plan does not
@@ -1427,11 +1426,11 @@ int Planner::plan(Plan* out) {
                         windows ? fmt(", and %d read windows of %s", RAD_PLACE_FILE_WINDOWS,
                                       humanb(RAD_PLACE_FILE_WINDOW_BYTES).c_str()).c_str() : "",
                         humanb(out->host_budget).c_str(),
-                        out->tail_experts_total() > 0
+                        out->tail_experts > 0
                             ? fmt(" The GPU tail's %d experts are read from this tier, so it is on "
                                   "because of them: %s is the least pool that can carry its reads, "
                                   "which is also the floor the tail's reserve stops at.",
-                                  (int)out->tail_experts_total(), humanb(need).c_str()).c_str()
+                                  (int)out->tail_experts, humanb(need).c_str()).c_str()
                             : "");
                 return RAD_E_NOMEM;
             }
@@ -1556,9 +1555,9 @@ std::string Plan::report(const Program& prog) const {
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
-    if (tail_experts_total() > 0)
+    if (tail_experts > 0)
         s += fmt("    of which    %12s  %12d experts   (a tail card holds them; %s of host pool "
-                 "freed)\n", "tail", tail_experts_total(), humanb(tail_bytes_total()).c_str());
+                 "freed)\n", "tail", tail_experts, humanb(tail_bytes).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
     if (totals.bytes[(int)Tier::Mapped])
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",

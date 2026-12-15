@@ -1830,7 +1830,7 @@ int Engine::load_weights() {
             {
                 const int32_t tu = r->plan.unit_of_weight[i];
                 if (tu >= 0 && (size_t)tu < r->plan.units.size())
-                    w.tail_rung = r->plan.units[(size_t)tu].rung;
+                    w.tail = r->plan.units[(size_t)tu].tail;
             }
             for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
             if (e) {
@@ -1968,7 +1968,7 @@ int Engine::load_weights() {
              * existed. The entry names the zero region because it may not be null (the ranked
              * GEMM forms the pointer before it knows which blocks have a run); naming it is not
              * holding a copy, and nothing here may write through it. */
-            if (w.tier == Tier::SSD && w.tail_rung >= 0) {
+            if (w.tier == Tier::SSD && w.tail) {
                 const WeightSlot* had = r->mover.residency()->lookup((rad_weight)i);
                 if (had && had->ptr && had->ptr != r->mover.zero_region())
                     RAD_WARN("rank %d: gpu tail: '%s' is held by a compute device of the ladder and "
@@ -1979,8 +1979,7 @@ int Engine::load_weights() {
                     tail_netted_told = true;
                     RAD_INFO("rank %d: gpu tail: the weights a compute device of the ladder holds "
                              "name the mover's zero region in this rank's table and are read from "
-                             "that card, not copied here (first: '%s', rung %d)", r->index,
-                             w.name.c_str(), (int)w.tail_rung);
+                             "that card, not copied here (first: '%s')", r->index, w.name.c_str());
                 }
                 w.ptr = r->mover.zero_region();
                 if (!w.ptr) {
@@ -2194,11 +2193,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             const WeightInfo& w = r->program.weights[i];
             if (w.tier == Tier::Mapped || w.alias_of > 0) continue;
-            /* The same rule as the load's own copy (the `w.tail_rung` branch of load_weights, above):
+            /* The same rule as the load's own copy (the `w.tail` branch of load_weights, above):
              * a unit a compute device of the ladder holds has no home here, and its entry names the
              * zero region -- which this refill must not treat as a destination. It also keeps such a
              * weight from being counted as refilled: nothing here holds its bytes to fill. */
-            if (w.tier == Tier::SSD && w.tail_rung >= 0) continue;
+            if (w.tier == Tier::SSD && w.tail) continue;
             /* Where the weight is now: its residency, which follows the expert slab's moves (the
              * load gave every weight one). Never WeightInfo::ptr, which keeps the load's address:
              * a unit the park dropped from the slab no longer owns that slot. */

@@ -196,11 +196,11 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * may run past the region's end by up to the unit's own footer (a scale plane's last row,
          * a padded code row). The region's bytes are therefore the ceiling on a netted unit's
          * bytes: refused here, by name, rather than published as an address outside it. */
-        if (mu.rung >= 0 && mu.bytes > RAD_PLACE_FILE_ZERO_BYTES) {
-            RAD_ERR("mover: no copy of the unit of layer %d expert %d (a tail card of rung %d holds "
-                    "it) is kept here, and its %lld bytes exceed the %lld the zero region a dummy "
-                    "table entry names can cover", mu.layer, mu.expert, (int)mu.rung,
-                    (long long)mu.bytes, (long long)RAD_PLACE_FILE_ZERO_BYTES);
+        if (mu.tail && mu.bytes > RAD_PLACE_FILE_ZERO_BYTES) {
+            RAD_ERR("mover: no copy of the unit of layer %d expert %d (a tail card holds it) is "
+                    "kept here, and its %lld bytes exceed the %lld the zero region a dummy table "
+                    "entry names can cover", mu.layer, mu.expert, (long long)mu.bytes,
+                    (long long)RAD_PLACE_FILE_ZERO_BYTES);
             return RAD_E_NOMEM;
         }
         if (mu.slab_class < 0) continue;
@@ -606,7 +606,7 @@ void Mover::republish(int32_t unit) {
      * while an offset would (a) make the entry unequal to zero_region() -- which every "is this a
      * dummy?" test compares against -- and (b) point outside an 8 MiB region for a group whose
      * bytes exceed it. Mover::init refuses such a group by name instead. */
-    if (!base && mu.rung >= 0) {
+    if (!base && mu.tail) {
         for (size_t i = 0; i < mu.weights.size(); ++i) res_.publish(mu.weights[i], zero_region_);
         return;
     }

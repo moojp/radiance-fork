@@ -3099,7 +3099,6 @@ int Engine::plan() {
             }
             rad::GtReserveCfg tcfg;
             tcfg.dev         = tdev;
-            tcfg.rung        = 1;      /* the ladder's first tail rung; a second card is 2 */
             tcfg.budget_mib  = rc.gpu_tail_budget_mib;
             tcfg.reserve_mib = rc.gpu_tail_reserve_mib;
             tcfg.max_experts = rc.gpu_tail_max_experts;
@@ -3221,10 +3220,10 @@ int Engine::plan() {
          * divergence between the reserve and the allocation an error instead of a silent zero. */
         RAD_TRY(plan_check_weights_pool(r->plan, r->pools.weights().bytes()));
         RAD_TRY(plan_check_host_pool(r->plan, r->pools.host_pinned().bytes()));
-        if (!r->tail_claim.empty() && r->plan.tail_experts_total() != (int32_t)r->tail_claim.size())
+        if (!r->tail_claim.empty() && r->plan.tail_experts != (int32_t)r->tail_claim.size())
             RAD_WARN("gpu tail: rank %d reserved %zu experts and the plan took %d of them out of "
                      "the host pool; the rest are pooled after all and the slab will not hold them",
-                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts_total());
+                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts);
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
@@ -3566,6 +3565,23 @@ int Engine::start() {
         r->device = devs[i];
         ranks_.push_back(std::move(r));
     }
+    /* A TAIL IS A CARD OF ITS OWN, checked against the WHOLE fleet before any pool is sized for
+     * one. gt_open refuses a card it can see is somebody's, but it opens after the plans, so a tail
+     * naming a rank that has not opened yet would be accepted and then share that rank's card --
+     * the one case where the tail's free-VRAM reading and the rank's budget describe the same
+     * bytes. The list and the ranks are both in hand here, and nothing has been allocated. */
+    if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+        for (const auto& t : ranks_) {
+            const int d = gt_device_of(cfg_.gpu_tail, t->index);
+            if (d < 0) continue;
+            for (const auto& o : ranks_)
+                if (o->device == d) {
+                    RAD_ERR("gpu-tail: rank %d names card %d, and rank %d computes on it: a tail is "
+                            "a card of its own", t->index, d, o->index);
+                    return RAD_E_INVAL;
+                }
+        }
+    }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
      * Claim every engine's cards before it creates any work on them. The backend records the
      * claim before draining outstanding work, so teardown also releases it on a drain failure. */
@@ -3782,7 +3798,7 @@ int Engine::start() {
          * of reads on one 29k prefill). The plan's own count is the right fact: a rank whose plan
          * claimed experts and whose tail then does not open is a hard error below, so "claimed"
          * means the mailbox will serve it. */
-        r->fstager.set_tail_skip(r->plan.tail_experts_total() > 0 && !cfg_.gpu_tail_check);
+        r->fstager.set_tail_skip(r->plan.tail_experts > 0 && !cfg_.gpu_tail_check);
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
                      "be read from the container); each pass reads a layer's (up to %s) into one "
@@ -3888,16 +3904,25 @@ int Engine::start() {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            /* This rank's entry, resolved once: -1 is "no entry for this rank", so only the ranks
-             * that DO arm a tail lose the CPU arm -- the exclusivity is per arm, not per model. */
+            /* This rank's entry, resolved once, and the SAME predicate the plan used to net the
+             * pool: a card of this rank's own is not a tail, and neither is a device number that
+             * resolves nowhere. Only a rank that really arms a tail loses the CPU arm, and a rank
+             * whose entry is unusable keeps it -- the alternative is a rank running with neither
+             * arm, which is neither asked for nor reported. */
             const int gt_dev = gt_on ? gt_device_of(cfg_.gpu_tail, r->index) : -1;
+            const bool tail_here = gt_on && !cfg_.deterministic && gt_dev >= 0 && gt_dev != r->device;
             if (n > 0) {
                 CtOpen co;
-                co.cpu_arm = ct_env_on && gt_dev < 0;
+                co.cpu_arm = ct_env_on && !tail_here;
                 co.check   = cfg_.gpu_tail_check;
+                co.gpu_arm = tail_here;
                 r->ctx.ct_open(lo, hi, n, co);
             }
-            if (gt_on && n > 0) {
+            if (gt_on && gt_dev >= 0 && gt_dev == r->device)
+                RAD_WARN("gpu tail: rank %d names device %d, which is this rank's own compute "
+                         "card: no tail is armed there, and the CPU arm keeps the rank", r->index,
+                         gt_dev);
+            if (tail_here && n > 0) {
                 rad::GtOpen o;
                 o.plan = &r->plan;
                 /* The container, for the one reader that cannot use the pool's copy: a form the
@@ -3914,7 +3939,6 @@ int Engine::start() {
                 /* ... and the bytes it set aside for it, which the card must still give: gt_open
                  * re-reads the capacity and refuses a slab the plan made (gputail.h, M3). */
                 o.slab_bytes = r->tail_slab_bytes;
-                o.rung = 1;
                 o.pool_lo = lo;
                 o.pool_hi = hi;
                 o.n_pools = n;

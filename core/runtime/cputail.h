@@ -72,6 +72,12 @@ struct GtCheck;
 struct CtOpen {
     bool cpu_arm = true;
     bool check   = false;
+    /* Whether a tail card is armed on this rank (`gpu-tail:`'s entry for it, resolved by bringup).
+     * It decides the TILE the mailbox's pinned plane, its fallback buffer and its host scratch are
+     * opened for, and nothing else: a rank that serves the CPU arm alone is never handed a pass
+     * wider than the arm's 16 rows (abi/rad_tail_tile.h), so opening the tail's 256-row buffers
+     * there would be ten times the memory for a pass the arm refuses. */
+    bool gpu_arm = false;
 };
 
 /* `kind`'s values. 0 is the CPU arm's job (the field's initialiser, ct_post_k); 2 is a tail expert

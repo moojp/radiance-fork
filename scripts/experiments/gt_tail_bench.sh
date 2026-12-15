@@ -7,28 +7,28 @@
 #                      card's VRAM, where that card computes them
 #
 # Usage
-#   tools/gt_tail_bench.sh --fleet ../radiance_gpu_tail.yaml --model qwen4-35b-a3b
-#   tools/gt_tail_bench.sh --fleet ../radiance_flash_tail.yaml --model qwen3.8-next-flash
-#   tools/gt_tail_bench.sh --fleet F [--model M] --dry-run     print both files and the commands
-#   tools/gt_tail_bench.sh --fleet F --arms streaming          one arm only (a re-measure, or a
+#   scripts/experiments/gt_tail_bench.sh --fleet ../radiance_gpu_tail.yaml --model qwen4-35b-a3b
+#   scripts/experiments/gt_tail_bench.sh --fleet ../radiance_flash_tail.yaml --model qwen3.8-next-flash
+#   scripts/experiments/gt_tail_bench.sh --fleet F [--model M] --dry-run     print both files and the commands
+#   scripts/experiments/gt_tail_bench.sh --fleet F --arms streaming          one arm only (a re-measure, or a
 #                                                              build that cannot load the other file)
-#   tools/gt_tail_bench.sh --fleet F --no-check                do not stop at a file the engine
+#   scripts/experiments/gt_tail_bench.sh --fleet F --no-check                do not stop at a file the engine
 #                                                              refuses: the arm then fails at the
 #                                                              engine's own refusal, which is what
 #                                                              a row has to show
-#   tools/gt_tail_bench.sh --fleet F --diag RADIANCE_GPU_TAIL_SPLIT=1
+#   scripts/experiments/gt_tail_bench.sh --fleet F --diag RADIANCE_GPU_TAIL_SPLIT=1
 #                                                              pass ONE diagnostic variable to the
 #                                                              server (the harness unsets the whole
 #                                                              tail list, so a diagnostic has to be
 #                                                              named to reach it). The row is marked
 #                                                              a DIAGNOSTIC: armed is required, an
 #                                                              engagement count is not, and no delta.
-#   tools/gt_tail_bench.sh --fleet F --check-row               the CHECK gate: gpu-tail-check on,
+#   scripts/experiments/gt_tail_bench.sh --fleet F --check-row               the CHECK gate: gpu-tail-check on,
 #                                                              the tail arm only, graded on the
 #                                                              engine's `CHECK passed: rel L2`
 #                                                              line. NOT a throughput row.
-#   tools/gt_tail_bench.sh --grade LOG --arm tail|streaming    grade a log, start nothing
-#   tools/gt_tail_bench.sh --selftest                          prove the grader refuses a mechanism
+#   scripts/experiments/gt_tail_bench.sh --grade LOG --arm tail|streaming    grade a log, start nothing
+#   scripts/experiments/gt_tail_bench.sh --selftest                          prove the grader refuses a mechanism
 #                                                              that never engaged; starts nothing
 #
 # What a row is graded on:
@@ -116,7 +116,7 @@ export LC_ALL
 
 # ============================================================================ what it is told
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)   # scripts/experiments -> the checkout
 BUILD=${BUILD:-$ROOT/build}
 BIN=${GT_BIN:-$BUILD/bin/radiance}
 
@@ -172,7 +172,7 @@ say()  { printf '%s\n' "$*"; }
 log()  { [ -n "$OUT" ] && [ -d "$OUT" ] && printf '%s\n' "$*" >> "$OUT/bench.log"; return 0; }
 note() { log "$*"; say "$*"; }
 warn() { printf 'WARN  %s\n' "$*" >&2; log "WARN $*"; }
-usage_die() { printf 'gt_tail_bench: %s\n' "$*" >&2; printf 'try: tools/gt_tail_bench.sh -h\n' >&2; exit 2; }
+usage_die() { printf 'gt_tail_bench: %s\n' "$*" >&2; printf 'try: scripts/experiments/gt_tail_bench.sh -h\n' >&2; exit 2; }
 die() {
     printf '\nFAILED: %s\n' "$*" >&2
     log "FAILED: $*"

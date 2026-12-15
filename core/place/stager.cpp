@@ -484,7 +484,7 @@ const std::vector<int32_t>& FileStager::pass_units(const Layer& L) {
     tile_ux_.clear();
     for (int32_t u : L.units) {
         const MoveUnit& mu = (*units_)[(size_t)u];
-        if (mu.rung < 0) tile_ux_.push_back(u);
+        if (!mu.tail) tile_ux_.push_back(u);
     }
     return tile_ux_;
 }

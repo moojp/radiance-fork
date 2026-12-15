@@ -2266,4 +2266,29 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
 }
 
+/* --gpu-tail is ONE entry a rank: a comma list indexed by rank, and every refusal here is one a
+ * fleet file would otherwise carry into bring-up, where the rank's host pool has already been sized
+ * net of experts that no tail then takes (or two ranks' tails claim one card). */
+TEST(gpu_tail_refuses_a_list_it_cannot_index) {
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "1,0,1,0" }),
+             RAD_E_INVAL);   /* ranks 0 and 2 name card 1 */
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "-1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "1," }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "64" }), RAD_E_INVAL);
+    /* Two ranks may not name one card. */
+    const std::string dup = stderr_of([] { parse_fresh({ "--gpu-tail", "0,0" }); });
+    CHECK(dup.find("card of its own") != std::string::npos);
+    /* One entry a rank, and gt_device_of holds sixteen. */
+    CHECK_EQ(parse_fresh({ "--gpu-tail",
+                           "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }),
+             RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15" }), RAD_OK);
+    /* The reserve is capped where its own arithmetic stays in range (gt_capacity adds the mailbox's
+     * fixed buffers to it). */
+    CHECK_EQ(parse_fresh({ "--gpu-tail-reserve-mib", "1048576" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail-reserve-mib", "1048577" }), RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()
