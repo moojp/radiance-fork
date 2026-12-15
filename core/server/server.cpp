@@ -545,7 +545,7 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const std::function<bool()>* gone) {
+                       const std::function<bool()>* gone, bool capture_cast_route) {
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
@@ -688,6 +688,13 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_hold2 = cvec2.hold;
             rq.reasoning_effort = r.reasoning_effort;
             rq.has_tools = r.tools_present;
+            rq.forced_cast_route = r.forced_cast_route;
+            rq.ttc_auto_logprobs = r.ttc_auto_logprobs;
+            if (r.forced_cvec_skip_ans) rq.cvec_skip_answer = true;
+            if (capture_cast_route && projection_on && idx == 0) {
+                g.cast_route_out = std::make_shared<std::atomic<int32_t>>(-2);
+                rq.cast_route_out = g.cast_route_out;
+            }
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;
@@ -1143,6 +1150,7 @@ UsageOut Server::usage_of(const OaiRequest& r, const std::vector<Generation>& ge
         if (g.prompt_index * r.n == g.index) u.cached += g.sink->n_cached();
         if (u.reasoning >= 0) u.reasoning += g.think.tokens;
     }
+    if (r.ttc_synthesized && u.cached > u.prompt) u.cached = u.prompt;
     return u;
 }
 
@@ -1285,7 +1293,11 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
         release(r.n_choices());
         return error_response(err, req.peer, r.shape);
     }
+    return finish_blocking_completion(req, r, std::move(gens));
+}
 
+HttpResponse Server::finish_blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                                std::vector<Generation> gens) {
     for (;;) {
         pump(gens, r);
         if (all_done(gens)) break;
@@ -1526,19 +1538,25 @@ static std::string progress_chunk(const OaiRequest& r, int index, const Sink& s)
 
 HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r) {
     r.t_received_ns = req.t_received_ns;
-    auto st = std::make_shared<StreamState>();
-    st->r = r;
-    st->peer_closed = req.closed;
-
+    std::vector<Generation> gens;
     ApiError err;
-    const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+    const int sub = submit_all(r, &gens, &err, &req.closed);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
-            if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;
-        retire(st->gens);
+            if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
+        retire(gens);
         release(r.n_choices());
         return error_response(err, req.peer, r.shape);
     }
+    return finish_streaming_completion(req, r, std::move(gens));
+}
+
+HttpResponse Server::finish_streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                                 std::vector<Generation> gens) {
+    auto st = std::make_shared<StreamState>();
+    st->r = r;
+    st->peer_closed = req.closed;
+    st->gens = std::move(gens);
     if (st->r.endpoint == Endpoint::Chat)
         for (auto& g : st->gens)
             g.delta.reset(
@@ -1891,11 +1909,660 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
     return serve(req, r);
 }
 
+namespace {
+
+static std::string ttc_trim(std::string_view sv) {
+    size_t a = 0, b = sv.size();
+    while (a < b && std::isspace((unsigned char)sv[a])) ++a;
+    while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
+    return std::string(sv.substr(a, b - a));
+}
+
+static std::string ttc_utf8_safe_head(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t end = max_bytes;
+    while (end > 0 && ((unsigned char)s[end] & 0xC0) == 0x80) --end;
+    return s.substr(0, end);
+}
+
+static std::string ttc_utf8_safe_tail(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t start = s.size() - max_bytes;
+    while (start < s.size() && ((unsigned char)s[start] & 0xC0) == 0x80) ++start;
+    return s.substr(start);
+}
+
+static std::string extract_ttc_final_answer(const std::string& raw, const OaiRequest& r) {
+    if (r.reply_parser) {
+        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+        rd->feed(raw, nullptr);
+        rd->finish(nullptr);
+        return ttc_trim(rd->message().content);
+    }
+    static constexpr std::string_view kClose = "</think>";
+    const size_t pos = raw.rfind(kClose);
+    if (pos != std::string::npos) {
+        std::string tail = ttc_trim(std::string_view(raw).substr(pos + kClose.size()));
+        if (!tail.empty()) return tail;
+    }
+    return ttc_trim(raw);
+}
+
+static std::string extract_ttc_think_tail(const std::string& raw, const OaiRequest& r,
+                                          size_t max_chars) {
+    if (max_chars == 0) return {};
+    std::string think_txt;
+    if (r.reply_parser) {
+        std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+        rd->feed(raw, nullptr);
+        rd->finish(nullptr);
+        think_txt = ttc_trim(rd->message().reasoning);
+    } else {
+        static constexpr std::string_view kOpen  = "<think>";
+        static constexpr std::string_view kClose = "</think>";
+        const size_t cpos = raw.rfind(kClose);
+        if (cpos != std::string::npos) {
+            const size_t opos = raw.find(kOpen);
+            const size_t start = (opos != std::string::npos && opos < cpos) ? (opos + kOpen.size()) : 0;
+            think_txt = ttc_trim(std::string_view(raw).substr(start, cpos - start));
+        }
+    }
+    if (think_txt.empty()) return {};
+    return ttc_trim(ttc_utf8_safe_tail(think_txt, max_chars));
+}
+
+static std::string extract_ttc_content_text(const json& c) {
+    if (c.is_string()) return c.get<std::string>();
+    if (c.is_array()) {
+        std::string out;
+        for (const json& part : c) {
+            if (!part.is_object()) continue;
+            if (part.value("type", std::string()) == "text") {
+                if (auto ti = part.find("text"); ti != part.end() && ti->is_string()) {
+                    if (!out.empty()) out += "\n";
+                    out += ti->get<std::string>();
+                }
+            }
+        }
+        return out;
+    }
+    return {};
+}
+
+static std::string extract_ttc_user_prompt(const std::string& body, const OaiRequest& r) {
+    try {
+        const json j = json::parse(body);
+        if (auto it = j.find("messages"); it != j.end() && it->is_array()) {
+            std::vector<std::pair<std::string, std::string>> turns;
+            for (const json& m : *it) {
+                if (!m.is_object()) continue;
+                const std::string role = m.value("role", std::string());
+                if (role != "user" && role != "system" && role != "developer" &&
+                    role != "assistant" && role != "tool") continue;
+                auto ci = m.find("content");
+                if (ci == m.end()) continue;
+                std::string txt = extract_ttc_content_text(*ci);
+                if (!txt.empty()) turns.emplace_back(role, std::move(txt));
+            }
+            if (!turns.empty()) {
+                if (turns.size() == 1 && turns[0].first == "user") return turns[0].second;
+                std::string acc;
+                for (const auto& kv : turns) {
+                    if (!acc.empty()) acc += "\n\n";
+                    acc += "[";
+                    acc += kv.first;
+                    acc += "]\n";
+                    acc += kv.second;
+                }
+                return acc;
+            }
+        }
+    } catch (...) {}
+    return r.last_user;
+}
+
+static double compute_deepconf_lowest_group(const std::vector<LogprobEntry>& lps,
+                                            size_t window = 2048) {
+    if (lps.empty()) return 0.0;
+    std::vector<double> ct;
+    ct.reserve(lps.size());
+    for (const auto& e : lps) {
+        if (!e.top.empty()) {
+            double acc = 0.0;
+            for (const auto& a : e.top) acc += (double)(-a.logprob);
+            ct.push_back(acc / (double)e.top.size());
+        } else {
+            ct.push_back((double)(-e.logprob));
+        }
+    }
+    return cast_ttc_deepconf_lowest_group(ct.data(), ct.size(), window);
+}
+
+}  /* namespace */
+
+HttpResponse Server::ttc_chat_completion(const HttpRequest& req, OaiRequest& r,
+                                         const CastMultiStreamTtcConfig& ttc) {
+    r.t_received_ns = req.t_received_ns;
+    OaiRequest r_pump = r;
+    if (ttc.deepconf_rank && opt_.supports_logprobs && !r_pump.want_logprobs) {
+        const int kDeepConfTopK  = std::min(5, RAD_MAX_LOGPROBS);
+        r_pump.want_logprobs     = true;
+        r_pump.n_logprobs        = kDeepConfTopK;
+        r_pump.sp.n_probs        = kDeepConfTopK;
+        r_pump.ttc_auto_logprobs = true;
+    }
+    std::vector<Generation> gens;
+    ApiError err;
+    const int sub = submit_all(r_pump, &gens, &err, &req.closed, /*capture_cast_route=*/true);
+    if (sub < 0) {
+        if (sub == RAD_E_CANCELLED)
+            if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
+        retire(gens);
+        release(r.n_choices());
+        return error_response(err, req.peer, r.shape);
+    }
+
+    auto deliver = [&](std::vector<Generation> out_gens) -> HttpResponse {
+        if (!r.want_logprobs) {
+            for (auto& g : out_gens) g.logprobs.clear();
+        }
+        return r.stream ? finish_streaming_completion(req, r, std::move(out_gens))
+                        : finish_blocking_completion(req, r, std::move(out_gens));
+    };
+
+    if (gens.empty() || !gens[0].cast_route_out) return deliver(std::move(gens));
+
+    /* Wait for Stream 0's prefill route latch (published ahead of commit with zero extra sync). */
+    int32_t latched_route = -2;
+    for (;;) {
+        pump(gens, r_pump);
+        latched_route = gens[0].cast_route_out->load(std::memory_order_acquire);
+        if (latched_route != -2 || gens[0].closed || gens[0].sink->n_produced() >= 16) break;
+        if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
+        gens[0].sink->wait();
+    }
+
+    const std::string rname =
+        deps_.control_vector.route_name ? deps_.control_vector.route_name(latched_route)
+                                        : std::string();
+    /* Light route or abstained: 0% overhead, hand Stream 0 directly to normal completion/streaming. */
+    if (!ttc.matches_route(rname)) return deliver(std::move(gens));
+
+    /* Adaptive late-forking: let Stream 0 run alone until eff_trigger; if it finishes or closes
+     * reasoning earlier, exit immediately as single-stream with zero extra compute. */
+    const int32_t eff_trigger =
+        (rname == "math_formal" && ttc.math_trigger_think_tokens > 0)
+            ? ttc.math_trigger_think_tokens
+            : ttc.trigger_think_tokens;
+    if (eff_trigger > 0) {
+        for (;;) {
+            pump(gens, r_pump);
+            const int32_t n_prod = gens[0].sink ? gens[0].sink->n_produced() : 0;
+            const bool closed_think =
+                (r.sp.reasoning.known() && !gens[0].think.inside() && n_prod > 0) ||
+                (gens[0].text.find("</think>") != std::string::npos);
+            if (gens[0].closed || (closed_think && n_prod < eff_trigger)) {
+                RAD_INFO("multi_stream_ttc: req %s route=%s easy fast-exit (%d < %d trigger_think_tokens)",
+                         r.id.c_str(), rname.c_str(), (int)n_prod, (int)eff_trigger);
+                return deliver(std::move(gens));
+            }
+            if (n_prod >= eff_trigger) break;
+            if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
+            gens[0].sink->wait();
+        }
+    }
+
+    RAD_INFO("multi_stream_ttc: req %s route=%s (%d) -> launching %d parallel streams "
+             "(mode=%s, trigger=%d, diverse=%d, diff_synth=%d)",
+             r.id.c_str(), rname.c_str(), latched_route, ttc.n_streams, ttc.mode.c_str(),
+             (int)eff_trigger, (int)ttc.diverse_branches, (int)ttc.differential_synthesis);
+
+    auto make_diverse_body = [&](int32_t k, std::string* out_body) -> bool {
+        static constexpr const char* kHints[4] = {
+            "\n\n[Perspective: Derive the solution from first principles and verify every step on small hand-worked examples.]",
+            "\n\n[Perspective: Focus on algorithmic optimality, tight data structures, and exact asymptotic time and space complexity.]",
+            "\n\n[Perspective: Explore a genuinely alternative paradigm, mathematical formulation, or proof strategy.]",
+            "\n\n[Perspective: Design adversarial edge cases, minimal/maximal boundaries, and counterexamples first before finalizing.]",
+        };
+        try {
+            json bj = json::parse(req.body);
+            auto it = bj.find("messages");
+            if (it == bj.end() || !it->is_array() || it->empty()) return false;
+            for (int idx = (int)it->size() - 1; idx >= 0; --idx) {
+                json& m = (*it)[(size_t)idx];
+                if (!m.is_object() || m.value("role", std::string()) != "user") continue;
+                auto ci = m.find("content");
+                if (ci != m.end() && ci->is_string()) {
+                    *ci = ci->get<std::string>() + kHints[k % 4];
+                    *out_body = bj.dump();
+                    return true;
+                }
+                if (ci != m.end() && ci->is_array()) {
+                    ci->push_back(json{ { "type", "text" }, { "text", kHints[k % 4] } });
+                    *out_body = bj.dump();
+                    return true;
+                }
+            }
+        } catch (...) {}
+        return false;
+    };
+
+    /* Account for sibling streams against in_flight_ so parallel TTC cannot exhaust the admission
+     * queue under high concurrency; RAII guard releases extra sibling slots on every exit path. */
+    struct SiblingAdmissionGuard {
+        Server* s;
+        int64_t n = 0;
+        ~SiblingAdmissionGuard() { if (n > 0) s->release(n); }
+        void release_now() {
+            if (n > 0) {
+                s->release(n);
+                n = 0;
+            }
+        }
+    } sib_guard{ this, 0 };
+
+    auto try_admit_sibling = [&]() -> bool {
+        const int64_t cur = in_flight_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cur > queue_depth_) {
+            in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+            return false;
+        }
+        metrics_.set_queue_depth(cur);
+        return true;
+    };
+
+    /* Spawn (n_streams - 1) parallel siblings on the shared KV prefix cache. */
+    for (int32_t k = 1; k < ttc.n_streams; ++k) {
+        if (!try_admit_sibling()) {
+            RAD_INFO("multi_stream_ttc: req %s admission queue full; capping at %zu streams",
+                     r.id.c_str(), gens.size());
+            break;
+        }
+        OaiRequest sib = r_pump;
+        if (ttc.diverse_branches) {
+            std::string div_body;
+            ApiError derr;
+            OaiRequest div_r;
+            if (make_diverse_body(k, &div_body) &&
+                parse_chat_request(div_body, odeps_, lim_, &div_r, &derr) == RAD_OK) {
+                div_r.control_vector       = r_pump.control_vector;
+                div_r.control_vector_name  = r_pump.control_vector_name;
+                div_r.control_vector_name2 = r_pump.control_vector_name2;
+                div_r.reasoning_effort     = r_pump.reasoning_effort;
+                div_r.max_tokens           = r_pump.max_tokens;
+                div_r.want_logprobs        = r_pump.want_logprobs;
+                div_r.n_logprobs           = r_pump.n_logprobs;
+                div_r.sp                   = r_pump.sp;
+                sib = std::move(div_r);
+            }
+        }
+        sib.internal_ttc_subreq = true;
+        sib.ttc_auto_logprobs   = false;
+        sib.stream = false;
+        sib.sp.temp = ttc.branch_temp(k, r.sp.temp);
+        if (sib.sp.temp <= 0.0f) {
+            sib.sp.top_k = 1;
+            sib.sp.top_p = 1.0f;
+        }
+        sib.sp.seed = r.sp.seed + (uint64_t)k;
+        std::vector<Generation> sg;
+        ApiError serr;
+        if (submit_all(sib, &sg, &serr, &req.closed, false) == RAD_OK && !sg.empty()) {
+            sg[0].index = k;
+            gens.push_back(std::move(sg[0]));
+            ++sib_guard.n;
+        } else {
+            retire(sg);
+            release(1);
+        }
+    }
+
+    for (;;) {
+        pump(gens, r_pump);
+        if (all_done(gens)) break;
+        if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
+        for (auto& g : gens) if (!g.closed) { g.sink->wait(); break; }
+    }
+
+    struct TtcCandidate {
+        size_t      gen_idx   = 0;
+        int64_t     tok       = 0;
+        bool        has_code  = false;
+        bool        sane_code = false;
+        double      deepconf  = 0.0;
+        std::string ans;
+        std::string think_tail;
+        std::string canon;
+    };
+    std::string branches_tok;
+    int64_t total_branch_tok = 0;
+    std::vector<TtcCandidate> raw_cands;
+    raw_cands.reserve(gens.size());
+    bool any_fenced_code = false;
+    bool any_sane_code   = false;
+    for (size_t i = 0; i < gens.size(); ++i) {
+        const auto& g = gens[i];
+        const int64_t prod = g.sink ? g.sink->n_produced() : 0;
+        if (i > 0) branches_tok += ",";
+        branches_tok += std::to_string(prod);
+        total_branch_tok += prod;
+        if (g.finish == Finish::Error) continue;
+        if (r.sp.reasoning.known() && g.think.inside()) continue;
+        std::string ans = extract_ttc_final_answer(g.text, r);
+        if (ans.empty()) continue;
+        TtcCandidate c;
+        c.gen_idx  = i;
+        c.tok      = prod;
+        const std::string fenced = cast_ttc_extract_last_fenced_code(ans);
+        c.has_code  = !fenced.empty();
+        c.sane_code = c.has_code && cast_ttc_python_code_syntax_sane(fenced);
+        if (c.has_code) any_fenced_code = true;
+        if (c.sane_code) any_sane_code = true;
+        if (ttc.deepconf_rank) {
+            c.deepconf = compute_deepconf_lowest_group(g.logprobs, 2048);
+        }
+        if (ttc.synth_think_tail_chars > 0) {
+            c.think_tail = extract_ttc_think_tail(g.text, r, (size_t)ttc.synth_think_tail_chars);
+        }
+        if (ttc.canonical_fast_exit) {
+            c.canon = cast_ttc_canonicalize_answer(ans, rname);
+        }
+        c.ans = std::move(ans);
+        raw_cands.push_back(std::move(c));
+    }
+
+    std::vector<TtcCandidate> cands;
+    cands.reserve(raw_cands.size());
+    for (auto& c : raw_cands) {
+        if (rname == "python_backend" && any_fenced_code && !c.has_code) continue;
+        if (rname == "python_backend" && ttc.code_syntax_filter && any_sane_code && !c.sane_code)
+            continue;
+        cands.push_back(std::move(c));
+    }
+
+    if (ttc.deepconf_rank && cands.size() > 1) {
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const TtcCandidate& a, const TtcCandidate& b) {
+                             return a.deepconf > b.deepconf;
+                         });
+        if (ttc.deepconf_min_ratio > 0.0f && cands.size() >= 3 && cands[0].deepconf > 0.0) {
+            const double thresh = (double)ttc.deepconf_min_ratio * cands[0].deepconf;
+            while (cands.size() > 2 && cands.back().deepconf > 0.0 && cands.back().deepconf < thresh) {
+                RAD_INFO("multi_stream_ttc: req %s route=%s deepconf_outlier_pruned gen=%zu (%.2f < %.2f)",
+                         r.id.c_str(), rname.c_str(), cands.back().gen_idx, cands.back().deepconf, thresh);
+                cands.pop_back();
+            }
+        }
+    }
+
+    auto return_single_branch = [&](size_t chosen_gen_idx, const char* reason_tag) -> HttpResponse {
+        RAD_INFO("multi_stream_ttc: req %s route=%s fast-exit (%s, pick=%zu) branches_tok=[%s] synth_tok=0 total_tok=%lld",
+                 r.id.c_str(), rname.c_str(), reason_tag, chosen_gen_idx, branches_tok.c_str(),
+                 (long long)total_branch_tok);
+        std::vector<Generation> keep;
+        std::vector<Generation> drop;
+        for (size_t i = 0; i < gens.size(); ++i) {
+            if (i == chosen_gen_idx) {
+                gens[i].index        = 0;
+                gens[i].prompt_index = 0;
+                keep.push_back(std::move(gens[i]));
+            } else {
+                drop.push_back(std::move(gens[i]));
+            }
+        }
+        retire(drop);
+        sib_guard.release_now();
+        return deliver(std::move(keep));
+    };
+
+    if (cands.empty()) return return_single_branch(0, "no_valid_branch");
+    if (cands.size() == 1 || ttc.mode != "synthesize")
+        return return_single_branch(cands[0].gen_idx, "single_valid_or_nonsynth");
+
+    bool unanimous = true;
+    for (size_t i = 1; i < cands.size(); ++i) {
+        const bool eq = (!cands[0].canon.empty() && cands[i].canon == cands[0].canon) ||
+                        (cands[i].ans == cands[0].ans);
+        if (!eq) { unanimous = false; break; }
+    }
+    if (unanimous) {
+        size_t best_ci = 0;
+        for (size_t i = 1; i < cands.size(); ++i) {
+            if (cands[i].tok > 0 && cands[i].tok < cands[best_ci].tok) best_ci = i;
+        }
+        return return_single_branch(cands[best_ci].gen_idx, "unanimous");
+    }
+
+    std::string consensus_note;
+    if (ttc.canonical_fast_exit && cands.size() >= 3) {
+        double total_w = 0.0;
+        for (const auto& c : cands) total_w += (ttc.deepconf_rank && c.deepconf > 0.0) ? c.deepconf : 1.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].canon.empty()) continue;
+            std::vector<size_t> agree_ids;
+            std::vector<size_t> diff_ids;
+            double agree_w = 0.0;
+            size_t best_agree_ci = i;
+            for (size_t j = 0; j < cands.size(); ++j) {
+                const double wj = (ttc.deepconf_rank && cands[j].deepconf > 0.0) ? cands[j].deepconf : 1.0;
+                if (cands[j].canon == cands[i].canon) {
+                    agree_ids.push_back(j + 1);
+                    agree_w += wj;
+                    if (cands[j].deepconf > cands[best_agree_ci].deepconf) best_agree_ci = j;
+                } else {
+                    diff_ids.push_back(j + 1);
+                }
+            }
+            if (agree_ids.size() >= 2 && agree_w * 2.0 > total_w) {
+                if (ttc.deepconf_majority_exit && cands[i].canon.rfind("PY:", 0) != 0) {
+                    return return_single_branch(cands[best_agree_ci].gen_idx, "deepconf_majority_consensus");
+                }
+                consensus_note = "\n\n### Independent Majority Consensus Signal\nCandidates ";
+                for (size_t k = 0; k < agree_ids.size(); ++k) {
+                    if (k > 0) consensus_note += (k + 1 == agree_ids.size()) ? " and " : ", ";
+                    consensus_note += std::to_string(agree_ids[k]);
+                }
+                consensus_note += " independently converged on the SAME canonical answer";
+                if (cands[i].canon.size() <= 48 && cands[i].canon.rfind("PY:", 0) != 0) {
+                    consensus_note += " (" + cands[i].canon + ")";
+                }
+                consensus_note += ", whereas Candidate ";
+                for (size_t k = 0; k < diff_ids.size(); ++k) {
+                    if (k > 0) consensus_note += ", ";
+                    consensus_note += std::to_string(diff_ids[k]);
+                }
+                consensus_note += " differed. Strongly favor the majority consensus UNLESS you prove a concrete, "
+                                  "specific mathematical error, bug, or counterexample in the majority derivation.";
+                break;
+            }
+        }
+    }
+
+    const std::string orig_prompt = extract_ttc_user_prompt(req.body, r);
+    std::string synth_user;
+    synth_user.reserve(orig_prompt.size() + 8192);
+    if (ttc.differential_synthesis) {
+        if (rname == "python_backend") {
+            synth_user += "You are an expert competitive-programming judge evaluating ";
+            synth_user += std::to_string(cands.size());
+            synth_user += " independent candidate solutions (ordered by internal reasoning confidence, Candidate 1 highest).\n"
+                          "IMPORTANT: Do NOT re-solve from scratch or hand-trace long loops — keep your <think> "
+                          "analysis concise (under ~2,500 words) so you reach a clear verdict before answering:\n"
+                          "1. Diff the candidates directly: pinpoint where their core algorithms, asymptotic time/space "
+                          "complexity, or boundary checks (N=0/1, off-by-one, modulo/overflow, tie-breaking) agree or differ.\n"
+                          "2. Check whether Candidate 1 has any concrete counterexample, TLE, or runtime bug exposed by another candidate.\n"
+                          "3. Select the single strongest verified candidate INTACT (do NOT rewrite working code from scratch; "
+                          "only apply a surgical fix if every candidate has a specific proven bug) and output ONLY the final "
+                          "solution to the original problem (never mention the candidates or judging process).\n\n"
+                          "### Original Problem\n";
+        } else {
+            synth_user += "You are an expert STEM verifier evaluating ";
+            synth_user += std::to_string(cands.size());
+            synth_user += " independent candidate solutions (ordered by internal reasoning confidence, Candidate 1 highest).\n"
+                          "Keep your <think> verification concise and focused ONLY on the exact step where the candidates diverge:\n"
+                          "1. Pinpoint the precise algebraic, logical, or physical assumption causing the disagreement.\n"
+                          "2. Test that diverging step on a limiting case, symmetry/dimensional check, or small example.\n"
+                          "3. Output ONLY the single verified final answer in the exact requested format "
+                          "(never mention the candidates or judging process).\n\n"
+                          "### Original Problem\n";
+        }
+    } else if (ttc.edge_case_synthesis) {
+        if (rname == "python_backend") {
+            synth_user += "You are given a coding problem and ";
+            synth_user += std::to_string(cands.size());
+            synth_user += " independent candidate solutions.\n"
+                          "1. Construct 3 adversarial test cases: (a) minimal/degenerate boundary, "
+                          "(b) max-constraint complexity/TLE stress case, and (c) off-by-one/tie-breaking case.\n"
+                          "2. Trace each candidate against those test cases and verify its asymptotic time and space complexity.\n"
+                          "3. Eliminate any buggy or suboptimal candidates and output ONLY the single best, "
+                          "verified final solution to the original problem (do not mention the candidates or the comparison process).\n\n"
+                          "### Original Problem\n";
+        } else {
+            synth_user += "You are given a problem and ";
+            synth_user += std::to_string(cands.size());
+            synth_user += " independent candidate solutions.\n"
+                          "1. Check agreement across the candidates.\n"
+                          "2. Rigorously verify every algebraic, logical, and edge-case step to catch errors or counterexamples.\n"
+                          "3. Resolve any disagreements and output ONLY the single best, verified final answer "
+                          "in the exact requested format (do not mention the candidates or the comparison process).\n\n"
+                          "### Original Problem\n";
+        }
+    } else {
+        synth_user += "You are given a problem and ";
+        synth_user += std::to_string(cands.size());
+        synth_user += " independent candidate solutions.\n"
+                      "Compare their logic, edge cases, algorithmic complexity, and correctness carefully.\n"
+                      "Output ONLY the single best, verified final answer to the original problem "
+                      "(do not mention the candidates or the comparison process).\n\n"
+                      "### Original Problem\n";
+    }
+    synth_user += orig_prompt;
+    if (!consensus_note.empty()) synth_user += consensus_note;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        synth_user += "\n\n### Candidate ";
+        synth_user += std::to_string(i + 1);
+        if (ttc.deepconf_rank && cands[i].deepconf > 0.0) {
+            char cbuf[96];
+            std::snprintf(cbuf, sizeof(cbuf), " (Internal Confidence Stability Rank #%zu, DeepConf=%.2f)",
+                          i + 1, cands[i].deepconf);
+            synth_user += cbuf;
+        }
+        synth_user += "\n";
+        if (!cands[i].think_tail.empty()) {
+            synth_user += "[Key Reasoning & Verification Summary]\n";
+            synth_user += cands[i].think_tail;
+            synth_user += "\n\n[Proposed Answer / Code]\n";
+        }
+        static constexpr size_t kMaxCandChars = 16384;
+        synth_user += ttc_utf8_safe_head(cands[i].ans, kMaxCandChars);
+    }
+
+    const float stemp = ttc.synth_temperature;
+    json sj;
+    sj["model"]       = r.model;
+    sj["temperature"] = (double)stemp;
+    sj["top_p"]       = stemp > 0.0f ? (double)r.sp.top_p : 1.0;
+    sj["top_k"]       = stemp > 0.0f ? r.sp.top_k : 1;
+    sj["max_tokens"]  = std::min<int32_t>(
+        ttc.max_synthesis_tokens,
+        r.max_tokens > 0 ? r.max_tokens : ttc.max_synthesis_tokens);
+    sj["messages"] = json::array({
+        json{ { "role", "user" }, { "content", synth_user } }
+    });
+
+    OaiRequest synth_r;
+    ApiError serr;
+    if (parse_chat_request(sj.dump(), odeps_, lim_, &synth_r, &serr) == RAD_OK) {
+        synth_r.internal_ttc_subreq  = true;
+        synth_r.forced_cast_route    = ttc.pin_parent_route ? latched_route : -1;
+        synth_r.forced_cvec_skip_ans = ttc.pin_parent_route &&
+                                       (rname == "python_backend" || rname == "math_formal");
+        synth_r.stream               = r.stream;
+        synth_r.control_vector       = r.control_vector;
+        synth_r.control_vector_name  = r.control_vector_name;
+        synth_r.control_vector_name2 = r.control_vector_name2;
+        synth_r.reasoning_effort     = r.reasoning_effort;
+        synth_r.sp.temp              = stemp;
+        if (stemp > 0.0f) {
+            synth_r.sp.top_p = r.sp.top_p;
+            synth_r.sp.top_k = r.sp.top_k;
+            synth_r.sp.min_p = r.sp.min_p;
+            synth_r.sp.seed  = r.sp.seed + 997;
+        } else {
+            synth_r.sp.top_k = 1;
+            synth_r.sp.top_p = 1.0f;
+        }
+
+        std::vector<Generation> synth_gens;
+        if (submit_all(synth_r, &synth_gens, &serr, &req.closed, false) == RAD_OK &&
+            !synth_gens.empty()) {
+            const int64_t synth_prompt_tok =
+                synth_r.prompts.empty() ? 0 : (int64_t)synth_r.prompts[0].tokens.size();
+            RAD_INFO("multi_stream_ttc: req %s route=%s synthesized (%zu cands, stemp=%.2f, pinned_rt=%d) branches_tok=[%s] synth_prompt_tok=%lld",
+                     r.id.c_str(), rname.c_str(), cands.size(), (double)stemp,
+                     (int)synth_r.forced_cast_route, branches_tok.c_str(), (long long)synth_prompt_tok);
+            retire(gens);
+            sib_guard.release_now();
+            Generation fallback_gen = std::move(gens[cands[0].gen_idx]);
+            fallback_gen.index        = 0;
+            fallback_gen.prompt_index = 0;
+            gens.clear();
+
+            synth_gens[0].index        = 0;
+            synth_gens[0].prompt_index = 0;
+            if (r.stream) {
+                r.ttc_synthesized = true;
+                return deliver(std::move(synth_gens));
+            }
+            for (;;) {
+                pump(synth_gens, synth_r);
+                if (all_done(synth_gens)) break;
+                if (auto no = abandoned(req, synth_gens, r.n_choices(), r.shape, &r)) return *no;
+                for (auto& g : synth_gens) if (!g.closed) { g.sink->wait(); break; }
+            }
+            const auto& sg0 = synth_gens[0];
+            bool synth_valid = (sg0.finish != Finish::Error) &&
+                               !(r.sp.reasoning.known() && sg0.think.inside());
+            if (synth_valid) {
+                const std::string synth_ans = extract_ttc_final_answer(sg0.text, r);
+                if (synth_ans.empty()) {
+                    synth_valid = false;
+                } else if (rname == "python_backend" && any_fenced_code &&
+                           cast_ttc_extract_last_fenced_code(synth_ans).empty()) {
+                    synth_valid = false;
+                }
+            }
+            if (!synth_valid) {
+                const int64_t s_tok = sg0.sink ? sg0.sink->n_produced() : 0;
+                RAD_INFO("multi_stream_ttc: req %s route=%s synth_truncated_fallback (synth_tok=%lld) -> cand[0] gen=%zu",
+                         r.id.c_str(), rname.c_str(), (long long)s_tok, cands[0].gen_idx);
+                retire(synth_gens);
+                std::vector<Generation> fb;
+                fb.push_back(std::move(fallback_gen));
+                return deliver(std::move(fb));
+            }
+            r.ttc_synthesized = true;
+            return deliver(std::move(synth_gens));
+        }
+        retire(synth_gens);
+    }
+
+    return return_single_branch(cands[0].gen_idx, "synth_submit_fallback");
+}
+
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
     r.peer = req.peer;
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);
+    if (!r.internal_ttc_subreq && r.endpoint == Endpoint::Chat && r.shape == ApiShape::OpenAI &&
+        r.n == 1 && r.prompts.size() == 1 && !r.tools_present && !r.prompts[0].media &&
+        r.sp.grammar.empty() && deps_.control_vector.multi_stream_ttc &&
+        deps_.control_vector.route_name) {
+        const CastMultiStreamTtcConfig ttc = deps_.control_vector.multi_stream_ttc();
+        if (ttc.enabled && ttc.n_streams >= 2)
+            return ttc_chat_completion(req, r, ttc);
+    }
     return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
 }
 

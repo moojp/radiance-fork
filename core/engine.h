@@ -869,11 +869,18 @@ private:
         float    pid_u[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
         float    u_max[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]  = {};
     };
+    struct CastRouteSlot {
+        uint64_t req_id = 0;
+        bool     valid  = false;
+        int32_t  route  = -1;
+    };
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     bool think_exit_needs_pid() const;
     int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
     void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
+    int  cast_route_probe_issue(const RadBatch* b, const StepOut& so);
+    void cast_route_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -1335,6 +1342,13 @@ private:
     int                            tgate_pid_wr_           = 0;
     bool                           tgate_pid_issued_       = false;
     std::vector<TgatePidSlot>      tgate_pid_slots_;
+    /* Double-buffered pinned host shadow of rank 0's cast_seq_route for think_exit_by_route and
+     * route-triggered multi_stream_ttc, isolated per slot by request id. */
+    int32_t*                       cast_route_host_[2]     = { nullptr, nullptr };
+    int64_t                        cast_route_max_slots_   = 0;
+    int                            cast_route_wr_          = 0;
+    bool                           cast_route_issued_      = false;
+    std::vector<CastRouteSlot>     cast_route_slots_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

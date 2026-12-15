@@ -351,6 +351,14 @@ int Engine::run_server() {
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
         d.control_vector.json        = [this] { return cvec_json(); };
+        if (!cvec_slotted()) {
+            d.control_vector.multi_stream_ttc = [this] { return cvec_.cast_multi_stream_ttc; };
+            d.control_vector.route_name       = [this](int32_t rt) -> std::string {
+                return (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
+                           ? cvec_.cast_route_names[(size_t)rt]
+                           : std::string();
+            };
+        }
         if (cvec_slotted()) {
             d.control_vector.acquire = [this](const std::string& n, CvecSlots::Lease* l,
                                               std::string* e) { return cvec_acquire(n, l, e); };

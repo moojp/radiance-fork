@@ -1157,8 +1157,10 @@ Engine::~Engine() {
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
-    for (int k = 0; k < 2; ++k)
+    for (int k = 0; k < 2; ++k) {
         if (tgate_pid_host_[k]) rad_dev_free(tgate_pid_host_[k], RAD_MEM_HOST_PINNED);
+        if (cast_route_host_[k]) rad_dev_free(cast_route_host_[k], RAD_MEM_HOST_PINNED);
+    }
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) {
@@ -2154,6 +2156,10 @@ int Engine::step_loop() {
         }
 
         if (t_on) phase_mark(PH_SAVE);
+        /* Issue cast_route_probe ahead of the drafter so collect_issue's tok_end_ event covers it,
+         * allowing cast_route_probe_take to publish latched routes ahead of sched_.commit(). */
+        st = cast_route_probe_issue(b, so);
+        if (st < 0) return fail_loop(st);
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
@@ -2267,6 +2273,8 @@ int Engine::step_loop() {
                           b->n_tok > n ? " ..." : "");
             }
         }
+
+        cast_route_probe_take(plan, so);
 
         Scheduler::StepResult res{};
         res.n_seq      = (int)plan.e.size();
@@ -2930,6 +2938,9 @@ bool Engine::think_exit_needs_pid() const {
     for (const auto& kv : cvec_.cast_think_exit_by_effort) {
         if (kv.second.enabled && kv.second.pid_gate_index >= 0) return true;
     }
+    for (const auto& kv : cvec_.cast_think_exit_by_route) {
+        if (kv.second.enabled && kv.second.pid_gate_index >= 0) return true;
+    }
     return false;
 }
 
@@ -3078,6 +3089,105 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
     }
 }
 
+/* Async shadow copy of rank 0's cast_seq_route into double-buffered pinned host memory when
+ * think_exit_by_route or multi_stream_ttc is configured. Queued only on steps containing prefill
+ * rows (or initial allocation), ahead of the drafter so collect_step's tok_end_ wait covers it
+ * with zero extra sync stalls on the decode hot path. */
+int Engine::cast_route_probe_issue(const RadBatch* b, const StepOut& so) {
+    cast_route_issued_ = false;
+    if (so.n_rows <= 0 || !b || !cvec_.is_cast()) return RAD_OK;
+    if (cvec_.cast_think_exit_by_route.empty() && !cvec_.cast_multi_stream_ttc.enabled)
+        return RAD_OK;
+    if (b->n_tok <= b->n_tok_decode && !cast_route_slots_.empty()) return RAD_OK;
+    if (ranks_.empty() || cvec_views_.empty()) return RAD_OK;
+    const RadControlVector& v0 = cvec_views_[0];
+    if (!v0.cast_seq_route || v0.cast_max_slots <= 0) return RAD_OK;
+    const int64_t ms = v0.cast_max_slots;
+    if (!cast_route_host_[0] || !cast_route_host_[1] || cast_route_max_slots_ < ms) {
+        for (int k = 0; k < 2; ++k) {
+            if (cast_route_host_[k]) rad_dev_free(cast_route_host_[k], RAD_MEM_HOST_PINNED);
+            cast_route_host_[k] = static_cast<int32_t*>(
+                rad_dev_alloc(ms * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+        }
+        if (!cast_route_host_[0] || !cast_route_host_[1]) {
+            for (int k = 0; k < 2; ++k) {
+                if (cast_route_host_[k]) rad_dev_free(cast_route_host_[k], RAD_MEM_HOST_PINNED);
+                cast_route_host_[k] = nullptr;
+            }
+            cast_route_max_slots_ = 0;
+            cast_route_slots_.clear();
+            RAD_ERR("cast route probe: no pinned host memory for double-buffered route shadow");
+            return RAD_E_NOMEM;
+        }
+        cast_route_max_slots_ = ms;
+        cast_route_wr_ = 0;
+        cast_route_slots_.assign((size_t)ms, CastRouteSlot{});
+        for (int k = 0; k < 2; ++k)
+            for (int64_t i = 0; i < ms; ++i) cast_route_host_[k][i] = -1;
+    }
+    const int rc = rad_memcpy_async(cast_route_host_[cast_route_wr_], v0.cast_seq_route,
+                                    ms * (int64_t)sizeof(int32_t), ranks_[0]->ctx.stream());
+    if (rc < 0) {
+        RAD_ERR("cast route probe: async D2H copy failed: %s", rad_dev_last_error());
+        return RAD_E_STATE;
+    }
+    cast_route_issued_ = true;
+    return RAD_OK;
+}
+
+void Engine::cast_route_probe_take(const StepPlan& plan, const StepOut& so) {
+    const int32_t* buf = nullptr;
+    if (cast_route_issued_) {
+        cast_route_issued_ = false;
+        buf = cast_route_host_[cast_route_wr_];
+        cast_route_wr_ ^= 1;
+    }
+    if (cast_route_slots_.empty()) return;
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        const Request* r = e.req;
+        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+        if (slot < 0 || (int64_t)slot >= cast_route_max_slots_) continue;
+        CastRouteSlot& ss = cast_route_slots_[(size_t)slot];
+
+        if (!r || !r->sp.use_control_vector) {
+            ss = CastRouteSlot{};
+            continue;
+        }
+        if (ss.req_id != r->id) {
+            ss = CastRouteSlot{};
+            ss.req_id = r->id;
+        }
+        if (buf && e.produces_token) {
+            ss.route = buf[slot];
+            ss.valid = true;
+        }
+        if (r->cast_route_out && e.produces_token &&
+            r->cast_route_out->load(std::memory_order_relaxed) == -2) {
+            const int32_t rt = (r->forced_cast_route >= 0) ? r->forced_cast_route
+                                                           : (ss.valid ? ss.route : -2);
+            if (rt != -2) {
+                if (r->ttc_auto_logprobs) {
+                    const std::string rname =
+                        (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
+                            ? cvec_.cast_route_names[(size_t)rt]
+                            : std::string();
+                    if (!cvec_.cast_multi_stream_ttc.matches_route(rname)) {
+                        Request* mr = const_cast<Request*>(r);
+                        mr->sp.n_probs        = -1;
+                        mr->ttc_auto_logprobs = false;
+                    }
+                }
+                r->cast_route_out->store(rt, std::memory_order_release);
+            }
+        }
+        if (i < so.eos.size() && so.eos[i]) {
+            ss = CastRouteSlot{};
+        }
+    }
+}
+
 /* Sampler </think> logit-bias exit: computes per-row boosts from committed tokens while ranks are
  * parked. Disabled by default. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
@@ -3103,7 +3213,23 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const std::string& effort = !r->reasoning_effort.empty()
                                         ? r->reasoning_effort
                                         : cfg_.reasoning_effort;
-        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(effort);
+        const CastThinkExitConfig* cfg_ptr = &cvec_.think_exit_for_effort(effort);
+        if (!cvec_.cast_think_exit_by_route.empty()) {
+            int32_t rt = r->forced_cast_route;
+            if (rt < 0) {
+                const int32_t rslot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+                if (rslot >= 0 && (size_t)rslot < cast_route_slots_.size()) {
+                    const CastRouteSlot& rs = cast_route_slots_[(size_t)rslot];
+                    if (rs.valid && rs.req_id == r->id) rt = rs.route;
+                }
+            }
+            if (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size()) {
+                if (const CastThinkExitConfig* rcfg =
+                        cvec_.think_exit_for_route(cvec_.cast_route_names[(size_t)rt]))
+                    cfg_ptr = rcfg;
+            }
+        }
+        const CastThinkExitConfig& cfg = *cfg_ptr;
         if (!cfg.enabled) continue;
 
         const int32_t close_tok = (cfg.think_close_token >= 0)
@@ -4721,6 +4847,17 @@ std::string Engine::cvec_json() const {
             te["bias_start"]            = cvec_.cast_think_exit.bias_start;
             te["bias_max"]              = cvec_.cast_think_exit.bias_max;
             o["think_exit"] = std::move(te);
+        }
+        if (cvec_.cast_multi_stream_ttc.enabled) {
+            Json mt;
+            mt["enabled"]                = true;
+            mt["mode"]                   = cvec_.cast_multi_stream_ttc.mode;
+            mt["n_streams"]              = cvec_.cast_multi_stream_ttc.n_streams;
+            mt["routes"]                 = cvec_.cast_multi_stream_ttc.routes;
+            mt["max_synthesis_tokens"]   = cvec_.cast_multi_stream_ttc.max_synthesis_tokens;
+            mt["deepconf_rank"]          = cvec_.cast_multi_stream_ttc.deepconf_rank;
+            mt["differential_synthesis"] = cvec_.cast_multi_stream_ttc.differential_synthesis;
+            o["multi_stream_ttc"] = std::move(mt);
         }
     }
     return o.dump();

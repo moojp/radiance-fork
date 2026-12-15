@@ -45,6 +45,7 @@ struct Server::Generation {
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
     int32_t     progress_sent = -1;  /* streaming: the prompt_progress last sent, -1 for none */
     bool        retired = false;     /* reap() has been said for this id, at most once */
+    std::shared_ptr<std::atomic<int32_t>> cast_route_out; /* -2 pending, -1 abstained, >=0 route */
 };
 
 struct Server::StreamState {

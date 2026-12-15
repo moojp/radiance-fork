@@ -149,7 +149,7 @@ int32_t cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st) 
     if (!cvec_cast_token_active(r, pos, st)) return 0;
     const int64_t prompt_len = (int64_t) r->prompt.size();
     if (pos == prompt_len - 1) return st.has_router ? 1 : 0;
-    const bool skip_ans = st.skip_answer_on_tools && r->has_tools;
+    const bool skip_ans = r->cvec_skip_answer || (st.skip_answer_on_tools && r->has_tools);
     if (!r->sp.reasoning.known()) return skip_ans ? 0 : 4;
     int64_t body = 0;
     const int64_t max_out = std::max<int64_t>(0, pos - prompt_len + 1);
@@ -191,7 +191,7 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
     }
     out->rc_st       = (int32_t)rc.st;
     out->rc_body     = (int32_t)rc.body;
-    out->skip_answer = (st.skip_answer_on_tools && r->has_tools) ? 1 : 0;
+    out->skip_answer = (r->cvec_skip_answer || (st.skip_answer_on_tools && r->has_tools)) ? 1 : 0;
 }
 
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
@@ -255,7 +255,8 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                                 }
                                 if (node_rc.st == ReasoningCount::Done) break;
                             }
-                            const bool skip_ans = st.skip_answer_on_tools && e.req->has_tools;
+                            const bool skip_ans = e.req->cvec_skip_answer ||
+                                              (st.skip_answer_on_tools && e.req->has_tools);
                             f = (node_rc.st == ReasoningCount::Done) ? (skip_ans ? 0 : 4)
                               : (node_rc.body < st.think_after ? 2 : 3);
                         }
@@ -277,7 +278,8 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                             }
                         }
                         if (host_cast_tree && rel == tree_a0) anchor_rc = rc;
-                        const bool skip_ans = st.skip_answer_on_tools && e.req->has_tools;
+                        const bool skip_ans = e.req->cvec_skip_answer ||
+                                              (st.skip_answer_on_tools && e.req->has_tools);
                         f = (rc.st == ReasoningCount::Done) ? (skip_ans ? 0 : 4)
                           : (rc.body < st.think_after ? 2 : 3);
                     }

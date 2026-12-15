@@ -798,6 +798,8 @@ struct FakeScheduler : IScheduler {
     /* When set, the reply to each request, from its prompt: a model whose answer depends on what
      * it is asked. */
     std::function<std::string(const std::vector<int32_t>&)> reply_for;
+    /* Optional CAST route latch published into Request::cast_route_out on submit. */
+    std::function<int32_t(const Request&)> cast_route_for;
     bool hang = false;
     /* Nonzero: after the reply, the request is failed with this status and reason, as the engine
      * fails every request it holds when a step fails. */
@@ -876,6 +878,12 @@ struct FakeScheduler : IScheduler {
         last_label = r.session_label;
         prompts.push_back(r.prompt);
         last_max_tokens = r.max_tokens;
+        if (r.cast_route_out) {
+            const int32_t rt = r.forced_cast_route >= 0
+                                   ? r.forced_cast_route
+                                   : (cast_route_for ? cast_route_for(r) : -1);
+            r.cast_route_out->store(rt, std::memory_order_release);
+        }
         seen.push_back(r);
         if (manual) return id;
         std::string text = reply_for ? reply_for(r.prompt) : reply;

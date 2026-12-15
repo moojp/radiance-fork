@@ -8304,4 +8304,99 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
     }
 }
 
+TEST(cast_multi_stream_ttc_passthrough_fast_exit_and_differential_synthesis) {
+    CastMultiStreamTtcConfig ttc;
+    ttc.enabled                = true;
+    ttc.mode                   = "synthesize";
+    ttc.routes                 = { "python_backend", "math_formal" };
+    ttc.n_streams              = 3;
+    ttc.branch_temperatures    = { 0.5f, 0.7f, 0.85f };
+    ttc.max_synthesis_tokens   = 256;
+    ttc.diverse_branches       = true;
+    ttc.canonical_fast_exit    = true;
+    ttc.pin_parent_route       = true;
+    ttc.deepconf_rank          = true;
+    ttc.deepconf_min_ratio     = 0.72f;
+    ttc.deepconf_majority_exit = true;
+    ttc.code_syntax_filter     = true;
+    ttc.differential_synthesis = true;
+    ttc.sanitize();
+
+    const std::vector<std::string> route_names = {
+        "concise_direct", "python_backend", "math_formal"
+    };
+    std::atomic<int32_t> active_route{ 0 };
+    std::atomic<int> branch_idx{ 0 };
+
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.max_seqs          = 8;
+        o.supports_logprobs = true;
+        d.control_vector.available        = [] { return true; };
+        d.control_vector.get_default      = [] { return true; };
+        d.control_vector.multi_stream_ttc = [ttc] { return ttc; };
+        d.control_vector.route_name       = [route_names](int32_t rt) -> std::string {
+            return (rt >= 0 && (size_t)rt < route_names.size()) ? route_names[(size_t)rt] : "";
+        };
+    } });
+    f.sched.cast_route_for = [&](const Request&) {
+        return active_route.load(std::memory_order_relaxed);
+    };
+
+    /* 1. Non-TTC route (concise_direct): immediate single-stream pass-through (1 submission). */
+    active_route.store(0);
+    f.sched.reply = "quick direct reply";
+    json r1 = chat_json(f, R"json({"messages":[{"role":"user","content":"hello"}],"max_tokens":64})json");
+    CHECK_EQ(r1["choices"][0]["message"]["content"].get<std::string>(), "quick direct reply");
+    CHECK(r1["choices"][0]["logprobs"].is_null());
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_EQ((int)f.sched.seen.size(), 1);
+        CHECK(f.sched.seen[0].ttc_auto_logprobs);
+    }
+
+    /* 2. math_formal unanimous canonical fast-exit: 3 streams agree on \boxed{42}, 0 synthesis. */
+    active_route.store(2);
+    branch_idx.store(0);
+    f.sched.reply_for = [&](const std::vector<int32_t>&) -> std::string {
+        const int k = branch_idx.fetch_add(1);
+        if (k == 0) return "<think>long check step 1 step 2</think>Therefore \\boxed{42}.";
+        if (k == 1) return "<think>short</think>\\boxed{ 42 }";
+        return "<think>medium check</think>Final: \\boxed{42}";
+    };
+    json r2 = chat_json(f, R"json({"messages":[{"role":"user","content":"Compute 6*7"}],"max_tokens":128})json");
+    CHECK(r2["choices"][0]["message"]["content"].get<std::string>().find("42") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        /* 1 from case 1 + 3 parallel streams from case 2 = 4 total (no 4th synthesis request). */
+        CHECK_EQ((int)f.sched.seen.size(), 4);
+    }
+
+    /* 3. python_backend disagreement -> Focused Differential Judge synthesis with pinned route
+     * and cvec_skip_answer = true (3 branches + 1 synthesis = 4 new submissions). */
+    active_route.store(1);
+    branch_idx.store(0);
+    f.sched.reply_for = [&](const std::vector<int32_t>& prompt) -> std::string {
+        std::string p;
+        for (int32_t t : prompt) if (t > 0) p.push_back((char)t);
+        if (p.find("competitive-programming judge") != std::string::npos) {
+            return "<think>Candidate 1 handles N=0 properly.</think>\n```python\ndef solve(n):\n    return max(0, n * 2)\n```";
+        }
+        const int k = branch_idx.fetch_add(1);
+        if (k == 0) return "<think>c1</think>\n```python\ndef solve(n):\n    return max(0, n * 2)\n```";
+        if (k == 1) return "<think>c2</think>\n```python\ndef solve(n):\n    return n * 2\n```";
+        return "<think>c3 broken syntax</think>\n```python\ndef solve(n):\n    return (n * 2\n```";
+    };
+    json r3 = chat_json(f, R"json({"messages":[{"role":"user","content":"Write solve(n)"}],"max_tokens":256})json");
+    const std::string c3 = r3["choices"][0]["message"]["content"].get<std::string>();
+    CHECK(c3.find("max(0, n * 2)") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        /* 4 previous + 3 branches + 1 differential judge = 8 total. */
+        REQUIRE_EQ((int)f.sched.seen.size(), 8);
+        const Request& judge_req = f.sched.seen[7];
+        CHECK_EQ(judge_req.forced_cast_route, 1);
+        CHECK(judge_req.cvec_skip_answer);
+    }
+}
+
 RAD_TEST_MAIN()

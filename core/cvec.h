@@ -99,6 +99,72 @@ struct CastThinkExitConfig {
 
 inline constexpr float kCastThinkExitHardCloseBias = 10000.0f;
 
+/* Route-triggered multi-stream synthesis Test-Time Compute (disabled by default). */
+struct CastMultiStreamTtcConfig {
+    bool                     enabled                   = false;
+    std::string              mode                      = "synthesize";
+    std::vector<std::string> routes;
+    int32_t                  n_streams                 = 3;
+    std::vector<float>       branch_temperatures       = { 0.5f, 0.7f, 0.85f };
+    int32_t                  max_synthesis_tokens      = 4096;
+    int32_t                  trigger_think_tokens      = 0;     /* 0 = immediate fork; >0 = late-fork */
+    int32_t                  math_trigger_think_tokens = 0;     /* route-specific late-fork for math_formal */
+    bool                     diverse_branches          = false; /* cognitive-perspective hints on k>=1 */
+    bool                     edge_case_synthesis       = false; /* adversarial edge-case verification */
+    float                    synth_temperature         = 0.0f;
+    int32_t                  synth_think_tail_chars    = 0;
+    bool                     canonical_fast_exit       = false; /* semantic MC/boxed/code consensus */
+    bool                     pin_parent_route          = true;  /* inherit parent route think_exit on judge */
+    bool                     deepconf_rank             = false; /* arXiv:2508.15260 W=2048 group confidence */
+    float                    deepconf_min_ratio        = 0.0f;  /* prune outlier branch < ratio * best */
+    bool                     deepconf_majority_exit    = false; /* DeepConf-weighted majority fast-exit */
+    bool                     code_syntax_filter        = false; /* filter unbalanced/stub Python blocks */
+    bool                     differential_synthesis    = false; /* concise differential judge */
+
+    void sanitize() {
+        if (mode.empty()) mode = "synthesize";
+        if (n_streams < 1) n_streams = 1;
+        if (n_streams > 8) n_streams = 8;
+        if (max_synthesis_tokens < 64) max_synthesis_tokens = 64;
+        if (max_synthesis_tokens > 32768) max_synthesis_tokens = 32768;
+        if (trigger_think_tokens < 0) trigger_think_tokens = 0;
+        if (trigger_think_tokens > 32768) trigger_think_tokens = 32768;
+        if (math_trigger_think_tokens < 0) math_trigger_think_tokens = 0;
+        if (math_trigger_think_tokens > 32768) math_trigger_think_tokens = 32768;
+        if (!std::isfinite(synth_temperature) || synth_temperature < 0.0f) synth_temperature = 0.0f;
+        if (synth_temperature > 2.0f) synth_temperature = 2.0f;
+        if (!std::isfinite(deepconf_min_ratio) || deepconf_min_ratio < 0.0f) deepconf_min_ratio = 0.0f;
+        if (deepconf_min_ratio > 0.99f) deepconf_min_ratio = 0.99f;
+        if (synth_think_tail_chars < 0) synth_think_tail_chars = 0;
+        if (synth_think_tail_chars > 16384) synth_think_tail_chars = 16384;
+        for (float& t : branch_temperatures) {
+            if (!std::isfinite(t) || t < 0.0f) t = 0.0f;
+            if (t > 2.0f) t = 2.0f;
+        }
+        if (branch_temperatures.empty())
+            branch_temperatures = { 0.5f, 0.7f, 0.85f };
+    }
+
+    bool matches_route(const std::string& route_name) const {
+        if (!enabled || route_name.empty()) return false;
+        for (const std::string& r : routes)
+            if (r == route_name) return true;
+        return false;
+    }
+
+    float branch_temp(int32_t idx, float fallback) const {
+        if (idx >= 0 && (size_t)idx < branch_temperatures.size())
+            return branch_temperatures[(size_t)idx];
+        return branch_temperatures.empty() ? fallback : branch_temperatures.back();
+    }
+};
+
+/* Pure helpers for Multi-Stream TTC DeepConf ranking, canonical consensus, and code filtering. */
+double      cast_ttc_deepconf_lowest_group(const double* token_conf, size_t n, size_t window = 2048);
+std::string cast_ttc_extract_last_fenced_code(const std::string& s);
+std::string cast_ttc_canonicalize_answer(const std::string& ans, const std::string& route_name);
+bool        cast_ttc_python_code_syntax_sane(const std::string& code);
+
 inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
                                    float pid_u, float pid_u_max = 1.0f,
                                    int64_t t_generated = -1, int64_t req_max_tokens = 0) {
@@ -230,9 +296,11 @@ struct ControlVector {
     std::vector<int32_t>     tgate_gate_first;  /* [tgate_n_gates] per-gate first layer */
     std::vector<int32_t>     tgate_gate_last;   /* [tgate_n_gates] per-gate last layer */
 
-    /* Sampler </think> logit-bias exit (default off). */
+    /* Sampler </think> logit-bias exit and route-triggered multi-stream TTC (default off). */
     CastThinkExitConfig                        cast_think_exit;
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
+    std::map<std::string, CastThinkExitConfig> cast_think_exit_by_route;
+    CastMultiStreamTtcConfig                   cast_multi_stream_ttc;
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool is_cast() const { return loaded() && mode == CvecMode::Cast && cast_n_routes > 0; }
@@ -242,7 +310,17 @@ struct ControlVector {
         if (cast_think_exit.enabled) return true;
         for (const auto& kv : cast_think_exit_by_effort)
             if (kv.second.enabled) return true;
+        for (const auto& kv : cast_think_exit_by_route)
+            if (kv.second.enabled) return true;
         return false;
+    }
+    const CastThinkExitConfig* think_exit_for_route(const std::string& route_name) const {
+        if (route_name.empty() || cast_think_exit_by_route.empty()) return nullptr;
+        const auto it = cast_think_exit_by_route.find(route_name);
+        if (it != cast_think_exit_by_route.end()) return &it->second;
+        const std::string lo = ascii_lower(route_name);
+        const auto il = cast_think_exit_by_route.find(lo);
+        return (il != cast_think_exit_by_route.end()) ? &il->second : nullptr;
     }
     const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
         if (!effort.empty() && !cast_think_exit_by_effort.empty()) {

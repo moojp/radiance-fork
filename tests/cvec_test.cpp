@@ -1582,4 +1582,145 @@ TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
     CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3) & 0xF, 4);
 }
 
+TEST(cast_multi_stream_ttc_deepconf_canonical_and_route_think_exit) {
+    /* 1. Load CAST GGUF + JSON with multi_stream_ttc and think_exit_by_route. */
+    const int64_t n = 16, n_layers = 6, hc = 4, hn = hc * n;
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen4exp" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)hn, 0.0f), hc });
+    std::vector<float> rw((size_t)(3 * hn), 0.0f);
+    rw[0] = 1.0f; rw[(size_t)(hn + 1)] = 1.0f; rw[(size_t)(2 * hn + 2)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, hc * 3 });
+    w.tensors.push_back({ "direction.1", std::vector<float>((size_t)(3 * hn), 0.1f), hc * 3 });
+
+    const char* ttc_json = R"({
+        "mode": "cast",
+        "scale": 1.0,
+        "layer_range": [1, 1],
+        "cast": {
+            "router_layer": 1,
+            "n_routes": 3,
+            "n_experts": 3,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_names": ["concise_direct", "python_backend", "math_formal"],
+            "route_map": [[-1, 0, 0], [-1, -1, 1], [-1, -1, 2]],
+            "think_exit": {
+                "enabled": true,
+                "min_think_tokens": 256,
+                "max_think_tokens": 0,
+                "pid_gate_index": 0,
+                "pid_threshold": 1.35,
+                "pid_full": 1.40,
+                "reserve_output_tokens": 4096,
+                "bias_start": 3.0,
+                "bias_max": 22.0
+            },
+            "think_exit_by_route": {
+                "concise_direct": {
+                    "min_think_tokens": 128,
+                    "max_think_tokens": 512,
+                    "pid_threshold": 0.40,
+                    "pid_full": 0.90,
+                    "reserve_output_tokens": 1024
+                },
+                "python_backend": {
+                    "max_think_tokens": 0,
+                    "reserve_output_tokens": 4096
+                }
+            },
+            "multi_stream_ttc": {
+                "enabled": true,
+                "mode": "synthesize",
+                "routes": ["python_backend", "math_formal"],
+                "n_streams": 3,
+                "branch_temperatures": [0.5, 0.7, 0.85],
+                "max_synthesis_tokens": 18432,
+                "trigger_think_tokens": 0,
+                "math_trigger_think_tokens": 4096,
+                "diverse_branches": true,
+                "canonical_fast_exit": true,
+                "pin_parent_route": true,
+                "deepconf_rank": true,
+                "deepconf_min_ratio": 0.72,
+                "deepconf_majority_exit": true,
+                "code_syntax_filter": true,
+                "differential_synthesis": true
+            }
+        }
+    })";
+
+    const Loaded ld = load(w, n, n_layers, "ttc-routes.gguf", ttc_json, "qwen4exp");
+    if (ld.rc != RAD_OK) std::fprintf(stderr, "ttc load err: %s\n", ld.err.c_str());
+    REQUIRE_EQ(ld.rc, RAD_OK);
+    CHECK(ld.cv.has_think_exit());
+
+    const auto* te_short = ld.cv.think_exit_for_route("concise_direct");
+    const auto* te_py    = ld.cv.think_exit_for_route("python_backend");
+    CHECK(te_short != nullptr && te_py != nullptr);
+    if (te_short && te_py) {
+        CHECK(te_short->enabled);
+        CHECK_EQ(te_short->max_think_tokens, 512);
+        CHECK_NEAR(te_short->pid_threshold, 0.40, 1e-5);
+        CHECK(te_py->enabled);
+        CHECK_EQ(te_py->max_think_tokens, 0);
+        CHECK_NEAR(te_py->pid_threshold, 1.35, 1e-5);
+    }
+    CHECK(ld.cv.think_exit_for_route("nonexistent") == nullptr);
+
+    const auto& mt = ld.cv.cast_multi_stream_ttc;
+    CHECK(mt.enabled);
+    CHECK_EQ(mt.n_streams, 3);
+    CHECK_EQ(mt.max_synthesis_tokens, 18432);
+    CHECK_EQ(mt.math_trigger_think_tokens, 4096);
+    CHECK(mt.matches_route("python_backend"));
+    CHECK(mt.matches_route("math_formal"));
+    CHECK(!mt.matches_route("concise_direct"));
+    CHECK_NEAR(mt.branch_temp(0, 1.0f), 0.50f, 1e-6);
+    CHECK_NEAR(mt.branch_temp(2, 1.0f), 0.85f, 1e-6);
+    CHECK(mt.deepconf_rank && mt.differential_synthesis && mt.code_syntax_filter);
+    CHECK_NEAR(mt.deepconf_min_ratio, 0.72f, 1e-6);
+
+    /* 2. Request::cvec_skip_answer bypasses phase 4 on synthesis sub-requests without tools. */
+    rad::CvecCastState st{};
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, /*skip_answer_on_tools=*/false);
+    rad::Request r{};
+    r.prompt = { 1, 2, 3, 4 };
+    r.output = { 10, 20, 21, 99, 30 };
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open  = 10;
+    r.sp.reasoning.close = 99;
+    r.cvec_skip_answer   = true;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 5, st), 2);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 6, st), 3);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 0);
+    rad::StepEntry se{};
+    se.req = &r; se.ctx_len = 4; se.n_tokens = 1;
+    rad::AdvCvecInit ai{};
+    rad::cvec_fill_init(se, st, &ai);
+    CHECK_EQ(ai.skip_answer, 1);
+
+    /* 3. DeepConf sliding-window lowest-group confidence. */
+    const double confs[8] = { 10.0, 12.0, 11.0, 9.0, 2.0, 4.0, 3.0, 11.0 };
+    /* Windows of W=4: [10,12,11,9]=10.5, [12,11,9,2]=8.5, [11,9,2,4]=6.5, [9,2,4,3]=4.5, [2,4,3,11]=5.0 */
+    CHECK_NEAR(rad::cast_ttc_deepconf_lowest_group(confs, 8, 4), 4.5, 1e-9);
+    CHECK_NEAR(rad::cast_ttc_deepconf_lowest_group(confs, 8, 2048), 7.75, 1e-9);
+
+    /* 4. Canonical answer extraction (STEM \boxed, GPQA MC, Python code normalization). */
+    CHECK_EQ(rad::cast_ttc_canonicalize_answer("Thus \\boxed{(C)}.", "math_formal"), "MC:C");
+    CHECK_EQ(rad::cast_ttc_canonicalize_answer("Result: \\boxed{\\frac{1}{2}}", "math_formal"), "BOX:\\frac{1}{2}");
+    CHECK_EQ(rad::cast_ttc_canonicalize_answer("Checking all options, the final answer is **D**.", "math_formal"), "MC:D");
+    const std::string py_a = "Explanation:\n```python\n# comment\ndef solve(x):  \n    return x + 1\n```\n";
+    const std::string py_b = "```py\ndef solve(x):\n    # inner comment\n    return x + 1   \n```";
+    CHECK_EQ(rad::cast_ttc_canonicalize_answer(py_a, "python_backend"),
+             rad::cast_ttc_canonicalize_answer(py_b, "python_backend"));
+
+    /* 5. Python syntax sanity filter. */
+    CHECK(rad::cast_ttc_python_code_syntax_sane(
+        "def f(s):\n    '''unbalanced ( inside docstring'''\n    return [x for x in s if x != ')']\n"));
+    CHECK(!rad::cast_ttc_python_code_syntax_sane("def f(x):\n    return (x + 1\n"));
+    CHECK(!rad::cast_ttc_python_code_syntax_sane("def f(x):\n    s = 'unterminated\n    return s\n"));
+    CHECK(!rad::cast_ttc_python_code_syntax_sane("# only a comment, no body\nx = 1\n"));
+}
+
 RAD_TEST_MAIN()

@@ -109,6 +109,9 @@ struct Deps {
         std::function<void(bool)>    set_default;
         std::function<bool()>        is_add;
         std::function<std::string()> json;
+        /* Route-triggered multi-stream synthesis TTC policy & route-name lookup. */
+        std::function<CastMultiStreamTtcConfig()> multi_stream_ttc;
+        std::function<std::string(int32_t)>       route_name;
         /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single
          * vector above is the whole feature. With it a request's `control_vector` may name a
          * slot, `acquire` claims the one a request runs with, and the rest serve
@@ -604,7 +607,14 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const std::function<bool()>* gone = nullptr);
+                     const std::function<bool()>* gone = nullptr,
+                     bool capture_cast_route = false);
+    HttpResponse finish_blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                            std::vector<Generation> gens);
+    HttpResponse finish_streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                             std::vector<Generation> gens);
+    HttpResponse ttc_chat_completion(const HttpRequest& req, OaiRequest& r,
+                                     const CastMultiStreamTtcConfig& ttc);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

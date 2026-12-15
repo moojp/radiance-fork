@@ -187,6 +187,13 @@ struct OaiRequest {
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
+    /* Internal flags for route-triggered multi_stream_ttc sub-requests (prevents recursion). */
+    bool    internal_ttc_subreq  = false;
+    bool    ttc_auto_logprobs    = false;
+    bool    ttc_synthesized      = false;
+    int32_t forced_cast_route    = -1;
+    bool    forced_cvec_skip_ans = false;
+
     int64_t n_choices() const {
         if (n <= 0 || prompts.empty()) return 0;
         if ((uint64_t)prompts.size() > (uint64_t)INT64_MAX / (uint64_t)n) return INT64_MAX;

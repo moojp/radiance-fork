@@ -455,9 +455,11 @@ struct CastPackageJson {
     int64_t                         cast_ood_whiten_mode = 0;
     bool                            has_ood_whiten_mode  = false;
     float                           cast_ood_max_dist    = 0.0f;
-    /* Sampler </think> logit-bias exit (optional). */
+    /* Sampler </think> logit-bias exit and route-triggered multi-stream TTC (optional). */
     CastThinkExitConfig                        cast_think_exit;
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
+    std::map<std::string, CastThinkExitConfig> cast_think_exit_by_route;
+    CastMultiStreamTtcConfig                   cast_multi_stream_ttc;
     /* Per-token soft-ramp gate metadata (optional). */
     bool                       has_token_gates      = false;
     bool                       has_tgate_gate_layer = false;
@@ -887,6 +889,62 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                         out->cast_think_exit_by_effort[ek] = ec;
                     }
                 }
+                if (const auto tebr = cj->find("think_exit_by_route"); tebr != cj->end() && tebr->is_object()) {
+                    for (auto it = tebr->begin(); it != tebr->end(); ++it) {
+                        CastThinkExitConfig rc = out->cast_think_exit;
+                        if (out->cast_think_exit.enabled) rc.enabled = true;
+                        RAD_TRY(parse_think_exit_obj(it.value(), "cast.think_exit_by_route." + it.key(), &rc));
+                        out->cast_think_exit_by_route[it.key()] = rc;
+                    }
+                }
+                if (const auto ms = cj->find("multi_stream_ttc"); ms != cj->end() && ms->is_object()) {
+                    CastMultiStreamTtcConfig& tc = out->cast_multi_stream_ttc;
+                    if (const auto f = ms->find("enabled"); f != ms->end() && f->is_boolean())
+                        tc.enabled = f->get<bool>();
+                    if (const auto f = ms->find("mode"); f != ms->end() && f->is_string())
+                        tc.mode = f->get<std::string>();
+                    if (const auto f = ms->find("routes"); f != ms->end() && f->is_array()) {
+                        tc.routes.clear();
+                        for (const auto& rv : *f)
+                            if (rv.is_string()) tc.routes.push_back(rv.get<std::string>());
+                    }
+                    if (const auto f = ms->find("n_streams"); f != ms->end() && f->is_number_integer())
+                        tc.n_streams = (int32_t) f->get<int64_t>();
+                    if (const auto f = ms->find("branch_temperatures"); f != ms->end() && f->is_array()) {
+                        tc.branch_temperatures.clear();
+                        for (const auto& tv : *f)
+                            if (tv.is_number()) tc.branch_temperatures.push_back((float) tv.get<double>());
+                    }
+                    if (const auto f = ms->find("max_synthesis_tokens"); f != ms->end() && f->is_number_integer())
+                        tc.max_synthesis_tokens = (int32_t) f->get<int64_t>();
+                    if (const auto f = ms->find("trigger_think_tokens"); f != ms->end() && f->is_number_integer())
+                        tc.trigger_think_tokens = (int32_t) f->get<int64_t>();
+                    if (const auto f = ms->find("math_trigger_think_tokens"); f != ms->end() && f->is_number_integer())
+                        tc.math_trigger_think_tokens = (int32_t) f->get<int64_t>();
+                    if (const auto f = ms->find("diverse_branches"); f != ms->end() && f->is_boolean())
+                        tc.diverse_branches = f->get<bool>();
+                    if (const auto f = ms->find("edge_case_synthesis"); f != ms->end() && f->is_boolean())
+                        tc.edge_case_synthesis = f->get<bool>();
+                    if (const auto f = ms->find("synth_temperature"); f != ms->end() && f->is_number())
+                        tc.synth_temperature = (float) f->get<double>();
+                    if (const auto f = ms->find("synth_think_tail_chars"); f != ms->end() && f->is_number_integer())
+                        tc.synth_think_tail_chars = (int32_t) f->get<int64_t>();
+                    if (const auto f = ms->find("canonical_fast_exit"); f != ms->end() && f->is_boolean())
+                        tc.canonical_fast_exit = f->get<bool>();
+                    if (const auto f = ms->find("pin_parent_route"); f != ms->end() && f->is_boolean())
+                        tc.pin_parent_route = f->get<bool>();
+                    if (const auto f = ms->find("deepconf_rank"); f != ms->end() && f->is_boolean())
+                        tc.deepconf_rank = f->get<bool>();
+                    if (const auto f = ms->find("deepconf_min_ratio"); f != ms->end() && f->is_number())
+                        tc.deepconf_min_ratio = (float) f->get<double>();
+                    if (const auto f = ms->find("deepconf_majority_exit"); f != ms->end() && f->is_boolean())
+                        tc.deepconf_majority_exit = f->get<bool>();
+                    if (const auto f = ms->find("code_syntax_filter"); f != ms->end() && f->is_boolean())
+                        tc.code_syntax_filter = f->get<bool>();
+                    if (const auto f = ms->find("differential_synthesis"); f != ms->end() && f->is_boolean())
+                        tc.differential_synthesis = f->get<bool>();
+                    tc.sanitize();
+                }
                 if (const auto orank = cj->find("ood_rank"); orank != cj->end()) {
                     if (!orank->is_number_integer() || orank->get<int64_t>() < 0) {
                         *why = "control vector " + path + ": cast.ood_rank must be a non-negative integer";
@@ -1165,6 +1223,8 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
     if (pj.has_cast_obj) {
         out->cast_think_exit           = pj.cast_think_exit;
         out->cast_think_exit_by_effort = pj.cast_think_exit_by_effort;
+        out->cast_think_exit_by_route  = pj.cast_think_exit_by_route;
+        out->cast_multi_stream_ttc     = pj.cast_multi_stream_ttc;
     }
 
     int64_t cast_hc = 0;
@@ -2591,6 +2651,210 @@ void CvecSlots::close() {
     std::lock_guard<std::mutex> lk(s_->mu);
     s_->closed = true;
     s_->cv.notify_all();
+}
+
+namespace {
+
+std::string ttc_trim_sv(std::string_view sv) {
+    size_t a = 0, b = sv.size();
+    while (a < b && std::isspace((unsigned char)sv[a])) ++a;
+    while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
+    return std::string(sv.substr(a, b - a));
+}
+
+std::string ttc_utf8_tail(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t start = s.size() - max_bytes;
+    while (start < s.size() && ((unsigned char)s[start] & 0xC0) == 0x80) ++start;
+    return s.substr(start);
+}
+
+}  /* namespace */
+
+double cast_ttc_deepconf_lowest_group(const double* token_conf, size_t n, size_t window) {
+    if (!token_conf || n == 0) return 0.0;
+    const size_t W = std::min(n, std::max<size_t>(1, window));
+    double win_sum = 0.0;
+    for (size_t i = 0; i < W; ++i) win_sum += token_conf[i];
+    double best_min = win_sum / (double)W;
+    for (size_t i = W; i < n; ++i) {
+        win_sum += token_conf[i] - token_conf[i - W];
+        const double g_score = win_sum / (double)W;
+        if (g_score < best_min) best_min = g_score;
+    }
+    return best_min;
+}
+
+std::string cast_ttc_extract_last_fenced_code(const std::string& s) {
+    size_t pos = 0;
+    std::string last_block;
+    while (true) {
+        const size_t open = s.find("```", pos);
+        if (open == std::string::npos) break;
+        const size_t nl = s.find('\n', open + 3);
+        if (nl == std::string::npos) break;
+        const size_t close = s.find("```", nl + 1);
+        if (close == std::string::npos) break;
+        last_block = ttc_trim_sv(std::string_view(s).substr(nl + 1, close - (nl + 1)));
+        pos = close + 3;
+    }
+    return last_block;
+}
+
+std::string cast_ttc_canonicalize_answer(const std::string& ans, const std::string& route_name) {
+    if (ans.empty()) return {};
+    if (route_name == "python_backend") {
+        std::string code = cast_ttc_extract_last_fenced_code(ans);
+        if (code.empty()) code = ttc_trim_sv(ans);
+        std::string norm;
+        norm.reserve(code.size());
+        size_t i = 0;
+        while (i < code.size()) {
+            size_t eol = code.find('\n', i);
+            if (eol == std::string::npos) eol = code.size();
+            std::string_view line(code.data() + i, eol - i);
+            while (!line.empty() && (line.back() == ' ' || line.back() == '\r' || line.back() == '\t'))
+                line.remove_suffix(1);
+            size_t first_ns = 0;
+            while (first_ns < line.size() && (line[first_ns] == ' ' || line[first_ns] == '\t'))
+                ++first_ns;
+            if (first_ns < line.size() && line[first_ns] != '#') {
+                if (!norm.empty()) norm += '\n';
+                norm.append(line.data(), line.size());
+            }
+            i = eol + 1;
+        }
+        return norm.empty() ? std::string() : ("PY:" + norm);
+    }
+
+    /* 1. Extract last \boxed{...} with balanced brace matching. */
+    const size_t bpos = ans.rfind("\\boxed{");
+    if (bpos != std::string::npos) {
+        const size_t start = bpos + 7;
+        int depth = 1;
+        size_t cur = start;
+        while (cur < ans.size() && depth > 0) {
+            if (ans[cur] == '{') ++depth;
+            else if (ans[cur] == '}') --depth;
+            ++cur;
+        }
+        if (depth == 0 && cur > start + 1) {
+            const std::string inner = ttc_trim_sv(std::string_view(ans).substr(start, cur - start - 1));
+            std::string clean;
+            for (char ch : inner) {
+                if (!std::isspace((unsigned char)ch) && ch != '$' && ch != '*') clean += ch;
+            }
+            if (clean.size() == 3 && clean[0] == '(' && clean[2] == ')' &&
+                clean[1] >= 'A' && clean[1] <= 'J')
+                return std::string("MC:") + clean[1];
+            if (clean.size() == 1 && clean[0] >= 'A' && clean[0] <= 'J')
+                return std::string("MC:") + clean[0];
+            if (!clean.empty()) return "BOX:" + clean;
+        }
+    }
+
+    /* 2. Scan tail 320 chars for explicit multiple-choice final answer (GPQA / STEM MC). */
+    const std::string tail = ttc_utf8_tail(ans, 320);
+    auto match_mc_after = [&](std::string_view kw) -> char {
+        std::string low;
+        low.reserve(tail.size());
+        for (char c : tail) low += (char)std::tolower((unsigned char)c);
+        const size_t p = low.rfind(kw);
+        if (p == std::string::npos) return 0;
+        size_t k = p + kw.size();
+        while (k < tail.size() &&
+               (std::isspace((unsigned char)tail[k]) || tail[k] == ':' || tail[k] == '*' ||
+                tail[k] == '(' || tail[k] == '$' || tail[k] == '['))
+            ++k;
+        if (k < tail.size() && tail[k] >= 'A' && tail[k] <= 'J') {
+            const size_t nxt = k + 1;
+            if (nxt == tail.size() || !std::isalnum((unsigned char)tail[nxt]))
+                return tail[k];
+        }
+        return 0;
+    };
+    for (std::string_view kw : { std::string_view("correct answer is"),
+                                 std::string_view("final answer is"),
+                                 std::string_view("final answer"),
+                                 std::string_view("correct option is"),
+                                 std::string_view("correct choice is"),
+                                 std::string_view("answer is"),
+                                 std::string_view("answer:") }) {
+        if (char mc = match_mc_after(kw)) return std::string("MC:") + mc;
+    }
+
+    const size_t last_nl = tail.rfind('\n');
+    const std::string last_line = ttc_trim_sv(
+        last_nl == std::string::npos ? std::string_view(tail)
+                                     : std::string_view(tail).substr(last_nl + 1));
+    std::string stripped;
+    for (char c : last_line) {
+        if (c != '*' && c != '(' && c != ')' && c != '.' && c != '$' && !std::isspace((unsigned char)c))
+            stripped += c;
+    }
+    if (stripped.size() == 1 && stripped[0] >= 'A' && stripped[0] <= 'J')
+        return std::string("MC:") + stripped[0];
+
+    if (ans.size() <= 96) {
+        std::string compact;
+        for (char c : ans) {
+            if (!std::isspace((unsigned char)c) && c != '*' && c != '$')
+                compact += (char)std::tolower((unsigned char)c);
+        }
+        if (!compact.empty()) return "SHORT:" + compact;
+    }
+    return {};
+}
+
+bool cast_ttc_python_code_syntax_sane(const std::string& code) {
+    if (code.size() < 8) return false;
+    std::vector<char> stk;
+    size_t i = 0;
+    const size_t n = code.size();
+    while (i < n) {
+        const char c = code[i];
+        if (c == '#') {
+            while (i < n && code[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            const bool triple = (i + 2 < n && code[i + 1] == c && code[i + 2] == c);
+            i += triple ? 3 : 1;
+            bool closed = false;
+            while (i < n) {
+                if (code[i] == '\\') { i += 2; continue; }
+                if (triple) {
+                    if (i + 2 < n && code[i] == c && code[i + 1] == c && code[i + 2] == c) {
+                        i += 3;
+                        closed = true;
+                        break;
+                    }
+                    ++i;
+                } else {
+                    if (code[i] == '\n') return false;
+                    if (code[i] == c) { ++i; closed = true; break; }
+                    ++i;
+                }
+            }
+            if (!closed) return false;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') {
+            stk.push_back(c);
+        } else if (c == ')' || c == ']' || c == '}') {
+            const char want = (c == ')') ? '(' : (c == ']' ? '[' : '{');
+            if (stk.empty() || stk.back() != want) return false;
+            stk.pop_back();
+        }
+        ++i;
+    }
+    if (!stk.empty()) return false;
+    return (code.find("def ") != std::string::npos) ||
+           (code.find("class ") != std::string::npos) ||
+           (code.find("import ") != std::string::npos) ||
+           (code.find("print(") != std::string::npos) ||
+           (code.find("for ") != std::string::npos) ||
+           (code.find("return ") != std::string::npos);
 }
 
 }  /* namespace rad */

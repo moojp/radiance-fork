@@ -848,6 +848,18 @@ struct Request {
     /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
      * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
     bool                 has_tools = false;
+    /* True when an internal TTC synthesis sub-request explicitly bypasses Answer-phase steering. */
+    bool                 cvec_skip_answer = false;
+    /* Optional shared atomic where Engine publishes the latched CAST route index after prefill
+     * (-2 = pending, -1 = abstained, >= 0 = route index) for route-triggered multi_stream_ttc. */
+    std::shared_ptr<std::atomic<int32_t>> cast_route_out;
+    /* True when Server armed internal logprobs solely for DeepConf TTC ranking; Engine drops
+     * sp.n_probs back to -1 right after prefill if the latched route is not a TTC route so
+     * non-TTC routes incur zero logprobs kernel/collective/D2H overhead during decode. */
+    bool                 ttc_auto_logprobs = false;
+    /* Optional pinned CAST route override (>= 0) inherited by internal TTC synthesis sub-requests
+     * so synthesis keeps the parent task's think_exit budget. */
+    int32_t              forced_cast_route = -1;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
