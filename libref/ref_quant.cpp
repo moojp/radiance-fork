@@ -496,14 +496,14 @@ int ref_gram_accum(const RadArgs* a, RadStream) {
  * An int8 `q` (an int8 linear's input, ActQ::q8_fed) takes quant_act_i8g's codes instead, scale
  * amax / 127, as libr4d's fused quantisers write them. */
 static inline void fp8_row(const float* v, int64_t n, int64_t g, const RadTensor* q,
-                           const RadTensor* s, int64_t r) {
+                           const RadTensor* s, int64_t r, bool ue8m0 = false) {
     const int64_t ngrp = (n + g - 1) / g;
     const int64_t qb = rowoff(q, r, n), qs = laststride(q);
     const float top = q->dtype == RAD_I8 ? 127.0f : 448.0f;
     for (int64_t gi = 0; gi < ngrp; ++gi) {
         const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
         const float sc = q8_group([&](int64_t i) { return v[k0 + i]; }, k1 - k0, top, q,
-                                   qb + k0 * qs, qs);
+                                   qb + k0 * qs, qs, ue8m0);
         stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
     }
 }
@@ -573,10 +573,14 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
-    static const char* kActs[] = { "silu", "sigmoid" };
-    const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
     if (n <= 0) return RAD_E_SHAPE;
-    if (act != 0 && act != 1) return RAD_E_INVAL;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
@@ -593,12 +597,14 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
         for (int64_t i = 0; i < n; ++i) {
             const float gt = ldt(gu, gb + i * gs);
             const float up = ldt(gu, gb + (n + i) * gs);
-            const float sg = act_sigmoid(gt);
-            const uint16_t h = f32_to_bf16((act == 0 ? gt * sg : sg) * up);
+            const float prod = (act == 2)
+                ? act_situ_gate(gt, gcap) * act_situ_up(up, ucap)
+                : ((act == 0 ? gt * act_sigmoid(gt) : act_sigmoid(gt)) * up);
+            const uint16_t h = f32_to_bf16(prod);
             if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
             v[(size_t)i] = bf16_to_f32(h);
         }
-        fp8_row(v.data(), n, g, q, s, r);
+        fp8_row(v.data(), n, g, q, s, r, ue8m0);
     }
     return RAD_OK;
 }

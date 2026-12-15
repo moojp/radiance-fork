@@ -131,7 +131,7 @@ __device__ __forceinline__ void quant_act_fp8_body(
 }
 
 // Per-32 E4M3 quantiser (ERNIE-5.5 D0 mxfp8): four 8-lane sub-groups per wave so every active wave
-// keeps all 32 lanes converging on sub-group shuffles.
+// keeps all 32 lanes converging on sub-group DPP reductions.
 template <bool UE8M0, bool CHAIN>
 __device__ __forceinline__ void quant_act_fp8_g32_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
@@ -142,20 +142,29 @@ __device__ __forceinline__ void quant_act_fp8_g32_body(
     const uint32_t sub = lane >> 3, slane = lane & 7u;
     const size_t xrow = (size_t)row * x_ld;
     const size_t qrow = (size_t)row * q_ld;
+    const bool x_vec_al = (((uintptr_t)(x + xrow) & 7u) == 0u);
 
     for (uint32_t wbase = wave * 4u; wbase < nkb; wbase += kWaves * 4u) {
         const uint32_t kb = wbase + sub;
         const uint32_t c0 = kb * 32u + slane * 4u;
-        float v[4], m = 0.0f;
+        float v[4];
+        if (x_vec_al && c0 + 4u <= K) {
+            const uint2 xv = *reinterpret_cast<const uint2*>(x + xrow + c0);
+            v[0] = __uint_as_float((xv.x & 0xFFFFu) << 16);
+            v[1] = __uint_as_float(xv.x & 0xFFFF0000u);
+            v[2] = __uint_as_float((xv.y & 0xFFFFu) << 16);
+            v[3] = __uint_as_float(xv.y & 0xFFFF0000u);
+        } else {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t c = c0 + (uint32_t)j;
-            v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
-            m = fmaxf(m, fabsf(v[j]));
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t c = c0 + (uint32_t)j;
+                v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+            }
         }
-        m = fmaxf(m, __shfl_xor(m, 4, 32));
-        m = fmaxf(m, __shfl_xor(m, 2, 32));
-        m = fmaxf(m, __shfl_xor(m, 1, 32));
+        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        m = fmaxf(m, r4d_xor_lane<4>(m));
+        m = fmaxf(m, r4d_xor_lane<2>(m));
+        m = fmaxf(m, r4d_xor_lane<1>(m));
         const float sc = m > 0.0f
             ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
             : 1.0f;
