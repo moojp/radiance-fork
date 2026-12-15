@@ -106,6 +106,7 @@ struct ParcelLayout {
         int64_t per_head_bytes = 0;     /* layer_bytes_per_block / n_head_kv */
         int64_t total_layer_bytes = 0;  /* logical TP=1 layer_bytes_per_block */
         bool    replicated = false;     /* every rank holds all heads identically */
+        bool    drafter = false;        /* a drafter's own cache (KVGroupPlan::drafter) */
         int64_t pre_group_off = 0;      /* rank 0 byte offset inside a host slot (compat) */
         std::vector<int64_t> rank_host_off;     /* byte offset inside a host slot per rank */
         std::vector<int64_t> rank_group_off;    /* byte offset inside rank r's TierExec staging slot */
@@ -127,6 +128,9 @@ struct ParcelLayout {
         int64_t total_layer_bytes = 0;  /* logical TP=1 layer bytes (state or window block) */
         bool    replicated = false;
         bool    drafter = false;
+        /* RAD_KV_LINEAR only (rad_kv_group_block_local): nothing in the state is read at a
+         * multiple of this many tokens; 0 when not declared. */
+        int64_t block_local = 0;
         /* RAD_KV_CONV stacked channel parts per rank (from the conv1d weight's row_parts, e.g.
          * Qwen3.5/3.8 GDN [q|k|v] = {k_dim, k_dim, v_dim}). When `rank_conv_parts` is populated
          * (sized tp), it carries exact per-rank part sizes (supporting uneven splits); otherwise
@@ -140,6 +144,10 @@ struct ParcelLayout {
     };
 
     static bool snap_effective_offs(const SnapGroup& g, int32_t tp_n, std::vector<int64_t>* offs);
+    /* A block-local linear state the two ends size apart (an indexer tail whose ring follows the
+     * speculation depth): a hand-off cut on `block_tokens`, a multiple of its block, reads none
+     * of it, so the parcel leaves it behind rather than slicing it. */
+    static bool snap_left_behind(const SnapGroup& pg, const SnapGroup& dg, int64_t block_tokens);
     static bool conv_effective_parts(const SnapGroup& g, int32_t tp_n,
                                      std::vector<std::vector<int64_t>>* out,
                                      std::vector<int64_t>* part_totals);

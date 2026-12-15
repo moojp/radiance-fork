@@ -79,7 +79,8 @@ struct RecMap {
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
                   bool dense = false; size_t decl_op = 0;
-                  int64_t head_off = -1, n_head_all = 0; };   /* rad_kv_group_head_span */
+                  int64_t head_off = -1, n_head_all = 0;      /* rad_kv_group_head_span */
+                  int64_t block_local = 0; };                 /* rad_kv_group_block_local */
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -552,6 +553,14 @@ extern "C" int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head
         return RAD_E_INVAL;
     k.head_off = head_off;
     k.n_head_all = n_head_all;
+    return RAD_OK;
+}
+
+extern "C" int rad_kv_group_block_local(RadBuilder* b, rad_kvgroup g, int64_t block) {
+    if (!b || g == 0 || g > b->kv_groups.size() || block <= 0) return RAD_E_INVAL;
+    RecKV& k = b->kv_groups[g - 1];
+    if (k.d.kind != RAD_KV_LINEAR) return RAD_E_INVAL;
+    k.block_local = block;
     return RAD_OK;
 }
 

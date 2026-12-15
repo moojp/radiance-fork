@@ -2253,6 +2253,9 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
                            k.name.find("kv_ple_") != std::string::npos) {
                     CHECK_EQ(k.head_off, (int64_t)0);
                     CHECK_EQ(k.n_head_all, k.d.n_head_kv);
+                    /* The tail's ring follows max_spec; it is block-local to the QSA ratio. */
+                    if (k.name.find("kv_qsa_tail") != std::string::npos)
+                        CHECK_EQ(k.block_local, (int64_t)4);
                     ++seen;
                 }
             }

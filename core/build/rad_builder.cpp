@@ -1232,6 +1232,24 @@ int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_
     return RAD_OK;
 }
 
+int Builder::kv_group_block_local(rad_kvgroup h, int64_t block) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_block_local after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_block_local: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (block <= 0 || prog_.kv_groups[h].decl.kind != RAD_KV_LINEAR) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_block_local takes a linear group and a block "
+            "of at least one token (%lld)", prog_.kv_groups[h].name.c_str(), (long long)block);
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].block_local = block;
+    return RAD_OK;
+}
+
 /* ================================================================== name map */
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
@@ -3279,6 +3297,11 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_head_span(g, head_off, n_head_all);
+}
+
+int rad_kv_group_block_local(RadBuilder* b, rad_kvgroup g, int64_t block) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_block_local(g, block);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {

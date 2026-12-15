@@ -1071,6 +1071,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.qsacfg.kv_tail) return RAD_E_INVAL;
             /* Whole on every rank, as the block keys are. */
             RAD_ARCH_TRY(rad_kv_group_head_span(b, m.qsacfg.kv_tail, 0, 1));
+            /* Its ring follows max_spec, but a step starting on the block grid reads none of it
+             * (qsa_work reads the tail only for a block begun before the step), so a hand-off
+             * between engines speculating to different depths leaves it behind. */
+            RAD_ARCH_TRY(rad_kv_group_block_local(b, m.qsacfg.kv_tail, m.qsacfg.ratio));
         }
     }
 

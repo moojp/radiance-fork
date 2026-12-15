@@ -793,6 +793,13 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
  * known without assuming monotonic even sharding. Additive export. */
 int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all);
 
+/* The linear group `g` holds only the unfinished `block`-token block's state (an indexer's raw
+ * keys waiting for their block key): a step that starts at a multiple of `block` reads none of
+ * it. Its size may then follow the engine's speculation depth (a ring of block + max_spec), and a
+ * hand-off cut on that grid (docs/DISAGG.md) leaves it behind when the two ends size it apart,
+ * instead of refusing the parcel. Additive export. */
+int rad_kv_group_block_local(RadBuilder* b, rad_kvgroup g, int64_t block);
+
 /* The group is read over its whole history every decode step (an indexer's block keys), so it
  * cannot stream. While a sibling group streams, its carve holds every sequence's full context
  * rather than the split's share, as the sibling's host mirror holds --max-num-seqs sequences.

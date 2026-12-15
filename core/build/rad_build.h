@@ -166,6 +166,7 @@ public:
     int kv_group_dense_read(rad_kvgroup g);
     int kv_group_replicated(rad_kvgroup g);
     int kv_group_head_span(rad_kvgroup g, int64_t head_off, int64_t n_head_all);
+    int kv_group_block_local(rad_kvgroup g, int64_t block);
 
     /* Finalise: weight first/last use, KV group geometry, buffer liveness and packing. Returns
      * RAD_OK, or the first structural error class. Resolution misses are not errors here: an

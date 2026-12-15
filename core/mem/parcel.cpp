@@ -213,6 +213,13 @@ bool ParcelLayout::conv_slice_spans(const SnapGroup& pg, int32_t pre_tp,
     return true;
 }
 
+bool ParcelLayout::snap_left_behind(const SnapGroup& pg, const SnapGroup& dg,
+                                    int64_t block_tokens) {
+    return pg.kind == RAD_KV_LINEAR && dg.kind == RAD_KV_LINEAR && pg.block_local > 0 &&
+           pg.block_local == dg.block_local && block_tokens > 0 &&
+           block_tokens % pg.block_local == 0 && pg.total_layer_bytes != dg.total_layer_bytes;
+}
+
 bool ParcelLayout::snap_slice_spans(const SnapGroup& pg, int32_t pre_tp,
                                     const SnapGroup& dg, int32_t dec_tp,
                                     std::vector<ParcelSnapSpan>* out) {
@@ -256,6 +263,16 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec, std::string* why) const
     if ((int32_t)rank_ck_off.size() != tp || (int32_t)rank_ck_bytes.size() != tp ||
         (int32_t)dec.rank_ck_off.size() != dec.tp || (int32_t)dec.rank_ck_bytes.size() != dec.tp)
         return no("checkpoint rank tables do not match tp");
+    auto has_drafter = [](const ParcelLayout& L) {
+        for (const PagedGroup& g : L.paged_groups) if (g.drafter) return true;
+        for (const SnapGroup& g : L.snap_groups) if (g.drafter) return true;
+        return false;
+    };
+    if (has_drafter(dec) && !has_drafter(*this))
+        return no("the decode end's parcels carry a drafter's own cache (a drafter with no "
+                  "sliding window, or --checkpoint-draft-window), which a prefill end that runs "
+                  "no drafter cannot fill; a sliding-window drafter refills its window on the "
+                  "decode end instead");
     if (paged_groups.size() != dec.paged_groups.size() ||
         snap_groups.size() != dec.snap_groups.size())
         return no("group counts differ");
@@ -303,6 +320,7 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec, std::string* why) const
                 return no(std::string("conv group: width, element size or slots differ") + " (group " + std::to_string(i) + ")");
             if (!conv_slice_spans(pg, tp, dg, dec.tp)) return no(std::string("conv group: channels cannot be sliced") + " (group " + std::to_string(i) + ")");
         } else {
+            if (snap_left_behind(pg, dg, block_tokens)) continue;
             if (pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
                 return no(std::string("state group: whole-layer bytes differ") + " (group " + std::to_string(i) + ")");
             if (!snap_slice_spans(pg, tp, dg, dec.tp)) return no(std::string("state group: heads cannot be sliced") + " (group " + std::to_string(i) + ")");
@@ -386,6 +404,7 @@ void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
                 }
             }
         } else {
+            if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) continue;
             const int64_t n_units = (dg.kind == RAD_KV_WINDOW ? dg.window_blocks : 1) * nl;
             if (!ParcelLayout::snap_slice_spans(pg, pre.tp, dg, dec.tp, &spans)) continue;
             for (const ParcelSnapSpan& sp : spans) {

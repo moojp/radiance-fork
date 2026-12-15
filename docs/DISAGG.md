@@ -95,8 +95,18 @@ The pipeline's parcels are *staged* (`ParcelLayout::staged`): each rank holds ev
 stage's layers, and each group carries, per rank, the consumer's index of each local layer, so
 every copy (P2P push, host import, snapshot) moves runs of whole layers from the stage that
 computed them into the decode rank's head slice. A producer and consumer on the same card copy
-within it. Decode runs without a drafter for now: a pipeline declares no draft head, so a decode
-engine that speculates declares groups its parcels lack and is refused.
+within it.
+
+The decode engine may speculate though the pipeline declares no draft head. A sliding-window
+drafter's own cache is not prefix-cached, so it never rides in a parcel: the hand-off cut leaves
+the drafter's window (`draft_refill`) for the decode end to compute, and its drafter context pass
+refills the window there, as after any prefix hit. That costs one window of prompt computed on the
+decode engine. The indexer's tail state, whose ring grows with the speculation depth, is block-local
+(`rad_kv_group_block_local`): the cut lies on its block grid, where nothing in it is read, so the
+parcel leaves it behind. A drafter whose cache is prefix-cached (no sliding window), or a decode
+end with `--checkpoint-draft-window`, puts the drafter's cache in its parcels, and a pipeline
+producer, which runs no drafter, is refused by name. An MTP head likewise needs its layer's KV
+over the whole prompt, which only an engine that runs the head computes.
 
 ---
 

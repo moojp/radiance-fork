@@ -633,6 +633,7 @@ int Engine::configure_kv() {
                         ParcelLayout::PagedGroup pg;
                         pg.n_layers = p0->n_layers;
                         pg.block_size = p0->block_size;
+                        pg.drafter = p0->drafter;
                         bool rep = false;
                         for (size_t r = 0; r < ranks_.size(); ++r) {
                             const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
@@ -695,6 +696,8 @@ int Engine::configure_kv() {
                             sg.n_layers = p0.n_layers;
                             sg.conv_slots = p0.conv_slots;
                             sg.drafter = p0.drafter;
+                            if (g < ranks_[0]->program.kv_groups.size())
+                                sg.block_local = ranks_[0]->program.kv_groups[g].block_local;
                             sg.rank_off.assign(ranks_.size(), 0);
                             sg.rank_layer_bytes.assign(ranks_.size(), 0);
                             int64_t sum_lb = 0;

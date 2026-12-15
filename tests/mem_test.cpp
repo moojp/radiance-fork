@@ -11370,3 +11370,68 @@ TEST(staged_parcel_slices_into_replicated_kv_heads_by_head_span) {
     CHECK(!pp.can_slice_to(end_to_end, &why));
     CHECK(why.find("whole-layer bytes differ") != std::string::npos);
 }
+
+/* A decode end that speculates sizes an indexer's tail ring at block + max_spec, a prefill end
+ * that does not at block alone. The tail is block-local (rad_kv_group_block_local): a cut on the
+ * block grid reads none of it, so the parcel leaves it behind and still carries the rest. Off the
+ * grid, or undeclared, the widths refuse it. A drafter's own cache in the decode end's parcels is
+ * refused by name: a producer that runs no drafter has nothing to put there. */
+TEST(a_block_local_tail_sized_by_speculation_is_left_behind_on_the_block_grid) {
+    const int64_t gdn = 48, row = 8;
+    auto layout = [&](int64_t tail_rows, uint64_t sig) {
+        ParcelLayout L;
+        L.tp = 1;
+        L.slot_bytes = 256;
+        L.block_tokens = 16;
+        L.base_sig = 0x4b1d;
+        L.sig = sig;
+        ParcelLayout::SnapGroup g, t;
+        g.kind = t.kind = RAD_KV_LINEAR;
+        g.n_layers = t.n_layers = 2;
+        g.total_layer_bytes = gdn;
+        g.rank_layer_bytes = { gdn };
+        g.rank_off = { 0 };
+        t.total_layer_bytes = tail_rows * row;
+        t.rank_layer_bytes = { tail_rows * row };
+        t.rank_off = { 2 * gdn };
+        t.block_local = 4;
+        L.snap_groups = { g, t };
+        L.rank_ck_off = { 0 };
+        L.rank_ck_bytes = { 2 * gdn + 2 * tail_rows * row };
+        L.snap_bytes = L.rank_ck_bytes[0];
+        return L;
+    };
+    const ParcelLayout pre = layout(4, 0x10), dec = layout(4 + 3, 0x20);
+    std::string why;
+    CHECK(pre.can_slice_to(dec, &why));
+
+    std::vector<uint8_t> src((size_t)pre.snap_bytes), dst((size_t)dec.snap_bytes, 0xA5);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)(i * 7 + 1);
+    slice_parcel_snapshot(dst.data(), dec, src.data(), pre);
+    CHECK_EQ(std::memcmp(dst.data(), src.data(), (size_t)(2 * gdn)), 0);
+    bool tail_untouched = true;
+    for (size_t i = (size_t)(2 * gdn); i < dst.size(); ++i) tail_untouched &= dst[i] == 0xA5;
+    CHECK(tail_untouched);
+
+    ParcelLayout off_grid_pre = pre, off_grid_dec = dec;
+    off_grid_pre.block_tokens = off_grid_dec.block_tokens = 6;
+    CHECK(!off_grid_pre.can_slice_to(off_grid_dec, &why));
+    CHECK(why.find("whole-layer bytes differ") != std::string::npos);
+
+    ParcelLayout undeclared_pre = pre, undeclared_dec = dec;
+    undeclared_pre.snap_groups[1].block_local = undeclared_dec.snap_groups[1].block_local = 0;
+    CHECK(!undeclared_pre.can_slice_to(undeclared_dec, &why));
+
+    ParcelLayout drafting = dec;
+    ParcelLayout::SnapGroup w;
+    w.kind = RAD_KV_WINDOW;
+    w.n_layers = 1;
+    w.window_blocks = 2;
+    w.total_layer_bytes = 32;
+    w.rank_layer_bytes = { 32 };
+    w.rank_off = { dec.snap_bytes };
+    w.drafter = true;
+    drafting.snap_groups.push_back(w);
+    CHECK(!pre.can_slice_to(drafting, &why));
+    CHECK(why.find("drafter") != std::string::npos);
+}

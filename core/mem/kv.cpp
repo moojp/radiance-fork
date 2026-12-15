@@ -1857,6 +1857,7 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
         if (slot < 0) return RAD_E_STATE;
         char* st = (char*)state_ptr((int32_t)g, 0, slot);
         if (!st || p.n_layers <= 0) return RAD_E_STATE;
+        if (ParcelLayout::snap_left_behind(pg, dg, dec.block_tokens)) continue;
         const int64_t nl = p.n_layers, spitch = p.layer_stride();
         const bool narrow = (p.ck_dtype != 0 && p.ck_dtype != p.dtype);
         if (pg.ck_dtype != 0 && pg.ck_dtype != p.ck_dtype) return RAD_E_STATE;
