@@ -894,19 +894,17 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     const unsigned gx = (unsigned)((N / 16 + tpb - 1) / tpb);
     /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
      * wave a block. iq2w_moe_sa_kernel takes rows of at least 4 blocks (3 measured slower) whose
-     * passes fit its list (a pass's first row takes 10 bits), where a block holds one expert slot.
-     * Both give the same bytes as the walking kernel. */
+     * passes fit its list (a pass's first row takes 10 bits). Both give the same bytes as the
+     * walking kernel. */
     const bool dx = nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax;
     const bool sa = nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax;
     /* With fewer rows than experts (T < ne, a decode step) most of the L slots find no expert with
      * rows (one chat on a 156-expert rank of three: 2.2 of 6 live, the other slots' blocks a
      * quarter of the launch's time), so the rows of blocks walk the experts that have rows
      * instead: the same tiles of the same experts, the same bits. The grid keeps 256 blocks where
-     * it had them, so a short N still fills the card. T >= ne keeps a slot a block, and so does a
-     * launch over one x row that iq2w_moe_sa_kernel serves (one token's gate_up): there its pass
-     * list over a slot is faster than a block walking the live experts. */
+     * it had them, so a short N still fills the card. T >= ne keeps a slot a block. */
     unsigned gy = (unsigned)L;
-    if (T < ne && !(AR == 1 && sa && !dx)) {
+    if (T < ne) {
         gy = (gx + 255u) / gx;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
@@ -919,10 +917,11 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
         return chain ? GW_MOE_DX(r4dchain) : GW_MOE_DX(R4dUnchained);
 #undef GW_MOE_DX
     }
-    /* iq2w_moe_sa_kernel where a block takes one expert slot (gy == L; on a decode step's walking
-     * grid a block walks several experts and its first thread's list costs more than it saves);
-     * the walking kernel otherwise. */
-    if (sa && gy == (unsigned)L) {
+    /* iq2w_moe_sa_kernel on either grid: its first thread lists the passes of the experts the
+     * block takes, one slot's or the live ones a walking block visits, in the walking kernel's
+     * order. One token's gate_up gains most: iq2w_moe_ls_kernel is faster walking the live experts
+     * than on a slot a block, where most blocks find no expert with rows. */
+    if (sa) {
         /* One token's rows (one x row): iq2w_moe_ls_kernel, the same bytes. */
         if (AR == 1 && T <= kGwLsRows && K <= kGwLsMaxK) {
             const dim3 gl((gx + kGwLsTiles - 1) / kGwLsTiles, gy);
