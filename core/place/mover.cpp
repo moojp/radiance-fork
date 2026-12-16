@@ -184,6 +184,17 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         us.site = mu.site;
         us.klass = mu.slab_class;
         us.bytes = mu.bytes;
+        /* A netted unit's table entries all name the zero region, and a read through one of them
+         * may run past the region's end by up to the unit's own footer (a scale plane's last row,
+         * a padded code row). The region's bytes are therefore the ceiling on a netted unit's
+         * bytes: refused here, by name, rather than published as an address outside it. */
+        if (mu.tail && mu.bytes > RAD_PLACE_FILE_ZERO_BYTES) {
+            RAD_ERR("mover: no copy of the unit of layer %d expert %d (a tail card holds it) is "
+                    "kept here, and its %lld bytes exceed the %lld the zero region a dummy table "
+                    "entry names can cover", mu.layer, mu.expert, (long long)mu.bytes,
+                    (long long)RAD_PLACE_FILE_ZERO_BYTES);
+            return RAD_E_NOMEM;
+        }
         if (mu.slab_class < 0) continue;
         if (mu.tier == Tier::VRAM && mu.slab_slot >= 0) {
             n_slab[(size_t)mu.slab_class] = std::max(n_slab[(size_t)mu.slab_class],
@@ -542,6 +553,12 @@ int Mover::bind_compute_stream(RadStream s, int device) {
 
 void* Mover::unit_base(int32_t unit) const {
     if (unit < 0 || (size_t)unit >= unit_.size()) return nullptr;
+    /* THE CHOKE POINT: a unit a compute device of the ladder holds has NO address on this card,
+     * whatever state it is in. Checked before every tier branch, because the slab branch below
+     * answers from `slab_slot` alone -- a stray slot (a hot-cache admission, a stage, a claim on a
+     * non-conditional unit) would otherwise become a published VRAM address through republish,
+     * start_stage or stage_layer_unit. */
+    if (netted(unit)) return nullptr;
     const UnitState& us = unit_[(size_t)unit];
     if (us.klass < 0) return nullptr;
     const ClassPools& cp = pools_[(size_t)us.klass];
@@ -561,6 +578,21 @@ void* Mover::unit_base(int32_t unit) const {
 void Mover::republish(int32_t unit) {
     const MoveUnit& mu = plan_->units[(size_t)unit];
     char* base = (char*)unit_base(unit);
+    /* A UNIT A COMPUTE DEVICE OF THE LADDER HOLDS HAS NO ADDRESS ON THIS CARD, and "no address"
+     * is not "nothing to read": the ranked GEMM forms a class's weight pointer before it knows
+     * which blocks have a run, so a null entry faults on the first pass that hands that expert no
+     * rows at all. They name the zero region instead -- the language the file tier's skipped units
+     * already speak, for exactly this reason.
+     *
+     * EVERY weight of a netted group names the region's BASE, never base + mu.offset[i]: reads
+     * through a dummy land in rows nobody computed, so which zeros they land in is irrelevant,
+     * while an offset would (a) make the entry unequal to zero_region() -- which every "is this a
+     * dummy?" test compares against -- and (b) point outside an 8 MiB region for a group whose
+     * bytes exceed it. Mover::init refuses such a group by name instead. */
+    if (!base && mu.tail) {
+        for (size_t i = 0; i < mu.weights.size(); ++i) res_.publish(mu.weights[i], zero_region_);
+        return;
+    }
     for (size_t i = 0; i < mu.weights.size(); ++i)
         res_.publish(mu.weights[i], base ? base + mu.offset[i] : nullptr);
 }
@@ -1173,13 +1205,22 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             rd->skipped.push_back(u);
             continue;
         }
+        /* A UNIT A COMPUTE DEVICE OF THE LADDER HOLDS IS NEVER GIVEN A HOME ON THIS RANK. Its one
+         * home is that device's slot and the container is its cold backup, which is what the file
+         * tier already means; the plan took its host-pool bytes away precisely because this rank
+         * must not keep a copy. Both admissions below are that copy, so neither may take it: a
+         * slab slot would make the tail mirror bytes that already exist here (and the post would
+         * then serve a pass from another kernel while this card could have computed it), and a
+         * pool slot is the RAM the tail exists to free. A pass that does read the unit -- a wide
+         * one, or CHECK -- still gets its bytes: they land in the layer buffer below, which is a
+         * pass's staging and not a home, and republish puts the entry back at the zero region. */
         /* The hot VRAM cache: heat past the admission bar and a free
          * budgeted slot, and this pass's read lands in the slot and stays there. The read is
          * one the stager makes anyway; the slot is the whole cost, and eviction is
          * bookkeeping (the container is ground truth), so a mistake costs one future
          * re-read. No free slot, no heat, or no move record: the buffer path below, as
          * before. */
-        if (plan_->dynamic && heat_ && heat_->admit_hot(u) && !unit_in_flight(u)) {
+        if (!netted(u) && plan_->dynamic && heat_ && heat_->admit_hot(u) && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t slot = -1;
@@ -1215,7 +1256,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
          * relabelled back to the file tier, copyless (the container holds every unit's bytes),
          * provided it is colder than this one (pick_victim). The slot it gives up feeds a later
          * deposit after the quarantine; this read takes the buffer path. */
-        if (plan_->dynamic && heat_ && !unit_in_flight(u)) {
+        if (!netted(u) && plan_->dynamic && heat_ && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t g = -1;
@@ -2832,7 +2873,7 @@ std::string Mover::report() const {
                  (unsigned long long)stats_.donated, (unsigned long long)stats_.relocated,
                  (unsigned long long)stats_.stranded);
     if (stats_.ssd_reads)
-        s += fmt("  file tier: %llu demand reads (%.2f GiB), each a blocking pread in the middle "
+        s += fmt("  file tier: %llu reads (%.2f GiB), each a blocking pread in the middle "
                  "of a dispatch. Raise --host-pool-mib.\n",
                  (unsigned long long)stats_.ssd_reads, (double)stats_.ssd_bytes * gib);
     if (stats_.ssd_promotions)

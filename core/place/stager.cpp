@@ -1,6 +1,8 @@
 /* stager.cpp -- see stager.h. */
 #include "place/stager.h"
 
+#include "runtime/tail_limits.h"
+
 #include <algorithm>
 
 namespace rad {
@@ -401,6 +403,8 @@ FileStager::~FileStager() {
 int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
                      RouteCounts routes, void* routes_ud) {
     layers_.clear();
+    units_ = &plan.units;
+    prog_k_ = prog.meta.n_expert_used;
     if (!mover) return RAD_OK;
 
     /* Routing-aware reads. The source may still decline per layer (a layer that has not
@@ -490,9 +494,29 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
 
 /* Arms for every pass: a file-tier unit has no other address, so an unarmed pass would reach its
  * first routed layer with null expert pointers. */
+/* The units this pass reads: the layer's file-tier ones, minus the GPU tail's when the mailbox will
+ * claim them (set_tail_skip). One list, so the trigger, the repeat and the release cannot disagree
+ * about what the pass holds. */
+const std::vector<int32_t>& FileStager::pass_units(const Layer& L) {
+    if (!tile_pass_) return L.units;
+    tile_ux_.clear();
+    for (int32_t u : L.units) {
+        const MoveUnit& mu = (*units_)[(size_t)u];
+        if (!mu.tail) tile_ux_.push_back(u);
+    }
+    return tile_ux_;
+}
+
+/* Arms for every pass: a file-tier unit has no other address, so an unarmed pass would reach its
+ * first routed layer with null expert pointers -- except the tail's, which the post takes off the
+ * card on exactly these passes, and which are staged again on any pass the mailbox does not serve
+ * (the post's own tile: kCtMaxRows rows, kCtMaxSlots slots). */
 bool FileStager::begin_pass(const RadBatch* b) {
     armed_ = enabled() && b;
     if (!armed_) return false;
+    const int64_t k = prog_k_;
+    tile_pass_ = tail_skip_ && b->n_tok <= (int64_t)kCtMaxRows &&
+                 (k <= 0 || b->n_tok * k <= (int64_t)kCtMaxSlots);
     holds_[0] = holds_[1] = -1;
     cur_ = -1;
     first_op_ = true;
@@ -536,7 +560,8 @@ int FileStager::start(int32_t li, RadStream s, bool* resync) {
     const int b = li & 1;
     if (holds_[b] >= 0) return RAD_E_STATE;     /* released before the next read, by construction */
     const Layer& L = layers_[(size_t)li];
-    if (!mover_->on_file_tier(L.units)) return RAD_OK;
+    const std::vector<int32_t>& units = pass_units(L);
+    if (!mover_->on_file_tier(units)) return RAD_OK;
     const int32_t* ecnt = nullptr;
     int32_t n_expert = 0;
     if (counted(li)) RAD_TRY(counts(li, s, &ecnt, &n_expert));
@@ -549,7 +574,7 @@ int FileStager::start(int32_t li, RadStream s, bool* resync) {
     rd_[b].clear();
     holds_[b] = li;
     *resync = true;
-    RAD_TRY(mover_->stage_file_units(L.units, buf_[b], cap_, free_rec_[b] ? free_[b] : nullptr,
+    RAD_TRY(mover_->stage_file_units(units, buf_[b], cap_, free_rec_[b] ? free_[b] : nullptr,
                                      done_[b], &rd_[b], ecnt, n_expert, protect, 3));
     pending_[b] = rd_[b].copied;
     return RAD_OK;

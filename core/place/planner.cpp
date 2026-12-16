@@ -161,6 +161,21 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
     return RAD_E_STATE;
 }
 
+/* The host-pool counterpart of plan_check_weights_pool. A plan whose host tier exceeds the pinned
+ * pool it was allocated against reads past the end of that pool on the first pass; a plan that uses
+ * less is normal (a re-split rank whose weights all fit its card keeps its pool empty). */
+int plan_check_host_pool(const Plan& p, int64_t pinned_bytes) {
+    const int64_t want = p.totals.bytes[(int)Tier::HostPinned] +
+                         p.totals.bytes[(int)Tier::HostPageable];
+    if (want <= pinned_bytes) return RAD_OK;
+    RAD_ERR("placement: rank %d planned %s of weights into the host tier and its pinned host pool "
+            "holds %s: the planner and the allocation were given different --host-pool-mib "
+            "(the %s the GPU tail reserved is the usual cause)",
+            p.rank, humanb(want).c_str(), humanb(pinned_bytes).c_str(),
+            humanb(want - pinned_bytes).c_str());
+    return RAD_E_STATE;
+}
+
 /* ------------------------------------------------------------------ site availability */
 /* A site is available for an op only if every band resolved a kernel in its domain (spec §5.1),
  * read from Band::dom rather than a flag. Every band, not just the one that runs: the same op
@@ -786,13 +801,52 @@ int Planner::assign_expert_tiered(Plan* p) {
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
+        p->tail_experts = 0;
+        p->tail_bytes = 0;
+        /* One count an EXPERT, not an assembly unit: a model whose expert is several planes (two,
+         * for qwen3.8) has one MoveUnit a plane, and the tail holds the expert. */
+        std::map<std::pair<int32_t, int32_t>, bool> tail_counted;
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
         const bool copyless = in_.config && in_.config->copyless_residents;
+        int32_t rank = 0;
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+            mu.rank = rank++;
+            /* THE TAIL'S EXPERT. It is held, computed and read on another card, so this rank must
+             * not keep a copy: not a slab slot (the two would disagree about who computes the
+             * rows), and not a host-pool slot (that copy is the RAM the tail exists to free). What
+             * is left is the container -- the tier the fill would reach anyway once the pool ran
+             * out, and already the address the file stager reads a routed layer from when the
+             * tail cannot answer. A claim the file tier cannot serve is refused here rather than
+             * silently kept: the plan has already taken the RAM away. */
+            if (mu.tail) {
+                if (ssd_ && mu.file_direct) {
+                    mu.tier = Tier::SSD;
+                    mu.site = Site::DeviceStaged;
+                    mu.movable = false;
+                    mu.reason = "a tail card of the ladder holds it; read from the container if "
+                                "that rung stops answering";
+                    if (tail_counted.emplace(std::make_pair(mu.layer, mu.expert), true).second)
+                        ++p->tail_experts;
+                    p->tail_bytes += mu.slot_bytes;
+                } else {
+                    mu.tier = Tier::SSD;
+                    mu.site = Site::DeviceStaged;
+                    mu.movable = false;
+                    mu.reason = "fits in no tier";
+                    /* No `ssd_` branch: a rank that arms a tail has --weights-disk-tier on
+                     * before any plan runs (engine_bringup.cpp, the tail's reserve), because the
+                     * tail's home is the container. */
+                    note_unfit(p, mu, "the GPU tail holds it, and its stored form is not the "
+                                      "container's in a way a file read cannot make, so nothing "
+                                      "can serve it once the tail has it");
+                    rc = RAD_E_NOMEM;
+                }
+                continue;
+            }
             /* Copyless-resident model (--copyless-residents): a resident's host copy is
              * best-effort-funded. The pool is this model's second tier - cold units live there,
              * and an eviction there is a blocking file read inside a dispatch - so a copy that
@@ -1309,6 +1363,30 @@ int Planner::plan(Plan* out) {
 
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
+    /* The ladder's claims, marked before any assignment pass consults a tier: a claimed unit is
+     * placed by the fill's own branch and by nothing else. Keyed by (layer, expert) -- the pair the
+     * container and the cards speak in -- and VALUED BY RUNG, because which compute device holds an
+     * expert is what the unit, the weight table's permission and the mailbox's section all agree on.
+     * One claim list may name several rungs. */
+    if (in_.tail && !in_.tail->empty()) {
+        std::map<std::pair<int32_t, int32_t>, bool> claims;
+        for (const TailClaim& c : *in_.tail)
+            claims.emplace(std::make_pair(c.layer, c.expert), true);
+        int32_t marked = 0;
+        std::map<std::pair<int32_t, int32_t>, bool> seen;
+        for (MoveUnit& mu : out->units) {
+            if (mu.expert < 0) continue;
+            auto it = claims.find(std::make_pair(mu.layer, mu.expert));
+            if (it == claims.end()) continue;
+            mu.tail = true;
+            if (seen.emplace(std::make_pair(mu.layer, mu.expert), true).second) ++marked;
+        }
+        /* Every claim must find its unit: a tail that reserved RAM for an expert this plan does not
+         * have would free room nothing uses, and the next plan would hand it to somebody else. */
+        if (marked != (int32_t)claims.size())
+            RAD_WARN("placement: rank %d marked %d of the GPU tail's %zu claimed experts; the rest "
+                     "are not units of this rank's plan", in_.rank, marked, claims.size());
+    }
     /* Before build_classes and assign: mapped units get no class and no budget. */
     const int mrc = pin_mapped(prog, out);
     build_classes(out);
@@ -1339,12 +1417,21 @@ int Planner::plan(Plan* out) {
         const int64_t need = file_stage_reserve(widest, routed);
         if (need > 0) {
             if (need >= out->host_budget) {
+                /* A model that arms a tail needs this tier for the tail's experts, so the pool's
+                 * floor is the tier's own staging: say which of the two the operator has to raise
+                 * (the reserve nets the pool down to this number, never through it). */
                 RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of %s%s) "
-                        "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.",
+                        "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.%s",
                         humanb(need).c_str(), RAD_PLACE_FILE_STAGE_SLOTS, humanb(widest).c_str(),
                         windows ? fmt(", and %d read windows of %s", RAD_PLACE_FILE_WINDOWS,
                                       humanb(RAD_PLACE_FILE_WINDOW_BYTES).c_str()).c_str() : "",
-                        humanb(out->host_budget).c_str());
+                        humanb(out->host_budget).c_str(),
+                        out->tail_experts > 0
+                            ? fmt(" The GPU tail's %d experts are read from this tier, so it is on "
+                                  "because of them: %s is the least pool that can carry its reads, "
+                                  "which is also the floor the tail's reserve stops at.",
+                                  (int)out->tail_experts, humanb(need).c_str()).c_str()
+                            : "");
                 return RAD_E_NOMEM;
             }
             out->host_budget -= need;
@@ -1468,6 +1555,9 @@ std::string Plan::report(const Program& prog) const {
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
+    if (tail_experts > 0)
+        s += fmt("    of which    %12s  %12d experts   (a tail card holds them; %s of host pool "
+                 "freed)\n", "tail", tail_experts, humanb(tail_bytes).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
     if (totals.bytes[(int)Tier::Mapped])
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",

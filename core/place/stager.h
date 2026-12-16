@@ -289,6 +289,15 @@ public:
     int init(const Program& prog, const Plan& plan, Mover* mover,
              RouteCounts routes = nullptr, void* routes_ud = nullptr);
 
+    /* THE GPU TAIL'S EXPERTS ARE NOT STAGED ON A PASS THE MAILBOX SERVES. A tail expert has no
+     * address of its own after the pool is netted for it, and on a pass the post hands it to the
+     * tail the rank card never reads it: staging it would put a disk read on the critical path of
+     * every decode step -- the exact cost the tail exists to remove. A pass too wide for the
+     * mailbox's tile (rows > kCtMaxRows, or more slots than a mailbox carries) is computed entirely
+     * on the card, so there the held experts must be staged as any other file-tier unit, and a
+     * CHECK run is the same kind of pass: the card computes every row there by definition. */
+    void set_tail_skip(bool on) { tail_skip_ = on; }
+
     bool    enabled() const { return !layers_.empty(); }
     size_t  n_layers() const { return layers_.size(); }
     int64_t buffer_bytes() const { return cap_; }
@@ -314,6 +323,14 @@ private:
     int64_t  cap_ = 0;
     RouteCounts routes_ = nullptr;     /* routing-aware reads; null reads whole layers */
     void*    routes_ud_ = nullptr;
+    /* The GPU tail (set_tail_skip): its experts are in the plan's file tier and must not be read on
+     * a pass the mailbox serves. `tile_pass_` is that pass, decided from the batch alone. */
+    bool     tail_skip_ = false;
+    bool     tile_pass_ = false;
+    const std::vector<MoveUnit>* units_ = nullptr;   /* the plan's, for the units' rung */
+    int64_t  prog_k_ = 0;                            /* the model's top_k, for the mailbox's tile */
+    std::vector<int32_t> tile_ux_;                  /* the units a tile pass does not read */
+    const std::vector<int32_t>& pass_units(const Layer& L);
     int32_t* scratch_ = nullptr;        /* pinned, for the trigger's blocking counts copy */
     int64_t  scratch_n_ = 0;
     /* Per buffer: what its layer's reads staged (nulled at release), skipped (likewise) and read

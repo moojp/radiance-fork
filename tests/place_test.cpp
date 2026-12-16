@@ -420,6 +420,29 @@ TEST(a_resplit_ranks_config_reaches_the_pools_and_the_planner) {
     CHECK_EQ(plan_check_weights_pool(flat, pools.weights().bytes()), RAD_E_STATE);
 }
 
+/* The host-pool twin of the check above, and it runs on EVERY rank -- a run with gpu-tail unset
+ * pays it too -- so it is the one new unconditional refusal this path gained: a plan whose host
+ * tier is larger than the pinned pool the engine allocated would read past that pool on the first
+ * pass, and the usual cause is the two numbers being computed from different --host-pool-mib values
+ * (the GPU tail's reserve is one). A plan that uses less is normal and must stay accepted. */
+TEST(plan_check_host_pool_refuses_a_host_tier_the_pool_cannot_hold) {
+    Plan p;
+    p.rank = 3;
+    p.totals.bytes[(int)Tier::HostPinned] = 512 * MiB;
+    p.totals.bytes[(int)Tier::HostPageable] = 1 * MiB;
+    /* Exactly what the plan asks for, and more, are fine: the pool is an allocation, not a target. */
+    CHECK_EQ(plan_check_host_pool(p, 513 * MiB), RAD_OK);
+    CHECK_EQ(plan_check_host_pool(p, 1024 * MiB), RAD_OK);
+    /* One byte short is a plan that would read past its pool. */
+    const std::string log =
+        stderr_of([&] { CHECK_EQ(plan_check_host_pool(p, 513 * MiB - 1), RAD_E_STATE); });
+    CHECK(log.find("host tier") != std::string::npos);
+    /* An empty host tier (a rank whose weights all fit its card) is accepted with no pool at all. */
+    Plan empty;
+    empty.rank = 0;
+    CHECK_EQ(plan_check_host_pool(empty, 0), RAD_OK);
+}
+
 /* expert_vram_floor places every expert. A lending cache leaves the expert slab exactly the floor,
  * so it must cover the residents, the slab's spare slots, and the slack each first-fit pass can
  * strand, or some experts get no tier and the server refuses to start. Two strides give two slab

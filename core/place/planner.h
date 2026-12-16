@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "runtime/tail_limits.h"
+
 namespace rad {
 
 /* ------------------------------------------------------------------ strategy */
@@ -65,6 +67,11 @@ struct Budgets {
  * container's profile and the unit's identity -- no free-VRAM query, no timing, no device
  * enumeration.
  */
+/* One routed expert a GPU tail holds (TailClaim, core/runtime/tail_limits.h): its bytes are in that
+ * card's slab, so this rank neither keeps them on its own card nor pins them in its host pool. The
+ * planner puts such a unit on the FILE tier -- the container is where its bytes live when they are
+ * not in the slab -- and refuses the claim when the file tier cannot serve it, because a tail that
+ * reserved host RAM must leave those bytes a home the engine can read. */
 struct MoveUnit {
     int32_t layer = -1;          /* RadWeightGroup::layer; -1 for a model-level weight */
     int32_t expert = -1;         /* RadWeightGroup::expert; -1 for a non-expert group */
@@ -72,6 +79,12 @@ struct MoveUnit {
     int64_t bytes = 0;           /* this rank's shard of the whole group */
     int32_t first_use_op = -1;   /* min over the group; the prefetch schedule keys on it */
     int32_t last_use_op = -1;
+    /* The unit's position in the plan's own expert ranking (rank_units), which is the order the
+     * host pool and the card were filled in. -1 for a unit no fill visited. The GPU tail takes its
+     * experts in THIS order (gputail.cpp, gt_reserve), so it holds the experts the pool would have
+     * held -- spread over the layers as the pool spread them -- rather than the ones one skewed
+     * profile happens to like, which would leave whole layers with nothing on the card. */
+    int32_t rank = -1;
     int     access = RAD_ACCESS_PER_TOKEN;   /* the group's strongest access class */
     float   profile_share = 0.0f;            /* the container's popularity profile, or 0 */
 
@@ -113,6 +126,10 @@ struct MoveUnit {
      * if they land in the file tier -- so the expert fill pins them in the host pool ahead of
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
+
+    /* Whether a tail card holds this expert (TailClaim, core/runtime/tail_limits.h): its bytes are
+     * in that card's slab, so it is never on this rank's card and never in its host pool. */
+    bool    tail = false;
 };
 
 /* The strongest access class in a group, "read most surely", decides the group's: a group with
@@ -260,6 +277,11 @@ public:
      * file tier. */
     int64_t file_layer_max = 0;
     int64_t file_stage_vram = 0;
+    /* The reserve, as the plan charged it: the experts the tail took (all on the file tier) and the
+     * pool bytes they would have pinned. --host-pool-mib was reduced by that sum BEFORE this plan
+     * ran, so it is also the host RAM the reserve freed. */
+    int32_t tail_experts = 0;
+    int64_t tail_bytes = 0;
     /* Slab VRAM no weight occupies: shadow slots (the cost of dynamic placement) and the staging
      * ring (the cost of offload). Reported separately from the tier totals. */
     int64_t slab_overhead = 0;
@@ -304,6 +326,10 @@ struct PlannerInput {
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
+    /* The GPU tail's claims, if this rank arms one: those experts go to the file tier whatever room
+     * the host pool has (gt_hold, core/runtime/gputail.h). Empty or null is a plan exactly as
+     * before -- no unit is `tail`, and nothing about the pool changes. */
+    const std::vector<TailClaim>* tail = nullptr;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel
@@ -455,6 +481,11 @@ int64_t expert_vram_floor_draft_hosted_disk(const WeightFootprint& wf, int64_t h
  * equal the pool Pools::configure allocated, or the slab and the pool disagree silently. Returns
  * RAD_E_STATE, logging the rank and both sizes, when they differ. */
 int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
+/* Its host-pool counterpart: the plan's host tier against the pinned pool the engine allocated.
+ * `pinned_bytes` is Pools::host_pinned().bytes(), and the plan may use less (a rank whose weights
+ * all fit its card still holds its pool empty) but never more -- more means the planner and the
+ * allocation were given different numbers, and the surplus would fault on first read. */
+int plan_check_host_pool(const Plan& p, int64_t pinned_bytes);
 
 /* The tables the placement flags move, identified by their readers rather than by name: a
  * model-level weight read by at least one op, and only by one token gather, is a token embedding;

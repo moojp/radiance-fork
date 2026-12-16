@@ -653,8 +653,20 @@ public:
         return n;
     }
 
+    /* THE ONE PREDICATE FOR A NETTED UNIT: a compute device of the ladder holds its bytes
+     * (MoveUnit::rung, gputail.cpp gt_reserve), so this rank has exactly one home for it -- that
+     * device's slot -- and the container as its cold backup. Every site that could give it a second
+     * home (a pool slot, a hot-cache slab slot, a published address) asks this, and only this: the
+     * mover must not read WeightInfo::tail (the load phase's copy of the mark), and it must not
+     * use MoveUnit::movable as a substitute -- the heat engine's admit_hot never consults movability,
+     * so `movable` stops proposals, not admissions. */
+    bool netted(int32_t unit) const {
+        return plan_ && unit >= 0 && (size_t)unit < plan_->units.size() &&
+               plan_->units[(size_t)unit].tail;
+    }
+
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
-     * unit that has not been staged. */
+     * unit that has not been staged, and for every unit a compute device of the ladder holds. */
     void* unit_base(int32_t unit) const;
 
     /* ---- staging within a pass: the prefill stager (core/place/stager.h) ----------------------
@@ -710,6 +722,11 @@ public:
      * expert never reads through), and the caller nulls it again with the staged units. Null
      * `ecnt` reads every file-tier unit given.
      *
+     * A unit a compute device of the ladder holds (MoveUnit::rung >= 1) is never deposited into
+     * the pool and never admitted into the hot VRAM cache: that card's slot is its one home and
+     * the container its cold backup, so the only destination it can reach is the layer buffer,
+     * which is one pass's staging and not a copy that outlives the pass.
+     *
      * A read that finds the pool full relabels its coldest unit back to the file tier (see the
      * definition). Units of the `protect` layers (plan layer numbers; the one being read and any
      * whose ops are about to be issued) are never taken, whatever their counts.
@@ -752,11 +769,18 @@ public:
      * dynamic placement can never hand them out to another unit, then copies a dense
      * Site::DeviceStaged unit from HostPinned, HostPageable, or Tier::SSD into the reserved ring
      * slot (`slab_slot` modulo `layer_stage_slots.size()`) behind `after`, records `done`, and
-     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev, pageable_,
-     * or null for SSD) without Move::Kind::Release quarantine polling. */
+     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev,
+     * pageable_, or the zero region for SSD) without Move::Kind::Release quarantine polling. */
     int   reserve_layer_stage(int32_t klass);
     int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
     void  republish(int32_t unit);
+
+    /* THE ZERO REGION: what a table entry names when its unit has no address here. Never null,
+     * because the grouped GEMM forms a class's weight pointer before it knows which blocks have a
+     * run -- a null entry is a fault on the first pass that hands the expert no rows (measured: a
+     * GPU memory fault at address 0, on a 9-row pass whose netted expert had none). Every dummy is
+     * this one region, and every read through it lands in zeros this engine owns. */
+    char* zero_region() const { return zero_region_; }
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }

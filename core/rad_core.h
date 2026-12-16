@@ -228,6 +228,15 @@ struct WeightInfo {
     Site           site = Site::Device;
     int32_t        slab_slot = -1;      /* -1 = not slab-resident */
 
+    /* A GPU tail card holds this weight's unit (MoveUnit::tail): its bytes are in that card's slab
+     * and the host pool was sized net of them, so the rank card has NO address for it and never
+     * will. A weight table is allowed to carry a null entry for a tail-held weight -- the post takes
+     * its rows away on every pass the mailbox serves, and a pass the mailbox cannot serve is a fatal
+     * error rather than a slower one (core/runtime/cputail.hip, ct_post_k; core/runtime/issue.cpp,
+     * table_refresh). */
+    bool           tail = false;      /* a tail card holds this unit, and this rank has no address
+                                       * for it. False: the ordinary case. */
+
     /* Filled at load. Under TP this is this rank's shard, not the whole weight. */
     void*          ptr = nullptr;
     void*          host_ptr = nullptr;
