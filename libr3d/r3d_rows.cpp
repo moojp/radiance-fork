@@ -1205,6 +1205,7 @@ R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
 R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
+R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
 #undef R3D_WIN_C
 /* attn_paged_qrow_tree: the window rows' geometry, causal only (a tree mask is defined on a causal
  * row) and one verify block at most (q_len * gqa <= 64). */
@@ -2707,6 +2708,7 @@ R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 #undef R3D_WIN_ROW
 
 /* The tree verify: the same two h256 gqa2 launches with TREE, reading spec_parent (operand 8) and

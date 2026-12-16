@@ -534,6 +534,7 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 /* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa8_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
@@ -541,6 +542,7 @@ int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);
 int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
+int64_t r3dh_rad_attn_window_h128_scratch   (const RadArgs* a);
 
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */

@@ -1374,7 +1374,7 @@ extern "C" {
     int r3dh_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r3dh_win::launch_attn<HD, G, 2>(a, s);                                              \
     }
-R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
+R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8) R3DH_WIN_DEF(128, 8)
 #undef R3DH_WIN_DEF
 
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
@@ -1392,5 +1392,6 @@ R3DH_WIN_TREE_DEF(256, 2)
 /* Called at declare with no tensors: the partials are capped, so the size is a constant. */
 int64_t r3dh_rad_attn_window_h256_scratch(const RadArgs*) { return r3dh_win::scratch_need<256>(); }
 int64_t r3dh_rad_attn_window_h512_scratch(const RadArgs*) { return r3dh_win::scratch_need<512>(); }
+int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
 
 }  /* extern "C" */
