@@ -101,7 +101,8 @@ public:
 
     void init(int64_t k, int64_t cap, uint32_t dtype, uint64_t seed) {
         k_ = k; cap_ = cap; dtype_ = dtype; seed_ = seed; seen_ = 0;
-        data_.reset();
+        data_.clear();
+        data_.shrink_to_fit();
         ready_ = k > 0 && cap > 0;
     }
     bool ready() const { return ready_; }
@@ -142,23 +143,26 @@ public:
         picks->swap(kept);
     }
 
-    /* The bytes of slot `s`, or null when the host cannot hold the reservoir. The array is
-     * allocated whole at the first row but untouched past the rows stored, so the host commits
-     * what has arrived. */
+    /* The bytes of slot `s` (< the cap), or null when the host cannot hold the reservoir. The
+     * store grows with the slots used (doubling, up to the cap), so a reservoir that sees fewer rows
+     * than its cap holds only those: a per-expert cap of thousands rows over hundreds of experts
+     * costs what the routed rows cost. The pointer is good until the next call. */
     uint8_t* slot(int64_t s) {
-        if (!data_) {
-            data_.reset(new (std::nothrow) uint8_t[(size_t)(cap_ * row_bytes())], std::default_delete<uint8_t[]>());
-            if (!data_) return nullptr;
+        const size_t need = (size_t)((s + 1) * row_bytes());
+        if (data_.size() < need) {
+            const size_t full = (size_t)(cap_ * row_bytes());
+            size_t to = std::min(full, std::max(need, data_.size() * 2));
+            try { data_.resize(to); } catch (const std::bad_alloc&) { return nullptr; }
         }
-        return data_.get() + (size_t)(s * row_bytes());
+        return data_.data() + (size_t)(s * row_bytes());
     }
     const uint8_t* slot(int64_t s) const {
-        return data_ ? data_.get() + (size_t)(s * row_bytes()) : nullptr;
+        return (size_t)((s + 1) * row_bytes()) <= data_.size() ? data_.data() + (size_t)(s * row_bytes()) : nullptr;
     }
 
     /* <dir>/rows.r<rank>.<what>.bin (the file comment). */
     bool write(const char* dir, const char* what, int rank, uint32_t domain) const {
-        if (!dir || !*dir || !ready() || seen_ <= 0 || !data_) return false;
+        if (!dir || !*dir || !ready() || seen_ <= 0 || data_.size() < (size_t)(stored() * row_bytes())) return false;
         char path[512], stage[520];
         std::snprintf(path, sizeof path, "%s/rows.r%d.%s.bin", dir, rank, what);
         std::snprintf(stage, sizeof stage, "%s.tmp", path);
@@ -180,7 +184,7 @@ public:
         std::memcpy(hdr + 40, &sd, 8);
         const size_t bytes = (size_t)(stored() * row_bytes());
         const bool okw = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr &&
-                         std::fwrite(data_.get(), 1, bytes, f) == bytes;
+                         std::fwrite(data_.data(), 1, bytes, f) == bytes;
         const bool okc = std::fclose(f) == 0;
         if (!okw || !okc || std::rename(stage, path) != 0) {
             std::remove(stage);
@@ -196,7 +200,7 @@ private:
     uint32_t dtype_ = RAD_ROWS_BF16;
     uint64_t seed_ = 0;
     bool ready_ = false;
-    std::shared_ptr<uint8_t[]> data_;   /* shared, so a plugin's structs holding a tap stay copyable */
+    std::vector<uint8_t> data_;
 };
 
 }  /* namespace rad::arch */
