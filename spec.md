@@ -857,6 +857,18 @@ weight is quantised in. A layer-local objective is sum_r (w_hat_r - w_r) H (w_ha
 decomposes over rows. AWQ, AutoRound and ParoQuant spend their time in D·H, and libquant sums it in
 a fixed order, so a weight converts to the same bytes on any machine and thread count.
 
+The Gram is all a Hessian-based quantiser needs, and all it keeps: a consumer that needs the
+activations themselves (a scale fit judged on held-out rows, a clipping search, a check that rows
+drawn from the Gram stand in for the real ones) has no source. `RADIANCE_CALIB_ROWS=N` makes each
+tap also keep a uniform sample of up to N of its input's rows over the whole calibration run (a
+reservoir; `RADIANCE_CALIB_ROWS_SEED` fixes the draw, default 0), written beside the Gram as
+`rows.r<rank>.<name>.bin` (`RADROWS1`: a 64-byte header with k, rank, rows stored, rows seen,
+domain, dtype and seed, then the rows, `arch/common/rad_row_reservoir.h`). `domain` means what
+RADGRAM2's does. Unset, a tap does nothing more than before. A row's place in the sample depends
+only on its index in the tap's stream and the seed, so every tap that sees the same rows keeps the
+same ones (layer 3's sample and layer 40's are the same tokens) and the sample does not change with
+how the corpus is cut into steps.
+
 ---
 
 ## 5. Placement
