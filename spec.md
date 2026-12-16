@@ -868,6 +868,9 @@ RADGRAM2's does. Unset, a tap does nothing more than before. A row's place in th
 only on its index in the tap's stream and the seed, so every tap that sees the same rows keeps the
 same ones (layer 3's sample and layer 40's are the same tokens) and the sample does not change with
 how the corpus is cut into steps.
+A routed layer's experts are sampled per expert (`RADIANCE_CALIB_ROWS_EXPERT`, default `min(N, 128)`, 0 turns them off): a reservoir over the rows
+routed to that expert, for its down input and for the gate_up input of the tokens routed to it, written as `rows.r<rank>.<stem>.<expert>.bin`
+beside the per-expert Gram.
 
 ---
 
