@@ -2670,6 +2670,7 @@ TEST(op_vocabulary) {
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         "kda_update", "ssd_update", "rda_v_scale",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
+        "seg_tail", "seg_max", "seg_switch",
         "seg_softmax_pool",
         "seg_mean_bf16_sum",
         "pool_rows", "pool_cols", "point_fourier", "relu", "clamp", "conv2d", "conv2d_unfold",
@@ -2787,7 +2788,7 @@ TEST(op_vocabulary) {
         "sam_attn",
         /* A pipelined prefill's first-piece KV length, a device length less a device offset. */
         "sub_i32",
-        "position_scale", "embed_attn", "ministral_rope", "pixtral_rope", "pixtral_merge",
+        "position_scale", "embed_attn", "ministral_rope", "pixtral_rope", "clipstral_rope", "pixtral_merge",
         "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "router_scored_topk_vl",
         /* LiLiCorr's candidate correlator (Nemotron-3.5-Bolt's drafter). */
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
@@ -14198,6 +14199,8 @@ std::vector<Geo> geometries() {
                                        .i("n_head_kv", 1).d("theta", 1e6).s("dtype", "f32")),
         G("pixtral_rope", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2)
                                      .d("theta", 10000.0).s("dtype", "f32")),
+        G("clipstral_rope", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2)
+                                       .d("theta", 10000.0).s("dtype", "f32")),
         G("pixtral_merge", "M", 4, a.i("M", R).i("n", 8).i("merge", 2).s("dtype", "f32")),
         G("ds41_vit_rope2d", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2)
                                         .d("theta", 10000.0).s("dtype", "bf16")),
@@ -14253,6 +14256,9 @@ std::vector<Geo> geometries() {
         G("mul_weight", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("act_mul", "M", 3, a.i("M", R).i("n", 8).s("act", "silu").s("dtype", "f32")),
         G("seg_mean", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("seg_tail", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("seg_max", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("seg_switch", "M", 6, a.i("M", R).i("n", 8).i("marker_id", 7).s("dtype", "f32").i("n_seq", 2)),
         G("seg_softmax_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
         G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)

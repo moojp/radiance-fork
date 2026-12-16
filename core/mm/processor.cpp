@@ -297,6 +297,37 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         return check(why);
     }
 
+    /* Clipstral (mistral_contrastive): the same raster geometry and CLIP statistics as Pixtral,
+     * a keep_ratio longest edge, and no prompt integration — an image's stream is one placeholder
+     * a merged token and nothing else, because the reference embeds an image whole (the amax of
+     * its merged rows) and never mixes text into it. */
+    if (!std::strcmp(mt, "mistral_contrastive")) {
+        family = Family::Clipstral;
+        patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
+        merge = (int32_t)rad_meta_geti(&m, "vision_config.spatial_merge_size", 0);
+        temporal = 1;
+        if (patch != 14 || merge != 2)
+            return fail(RAD_E_UNSUPPORTED, "Clipstral requires patch 14 and merge 2");
+        pixtral_longest_edge =
+            (int32_t)rad_meta_geti(&m, "processor.image_processor.size.longest_edge", 448);
+        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
+        for (const char* flag : {"do_resize", "do_convert_rgb", "do_rescale", "do_normalize"}) {
+            if (!meta_bool(m, (std::string("processor.image_processor.") + flag).c_str(), true))
+                return fail(RAD_E_UNSUPPORTED,
+                            "Clipstral requires resize, RGB conversion, rescaling and "
+                            "normalization");
+        }
+        if (rad_meta_geti(&m, "processor.image_processor.resample", 3) != 3 ||
+            rad_meta_getf(&m, "processor.image_processor.rescale_factor", 1.0 / 255) != 1.0 / 255)
+            return fail(RAD_E_UNSUPPORTED, "Clipstral supports bicubic RGB rescaling by 1/255");
+        read_triple_any(m, { "processor.image_processor.image_mean" }, mean, kClipMean);
+        read_triple_any(m, { "processor.image_processor.image_std" }, stdv, kClipStd);
+        const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t cap = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+        set_bands(f2, cap, f2, cap);
+        return check(why);
+    }
+
     const bool unified = !std::strcmp(vmt, "gemma4_unified_vision");
     const VisionFamilySpec* spec = &kVisionSpecs[sizeof(kVisionSpecs) / sizeof(kVisionSpecs[0]) - 1];
     for (const VisionFamilySpec& s : kVisionSpecs) {
@@ -557,6 +588,16 @@ int VisionConfig::check(std::string* why) const {
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(mean[i]) || !std::isfinite(stdv[i]))
                 return no("Pixtral requires finite image means and deviations");
+    if (family == Family::Clipstral &&
+        (patch != 14 || merge != 2 || temporal != 1 || tok_image < 0 ||
+         pixtral_longest_edge < factor() || pixtral_longest_edge % factor() ||
+         pixtral_longest_edge > 1540))
+        return no("Clipstral requires patch geometry, merge 2, an image token id and a whole "
+                  "merged-patch longest edge");
+    if (family == Family::Clipstral)
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(mean[i]) || !std::isfinite(stdv[i]))
+                return no("Clipstral requires finite image means and deviations");
     if (family == Family::Lfm2) {
         if (min_tiles < 1 || max_tiles < min_tiles || tile <= 0 || tile % factor())
             return no("the tiling (min_tiles " + std::to_string(min_tiles) + ", max_tiles " +
@@ -2460,6 +2501,51 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
     return RAD_OK;
 }
 
+/* Clipstral's image: keep_ratio to the longest edge with both sides rounded UP to whole merged
+ * patches (the reference's rule), CLIP mean/deviation, patches (channel, y, x) in raster order,
+ * and the stream is exactly one placeholder a merged token — no separators and no eos, because
+ * the reference embeds an image whole and never mixes text into it: the segment's last token
+ * being a placeholder is how the graph's pooling selector tells a media segment from a text one. */
+int Processor::image_clipstral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
+    const VisionConfig& c = cfg_;
+    RAD_TRY(check_rgb_frame(c, f, out, "Clipstral", why));
+    /* The reference's keep_ratio: scale the longest side to the edge (up or down), round both
+     * sides, then round each UP to a whole merge block. */
+    const double scale = (double)c.pixtral_longest_edge / (double)std::max(f.h, f.w);
+    int64_t h = std::max<int64_t>((int64_t)std::llround((double)f.h * scale), 1);
+    int64_t w = std::max<int64_t>((int64_t)std::llround((double)f.w * scale), 1);
+    const int64_t factor = c.factor();
+    h = ((h - 1) / factor + 1) * factor;
+    w = ((w - 1) / factor + 1) * factor;
+    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
+        if (why) *why = "Clipstral image is empty after resize or exceeds one encoder pass";
+        return RAD_E_INVAL;
+    }
+    Frame resized_local;
+    const Frame* src = &f;
+    if (h != f.h || w != f.w) {
+        resize_bicubic(f, (int32_t)w, (int32_t)h, &resized_local);
+        src = &resized_local;
+    }
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
+                             /*rope_1d=*/true, /*raster=*/true);
+    uint16_t lut[3][256];
+    for (int ch = 0; ch < 3; ++ch)
+        for (int v = 0; v < 256; ++v) {
+            const float scaled = (float)((double)v * (1.0 / 255));
+            lut[ch][v] = rad_f32_to_bf16((scaled - c.mean[ch]) / c.stdv[ch]);
+        }
+    pack_raster_patches(*src, c.patch, lut, it.get());
+    it->seg_at.push_back(0);
+    for (int32_t r = 0; r < it->rows_h * it->rows_w; ++r) {
+        it->row_tokens.push_back((int32_t)it->expand.size());
+        it->expand.push_back(c.tok_image);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
 /* DeepSeek-V4.1's ViT grid plan, image_processor.py's plan_image_grid + safe_resize: sides ceil
  * to whole patches, then the largest aspect-preserving multiple of patch * downsample whose span
  * n_llm_h * (n_llm_w + 1) + 2 fits vision_max_image_tokens (solve_resize_ratio's formula). */
@@ -2764,6 +2850,7 @@ int Processor::image_from(const Frame& f, std::shared_ptr<Item>* out, std::strin
         return RAD_E_UNSUPPORTED;
     }
     if (c.family == Family::Gemma4) return image_gemma4(f, c.image_soft_tokens, out, why);
+    if (c.family == Family::Clipstral) return image_clipstral(f, out, why);
     if (c.family == Family::Pixtral) return image_pixtral(f, out, why);
     if (c.family == Family::DeepSeek41) return image_deepseek41(f, out, why);
     if (c.family == Family::Lfm2) return image_lfm2(f, out, why);

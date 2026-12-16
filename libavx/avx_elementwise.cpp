@@ -567,6 +567,97 @@ AVX_KERNEL(seg_mean) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ seg_tail */
+/* One output row per cu_seqlens segment: the segment's LAST row (EOS pooling for causal encoders
+ * whose every input ends in the eos token), as in libref. An empty segment is a zero row. */
+AVX_KERNEL(seg_tail) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = ldi(cu, offlin(cu, S));
+    if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;   /* zero rows is not a call */
+
+    AVX_PARALLEL_FOR_IF(S >= 2)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = ldi(cu, offlin(cu, s)), b1 = ldi(cu, offlin(cu, s + 1));
+        float* sy = scratch_f32_c((size_t)n);
+        if (b1 > b0) {
+            float* sx = scratch_f32_b((size_t)n);
+            const float* x = in_row(X, rowoff(X, b1 - 1, n), n, sx);
+            for (int64_t i = 0; i < n; ++i) sy[i] = x[i];
+        } else {
+            for (int64_t i = 0; i < n; ++i) sy[i] = 0.0f;
+        }
+        out_row(Y, rowoff(Y, s, n), n, sy);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_max */
+/* One output row per cu_seqlens segment: the amax of its rows, cu entries read divided by
+ * cu_div, compared in f32 and rounded once — the amax of stored values is a stored value, so the
+ * round-trip is exact. An empty segment is a zero row. */
+AVX_KERNEL(seg_max) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t div = p_int(a, "cu_div", 1);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || div <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = ldi(cu, offlin(cu, S));
+    if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;   /* zero rows is not a call */
+
+    AVX_PARALLEL_FOR_IF(S >= 2)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = ldi(cu, offlin(cu, s)) / div, b1 = ldi(cu, offlin(cu, s + 1)) / div;
+        float* sy = scratch_f32_c((size_t)n);
+        float* sx = scratch_f32_b((size_t)n);
+        if (b1 > b0) {
+            const float* x = in_row(X, rowoff(X, b0, n), n, sx);
+            for (int64_t i = 0; i < n; ++i) sy[i] = x[i];
+            for (int64_t r = b0 + 1; r < b1; ++r) {
+                const float* x = in_row(X, rowoff(X, r, n), n, sx);
+                for (int64_t i = 0; i < n; ++i) sy[i] = std::max(sy[i], x[i]);
+            }
+        } else {
+            for (int64_t i = 0; i < n; ++i) sy[i] = 0.0f;
+        }
+        out_row(Y, rowoff(Y, s, n), n, sy);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_switch */
+/* Per segment: b's row when the segment holds the marker token id, else a's row, as in libref.
+ * Token ids are [T] i32 over the whole batch, cu_seqlens segments them. */
+AVX_KERNEL(seg_switch) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *tok = &a->t[2], *cu = &a->t[3], *Y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t marker = p_int(a, "marker_id", -1);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = ldi(cu, offlin(cu, S));
+    if (total <= 0 || numel(A) < S * n || numel(B) < S * n || numel(tok) < total)
+        return RAD_E_SHAPE;   /* zero rows is not a call */
+
+    AVX_PARALLEL_FOR_IF(S >= 2)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = ldi(cu, offlin(cu, s)), b1 = ldi(cu, offlin(cu, s + 1));
+        bool media = false;
+        for (int64_t r = b0; r < b1 && !media; ++r) media = ldi(tok, offlin(tok, r)) == marker;
+        const RadTensor* src = media ? B : A;
+        float* sy = scratch_f32_c((size_t)n);
+        float* sx = scratch_f32_b((size_t)n);
+        const float* x = in_row(src, rowoff(src, s, n), n, sx);
+        for (int64_t i = 0; i < n; ++i) sy[i] = x[i];
+        out_row(Y, rowoff(Y, s, n), n, sy);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ seg_softmax_pool */
 /* One output row per cu_seqlens segment: its rows summed with the softmax of their scores as
  * weights, the softmax in f32 with the maximum subtracted, the sum in f32, rounded once, as in

@@ -765,6 +765,170 @@ extern "C" int gen_seg_mean_bf16(long x, long cu, long y, int S, int n, int x_ld
     return hip_rc();
 }
 
+// ---------------------------------------------------------------------------- seg_tail
+// ref_seg_tail: row s of y is x's LAST row of segment s, rows [cu[s], cu[s+1]) — EOS pooling for
+// causal encoders whose every input ends in the eos token. One workgroup is 32 columns by 8 row
+// lanes. An empty segment writes zeros.
+__global__ __launch_bounds__(kThreads) void seg_tail_kernel(
+    const uint16_t* __restrict__ x, const int* __restrict__ cu, uint16_t* __restrict__ y,
+    uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    const uint32_t s = blockIdx.y;
+    const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const int b0 = cu[s], b1 = cu[s + 1];
+    y[(size_t)s * y_ld + i] = b1 > b0 ? x[(size_t)(b1 - 1) * x_ld + i] : f32_to_bf16(0.0f);
+}
+
+extern "C" int gen_seg_tail_bf16(long x, long cu, long y, int S, int n, int x_ld, int y_ld,
+                                 long stream) {
+    if (!x || !cu || !y) return -1;
+    if (S <= 0 || n <= 0) return -2;
+    hipLaunchKernelGGL(seg_tail_kernel, dim3((uint32_t)((n + kThreads - 1) / kThreads), (uint32_t)S),
+                       dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)x,
+                       (const int*)cu, (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+    return hip_rc();
+}
+
+// ---------------------------------------------------------------------------- seg_max
+// ref_seg_max: row s of y is the amax of x's rows [cu[s]/cdiv, cu[s+1]/cdiv), compared in f32 and
+// rounded once — the amax of stored values is a stored value, so the round-trip is exact. An
+// empty segment writes zeros.
+__global__ __launch_bounds__(kThreads) void seg_max_kernel(
+    const uint16_t* __restrict__ x, const int* __restrict__ cu, uint16_t* __restrict__ y,
+    uint32_t n, uint32_t x_ld, uint32_t y_ld, int cdiv) {
+    const uint32_t s = blockIdx.y;
+    const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const int b0 = cu[s] / cdiv, b1 = cu[s + 1] / cdiv;
+    float m = 0.0f;
+    if (b1 > b0) {
+        m = bf2f(x[(size_t)b0 * x_ld + i]);
+        for (int r = b0 + 1; r < b1; ++r) {
+            const float v = bf2f(x[(size_t)r * x_ld + i]);
+            if (v > m) m = v;
+        }
+    }
+    y[(size_t)s * y_ld + i] = f32_to_bf16(m);
+}
+
+extern "C" int gen_seg_max_bf16(long x, long cu, long y, int S, int n, int x_ld, int y_ld, int cdiv,
+                                long stream) {
+    if (!x || !cu || !y) return -1;
+    if (S <= 0 || n <= 0 || cdiv <= 0) return -2;
+    hipLaunchKernelGGL(seg_max_kernel, dim3((uint32_t)((n + kThreads - 1) / kThreads), (uint32_t)S),
+                       dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)x,
+                       (const int*)cu, (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld,
+                       cdiv);
+    return hip_rc();
+}
+
+// ------------------------------------------------------------------ seg_tail / seg_max (host launchers)
+extern "C" int gen_seg_tail_bf16(long x, long cu, long y, int S, int n, int x_ld, int y_ld,
+                                 long stream);
+extern "C" int gen_seg_max_bf16(long x, long cu, long y, int S, int n, int x_ld, int y_ld, int cdiv,
+                                long stream);
+extern "C" int gen_seg_switch_bf16(long a, long b, long tok, long cu, long y, int S, int n,
+                                   int a_ld, int b_ld, int y_ld, int eos, long stream);
+static inline int dt_bf16(const RadTensor* t);
+static inline int enc_status(int rc);
+static inline int check_cu(const RadTensor* cu);
+extern "C" int gen_rad_seg_tail(const RadArgs* a, RadStream s) {
+    const RadTensor* X  = gen_opt(a, 0);
+    const RadTensor* cu = gen_opt(a, 1);
+    const RadTensor* Y  = gen_opt(a, 2);
+    if (!X || !cu || !Y) return GEN_NO(RAD_E_INVAL);
+    { const int _s = dt_bf16(X); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = dt_bf16(Y); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = check_cu(cu); if (_s != RAD_OK) return GEN_NO(_s); }
+    const long long n = gen_geti_or(a, "n", gen_dim(Y, (int)Y->rank - 1));
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    const long long S = gen_numel(cu) - 1;
+    long long Mx = 0, My = 0;
+    const long long x_ld = gen_rows_pitch(X, n, &Mx);
+    const long long y_ld = gen_rows_pitch(Y, n, &My);
+    if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (My < S) return GEN_NO(RAD_E_SHAPE);
+    return enc_status(gen_seg_tail_bf16(gen_addr(X), gen_addr(cu), gen_addr(Y), (int)S, (int)n,
+                                        (int)x_ld, (int)y_ld, (long)(uintptr_t)s));
+}
+
+extern "C" int gen_rad_seg_max(const RadArgs* a, RadStream s) {    const RadTensor* X  = gen_opt(a, 0);
+    const RadTensor* cu = gen_opt(a, 1);
+    const RadTensor* Y  = gen_opt(a, 2);
+    if (!X || !cu || !Y) return GEN_NO(RAD_E_INVAL);
+    { const int _s = dt_bf16(X); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = dt_bf16(Y); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = check_cu(cu); if (_s != RAD_OK) return GEN_NO(_s); }
+    const long long n = gen_geti_or(a, "n", gen_dim(Y, (int)Y->rank - 1));
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    const long long S = gen_numel(cu) - 1;
+    long long Mx = 0, My = 0;
+    const long long x_ld = gen_rows_pitch(X, n, &Mx);
+    const long long y_ld = gen_rows_pitch(Y, n, &My);
+    if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (My < S) return GEN_NO(RAD_E_SHAPE);
+    return enc_status(gen_seg_max_bf16(gen_addr(X), gen_addr(cu), gen_addr(Y), (int)S, (int)n,
+                                       (int)x_ld, (int)y_ld,
+                                       (int)gen_geti_or(a, "cu_div", 1), (long)(uintptr_t)s));
+}
+
+extern "C" int gen_rad_seg_switch(const RadArgs* a, RadStream s) {
+    const RadTensor* A  = gen_opt(a, 0);
+    const RadTensor* B  = gen_opt(a, 1);
+    const RadTensor* tok = gen_opt(a, 2);
+    const RadTensor* cu = gen_opt(a, 3);
+    const RadTensor* Y  = gen_opt(a, 4);
+    if (!A || !B || !tok || !cu || !Y) return GEN_NO(RAD_E_INVAL);
+    { const int _s = dt_bf16(A); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = dt_bf16(B); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = dt_bf16(Y); if (_s != RAD_OK) return GEN_NO(_s); }
+    { const int _s = check_cu(cu); if (_s != RAD_OK) return GEN_NO(_s); }
+    const long long n = gen_geti_or(a, "n", gen_dim(Y, (int)Y->rank - 1));
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    const long long S = gen_numel(cu) - 1;
+    long long Ma = 0, Mb = 0, My = 0;
+    const long long a_ld = gen_rows_pitch(A, n, &Ma);
+    const long long b_ld = gen_rows_pitch(B, n, &Mb);
+    const long long y_ld = gen_rows_pitch(Y, n, &My);
+    if (a_ld < 0 || b_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (My < S || Ma < S || Mb < S) return GEN_NO(RAD_E_SHAPE);
+    if (gen_numel(tok) < gen_numel(cu) - 1) return GEN_NO(RAD_E_SHAPE);
+    return enc_status(gen_seg_switch_bf16(gen_addr(A), gen_addr(B), gen_addr(tok), gen_addr(cu),
+                                          gen_addr(Y), (int)S, (int)n, (int)a_ld, (int)b_ld,
+                                          (int)y_ld, (int)gen_geti_or(a, "marker_id", -1),
+                                          (long)(uintptr_t)s));
+}
+
+// ---------------------------------------------------------------------------- seg_switch
+// ref_seg_switch: per segment, b's row when the segment holds the marker token id, else a's row.
+// Token ids are [T] i32 over the whole batch, cu segments them. One thread per (segment, column).
+__global__ __launch_bounds__(kThreads) void seg_switch_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const int* __restrict__ tok,
+    const int* __restrict__ cu, uint16_t* __restrict__ y, uint32_t n, uint32_t a_ld, uint32_t b_ld,
+    uint32_t y_ld, int marker) {
+    const uint32_t s = blockIdx.y;
+    const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const int b0 = cu[s], b1 = cu[s + 1];
+    bool media = false;
+    for (int r = b0; r < b1 && !media; ++r) media = tok[r] == marker;
+    const uint16_t* src = media ? b : a;
+    const uint32_t ld = media ? b_ld : a_ld;
+    y[(size_t)s * y_ld + i] = src[(size_t)s * ld + i];
+}
+
+extern "C" int gen_seg_switch_bf16(long a, long b, long tok, long cu, long y, int S, int n,
+                                   int a_ld, int b_ld, int y_ld, int marker, long stream) {
+    if (!a || !b || !tok || !cu || !y) return -1;
+    if (S <= 0 || n <= 0) return -2;
+    hipLaunchKernelGGL(seg_switch_kernel,
+                       dim3((uint32_t)((n + kThreads - 1) / kThreads), (uint32_t)S),
+                       dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                       (const uint16_t*)b, (const int*)tok, (const int*)cu, (uint16_t*)y,
+                       (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, marker);
+    return hip_rc();
+}
+
 // ---------------------------------------------------------------------------- seg_softmax_pool
 __global__ __launch_bounds__(kThreads) void seg_softmax_pool_kernel(
     const uint16_t* __restrict__ sc, const uint16_t* __restrict__ v, const int* __restrict__ cu,

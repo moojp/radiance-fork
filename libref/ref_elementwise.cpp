@@ -772,6 +772,92 @@ int ref_act_mul(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ seg_tail */
+/* y[s, :] = x[cu[s+1] - 1, :]: each cu_seqlens segment's last row. EOS pooling for causal
+ * encoders whose every input ends in the eos token. An empty segment writes zeros. */
+int ref_seg_tail(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = cu_at(cu, S);
+    if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR((total + S) * n)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = cu_at(cu, s), b1 = cu_at(cu, s + 1);
+        const int64_t r = b1 > b0 ? b1 - 1 : -1;
+        const int64_t yb = rowoff(Y, s, n), ys = laststride(Y), xs = laststride(X);
+        for (int64_t i = 0; i < n; ++i)
+            stt(Y, yb + i * ys, r >= 0 ? ldt(X, rowoff(X, r, n) + i * xs) : 0.0f);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_max */
+/* y[s, :] = amax of x's rows [cu[s], cu[s+1]): amax pooling over a segment (Clipstral's vision
+ * and video heads). The maximum of stored values is a stored value, so comparing in f32 and
+ * storing back at the segment's dtype is exact. An empty segment writes zeros. */
+int ref_seg_max(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t div = p_int(a, "cu_div", 1);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || div <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = cu_at(cu, S);
+    if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR((total + S) * n)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = cu_at(cu, s) / div, b1 = cu_at(cu, s + 1) / div;
+        const int64_t yb = rowoff(Y, s, n), ys = laststride(Y), xs = laststride(X);
+        for (int64_t i = 0; i < n; ++i) {
+            float m = 0.0f;
+            if (b1 > b0) {
+                m = ldt(X, rowoff(X, b0, n) + i * xs);
+                for (int64_t r = b0 + 1; r < b1; ++r) {
+                    const float v = ldt(X, rowoff(X, r, n) + i * xs);
+                    if (v > m) m = v;
+                }
+            }
+            stt(Y, yb + i * ys, m);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_switch */
+/* y[s, :] = b[s, :] when the segment holds a token equal to marker_id, else a[s, :]. A pooling
+ * selector for a dual-encoder model that serves text and media inputs in one graph: a media-only
+ * segment's tokens are the media placeholder id, a text segment never carries it, and the graph
+ * computes both poolings and lets the segment's own tokens choose. Token ids are [T] i32 over
+ * the whole batch, cu_seqlens segments them. */
+int ref_seg_switch(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *tok = &a->t[2], *cu = &a->t[3], *Y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t marker = p_int(a, "marker_id", -1);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
+    const int64_t total = cu_at(cu, S);
+    if (total <= 0 || numel(A) < S * n || numel(B) < S * n || numel(tok) < total)
+        return RAD_E_SHAPE;
+
+    REF_PAR_FOR(S * n)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = cu_at(cu, s), b1 = cu_at(cu, s + 1);
+        bool media = false;
+        for (int64_t r = b0; r < b1 && !media; ++r) media = cu_at(tok, r) == marker;
+        const RadTensor* src = media ? B : A;
+        const int64_t yb = rowoff(Y, s, n), ys = laststride(Y), xs = laststride(src);
+        for (int64_t i = 0; i < n; ++i)
+            stt(Y, yb + i * ys, ldt(src, rowoff(src, s, n) + i * xs));
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ seg_mean */
 /* y[s, :] = mean of x's rows [cu[s], cu[s+1]): sentence-embedding mean pooling over a ragged
  * batch. Summed in double and divided once, so only the final rounding to y's dtype depends on the

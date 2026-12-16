@@ -809,6 +809,13 @@ SHAPE_FN(pixtral_rope) {
         .finish("pixtral_rope", operand, out);
 }
 
+SHAPE_FN(clipstral_rope) {
+    const int64_t M = G("M"), D = G("head_dim"), H = G("n_head");
+    if (M <= 0 || D <= 0 || D % 4 || H <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), {M, 3 * H * D}).idx({2, M}, 80)
+        .finish("clipstral_rope", operand, out);
+}
+
 /* The coordinates describe complete raster grids. Random independent indices cannot make
  * a legal fixture: callers provide the grid and its patch data together. */
 DEF_UNSUP(pixtral_merge)
@@ -819,6 +826,34 @@ SHAPE_FN(seg_mean) {
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
     const int64_t S = n_seq_of(p, n_p);
     return Opd().t(D, { M, n }).cu(S).t(D, { S, n }).finish("seg_mean", operand, out);
+}
+
+/* Per segment: b when the segment holds the marker token id, else a. */
+SHAPE_FN(seg_switch) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    return Opd().t(D, { S, n }).t(D, { S, n }).idx({ M }, M).cu(S)
+        .t(D, { S, n }).finish("seg_switch", operand, out);
+}
+
+/* Each segment's last row: EOS pooling for causal encoders. */
+SHAPE_FN(seg_tail) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    return Opd().t(D, { M, n }).cu(S).t(D, { S, n }).finish("seg_tail", operand, out);
+}
+
+/* Each segment's amax row: amax pooling. */
+SHAPE_FN(seg_max) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    return Opd().t(D, { M, n }).cu(S).t(D, { S, n }).finish("seg_max", operand, out);
 }
 
 /* [S, 2n]: each segment's mean and std. */

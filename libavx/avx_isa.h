@@ -113,6 +113,8 @@ int         avx_par_force(int threads);
     X(ple_gate)             X(ple_conv)             X(cast)                 X(softmax)            \
     X(l2_clip)              X(scale_rows)           X(scale)                X(fill)                 X(act_mul)            \
     X(seg_mean_bf16_sum) \
+    X(seg_tail)             X(seg_max)             X(seg_switch) \
+    X(clipstral_rope) \
     X(seg_mean)             X(mul_weight)           X(pool_rows)            X(pool_cols)          \
     X(point_fourier)                                                                              \
     X(seg_softmax_pool)                                                                           \

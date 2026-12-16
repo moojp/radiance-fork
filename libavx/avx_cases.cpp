@@ -65,6 +65,10 @@ std::vector<Case> build_cases() {
         add("mul_weight",  { HI("M", 9), HI("n", 645), HS("dtype", dt), HI("scalar", 1) },
             EB(9, 645, w, 2));
         add("seg_mean",    { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 1));
+        add("seg_tail",    { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 1));
+        add("seg_max",     { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 1));
+        add("seg_switch",  { HI("M", 23), HI("n", 645), HI("marker_id", 7), HS("dtype", dt) },
+            EB(23, 645, w, 1));
         add("seg_softmax_pool", { HI("M", 23), HI("n", 645), HS("dtype", dt) }, EB(23, 645, w, 2));
         if (!std::strcmp(dt, "bf16"))
             add("seg_mean_bf16_sum", { HI("M", 23), HI("n", 645), HS("dtype", dt) },
@@ -124,6 +128,8 @@ std::vector<Case> build_cases() {
         add("position_scale",
             {HI("M", 7), HI("n", 259), HI("original", 16384), HF("beta", 0.1), HS("dtype", dt)});
         add("pixtral_rope",
+            {HI("M", 7), HI("head_dim", 64), HI("n_head", 2), HF("theta", 10000), HS("dtype", dt)});
+        add("clipstral_rope",
             {HI("M", 7), HI("head_dim", 64), HI("n_head", 2), HF("theta", 10000), HS("dtype", dt)});
         add("ministral_rope", {HI("M", 7), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 1),
                                HF("theta", 1e6), HF("yarn_factor", 16), HF("yarn_low", 8),

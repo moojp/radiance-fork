@@ -67,6 +67,10 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `mul_weight` | `M`(range) `n` `dtype` `scalar`/opt | `x`, `w`w → `y` (w one element or one row) |
 | `act_mul` | `M`(range) `n` `act` `dtype` | `a`, `b` → `y` (act(a)·b, two operands) |
 | `seg_mean` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (one mean row a segment) |
+| `seg_switch` | `M`(range) `n` `marker_id` `dtype` | `a`, `b`, `token_ids`, `cu_seqlens` → `y` (each segment's `b` row when the segment holds a `marker_id` token, else its `a` row) |
+| `seg_tail` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (each segment's last row, EOS pooling) |
+| `clipstral_rope` | `M`(range) `head_dim` `n_head` `theta`:f64 `dtype` | `qkv`:inout, `coord` (Clipstral's 2-D rotary: the Pixtral height/width parity-split frequencies over interleaved adjacent pairs) |
+| `seg_max` | `M`(range) `n` `cu_div`/opt `dtype` | `x`, `cu_seqlens` → `y` (each segment's amax row; cu entries read divided by `cu_div`) |
 | `stats_pool` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (mean and unbiased std, a row a segment) |
 | `seg_softmax_pool` | `M`(range) `n` `dtype` | `score`, `v`, `cu_seqlens` → `y` (one softmax-weighted row a segment) |
 | `seg_mean_bf16_sum` | `M`(range) `n` `dtype` | `x`, `cu_seqlens` → `y` (BF16 sum, then BF16 quotient) |

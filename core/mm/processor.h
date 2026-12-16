@@ -125,7 +125,7 @@ enum class Kind { Image, Video, Audio };
  *           span is one placeholder id repeated, each position typed (image row, newline, start,
  *           end), with ordinary 1-D rotary positions. Images only. */
 enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer,
-                    Inkling2, DeepSeek41, HyV4Flash };
+                    Inkling2, DeepSeek41, HyV4Flash, Clipstral };
 
 struct VisionConfig {
     Family  family = Family::QwenVL;
@@ -521,6 +521,7 @@ private:
                            std::string* why) const;
     int image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_clipstral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;

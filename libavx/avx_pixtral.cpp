@@ -43,6 +43,47 @@ AVX_KERNEL(pixtral_rope) {
     return RAD_OK;
 }
 
+AVX_KERNEL(clipstral_rope) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *rc = &a->t[1];
+    // The issue's row views can be smaller than the resolved M capacity band.
+    const int64_t M = x->rank == 2 ? x->shape[0] : 0;
+    const int64_t D = p_int(a, "head_dim", 0), H = p_int(a, "n_head", 0);
+    const float theta = p_f32(a, "theta", 0);
+    if (M <= 0 || M > p_int(a, "M", 0) || D <= 0 || D % 4 || H <= 0 || !(theta > 0) ||
+        !std::isfinite(theta) || x->rank != 2 || x->shape[0] < M || x->shape[1] != 3 * H * D ||
+        rc->rank != 2 || rc->shape[0] != 2 || rc->shape[1] != M)
+        return RAD_E_SHAPE;
+    if (rc->dtype != RAD_I32 || (x->dtype != RAD_BF16 && x->dtype != RAD_F32)) return RAD_E_DTYPE;
+    for (int64_t r = 0; r < 2; ++r)
+        for (int64_t p = 0; p < M; ++p)
+            if (ldi(rc, r * rc->stride[0] + p * rc->stride[1]) < 0) return RAD_E_INVAL;
+    /* The reference rotates INTERLEAVED adjacent pairs (view_as_complex): pair i holds elements
+     * 2i and 2i + 1 of the head, and the frequency schedule is HF Pixtral's: the dim/2 base
+     * frequencies split by parity, the height axis taking the even entries and the width axis
+     * the odd ones, so pair i (i < D/4) is axis 0 at theta^(-4i/D) and the rest axis 1 at
+     * theta^(-(4j+2)/D). */
+    AVX_PARALLEL_FOR_IF(M * H * D >= AVX_PAR_MIN)
+    for (int64_t p = 0; p < M; ++p) {
+        for (int64_t i = 0; i < D / 2; ++i) {
+            const int64_t axis = i / (D / 4), j = i % (D / 4);
+            const float pos = (float)ldi(rc, axis * rc->stride[0] + p * rc->stride[1]);
+            const float inv = 1.0f / sc_pow(theta, (float)(4 * j + 2 * axis) / D);
+            const float angle = pos * inv;
+            const float c = narrow1(x->dtype, sc_cos(angle)), s = narrow1(x->dtype, sc_sin(angle));
+            for (int64_t h = 0; h < 2 * H; ++h) {
+                const int64_t u = rowoff(x, p, 3 * H * D) + h * D + 2 * i;
+                const int64_t v = u + 1;
+                const float a0 = ldt(x, u), b0 = ldt(x, v);
+                /* Transformers narrows cos/sin and each product before adding BF16 tensors. */
+                stt(x, u, narrow1(x->dtype, a0 * c) - narrow1(x->dtype, b0 * s));
+                stt(x, v, narrow1(x->dtype, b0 * c) + narrow1(x->dtype, a0 * s));
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 AVX_KERNEL(pixtral_merge) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *rc = &a->t[1], *y = &a->t[2];

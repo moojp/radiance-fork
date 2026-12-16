@@ -205,6 +205,47 @@ int rotary(const RadArgs* a, RadStream stream, bool pix) {
 extern "C" int gen_ministral_init(const RadParam* p, int n, int, int, void** out) {
     return rotary_init(p, n, out, false);
 }
+
+/* Clipstral's 2-D rotary: the pixtral frequency schedule over INTERLEAVED adjacent pairs (the
+ * reference's view_as_complex convention): pair i holds elements 2i and 2i + 1 of the head. */
+__global__ void rope_interleaved(uint16_t* x, int64_t ld, int64_t cs, const int* pos, int64_t ps,
+                                 int64_t plane, int M, int D, int H, RotaryFrequency frequency,
+                                 const int* valid) {
+    if (*valid != 1) return;
+    const int i = threadIdx.x % (D / 2), h = threadIdx.x / (D / 2) + blockIdx.x * (NT / (D / 2));
+    if (h >= 2 * H) return;   /* q and k heads; the v block after them is left alone */
+    for (int64_t r = blockIdx.y; r < M; r += gridDim.y) {
+        const int axis = i / (D / 4);
+        const float angle = (float)pos[axis * plane + r * ps] * frequency.f[i];
+        const float c = narrow(cosf(angle)), s = narrow(sinf(angle));
+        const int64_t u = r * ld + h * D + 2 * i, v = u + cs;
+        const float a = bf16_to_f32(x[u]), b = bf16_to_f32(x[v]);
+        x[u] = f32_to_bf16(narrow(a * c) - narrow(b * s));
+        x[v] = f32_to_bf16(narrow(b * c) + narrow(a * s));
+    }
+}
+
+extern "C" int gen_rad_clipstral_rope(const RadArgs* a, RadStream stream) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const auto &x = a->t[0], &p = a->t[1];
+    const int64_t M = x.rank == 2 ? x.shape[0] : 0, D = gen_geti_or(a, "head_dim", 0),
+                  H = gen_geti_or(a, "n_head", 0);
+    const float theta = (float)gen_getf(a, "theta", 0.0);
+    const RadYarn yarn = rad_yarn_args(a);
+    if (M <= 0 || M > INT_MAX || M > gen_geti_or(a, "M", 0) || (D != 64 && D != 128) || H <= 0 ||
+        H > 1024 || !std::isfinite(theta) || theta <= 0 || !rad_yarn_valid(yarn) ||
+        !matrix(x, M, 3 * H * D) || !indices(p, M, 2))
+        return RAD_E_SHAPE;
+    if (!a->instance) return RAD_E_STATE;
+    int rc = prepare(a, stream, p, (int)M, 1);
+    if (rc < 0) return rc;
+    hipLaunchKernelGGL(rope_interleaved,
+                       dim3((2 * H * (D / 2) + NT - 1) / NT, std::min<int64_t>(M, 65535)), dim3(NT),
+                       0, (hipStream_t)stream, (uint16_t*)x.data, x.stride[0], x.stride[1],
+                       (const int*)p.data, p.stride[p.rank - 1], p.stride[0], (int)M, (int)D,
+                       (int)H, *(const RotaryFrequency*)a->instance, (const int*)a->scratch);
+    return finish();
+}
 extern "C" int gen_pixtral_init(const RadParam* p, int n, int, int, void** out) {
     return rotary_init(p, n, out, true);
 }

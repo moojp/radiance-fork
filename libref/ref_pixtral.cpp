@@ -46,6 +46,47 @@ int ref_pixtral_rope(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* Clipstral's 2-D rotary: HF Pixtral's parity-split frequency schedule over INTERLEAVED adjacent
+ * pairs (the reference's view_as_complex convention), in place. */
+int ref_clipstral_rope(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *rc = &a->t[1];
+    // The issue's row views can be smaller than the resolved M capacity band.
+    const int64_t M = x->rank == 2 ? x->shape[0] : 0;
+    const int64_t D = p_int(a, "head_dim", 0), H = p_int(a, "n_head", 0);
+    const float theta = p_f32(a, "theta", 0);
+    if (M <= 0 || M > p_int(a, "M", 0) || D <= 0 || D % 4 || H <= 0 || !(theta > 0) ||
+        !std::isfinite(theta) || x->rank != 2 || x->shape[0] < M || x->shape[1] != 3 * H * D ||
+        rc->rank != 2 || rc->shape[0] != 2 || rc->shape[1] != M)
+        return RAD_E_SHAPE;
+    if (rc->dtype != RAD_I32 || (x->dtype != RAD_BF16 && x->dtype != RAD_F32)) return RAD_E_DTYPE;
+    for (int64_t r = 0; r < 2; ++r)
+        for (int64_t p = 0; p < M; ++p)
+            if (ld_int(rc->dtype, rc->data, r * rc->stride[0] + p * rc->stride[1]) < 0)
+                return RAD_E_INVAL;
+    REF_PAR_FOR(M * H * D)
+    for (int64_t p = 0; p < M; ++p) {
+        for (int64_t i = 0; i < D / 2; ++i) {
+            const int64_t axis = i / (D / 4), j = i % (D / 4);
+            const float pos =
+                (float)ld_int(rc->dtype, rc->data, axis * rc->stride[0] + p * rc->stride[1]);
+            const float inv = 1.0f / ref_pow(theta, (float)(4 * j + 2 * axis) / D);
+            const float angle = pos * inv;
+            const float c = round_dt(x->dtype, ref_cos(angle)),
+                        s = round_dt(x->dtype, ref_sin(angle));
+            for (int64_t h = 0; h < 2 * H; ++h) {
+                const int64_t u = rowoff(x, p, 3 * H * D) + h * D + 2 * i;
+                const int64_t v = u + 1;
+                const float a0 = ldt(x, u), b0 = ldt(x, v);
+                /* Transformers narrows cos/sin and each product before adding BF16 tensors. */
+                stt(x, u, round_dt(x->dtype, a0 * c) - round_dt(x->dtype, b0 * s));
+                stt(x, v, round_dt(x->dtype, b0 * c) + round_dt(x->dtype, a0 * s));
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 int ref_pixtral_merge(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *rc = &a->t[1], *y = &a->t[2];
