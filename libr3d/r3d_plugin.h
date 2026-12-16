@@ -661,6 +661,37 @@ int r3d_shape_loop_ctl_blend     (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_plane_copy         (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_kv_clip_norm_store (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_qr_l2_clip         (const RadParam*, int, int, RadOpdDesc*);
+
+/* --- r3d_mla.hip: mla_attn, the absorbed latent attention over the shared cache --- */
+int r3d_rad_mla_attn             (const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_matrix      (const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_rows        (const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_fp8kv       (const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_matrix_fp8kv(const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_rows_fp8kv  (const RadArgs* a, RadStream s);
+int64_t r3d_rad_mla_attn_scratch (const RadArgs* a);
+int r3d_shape_mla_attn           (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_mla_expand_paged     (const RadArgs* a, RadStream s);
+int r3d_rad_mla_expand_rows      (const RadArgs* a, RadStream s);
+int r3d_rad_mla_gate_slice       (const RadArgs* a, RadStream s);
+int r3d_rad_mla_q_pack           (const RadArgs* a, RadStream s);
+int r3d_shape_mla_expand_paged   (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_mla_expand_rows    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_mla_gate_slice     (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_mla_q_pack         (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_dsa_score            (const RadArgs* a, RadStream s);
+int r3d_rad_dsa_index_store      (const RadArgs* a, RadStream s);
+int r3d_rad_dsa_token_score      (const RadArgs* a, RadStream s);
+int r3d_rad_dsa_token_select     (const RadArgs* a, RadStream s);
+int r3d_rad_mla_attn_sparse      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_mla_attn_sparse_scratch(const RadArgs* a);
+int r3d_shape_dsa_score          (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_dsa_index_store    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_dsa_token_score    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_dsa_token_select   (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_mla_attn_sparse    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_dspark_walk_step     (const RadArgs* a, RadStream s);
+int r3d_shape_dspark_walk_step   (const RadParam*, int, int, RadOpdDesc*);
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */

@@ -104,6 +104,9 @@ set(R3D_UNITS
   # Inkling 2's drafter-side fusions (libr4d's r4d_inkling.hip): loop_ctl, loop_ctl_blend,
   # plane_copy, kv_clip_norm_store (bf16 and int8 caches) and qr_l2_clip.
   "r3d_inkling|"
+  # Absorbed MLA over the shared latent cache (libr4d's vectorised wave kernel): the wave, matrix
+  # and rows forms over a bf16 or an E4M3 cache.
+  "r3d_mla|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that
