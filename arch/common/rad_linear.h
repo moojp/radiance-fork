@@ -25,6 +25,7 @@
 #define RAD_LINEAR_H
 
 #include "rad_arch.h"
+#include "rad_calib_rows.h"
 #include "rad_ggml.h"
 
 #include <cstring>
@@ -2367,11 +2368,16 @@ struct CalibTap {
     rad_buf h = 0;
     rad_op  op = 0;
     int64_t K = 0;
+    const char* name = nullptr;    /* the tap's name: its Gram's file stem and its rows' */
     mutable bool zeroed = false;   /* step() is const to the plugins' step functions */
+    /* RADIANCE_CALIB_ROWS: the row sample of this input, beside the Gram (rad_calib_rows.h). */
+    mutable CalibRows rows;
 
     int declare(RadBuilder* b, Names& nm, int64_t max_tok, const char* name, rad_buf a, int64_t k) {
         K = k;
+        this->name = name;
         zeroed = false;
+        rows = CalibRows{};
         h = decl_b(b, nm.f("%s.gram", name), RAD_F32, { k, k }, RAD_BUF_PERSIST);
         if (!h) return RAD_E_INVAL;
         op = rw(b, RAD_OP(b, "gram_accum",
@@ -2395,12 +2401,19 @@ struct CalibTap {
     }
     void step(RadCtx* c, rad_buf a, int64_t T, bool live) const {
         if (!op || !live || !ensure_zeroed(c)) return;
+        rows.offer_bf16(c, a, 0, T, K, K);
         RAD_ISSUE_N(c, op, T, brows(a, T), RAD_NONE, brows(h, K));
     }
     /* The rows [first, first + n) only: the routed arm issues row chunks, not whole buffers. */
     void step_rows(RadCtx* c, rad_buf a, int64_t first, int64_t n, int64_t pitch, bool live) const {
         if (!op || !live || !ensure_zeroed(c)) return;
+        rows.offer_bf16(c, a, first, n, K, pitch);
         RAD_ISSUE_N(c, op, n, brow_slice(a, first, n, pitch), RAD_NONE, brows(h, K));
+    }
+    /* The row sample's file, written where the plugin writes this tap's Gram (`dir`: its
+     * directory); a tap that kept no rows writes nothing. */
+    bool write_rows(RadCtx* c, const char* dir, uint32_t domain = 0) const {
+        return !name || rows.write(dir, name, rad_rank(c), domain);
     }
 };
 

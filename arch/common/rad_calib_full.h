@@ -32,10 +32,16 @@
  * read, so H includes what the model's own quantisation did to the input -- the input a quantised
  * model feeds each layer, for GPTQ against the error it inherits. Codes a rotating producer wrote
  * are in the rotated domain; the file's metadata then names it (`domain`: the Hadamard width), as
- * RADGRAM2's header does, and the reader converts. */
+ * RADGRAM2's header does, and the reader converts.
+ *
+ * RADIANCE_CALIB_ROWS=N also keeps a uniform sample of N activation rows of each owned input
+ * (rad_calib_rows.h), written as rows.r<rank>.<stem>.bin beside the Hessian. A replicated input
+ * that is a column slice of a wider buffer (`col0`) is not sampled: the buffer's row pitch is not
+ * known here. */
 #pragma once
 
 #include <arch/rad_arch.h>
+#include <arch/rad_calib_rows.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -63,6 +69,7 @@ struct CalibFull {
         rad_buf     q8 = 0, s8 = 0;    /* site_i8: the int8 codes and their f32 (row, 128) scales */
         uint32_t    domain = 0;        /* site_i8: the codes' rotation width, 0 for none */
         std::vector<float> tri;        /* the owner's accumulator, upper triangle packed */
+        CalibRows   rows;              /* the owner's row sample (RADIANCE_CALIB_ROWS) */
     };
 
     bool        on = false;
@@ -220,6 +227,12 @@ struct CalibFull {
             a = bcol(gathered, 0, s.K, T);
         }
         if (!s.owner) return;
+        if (s.q8)
+            s.rows.offer_i8(c, s.q8, s.s8, T, s.K, 128);
+        else if (s.op_gather)
+            s.rows.offer_bf16(c, gathered, 0, T, s.K, gather_w);
+        else if (!s.col0)
+            s.rows.offer_bf16(c, s.local, 0, T, s.K, s.K);
         float* dev = static_cast<float*>(rad_buf_ptr(c, scratch));
         if (!dev || (!async && !start())) {
             rad_step_fail(c, "calibration: no scratch or pinned squares");
@@ -283,6 +296,7 @@ struct CalibFull {
             if (!s.owner || s.tri.empty()) continue;
             ++n;
             if (!write(s)) ++bad;
+            if (!s.rows.write(dir, s.stem.c_str(), rank, s.domain)) ++bad;
         }
         std::fprintf(stderr, "radiance: calibration: rank %d wrote %d Hessian(s) of layers %lld:%lld "
                              "after %lld rows to %s%s\n", rad_rank(c), n, (long long)lo, (long long)hi,

@@ -618,6 +618,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 ok = calib_write(c, a.tap_gu.h, a.tap_gu.K, m.calib_rows, stem, 0) && ok;
                 std::snprintf(stem, sizeof stem, "blk.%lld.ffn_down", (long long)l);
                 ok = calib_write(c, a.tap_down.h, a.tap_down.K, m.calib_rows, stem, 0) && ok;
+                for (const CalibTap* t : { &a.tap_in, &a.tap_o, &a.tap_gu, &a.tap_down })
+                    ok = t->write_rows(c, calib_dir()) && ok;
             }
             m.tap_live = false;
             std::fprintf(stderr, "radiance: spark25 rank %d wrote calibration Grams for layers "
