@@ -5119,8 +5119,14 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor " + names +
                                       ", which is not in " + ck.path());
     }
+    /* An imported checkpoint still ships some tensors plain (the DeepSeek-V4 release's BF16 vision
+     * patch weight beside its block-FP8 linears), so only a tensor with an imported form of its own
+     * is refused, not every tensor of an imported checkpoint. */
+    const SrcTensor* ic = nullptr;
+    const SrcTensor* is = nullptr;
+    std::string iwhy;
     if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
-        ck.imports_at(a->name) != Checkpoint::Import::None ||
+        ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
         ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
         a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
         rad_dtype_bits(a->rad_dtype) < 8) {

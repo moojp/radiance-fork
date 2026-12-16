@@ -4317,6 +4317,33 @@ TEST(a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts) {
     CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
 }
 
+/* The release ships its vision patch weight as plain BF16 beside the block-FP8 linears, so a pad of
+ * it reads the tensor and zero-fills the tail; a tensor with an imported form is still refused. */
+TEST(a_plain_tensor_of_an_imported_checkpoint_pads) {
+    const T wq = e4m3_codes("l.wq.weight", { 64, 96 }, 3), wqs = e8m0("l.wq.scale", { 2, 3 }, 1);
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, { wq, wqs, bf16("v.patch.weight", { 3, 4 }, 1.0f) }, kDsConfig));
+    REQUIRE(ck.imports() == Checkpoint::Import::Fp8Mx);
+    Program prog;
+    prog.name_map.push_back(map("patch", RAD_MAP_PAD, { "v.patch.weight" }, {}, 0));
+    prog.name_map.back().src_rows[0] = 5;
+    prog.name_map.push_back(map("wq", RAD_MAP_PAD, { "l.wq.weight" }, {}, 0));
+    prog.name_map.back().src_rows[0] = 96;
+
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "patch", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && w.padded);
+    CHECK_EQ(w.shape[0], (int64_t)5);
+    CHECK_EQ(w.shape[1], (int64_t)4);
+    std::vector<float> rows(5 * 4, -1.0f);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 5, rows.data(), &why), RAD_OK);
+    for (int64_t i = 0; i < 5 * 4; ++i)
+        CHECK_EQ(rows[(size_t)i], i < 3 * 4 ? 1.0f + (float)i : 0.0f);
+
+    expect_resolve_fail(ck, prog, "wq", "plain unscaled", RAD_E_UNSUPPORTED);
+}
+
 /* ---------------------------------------------------------------- KRAFTON Raon-1's release form
  *
  * quant_method mxfp8 with weight_block_size [1,32]: the routed experts `X.weight` F8_E4M3 beside
