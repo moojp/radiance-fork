@@ -3288,6 +3288,23 @@ SHAPE_FN(group_norm) {
         .f32({ G * (2 + 3 * 1024) }).t(D, { M, n }).finish("group_norm", operand, out);
 }
 
+SHAPE_FN(seg_groupnorm) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { n }).t(D, { n }).cu(S).t(D, { M }).t(D, { M, n })
+        .finish("seg_groupnorm", operand, out);
+}
+
+SHAPE_FN(subframe_expand) {
+    const int64_t M = G("M"), n = G("n"), mult = G("mult");
+    if (M <= 0 || n <= 0 || mult <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { mult, n }).t(D, { M * mult, n })
+        .finish("subframe_expand", operand, out);
+}
+
 SHAPE_FN(tconv_dw) {
     const int64_t M = G("M"), n = G("n"), k = G("k"), c = cube_side(M);
     if (c <= 0 || n <= 0 || k <= 0 || !(k & 1)) return RAD_E_UNSUPPORTED;
@@ -3460,17 +3477,20 @@ static int64_t two_seqs(int64_t M) { return M >= 4 ? 2 : 1; }
 SHAPE_FN(conv1d) {
     const int64_t M = G("M"), cin = G("cin"), cout = G("cout"), k = G("k"), causal = G("causal");
     const int64_t st = GD("stride", 1), pp = GD("pad", -1), dil = GD("dil", 1);
-    const bool padded = pp >= 0 && st > 1;   /* the zero-padded strided form (explicit `pad`) */
+    const bool padded = pp >= 0;             /* the zero-padded form (explicit `pad`), any stride */
     if (M <= 0 || cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) ||
-        st < 1 || (pp >= 0 && (st <= 1 || causal)) ||
+        st < 1 || (pp >= 0 && causal) ||
         (st > 1 && pp < 0 && (!causal || dil * (k - 1) + 1 < st || M % st)) ||
         (!padded && GD("cu_div", 1) != 1))
         return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     if (padded && D != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
     /* A strided convolution is described over one sequence: two would each need a whole number
-     * of strides. Bounds in coarser units (cu_div) are not drawn; ref_test checks them. */
-    const int64_t S = st > 1 ? 1 : two_seqs(M);
+     * of strides. The padded form takes two segments at a stride of one -- which is what an audio
+     * processor cutting a clip into two does -- and one at any other stride, because there the
+     * segments' output rows do not tile. Bounds in coarser units (cu_div) are not drawn; ref_test
+     * checks them. */
+    const int64_t S = (padded && st == 1) ? two_seqs(M) : (st > 1 ? 1 : two_seqs(M));
     if (padded && M + 2 * pp < dil * (k - 1) + 1) return RAD_E_UNSUPPORTED;
     const int64_t O = padded ? (M + 2 * pp - dil * (k - 1) - 1) / st + 1 : M / st;
     if (O <= 0) return RAD_E_UNSUPPORTED;

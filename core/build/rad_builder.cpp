@@ -1232,7 +1232,7 @@ int Builder::decl_name_map(const RadNameMap* m) {
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
         m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL &&
-        m->mode != RAD_MAP_PAD) {
+        m->mode != RAD_MAP_PAD && m->mode != RAD_MAP_BN) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
@@ -1564,6 +1564,24 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
     for (int i = 0; i < d->n_aux; ++i)
         if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel))
             return RAD_E_INVAL;
+    if (d->cross != 0 && d->cross != 1) {
+        err(RAD_E_INVAL, "declare_encoder '%s': cross %d is neither 0 nor 1", nm, (int)d->cross);
+        return RAD_E_INVAL;
+    }
+    if ((d->align_dim == 0) != (d->bound_dim == 0) ||
+        (d->align_out == 0) != (d->bound_out == 0)) {
+        err(RAD_E_INVAL, "declare_encoder '%s': the alignment readback is half declared (align "
+                         "%lld x %lld, bound %lld x %lld)", nm, (long long)(d->align_out != 0),
+            (long long)d->align_dim, (long long)(d->bound_out != 0), (long long)d->bound_dim);
+        return RAD_E_INVAL;
+    }
+    if (d->align_dim > 0) {
+        const int64_t align_numel = d->max_patches / d->merge * d->align_dim;
+        if (!check_buf("declare_encoder", nm, d->align_out, "align_out", RAD_BF16, align_numel) ||
+            !check_buf("declare_encoder", nm, d->bound_out, "bound_out", RAD_BF16,
+                       d->max_patches * d->bound_dim))
+            return RAD_E_INVAL;
+    }
     slot = *d;
     slot_name = nm;
     slot.name = nullptr;   /* the plugin's storage; the name is the copy */
@@ -3038,6 +3056,13 @@ void Builder::finish_buffer_liveness() {
             if (!enc->modalities) continue;
             for (int tap = 0; tap < enc->n_aux; ++tap)
                 if ((rad_buf)i == enc->aux_out[tap]) b.last_use = last_op;
+            /* The alignment heads' logits are read the same way -- the word times and the
+             * transcript come off the item after the complete pass -- so a head that writes one
+             * buffer and nothing else must not be free to share its storage with every op after
+             * it. Without this the CTC logits and the boundary logits are clobbered by the ops
+             * that follow them and the forced alignment finds no labels at all. */
+            if (enc->align_dim > 0 && (rad_buf)i == enc->align_out) b.last_use = last_op;
+            if (enc->bound_dim > 0 && (rad_buf)i == enc->bound_out) b.last_use = last_op;
         }
     }
 

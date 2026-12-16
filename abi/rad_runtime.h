@@ -398,6 +398,14 @@ typedef struct RadBatch {
     /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
      * payload. Null on every other step. */
     const struct RadFilterBatch* filt_b;
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) ----
+     * The per-sequence bounds of mm_embd's rows, [n_seq + 1] device, for an encoder that declared
+     * `cross` (RadEncoderDecl::cross): sequence s's clip rows are [mm_cu[s], mm_cu[s + 1]), staged
+     * whole on every step the sequence runs, so a cross-attention reaches all of them at every
+     * position and a sequence with no item has an empty range. On such a step mm_rows is null --
+     * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
+    const int32_t* mm_cu;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

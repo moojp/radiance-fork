@@ -129,6 +129,14 @@ int Engine::run_encodes() {
             it.embd.assign(elements, 0);
             it.aux_embd.resize((size_t)enc.n_aux);
             for (auto& plane : it.aux_embd) plane.assign(elements, 0);
+            /* The alignment readback, when this encoder declares one: the word-timestamp head's
+             * logits per output row and the word-boundary head's per staged frame. */
+            it.align_dim = (int32_t)enc.align_dim;
+            it.bound_dim = (int32_t)enc.bound_dim;
+            if (enc.align_dim > 0) {
+                it.align.assign((size_t)(it.n_rows() * enc.align_dim), 0);
+                it.bound.assign((size_t)(it.patch_at(it.n_seg) * enc.bound_dim), 0);
+            }
             if (dump_dir && *dump_dir) dump(it, ".pix.bf16", it.pixels.data(), it.pixels.size());
         }
         if (it.seg_done >= it.n_seg) {
@@ -226,6 +234,11 @@ int Engine::run_encodes() {
             aux[tap] = static_cast<const char*>(r0.ctx.buf_ptr(enc.aux_out[tap]));
             if (!aux[tap]) return finish_copies(RAD_E_STATE);
         }
+        const char* align = enc.align_dim > 0
+            ? static_cast<const char*>(r0.ctx.buf_ptr(enc.align_out)) : nullptr;
+        const char* bound = enc.bound_dim > 0
+            ? static_cast<const char*>(r0.ctx.buf_ptr(enc.bound_out)) : nullptr;
+        if (enc.align_dim > 0 && (!align || !bound)) return finish_copies(RAD_E_STATE);
         /* The rows, in pass order: each part's segments are consecutive rows of its item. A
          * typed span (Item::types) covers every span position: its image rows are copied in
          * place from the pass's output, its other rows from the encoder's span_rows table,
@@ -254,6 +267,24 @@ int Engine::run_encodes() {
                                          aux[tap] + row * n_embd * (int64_t)sizeof(uint16_t),
                                          bytes, r0.ctx.stream());
                 if (aux_status < 0) return finish_copies(aux_status);
+            }
+            /* The word-timestamp head's logits, in the order of the rows. */
+            if (align) {
+                const int64_t ab = rows * enc.align_dim * (int64_t)sizeof(uint16_t);
+                const int as = rad_memcpy_async(it.align.data() + first * enc.align_dim,
+                                         align + row * enc.align_dim * (int64_t)sizeof(uint16_t),
+                                         ab, r0.ctx.stream());
+                if (as < 0) return finish_copies(as);
+            }
+            /* ...and the word-boundary head's, per staged frame: the pass's frames are the item's
+             * patches, whose count is its rows times the merge. */
+            if (bound) {
+                const int64_t bb = rows * enc.merge * enc.bound_dim * (int64_t)sizeof(uint16_t);
+                const int bs = rad_memcpy_async(it.bound.data() + first * enc.merge * enc.bound_dim,
+                                         bound + row * enc.merge * enc.bound_dim *
+                                             (int64_t)sizeof(uint16_t),
+                                         bb, r0.ctx.stream());
+                if (bs < 0) return finish_copies(bs);
             }
             row += rows;
         }

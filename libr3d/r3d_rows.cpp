@@ -1421,6 +1421,11 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder. The kernel is libhalo's (halo_attn_dense_bf16.hip), which compiles that width now. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 /* Sequences of 32 rows or fewer stay on libgeneric's small kernel. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
@@ -1881,6 +1886,11 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     "head_dim 96, multi-head (no GQA), q/k/v/o at their own token pitches",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
+ROW_DEV_NOTUNE("attn_dense_h160_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 160, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH160, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",

@@ -1145,9 +1145,18 @@ static uint16_t h_to_bf16(float f) {
     uint32_t u; std::memcpy(&u, &f, 4);
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
+/* A RAD_BF16 tensor's data is uint16_t, so a case whose ORACLE runs on the host needs the bf16
+ * bytes and not the floats: libref reading a float* as bf16 reads the floats' bytes, and gets
+ * noise. Both the device copy and the host copy come from one call, so the two sides cannot
+ * disagree about what a rounded input was. */
+static std::vector<uint16_t> tobf16(const std::vector<float>& v) {
+    std::vector<uint16_t> b(v.size());
+    for (size_t i = 0; i < v.size(); ++i) b[i] = h_to_bf16(v[i]);
+    return b;
+}
 static void* dput_bf16(std::vector<float>& h) {
-    std::vector<uint16_t> b(h.size());
-    for (size_t i = 0; i < h.size(); ++i) { b[i] = h_to_bf16(h[i]); h[i] = h_bf16(b[i]); }
+    const std::vector<uint16_t> b = tobf16(h);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = h_bf16(b[i]);   /* up_bf16 rounds in place */
     return dput(b);
 }
 static std::vector<float> dget_bf16(const void* d, size_t n) {
@@ -12784,6 +12793,210 @@ void attn_dense_ref_cases(const Plugin& pl) {
                std::all_of(all.begin(), all.end(), [](float x) { return x == 0.25f; }));
         }
     }
+}
+
+/* The other two kernels Cohere Transcribe 2 needs on a card, and the only two of its ops with no
+ * row anywhere before this branch. Both are checked against libref rather than a second
+ * implementation of the same idea, because libref is what the host path runs and the host path is
+ * what times a word to 0.009 s of the reference -- so a card that disagrees with libref disagrees
+ * with the number that was measured, not with a guess.
+ *
+ * They live here because r4d_selftest dlopens libgeneric.so from the plugin's own directory and
+ * find() searches that table too, which is how it already reaches conv1d_dw_bf16 and
+ * chan_stats_bf16. libgeneric has no selftest of its own. */
+
+/* subframe_expand_bf16: an encoder row's projection over the `mult` frames it covers, each
+ * carrying the row's state plus that frame's own learned embedding -- what lets the boundary head
+ * read a clip's rows at spectrogram resolution. The first case is the model's own geometry, 438
+ * rows of 256 with eight frames a row.
+ *
+ * Two things a kernel of this shape gets wrong most easily are pinned as well. The second case
+ * pitches x wider than its width, which a kernel reading x at the width misreads silently; and it
+ * makes y two frames longer than x covers, whose tail libref leaves to its caller and the kernel
+ * writes zero. y starts zeroed on both sides, so the tail compares zero against zero rather than
+ * two sets of whatever was there. */
+void subframe_expand_cases(const Plugin& pl) {
+    const char* name = "subframe_expand_bf16";
+    const RadKernelInfo* row = find(pl, name);
+    if (!row || !g_plugin) { ok(name, false, "row or plugin path absent"); return; }
+    const RadKernelInfo* oracle = find_libref_row("subframe_expand");
+    if (!oracle) { ok(name, false, "reference operation unavailable"); return; }
+
+    struct Cfg { int64_t xr, n, mult, pitch, extra; const char* what; };
+    const Cfg cs[] = {
+        { 438, 256, 8, 0, 0, "the model's 438 rows of 256, eight frames a row" },
+        {  24,  16, 4, 5, 2, "x and y pitched wider than their width, and y past x's" },
+    };
+    /* A pitched bf16 buffer's [rows, n] block read back in row-major order, so a case that pitches
+     * its rows compares the elements the kernel wrote rather than a flat run over the padding. */
+    auto flat = [](void* d, int64_t rows, int64_t n, int64_t stride) {
+        const std::vector<uint16_t> raw = dget<uint16_t>(d, (size_t)(rows * stride));
+        std::vector<float> out((size_t)(rows * n));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t i = 0; i < n; ++i)
+                out[(size_t)(r * n + i)] = h_bf16(raw[(size_t)(r * stride + i)]);
+        return out;
+    };
+    for (const Cfg& c : cs) {
+        const int64_t yr = c.xr * c.mult + c.extra;
+        const int64_t xs = c.n + c.pitch, ys = c.n + c.pitch;
+        /* randv's values lie in [-1, 1], so 7.0 in either padding is a value no input carries: a
+         * kernel that read x or wrote y at the width rather than at the pitch could not pass. */
+        const std::vector<float> xv = randv((size_t)(c.xr * c.n), 1.0f);
+        std::vector<float> x((size_t)(c.xr * xs), 7.0f);
+        std::vector<float> w = randv((size_t)(c.mult * c.n), 1.0f);
+        std::vector<float> y((size_t)(yr * ys), 7.0f);
+        for (int64_t r = 0; r < c.xr; ++r)
+            for (int64_t i = 0; i < c.n; ++i) x[(size_t)(r * xs + i)] = xv[(size_t)(r * c.n + i)];
+        /* up_bf16 rounds its argument in place, so these are the bf16 values both sides read, and
+         * the device holds copies of exactly those. */
+        void* dx = up_bf16(x), *dw = up_bf16(w), *dy = up_bf16(y);
+        if (!dx || !dw || !dy) { ok(name, false, "allocation failed"); return; }
+        auto host = [&](void* d, int64_t rows, int64_t stride) {
+            RadTensor t = T(d, RAD_BF16, { rows, c.n });
+            t.stride[0] = stride;
+            return t;
+        };
+        const std::vector<RadParam> ps{PI("M", c.xr), PI("n", c.n), PI("mult", c.mult),
+                                       PS("dtype", "bf16")};
+        /* The oracle runs on the HOST vectors and the kernel on the device copies. Both writing
+         * one buffer would leave the comparison comparing the kernel against whatever the oracle
+         * had written there first -- which is what the first draft of this case did, and it
+         * reported the kernel's real output against a y that was still all zeros. */
+        std::vector<uint16_t> hx = tobf16(x), hw = tobf16(w), hy = tobf16(y);
+        std::vector<RadTensor> ht{host(hx.data(), c.xr, xs), T(hw.data(), RAD_BF16, { c.mult, c.n }),
+                                  host(hy.data(), yr, ys)};
+        RadArgs ha = make_args(ht, ps);
+        ha.world_size = 1;
+        const int roc = oracle->launch(&ha, nullptr);
+        std::vector<RadTensor> dt{host(dx, c.xr, xs), T(dw, RAD_BF16, { c.mult, c.n }),
+                                  host(dy, yr, ys)};
+        const int rod = launch(row, dt, ps);
+        ok(fmt("%s -- %s launches", name, c.what).c_str(), roc == RAD_OK && rod == RAD_OK);
+        if (roc != RAD_OK || rod != RAD_OK) return;
+        /* The oracle's answer read out of the host vector -- flat() copies from the device, and y
+         * is not there. */
+        std::vector<float> want((size_t)(yr * c.n));
+        for (int64_t r = 0; r < yr; ++r)
+            for (int64_t i = 0; i < c.n; ++i)
+                want[(size_t)(r * c.n + i)] = h_bf16(hy[(size_t)(r * ys + i)]);
+        check(fmt("%s -- %s", name, c.what), flat(dy, yr, c.n, ys), want, 2e-2);
+    }
+}
+
+/* seg_groupnorm_bf16: one group over the whole segment -- a clip-wide GroupNorm whose statistics
+ * leave the masked rows out, which is what the boundary head does over a clip padded to whole
+ * rows. Three things are pinned. The statistics are per SEGMENT and not over the batch: the second
+ * case runs two segments whose values differ by an order of magnitude, so a kernel that pooled them
+ * would be wrong on both. A masked row is out of the mean AND zero in the output, which the first
+ * case's masked tail checks. And the mask is optional, as the op declares it: the third case omits
+ * it entirely.
+ *
+ * The row's scratch hook is exercised for free -- launch_row sizes and allocates it from the row's
+ * own hook -- so a hook that mis-sized itself fails here rather than at a model's declare, where
+ * RadArgs carries no tensors and the hook can only see parameters. */
+void seg_groupnorm_cases(const Plugin& pl) {
+    const char* name = "seg_groupnorm_bf16";
+    const RadKernelInfo* row = find(pl, name);
+    if (!row || !g_plugin) { ok(name, false, "row or plugin path absent"); return; }
+    const RadKernelInfo* oracle = find_libref_row("seg_groupnorm");
+    if (!oracle) { ok(name, false, "reference operation unavailable"); return; }
+
+    struct Cfg { std::vector<int32_t> cu; bool mask, split; int64_t n; const char* what; };
+    const Cfg cs[] = {
+        { { 0, 512 },      true,  false, 256, "one segment, its last 128 rows masked" },
+        { { 0, 197, 333 }, true,  true,  256, "two segments, the second ten times the first" },
+        { { 0, 128 },      false, false,  64, "no mask operand at all" },
+        { { 0,  64 },      true,  false,  32, "every row masked, so the segment writes zeros" },
+    };
+    for (const Cfg& c : cs) {
+        const int64_t rows = (int64_t)c.cu.back();
+        const int64_t S = (int64_t)c.cu.size() - 1;
+        std::vector<float> x = randv((size_t)(rows * c.n), 1.0f);
+        std::vector<float> w = randv((size_t)c.n, 1.0f);
+        std::vector<float> b = randv((size_t)c.n, 1.0f);
+        std::vector<int32_t> mask((size_t)rows, 1);
+        /* The last 128 rows, or all of them when the clip is shorter -- `rows - 128` underflows
+         * otherwise, and mask[(size_t)-64] is not a row. */
+        if (c.mask)
+            for (int64_t r = std::max<int64_t>(0, rows - 128); r < rows; ++r) mask[(size_t)r] = 0;
+        /* A later segment ten times the first's: one pooled mean would leave both wrong, so this
+         * is what tells a per-segment reduction from one over the batch. */
+        if (c.split)
+            for (int64_t s = 1; s < S; ++s)
+                for (int64_t r = c.cu[(size_t)s]; r < c.cu[(size_t)(s + 1)]; ++r)
+                    for (int64_t i = 0; i < c.n; ++i)
+                        x[(size_t)(r * c.n + i)] *= 10.0f;
+        std::vector<float> y((size_t)(rows * c.n), 0.0f);
+        void* dx = up_bf16(x), *dw = up_bf16(w), *db = up_bf16(b), *dy = up_bf16(y);
+        void* dcu = up_i32(c.cu), *dmask = c.mask ? up_i32(mask) : nullptr;
+        if (!dx || !dw || !db || !dy || !dcu || (c.mask && !dmask)) {
+            ok(name, false, "allocation failed"); return;
+        }
+        const std::vector<RadParam> ps{PI("M", rows), PI("n", c.n), PF("eps", 1e-5f),
+                                       PS("dtype", "bf16")};
+        auto at = [&](void* d) { return T(d, RAD_BF16, { rows, c.n }); };
+        RadTensor mt, mh;
+        if (c.mask) { mt = T(dmask, RAD_I32, { rows }); mh = T(mask.data(), RAD_I32, { rows }); }
+        else { mt = T(nullptr, RAD_I32, {}); absent(mt); mh = mt; }
+        /* The oracle on the host vectors and the kernel on the device copies, as subframe_expand's
+         * case does: one buffer for both would compare the kernel against the oracle's leftovers. */
+        std::vector<int32_t> cu = c.cu;
+        std::vector<uint16_t> hx = tobf16(x), hw = tobf16(w), hb = tobf16(b), hy = tobf16(y);
+        std::vector<RadTensor> ht{at(hx.data()), T(hw.data(), RAD_BF16, { c.n }),
+                                  T(hb.data(), RAD_BF16, { c.n }),
+                                  T(cu.data(), RAD_I32, { (int)cu.size() }), mh, at(hy.data())};
+        RadArgs ha = make_args(ht, ps);
+        ha.world_size = 1;
+        const int roc = oracle->launch(&ha, nullptr);
+        std::vector<RadTensor> dt{at(dx), T(dw, RAD_BF16, { c.n }), T(db, RAD_BF16, { c.n }),
+                                  T(dcu, RAD_I32, { (int)cu.size() }), mt, at(dy)};
+        const int rod = launch(row, dt, ps);
+        ok(fmt("%s -- %s launches", name, c.what).c_str(), roc == RAD_OK && rod == RAD_OK);
+        if (roc != RAD_OK || rod != RAD_OK) return;
+        std::vector<float> want((size_t)(rows * c.n));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t i = 0; i < c.n; ++i)
+                want[(size_t)(r * c.n + i)] = h_bf16(hy[(size_t)(r * c.n + i)]);
+        check(fmt("%s -- %s", name, c.what), down_bf16(dy, (size_t)(rows * c.n)), want, 2e-2);
+    }
+}
+
+/* attn_dense_h160_bf16: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder, bidirectional over cu_seqlens segments. This is the width a model failed to start on,
+ * and the widest yet at the h64/h80/h96 shape (NQB 8, DSPLIT 1, TILE 64): NKS is 10, so the
+ * accumulator and the query fragments are the largest that shape carries, and the LDS is 43.5 KiB.
+ * Worth a case of its own rather than leaving it to the models that use it. */
+void attn_dense_h160_cases(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "attn_dense_h160_bf16");
+    const int64_t hd = 160, nh = 8, w = nh * hd, total = 438;
+    const std::vector<int32_t> cu = { 0, 250, 438 };
+    std::vector<float> qkv = randv((size_t)(total * 3 * w), 1.0f);
+    for (float& x : qkv) x = bfr(x);
+    void* d = up_bf16(qkv);
+    auto col = [&](int c) {
+        RadTensor t = T((char*)d + c * w * 2, RAD_BF16, { total, w });
+        t.stride[0] = 3 * w;
+        return t;
+    };
+    void* dout = dalloc((size_t)(total * w) * 2);
+    const int rc = launch(r, { col(0), col(1), col(2), T(up_i32(cu), RAD_I32, { 3 }),
+                               T(dout, RAD_BF16, { total, w }) },
+                          { PI("M", total), PI("head_dim", hd), PI("gqa", 1), PI("causal", 0),
+                            PS("dtype", "bf16"), PI("max_seqlen", 250) });
+    if (rc != RAD_OK) { ok("attn_dense_h160_bf16", false, "rc " + std::to_string(rc)); return; }
+    std::vector<float> q((size_t)(total * w)), k((size_t)(total * w)), v((size_t)(total * w));
+    for (int64_t i = 0; i < total; ++i)
+        for (int64_t t = 0; t < w; ++t) {
+            q[(size_t)(i * w + t)] = qkv[(size_t)(i * 3 * w + t)];
+            k[(size_t)(i * w + t)] = qkv[(size_t)(i * 3 * w + w + t)];
+            v[(size_t)(i * w + t)] = qkv[(size_t)(i * 3 * w + 2 * w + t)];
+        }
+    std::vector<float> want((size_t)(total * w));
+    for (int e = 0; e < 2; ++e)
+        host_attn(q, k, v, w, w, nh, nh, hd, cu[(size_t)e], cu[(size_t)e + 1], cu[(size_t)e],
+                  cu[(size_t)e + 1], false, &want);
+    check("attn_dense_h160_bf16 eight heads over two clips", down_bf16(dout, want.size()), want, 2e-2);
 }
 
 void attn_dense_h80_cases(const Plugin& pl) {
@@ -39803,6 +40016,9 @@ static void device_phase(const Plugin& pl) {
         { "attn_dense_gqa", g3::attn_dense_gqa_cases },
         { "attn_dense_ref_h128_bf16", g3::attn_dense_ref_cases },
         { "attn_dense_h80_bf16", g3::attn_dense_h80_cases },
+        { "attn_dense_h160_bf16", g3::attn_dense_h160_cases },
+        { "subframe_expand_bf16", g3::subframe_expand_cases },
+        { "seg_groupnorm_bf16", g3::seg_groupnorm_cases },
         { "attn_dense_rope_h64_bf16", g3::attn_dense_rope_cases },
         { "attn_window_small_h64_gqa7_bf16kv", g3::attn_window_small_cases },
     });

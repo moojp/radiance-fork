@@ -696,6 +696,10 @@ int Engine::run_server() {
      * rather than found as garbage rows. */
     std::unique_ptr<mm::Processor> mm_proc;
     std::unique_ptr<server::MultimodalBridge> mm_bridge;
+    /* The speech route's word times read the clip through these: the text model's, whose pieces
+     * are the words of a language written without spaces, and the container's second vocabulary,
+     * which spells the alignment labels. Both outlive the bridge below. */
+    Tokenizer speech_text_tok, speech_align_tok;
     /* How the model hears, for the speech routes: the plugin's RadAudioFormat copied out. */
     server::SpeechFormat speech_fmt;
     const RadEncoderDecl& encd = ranks_[0]->program.encoder;
@@ -937,6 +941,9 @@ int Engine::run_server() {
          * a marker. */
         const RadAudioFormat* afmt = rad_tools_audio_format(plugins_, meta_);
         auto one_token = [&](const char* spell, int32_t* id) -> int {
+            /* An encoder that cross-attends puts no clip in the token stream, so it names no
+             * markers either (RadEncoderDecl::cross). */
+            if (aend.cross) return RAD_OK;
             if (*id >= 0 || !spell || !*spell) return RAD_OK;
             const std::vector<int32_t> t = tok_bridge.encode(spell, /*add_special=*/false,
                                                              /*parse_special=*/true);
@@ -972,8 +979,11 @@ int Engine::run_server() {
                 speech_fmt.align_prompt  = afmt->align_prompt;
                 speech_fmt.align_unit_ms = (int32_t)afmt->align_unit_ms;
             }
+            speech_fmt.language_auto = str(afmt->language_auto);
+            for (uint32_t i = 0; afmt->prompt_tokens && i < afmt->n_prompt_tokens; ++i)
+                speech_fmt.prompt_tokens.push_back(str(afmt->prompt_tokens[i]));
         }
-        if (ac.tok_start < 0 || ac.tok_end < 0) {
+        if (!aend.cross && (ac.tok_start < 0 || ac.tok_end < 0)) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
                     "names none and the architecture plugin states none (rad_arch_audio_format)",
                     ranks_[0]->program.audio_encoder_name.c_str());
@@ -1002,9 +1012,25 @@ int Engine::run_server() {
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
     if (mm_proc) {
+        const mm::AudioConfig& mac = mm_proc->audio_config();
+        if (aend.cross && aend.align_dim > 0 && !mac.align_word.empty()) {
+            if (!aux_vocab_) {
+                RAD_ERR("speech: '%s' times its words through a second tokenizer and %s carries "
+                        "none; convert it with rad-convert --tokenizer2",
+                        ranks_[0]->program.audio_encoder_name.c_str(), cfg_.model.c_str());
+                return RAD_E_FORMAT;
+            }
+            RAD_TRY(speech_text_tok.init(vocab_));
+            RAD_TRY(speech_align_tok.init(aux_vocab_));
+        }
         mm_bridge = std::make_unique<server::MultimodalBridge>(
-            mm_proc.get(), encd.modalities | aend.modalities);
+            mm_proc.get(), encd.modalities | aend.modalities, mac,
+            mac.align_word.empty() ? nullptr : &speech_align_tok,
+            mac.align_word.empty() ? nullptr : &speech_text_tok);
         d.mm = mm_bridge.get();
+        d.align_rule = [this](const std::string& l, const std::string& t) {
+            return rad_tools_align_words(plugins_, l, t);
+        };
         if ((speech_fmt.transcribes() || speech_fmt.aligns()) && o.allow_audio) {
             d.speech = &speech_fmt;
             RAD_INFO("speech: %s through '%s', %zu languages",

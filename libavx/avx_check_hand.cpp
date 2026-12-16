@@ -4443,6 +4443,20 @@ void encoder_cases(std::vector<Hand>& hs) {
                 .pi("M", M).pi("width", W).pi("cin", cin).pi("cout", cout).pi("kh", 3).pi("kw", 3)
                 .pi("stride", 2).pi("pad", 1).ps("dtype", dn).pi("t_last", 1).ps("act", "gelu");
         }
+        /* Cohere Transcribe 2's boundary head: one group over the whole clip, two clips of 12 and
+         * 16 frames, the last four of the second masked out of the statistics and zeroed. */
+        {
+            const int64_t M = 28, n = 16;
+            add(hs, dt == RAD_F32 ? "one group over two clips, a masked tail"
+                                 : "one group over two clips, a masked tail, bf16",
+                "seg_groupnorm", tol)
+                .df(dt, { M, n }, 931).df(dt, { n }, 932, 0.5f).df(dt, { n }, 933, 0.5f)
+                .idx({ 0, 12, 28 })
+                .dense(RAD_I32, { M },
+                       [](int64_t i) { return (float)(i < 12 || (i >= 12 && i < 24)); })
+                .df(dt, { M, n }, 934, true).pi("M", M).pi("n", n).pf("eps", 1e-5)
+                .ps("dtype", dn);
+        }
         /* The tower's output projection as Qwen3-ASR issues it: a 1 x f3 kernel over rows whose
          * clip bounds are in frames (cu_div 8), no mask, and four rows past the last clip. */
         {

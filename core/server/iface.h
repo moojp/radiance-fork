@@ -25,7 +25,7 @@ namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
                 struct ShapeRequest; struct ShapeGenInfo;
                 struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
-namespace mm { struct Frame; struct Item; struct AacTrack; }
+namespace mm { struct Frame; struct Item; struct AacTrack; struct AlignWord; }
 namespace server {
 
 /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
@@ -297,6 +297,12 @@ public:
      * what the tokeniser chose, and decoding one id at a time would turn a byte-fallback token
      * into a replacement character. "" when the id is out of range. */
     virtual std::string piece(int32_t /*id*/) const { return std::string(); }
+
+    /* The id the exact text IS, or -1. `encode` on a one-token element is not the same question: a
+     * template whose first element is a word-start marker gets that marker prepended to and comes
+     * back with two ids, where the element is one. The route needs the lookup for a template a
+     * model states as tokens (RadAudioFormat::prompt_tokens). */
+    virtual int32_t find(std::string_view /*text*/) const { return -1; }
 
     /* The bytes one id decodes to, unsanitised, control tokens rendered (llama-server's
      * `with_pieces`). Not necessarily whole UTF-8, so the caller checks before putting it in a
@@ -623,6 +629,22 @@ public:
         if (why) *why = "this server serves no audio";
         return RAD_E_UNSUPPORTED;
     }
+
+    /* A transcript's word times, from the alignment logits the encoder pass left on the clip's
+     * item (/v1/audio/transcriptions with timestamp_granularities[]=word). `split` is the
+     * architecture plugin's rad_arch_align_words answer for `language` and `text`; `frames` is the
+     * clip's real spectrogram frames. RAD_E_UNSUPPORTED where the encoder declares no alignment
+     * readback, so the route refuses the request rather than answering with nothing. */
+    virtual int align_words(const std::shared_ptr<mm::Item>& item, const std::string& text,
+                            int split, int64_t frames,
+                            std::vector<mm::AlignWord>* out, std::string* why) {
+        (void)item; (void)text; (void)split; (void)frames; (void)out;
+        if (why) *why = "this server times no words";
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Whether it can, which is what the route asks before accepting the request's
+     * timestamp_granularities. */
+    virtual bool aligns_words() const { return false; }
 };
 
 /* How the model takes audio, as the architecture plugin states it (RadAudioFormat,
@@ -634,6 +656,12 @@ struct SpeechFormat {
     std::string language_lead;
     /* (ISO 639-1 code, the model's name for it) */
     std::vector<std::pair<std::string, std::string>> languages;
+    /* What {language} takes when the request names none, a model told its language by a token of
+     * its own (RadAudioFormat::language_auto); empty leaves the slot empty. */
+    std::string language_auto;
+    /* `transcribe_prompt` as its own tokens (RadAudioFormat::prompt_tokens), looked up one at a
+     * time rather than encoded. Empty leaves the string the only template. */
+    std::vector<std::string> prompt_tokens;
 
     /* Forced alignment (RadAudioFormat::align_prompt): {audio} and {words}, each word followed
      * by the marker twice (its start, then its end), one class `align_unit_ms` long a marker. */

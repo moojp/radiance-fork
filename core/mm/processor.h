@@ -248,7 +248,7 @@ struct ImageMode {
  *             padding, and, where that exceeds a whole chunk, frames past it that the encoder
  *             reads as zero. Plane 1 of the coordinates marks those (RadBatch::enc_coord), which
  *             keeps one chunk's convolution from seeing the next. */
-enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified };
+enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified, CohereAsr };
 
 /* Audio features, configured from the container: Gemma 4's framing from `preprocessor.*` (the
  * checkpoint's preprocessor_config.json), Qwen3-ASR's from `processor.feature_extractor.*`
@@ -263,7 +263,16 @@ enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified };
  * floor((n - frame_length / 2 - 1) / hop) + 1 real frames and keeps ceil(real / merge) output
  * rows: that many placeholders between <boa> and <eoa>. The staged patches are the real frames
  * then zero frames up to a whole row, which matches the reference's zeroed frames past the end
- * for every row it keeps. */
+ * for every row it keeps.
+ *
+ * Cohere Transcribe 2 (`encoder_config.model_type cohere_asr_v2_encoder`): a centred STFT of the
+ * whole clip -- n_fft 512, a 400-point symmetric Hann window centred in it, hop 160 -- over the
+ * pre-emphasised, dithered waveform, its power spectrum through a Slaney mel bank, log(x + 2^-24),
+ * and then a standardisation across the mel bins of every frame. An n-sample clip has
+ * floor(n / hop) real frames, staged as ceil(real / merge) x merge of them with zeros past the
+ * end, which is exactly the row count the encoder's three stride-2 convolutions keep. Its clip is
+ * not in the token stream: the rows reach the decoder through a cross-attention, so the item
+ * carries no placeholder run (RadEncoderDecl::cross). */
 struct AudioConfig {
     AudioFamily family = AudioFamily::Gemma4;
     int32_t rate = 0, frame_length = 0, hop = 0, fft = 0, n_mels = 0;
@@ -279,10 +288,28 @@ struct AudioConfig {
     int64_t min_samples = 0;
     int32_t chunk = 0;
     int32_t tok_audio = -1, tok_start = -1, tok_end = -1;
+    /* CohereAsr: torch.stft's window, shorter than its n_fft and centred in it, and the
+     * deterministic dither the extractor adds to the waveform before the pre-emphasis. A dither of
+     * 0 leaves the waveform alone; a non-zero one is torch's own Box-Muller draw from a generator
+     * seeded by the clip's valid length, reproduced here (mt19937 + the cached pair), so the
+     * features are the reference's bit for bit. */
+    int32_t win_length = 0;
+    double  dither = 0.0;
 
     /* The encoder's: frames per output row, and the most frames a pass carries. */
     int32_t merge = 0;
     int64_t max_frames = 0;
+
+    /* CohereAsr: what the word times need beyond the features. `align_blank` is the alignment
+     * vocabulary's blank, whose spelling the container's processor_config names; the three
+     * constants are the reference processor's word-boundary window in frames, its penalty per
+     * frame away from the CTC anchor and a word's minimum length in frames. `align_word` is the
+     * word-start token the blank is spelled by, which is also what cuts a transcript into words
+     * under Metaspace. An empty `align_word` leaves the alignment off. */
+    std::string align_word;
+    int32_t align_blank = -1;
+    double  align_window = 48, align_penalty = 0.05;
+    int64_t align_min_duration = 6;
 
     /* Read from the container; refuses one that states no audio tower this processor knows.
      * Qwen3-ASR's config names no token around its placeholders, so tok_start and tok_end stay
@@ -294,6 +321,8 @@ struct AudioConfig {
     /* Qwen3ASR: the encoder rows a chunk of `frames` real frames keeps -- three convolutions of
      * kernel 3, stride 2 and padding 1, so a whole chunk of 100 is 13. */
     static int64_t chunk_rows(int64_t frames);
+    /* CohereAsr: the encoder rows a clip of `frames` real frames keeps -- the same three
+     * stride-2 convolutions -- and the frames it is staged as, a whole number of rows. */
 };
 
 /* One media part after processing: its patches, its place in the prompt's token stream and, once
@@ -383,6 +412,15 @@ struct Item {
     std::vector<uint16_t> embd;
     /* Same row order as embd; preserved across encoder passes and prefill chunks. */
     std::vector<std::vector<uint16_t>> aux_embd;
+    /* The encoder's alignment readback (RadEncoderDecl::align_out / bound_out), which outlives the
+     * pass because the transcript they time is the decoder's: `align` is the word-timestamp head's
+     * logits, [n_rows, align_dim] in the order of `embd`, and `bound` the word-boundary head's,
+     * [n_patch, bound_dim] in the order the processor staged the frames -- one more row than
+     * `valid` for the frame the reference's own STFT keeps and its mask drops. Empty for an
+     * encoder that exports neither. */
+    std::vector<uint16_t> align;
+    std::vector<uint16_t> bound;
+    int32_t align_dim = 0, bound_dim = 0;
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
@@ -541,6 +579,8 @@ private:
                        std::string* why) const;
     int audio_unified(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                       std::string* why) const;
+    int audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                        std::string* why) const;
 
     std::vector<float>  hann_;          /* the window, float32 as the reference stores it */
     std::vector<double> mel_;           /* [n_mels, fft/2 + 1]: filter b's weight on bin k */

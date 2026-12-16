@@ -245,10 +245,12 @@ AVX_KERNEL(conv1d) {
     const bool clamp_out = act && !std::strcmp(act, "clamp");
     if (!tanh_out && !clamp_out && act && std::strcmp(act, "none")) return RAD_E_INVAL;
     /* A stride takes one of two forms: causal (bounds in cu_div units, each sequence a multiple of
-     * the stride) or, with `pad`, PyTorch's zero-padded one (bf16, one sequence, cu_div 1). */
-    const bool padded = ep >= 0 && st > 1;
+     * the stride) or, with `pad`, PyTorch's zero-padded one (bf16, one sequence, cu_div 1) at any
+     * stride, a stride of one included -- a symmetric temporal kernel over the mel bins is exactly
+     * that, and libref's ref_conv1d serves it the same way. */
+    const bool padded = ep >= 0;
     if (cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) || dil <= 0 ||
-        causal < 0 || causal > 1 || st < 1 || (ep >= 0 && (st <= 1 || causal || cd != 1)) ||
+        causal < 0 || causal > 1 || st < 1 || (ep >= 0 && (causal || cd != 1)) ||
         (st > 1 && ep < 0 && (!causal || dil * (k - 1) + 1 < st)) || cd < 1)
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
@@ -264,7 +266,11 @@ AVX_KERNEL(conv1d) {
     int64_t r0 = x0 / st, r1 = x1 / st;
     if (padded) {
         if (X->dtype != RAD_BF16) return RAD_E_DTYPE;
-        if (n_seq != 1 || x0 != 0 || x1 != rows_of(X, cin)) return RAD_E_SHAPE;
+        /* Any number of segments, as ref and libr4d serve: the row loop below finds each output
+         * row's segment with seq_of and clamps its taps to that segment's bounds. A STRIDE is the
+         * exception, and only a stride -- see ref_conv1d for why one global index cannot serve a
+         * strided pass over several segments. */
+        if (x0 != 0 || x1 != rows_of(X, cin) || (st > 1 && n_seq != 1)) return RAD_E_SHAPE;
         r0 = 0;
         r1 = (x1 + 2 * ep - dil * (k - 1) - 1) / st + 1;
     }

@@ -253,12 +253,14 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
 
     flatten_json(j, "", out);
 
-    /* Alias text_config.X (or llm_config.X) to a bare X where no bare X exists, so plugins read
-     * the same free-form keys (e.g. `partial_rotary_factor`) with or without a vision tower. A
-     * bare key wins where both exist. */
+    /* Alias text_config.X (or llm_config.X, or an encoder-decoder's decoder_config.X) to a bare
+     * X where no bare X exists, so plugins read the same free-form keys
+     * (e.g. `partial_rotary_factor`) with or without a tower or a separate text config. A bare
+     * key wins where both exist, which is what keeps an encoder-decoder's own `vocab_size` and
+     * token ids ahead of its decoder's copies of them. */
     {
         const size_t n = out->keys.size();
-        for (const char* pre : { "text_config.", "llm_config." }) {
+        for (const char* pre : { "text_config.", "llm_config.", "decoder_config." }) {
             const size_t len = std::strlen(pre);
             for (size_t i = 0; i < n; ++i) {
                 const std::string& k = out->keys[i];
@@ -4973,7 +4975,9 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         if (!a) return refuse(RAD_E_SHAPE, "a sub-tensor it names is not there");
     }
     const size_t rank = a->shape.size();
-    if (rank < 2 || rank > RAD_MAX_RANK)
+    /* Every mode but a folded batch norm works on a matrix; a batch norm's running mean, variance,
+     * gain and bias are vectors over the channels, and folding them leaves a vector. */
+    if ((rank < 2 && m.mode != RAD_MAP_BN) || rank > RAD_MAX_RANK)
         return refuse(RAD_E_SHAPE, "'" + a->name + "' has rank " + std::to_string(rank) +
                                    "; the map needs a matrix");
     int64_t n = 1;
@@ -5014,6 +5018,47 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         out->shape[rank - 1] = nc;
         out->why = "it is columns [" + std::to_string(c0) + ", " + std::to_string(c0 + nc) +
                    ") of '" + a->name + "', at convert -- a recipe rule stores it";
+    } else if (m.mode == RAD_MAP_BN) {
+        /* A batch norm the checkpoint ships in evaluation mode, folded into the per-channel affine
+         * it is: (x - mean) / sqrt(var + eps) * gain + bias is (x - mean') / std' with
+         * std' = std / gain and mean' = mean - bias * std / gain, so the model serves it with a
+         * channel norm and no eps. `concat_dim` picks which half this tensor is: 0 the mean', 1
+         * the std'. Every source is a vector over the same channels. */
+        const SrcTensor* v = ck.find(m.src[1]);
+        const SrcTensor* g = ck.find(m.src[2]);
+        const SrcTensor* b = ck.find(m.src[3]);
+        if (!v || !g || !b)
+            return refuse(RAD_E_NOTFOUND, "a batch norm folded from '" + std::string(m.src[0]) +
+                                          "', '" + m.src[1] + "', '" + m.src[2] + "' and '" +
+                                          m.src[3] + "', which " + ck.path() + " does not carry "
+                                                              "all of");
+        if (a->shape.size() != 1 || v->shape.size() != 1 || g->shape.size() != 1 ||
+            b->shape.size() != 1 || a->shape[0] != v->shape[0] || a->shape[0] != g->shape[0] ||
+            a->shape[0] != b->shape[0])
+            return refuse(RAD_E_SHAPE, "a batch norm's running mean, variance, gain and bias are "
+                                       "not one vector of the same length each");
+        std::vector<float> va((size_t)n), vg((size_t)n), vb((size_t)n);
+        if (piece_f32(*v, 0, n, va.data()) < 0 || piece_f32(*g, 0, n, vg.data()) < 0 ||
+            piece_f32(*b, 0, n, vb.data()) < 0)
+            return refuse(RAD_E_FORMAT, "a batch norm's variance, gain or bias cannot be read");
+        /* Zero is what a map written before RAD_MAP_BN had the field carries. */
+        const double eps = m.bn_eps > 0.0 ? m.bn_eps : 1e-5;
+        out->derived.resize((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            const double sd = std::sqrt((double)va[(size_t)i] + eps);
+            const double gain = (double)vg[(size_t)i];
+            if (gain == 0.0)
+                return refuse(RAD_E_SHAPE, "a batch norm's gain is zero at channel " +
+                                               std::to_string(i) + ", which folds to a division");
+            out->derived[(size_t)i] = m.concat_dim == 0
+                ? (float)((double)src[(size_t)i] - (double)vb[(size_t)i] * sd / gain)
+                : (float)(sd / gain);
+        }
+        out->rank = 1;
+        out->shape[0] = n;
+        out->trivial = false;
+        out->why = std::string("it is a batch norm folded from ") + m.src[0] + ", " + m.src[1] +
+                   ", " + m.src[2] + " and " + m.src[3] + ", at convert -- a recipe rule stores it";
     } else if (m.mode == RAD_MAP_TAP) {
         const int d = m.concat_dim;
         if (d < 0 || (size_t)d >= rank || rank < 3)
@@ -5174,7 +5219,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         return resolve_wnorm(ck, *maps.front(), optional, out, why);
     if (maps.front()->mode == RAD_MAP_TRANSPOSE || maps.front()->mode == RAD_MAP_EMA ||
         maps.front()->mode == RAD_MAP_TAP || maps.front()->mode == RAD_MAP_COLS ||
-        maps.front()->mode == RAD_MAP_MUL)
+        maps.front()->mode == RAD_MAP_MUL || maps.front()->mode == RAD_MAP_BN)
         return resolve_derived(ck, maps, optional, out, why);
     struct Src1 { const char* name; int index; int64_t rows; };
     std::vector<Src1> srcs;

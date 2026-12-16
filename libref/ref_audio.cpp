@@ -115,10 +115,12 @@ int ref_conv1d(const RadArgs* a, RadStream) {
     const bool tanh_out = act && !std::strcmp(act, "tanh");
     const bool clamp_out = act && !std::strcmp(act, "clamp");
     if (!tanh_out && !clamp_out && act && std::strcmp(act, "none")) return RAD_E_INVAL;
-    /* The causal strided form or the padded one, never both. */
-    const bool padded = pp >= 0 && st > 1;
+    /* The causal form or the padded one, never both. The padded one is PyTorch's zero padding and
+     * takes any stride, a stride of one included: a symmetric temporal kernel over the mel bins is
+     * exactly that, and its output count formula below already covers it. */
+    const bool padded = pp >= 0;
     if (cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) || dil <= 0 ||
-        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (st <= 1 || causal || cd != 1)) ||
+        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (causal || cd != 1)) ||
         (st > 1 && pp < 0 && (!causal || dil * (k - 1) + 1 < st)) || cd < 1)
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
@@ -134,7 +136,14 @@ int ref_conv1d(const RadArgs* a, RadStream) {
     int64_t rmin = r0 / st, rmax = r1 / st;
     if (padded) {
         if (x->dtype != RAD_BF16) return RAD_E_DTYPE;
-        if (n_seq != 1 || r0 != 0 || r1 != rows_of(x, cin) || r1 + 2 * pp < dil * (k - 1) + 1)
+        /* Any number of segments, not one: the loop below finds each output row's segment with
+         * seq_of and clamps its taps to that segment's bounds, which is PyTorch's zero padding
+         * per clip. A clip the audio processor cut into two segments is therefore one pass.
+         * A STRIDE is the exception, and only a stride: with more than one segment its output
+         * rows do not tile the input's, because each segment's count rounds down on its own, so
+         * r below -- one global index -- would be wrong past the first segment. */
+        if (r0 != 0 || r1 != rows_of(x, cin) || r1 + 2 * pp < dil * (k - 1) + 1 ||
+            (st > 1 && n_seq != 1))
             return RAD_E_SHAPE;
         rmin = 0;
         rmax = (r1 + 2 * pp - dil * (k - 1) - 1) / st + 1;

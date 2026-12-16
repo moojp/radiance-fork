@@ -2674,6 +2674,10 @@ TEST(op_vocabulary) {
         "seg_mean_bf16_sum",
         "pool_rows", "pool_cols", "point_fourier", "relu", "clamp", "conv2d", "conv2d_unfold",
         "conv1d_dw",
+        /* Cohere Transcribe 2's encoder: the subsampler's grouped and depthwise convolutions, the
+         * [256, 16] plane read as a GEMM's input, and the alignment head's clip-wide norm and
+         * subframe expansion. */
+        "seg_groupnorm", "subframe_expand",
         "rel_sinusoid",
         "seg_sinusoid", "attn_local_rel", "gelu", "silu", "sigmoid", "logit_softcap", "multimax", "scale",
         "fill",
@@ -14253,6 +14257,8 @@ std::vector<Geo> geometries() {
         G("mul_weight", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("act_mul", "M", 3, a.i("M", R).i("n", 8).s("act", "silu").s("dtype", "f32")),
         G("seg_mean", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("seg_groupnorm", "M", 6,
+          a.i("M", R).i("n", 8).s("dtype", "f32").d("eps", 1e-5).i("n_seq", 2)),
         G("seg_softmax_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
         G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)
@@ -14286,6 +14292,7 @@ std::vector<Geo> geometries() {
         G("conv2d_unfold", "M", 8, a.i("M", R).i("width", 4).i("cin", 2).i("kh", 3).i("kw", 3)
                                    .i("stride", 2).i("pad", 1).s("dtype", "f32")),
         G("conv1d_dw", "M", 8, a.i("M", R).i("n", 8).i("k", 3).s("dtype", "f32")),
+        G("subframe_expand", "M", 4, a.i("M", R).i("n", 8).i("mult", 3).s("dtype", "f32")),
         G("rel_sinusoid", "M", 5, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("seg_sinusoid", "M", 5, a.i("M", R).i("n", 8).i("period", 3).s("dtype", "f32")),
         G("attn_local_rel", "M", 8, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("left", 3)

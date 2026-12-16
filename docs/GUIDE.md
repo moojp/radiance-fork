@@ -332,6 +332,11 @@ curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
 
 curl -s localhost:8000/v1/audio/transcriptions \
   -F model=qwen3-asr -F file=@speech.wav
+
+# Word timestamps, on a model whose encoder times them (Cohere Transcribe 2)
+curl -s localhost:8000/v1/audio/transcriptions \
+  -F model=cohere-transcribe-2 -F file=@speech.wav -F 'timestamp_granularities[]=word' \
+  -F response_format=verbose_json | jq '.words[:3]'
 ```
 
 A model that reads a passage best a few clauses at a time (Ming-3.0-TTS) declares a piece size: a

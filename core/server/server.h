@@ -72,6 +72,9 @@ struct Deps {
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
+    /* How the architecture plugin cuts a transcript into the words its alignment heads time
+     * (rad_arch_align_words). Absent: every whitespace-separated piece is a word. */
+    std::function<int(const std::string&, const std::string&)> align_rule;
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
      * function since the server holds no device handle. The same function feeds the live view

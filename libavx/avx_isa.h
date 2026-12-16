@@ -117,6 +117,7 @@ int         avx_par_force(int threads);
     X(point_fourier)                                                                              \
     X(seg_softmax_pool)                                                                           \
     X(relu)                 X(clamp)                X(conv2d)               X(conv1d_dw)          \
+    X(subframe_expand)                                                                      \
     X(rel_sinusoid)         X(seg_sinusoid)         X(conv2d_unfold)                              \
     X(position_scale)                                                                            \
     X(embed_attn)           X(ministral_rope)        X(pixtral_rope)         X(pixtral_merge)      \
@@ -168,6 +169,7 @@ int         avx_par_force(int threads);
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
+    X(seg_groupnorm)                                                                    \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \
     X(cond_aug)             X(vtile_plan)           X(vtile_crop)           X(vtile_join)         \
     X(attn_block_select)    X(attn_block_sparse)                                                  \

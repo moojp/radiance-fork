@@ -36,6 +36,9 @@
 #include "../arch/gemma4/gemma4.cpp"
 /* Qwen3-ASR: a Whisper-style audio tower over a dense Qwen3 decoder. */
 #include "../arch/qwen3asr_bf16/qwen3asr_bf16.cpp"
+/* Cohere Transcribe 2: an encoder-decoder whose clip never enters the token stream, so its
+ * encoder pass is checked here rather than left to a server run. */
+#include "../arch/cohereasrv2_bf16/cohereasrv2_bf16.cpp"
 /* Unlimited-OCR: the Llama-MoE decoder and its DeepEncoder tower (SAM + CLIP). */
 #include "../arch/unlimitedocr_bf16/unlimitedocr_bf16.cpp"
 /* The PLE block alone: no architecture here declares it, and what its step() hands the two
@@ -20910,4 +20913,100 @@ TEST(gdn_refuses_max_spec_above_15_at_declare) {
         const int rc = stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); });
         CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     }
+}
+
+/* ==================================================================== Cohere Transcribe 2 */
+
+/* This model's encoder pass is the only one whose output the decoder reads through a cross-attention
+ * rather than through placeholders, so it is the one pass a server run exercises and no test did.
+ * Two bugs of the same shape lived here: an op declared after the layers whose bytes the arena then
+ * gave to an earlier one, and a buffer declared and never issued. Neither is visible in the
+ * transcript, which is why both survived a green ctest.
+ *
+ * The meta is the real model's geometry at a fraction of its size -- two encoder layers instead of
+ * 48 -- because what is being checked is the graph's shape and its liveness, not its arithmetic. */
+static RadModelMeta cohere_test_meta() {
+    static const char* keys[] = {
+        "encoder_config.model_type",        "encoder_config.hidden_size",
+        "encoder_config.num_attention_heads", "encoder_config.intermediate_size",
+        "encoder_config.num_hidden_layers", "encoder_config.subsampling_conv_channels",
+        "encoder_config.num_mel_bins",      "encoder_config.conv_kernel_size",
+        "encoder_config.subsampling_factor", "encoder_config.feed_forward_residual_scale",
+        "encoder_config.hidden_act",         "encoder_config.subsampling_act",
+        "encoder_config.attention_bias",     "encoder_config.attention_output_bias",
+        "encoder_config.mlp_bias",           "encoder_config.convolution_bias",
+        "encoder_config.qk_norm",
+        "alignment_head_config.vocab_size", "alignment_head_config.hidden_size",
+        "alignment_head_config.kernel_size", "alignment_head_config.word_timestamp_layer",
+        "alignment_head_config.word_boundary_layer",
+        "alignment_head_config.word_boundary_dilations",
+        "decoder_config.num_key_value_heads",
+    };
+    static const char* vals[] = {
+        "cohere_asr_v2_encoder", "1280", "8", "3840", "2", "256", "128", "9", "8", "0.5",
+        "silu", "silu", "0", "1", "1", "1", "1",
+        "14965", "1280", "5", "1", "1", "1 2 4 8", "4",
+    };
+    RadModelMeta meta{};
+    meta.arch_id = "cohereasrv2"; meta.name = "test-cohereasrv2"; meta.quant = "";
+    meta.n_layers = 2; meta.n_embd = 1024; meta.n_head = 8; meta.n_head_kv = 4;
+    meta.head_dim = 128; meta.n_ff = 3072; meta.n_vocab = 16384;
+    meta.rms_eps = 2.44140625e-10f; meta.rope_theta = 1e4f;
+    meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0])); meta.kv_key = keys; meta.kv_val = vals;
+    return meta;
+}
+
+TEST(cohereasrv2_declares_a_cross_attending_encoder_and_issues_every_buffer_it_declares) {
+    RadModelMeta meta = cohere_test_meta();
+    RadArchProbe probe{};
+    CHECK_OK(cohereasrv2_bf16::probe(&meta, &probe));
+    CHECK(probe.shape_probe_ok);
+    /* The encoder's own clip cap, which the geometry refuses a declare without. */
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_audio_frames = 8 * 16;
+    RadBuilder b;
+    /* One catch-all: every weight in this program is plain bf16, and rad_weight_encoding matches a
+     * source by substring, so an empty key answers for all of them. */
+    b.encs = { {"", rad_enc_plain(RAD_BF16)} };
+    if (cohereasrv2_bf16::declare(&b, &meta, &ctx) < 0) return;
+
+    /* The encoder declared itself a cross-attention over the item, which is what makes this pass
+     * unlike every other architecture's. */
+    /* An AUDIO encoder's declaration lands on RadBuilder::audio_encoder, which is the one
+     * core/engine_mm.cpp reads for a clip of that kind. */
+    CHECK(b.audio_encoder.cross);
+    CHECK(b.audio_encoder.align_dim > 0);
+    CHECK(b.audio_encoder.bound_dim > 0);
+
+    /* Both of this model's passes. `step` returns after the encoder pass, so a batch that only
+     * stages a clip never reaches the decoder's cross-attention and its buffers look idle. */
+    RadBatch enc{};
+    enc.enc = 1;
+    enc.enc_n_patch = 8 * 2;
+    enc.enc_n_seg = 1;
+    /* The clip the decoder cross-attends over: staged rows with their per-sequence bound. */
+    static int32_t cu[2] = {0, 16};
+    static uint16_t embd[16 * 1024];
+    RadBatch dec{};
+    dec.n_tok = 4;
+    dec.n_seq = 1;
+    dec.mm_embd = embd;
+    dec.mm_cu = cu;
+    dec.n_mm_rows = 16;
+    dec.n_out = 4;      /* the plugin skips the lm_head when no sequence finishes a step */
+    static int32_t out[4] = {0, 1, 2, 3};
+    dec.out_ids = out;
+    StepRun a(b, cohereasrv2_bf16::step, enc, 0, 1, false);
+    StepRun d(b, cohereasrv2_bf16::step, dec, 0, 1, false);
+    const std::vector<const RadCtx*> passes = {&a.c, &d.c};
+
+    const auto lint = lint_step(b, passes);
+    for (const auto& m : lint) fprintf(stderr, "    %s\n", m.c_str());
+    CHECK(lint.empty());
+    /* And step() writes every transient the declaration names -- the check that would have caught
+     * the boundary head's chain plane, whose declaration named a buffer step() never issued. */
+    const auto un = lint_unissued(b, passes);
+    for (const auto& m : un)
+        fprintf(stderr, "    declares '%s' and issues no write of it\n", m.c_str());
+    CHECK(un.empty());
 }

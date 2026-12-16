@@ -32,6 +32,16 @@ std::vector<Case> build_cases() {
         const double w = std::strcmp(dt, "f32") == 0 ? 4.0 : 2.0;
         add("rmsnorm",     { HI("M", 7), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt),
                              HF("wadd", 0) }, EB(7, 640, w, 2));
+        /* A conformer's final norm is 1280 wide, wider than any case here, and a norm whose gain
+         * does not reach the whole row is invisible at these widths. */
+        add("rmsnorm",     { HI("M", 4), HI("n", 1280), HF("eps", 2.44140625e-10),
+                             HS("dtype", dt), HF("wadd", 0.0) });
+        /* The conformer's batch norm is folded into a per-channel affine over 1280 channels, and
+         * every chan_stats case here is 645 wide. */
+        add("chan_stats",  { HI("M", 8), HI("n", 1280), HS("mode", "norm"), HI("var", 0),
+                             HF("eps", 0.0), HS("dtype", dt) });
+        add("chan_stats",  { HI("M", 8), HI("n", 1280), HS("mode", "norm"), HI("var", 1),
+                             HF("eps", 0.0), HS("dtype", dt) });
         add("rmsnorm",     { HI("M", 3), HI("n", 645), HF("eps", 1e-5), HS("dtype", dt),
                               HF("wadd", 1) }, EB(3, 645, w, 2));
         add("rmsnorm_p",   { HI("M", 7), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt) },
@@ -99,7 +109,23 @@ std::vector<Case> build_cases() {
                                    HI("kw", 3), HI("stride", 2), HI("pad", 1),
                                    HI("cu_div", 2), HI("valid_stride", 2), HI("t_last", tl),
                                    HS("dtype", dt) });
+        /* Cohere Transcribe 2's subsampler: a depthwise 3 x 3 stride-2 convolution over 256
+         * channels, and a grouped one whose groups are not the whole width. */
+        add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 8), HI("cout", 8), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 2), HI("pad", 1), HI("groups", 8),
+                        HS("dtype", dt) });
+        add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 6), HI("cout", 12), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 2), HI("pad", 1), HI("groups", 3),
+                        HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 26), HI("n", 645), HI("k", 5), HS("dtype", dt) });
+        add("conv1d_dw", { HI("M", 24), HI("n", 8), HI("k", 9), HI("causal", 0), HI("pad", 4),
+                           HI("cu_div", 8), HS("dtype", dt) });
+        /* A conformer's depthwise convolution is 1280 channels wide, and every case above is narrow
+         * enough that a fault in the wide path -- a lane group past the first, say -- is invisible.
+         * This is that width. */
+        add("conv1d_dw", { HI("M", 128), HI("n", 1280), HI("k", 9), HI("causal", 0), HI("pad", 4),
+                           HI("cu_div", 8), HS("dtype", dt) });
+        add("subframe_expand", { HI("M", 7), HI("n", 16), HI("mult", 8), HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 24), HI("n", 64), HI("k", 5), HI("cu_div", 4),
                            HS("dtype", dt) });
         add("rel_sinusoid", { HI("M", 13), HI("n", 1024), HF("max_timescale", 10000.0),
@@ -1373,6 +1399,17 @@ std::vector<Case> build_cases() {
                 add("conv1d", { HI("M", 24), HI("cin", 20), HI("cout", 13), HI("k", 2 * s),
                                 HI("dil", 1), HI("stride", s), HI("pad", (s + 1) / 2),
                                 HS("dtype", dt) });
+        /* The zero-padded form at a stride of one: a symmetric temporal kernel, which is what an
+         * encoder's projection over the mel bins is. Same padding arithmetic as the strided form
+         * above, with the stride that makes it a whole window per row. bf16 only, as that is.
+         *
+         * At M = 24 the reference's description draws these over TWO segments, which is what an
+         * audio processor cutting a clip in two hands the encoder pass: each segment's taps clamp
+         * to its own bounds, so the seam reads zero rather than the neighbouring clip's rows. */
+        if (std::strcmp(dt, "bf16") == 0)
+            for (int k : { 3, 5 })
+                add("conv1d", { HI("M", 24), HI("cin", 20), HI("cout", 13), HI("k", k),
+                                HI("dil", 1), HI("pad", k / 2), HS("dtype", dt) });
         /* Strided, causal: Fish Audio's codec encoder downsamples with kernels of two strides
          * (2, 4, 8) and its quantiser with a kernel of one (k 2, stride 2). */
         for (int s : { 2, 4, 8 })

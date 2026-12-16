@@ -344,6 +344,9 @@ int Registry::commit_(Staged& s, int order) {
         /* Optional: absent means an audio generator's prompt takes a request's texts as given. */
         p.arch_text_prepare = dl_fn<int64_t (*)(int, const char*, char*, int64_t)>(
             s.handle, "rad_arch_text_prepare");
+        /* Optional: absent means a transcript's words are its whitespace-separated pieces. */
+        p.arch_align_words = dl_fn<int (*)(const char*, const char*)>(s.handle,
+                                                                      "rad_arch_align_words");
         /* A video generator's rotary positions; the driver refuses to start without it. */
         p.arch_video_positions = dl_fn<int64_t (*)(int, const RadVideoGeom*, float*, int64_t)>(
             s.handle, "rad_arch_video_positions");

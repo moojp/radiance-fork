@@ -1415,7 +1415,7 @@ of a linear-attention kernel pair's schema (`docs/OPS.md`).
 (Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL) and on Gemma 4
 (`gemma4`, `gemma4_bf16`, and out-of-tree `gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse
 Glimmer, Inkling 2, DeepSeek-V4.1, Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio
-as EmbeddingGemma 2 input; audio on Qwen3-ASR and Gemma 4 E2B/E4B. Media
+as EmbeddingGemma 2 input; audio on Qwen3-ASR, Cohere Transcribe 2 and Gemma 4 E2B/E4B. Media
 arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in the Responses
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
@@ -1464,6 +1464,18 @@ picture at 16x16 patches; a larger picture is resized to fit, since a segment is
 weights are `RAD_ACCESS_PER_REQUEST` in groups past every text layer, declared with one
 `rad_declare_encoder`, and an encoder pass (`RadBatch::enc`) issues only the tower. A program
 declares at most two encoders: one for images and video, one for audio.
+
+**An encoder whose decoder cross-attends over the clip declares `cross`** (`RadEncoderDecl`), which
+says the clip is not in the token stream: there is no placeholder run to lay out, every sequence
+stages its whole item on every step, and `RadBatch::mm_cu` bounds one sequence's item rather than a
+run of tokens (`core/sched/batch.cpp`). The 1280-to-1024 bridge is part of the encoder pass, so
+`n_embd` is the width the decoder reads. Such an encoder may also declare `align_out` and
+`bound_out`, two buffers the pass writes and the core copies back onto the item
+(`Item::align` / `Item::bound`): a word-timestamp head's logits per encoder row and a
+word-boundary head's logit pair per spectrogram frame. They outlive the pass because the transcript
+they time is the decoder's, and `core/mm/align.cpp` turns them into word times once it exists --
+torchaudio's forced align over the labels of the transcript's words, then the reference's boundary
+dynamic program. `/v1/audio/transcriptions` with `timestamp_granularities[]=word` returns them.
 
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
 request back until its items are encoded (`Scheduler::media_ready`). The engine packs whole

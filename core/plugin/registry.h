@@ -114,6 +114,8 @@ struct Plugin {
     /* Optional (rad_builder.h); null means a request's texts go into the audio generator's
      * prompt as given. */
     int64_t (*arch_text_prepare)(int, const char*, char*, int64_t) = nullptr;
+    /* Its transcript's word split; absent means the core splits on whitespace. */
+    int (*arch_align_words)(const char*, const char*) = nullptr;
     /* Required of a video generator (rad_builder.h); null for every other plugin. */
     int64_t (*arch_video_positions)(int, const RadVideoGeom*, float*, int64_t) = nullptr;
     /* Optional (rad_builder.h, rad_arch_multi_instance); absent is false: the plugin backs one

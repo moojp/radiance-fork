@@ -810,7 +810,7 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
        RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
-       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9 };
+       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9, RAD_MAP_BN = 10 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -832,6 +832,11 @@ typedef struct RadNameMap {
      * src[0] is rank 2 and src_rows[0] > 0 (a stack flattened over rows); otherwise src_index[0] is
      * the dim-0 sub-tensor of a higher-rank stack. */
     int64_t     src_rows[8];
+    /* RAD_MAP_BN only: the batch norm's eps, under its variance. torch's nn.BatchNorm1d defaults
+     * to 1e-5 and a checkpoint carries none of its own, so the plugin states what it folded with
+     * rather than the core guessing. Appended in ABI 51; zero folds with torch's default, which is
+     * what every map written before this had. */
+    double      bn_eps;
 } RadNameMap;
 
 /* RAD_MAP_COPY with n_src > 1: the first source present in the container wins. This expresses a
@@ -880,8 +885,17 @@ typedef struct RadNameMap {
  * extent `src_rows[0]` (`>= src_shape[concat_dim]`), supporting rank 1..RAD_MAX_RANK (e.g.
  * padding 3420 -> 3424 on 1-D biases and 2-D weights so GEMM alignment holds).
  *
- * TRANSPOSE, EMA, TAP, COLS and MUL are computed at convert in f32, like WNORM, and stored as the
- * recipe says. */
+ * RAD_MAP_BN folds a BatchNorm the checkpoint ships in evaluation mode into the per-channel
+ * affine it computes. The four sources are the running mean, the running variance, the gain and
+ * the bias, all of one length, and `concat_dim` says which half of the affine to write: 0 the
+ * mean' of (x - mean') / std', 1 std' itself. With std = sqrt(variance + eps), eps the model's
+ * own, mean' = mean - bias * std / gain and std' = std / gain, so a model whose norm is
+ * `chan_stats` needs no op of its own for a batch norm -- and `chan_stats` then reads the second
+ * half with `var` 0, because std' is already a standard deviation and `var` 1 would take its
+ * square root a second time. A gain of zero is refused: it would fold into a division.
+ *
+ * TRANSPOSE, EMA, TAP, COLS, MUL and BN are computed at convert in f32, like WNORM, and stored as
+ * the recipe says. */
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m);
 
@@ -1138,6 +1152,31 @@ typedef struct RadEncoderDecl {
      * follow out exactly. The core retains them before the next encoder pass. */
     int64_t     n_aux;
     rad_buf     aux_out[RAD_ENCODER_MAX_AUX];
+
+    /* ---- appended in ABI 51 (a language model that cross-attends over the item) */
+    /* 1: the language model reads the whole media item through a cross-attention rather than
+     * through placeholders -- Cohere Transcribe 2's decoder cross-attends over every encoder row
+     * at every step, and its transcription prompt holds no audio tokens at all. The core then
+     * stages each sequence's item rows whole on every step it runs and bounds them per sequence
+     * (RadBatch::mm_cu), and `mm_rows` stays null: the rows replace no token. 0: the rows replace
+     * the prompt's placeholder run, as every other encoder's do. */
+    int32_t     cross;
+
+    /* ---- appended in ABI 51 (an encoder pass's alignment readback) */
+    /* Two more outputs an audio encoder leaves beside `out`, for a model whose encoder feeds
+     * something the language model does not read. Cohere Transcribe 2's word-timestamp head reads
+     * one encoder block's states and its word-boundary head another's plus the log-mel, and their
+     * logits outlive the pass: the transcript they time is the decoder's, generated after it.
+     *
+     * `align_out` is [max_patches / merge, align_dim] device BF16, one row per output row, in the
+     * order of `out`. `bound_out` is [max_patches, bound_dim] device BF16, one row per input
+     * patch, in the order the processor staged them. The core retains both for the item's life,
+     * as it retains `out` and the aux planes, and a route reads them once it has the transcript.
+     * 0 align_dim: the encoder exports neither and the item carries neither. */
+    int64_t     align_dim;
+    int64_t     bound_dim;
+    rad_buf     align_out;
+    rad_buf     bound_out;
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);
@@ -2474,10 +2513,34 @@ typedef struct RadAudioFormat {
     const char* align_prompt;
     const char* align_marker;
     uint32_t    align_unit_ms;
+
+    /* ---- appended in ABI 52 */
+    /* What {language} takes when the request names none: a model told its language by a token of
+     * its own says "unspecified" through one rather than through an empty slot. NULL, the default
+     * an older plugin's struct_size covers, leaves the slot empty and the model to say which it
+     * heard. */
+    const char* language_auto;
+    /* `transcribe_prompt` again, as its own tokens: a transcription template is a list of tokens
+     * and not a sentence, and a model whose word-start marker is also its decoder start needs that
+     * marker to be ONE id. Encoded as text the chain's Prepend fires on it and it comes out twice;
+     * looked up token by token it is the one id the reference feeds. NULL leaves `transcribe_prompt`
+     * the only template, which is every model that predates this. */
+    const char* const* prompt_tokens;
+    uint32_t            n_prompt_tokens;
 } RadAudioFormat;
 
 /* Return the format, or NULL when this model serves no speech route. Called once at startup. */
 const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
+
+/* How a transcript is cut into the words an audio model's alignment heads time
+ * (rad_arch_align_words). Optional: a plugin that exports none has the core split on whitespace.
+ *
+ * `lang` is the request's language or "" when it named none, and `text` the transcript; the answer
+ * is one of RAD_ALIGN_WORDS_*. A model that times characters rather than words says so here, since
+ * only it knows what its alignment vocabulary treats as a word. Called on HTTP threads, so it
+ * keeps no state. */
+enum { RAD_ALIGN_WORDS_SPACE = 0, RAD_ALIGN_WORDS_TOKEN = 1 };
+int rad_arch_align_words(const char* lang, const char* text);
 
 /* A request's free text rewritten into the form the model was trained on, before it goes into the
  * audio generator's prompt template (RadAudioGenDecl::tmpl). Optional: absent, the text goes in

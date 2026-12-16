@@ -121,6 +121,8 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/modernbert` | `/v1/embeddings`, `/classify` | ModernBERT encoders and sequence classifiers (BF16) |
 | `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/audio/align` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription); Qwen3-ForcedAligner-0.6B (word times of a known transcript, 11 languages, clips up to 300 s) |
 
+| `arch/cohereasrv2_bf16` | `/v1/audio/transcriptions`, `/v1/chat/completions` | Cohere Transcribe 2 (BF16, 14 languages, batch transcription with word timestamps). The whole model runs on a card: `attn_dense` at head_dim 160, `conv2d` serving `groups`, `conv1d_dw` in its symmetric form, `qk_norm_rope` in neox form at `rot/2 = 80` and `conv1d` at a padded stride of one now have device kernels, and `subframe_expand` and `seg_groupnorm` are new in `libgeneric`. Its word starts agree with the host's to 2.3 ms on average over 924 words |
+
 ---
 
 ## Per-Model Notes & Traps
@@ -146,6 +148,41 @@ TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router sta
 
 ### Qwen3-VL (`qwen3vl`)
 Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-convert <hf_dir> -o qwen3-vl-32b-w4a8.rad --recipe data/recipes/qwen3vl-32b-w4a8.recipe --max-ctx 262144`). Set `mm-max-patches: 0` in YAML for a text-only deployment; no speculative drafter is paired.
+
+### Cohere Transcribe 2 (`cohereasrv2`)
+Convert it: the conformer's batch norm is folded into the per-channel affine it is in evaluation
+mode, and a fold changes the stored values, so it is a recipe's decision like any quantiser's.
+
+```sh
+rad-convert <CohereLabs/cohere-transcribe-2.0> \
+    --tokenizer2 <CohereLabs/cohere-transcribe-2.0>/alignment_tokenizer/tokenizer.json \
+    --chat-template data/cohereasrv2-chat-template.jinja \
+    --recipe data/recipes/cohere-transcribe-2-bf16.recipe \
+    -o cohere-transcribe-2-bf16.rad
+```
+
+The chat template is the repository's rather than the checkpoint's, and without it
+`/v1/chat/completions` answers 501. The checkpoint's reads the decoder prompt's `language` and
+`transcript_mode` off a content block this engine's chat message does not carry, so it raises on the
+capability probe's own one-message conversation; and it builds each marker by concatenation, which
+leaves `<|` and `|>` as ordinary text and costs 17 tokens for the prompt's five. Send them as
+`chat_template_kwargs`.
+
+The recipe is two lines (`a.blk.*.bnm` and `a.blk.*.bnv`, `cast dtype=bf16`): `(x - mean) /
+sqrt(var + eps) * gain + bias` is `(x - mean') / std'` with `std' = std / gain` and
+`mean' = mean - bias * std / gain`, so the model serves the norm with a channel norm and no eps,
+and the four tensors the checkpoint ships become two vectors. `--tokenizer2` bakes the alignment
+vocabulary in, which is what the word-timestamp heads read their labels through; a container without
+it has no word timestamps, and neither has the route that would ask for them.
+
+Its encoder is declared with `cross`, which is what tells the core the clip is not in the token
+stream: every sequence stages the whole item each step and the decoder's cross-attention reads the
+rows, so `RadBatch::mm_cu` bounds one sequence's item rather than a run of tokens. The 1280-to-1024
+bridge is part of the encoder pass, so `n_embd` is the width the decoder reads. Word times are the
+encoder pass's `align_out` / `bound_out` read back onto the item and turned into seconds by
+`core/mm/align.cpp` once the decoder has produced the transcript; `/v1/audio/transcriptions` with
+`timestamp_granularities[]=word` returns them as `words`. Reference parity lives in
+`tests/mkcoheregoldens.py` and `tests/cohereasr_golden.h`.
 
 ### Qwen3-Embedding & Qwen3-Reranker (`qwen3_embed`)
 Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/recipes/qwen3-retrieval-ffn-iq8r-rtn.recipe`. Reference parity scripts live in `tests/gen/qwen3_retrieval_reference.py` and `tests/gen/mkqwen3retrievalgolden.py`.

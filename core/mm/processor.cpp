@@ -3247,13 +3247,62 @@ static int unified_from_meta(const RadModelMeta& m, AudioConfig* c, std::string*
     return RAD_OK;
 }
 
+/* CohereAsrFeatureExtractor's framing: processor_config.json's `feature_extractor`, and the
+ * encoder's own subsampling factor from `encoder_config` (the container's `processor.` prefix, as
+ * for Qwen3-ASR). The clip cap is the extractor's `max_audio_clip_s`: the transcription route cuts
+ * a longer recording at that length, so one clip is never longer than one encoder pass. */
+static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* why) {
+    auto gi = [&](const char* k, int64_t d) {
+        char key[128];
+        std::snprintf(key, sizeof key, "processor.feature_extractor.%s", k);
+        return rad_meta_geti(&m, key, d);
+    };
+    c->family       = AudioFamily::CohereAsr;
+    c->rate         = (int32_t)gi("sampling_rate", 16000);
+    c->hop          = (int32_t)gi("hop_length", 160);
+    c->fft          = (int32_t)gi("n_fft", 512);
+    c->win_length   = (int32_t)gi("win_length", c->fft);
+    c->frame_length = c->win_length;
+    c->n_mels       = (int32_t)gi("feature_size",
+                                  rad_meta_geti(&m, "encoder_config.num_mel_bins", 128));
+    c->preemphasis  = rad_meta_getf(&m, "processor.feature_extractor.preemphasis", 0.97);
+    c->dither       = rad_meta_getf(&m, "processor.feature_extractor.dither", 0.0);
+    c->min_freq     = 0.0;
+    c->max_freq     = 8000.0;
+    c->mel_floor    = std::ldexp(1.0, -24);       /* the extractor's LOG_ZERO_GUARD_VALUE */
+    const int64_t clip_s = rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
+    c->max_samples  = (int64_t)(clip_s * (double)c->rate);
+    c->merge        = (int32_t)rad_meta_geti(&m, "processor.subsampling_factor",
+                                             rad_meta_geti(&m, "encoder_config.subsampling_factor", 8));
+    /* The word times' constants: the reference processor's, and the word-start token the blank is
+     * spelled by (processor_config.json's prompt_slots, whose `language.auto` names no blank). */
+    c->align_word = rad_meta_gets(&m, "processor.word_start_token", "\xe2\x96\x81");
+    c->align_window = rad_meta_getf(&m, "processor.word_boundary_window_frames", 48.0);
+    c->align_penalty = rad_meta_getf(&m, "processor.word_boundary_penalty", 0.05);
+    c->align_min_duration =
+        rad_meta_geti(&m, "processor.word_boundary_min_duration_frames", 6);
+    if (c->rate <= 0 || c->hop <= 0 || c->fft < 2 || (c->fft & (c->fft - 1)) != 0 ||
+        c->win_length <= 1 || c->win_length > c->fft || c->n_mels <= 0 || c->merge <= 0 ||
+        c->max_samples <= 0 || c->preemphasis < 0.0 || c->dither < 0.0 ||
+        2.0 * c->max_freq > (double)c->rate) {
+        if (why) *why = "the container's Cohere Transcribe feature configuration is incomplete or "
+                        "inconsistent (sampling_rate, n_fft, win_length, hop_length, feature_size, "
+                        "subsampling_factor, max_audio_clip_s)";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
+    const char* enc = rad_meta_gets(&m, "encoder_config.model_type", "");
+    if (enc && !std::strcmp(enc, "cohere_asr_v2_encoder")) return cohere_from_meta(m, this, why);
     const char* mt = rad_meta_gets(&m, "audio_config.model_type", "");
     if (mt && !std::strcmp(mt, "qwen3_asr_encoder")) return qwen3asr_from_meta(m, this, why);
     if (mt && !std::strcmp(mt, "gemma4_unified_audio")) return unified_from_meta(m, this, why);
     if (!mt || std::strcmp(mt, "gemma4_audio")) {
         if (why) *why = "the container states no audio tower this processor knows (audio_config."
-                        "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder)";
+                        "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder, or "
+                        "encoder_config.model_type cohere_asr_v2_encoder)";
         return RAD_E_NOTFOUND;
     }
     /* preprocessor_config.json's keys (`preprocessor.`), else processor_config.json's
@@ -3397,6 +3446,10 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return RAD_OK;
     }
     const bool qwen = cfg.family == AudioFamily::Qwen3ASR;
+    /* Cohere Transcribe 2 shares Qwen3-ASR's Slaney mel bank (transformers' `norm="slaney"`,
+     * `mel_scale="slaney"` over 0 to 8 kHz) and runs the radix-2 transform its power-of-two n_fft
+     * allows. */
+    const bool slaney = qwen || cfg.family == AudioFamily::CohereAsr;
     /* Gemma 4's FFT is radix 2; Qwen3-ASR's runs mixed radix over any length. */
     if (!qwen && (cfg.fft < 2 || (cfg.fft & (cfg.fft - 1)) != 0))
         return refuse(RAD_E_UNSUPPORTED, "the feature extractor's " + std::to_string(cfg.fft) +
@@ -3416,16 +3469,20 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
             return refuse(RAD_E_INVAL, "the clip's opening or closing token is unresolved");
         acfg_.max_samples = cfg.max_frames / staged * cfg.chunk * cfg.hop;
     }
-    /* np.hanning(frame_length + 1)[:-1] -- torch.hann_window's periodic window -- stored as
-     * float32. */
-    hann_.resize((size_t)cfg.frame_length);
-    for (int32_t i = 0; i < cfg.frame_length; ++i)
+    /* The window, stored as float32. Gemma 4's and Qwen3-ASR's are torch.hann_window's periodic
+     * window (np.hanning(frame_length + 1)[:-1]); Cohere Transcribe 2's is the symmetric one,
+     * torch.hann_window(win_length, periodic = false), whose last sample is zero -- the window
+     * torch.stft centres in its n_fft. */
+    const int32_t win = cfg.win_length > 0 ? cfg.win_length : cfg.frame_length;
+    const bool    symmetric = cfg.family == AudioFamily::CohereAsr;
+    hann_.resize((size_t)win);
+    for (int32_t i = 0; i < win; ++i)
         hann_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i /
-                                                        (double)cfg.frame_length));
+                                                        (double)(symmetric ? win - 1 : win)));
     /* transformers' mel_filter_bank: triangles between consecutive mel points, in Hz, over the
      * FFT bins' frequencies -- Gemma 4's on the HTK scale with no area normalisation, Qwen3-ASR's
-     * (Whisper's) on the Slaney scale, each triangle scaled to unit area by 2 / (its width in
-     * Hz). */
+     * (Whisper's) and Cohere Transcribe 2's on the Slaney scale, each triangle scaled to unit area
+     * by 2 / (its width in Hz). */
     const int64_t nb = cfg.fft / 2 + 1, nm = cfg.n_mels;
     auto htk2mel = [](double f) { return 2595.0 * std::log10(1.0 + f / 700.0); };
     auto mel2htk = [](double m) { return 700.0 * (std::pow(10.0, m / 2595.0) - 1.0); };
@@ -3437,14 +3494,15 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return m >= 15.0 ? 1000.0 * std::exp((m - 15.0) / slaney_step) : 200.0 * m / 3.0;
     };
     const std::vector<double> fft_f = linspace(0.0, (double)(cfg.rate / 2), nb);
-    std::vector<double> filt = qwen ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
-                                    : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
-    for (double& f : filt) f = qwen ? mel2slaney(f) : mel2htk(f);
+    std::vector<double> filt = slaney
+        ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
+        : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
+    for (double& f : filt) f = slaney ? mel2slaney(f) : mel2htk(f);
     mel_.assign((size_t)(nb * nm), 0.0);
     mel_lo_.assign((size_t)nm, 0);
     mel_hi_.assign((size_t)nm, 0);
     for (int64_t i = 0; i < nm; ++i) {
-        const double enorm = qwen ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
+        const double enorm = slaney ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
         int32_t lo = -1, hi = 0;
         for (int64_t k = 0; k < nb; ++k) {
             const double down = -(filt[(size_t)i] - fft_f[(size_t)k]) /
@@ -3635,6 +3693,211 @@ int Processor::audio_unified(const std::vector<float>& samples, std::shared_ptr<
     *out = std::move(it);
     return RAD_OK;
 }
+/* torch's MT19937 and the Box-Muller draw ATen's `normal_fill` makes with it, which is what the
+ * extractor's dither is: `torch.randn(n, generator=g)` with `g.manual_seed(n)`. For n >= 16 the
+ * whole buffer is filled with uniforms first and the pairs are then transformed in blocks of 16
+ * (u1 = 1 - data[i], u2 = data[8 + i], radius sqrt(-2 log u1), theta 2 pi u2), the last partial
+ * block re-drawn from 16 fresh uniforms; below 16 it is one Box-Muller pair at a time out of the
+ * generator's 64-bit stream, which a clip of that few samples never reaches. */
+namespace {
+
+struct Mt19937 {
+    uint32_t s[624] = {};
+    int      i = 624;
+    void seed(uint32_t v) {
+        s[0] = v;
+        for (i = 1; i < 624; ++i)
+            s[i] = (1812433253u * (s[i - 1] ^ (s[i - 1] >> 30)) + (uint32_t)i) & 0xFFFFFFFFu;
+        i = 624;
+    }
+    uint32_t next() {
+        if (i >= 624) {
+            for (int k = 0; k < 624; ++k) {
+                const uint32_t y = (s[k] & 0x80000000u) | (s[(k + 1) % 624] & 0x7FFFFFFFu);
+                uint32_t t = y >> 1;
+                if (y & 1u) t ^= 0x9908B0DFu;
+                s[k] = s[(k + 397) % 624] ^ t;
+            }
+            i = 0;
+        }
+        uint32_t y = s[i++];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C5680u;
+        y ^= (y << 15) & 0xEFC60000u;
+        y ^= y >> 18;
+        return y;
+    }
+    /* uniform_real_distribution<float>: the 32-bit draw over [0, 1). */
+    float uniform() { return (float)next() * (1.0f / 4294967296.0f); }
+};
+
+/* ATen's dither stream: `n` standard normals from a generator seeded by `n`. */
+void torch_randn(int64_t n, float* dst) {
+    Mt19937 g;
+    g.seed((uint32_t)n);
+    if (n < 16) {
+        for (int64_t i = 0; i < n;) {
+            const float u1 = g.uniform(), u2 = g.uniform();
+            const float r = std::sqrt(-2.0f * std::log(1.0f - u2)), th = 2.0f * (float)M_PI * u1;
+            dst[i++] = r * std::cos(th);
+            if (i < n) dst[i++] = r * std::sin(th);
+        }
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) dst[i] = g.uniform();
+    for (int64_t b = 0; b + 16 <= n; b += 16) {
+        for (int64_t k = b; k < b + 8; ++k) dst[k] = 1.0f - dst[k];
+        for (int64_t k = 0; k < 8; ++k) {
+            const float r = std::sqrt(-2.0f * std::log(dst[b + k]));
+            const float th = 2.0f * (float)M_PI * dst[b + 8 + k];
+            dst[b + k]     = r * std::cos(th);
+            dst[b + 8 + k] = r * std::sin(th);
+        }
+    }
+    if (n % 16 != 0) {   /* the last block is re-drawn from 16 fresh uniforms */
+        float* tail = dst + n - 16;
+        for (int64_t k = 0; k < 16; ++k) tail[k] = g.uniform();
+        for (int64_t k = 0; k < 8; ++k) tail[k] = 1.0f - tail[k];
+        for (int64_t k = 0; k < 8; ++k) {
+            const float r = std::sqrt(-2.0f * std::log(tail[k]));
+            const float th = 2.0f * (float)M_PI * tail[8 + k];
+            tail[k]     = r * std::cos(th);
+            tail[8 + k] = r * std::sin(th);
+        }
+    }
+}
+
+}  /* namespace */
+
+/* Cohere Transcribe 2's clip (AudioFamily::CohereAsr): a centred STFT of the whole clip -- n_fft
+ * 512, a 400-point symmetric Hann window centred in it, hop 160 -- over the dithered and
+ * pre-emphasised waveform, its power spectrum through the Slaney mel bank, log(x + 2^-24), and
+ * then a standardisation of every mel bin over the clip's real frames (an unbiased variance).
+ *
+ * The spectrum is computed in double and two real frames per complex transform, as the other
+ * families do; the reference computes in float32 and the difference is far below the bf16 the
+ * features are staged in. Its own frame count is one more than its mask keeps -- torch.stft's
+ * frames less the last -- and the encoder's three stride-2 convolutions keep ceil(real / merge)
+ * rows of it, so the clip is staged as that many whole rows with zeros past the end: exactly the
+ * padding the encoder's convolutions and the boundary head's masks read. */
+int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                               std::string* why) const {
+    const AudioConfig& c = acfg_;
+    if ((int64_t)samples.size() > c.max_samples) {
+        if (why) *why = "the clip is longer than one audio encoder pass holds (" +
+                        std::to_string(c.max_samples / c.rate) + " s)";
+        return RAD_E_INVAL;
+    }
+    const int64_t n = (int64_t)samples.size();
+    const int64_t real = n / c.hop;                  /* the extractor's features_lengths */
+    /* The rows come off the SPECTROGRAM's frame count, `real + 1`, not off `real`: torch.stft with
+     * center padding keeps one frame past the mask, and that is the frame count the subsampler
+     * halves three times. Each stage is floor((x + 1) / 2), whose composition is ceil(x / 8), so
+     * the rows are ceil((real + 1) / merge). Taking ceil(real / merge) instead agrees whenever
+     * `real` is not a multiple of the merge -- a 10.02 s clip has real 1002 and both give 126 --
+     * and is ONE ROW SHORT exactly when it is: a 25.68 s clip has real 2568, the reference's
+     * encoder returns 322 rows and this returned 321, whose transcript came back empty. */
+    const int64_t spec = real + 1;
+    const int64_t rows = (spec + c.merge - 1) / c.merge;
+    const int64_t frames = rows * c.merge;
+    if (frames > c.max_frames) {
+        if (why) *why = "the clip is more frames than one audio encoder pass holds";
+        return RAD_E_INVAL;
+    }
+
+    /* The waveform: dithered, then pre-emphasised, and zero past the clip (the extractor masks
+     * what its padding holds before the pre-emphasis, so torch.stft's own padding sees zeros). */
+    std::vector<float> x((size_t)n), y((size_t)(n + 1), 0.0f);
+    if (c.dither > 0.0 && n > 0) {
+        std::vector<float> noise((size_t)n);
+        torch_randn(n, noise.data());
+        for (int64_t i = 0; i < n; ++i) x[(size_t)i] = samples[(size_t)i] + (float)c.dither * noise[(size_t)i];
+    } else {
+        x.assign(samples.begin(), samples.end());
+    }
+    const float pe = (float)c.preemphasis;
+    y[0] = x.empty() ? 0.0f : x[0];
+    for (int64_t i = 1; i < n; ++i) y[(size_t)i] = x[(size_t)i] - pe * x[(size_t)i - 1];
+
+    /* Frame t of torch.stft(center = true, win_length < n_fft) is the clip padded by n_fft / 2 on
+     * each side, with the window sitting at the middle of that buffer: so the window's first sample
+     * is the clip's t * hop - (n_fft - win) / 2, and the clip's own samples before it are zeros.
+     * Getting this centre wrong shifts every frame by (n_fft - win) / 2 samples, which is well
+     * under a hop here and still moves every value. */
+    const int64_t N = c.fft, win = c.win_length, nb = N / 2 + 1, nm = c.n_mels;
+    const int64_t left = (N - win) / 2;
+    const int64_t centre = N / 2 - left;             /* where the window starts, in the clip */
+    const int64_t count = real + 1;                  /* torch.stft keeps one frame past the mask */
+    std::vector<double> re((size_t)N), im((size_t)N);
+    std::vector<float>  fr((size_t)N);
+    auto sample = [&](int64_t p) -> float {
+        return p >= 0 && p < n ? y[(size_t)p] : 0.0f;
+    };
+    std::vector<double> logmel((size_t)((count + 1) * nm));
+    for (int64_t t = 0; t < count; ++t) {
+        for (int64_t j = 0; j < N; ++j) {
+            const int64_t w = j - left;
+            fr[(size_t)j] = (w >= 0 && w < win) ? sample(t * c.hop - centre + w) * hann_[(size_t)w]
+                                                : 0.0f;
+        }
+        std::fill(re.begin(), re.end(), 0.0);
+        std::fill(im.begin(), im.end(), 0.0);
+        for (int64_t j = 0; j < N; ++j) re[(size_t)j] = (double)fr[(size_t)j];
+        fft_inplace(re, im, tw_re_, tw_im_, brev_);
+        double* dst = logmel.data() + (size_t)t * nm;
+        for (int64_t b = 0; b < nm; ++b) {
+            double s = 0.0;
+            const double* w = mel_.data() + (size_t)b * nb;
+            for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k) {
+                const double rk = re[(size_t)k], ik = im[(size_t)k];
+                s += (rk * rk + ik * ik) * w[k];     /* the power spectrum, not its root */
+            }
+            dst[b] = std::log(s + c.mel_floor);
+        }
+    }
+
+    /* Every mel bin over the clip's real frames: the mean, then the unbiased variance, and the
+     * frame standardised by (x - mean) / (std + 1e-5). The staged frames past the clip stay zero,
+     * as the reference's mask leaves them. */
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Audio;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)frames;
+    it->grid_w = 1;
+    it->patch_dim = nm;
+    it->n_patch = frames;
+    it->valid = (int32_t)real;
+    it->rows_h = (int32_t)rows;
+    it->rows_w = 1;
+    it->seg_rows = (int32_t)rows;
+    it->n_seg = rows > 0 ? 1 : 0;
+    it->pixels.assign((size_t)(frames * nm), 0);
+    if (real > 0) {
+        const double denom = real > 1 ? (double)(real - 1) : 1.0;
+        for (int64_t b = 0; b < nm; ++b) {
+            double mean = 0.0;
+            for (int64_t t = 0; t < real; ++t) mean += logmel[(size_t)t * nm + (size_t)b];
+            mean /= (double)real;
+            double var = 0.0;
+            for (int64_t t = 0; t < real; ++t) {
+                const double d = logmel[(size_t)t * nm + (size_t)b] - mean;
+                var += d * d;
+            }
+            var /= denom;
+            const float inv = (float)(1.0 / (std::sqrt(var) + 1e-5));
+            for (int64_t t = 0; t < real; ++t) {
+                const double v = (logmel[(size_t)t * nm + (size_t)b] - mean) * (double)inv;
+                it->pixels[(size_t)(t * nm + b)] = rad_f32_to_bf16((float)v);
+            }
+        }
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    /* No placeholder run: the clip is not in the token stream, its rows reach the decoder through
+     * the cross-attention (RadEncoderDecl::cross). */
+    if (rows == 0) it->encoded = true;
+    *out = std::move(it);
+    return RAD_OK;
+}
 
 int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                           std::string* why) const {
@@ -3642,6 +3905,7 @@ int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Ite
     const AudioConfig& c = acfg_;
     if (c.family == AudioFamily::Qwen3ASR) return audio_qwen3asr(samples, out, why);
     if (c.family == AudioFamily::Gemma4Unified) return audio_unified(samples, out, why);
+    if (c.family == AudioFamily::CohereAsr) return audio_cohereasr(samples, out, why);
     const int64_t n = std::min<int64_t>((int64_t)samples.size(), c.max_samples);
     const int64_t real = c.real_frames(n);
     const int64_t rows = (real + c.merge - 1) / c.merge;
