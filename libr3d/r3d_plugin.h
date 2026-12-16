@@ -407,6 +407,7 @@ extern "C" int r3d_shape_attn_paged_ghq_bf16(const RadParam*, int, int, RadOpdDe
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_tree   (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8_tree(const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_rel  (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_gemm_nt_q_gated (const RadParam*, int, int, RadOpdDesc*);
 /* r3d_gemm_nt_q_w2a8.hip: the w2a8 vocab projection's layout hook, one of the library's three
  * (with the fp8 weight's and the logits head's, below). It repacks nothing: it presents the
@@ -547,6 +548,13 @@ int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s)
 int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
 
+/* --- r3dh_attn_rel.hip: libhalo's relative-position attention (attn_paged_rel), ported verbatim:
+ * one entry per cache form serves every gqa at runtime (the fast path to 8, the generic kernel
+ * beyond). */
+int     r3dh_rad_attn_rel_h128_bf16kv(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_rel_h128_i8kv  (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_rel_scratch    (const RadArgs*);
+
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
 int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream s);
@@ -640,6 +648,18 @@ int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
 int r3d_rad_rmsnorm_quant_fp8    (const RadArgs* a, RadStream s);
 int r3d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int, RadOpdDesc*);
 
+/* --- r3d_inkling.hip: Inkling 2's drafter-side fusions, ported from libr4d --- */
+int r3d_rad_loop_ctl             (const RadArgs* a, RadStream s);
+int64_t r3d_rad_loop_ctl_scratch (const RadArgs* a);
+int r3d_rad_loop_ctl_blend       (const RadArgs* a, RadStream s);
+int r3d_rad_plane_copy           (const RadArgs* a, RadStream s);
+int r3d_rad_kv_clip_norm_store   (const RadArgs* a, RadStream s);
+int r3d_rad_qr_l2_clip           (const RadArgs* a, RadStream s);
+int r3d_shape_loop_ctl           (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_loop_ctl_blend     (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_plane_copy         (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_kv_clip_norm_store (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_qr_l2_clip         (const RadParam*, int, int, RadOpdDesc*);
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */
