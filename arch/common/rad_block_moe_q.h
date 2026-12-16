@@ -599,6 +599,7 @@ struct MoeQ {
     mutable CalibRows rows_gu, rows_dn;
     mutable std::vector<CalibRows> rows_e_gu, rows_e_dn;
     void calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows) const;
+    int64_t calib_live_slots(RadCtx* c_, int64_t slots) const;
     void calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off, int64_t r0) const;
     bool calib_rows_write(const char* dir, int rank) const;
     rad_op op_sgate = 0;
@@ -2950,15 +2951,29 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots, int64_t r0) cons
 
 /* The pooled taps' rows: the pass's `rows` tokens' gate_up input (the quantised codes the experts read
  * when they are not bf16) and its `rows * top_k` sorted down-input rows, the operands of the Gram taps. */
+/* The live rows of the pass's sorted planes: the slots routed to this rank's own experts, `eoff[n_expert]`.
+ * Under expert parallelism (each rank holds whole experts) that is about a world-th of `rows * top_k`; the
+ * rows past it are not this rank's and hold zeros or stale values. `slots` when the offsets cannot be read. */
+inline int64_t MoeQ::calib_live_slots(RadCtx* c_, int64_t slots) const {
+    const int64_t ne = c.n_expert;
+    std::vector<int32_t> off((size_t)(ne + 1));
+    const RadStream s = rad_stream(c_);
+    if (rad_memcpy_async(off.data(), rad_buf_ptr(c_, w.eoff), (ne + 1) * 4, s) < 0 || rad_stream_sync(s) < 0) return slots;
+    return off[0] == 0 && off[(size_t)ne] >= 0 && off[(size_t)ne] <= slots ? off[(size_t)ne] : slots;
+}
+
 inline void MoeQ::calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows) const {
     const int64_t k = c.top_k, E = g.n_embd, K = c.n_ff_exp;
+    /* The pooled down input is sampled over the live slots only: a reservoir over all `rows * top_k` would
+     * hold mostly empty rows under expert parallelism (the pooled Gram, which sums them, is unaffected). */
+    const int64_t live = calib_live_slots(c_, rows * k);
     if (act_bf16()) {
         rows_gu.offer_bf16(c_, w.h.x, r0, rows, E, E);
-        rows_dn.offer_bf16(c_, w.eff.x, 0, rows * k, K, K);
+        rows_dn.offer_bf16(c_, w.eff.x, 0, live, K, K);
     } else {
         const ActQ& hq = c.expert_rot ? w.hr : w.h;
         rows_gu.offer_q8(c_, hq.q, hq.s, rows, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, r0);
-        rows_dn.offer_q8(c_, w.eff.q, w.eff.s, rows * k, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3, 0);
+        rows_dn.offer_q8(c_, w.eff.q, w.eff.s, live, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3, 0);
     }
 }
 

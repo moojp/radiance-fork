@@ -94,6 +94,7 @@ struct Rig {
     MoeQ m;
     RadCtx ctx;
     int64_t ne = 6, k = 2, E, K, max_tok = 64;
+    int64_t world = 1;       /* expert parallel: this rank holds experts [0, ne) of ne * world; the others' slots are not sorted here */
     bool bf16;
     std::vector<float> hx;                        /* [max_tok, E] the gate_up input as the experts read it */
     std::vector<float> ex;                        /* [max_tok * k, K] the down input, sorted order, last pass */
@@ -119,12 +120,13 @@ struct Rig {
             m.w.eff.s = add((size_t)(max_tok * k * (K / 128) * 4));
         }
         m.w.sorted = add((size_t)(max_tok * k * 4));
+        m.w.eoff = add((size_t)((ne + 1) * 4));
         hx.assign((size_t)(max_tok * E), 0.f);
     }
 
     /* Fill the pass: tokens r0 .. r0 + rows of the input and routing from a seed. */
     Pass fill(int64_t r0, int64_t rows, uint32_t seed) {
-        Pass p{ r0, rows, std::vector<int32_t>((size_t)ne + 1, 0), std::vector<int32_t>((size_t)(rows * k)) };
+        Pass p{ r0, rows, std::vector<int32_t>((size_t)ne + 1, 0), std::vector<int32_t>() };
         uint32_t z = seed;
         auto rnd = [&] { z = z * 1664525u + 1013904223u; return (z >> 8) / 16777216.0f - 0.5f; };
         /* the input rows (bf16 codes or e4m3 codes with scales), and what the experts read of them */
@@ -153,15 +155,18 @@ struct Rig {
         (void)hbuf;
         /* routing: the (token, slot) pair's expert, then a stable counting sort by expert */
         std::vector<int32_t> id((size_t)(rows * k));
-        for (int64_t i = 0; i < rows * k; ++i) id[(size_t)i] = (int32_t)(((uint32_t)(z = z * 1664525u + 1013904223u)) >> 12) % (int32_t)ne;
-        for (int32_t e : id) ++p.off[(size_t)e + 1];
+        for (int64_t i = 0; i < rows * k; ++i) id[(size_t)i] = (int32_t)(((uint32_t)(z = z * 1664525u + 1013904223u)) >> 12) % (int32_t)(ne * world);
+        for (int32_t e : id) if (e < ne) ++p.off[(size_t)e + 1];
         for (int64_t e = 0; e < ne; ++e) p.off[(size_t)e + 1] += p.off[(size_t)e];
+        const int64_t live = p.off[(size_t)ne];
+        p.sorted.assign((size_t)live, 0);
         std::vector<int32_t> at(p.off.begin(), p.off.end() - 1);
-        for (int64_t i = 0; i < rows * k; ++i) p.sorted[(size_t)at[(size_t)id[(size_t)i]]++] = (int32_t)i;
+        for (int64_t i = 0; i < rows * k; ++i) if (id[(size_t)i] < ne) p.sorted[(size_t)at[(size_t)id[(size_t)i]]++] = (int32_t)i;
         std::memcpy(bufs()[m.w.sorted].data(), p.sorted.data(), p.sorted.size() * 4);
+        std::memcpy(bufs()[m.w.eoff].data(), p.off.data(), p.off.size() * 4);
         /* the down input of each sorted row */
         ex.assign((size_t)(max_tok * k * K), 0.f);
-        for (int64_t i = 0; i < rows * k; ++i)
+        for (int64_t i = 0; i < live; ++i)      /* the live rows; the others' slots stay zero, as on a card */
             for (int64_t j = 0; j < K; ++j) {
                 const float v = rnd() * 2;
                 if (bf16) {
@@ -171,7 +176,7 @@ struct Rig {
                 }
             }
         if (!bf16)
-            for (int64_t i = 0; i < rows * k; ++i)
+            for (int64_t i = 0; i < live; ++i)
                 for (int64_t g = 0; g < K / 128; ++g) {
                     const float sc = 0.03f * (float)(1 + (i + g) % 7);
                     std::memcpy(bufs()[m.w.eff.s].data() + (size_t)((i * (K / 128) + g) * 4), &sc, 4);
@@ -194,17 +199,20 @@ std::vector<double> gram(const std::vector<float>& x, int64_t n, int64_t k) {
     return g;
 }
 
-void run(bool bf16) {
+/* `world` > 1: expert parallel, this rank one of `world` holding whole experts: only its own experts' slots are live. */
+void run(bool bf16, int64_t world = 1) {
     const int64_t E = bf16 ? 24 : 128, K = bf16 ? 16 : 128;
     Rig rig(bf16, E, K);
-    std::vector<Pass> passes;
+    rig.world = world;
+    int64_t live_total = 0;
     /* what each expert's file must hold: its sorted rows of every pass, then those rows' gate_up tokens */
     std::vector<std::vector<float>> want_dn((size_t)rig.ne), want_gu((size_t)rig.ne);
     std::vector<float> want_pgu, want_pdn;
     for (int64_t pi = 0; pi < 2; ++pi) {
         const int64_t rows = pi == 0 ? 37 : 11, r0 = pi == 0 ? 3 : 20;
         Pass p = rig.fill(r0, rows, (uint32_t)(11 + pi));
-        const int64_t slots = rows * rig.k;
+        const int64_t slots = p.off[(size_t)rig.ne];   /* the live slots */
+        live_total += slots;
         rig.m.calib_rows_pass(&rig.ctx, r0, rows);
         rig.m.calib_rows_experts(&rig.ctx, p.off, r0);
         for (int64_t t = 0; t < rows; ++t)
@@ -245,13 +253,29 @@ void run(bool bf16) {
         for (size_t i = 0; i < g.size(); ++i) { num += (g[i] - h[i]) * (g[i] - h[i]); den += h[i] * h[i]; }
         CHECK(num <= 1e-20 * den + 1e-30);
     }
-    CHECK_EQ(routed, (size_t)((37 + 11) * rig.k));
+    CHECK_EQ(routed, (size_t)live_total);
+    if (world > 1) {
+        /* the pooled down file holds the live rows only (none of them empty), about a world-th of rows * top_k */
+        const File pd = read_rows(d / "rows.r0.blk.4.ffn_down_exps.bin");
+        CHECK_EQ(pd.seen, (uint64_t)live_total);
+        CHECK(live_total < (int64_t)((37 + 11) * rig.k));
+        size_t zero_rows = 0;
+        for (uint64_t r = 0; r < pd.stored; ++r) {
+            bool z = true;
+            for (int64_t j = 0; j < K; ++j) z = z && pd.v[(size_t)(r * K + j)] == 0.0f;
+            zero_rows += z;
+        }
+        CHECK_EQ(zero_rows, (size_t)0);
+    }
 }
 
 }  /* namespace */
 
 TEST(moe_row_samples_hold_each_experts_rows_bf16_experts) { run(true); }
 TEST(moe_row_samples_hold_each_experts_rows_fp8_experts) { run(false); }
+/* Expert parallel x4: the pooled down sample holds only this rank's live rows (the run on the card had 75 % empty rows without this). */
+TEST(expert_parallel_pooled_down_rows_are_the_live_slots_only_bf16) { run(true, 4); }
+TEST(expert_parallel_pooled_down_rows_are_the_live_slots_only_fp8) { run(false, 4); }
 
 /* A per-expert cap below an expert's rows keeps exactly the cap, drawn from that expert's stream only. */
 TEST(moe_expert_sample_is_a_reservoir_over_the_experts_own_rows) {
