@@ -85,6 +85,47 @@ TEST(bf16_rows_come_back_whole_from_a_pitched_buffer) {
     }
 }
 
+/* A column slice of a wider buffer (CalibFull's col0 with its col_pitch): the base moves by col0 elements. */
+TEST(a_column_slice_of_a_wider_buffer_is_read_from_its_own_columns) {
+    Setup su;
+    const int64_t k = 16, pitch = 40, col0 = 9, rows = 30;
+    std::vector<uint16_t> src((size_t)(rows * pitch), 0xffff);
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t j = 0; j < pitch; ++j) src[(size_t)(r * pitch + j)] = (uint16_t)((r << 8) | j);
+    DevCopy dev(su.stream, src.data(), (int64_t)(src.size() * 2));
+    CalibRows tap;
+    tap.offer_bf16_at(su.stream, 0, 0, static_cast<const uint8_t*>(dev.p) + col0 * 2, 0, rows, k, pitch);
+    REQUIRE(tap.res.ready());
+    for (int64_t s = 0; s < tap.res.stored(); ++s) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(tap.res.slot(s));
+        for (int64_t j = 0; j < k; ++j) CHECK_EQ((int)(row[j] & 0xff), (int)(col0 + j));
+    }
+}
+
+/* E4M3 codes (a routed expert's quantised input): rows come back as the decoded codes times their scales. */
+TEST(fp8_rows_come_back_as_decoded_codes_times_scales) {
+    Setup su;
+    const int64_t k = 256, group = 128, ng = 2, n = 12;
+    std::vector<uint8_t> q((size_t)(n * k));
+    std::vector<float> sc((size_t)(n * ng));
+    for (int64_t r = 0; r < n; ++r) {
+        for (int64_t j = 0; j < k; ++j) q[(size_t)(r * k + j)] = rad_f32_to_fp8e4m3((float)((r * 5 + j * 3) % 61) - 30.0f);
+        for (int64_t g = 0; g < ng; ++g) sc[(size_t)(r * ng + g)] = 0.125f * (float)(r + 1 + g);
+    }
+    DevCopy dq(su.stream, q.data(), (int64_t)q.size());
+    DevCopy ds(su.stream, sc.data(), (int64_t)(sc.size() * 4));
+    CalibRows tap;
+    tap.offer_q8_at(su.stream, 0, 0, static_cast<const int8_t*>(dq.p), static_cast<const uint8_t*>(ds.p), 0, n, k, group,
+                    rad::arch::RowCodes::FP8E4M3);
+    REQUIRE(tap.res.ready());
+    CHECK_EQ(tap.res.stored(), n);
+    for (int64_t r = 0; r < n; ++r) {
+        const float* row = reinterpret_cast<const float*>(tap.res.slot(r));
+        for (int64_t j = 0; j < k; ++j)
+            CHECK_EQ(row[j], rad_fp8e4m3_to_f32(q[(size_t)(r * k + j)]) * sc[(size_t)(r * ng + j / group)]);
+    }
+}
+
 /* The int8 form: codes q [n, 24] and scales [n, 3] (group 8) come back as q * s in f32. */
 TEST(int8_rows_come_back_as_codes_times_scales) {
     Setup su;
@@ -99,8 +140,8 @@ TEST(int8_rows_come_back_as_codes_times_scales) {
     DevCopy ds(su.stream, sc.data(), (int64_t)(sc.size() * 4));
 
     CalibRows tap;
-    tap.offer_i8_at(su.stream, 0, 0, static_cast<const int8_t*>(dq.p),
-                    static_cast<const uint8_t*>(ds.p), n, k, group);
+    tap.offer_q8_at(su.stream, 0, 0, static_cast<const int8_t*>(dq.p),
+                    static_cast<const uint8_t*>(ds.p), 0, n, k, group, rad::arch::RowCodes::I8);
     REQUIRE(tap.res.ready());
     CHECK(!tap.failed);
     CHECK_EQ(tap.res.dtype(), rad::arch::RAD_ROWS_F32);

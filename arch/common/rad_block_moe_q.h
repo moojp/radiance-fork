@@ -589,7 +589,18 @@ struct MoeQ {
     rad_op  op_gram_dne = 0;
     mutable CalibExperts calib_dne;
     mutable bool         calib_dne_failed = false;
-    void calib_experts_pass(RadCtx* c_, int64_t slots) const;
+    void calib_experts_pass(RadCtx* c_, int64_t slots, int64_t r0) const;
+    /* RADIANCE_CALIB_ROWS (rad_calib_rows.h): row samples of the same inputs. The pooled gate_up input
+     * (a pass's token rows) and the pooled down input (its sorted rows), and per routed expert both
+     * inputs it reads: its down input (the rows its Gram sums) and its gate_up input (the tokens
+     * routed to it), `calib_rows_expert_cap()` rows each. A shared expert reads the pooled gate_up
+     * input's tokens; it has no Gram of its own and so no sample. Files: `rows.r<rank>.<stem>.bin`,
+     * per expert `rows.r<rank>.<stem>.<expert>.bin`, the Gram files' names. */
+    mutable CalibRows rows_gu, rows_dn;
+    mutable std::vector<CalibRows> rows_e_gu, rows_e_dn;
+    void calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows) const;
+    void calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off, int64_t r0) const;
+    bool calib_rows_write(const char* dir, int rank) const;
     rad_op op_sgate = 0;
     rad_op op_combine = 0; /* BF16 inputs, FP32 addition, one BF16 rounding */
     rad_op op_moe_ar = 0, op_shared_ar = 0;
@@ -2835,7 +2846,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
                     brows(b_gram_dn, c.n_ff_exp));
         }
-        if (op_gram_dne) calib_experts_pass(c_, rows * k);
+        if (calib_rows_cap() > 0) calib_rows_pass(c_, r0, rows);
+        if (op_gram_dne) calib_experts_pass(c_, rows * k, r0);
         calib_rows += rows;
         if (calib_rows >= c.calib_rows_goal()) {
             const char* dir = c.calib_out_dir();
@@ -2850,6 +2862,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
             calib_dne.rows = {};
+            if (calib_rows_cap() > 0 && !calib_rows_write(dir, rad_rank(c_)))
+                std::fprintf(stderr, "radiance: layer %d's calibration rows were not all written\n", layer);
             calib_done = true;
             if (layer == 0)
                 std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
@@ -2894,7 +2908,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
  * into its square, and the scratch is copied back and added on the host. Both syncs are on the
  * block's stream with nothing issued after the tap, so the transient scratch never overlaps a live
  * buffer's use. */
-inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
+inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots, int64_t r0) const {
     if (calib_dne_failed) return;
     const int64_t ne = c.n_expert, K = c.n_ff_exp;
     const RadStream s = rad_stream(c_);
@@ -2911,6 +2925,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
         return;
     }
 
+    if (calib_rows_expert_cap() > 0) calib_rows_experts(c_, off, r0);
     const int64_t bytes = ne * K * K * 4;
     float* staging = calib_staging(c_, bytes);
     if (!staging) { calib_dne_failed = true; return; }
@@ -2931,6 +2946,84 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     rad_memcpy_async(staging, scratch, bytes, s);
     rad_stream_sync(s);
     calib_dne.add(staging);
+}
+
+/* The pooled taps' rows: the pass's `rows` tokens' gate_up input (the quantised codes the experts read
+ * when they are not bf16) and its `rows * top_k` sorted down-input rows, the operands of the Gram taps. */
+inline void MoeQ::calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows) const {
+    const int64_t k = c.top_k, E = g.n_embd, K = c.n_ff_exp;
+    if (act_bf16()) {
+        rows_gu.offer_bf16(c_, w.h.x, r0, rows, E, E);
+        rows_dn.offer_bf16(c_, w.eff.x, 0, rows * k, K, K);
+    } else {
+        const ActQ& hq = c.expert_rot ? w.hr : w.h;
+        rows_gu.offer_q8(c_, hq.q, hq.s, rows, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, r0);
+        rows_dn.offer_q8(c_, w.eff.q, w.eff.s, rows * k, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3, 0);
+    }
+}
+
+/* Each routed expert's rows of this pass, from the offsets the Gram tap has already read: the sorted
+ * down-input rows [off[e], off[e + 1]) and the gate_up input of the tokens they came from (sorted row i
+ * gathers token `sorted[i] / top_k` of the pass). One wait for every expert. */
+inline void MoeQ::calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off, int64_t r0) const {
+    const int64_t ne = c.n_expert, k = c.top_k, E = g.n_embd, K = c.n_ff_exp, slots = off[(size_t)ne];
+    if ((int64_t)rows_e_dn.size() != ne) {
+        rows_e_dn.assign((size_t)ne, CalibRows{});
+        rows_e_gu.assign((size_t)ne, CalibRows{});
+        for (CalibRows& r : rows_e_dn) r.cap = calib_rows_expert_cap();
+        for (CalibRows& r : rows_e_gu) r.cap = calib_rows_expert_cap();
+    }
+    if (slots <= 0) return;
+    const RadStream s = rad_stream(c_);
+    std::vector<int32_t> tok((size_t)slots);
+    if (rad_memcpy_async(tok.data(), rad_buf_ptr(c_, w.sorted), slots * 4, s) < 0 || rad_stream_sync(s) < 0) {
+        std::fprintf(stderr, "radiance: layer %d: reading the sorted rows failed; the per-expert row samples stop\n", layer);
+        for (CalibRows& r : rows_e_dn) r.failed = true;
+        for (CalibRows& r : rows_e_gu) r.failed = true;
+        return;
+    }
+    const bool bf16 = act_bf16();
+    const uint8_t* hx = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.h.x)) : nullptr;
+    const uint8_t* ex = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.x)) : nullptr;
+    const ActQ& hq = c.expert_rot ? w.hr : w.h;
+    const int8_t* hqq = bf16 ? nullptr : static_cast<const int8_t*>(rad_buf_ptr(c_, hq.q));
+    const uint8_t* hqs = bf16 ? nullptr : static_cast<const uint8_t*>(rad_buf_ptr(c_, hq.s));
+    const int8_t* eq = bf16 ? nullptr : static_cast<const int8_t*>(rad_buf_ptr(c_, w.eff.q));
+    const uint8_t* es = bf16 ? nullptr : static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.s));
+    RowStager st(c_);
+    std::vector<int64_t> src;
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t first = off[(size_t)e], n = off[(size_t)e + 1] - first;
+        if (n <= 0) continue;
+        src.resize((size_t)n);
+        for (int64_t j = 0; j < n; ++j) src[(size_t)j] = r0 + tok[(size_t)(first + j)] / k;
+        if (bf16) {
+            st.bf16(rows_e_dn[(size_t)e], ex, first, n, K, K);
+            st.bf16(rows_e_gu[(size_t)e], hx, 0, n, E, E, src.data());
+        } else {
+            st.q8(rows_e_dn[(size_t)e], eq, es, first, n, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3);
+            st.q8(rows_e_gu[(size_t)e], hqq, hqs, 0, n, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, src.data());
+        }
+    }
+    st.flush();
+}
+
+/* The row files, next to the Grams' (calib_write_to, CalibExperts::write): the sample is released once written. */
+inline bool MoeQ::calib_rows_write(const char* dir, int rank) const {
+    bool ok = rows_gu.write(dir, gram_gu_stem, rank, gram_domain) &&
+              rows_dn.write(dir, gram_dn_stem, rank, gram_domain);
+    for (size_t e = 0; e < rows_e_dn.size(); ++e) {
+        char what[256];
+        std::snprintf(what, sizeof what, "%s.%lld", gram_dn_stem, (long long)(c.expert_base + (int64_t)e));
+        ok = rows_e_dn[e].write(dir, what, rank, gram_domain) && ok;
+        std::snprintf(what, sizeof what, "%s.%lld", gram_gu_stem, (long long)(c.expert_base + (int64_t)e));
+        ok = rows_e_gu[e].write(dir, what, rank, gram_domain) && ok;
+    }
+    rows_gu = CalibRows{};
+    rows_dn = CalibRows{};
+    rows_e_gu.clear();
+    rows_e_dn.clear();
+    return ok;
 }
 
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {

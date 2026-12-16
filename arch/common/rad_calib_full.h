@@ -36,8 +36,8 @@
  *
  * RADIANCE_CALIB_ROWS=N also keeps a uniform sample of N activation rows of each owned input
  * (rad_calib_rows.h), written as rows.r<rank>.<stem>.bin beside the Hessian. A replicated input
- * that is a column slice of a wider buffer (`col0`) is not sampled: the buffer's row pitch is not
- * known here. */
+ * that is a column slice of a wider buffer (`col0`) is sampled when the caller gives that buffer's
+ * row width (`col_pitch`); without it the slice is not sampled (the pitch is not otherwise known). */
 #pragma once
 
 #include <arch/rad_arch.h>
@@ -66,6 +66,7 @@ struct CalibFull {
         rad_op      op_gram = 0;       /* declared on the owner only */
         bool        owner = false;
         int64_t     col0 = 0;          /* a replicated input's first column in `local` (a slice of a wider buffer) */
+        int64_t     col_pitch = 0;     /* with col0: that buffer's row width, for the row sample */
         rad_buf     q8 = 0, s8 = 0;    /* site_i8: the int8 codes and their f32 (row, 128) scales */
         uint32_t    domain = 0;        /* site_i8: the codes' rotation width, 0 for none */
         std::vector<float> tri;        /* the owner's accumulator, upper triangle packed */
@@ -151,9 +152,10 @@ struct CalibFull {
      * `part_world` (a split input only): the ranks that hold a part, when fewer than the world
      * (K == k_local * part_world). Every rank still joins the gather, the others with any buffer
      * of k_local columns, and the Gram reads the first K columns of the gathered row.
-     * `col0` (a replicated input): the input is columns [col0, col0 + K) of the wider `local`. */
+     * `col0` (a replicated input): the input is columns [col0, col0 + K) of the wider `local`;
+     * `col_pitch` its row width (the row sample needs it; the Gram does not). */
     int site(RadBuilder* b, const Geom& g, int64_t layer, std::string stem, std::string linears,
-             rad_buf local, int64_t k_local, int64_t K, int part_world = 0, int64_t col0 = 0) {
+             rad_buf local, int64_t k_local, int64_t K, int part_world = 0, int64_t col0 = 0, int64_t col_pitch = 0) {
         Site s;
         s.stem    = std::move(stem);
         s.linears = std::move(linears);
@@ -161,6 +163,7 @@ struct CalibFull {
         s.K       = K;
         s.k_local = k_local;
         s.col0    = col0;
+        s.col_pitch = col_pitch;
         s.owner   = (layer < 0 ? 0 : owner_of(layer)) == rank;
         const bool split = k_local != K;
         if (split) {
@@ -233,6 +236,8 @@ struct CalibFull {
             s.rows.offer_bf16(c, gathered, 0, T, s.K, gather_w);
         else if (!s.col0)
             s.rows.offer_bf16(c, s.local, 0, T, s.K, s.K);
+        else if (s.col_pitch > 0)
+            s.rows.offer_bf16(c, s.local, 0, T, s.K, s.col_pitch, s.col0);
         float* dev = static_cast<float*>(rad_buf_ptr(c, scratch));
         if (!dev || (!async && !start())) {
             rad_step_fail(c, "calibration: no scratch or pinned squares");

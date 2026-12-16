@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -60,6 +61,19 @@ inline long long calib_rows_cap() {
         const char* s = std::getenv("RADIANCE_CALIB_ROWS");
         const long long v = s && *s ? std::atoll(s) : 0;
         return v > 0 ? v : 0LL;
+    }();
+    return n;
+}
+
+/* RADIANCE_CALIB_ROWS_EXPERT: rows kept per routed expert (an expert tap's reservoir is over the rows routed
+ * to that expert only). Unset: min(RADIANCE_CALIB_ROWS, 128); 0 turns the per-expert samples off; a master
+ * switch of 0 turns everything off. */
+inline long long calib_rows_expert_cap() {
+    static const long long n = [] {
+        if (calib_rows_cap() <= 0) return 0LL;
+        const char* s = std::getenv("RADIANCE_CALIB_ROWS_EXPERT");
+        if (s && *s) { const long long v = std::atoll(s); return v > 0 ? v : 0LL; }
+        return std::min<long long>(calib_rows_cap(), 128);
     }();
     return n;
 }
