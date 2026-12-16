@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "rad_tail_tile.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -2869,6 +2870,26 @@ const RadBatch* Scheduler::step(int* status) {
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
+    }
+
+    /* THE MAILBOX'S TILE IS THE PREFILL TILE WHEN A TAIL SERVES, and it is applied LAST because
+     * every branch above writes `budget`: a spanned step's shared_tok would otherwise overwrite it
+     * and hand a routed layer a pass the mailbox cannot carry again. A routed layer's pass wider
+     * than the tile is not posted at all (arch/common/rad_block_moe_q.h), so its experts are read
+     * from the file tier on the card's critical path -- the exact cost the tail exists to remove.
+     *
+     * Both of the post's bounds are here, rows AND slots: a pass is posted only when it fits
+     * `rows * top_k` slots too, and a model with top_k > 10 would otherwise be capped at a row
+     * count that can never be posted. A geometry whose own minimum is past the tile keeps that
+     * minimum (the engine is never handed a chunk that ends off a boundary); the tail then serves
+     * decode only, which is the one case where a wider prefill is still the right call. */
+    if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+        int64_t tile = RAD_TAIL_TILE_ROWS;
+        const int64_t k = geo_.top_k;
+        if (k > 0)
+            tile = std::min<int64_t>(tile, std::max<int64_t>(1, (int64_t)RAD_TAIL_TILE_SLOTS / k));
+        tile = std::max<int64_t>(tile, geo_.min_max_tok);
+        budget = std::min(budget, tile);
     }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its

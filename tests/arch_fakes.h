@@ -714,6 +714,9 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
+/* The arch asks this on every routed layer (arch/common/rad_block_moe_q.h): a fake that leaves it
+ * out links every test that instantiates MoeQ::pass against nothing. No tail here. */
+extern "C" int rad_tail_serves(RadCtx* c, int layer) { (void)c; (void)layer; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw

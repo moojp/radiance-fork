@@ -35,7 +35,7 @@
 #include "kvstream/plan.h"
 #include "mm/media.h"
 #include "runtime/arena.h"
-#include "runtime/cputail.h"
+#include "runtime/gputail.h"
 #include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
@@ -595,7 +595,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     /* Host memory the table would pin (each rank its shard) after the pools and the prefix cache's
      * host tier still to be allocated; no memlock check, since card-read pins are not charged. */
     const int64_t emb_pin = (int64_t)cfg_.tp * align_up(emb_max, (int64_t)MiB);
-    const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB +
+    /* Each rank's GPU tail slab is netted out of host_pool_mib before the pool is allocated, so do
+     * not charge those slab bytes against host RAM when placing the embedding/vision/ngram tables. */
+    int64_t tail_net = 0;
+    for (const VramFacts& f : facts)
+        tail_net += std::min<int64_t>(cfg_.host_pool_mib * MiB, std::max<int64_t>(0, f.expert_tail));
+    const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB - tail_net +
                                 cfg_.prefix_cache_mib * MiB + host_late;
     std::string emb_room_why;
     auto emb_room = [&]() {
@@ -672,7 +677,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
+    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB - tail_net +
                           cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
@@ -2371,6 +2376,13 @@ int Engine::plan() {
      *
      * All inputs exist by now: declare() has run (buffer plan, KV groups), and every kernel init
      * has run, so code objects are resident and free VRAM is the steady-state reading. */
+    /* WHAT EACH RANK'S TAIL CARD CAN HOLD, resolved here and nowhere else before placement
+     * (docs/GPU-TAIL.md, "the memory trade"). The tail is a tier of this model's expert plane, so the bytes it
+     * holds are not a ceiling the rank card has to provide: the budget below takes them off the
+     * expert plane's bound, and the pool is netted by the reserve that claims inside the same
+     * reading (gt_capacity). This vector is the plan's copy, so the budget and the reserve speak of
+     * one card, not of two readings of it. */
+    std::vector<rad::GtCapacity> tail_cap(ranks_.size());
     {
         std::vector<VramFacts> facts;
         facts.reserve(ranks_.size());
@@ -2385,7 +2397,8 @@ int Engine::plan() {
         int64_t ck_slot = 0, host_arenas = 0;
         bool ngram_device = false, ngram_host = false;
         const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
-        for (auto& r : ranks_) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            auto& r = ranks_[ri];
             RAD_TRY(rad_dev_set(r->device));
             VramFacts f{};
             /* One hardware queue's VRAM, measured as the difference between creating the first and
@@ -2439,6 +2452,24 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            /* This rank's tail card, if it arms one: a tail on the rank's own compute card is
+             * refused by gt_open by name, and nothing is taken off the expert plane for it here. */
+            if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+                const int gtd = gt_device_of(cfg_.gpu_tail, r->index);
+                if (gtd >= 0 && gtd != r->device) {
+                    const char* gt_me = getenv("RADIANCE_GPU_TAIL_MAX_EXPERTS");
+                    const long long gt_max_exp = (gt_me && *gt_me) ? std::atoll(gt_me) : 0;
+                    rad::GtReserveCfg tc;
+                    tc.dev         = gtd;
+                    tc.budget_mib  = cfg_.gpu_tail_memory_mib;
+                    tc.reserve_mib = cfg_.gpu_tail_headroom_mib;
+                    tc.max_experts = gt_max_exp > 0 ? (int64_t)std::min<long long>(gt_max_exp, 1000000) : 0;
+                    tail_cap[ri] = rad::gt_capacity(tc);
+                    /* Never more than the plane itself: a card with room to spare does not remove
+                     * experts the model does not have. */
+                    f.expert_tail = std::min(tail_cap[ri].bytes, wf.experts);
+                }
+            }
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
@@ -3018,21 +3049,6 @@ int Engine::plan() {
         RadDeviceProps props{};
         rad_dev_props(r->device, &props);
 
-        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
-         * (spec §6). Pools refuses by name and amount rather than shrinking anything. Pause active
-         * GPU steps on this card around VMem allocation / dev_settle_maps so KFD never sends
-         * REMOVE_QUEUE mid-kernel on a co-resident model. */
-        int s = RAD_OK;
-        {
-            TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
-        }
-        RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
-        if (s < 0) {
-            report_pool_refusal(r->index, r->device, r->pools, rc);
-            return s;
-        }
-
         /* Under TP the placement unit is a weight shard, so each rank plans against its own
          * card's budget (spec §5.3), the split its pools were given. */
         PlannerInput in{};
@@ -3067,13 +3083,193 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+
+        /* ---- the GPU tail's reserve: BEFORE the host pool is an allocation --------------------
+         *
+         * THE MEMORY TRADE IS THIS ORDER AND NOTHING ELSE. `--host-pool-mib` is pinned at bring-up
+         * and cannot shrink later, so the experts a tail card will hold must be decided while it is
+         * still a number: the plan's units say which experts exist and how many bytes each charges
+         * the pool, the card's own free VRAM says how many fit, and the difference comes off the
+         * flag before `Pools::configure` reads it. Those units are then `MoveUnit::tail`, which the
+         * planner places on the file tier (their home once the pool is gone), and `gt_open` mirrors
+         * exactly that list. No timing, no benchmark, no fallback decision: what the operator asked
+         * for (gpu-tail-memory-mib, gpu-tail-headroom-mib) and what the card has.
+         *
+         * The plan below is therefore run twice: `probe` for the units alone (it allocates nothing
+         * and is pure arithmetic over the program), then the plan itself against the reduced pool.
+         * A divergence between the two is what plan_check_host_pool catches. */
+        int s = RAD_OK;
+        r->tail_claim.clear();
+        r->tail_slab_bytes = 0;
+        /* THE SAME PREDICATE THE FACTS BLOCK MAKES (above, f.expert_tail): a rank with no entry in
+         * the list, or one naming its own card, arms no tail -- and must then keep the whole host
+         * pool, the CPU arm and its prefill quantum. Without this the "no entry" rank still had
+         * --weights-disk-tier forced on and its pool sized for a tail it would never open.
+         * --deterministic ignores the tail outright (start() says so); nothing may be netted for
+         * a set of experts that no arm will ever compute. */
+        const int tdev = gt_device_of(rc.gpu_tail, r->index);
+        const bool tail_here = !rc.gpu_tail.empty() && !cfg_.deterministic &&
+                               tdev >= 0 && tdev != r->device;
+        if (tail_here) {
+            /* THE TAIL'S HOME IS THE CONTAINER, so the file tier is implied rather than asked for
+             * again, BEFORE the probe plans a rank whose pool cannot hold its experts: the bytes the
+             * reserve is about to take out of the pool have to live somewhere the engine can read,
+             * and that is the only tier left. It changes nothing for an operator who already set
+             * --weights-disk-tier, and it is the difference between a tail that frees RAM and a
+             * probe that refuses the model for lack of a pool the tail is about to shrink. */
+            if (!rank_cfg_[ri].weights_disk_tier) {
+                rank_cfg_[ri].weights_disk_tier = true;
+                RAD_INFO("gpu tail: rank %d reads its experts from the container, so "
+                         "--weights-disk-tier is on for this rank and the probe below sees it: the "
+                         "pool no longer holds them, and nothing else moves there unless the pool "
+                         "runs out", r->index);
+            }
+            Plan probe;
+            Planner p0(in);
+            const int s0 = p0.plan(&probe);
+            if (s0 < 0) {
+                /* The probe runs with the container as this rank's file tier and no claim marked,
+                 * so a refusal here is the pool's own: it must first carry the file tier's pinned
+                 * staging, which is the floor the tail's reserve stops at. Say that, because the
+                 * operator lowered --host-pool-mib to make room for the tail and the tail cannot
+                 * answer this one. */
+                RAD_ERR("gpu tail: rank %d cannot arm on card %d: the plan refuses this rank "
+                        "before any claim is marked, and the tail's reserve cannot change it -- "
+                        "what it frees is the pool's room for experts, never the pool's floor "
+                        "(--host-pool-mib must first carry the file tier's pinned staging, which "
+                        "the line above prices). Raise it past that floor, or clear gpu-tail.",
+                        r->index, tdev);
+                return s0;                 /* the same plan will refuse below, with the report */
+            }
+            rad::GtReserveCfg tcfg;
+            tcfg.dev         = tdev;
+            const char* gt_me = getenv("RADIANCE_GPU_TAIL_MAX_EXPERTS");
+            const long long gt_max_exp = (gt_me && *gt_me) ? std::atoll(gt_me) : 0;
+            tcfg.budget_mib  = rc.gpu_tail_memory_mib;
+            tcfg.reserve_mib = rc.gpu_tail_headroom_mib;
+            tcfg.max_experts = gt_max_exp > 0 ? (int64_t)std::min<long long>(gt_max_exp, 1000000) : 0;
+            tcfg.program     = &r->program;
+            tcfg.reg         = reg_.get();   /* the slot's size is a function of the source */
+            std::string why;
+            gt_reserve(probe, tcfg, &r->tail_claim, &r->tail_slab_bytes, &why);
+            if (!why.empty())
+                RAD_INFO("gpu tail: rank %d takes no expert: %s", r->index, why.c_str());
+            int64_t freed = 0;
+            /* EVERY UNIT THE CLAIM COVERS, not the first: an expert's gate_up and its down are
+             * two units with one (layer, expert), and a `break` here netted the pool for one plane
+             * of a two-plane expert -- the other one's bytes stayed in the pool's budget while the
+             * plan had already moved it to the file tier. */
+            for (const TailClaim& c : r->tail_claim) {
+                for (const MoveUnit& mu : probe.units) {
+                    if (mu.layer != c.layer || mu.expert != c.expert) continue;
+                    freed += mu.slot_bytes;
+                }
+            }
+            if (!r->tail_claim.empty()) {
+                /* THE NETTING, AND ITS FLOOR. The pool gives up the room the tail's experts would
+                 * have taken, and it stops at the file tier's pinned staging, which this model
+                 * needs precisely BECAUSE the tail's experts are read from the container.
+                 *
+                 * A POOL SMALLER THAN THE SLAB NETS NOTHING, and that is measured, not caution
+                 * (docs/GPU-TAIL.md, "the memory trade"): it never held the tail's experts -- the tail
+                 * takes the ranking's head and the pool holds the rank card's overflow -- so
+                 * subtracting the slab from it could only take that overflow's room and move it
+                 * to the drive. On this model a pool at the floor decodes at a seventh of the
+                 * same plan with the pool intact (14.8 against 108.6 tok/s at a 24 GiB slab), and
+                 * the same loss appears at every slab, so the room is the rank card's, not slack.
+                 * The design says this too (docs/GPU-TAIL.md, "the memory trade"): a tail that
+                 * cannot free RAM still serves it.
+                 *
+                 * Whole MiB, rounded UP: the pool may end a fraction larger than the plan needs
+                 * (harmless, reported) but never smaller, which would strand the staging -- and
+                 * the planner refuses at `need >= host_budget`, so the floor has to be exceeded,
+                 * not met. */
+                const int64_t floor_bytes = probe.file_stage_reserve;
+                const int64_t before = rank_cfg_[ri].host_pool_mib;
+                const int64_t before_bytes = before * kMiB;
+                const bool spares = before_bytes > freed;
+                int64_t after = before;
+                if (spares) {
+                    const int64_t want = std::max<int64_t>(floor_bytes, before_bytes - freed);
+                    after = (want + kMiB - 1) / kMiB;
+                    /* The planner refuses at `need >= host_budget`, so the pool has to land
+                     * STRICTLY above the floor: rounding up supplies that only when the floor is
+                     * not already MiB-aligned, and a floor that is would otherwise net the pool to
+                     * exactly what the plan refuses. */
+                    if (after * kMiB <= floor_bytes) ++after;
+                    if (after > before) after = before;
+                }
+                if (after < 0) after = 0;
+                if (after != before) rank_cfg_[ri].host_pool_mib = after;
+                const int64_t netted = (before - after) * kMiB;
+                const bool floored = spares && netted < freed;
+                decide(fmt("gpu tail reserve (rank %d)", r->index),
+                       fmt("%lld experts on card %d, %s of slab, %s of host pool netted (from a "
+                           "%s card, not from the pool)%s",
+                           (long long)r->tail_claim.size(), tdev,
+                           humanb(r->tail_slab_bytes).c_str(), humanb(netted).c_str(),
+                           humanb(tail_cap[ri].bytes).c_str(),
+                           floored ? ", which is the floor" : spares ? "" : ", which is nothing"),
+                       spares
+                           ? fmt("--host-pool-mib %lld -> %lld MiB (rank %d)%s; those experts are "
+                                 "never pinned, and the file tier is their home while the tail "
+                                 "lives",
+                                 (long long)before, (long long)rank_cfg_[ri].host_pool_mib, r->index,
+                                 floored
+                                     ? fmt(" because the file tier's %s of pinned staging is the "
+                                           "least this pool can be and still serve them",
+                                           humanb(floor_bytes).c_str()).c_str()
+                                     : "")
+                           : fmt("--host-pool-mib stays %lld MiB (rank %d): it is already smaller "
+                                 "than the tail's reserve, so it never held those experts -- the "
+                                 "tail takes the ranking's head and the pool the rank card's "
+                                 "overflow -- and taking its room would only move that overflow to "
+                                 "the drive. Nothing to free, and the tail serves the slab anyway",
+                                 (long long)before, r->index));
+                if (!spares)
+                    RAD_INFO("gpu tail: rank %d's host pool (%lld MiB) is already smaller than the "
+                             "tail's reserve (%s of slab): nothing to free, and the pool keeps the "
+                             "room the rank card's own overflow needs", r->index, (long long)before,
+                             humanb(freed).c_str());
+                if (floored && floor_bytes > before_bytes)
+                    RAD_WARN("gpu tail: rank %d's host pool (%lld MiB) is already under the file "
+                             "tier's %s of pinned staging, which this model needs because the tail's "
+                             "experts are read from the container: nothing was netted, and the pool "
+                             "cannot carry the tier's reads until it is raised past %s",
+                             r->index, (long long)before, humanb(floor_bytes).c_str(),
+                             humanb(floor_bytes + kMiB).c_str());
+            }
+        }
+        in.tail = r->tail_claim.empty() ? nullptr : &r->tail_claim;
+
+        /* Every pool is budgeted explicitly, with no profiling pass or utilisation fraction
+         * (spec §6). Pools refuses by name and amount rather than shrinking anything. Pause active
+         * GPU steps on this card around VMem allocation / dev_settle_maps so KFD never sends
+         * REMOVE_QUEUE mid-kernel on a co-resident model. */
+        {
+            TpCardPause pause({ r->device });
+            s = r->pools.configure(rc, props.vram_bytes);
+        }
+        RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
+        if (s < 0) {
+            report_pool_refusal(r->index, r->device, r->pools, rc);
+            return s;
+        }
+
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
             fputs(r->plan.report(r->program).c_str(), stderr);
         if (s < 0) return s;
-        /* The planner's slab must match the weights pool the mover fills. */
+        /* The planner's slab must match the weights pool the mover fills, and its host tier must
+         * fit the pinned pool the tail's reserve left: the second is the check that makes a
+         * divergence between the reserve and the allocation an error instead of a silent zero. */
         RAD_TRY(plan_check_weights_pool(r->plan, r->pools.weights().bytes()));
+        RAD_TRY(plan_check_host_pool(r->plan, r->pools.host_pinned().bytes()));
+        if (!r->tail_claim.empty() && r->plan.tail_experts != (int32_t)r->tail_claim.size())
+            RAD_WARN("gpu tail: rank %d reserved %zu experts and the plan took %d of them out of "
+                     "the host pool; the rest are pooled after all and the slab will not hold them",
+                     r->index, r->tail_claim.size(), (int)r->plan.tail_experts);
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
@@ -3354,6 +3550,23 @@ int Engine::start() {
         r->device = devs[i];
         ranks_.push_back(std::move(r));
     }
+    /* A TAIL IS A CARD OF ITS OWN, checked against the WHOLE fleet before any pool is sized for
+     * one. gt_open refuses a card it can see is somebody's, but it opens after the plans, so a tail
+     * naming a rank that has not opened yet would be accepted and then share that rank's card --
+     * the one case where the tail's free-VRAM reading and the rank's budget describe the same
+     * bytes. The list and the ranks are both in hand here, and nothing has been allocated. */
+    if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+        for (const auto& t : ranks_) {
+            const int d = gt_device_of(cfg_.gpu_tail, t->index);
+            if (d < 0) continue;
+            for (const auto& o : ranks_)
+                if (o->device == d) {
+                    RAD_ERR("gpu-tail: rank %d names card %d, and rank %d computes on it: a tail is "
+                            "a card of its own", t->index, d, o->index);
+                    return RAD_E_INVAL;
+                }
+        }
+    }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
      * Claim every engine's cards before it creates any work on them. The backend records the
      * claim before draining outstanding work, so teardown also releases it on a drain failure. */
@@ -3561,6 +3774,18 @@ int Engine::start() {
                                     return ((Ctx*)ud)->route_counts_device(layer, n);
                                 },
                                 &r->ctx));
+        /* A pass the mailbox serves hands the tail's experts to the tail card, and they have no
+         * address here to stage them at; a wider pass, or a CHECK run (the card computes every row
+         * there by definition), is all the rank card's, so they are read back then.
+         *
+         * THE PLAN'S COUNT, NOT THE ARM'S: this runs before gt_open, so `gt_on()` is still false
+         * here and gating on it silently staged every netted expert on every pass (measured: 456 GB
+         * of reads on one 29k prefill). The plan's own count is the right fact: a rank whose plan
+         * claimed experts and whose tail then does not open is a hard error below, so "claimed"
+         * means the mailbox will serve it. */
+        const char* gt_chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
+        const bool gt_check = gt_chk_env && atoi(gt_chk_env) > 0;
+        r->fstager.set_tail_skip(r->plan.tail_experts > 0 && !gt_check);
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
                      "be read from the container); each pass reads a layer's (up to %s) into one "
@@ -3633,20 +3858,96 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
-    /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
-     * --deterministic, since its sums run in another order than the card's and which experts it
-     * takes follows the residency. */
-    if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
-        if (cfg_.deterministic)
+    /* The tails. Both are off under --deterministic, since their sums run in another order than
+     * the card's and which experts they take follows the residency.
+     *
+     * The CPU arm (core/runtime/cputail.h) is its own switch, RADIANCE_CPU_TAIL=1, and is turned
+     * OFF on every rank that arms a tail (`gpu-tail:`'s entry for that rank). The two arms are
+     * EXCLUSIVE: they share one mailbox, one pinned plane and one per-layer fixed cost, and paying
+     * it twice measured worse than either alone (docs/GPU-TAIL.md, "the memory trade"). A rank the model
+     * gives no tail entry keeps the CPU arm: the entry is the rank's, and so is the arm.
+     *
+     * The GPU tail (core/runtime/gputail.h) lives INSIDE that mailbox -- ct_post decides between
+     * the two arms and ct_merge copies both arms' rows out of one pinned plane -- so it is opened
+     * after ct_open, which opens the machinery with `cpu_arm` false: `cap = 0`, no expert claimed
+     * by the CPU. Every setting of the tail is the model's own (Config::gpu_tail*). */
+    const bool gt_on = !cfg_.gpu_tail.empty();
+    const char* gt_chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
+    const bool gt_check = gt_chk_env && atoi(gt_chk_env) > 0;
+    const char* ct_env = getenv("RADIANCE_CPU_TAIL");
+    const bool ct_env_on = ct_env && atoi(ct_env) > 0;
+    if (gt_on && ct_env_on)
+        RAD_INFO("gpu-tail: %s is set beside RADIANCE_CPU_TAIL: the arms are exclusive on every "
+                 "rank that arms a tail, so there the CPU arm computes nothing and the tail card "
+                 "serves every expert the rank's card does not hold; a rank with no entry in that "
+                 "list keeps the CPU arm", cfg_.gpu_tail.c_str());
+    if ((ct_env_on || gt_on) && cfg_.deterministic) {
+        if (ct_env_on)
             RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
                      "not bit-identical to the card's");
-        else
-            for (auto& r : ranks_) {
-                RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-                if (n > 0) r->ctx.ct_open(lo, hi, n, rad::CtOpen{});
+        if (gt_on)
+            RAD_WARN("gpu-tail is ignored under --deterministic: the tail's rows are not "
+                     "bit-identical to the rank card's");
+    } else if (ct_env_on || gt_on) {
+        for (auto& r : ranks_) {
+            RAD_TRY(rad_dev_set(r->device));
+            uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+            const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+            /* This rank's entry, resolved once, and the SAME predicate the plan used to net the
+             * pool: a card of this rank's own is not a tail, and neither is a device number that
+             * resolves nowhere. Only a rank that really arms a tail loses the CPU arm, and a rank
+             * whose entry is unusable keeps it -- the alternative is a rank running with neither
+             * arm, which is neither asked for nor reported. */
+            const int gt_dev = gt_on ? gt_device_of(cfg_.gpu_tail, r->index) : -1;
+            const bool tail_here = gt_on && !cfg_.deterministic && gt_dev >= 0 && gt_dev != r->device;
+            if (n > 0) {
+                CtOpen co;
+                co.cpu_arm = ct_env_on && !tail_here;
+                co.check   = gt_check;
+                co.gpu_arm = tail_here;
+                r->ctx.ct_open(lo, hi, n, co);
             }
+            if (gt_on && gt_dev >= 0 && gt_dev == r->device)
+                RAD_WARN("gpu tail: rank %d names device %d, which is this rank's own compute "
+                         "card: no tail is armed there, and the CPU arm keeps the rank", r->index,
+                         gt_dev);
+            if (tail_here && n > 0) {
+                rad::GtOpen o;
+                o.plan = &r->plan;
+                /* The container, for the one reader that cannot use the pool's copy: a form the
+                 * tail's row cannot read is decoded from the encoding's own planes at load. */
+                o.file = file_.get();
+                o.radiance_home = cfg_.radiance_home.c_str();
+                o.device = gt_dev;
+                const char* gt_me = getenv("RADIANCE_GPU_TAIL_MAX_EXPERTS");
+                const long long gt_max_exp = (gt_me && *gt_me) ? std::atoll(gt_me) : 0;
+                o.budget_mib = cfg_.gpu_tail_memory_mib;
+                o.reserve_mib = cfg_.gpu_tail_headroom_mib;
+                o.max_experts = gt_max_exp > 0 ? (int64_t)std::min<long long>(gt_max_exp, 1000000) : 0;
+                o.check = gt_check;
+                /* The plan's set, and only that set: this is what the host pool was sized net of. */
+                o.claim = &r->tail_claim;
+                /* ... and the bytes it set aside for it, which the card must still give: gt_open
+                 * re-reads the capacity and refuses a slab the plan made (gputail.h, M3). */
+                o.slab_bytes = r->tail_slab_bytes;
+                o.pool_lo = lo;
+                o.pool_hi = hi;
+                o.n_pools = n;
+                r->ctx.gt_open(o);            /* never throws; the lines say what it refused */
+                /* A tail the plan reserved experts for and that then does not open has broken the
+                 * plan's promise: the pool is already smaller by those experts' bytes, and every
+                 * one of them would be read from the container at drive speed for the life of the
+                 * process. That is an error, not a warning -- the tail is a device of this fleet,
+                 * and a device that is declared and absent is not a degradation to absorb. */
+                if (!r->tail_claim.empty() && !r->ctx.gt_on()) {
+                    RAD_ERR("gpu tail: rank %d's plan took %lld experts out of the host pool for the "
+                            "tail on card %d and the tail did not open (see the line above); lower "
+                            "gpu-tail-memory-mib, or clear gpu-tail to run without it",
+                            r->index, (long long)r->tail_claim.size(), gt_dev);
+                    return RAD_E_STATE;
+                }
+            }
+        }
     }
     (void)rad_dev_set(ranks_[0]->device);
 

@@ -44,6 +44,11 @@ struct ChunkGeometry {
     /* The smallest --max-num-batched-tokens this geometry can be served with. */
     int64_t min_max_tok = 1;
 
+    /* Experts a routed layer routes a row to (the program's, 0 for a dense model). The expert
+     * tail's mailbox carries `rows * top_k` slots and refuses a pass that overflows it, so a
+     * prefill chunk that wants to be posted has to be sized by both. Nothing else reads it. */
+    int64_t top_k = 0;
+
     /* Smallest upper bound a kernel places on the chunk length, or 0. Used only to report a
      * contradiction with `quantum`, never to clamp. */
     int64_t max_chunk = 0;
