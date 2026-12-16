@@ -470,6 +470,34 @@ bool parse_ngram_placement(const char* f, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
+/* --gpu-tail DEV: one HIP index, or a comma list indexed by rank. Validated here rather than at
+ * bringup, so a fleet file refuses "1," or "-1" at load instead of arming nothing later. The list
+ * is kept as given: bringup picks each rank's entry (gt_device_of, engine_bringup.cpp). */
+bool parse_gpu_tail(const char* f, const char* v, Config* c, ParseCtx*) {
+    std::vector<int> devs;
+    if (!parse_int_list(f, v, 0, 63, &devs) || devs.empty()) return false;
+    /* THE LIST IS ONE ENTRY A RANK, and gt_device_of holds sixteen (core/runtime/gputail.h): a
+     * longer one would give every rank past the sixteenth no tail -- silently, and after that rank's
+     * host pool had already been sized net of experts nothing then takes. */
+    if (devs.size() > 16) {
+        RAD_ERR("%s %s: at most 16 rank entries (one a rank); a longer list leaves the ranks past "
+                "the sixteenth with no tail", f, v);
+        return false;
+    }
+    /* TWO RANKS MAY NOT NAME THE SAME CARD: a tail is a card of its own, and the second rank would
+     * find it taken at bring-up -- after its plan netted the host pool for experts that tail then
+     * refuses to hold, which is a failed start rather than a warning. Refused here, at load. */
+    for (size_t i = 0; i < devs.size(); ++i)
+        for (size_t j = i + 1; j < devs.size(); ++j)
+            if (devs[i] == devs[j]) {
+                RAD_ERR("%s %s: ranks %zu and %zu name card %d, and a tail is a card of its own",
+                        f, v, i, j, devs[i]);
+                return false;
+            }
+    c->gpu_tail = v;
+    return true;
+}
+
 bool parse_lora_targets(const char*, const char* v, Config* c, ParseCtx*) {
     std::set<std::string> leaves;
     std::string cur;
@@ -1760,6 +1788,27 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    set stays resident while the rest streams. 0 is off",
                 &Config::expert_pin_top, "a fraction",
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
+        opt_custom("--gpu-tail", "DEV",
+                "a second card that holds and computes the routed experts the\n"
+                "                                    rank's card could not keep, instead of streaming them from host\n"
+                "                                    memory at every pass (docs/GPU-TAIL.md). HIP index, as `cards:`\n"
+                "                                    numbers them; a comma list is indexed by rank, one index applies\n"
+                "                                    to every rank. Exclusive with the CPU arm on every\n"
+                "                                    rank that arms one. Ignored under --deterministic.\n"
+                "                                    Off (default): no tail",
+                parse_gpu_tail, [](const Config& c) { return or_none(c.gpu_tail, "off"); }),
+        opt_int_z("--gpu-tail-memory-mib", "N",
+                "VRAM cap for the tail's slab; 0 takes what the card has\n"
+                "                                    after --gpu-tail-headroom-mib and what an earlier tail of this\n"
+                "                                    process committed",
+                &Config::gpu_tail_memory_mib, 0, INT64_MAX / ((int64_t)1 << 20), "0 (what fits)"),
+        /* Capped well below the arithmetic's own limit: gt_capacity adds the mailbox's fixed
+         * buffers to this number (core/runtime/gputail.cpp), so a value near INT64_MAX / MiB would
+         * wrap the sum. 1 TiB of headroom is past every card this engine can address. */
+        opt_int("--gpu-tail-headroom-mib", "N",
+                "VRAM the tail leaves on its card for everything else (a\n"
+                "                                    desktop may live there); default 1024",
+                &Config::gpu_tail_headroom_mib, 0, (int64_t)1 << 20),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"

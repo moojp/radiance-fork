@@ -1709,7 +1709,9 @@ struct Config {
     std::string expert_stats;
     /* --expert-profile FILE: a radiance-expert-stats JSON (place/xstats.h) whose `decode` counts
      * rank the expert plane, instead of the container's activation profile. Empty serves the
-     * container's profile. */
+     * container's profile. It ranks the GPU tail's set too, because that set is the plan's: the
+     * experts the tail holds are taken out of the host pool before it is allocated, and the tail
+     * itself ranks nothing. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
      * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
@@ -1726,6 +1728,26 @@ struct Config {
      * strategy. */
     std::string draft_expert_placement = "auto";
     bool    draft_expert_placement_given = false;
+    /* ---- the GPU tail (core/runtime/gputail.h, docs/GPU-TAIL.md) -------------------------------
+     *
+     * A second card that HOLDS and COMPUTES the routed experts the rank's card could not keep, in
+     * place of streaming them from host memory at every pass. Its own VRAM is the resource a second
+     * card has, so the tail is a rung of the ladder, never a copy engine: an expert's bytes stay in
+     * the tail's slab for as long as it owns that expert.
+     *
+     * --gpu-tail DEV: the card, by HIP index (the numbering the fleet's `cards:` names). Empty is
+     * off. A comma list is indexed by rank; a single index applies to every rank. A tail refuses
+     * its own rank's card, and two ranks may not name the same card. The option is EXCLUSIVE with
+     * the CPU arm ON EVERY RANK THAT ARMS ONE: there the arm claims no expert (bringup says so out
+     * loud), because a mailbox has one fixed cost a layer and paying it twice measured worse than
+     * either alone (docs/GPU-TAIL.md); a rank the list gives no card keeps the CPU arm. */
+    std::string gpu_tail;
+    /* --gpu-tail-memory-mib N: VRAM cap for the tail's slab, in MiB. 0 takes what the card has
+     * after --gpu-tail-headroom-mib and what an earlier tail in this process already committed. */
+    int64_t gpu_tail_memory_mib = 0;
+    /* --gpu-tail-headroom-mib N: VRAM the tail leaves on its card for everything else (the card
+     * may also drive a desktop). 1024 MiB by default. */
+    int64_t gpu_tail_headroom_mib = 1024;
     /* --live: the live view (spec §16). Off by default like everything else in that section. */
     bool    live_view = false;
 
