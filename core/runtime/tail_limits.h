@@ -66,9 +66,8 @@ constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
  * away for the tail's experts (docs/GPU-TAIL.md, "the memory trade") an expert the post cannot claim
  * has no fallback address at all -- so a pass that routes more experts than there are jobs could
  * no longer be declined safely. Flash-Next at 16 rows routes 160. */
-constexpr int kCtMaxJobs  = 2560;    /* jobs a mailbox may carry: one an expert a pass, over
-                                      * kCtMaxSlots slots. Grew with the tile (it was 128), because
-                                      * a tail expert's job is the merge's only fallback address */
+constexpr int kCtMaxJobs  = 2560;    /* jobs a mailbox may carry: one per routed expert per pass
+                                      * (bounded by kCtMaxNe = 512, independent of kCtMaxSlots) */
 /* The CPU ARM's own admission default (RADIANCE_CPU_TAIL_MAX unset): 128, the number it had before
  * the mailbox's job list widened for the tail. The arm is not asked to take more than it did -- its
  * tile is still 16 rows, so a pass offers it at most 16 * top_k candidates -- and a default that
@@ -116,6 +115,7 @@ constexpr int kCtFbFf   = 640;
  * merge's own shared scalars, `4 + 3 * (threads / 32) * 8` bytes, so the tile's budget is not
  * independent of it. */
 constexpr int kTailLdsBudget = 64 * 1024;   /* a block's LDS on every RDNA CU (gfx10xx-12xx) */
+constexpr int kCtMergeBlocks = 16;          /* ct_merge_k launch grid (and per-block fb slices) */
 
 constexpr int tail_fb_tile_lds(int merge_threads) {
     return kCtCpuRows * kCtFbEmbd                                   /* s_a, aliased by s_v */

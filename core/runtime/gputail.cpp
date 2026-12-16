@@ -964,9 +964,18 @@ int gt_layer_source(const Program& P, Registry* reg, const Plan& plan,
     return 2;
 }
 
+/* Compact expert count for `nl` live experts: exact for 1..32 (keeps small decode grids tight),
+ * rounded up to a multiple of 32 above 32 (capped at n_reg) so wide prefill passes share a small
+ * set of pre-warmed kernel rows instead of resolving ~200 distinct counts mid-run. */
+static int64_t gt_compact_ne(int64_t nl, int64_t n_reg) {
+    int64_t ne = nl > 0 ? nl : 1;
+    if (ne > 32) ne = std::min(n_reg, ((ne + 31) / 32) * 32);
+    return ne;
+}
+
 /* Resolve (or fetch from L.ck) the compact moe_gemm_q pair for `ne_eff` live experts. Pre-warmed
- * at gt_open for small live counts (1..32) so steady-state decode never triggers Registry::resolve
- * or rad_dev_alloc(scratch) on the dispatch hot path. */
+ * at gt_open for every count gt_compact_ne() can return so dispatch never triggers Registry::resolve
+ * or rad_dev_alloc(scratch) on the hot path. */
 static int32_t gt_compact_kern(GtState& x, GtLayer& L, int layer, int64_t ne_eff, bool quiet) {
     for (size_t i = 0; i < L.ck.size(); ++i)
         if (L.ck[i].ne == (int32_t)ne_eff) return (int32_t)i;
@@ -979,28 +988,23 @@ static int32_t gt_compact_kern(GtState& x, GtLayer& L, int layer, int64_t ne_eff
     int32_t rgu = -1, rdn = -1;
     const bool ok =
         gt_kern(x, "moe_gemm_q", gg, L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.gu_op),
-                &fgu, &rgu, quiet) >= 0;
+                &fgu, &rgu, /*quiet=*/true) >= 0;
     const Geometry gd = gt_make_dn_geom(L.n_embd, L.DK0, L.DK1, ne_eff, L.top_k, L.qgroup,
                                         L.dtype_dn);
     const bool ok2 = ok &&
         gt_kern(x, "moe_gemm_q", gd, L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.dn_op),
-                &fdn, &rdn, quiet) >= 0;
+                &fdn, &rdn, /*quiet=*/true) >= 0;
     GtLayer::Ck c;
     c.ne = (int32_t)ne_eff;
     c.kgu = ok2 ? rgu : -1;
     c.kdn = ok2 ? rdn : -1;
     L.ck.push_back(c);
     const int32_t hit = (int32_t)L.ck.size() - 1;
-    if (!quiet) {
-        if (ok2)
-            RAD_INFO("rank %d: gpu tail: layer %d resolved a compact row set at n_expert %lld "
-                     "(its own row, one per distinct count, never in the steady state again)",
-                     x.rank, layer, (long long)ne_eff);
-        else
-            RAD_WARN("rank %d: gpu tail: layer %d has no row at a compact expert count of %lld, "
-                     "so this layer serves the FULL %lld-expert space from here on (correct, and "
-                     "the slower launch); the miss is remembered and not retried",
-                     x.rank, layer, (long long)ne_eff, (long long)L.n_reg);
+    if (!quiet && !ok2) {
+        RAD_WARN("rank %d: gpu tail: layer %d has no row at a compact expert count of %lld, "
+                 "so this layer serves the FULL %lld-expert space from here on (correct, and "
+                 "the slower launch); the miss is remembered and not retried",
+                 x.rank, layer, (long long)ne_eff, (long long)L.n_reg);
     }
     return hit;
 }
@@ -1080,8 +1084,8 @@ GtOut gt_dispatch(GtState& x) {
     if (ng < 0 || ng > (int64_t)kCtMaxSlots)
         return gt_fail(RAD_E_SHAPE, "the mailbox's row count is outside [0, kCtMaxSlots]");
     int32_t off_l[kCtMaxNe + 1];
-    int32_t row_l[kCtMaxSlots];
-    int32_t slot_l[kCtMaxSlots];
+    int32_t* const row_l = x.row_l.data();
+    int32_t* const slot_l = x.slot_l.data();
     std::memcpy(off_l, b.off, sizeof(int32_t) * (size_t)(n_reg + 1));
     std::memcpy(row_l, b.row, sizeof(int32_t) * (size_t)ng);
     std::memcpy(slot_l, b.slot, sizeof(int32_t) * (size_t)ng);
@@ -1211,7 +1215,7 @@ GtOut gt_dispatch(GtState& x) {
      * experts in a table of thirty-two take 219. The selections the rounding saved are host
      * microseconds on a cache miss (L.ck below remembers every count it has resolved); the reads it
      * costs are the pass. */
-    int64_t ne_eff = nl > 0 ? nl : 1;
+    int64_t ne_eff = gt_compact_ne(nl, L.n_reg);
     if (ne_eff <= 0 || ne_eff > (int64_t)kCtMaxNe)
         return gt_fail(RAD_E_SHAPE, "the compact expert space is too wide");
     /* ---- the compact row set for this count, or the FULL SPACE when it cannot be had -----------
@@ -1613,14 +1617,20 @@ int gt_kern(GtState& x, std::string_view op, const Geometry& g, std::string_view
      * refused with RAD_E_SCRATCH over the run map's 28 bytes (measured, layer 0). The hook takes
      * geometry alone, so it can be asked here exactly as rad_builder asks it at declare; and the
      * geometry's M is the segment cap, so the size it gives is an upper bound on any pass's. */
-    if (k->scratch_bytes == 0 && k->r.row && k->r.row->info && k->r.row->info->scratch) {
+    if (k->r.row && k->r.row->info && k->r.row->info->scratch) {
+        /* Size scratch for the full mailbox tile (kCtMaxRows), not kCtMaxKernM (16): at M=16
+         * libr4d's moe_gemm_q stays in the decode band and reports 0 scratch, which would later
+         * starve the prefill blockmap on wide passes. */
+        Geometry sg = k->r.geom;
+        long long m = 0;
+        if (!sg.get_i("M", &m) || m < kCtMaxRows) sg.set_i("M", kCtMaxRows);
         RadArgs a{};
-        a.p = k->r.geom.params();
-        a.n_p = k->r.geom.n_params();
+        a.p = sg.params();
+        a.n_p = sg.n_params();
         a.rank = x.rank;
         a.world_size = x.world;
         const int64_t s = k->r.row->info->scratch(&a);
-        if (s > 0) k->scratch_bytes = s;
+        if (s > k->scratch_bytes) k->scratch_bytes = s;
     }
     if (k->scratch_bytes > 0) {
         k->scratch = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(k->scratch_bytes, 256),
@@ -1769,10 +1779,10 @@ GtState::~GtState() {
  * below pads it generously and the exact sum is charged in gt_open, which refuses to open (and says
  * which claim and why) if the card cannot back a claim the plan already took the RAM for: the plan's
  * promise and the slab cannot drift. */
-/* The mailbox's fixed buffers, reserved before the first claim: measured at 6-8 MiB for these
- * geometries; 64 MiB is the ceiling with room for a wider model, and a claim it costs is one the
- * slab would not have held anyway. */
-constexpr int64_t kGtFixedBytes = 64 * kMiB;
+/* The tail card's fixed VRAM overhead, reserved before the first claim: pass buffers at the
+ * 2048-row tile (~137 MiB on Qwen4, ~215 MiB at kCtFbEmbd=2560/kCtFbFf=640/top_k=10) plus the
+ * tail stream's hardware queue (~41 MiB) and kernel scratch. */
+constexpr int64_t kGtFixedBytes = 320 * kMiB;
 
 GtCapacity gt_capacity(const GtReserveCfg& cfg) {
     GtCapacity c;
@@ -2328,10 +2338,13 @@ void Ctx::gt_open(const GtOpen& o) {
                          props.arch, (long long)L.wmax, (long long)L.qgroup, lp.q.act.c_str());
                 return;
             }
-            /* Pre-warm compact expert counts (1..32) at load so steady-state decode never triggers
-             * Registry::resolve or rad_dev_alloc(scratch) stalls on the dispatch hot path. */
-            const int64_t prewarm_max = std::min<int64_t>(L.n_reg - 1, 32);
-            for (int64_t ne = 1; ne <= prewarm_max; ++ne)
+            /* Pre-warm every compact expert count gt_compact_ne() can return (1..32 exact for
+             * decode, then multiples of 32 up to L.n_reg for wide prefill) so dispatch never
+             * triggers Registry::resolve or rad_dev_alloc(scratch) on the hot path. */
+            const int64_t prewarm_exact = std::min<int64_t>(L.n_reg - 1, 32);
+            for (int64_t ne = 1; ne <= prewarm_exact; ++ne)
+                gt_compact_kern(*x, L, l, ne, /*quiet=*/true);
+            for (int64_t ne = 64; ne < L.n_reg; ne += 32)
                 gt_compact_kern(*x, L, l, ne, /*quiet=*/true);
         }
     }
@@ -2347,7 +2360,9 @@ void Ctx::gt_open(const GtOpen& o) {
         wmax_all = std::max(wmax_all, lp.g.wmax);
         topk_max = std::max(topk_max, lp.g.top_k);
     }
-    x->tmax = (int64_t)kCtMaxSlots + topk_max;
+    x->row_l.resize(kCtMaxSlots);
+    x->slot_l.resize(kCtMaxSlots);
+    x->tmax = std::min<int64_t>(kCtMaxSlots, (int64_t)kCtMaxRows * topk_max) + topk_max;
     const int64_t nas_all = nmax / 128;
     const int64_t nqs_all = wmax_all / 128;
     const bool verify_room = x->verify > 0 && !x->check;

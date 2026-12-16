@@ -116,7 +116,7 @@ struct CtState {
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
     int32_t  item0[3][kCtMaxJobs + 1];    /* first item of each job, per phase */
-    int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
+    int32_t  ti_tok[kCtCpuSlots], ti_row[kCtCpuSlots], ti_job[kCtCpuSlots];
     int      n_tail = 0;
 
     /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)

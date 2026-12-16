@@ -140,6 +140,7 @@ struct CtCtl {
     int32_t  list[kCtMaxSlots];
     int32_t  n_glist;                       /* the GPU arm's rows in `edn`, as `n_list` is the CPU's */
     int32_t  glist[kCtMaxSlots];
+    int32_t  sorted_tmp[kCtMaxSlots];       /* ct_post_k spill buffer when T exceeds LDS tile */
     CtStats  st;
     uint32_t dead;                  /* sticky, read by ct_post */
     int32_t  layer;                 /* the layer ct_post last ran for */

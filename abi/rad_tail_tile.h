@@ -35,8 +35,10 @@
 #define RAD_CPU_TAIL_MAX_ROWS   16
 #define RAD_CPU_TAIL_MAX_SLOTS  256
 
-/* The mailbox's tile: a pass the tail card computes, whatever the CPU arm can serve. */
-#define RAD_TAIL_TILE_ROWS      256
-#define RAD_TAIL_TILE_SLOTS     2560
+/* The mailbox's tile: a pass the tail card computes, whatever the CPU arm can serve. Sized to
+ * match the default 2048-token prefill chunk (up to top_k=10 -> 20,480 slots) so GPU tailing does
+ * not chop prefill into narrow passes or disable the >1024-token prefill stager. */
+#define RAD_TAIL_TILE_ROWS      2048
+#define RAD_TAIL_TILE_SLOTS     20480
 
 #endif /* RAD_TAIL_TILE_H */

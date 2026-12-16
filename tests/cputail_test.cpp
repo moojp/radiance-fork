@@ -126,17 +126,17 @@ struct Pool {
         x.nthr = nthr;
         x.box = box.get();
         x.done = done;
-        plane.assign((size_t)kCtMaxSlots * kCtMaxEmbd, 0xFFFF);
+        plane.assign((size_t)kCtCpuSlots * kCtMaxEmbd, 0xFFFF);
         x.plane = plane.data();
         x.hst = &st;
         x.layers.resize(kCtMaxLayers);
-        x.a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-        x.a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
-        x.a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
-        x.gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-        x.q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-        x.q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
-        x.q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
+        x.a_q.assign((size_t)kCtCpuRows * kCtMaxEmbd, 0);
+        x.a_bias.assign((size_t)kCtCpuRows * (kCtMaxEmbd / 8), 0);
+        x.a_sc.assign((size_t)kCtCpuRows * (kCtMaxEmbd / 128), 0.f);
+        x.gbuf.assign((size_t)kCtCpuSlots * 2 * kCtMaxFf, 0.f);
+        x.q_q.assign((size_t)kCtCpuSlots * kCtMaxFf, 0);
+        x.q_bias.assign((size_t)kCtCpuSlots * (kCtMaxFf / 8), 0);
+        x.q_sc.assign((size_t)kCtCpuSlots * (kCtMaxFf / 128), 0.f);
         x.last_log_ns = rad_mono_ns();
         x.eng_idle.store(0);   /* as after Ctx::ct_kick: thread 0 polls */
     }

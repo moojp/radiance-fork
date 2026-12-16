@@ -47,7 +47,11 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
     const uint32_t* gdone, rad::CtStats* host_st) {
-    __shared__ int s_sorted[rad::kCtMaxSlots];
+    /* Keep the 10 KiB LDS copy for small/decode passes; spill wider prefill passes to ctl->sorted_tmp
+     * in VRAM so the kernel never exceeds RDNA's 64 KiB LDS budget. */
+    constexpr int kPostLdsSlots = 2560;
+    __shared__ int s_sorted[kPostLdsSlots];
+    int32_t* const s_tmp = (T <= kPostLdsSlots) ? s_sorted : ctl->sorted_tmp;
     __shared__ int s_w[33];
     __shared__ int s_ok, s_skip;
     const int tid = threadIdx.x;
@@ -88,13 +92,13 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         int n_mine = 0;
         ct_scan(mine, s_w, &n_mine);
         if (n_mine == 0) return;    /* nothing the tail holds had a row: the card's pass is whole */
-        for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
+        for (int i = tid; i < T; i += blockDim.x) s_tmp[i] = sorted[i];
         int vt = 0;
         const int pre = ct_scan(mine ? 0 : cnt, s_w, &vt);
         if (tid < ne) eoff[tid] = pre;
         if (tid == 0) eoff[ne] = vt;
         if (cnt > 0 && !mine)
-            for (int i = 0; i < cnt; ++i) sorted[pre + i] = s_sorted[c0 + i];
+            for (int i = 0; i < cnt; ++i) sorted[pre + i] = s_tmp[c0 + i];
         if (tid == 0) {
             __hip_atomic_store(&host_st->err_layer, layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&host_st->declined, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -103,7 +107,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         }
         return;
     }
-    for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
+    for (int i = tid; i < T; i += blockDim.x) s_tmp[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
     int c0 = 0, cnt = 0, host = 0, gts = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
@@ -165,15 +169,15 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         if (tid < ne) eoff[tid] = vpre;
         if (tid == 0) eoff[ne] = vt;
         if (cnt > 0 && !offloaded)
-            for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
+            for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_tmp[c0 + i];
     }
     const int row0 = check ? c0 : vt + cpre;
     const int grow0 = check ? c0 : vt + ct_tot + gpre;
     if (cpu) {
         box->jobs[jc] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0, 0, { 0 } };
         for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[row0 + i] = s_sorted[c0 + i];
-            box->slot[row0 + i] = s_sorted[c0 + i];
+            if (!check) sorted[row0 + i] = s_tmp[c0 + i];
+            box->slot[row0 + i] = s_tmp[c0 + i];
             ctl->list[cpre + i] = row0 + i;
         }
     }
@@ -184,9 +188,9 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0,
                                host ? rad::kCtJobTail : rad::kCtJobTailOnly, { 0 } };
         for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[grow0 + i] = s_sorted[c0 + i];
+            if (!check) sorted[grow0 + i] = s_tmp[c0 + i];
             ctl->glist[gpre + i] = grow0 + i;
-            gbox->slot[gpre + i] = s_sorted[c0 + i];
+            gbox->slot[gpre + i] = s_tmp[c0 + i];
             gbox->row[gpre + i] = grow0 + i;
         }
     }
@@ -263,7 +267,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
 }
 
 constexpr int kMergeThreads = 256;
-constexpr int kMergeBlocks = 16;
+constexpr int kMergeBlocks = rad::kCtMergeBlocks;
 
 __device__ __forceinline__ float ct_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 __device__ __forceinline__ uint16_t ct_f2bf(float f) {
@@ -326,13 +330,13 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
         }
         const int col = (o / fc) * wmax + (o % fc);
         for (int r = 0; r < nr; ++r)
-            fb[(size_t)(jb.row0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
+            fb[(size_t)(blockIdx.x * rad::kCtCpuRows + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
     }
     __syncthreads();
     /* silu x up, rotation and quantiser, one thread a (row, 128-block). */
     for (int p = tid; p < nr * nbk; p += nt) {
         const int r = p / nbk, b0 = (p % nbk) * 128;
-        const float* g = fb + (size_t)(jb.row0 + r) * (2 * rad::kCtFbFf);
+        const float* g = fb + (size_t)(blockIdx.x * rad::kCtCpuRows + r) * (2 * rad::kCtFbFf);
         float* v = s_v + r * rad::kCtFbFf + b0;
         for (int i = 0; i < 128; ++i) {
             const float gt = g[b0 + i], up = g[wmax + b0 + i];

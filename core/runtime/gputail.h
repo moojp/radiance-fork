@@ -520,6 +520,8 @@ struct GtState {
      * e]` counts the rows an expert ever had, which is the ranking the mirror would use next time
      * (0 for a mirrored expert the post never sent a row: a demoted one, or a wrong pick). */
     std::vector<uint32_t> layer_pass, expert_hits;
+    /* Worker-local copies of GtBox::row and GtBox::slot (bulk-copied per pass off PCIe). */
+    std::vector<int32_t>  row_l, slot_l;
 
     /* The declared program (the weight forms the refusal filter reads) and where the per-pass
      * pointer tables live inside the pinned staging. */

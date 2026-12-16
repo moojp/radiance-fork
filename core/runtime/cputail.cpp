@@ -492,9 +492,10 @@ void ct_worker(CtState& x, int id) {
                 x.item0[2][jj] = ic;
                 ia += (int)((2 * x.wq[jb.cls & 1] + kGuChunk - 1) / kGuChunk);
                 ic += (x.n_embd + kDnChunk - 1) / kDnChunk;
-                for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
+                const int slot_cap = x.gpu_arm ? kCtMaxSlots : kCtCpuSlots;
+                for (int i = 0; i < jb.n && ti < kCtCpuSlots; ++i) {
                     const int row = jb.row0 + i;
-                    if (row < 0 || row >= kCtMaxSlots) continue;
+                    if (row < 0 || row >= slot_cap) continue;
                     x.ti_row[ti] = row;
                     x.ti_job[ti] = jj;
                     x.ti_tok[ti] = std::clamp(b->slot[row] / std::max(1, x.top_k), 0,
@@ -563,9 +564,9 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
+            const int8_t* aq[kCtCpuSlots];
+            const int32_t* abias[kCtCpuSlots];
+            const float* asc[kCtCpuSlots];
             for (int r = 0; r < nr; ++r) {
                 const int t = x.ti_tok[x.job_ti[j] + r];
                 aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
@@ -575,7 +576,7 @@ void ct_worker(CtState& x, int id) {
             const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
             const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
             const int nb = n_embd / 128;
-            float out[kCtMaxSlots];
+            float out[kCtCpuSlots];
             for (int64_t n = n0; n < n1; ++n) {
                 dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
                 const int64_t col = (n / fc) * wmax + (n % fc);
@@ -627,9 +628,9 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
+            const int8_t* aq[kCtCpuSlots];
+            const int32_t* abias[kCtCpuSlots];
+            const float* asc[kCtCpuSlots];
             for (int r = 0; r < nr; ++r) {
                 const int ti = x.job_ti[j] + r;
                 aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
@@ -638,7 +639,7 @@ void ct_worker(CtState& x, int id) {
             }
             const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
             const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
-            float out[kCtMaxSlots];
+            float out[kCtCpuSlots];
             for (int64_t n = n0; n < n1; ++n) {
                 dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
                 for (int r = 0; r < nr; ++r)
@@ -727,7 +728,6 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
      * pass that can reach the mailbox is the CPU arm's 16 rows, so its plane, its fallback buffer
      * and its host scratch keep the sizes they had before the mailbox grew: a CPU-tail run does not
      * pay 20 MiB of pinned plane and 12 MiB of fallback for a pass it refuses. */
-    const int mrow  = o.gpu_arm ? kCtMaxRows  : kCtCpuRows;
     const int mslot = o.gpu_arm ? kCtMaxSlots : kCtCpuSlots;
     x->limit = ct_watchdog_ticks(watchdog_ms, rad_ct_wall_clock_khz(device_), &x->wall_khz);
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
@@ -736,7 +736,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     x->maps  = (void**)rad_dev_alloc((int64_t)kCtMaxLayers * kCtMaxNe * 4 * 8, RAD_MEM_HOST_PINNED);
     x->hst   = (CtStats*)rad_dev_alloc((int64_t)sizeof(CtStats), RAD_MEM_HOST_PINNED);
     x->ctl   = (CtCtl*)rad_dev_alloc((int64_t)sizeof(CtCtl), RAD_MEM_DEVICE);
-    x->fb    = (float*)rad_dev_alloc((int64_t)mslot * 2 * kCtFbFf * 4, RAD_MEM_DEVICE);
+    /* ct_fallback_job indexes `fb` per merge block (kCtMergeBlocks x kCtCpuRows = 1.25 MiB fixed),
+     * independent of the mailbox's tile width. */
+    x->fb    = (float*)rad_dev_alloc((int64_t)kCtMergeBlocks * kCtCpuRows * 2 * kCtFbFf * 4,
+                                     RAD_MEM_DEVICE);
     const bool ok = x->box && x->done && x->plane && x->maps && x->hst && x->ctl && x->fb &&
                     rad_dev_device_ptr(x->box) == (void*)x->box &&
                     rad_dev_device_ptr((void*)(uintptr_t)x->pools.lo[0]) ==
@@ -755,13 +758,15 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_q.assign((size_t)mrow * kCtMaxEmbd, 0);
-    x->a_bias.assign((size_t)mrow * (kCtMaxEmbd / 8), 0);
-    x->a_sc.assign((size_t)mrow * (kCtMaxEmbd / 128), 0.f);
-    x->gbuf.assign((size_t)mslot * 2 * kCtMaxFf, 0.f);
-    x->q_q.assign((size_t)mslot * kCtMaxFf, 0);
-    x->q_bias.assign((size_t)mslot * (kCtMaxFf / 8), 0);
-    x->q_sc.assign((size_t)mslot * (kCtMaxFf / 128), 0.f);
+    if (x->cpu_arm) {
+        x->a_q.assign((size_t)kCtCpuRows * kCtMaxEmbd, 0);
+        x->a_bias.assign((size_t)kCtCpuRows * (kCtMaxEmbd / 8), 0);
+        x->a_sc.assign((size_t)kCtCpuRows * (kCtMaxEmbd / 128), 0.f);
+        x->gbuf.assign((size_t)kCtCpuSlots * 2 * kCtMaxFf, 0.f);
+        x->q_q.assign((size_t)kCtCpuSlots * kCtMaxFf, 0);
+        x->q_bias.assign((size_t)kCtCpuSlots * (kCtMaxFf / 8), 0);
+        x->q_sc.assign((size_t)kCtCpuSlots * (kCtMaxFf / 128), 0.f);
+    }
     x->last_log_ns = rad_mono_ns();
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
