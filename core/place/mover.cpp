@@ -310,23 +310,24 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             ar->klass[0] = (int)c0;
             ar->klass[1] = (int)c1;
 
-            /* One shared shadow runway (held once for both classes instead of twice). */
+            /* One shared shadow runway (held once for both classes instead of twice): full
+             * RAD_PLACE_SHADOW_SLOTS widest slots so recalls never leave the arena starved. */
             const int64_t sh_slots =
                 plan.dynamic
-                    ? std::min<int64_t>((RAD_PLACE_SHADOW_SLOTS * 3) / 4,
+                    ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS,
                                         std::max<int64_t>(1, total_res / 4))
                     : 0;
             int64_t mid_sh = sh_slots * ar->widest;
             if (own - need < mid_sh) mid_sh = own - need;
             ar->mid_shadow = mid_sh;
-            /* Cap shared turnover reserve to 1.5x shadow (48 widest = ~290 MiB on u21) so a
-             * transient burst never dumps ~1 GiB of hot lent experts while still absorbing
-             * multi-step swap quarantine smoothly. */
-            const int64_t max_turn_slots = (RAD_PLACE_SHADOW_SLOTS * 3) / 2;
+            /* Match one class's turnover ceiling (RAD_PLACE_TURNOVER_SLOTS widest = half of
+             * two unpooled classes' 2x turnover). Under turnover_adaptive, steady-state turn_now
+             * still tracks 3 * demand_mean_ down to floor, while turn_boost_ can absorb full
+             * 64-move/step bursts across KV recalls without starving. */
             const int64_t turn_cap_slots =
                 cfg.copyless_residents
                     ? sh_slots
-                    : std::min<int64_t>(std::max(cfg.turnover_slots, 0), max_turn_slots);
+                    : std::min<int64_t>(std::max(cfg.turnover_slots, 0), RAD_PLACE_TURNOVER_SLOTS);
             ar->turn_max = plan.dynamic ? turn_cap_slots * ar->widest : 0;
             const int64_t floor_slots = std::min<int64_t>(
                 turn_cap_slots, std::max<int64_t>(cfg.turnover_floor / 2, 8));
@@ -2510,23 +2511,32 @@ int64_t Mover::slab_take(ClassPools& cp, bool allow_shadow, bool allow_flex,
         return !cp.is_flex(x) && (!where || where(x));
     });
     if (s >= 0) return s;
-    /* 2. Advance this class's frontier into the shared middle buffer. */
-    if (frontier_advance(cp, allow_shadow)) {
+    /* 2. Advance this class's frontier into surplus middle buffer ABOVE mid_shadow. */
+    if (frontier_advance(cp, /*allow_shadow=*/false)) {
         s = cp.slab.take_where([&](int64_t x) {
             return !cp.is_flex(x) && (!where || where(x));
         });
         if (s >= 0) return s;
     }
-    if (!allow_flex) return -1;
-    /* 3. Take a free slot in an already-claimed covered lent strip. */
-    s = cp.slab.take_where([&](int64_t x) {
-        return cp.is_flex(x) && (!where || where(x));
-    });
-    if (s >= 0) return s;
-    /* 4. Claim a covered free lent strip from the shared lent pool. */
-    if (strip_claim(cp)) {
+    /* 3. Spill into covered lent strips BEFORE dipping into the core mid_shadow runway, so
+     *    swaps while KV/arena memory is lent never erode mid_shadow before a later recall. */
+    if (allow_flex) {
         s = cp.slab.take_where([&](int64_t x) {
             return cp.is_flex(x) && (!where || where(x));
+        });
+        if (s >= 0) return s;
+        if (strip_claim(cp)) {
+            s = cp.slab.take_where([&](int64_t x) {
+                return cp.is_flex(x) && (!where || where(x));
+            });
+            if (s >= 0) return s;
+        }
+    }
+    /* 4. Last resort: dip into the core mid_shadow runway when no lent slot is available
+     *    (or when allow_flex == false, e.g. reclaim/migrate relocating a donor). */
+    if (allow_shadow && frontier_advance(cp, /*allow_shadow=*/true)) {
+        s = cp.slab.take_where([&](int64_t x) {
+            return !cp.is_flex(x) && (!where || where(x));
         });
         if (s >= 0) return s;
     }
@@ -2739,9 +2749,10 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
      * and trapped holes behind a frontier actually need to return to the middle. */
     for (int ki : { k0, k1 }) {
         ClassPools& cp = pools_[(size_t)ki];
-        if ((cp.slab.seg_free(0) >= 4 && ar.gap() < ar.mid_shadow) ||
-            (cp.slab.seg_free(0) >= 2 && ar.gap() < 2 * ar.widest)) {
-            if (compact_frontier(cp, 2, heat) > 0) *touched = true;
+        if ((cp.slab.seg_free(0) >= 2 && ar.gap() < ar.mid_shadow) ||
+            (cp.slab.seg_free(0) >= 1 && ar.gap() < 4 * ar.widest)) {
+            const int n_comp = (ar.gap() < ar.mid_shadow / 2) ? 4 : 2;
+            if (compact_frontier(cp, n_comp, heat) > 0) *touched = true;
         }
         if (cp.host_arena &&
             ((cp.pool.seg_free(0) >= 2 && cp.host_arena->gap() < 4 * cp.host_arena->widest) ||
@@ -2833,34 +2844,42 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             drained = true;
         }
     }
-    /* If still short of the core shadow runway (not just turnover), demote one coldest near-middle
-     * own-region unit so the shared shadow runway never starves swaps. */
-    if (short_bytes > (has_loans ? ar.turn_now : 0) &&
-        ar.gap() + free_own_bytes + pending_own_bytes < ar.mid_shadow) {
-        int32_t victim = -1;
-        float coldest = 0.0f;
-        int64_t best_slot = -1;
-        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
-            const UnitState& us = unit_[(size_t)u];
-            if ((us.klass != k0 && us.klass != k1) || us.slab_slot < 0) continue;
-            const ClassPools& cp = pools_[(size_t)us.klass];
-            if (cp.is_flex(us.slab_slot) || us.tier != Tier::VRAM || us.site != Site::Device) continue;
-            if (!plan_->units[(size_t)u].movable && !us.hot) continue;
-            if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
-            if (heat && !heat->can_demote_unit(u)) continue;
-            const float h = heat ? heat->heat(u) : 0.0f;
-            if (victim < 0 || h < coldest - 0.05f ||
-                (std::fabs(h - coldest) <= 0.05f && us.slab_slot > best_slot)) {
-                victim = u;
-                coldest = h;
-                best_slot = us.slab_slot;
+    /* Keep the budgeted mid_shadow runway intact independently of lent memory so a subsequent
+     * KV/arena recall never exposes an empty middle gap. Demote up to 4 coldest near-middle
+     * own-region units when below half of mid_shadow, or 1 when recovering the top half. */
+    int64_t own_runway = ar.gap() + free_own_bytes + pending_own_bytes;
+    if (own_runway < ar.mid_shadow) {
+        const int max_dem = (own_runway < ar.mid_shadow / 2) ? 4 : 1;
+        for (int d = 0; d < max_dem && own_runway < ar.mid_shadow; ++d) {
+            int32_t victim = -1;
+            float coldest = 0.0f;
+            int64_t best_slot = -1;
+            for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+                const UnitState& us = unit_[(size_t)u];
+                if ((us.klass != k0 && us.klass != k1) || us.slab_slot < 0) continue;
+                const ClassPools& cp = pools_[(size_t)us.klass];
+                if (cp.is_flex(us.slab_slot) || us.tier != Tier::VRAM || us.site != Site::Device) continue;
+                if (!plan_->units[(size_t)u].movable && !us.hot) continue;
+                if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
+                if (heat && !heat->can_demote_unit(u)) continue;
+                const float h = heat ? heat->heat(u) : 0.0f;
+                if (victim < 0 || h < coldest - 0.05f ||
+                    (std::fabs(h - coldest) <= 0.05f && us.slab_slot > best_slot)) {
+                    victim = u;
+                    coldest = h;
+                    best_slot = us.slab_slot;
+                }
             }
-        }
-        if (victim >= 0) {
+            if (victim < 0) break;
             if (heat) heat->set_busy(victim, true);
             Swap s;
             s.demote = victim;
-            if (issue(s, heat) >= 0) drained = true;
+            if (issue(s, heat) < 0) {
+                if (heat) heat->set_busy(victim, false);
+                break;
+            }
+            own_runway += pools_[(size_t)unit_[(size_t)victim].klass].stride;
+            drained = true;
         }
     }
     if (drained) { *touched = true; return RAD_OK; }

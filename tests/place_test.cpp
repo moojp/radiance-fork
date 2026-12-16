@@ -6188,4 +6188,107 @@ TEST(expert_pooled_auto_enables_only_for_two_width_ram_tiered) {
     CHECK_EQ(count_pooled(p3), 0);
 }
 
+TEST(expert_pooled_preserves_mid_shadow_across_kv_lending_and_recall) {
+    /* Reproduces sequential 4K -> KV recall -> 32K (#1294 review):
+     *  1. While KV lends memory and cross-class swaps run, swaps must spill into lent strips
+     *     instead of eroding pool_gap_bytes below mid_shadow.
+     *  2. When the next request recalls the KV loan and immediately shifts the hot expert set,
+     *     the intact mid_shadow runway absorbs the burst without pool_starved_full spikes. */
+    Fixture f;
+    const int n_small = 24, n_big = 24;
+    for (int e = 0; e < n_small; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight", 1 * MiB,
+                                       RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe", { ew }, false);
+    }
+    for (int e = 0; e < n_big; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(n_small + e) + ".weight", 2 * MiB,
+                                       RAD_ACCESS_CONDITIONAL, 0, n_small + e);
+        f.op("moe", { ew }, false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 40;
+    cfg.vram_kv_mib = 16;
+    cfg.gpu_headroom_mib = 1;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    REQUIRE_EQ(Planner(PlannerInput{&f.prog, &cfg, 0, 1, nullptr, 0}).plan(&plan), RAD_OK);
+
+    Pools pools;
+    REQUIRE_EQ(pools.configure(cfg, /*vram_capacity=*/0, &rad_malloc_allocator(),
+                               &rad_malloc_allocator()), RAD_OK);
+    MoverConfig mc{};
+    mc.turnover_slots = RAD_PLACE_TURNOVER_SLOTS;
+    mc.turnover_adaptive = true;
+    Mover m;
+    REQUIRE_EQ(m.init(f.prog, plan, mc, &pools), RAD_OK);
+    HeatParams hp{};
+    hp.layer_floor_frac = 0.0f;
+    hp.min_gain = 1.0f;
+    hp.hysteresis = 1.2f;
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, hp), RAD_OK);
+
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    /* Lend 32 MiB of KV cache memory. */
+    const int64_t lend_bytes = 32 * MiB;
+    char* backing = (char*)rad_dev_alloc(lend_bytes, RAD_MEM_DEVICE);
+    REQUIRE(backing != nullptr);
+    LoanStrip strip{ backing + lend_bytes, lend_bytes, 1 * MiB, 1 };
+    CHECK_OK(m.lend_from(Mover::kLendKV, { strip }));
+    CHECK_OK(m.set_loan(Mover::kLendKV, 32));
+
+    /* Phase 1 (code_4k): run swaps while KV loan is open. */
+    std::vector<int32_t> counts((size_t)(n_small + n_big), 0);
+    for (int e = n_small; e < n_small + 16; ++e) counts[(size_t)e] = 20;
+    for (int step = 0; step < 16; ++step) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(step, &h));
+        h.observe(0, counts.data(), (int32_t)counts.size());
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        m.swap_demand((int64_t)sw.size());
+        for (const Swap& s : sw)
+            if (m.issue(s, &h) < 0) h.abandon(s);
+        CHECK_OK(m.balance(&h));
+    }
+    /* mid_shadow (8 MiB) must NOT have been eroded while lent strips were available. */
+    const uint64_t gap_after_phase1 = m.stats().pool_gap_bytes;
+    CHECK(gap_after_phase1 >= (uint64_t)(8 * MiB));
+
+    /* Phase 2 (code_32k): partial KV recall (32 -> 12 MiB), then shift hot set to opposite class. */
+    CHECK_OK(m.reclaim(Mover::kLendKV, 12, &h));
+    CHECK(m.loan_held(Mover::kLendKV) <= 12);
+    const uint64_t starved_before = m.stats().pool_starved_full;
+
+    std::fill(counts.begin(), counts.end(), 0);
+    for (int e = 0; e < 8; ++e) counts[(size_t)e] = 40;
+    for (int step = 16; step < 32; ++step) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(step, &h));
+        h.observe(0, counts.data(), (int32_t)counts.size());
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        m.swap_demand((int64_t)sw.size());
+        for (const Swap& s : sw)
+            if (m.issue(s, &h) < 0) h.abandon(s);
+        CHECK_OK(m.balance(&h));
+    }
+    CHECK_EQ(m.stats().pool_starved_full - starved_before, (uint64_t)0);
+    CHECK(m.stats().pool_gap_bytes >= (uint64_t)(8 * MiB));
+
+    CHECK_OK(m.reclaim(Mover::kLendKV, 0, &h));
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+    rad_dev_free(backing, RAD_MEM_DEVICE);
+}
+
 RAD_TEST_MAIN()
