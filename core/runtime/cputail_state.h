@@ -11,6 +11,18 @@
 
 namespace rad {
 
+/* THE WAIT A WORKER DOES ON ITS OWN LINE, shared by the two that do it: the CPU arm's worker
+ * (cputail.cpp) and the tail card's (gputail.cpp). Both wait for a word a producer writes into a
+ * pinned line, so both spin briefly and then nap on it with MWAITX -- the producer's store to the
+ * monitored line ends the nap, and the timer bounds a miss. That granularity is tail latency and
+ * not idle time: a mailbox arrives on the very layer-pass whose merge waits for it, and the sleep
+ * this replaced (up to 200 us, uniform) put ~100 us of it into the token. Defined in cputail.cpp. */
+#if defined(__x86_64__)
+bool ct_have_mwaitx();
+__attribute__((target("mwaitx"))) void ct_arm(const volatile void* line);
+__attribute__((target("mwaitx"))) void ct_nap();
+#endif
+
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
@@ -25,6 +37,16 @@ struct CtState {
     int      nthr = 0;
     int      cap = kCtMaxJobs;
     int      check = 0;
+    /* The CPU arm's own switch. With the GPU tail on and RADIANCE_CPU_TAIL unset, the state, the
+     * mailbox, the pinned plane and the merge exist for the tail card and the CPU arm takes nothing
+     * (ct_open sets `cap = 0`). */
+    int      cpu_arm = 1;
+    /* The arm was asked for and this host cannot run it (no AVX-512 F/BW/VNNI): `cpu_arm` is 0 but
+     * not because a tail took the rank, and the close-time line has to say which. */
+    bool     isa_off = false;
+    /* Whether a tail card is armed on this rank (CtOpen::gpu_arm): it decides the tile the buffers
+     * were opened for, and which sentence the close-time line uses when neither arm computed. */
+    bool     gpu_arm = false;
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;
@@ -36,6 +58,12 @@ struct CtState {
     CtCtl*    ctl = nullptr;
     float*    fb = nullptr;            /* the merge fallback's gate_up rows */
     std::vector<CtLayer> layers;
+    /* DIAGNOSTIC, and the one that made the netted tail fail silently: how often the HOST half of
+     * the post ran, and how many of those calls actually launched the kernel. Under a replayed
+     * pass the host block still runs, so these must track the card's `seen_pass`; a gap means the
+     * pass was served by a tape that cannot see a raw launch, and a netted expert then has no
+     * rewrite and no address. */
+    unsigned long long post_calls = 0, post_launched = 0, post_failed = 0;
 
     /* The workers. Thread 0 waits for the mailbox and lays out the work; all of them run it. */
     std::vector<std::thread> thr;

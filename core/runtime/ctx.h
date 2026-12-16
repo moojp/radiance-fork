@@ -42,7 +42,10 @@ struct IKVManager;
 
 class Registry;
 struct XpState;
+struct CtOpen;
 struct CtState;
+struct GtState;
+struct GtOpen;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -375,11 +378,17 @@ public:
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
-     * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
-     * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
-    void ct_open(const uint64_t* lo, const uint64_t* hi, int n);
+     * bringup, after placement has made its pinned pools; its CtOpen says whether the CPU arm
+     * claims experts at all (off beside a model's gpu-tail:) and whether the mailbox runs in CHECK
+     * mode. ct_post returns 1 when it issued its kernel, and the block must then issue ct_merge. */
+    void ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o);
     void ct_close();
     bool ct_on() const { return ct_ != nullptr; }
+    bool gt_on() const { return gt_ != nullptr; }
+    /* Whether the GPU tail mirrored this layer (`gt_serves`, gputail.cpp). The routed block posts the
+     * mailbox for a layer EITHER arm can serve, and the two arms' predicates are not the same one:
+     * the CPU arm reads plain int8 planes, the tail reads whatever its own row was given. */
+    bool gt_serves(int32_t layer) const;
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */
@@ -387,8 +396,17 @@ public:
     /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
     void ct_idle();
     /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
-     * recomputed its experts) and an ERR when the tail switched itself off. */
-    void ct_poll();
+     * recomputed its experts) and an ERR when the tail switched itself off. Returns RAD_E_STATE when
+     * the step is unrecoverable -- a timed-out tail expert the pool holds no copy of, which is the
+     * gpu tail's contract: an error there stops the engine rather than serving a row nobody
+     * computed. */
+    int  ct_poll();
+    /* The GPU tail (gputail.h): host-pool experts held and computed on a second card, at decode.
+     * gt_open at bringup from the model's gpu-tail: keys (GtOpen), after ct_open (it shares the CPU
+     * arm's mailbox, its pinned plane and its merge). gt_close frees its slab, its stream and its
+     * worker. Both are no-ops with the tail off. */
+    void gt_open(const GtOpen& o);
+    void gt_close();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -841,6 +859,9 @@ private:
     void xp_free(XpState& x);
     /* The CPU tail's state (cputail_state.h), null while it is off. */
     std::unique_ptr<CtState> ct_;
+    /* The GPU tail's state; its destructor (gputail.cpp) tears down the slab, the stream and the
+     * worker, so a partially opened tail leaks nothing. */
+    std::unique_ptr<GtState> gt_;
     /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
      * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */

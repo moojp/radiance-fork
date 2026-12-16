@@ -1118,6 +1118,14 @@ typedef struct RadCpuTail {
     rad_buf           sorted, eoff, aq, as;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
+/* Whether a tail card holds experts of `layer`: the mailbox must then be posted for that layer even
+ * when the CPU arm can serve nothing, because the tail's rows are the whole point of the mirror and
+ * `ct_ok` -- the CPU arm's predicate -- is about plain int8 codes, which a tail does not need.
+ *
+ * NOT `rad_gpu_*`: tests/plugin_symbols.sh reads that prefix as a kernel library's own and requires
+ * every such symbol a plugin leaves undefined to be resolved inside the plugin. This is a host
+ * function a plugin calls into the engine, like rad_cpu_tail_on beside it. */
+int rad_tail_serves(RadCtx* c, int layer);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 

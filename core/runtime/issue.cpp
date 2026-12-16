@@ -367,12 +367,26 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     auto resolve = [&](int64_t e, void** out) -> int {
         const rad_weight w = (rad_weight)(t.first + e);
         void* p = resolve_weight(w);
-        if (!p)
-            return abort_step_msg(h, RAD_E_STATE,
-                                  fmt("weight '%s' (entry %lld of operand %d's table) has no "
-                                      "pointer at issue: the load phase never bound it and no "
-                                      "residency table claims it",
-                                      program_->weights[w].name.c_str(), (long long)e, operand));
+        if (!p) {
+            /* A GPU TAIL'S EXPERT HAS NO ADDRESS HERE, BY CONSTRUCTION. Its bytes are in that
+             * card's slab and the host pool was sized net of them (WeightInfo::tail,
+             * MoveUnit::rung), so a null entry is the truth about this rank: there is nothing to
+             * publish. The entry is safe because the mailbox takes the expert's rows away on every
+             * pass it serves -- ct_post rewrites `eoff` so the run is empty and the GEMM never
+             * reaches the pointer -- and a pass the mailbox cannot serve is fatal rather than
+             * slow, so the case never reaches a kernel (ct_post_k's declined branch).
+             *
+             * Any OTHER weight with no pointer is still the bug it always was: a file-tier unit
+             * that was never staged, which faults as plausible numbers. */
+            if (!program_->weights[w].tail)
+                return abort_step_msg(h, RAD_E_STATE,
+                                      fmt("weight '%s' (entry %lld of operand %d's table) has no "
+                                          "pointer at issue: the load phase never bound it and no "
+                                          "residency table claims it",
+                                          program_->weights[w].name.c_str(), (long long)e, operand));
+            *out = nullptr;
+            return RAD_OK;
+        }
         *out = p;
         return RAD_OK;
     };
@@ -1689,6 +1703,9 @@ int rad_expert_prefetch_step(RadCtx* c, int layer) {
 }
 int rad_cpu_tail_on(RadCtx* c) {
     return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+}
+int rad_tail_serves(RadCtx* c, int layer) {
+    return c && static_cast<rad::Ctx*>(c)->gt_serves(layer) ? 1 : 0;
 }
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
     return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;

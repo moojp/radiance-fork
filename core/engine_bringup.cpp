@@ -35,6 +35,7 @@
 #include "kvstream/plan.h"
 #include "mm/media.h"
 #include "runtime/arena.h"
+#include "runtime/cputail.h"
 #include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
@@ -3644,7 +3645,7 @@ int Engine::start() {
                 RAD_TRY(rad_dev_set(r->device));
                 uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
                 const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-                if (n > 0) r->ctx.ct_open(lo, hi, n);
+                if (n > 0) r->ctx.ct_open(lo, hi, n, rad::CtOpen{});
             }
     }
     (void)rad_dev_set(ranks_[0]->device);

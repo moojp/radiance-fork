@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "cputail.h"
+#include "gputail.h"   /* GtBox/GtCheck: dereferenced below, so the definitions must follow cputail.h */
 
 namespace {
 
@@ -44,24 +45,67 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
-    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
+    const uint32_t* gdone, rad::CtStats* host_st) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
     __shared__ int s_ok, s_skip;
     const int tid = threadIdx.x;
-    /* Skip offloading if the tail is dead or a prior timed-out mailbox is still in flight on the
-     * CPU workers; never overwrite `box` until `*done == ctl->ctr` is observed with acquire. */
+    /* Skip offloading if either tail is dead, or if a prior timed-out mailbox is still in flight on
+     * either arm's producer; never overwrite `box` until both done words are observed with acquire
+     * at the current sequence. */
+    /* The tail's slot map, from the rank card's copy: -1 for an expert the tail does not hold. Read
+     * before the claim, because a refused claim has to look at it (see the declined branch). */
+    const int32_t* gmap = (gbox && gbox->slot_dev)
+                              ? (const int32_t*)(uintptr_t)gbox->slot_dev
+                              : nullptr;
     if (tid == 0) {
         ctl->layer = layer;
-        const int skip = !rad::ct_ctl_try_claim_box(ctl, done);
+        const int skip = !rad::ct_ctl_try_claim_box(ctl, done, gdone);
         s_skip = skip;
-        if (skip) ctl->n_list = 0;
+        if (skip) { ctl->n_list = 0; ctl->n_glist = 0; }
     }
     __syncthreads();
-    if (s_skip) return;
+    if (s_skip) {
+        /* A REFUSED POST ON A LAYER THE TAIL HOLDS IS FATAL, NOT FREE. It used to be free: every
+         * expert had an address on the rank card, so a refused mailbox meant "the card computes this
+         * pass itself" -- slower, correct. It is NOT free once the host pool is netted for the
+         * tail's experts: their bytes are in the slab and nowhere else, the table's entry for them
+         * is null by construction (issue.cpp, table_refresh), and a GEMM that ran their runs would
+         * read that null.
+         *
+         * So their runs are dropped here, which makes the pass harmless, and the step is declared
+         * unrecoverable: the host stops the engine with the layer named (Ctx::ct_poll). The
+         * alternative, computing those rows from a weight that is not there, is a wrong answer --
+         * and a wrong answer is worse than a stop, which is the whole contract of this tail. */
+        if (!gmap) return;
+        int c0 = 0, cnt = 0, mine = 0;
+        if (tid < ne) {
+            c0   = eoff[tid];
+            cnt  = eoff[tid + 1] - c0;
+            mine = cnt > 0 && gmap[(size_t)layer * rad::kCtMaxNe + tid] >= 0;
+        }
+        int n_mine = 0;
+        ct_scan(mine, s_w, &n_mine);
+        if (n_mine == 0) return;    /* nothing the tail holds had a row: the card's pass is whole */
+        for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
+        int vt = 0;
+        const int pre = ct_scan(mine ? 0 : cnt, s_w, &vt);
+        if (tid < ne) eoff[tid] = pre;
+        if (tid == 0) eoff[ne] = vt;
+        if (cnt > 0 && !mine)
+            for (int i = 0; i < cnt; ++i) sorted[pre + i] = s_sorted[c0 + i];
+        if (tid == 0) {
+            __hip_atomic_store(&host_st->err_layer, layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&host_st->declined, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        return;
+    }
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
-    int c0 = 0, cnt = 0, host = 0;
+    int c0 = 0, cnt = 0, host = 0, gts = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {
         c0 = eoff[tid];
@@ -76,58 +120,145 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                 if (!ct_in_pool(p[k], pools)) { host = 0; break; }
             }
         }
+        /* The tail card's, if it holds this expert's slab slot -- decided from the slot map ALONE,
+         * not from the pool. `host` says "the rank's card can serve this expert where it lies", and
+         * that is now false for the experts the tail was given: their bytes are in the tail's slab
+         * and nowhere else, so an expert the tail holds must leave the card's runs whether or not
+         * the pool still has a copy of it (docs/GPU-TAIL.md, "the memory trade"). `gmap` is null
+         * with the tail off, so this arm is unreachable then. */
+        if (cnt > 0 && gmap)
+            gts = gmap[(size_t)layer * rad::kCtMaxNe + tid] >= 0;
     }
     __syncthreads();
-    if (!s_ok) host = 0;
+    if (!s_ok) { host = 0; gts = 0; }
+    /* `cap` is the CPU arm's own share (RADIANCE_CPU_TAIL_MAX, and 0 with the CPU arm off): the
+     * first `cap` host experts in expert order are its candidates, exactly as before the tail
+     * existed, so a tail-only configuration (`cap == 0`) leaves the CPU arm nothing. */
     int n_host = 0;
     const int hpos = ct_scan(host, s_w, &n_host);
-    const int eff = host && hpos < cap && hpos < rad::kCtMaxJobs;
-    int nj = 0, nl = 0, row0 = c0, lpos = 0;
-    const int j = ct_scan(eff, s_w, &nj);
+    const int cpu = host && !gts && hpos < cap && hpos < rad::kCtMaxJobs;
+    /* `box->jobs` is read by the merge's fallback, and both arms need an entry there: if together
+     * they want more than it holds, NOTHING is offloaded this pass. No list, no job, no sequence:
+     * the card computes every row, which is the same contract as a skipped claim, and neither arm
+     * is ever left holding a mailbox it cannot service. */
+    int nj_tot = 0, ng_tot = 0;
+    ct_scan(cpu, s_w, &nj_tot);
+    ct_scan(gts, s_w, &ng_tot);
+    if (tid == 0 && nj_tot + ng_tot > rad::kCtMaxJobs) s_skip = 1;
+    __syncthreads();
+    if (s_skip) { if (tid == 0) { ctl->n_list = 0; ctl->n_glist = 0; } return; }
+    /* Three prefixes over one block: the rows that stay on the card, the CPU arm's, the tail's. The
+     * tail's block follows the CPU arm's, so a tail expert's rows are contiguous in the plane and
+     * the down GEMM's stores are the merge's rows (gputail.cpp checks that at every mailbox). */
+    const int offloaded = cpu || gts;
+    int vt = 0, ct_tot = 0, gt_tot = 0;
+    const int vpre = ct_scan(offloaded ? 0 : cnt, s_w, &vt);
+    const int cpre = ct_scan(cpu ? cnt : 0, s_w, &ct_tot);
+    const int gpre = ct_scan(gts ? cnt : 0, s_w, &gt_tot);
+    int nj = 0, ng = 0;
+    const int jc = ct_scan(cpu ? 1 : 0, s_w, &nj);
+    const int jg = ct_scan(gts ? 1 : 0, s_w, &ng);
+    const int n_all = nj + ng;
     if (check) {
-        /* Nothing moves: the jobs name the rows where the card writes them too. */
-        lpos = ct_scan(eff ? cnt : 0, s_w, &nl);
-    } else {
-        int vt = 0, ht = 0;
-        const int vpre = ct_scan(eff ? 0 : cnt, s_w, &vt);
-        lpos = ct_scan(eff ? cnt : 0, s_w, &ht);
-        nl = ht;
-        if (nj > 0) {
-            if (tid < ne) eoff[tid] = vpre;
-            if (tid == 0) eoff[ne] = vt;
-            if (cnt > 0 && !eff)
-                for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
-            row0 = vt + lpos;
-        }
+        /* Nothing moves: both arms name the rows where the card writes them too. */
+    } else if (n_all > 0) {
+        if (tid < ne) eoff[tid] = vpre;
+        if (tid == 0) eoff[ne] = vt;
+        if (cnt > 0 && !offloaded)
+            for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
     }
-    if (eff) {
-        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
+    const int row0 = check ? c0 : vt + cpre;
+    const int grow0 = check ? c0 : vt + ct_tot + gpre;
+    if (cpu) {
+        box->jobs[jc] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0, 0, { 0 } };
         for (int i = 0; i < cnt; ++i) {
             if (!check) sorted[row0 + i] = s_sorted[c0 + i];
             box->slot[row0 + i] = s_sorted[c0 + i];
-            ctl->list[lpos + i] = row0 + i;
+            ctl->list[cpre + i] = row0 + i;
         }
     }
-    if (tid == 0) ctl->n_list = nj > 0 ? nl : 0;
-    if (nj > 0) {
-        /* The pass's activation rows: n_embd int8 codes and n_as f32 scales each. */
+    if (gts) {
+        /* The same job with the host addresses, marked as the tail's: the CPU workers skip it by
+         * `kind`, and the merge's fallback recomputes it from exactly these addresses if the tail
+         * card does not answer. */
+        box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0,
+                               host ? rad::kCtJobTail : rad::kCtJobTailOnly, { 0 } };
+        for (int i = 0; i < cnt; ++i) {
+            if (!check) sorted[grow0 + i] = s_sorted[c0 + i];
+            ctl->glist[gpre + i] = grow0 + i;
+            gbox->slot[gpre + i] = s_sorted[c0 + i];
+            gbox->row[gpre + i] = grow0 + i;
+        }
+    }
+    /* The tail's offsets, for EVERY expert of the layer: an expert the tail does not hold must
+     * carry its predecessor's count (that zero-length run is what keeps it out of the launch), and a
+     * pass with no tail rows at all must say so with a zero row count rather than leave the previous
+     * mailbox's geometry in place. */
+    if (gbox && gt_tot > 0) {
+        if (tid < ne) gbox->off[tid] = gpre;
+        if (tid == 0) gbox->off[ne] = gt_tot;
+    }
+    if (tid == 0) {
+        ctl->n_list = nj > 0 ? ct_tot : 0;
+        ctl->n_glist = ng > 0 ? gt_tot : 0;
+        /* The tail's diagnosis, from inside the pass that decides (see GtBox). */
+        if (gbox) {
+            ++gbox->seen_pass;
+            gbox->seen_host += (uint32_t)n_host;
+            gbox->seen_tail += (uint32_t)ng_tot;
+            gbox->seen_rows += (uint32_t)gt_tot;
+            /* A QUIET PASS: no expert of this layer-pass resolved to the tail card. Counted, because
+             * that is the number that says whether a mailbox is dense. */
+            if (gt_tot == 0) ++gbox->seen_quiet;
+        }
+    }
+    if (n_all > 0) {
+        /* The pass's activation rows: n_embd int8 codes and n_as f32 scales each. Both arms gather
+         * from these, so the copy happens for either. */
         const int nq = rows * n_embd / 16;
         for (int i = tid; i < nq; i += blockDim.x)
             ((uint4*)box->aq)[i] = ((const uint4*)aq)[i];
         for (int i = tid; i < rows * n_as; i += blockDim.x) box->as[i] = as[i];
         if (tid == 0) {
-            box->n_jobs = nj; box->rows = rows; box->top_k = top_k; box->layer = layer;
+            box->n_jobs = n_all; box->rows = rows; box->top_k = top_k; box->layer = layer;
             box->n_embd = n_embd; box->a_group = n_embd / n_as; box->check = check;
             box->wq0 = wq0; box->wq1 = wq1; box->wmax = wmax;
+            if (gbox) {
+                gbox->layer = layer; gbox->n_reg = ne; gbox->top_k = top_k; gbox->rows = rows;
+                gbox->n_embd = n_embd; gbox->a_group = n_embd / n_as;
+                gbox->wq0 = wq0; gbox->wq1 = wq1; gbox->wmax = wmax; gbox->n_rows = gt_tot;
+            }
         }
     }
     __threadfence_system();
     __syncthreads();
-    if (tid == 0 && nj > 0) {
+    if (tid == 0 && n_all > 0) {
+        /* THE LAYER-PASS, ON THE CARD'S CLOCK, from two kernels' stamps: this pass's publish and the
+         * one before it. It is the window a mailbox has to fit inside (CtCtl, and the note there on
+         * why nothing here is timed inside a single kernel). */
+        const uint64_t now_pub = wall_clock64();
+        if (ctl->gpass_last) ctl->gpass_ticks += now_pub - ctl->gpass_last;
+        ctl->gpass_last = now_pub;
+        ctl->gpub = now_pub;
+        ++ctl->gpass_n;
         const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
         __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        /* The CPU arm's mailbox, published only when this pass has rows FOR the CPU arm. An armed
+         * arm with `cap = 0` claims no expert, and publishing to it costs a wake of its whole pool
+         * (17,880 times in one run) for nothing. `ct_ctl_try_claim_box` no longer waits for `done`
+         * when `n_list == 0`, so a quiet CPU arm blocks nothing. */
+        if (nj > 0)
+            __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        /* The tail card's mailbox, published after the same fence -- AND ONLY WHEN IT HAS ROWS.
+         * `gbox->seq` is what wakes the worker, and the worker is a host thread sharing the rank's
+         * single-threaded step loop: publishing a pass with no tail rows costs a wake (through the
+         * worker's 20-200 us backoff) and a dispatch that returns "nothing to do", ~4.4 times a
+         * token at this model's routing (17,960 publications in one four-request run). A pass with no
+         * tail rows is not a mailbox: ct_merge_k does not wait for one (it requires n_glist > 0) and
+         * ct_ctl_try_claim_box accepts the box back without the tail's word. */
+        if (gbox && gt_tot > 0)
+            __hip_atomic_store(&gbox->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -162,9 +293,9 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     const int ash = ag == 256 ? 1 : 0, nb = n_embd / 128, nbk = fc / 128;
     int8_t* s_a = (int8_t*)lds;                                   /* [16][kCtFbEmbd] */
     float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
-    int8_t* s_q = (int8_t*)(lds + rad::kCtMaxRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
-    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
+    int8_t* s_q = (int8_t*)(lds + rad::kCtCpuRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
+    float*  s_as = (float*)(s_q + rad::kCtCpuRows * rad::kCtFbFf);     /* [16][20] */
+    float*  s_qs = s_as + rad::kCtCpuRows * (rad::kCtFbEmbd / 128);    /* [16][kCtFbFf / 128] */
     for (int r = 0; r < nr; ++r) {
         const int t = box->slot[jb.row0 + r] / top_k;
         const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
@@ -175,22 +306,22 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
     const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
     for (int o = tid; o < 2 * fc; o += nt) {
-        float acc[rad::kCtMaxRows];
+        float acc[rad::kCtCpuRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+        for (int r = 0; r < rad::kCtCpuRows; ++r) acc[r] = 0.f;
         for (int b = 0; b < nb; ++b) {
-            int id[rad::kCtMaxRows];
+            int id[rad::kCtCpuRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+            for (int r = 0; r < rad::kCtCpuRows; ++r) id[r] = 0;
             for (int c = 0; c < 8; ++c) {
                 const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
 #pragma unroll
-                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                for (int r = 0; r < rad::kCtCpuRows; ++r)
                     if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_a + r * rad::kCtFbEmbd + b * 128 + c * 16), w16);
             }
             const float ws = ct_bf(WS[(size_t)o * nb + b]);
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
+            for (int r = 0; r < rad::kCtCpuRows; ++r)
                 if (r < nr) acc[r] += (float)id[r] * (s_as[r * (rad::kCtFbEmbd / 128) + (b >> ash)] * ws);
         }
         const int col = (o / fc) * wmax + (o % fc);
@@ -217,47 +348,63 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
             s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
         }
-        s_qs[r * 3 + b0 / 128] = sc;
+        /* The stride is the TILE's width, never a literal: s_qs is [kCtCpuRows][kCtFbFf / 128], and
+         * a 3 here outlived kCtFbFf 384 -- every row after the first then wrote its scales into the
+         * next row's slots and the last row ran past the region (the 640-column tile this tail
+         * widened to is the case that reads it). */
+        s_qs[r * (rad::kCtFbFf / 128) + b0 / 128] = sc;
     }
     __syncthreads();
     const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
     const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
     for (int o = tid; o < n_embd; o += nt) {
-        float acc[rad::kCtMaxRows];
+        float acc[rad::kCtCpuRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+        for (int r = 0; r < rad::kCtCpuRows; ++r) acc[r] = 0.f;
         for (int b = 0; b < nbk; ++b) {
-            int id[rad::kCtMaxRows];
+            int id[rad::kCtCpuRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+            for (int r = 0; r < rad::kCtCpuRows; ++r) id[r] = 0;
             for (int c = 0; c < 8; ++c) {
                 const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
 #pragma unroll
-                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                for (int r = 0; r < rad::kCtCpuRows; ++r)
                     if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_q + r * rad::kCtFbFf + b * 128 + c * 16), w16);
             }
             const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * 3 + b] * ws);
+            for (int r = 0; r < rad::kCtCpuRows; ++r)
+                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * (rad::kCtFbFf / 128) + b] * ws);
         }
         for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
     }
     __syncthreads();
 }
 
-constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + 3);
+/* The tile's three regions (s_a, s_q, s_as+s_qs), with s_qs's width the tile's own. The merge's
+ * scalars are separate __shared__ arrays below, so they are not in this number -- but the budget
+ * they share with it is checked against the protocol's formula, which counts both, and the two
+ * figures must agree: a stride written twice is how the s_qs region came to be 128 bytes short. */
+constexpr int kFbLds = rad::kCtCpuRows * rad::kCtFbEmbd + rad::kCtCpuRows * rad::kCtFbFf +
+                       4 * rad::kCtCpuRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
+constexpr int kFbScalars = 4 + 3 * (kMergeThreads / 32) * 8;
+static_assert(kFbLds + kFbScalars == rad::tail_fb_tile_lds(kMergeThreads),
+              "kFbLds disagrees with tail_limits.h's tile: one of the two widths was written twice");
+static_assert(rad::tail_fb_tile_fits(kMergeThreads),
+              "the fallback tile exceeds a block's 64 KiB of LDS on this merge's thread count");
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
+                                                          const uint32_t* gdone,
                                                           const uint16_t* plane, uint16_t* edn,
                                                           int n_embd, int check,
                                                           rad::CtStats* host_st,
                                                           const rad::CtBox* box, float* fb,
+                                                          rad::GtCheck* gchk,
                                                           unsigned long long limit,
                                                           int max_timeouts) {
     const int n = ctl->n_list;
-    if (n <= 0) return;
+    const int n_g = ctl->n_glist;
+    if (n <= 0 && n_g <= 0) return;
     const uint32_t want = ctl->ctr;
     __shared__ int s_ok;
     __shared__ double s_d2[kMergeThreads / 32], s_r2[kMergeThreads / 32], s_mx[kMergeThreads / 32];
@@ -265,19 +412,61 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     if (threadIdx.x == 0) {
         int ok = 1;
         if (blockIdx.x == 0) {
-            /* Block 0 waits for the CPU and tells the others, so every block takes the same path. */
+            /* Block 0 waits for both arms of this mailbox and tells the others, so every block
+             * takes the same path. The CPU word first (it is the older producer); the tail card's
+             * only exists when the GPU tail is on. */
             const uint64_t t0 = wall_clock64();
             uint64_t t1 = t0;
-            while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
-                t1 = wall_clock64();
-                if (t1 - t0 > limit) { ok = 0; break; }
-                __builtin_amdgcn_s_sleep(8);
+            /* THE SAME GUARD FOR THE CPU ARM'S WORD, and for the same reason: `done` advances only
+             * when a CPU worker claims the box, and an UNARMED CPU arm (`RADIANCE_CPU_TAIL` unset)
+             * now starts no workers at all -- they were seven host threads burning two cores to
+             * serve nothing. Without this guard every mailbox the TAIL
+             * serves waits for a word no one will write: measured as three 2000 ms watchdogs on a
+             * 3-mailbox run, after which the CPU arm switched itself off and the check pass never
+             * compared a row. `n_list == 0` means no CPU worker was handed this mailbox, so there
+             * is nothing to wait for. */
+            if (ctl->n_list > 0) {
+                while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    t1 = wall_clock64();
+                    if (t1 - t0 > limit) { ok = 0; break; }
+                    __builtin_amdgcn_s_sleep(8);
+                }
+            }
+            __hip_atomic_fetch_add(&host_st->cwait_ticks, (unsigned long long)(t1 - t0),
+                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            /* THE GUARD: a layer with no tail jobs must not enter a wait at all. `gdone` is a
+             * publish-per-mailbox word, so waiting on it for a mailbox the tail card was never
+             * handed spins until the watchdog: the word only advances when the worker serves a
+             * mailbox, and with `n_glist == 0` there is nothing for it to serve. Every layer-pass
+             * then pays a wait for work that does not exist -- a per-layer constant that has
+             * nothing to do with the tail's own cost. */
+            if (ok && gdone && ctl->n_glist > 0) {
+                /* THE POLL IS COUNTED, AND THE ONLY CLOCK HERE IS SUBTRACTED AGAINST THE POST'S
+                 * STAMP. Clocking the loop with two reads of its own was wrong twice over: the read
+                 * before it and the read after it are one value to the compiler (a pure intrinsic),
+                 * so the wait measured 0.0 us however long it was -- and the fetch_add that carried
+                 * it was a system-scope RMW into pinned host memory, a coherent round trip a pass for
+                 * a counter only the close reads. See CtCtl's note. */
+                const uint64_t tpub = ctl->gpub;
+                const uint64_t g0 = wall_clock64();
+                uint64_t g1 = g0;
+                unsigned int spins = 0;
+                while (__hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    ++spins;
+                    g1 = wall_clock64();
+                    if (g1 - t0 > limit) { ok = 0; break; }
+                    __builtin_amdgcn_s_sleep(8);
+                }
+                ctl->gwindow_ticks += g0 - tpub;
+                ctl->gmerge_spins += (unsigned long long)spins;
+                ++ctl->gmerge_n;
+                t1 = g1;
             }
             if (ok) {
                 __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             } else {
                 /* Leave `ctl->in_flight = 1` so subsequent `ct_post_k` calls skip offloading until
-                 * late CPU workers finish this mailbox and publish `*done == want`. */
+                 * the late arm finishes this mailbox and publishes its done word. */
                 const unsigned long long t = ++ctl->st.timeouts;
                 __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 __hip_atomic_store(&host_st->fallback_jobs, (uint32_t)box->n_jobs, __ATOMIC_RELAXED,
@@ -303,18 +492,41 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     __threadfence_system();
     const int w64 = n_embd / 4;
     if (!s_ok) {
-        /* Late CPU: in check mode the card already computed these rows; otherwise compute them. */
+        /* Late: in check mode the card already computed every row; otherwise recompute the jobs the
+         * mailbox carries -- BOTH arms' jobs, since each carries the expert's host addresses, which
+         * is what makes a late tail yield the CPU arm's arithmetic instead of the tail's rows. */
         if (check) return;
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];
-            ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
+            /* A NETTED expert has no host copy left to recompute from (kCtJobTailOnly): the pool
+             * was sized net of the tail, so these rows exist only in the tail's slab. There is
+             * nothing to fall back to, so the step is unrecoverable -- say so once, switch the
+             * engine off, and let the host stop rather than serve a row nobody computed. */
+            if (jb.kind >= rad::kCtJobTailOnly) {
+                __hip_atomic_store(&host_st->unbacked, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                continue;
+            }
+            /* A JOB IS AN EXPERT, AND AN EXPERT CAN OWN MORE ROWS THAN THE FALLBACK'S TILE holds in
+             * one go: `cnt` is however many of the pass's rows routed to it, up to the mailbox's
+             * whole row count. The tile is kCtCpuRows, so a wider job is recomputed in sub-tiles of
+             * it -- `fb` and `edn` are indexed by the row's own absolute position, so shifting row0
+             * is all a sub-tile needs. Without this the fallback read and wrote past its LDS tile
+             * (acc[16], s_a[16][..]) on the first prefill that timed out. */
+            for (int r0 = 0; r0 < jb.n; r0 += (int)rad::kCtCpuRows) {
+                rad::CtJob sub = jb;
+                sub.row0 = jb.row0 + r0;
+                sub.n = jb.n - r0 < (int)rad::kCtCpuRows ? jb.n - r0 : (int)rad::kCtCpuRows;
+                ct_fallback_job(box, sub, fb, edn, n_embd, s_lds);
+            }
         }
         return;
     }
     if (!check) {
-        for (int r = blockIdx.x; r < n; r += gridDim.x) {
-            const int row = ctl->list[r];
+        for (int r = blockIdx.x; r < n + n_g; r += gridDim.x) {
+            const int row = r < n ? ctl->list[r] : ctl->glist[r - n];
             const uint64_t* src = (const uint64_t*)(plane + (size_t)row * n_embd);
             uint64_t* dst = (uint64_t*)(edn + (size_t)row * n_embd);
             for (int w = threadIdx.x; w < w64; w += blockDim.x)
@@ -322,44 +534,82 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         }
         return;
     }
-    /* Check: one block (the launcher's grid), compare the CPU's rows with the card's. */
-    double d2 = 0, r2 = 0, mx = 0;
-    for (int r = 0; r < n; ++r) {
-        const int row = ctl->list[r];
-        const uint16_t* src = plane + (size_t)row * n_embd;
-        const uint16_t* ref = edn + (size_t)row * n_embd;
-        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            const float fa = __uint_as_float((uint32_t)a << 16);
-            const float fb2 = __uint_as_float((uint32_t)ref[i] << 16);
-            const double d = (double)fa - (double)fb2;
-            d2 += d * d;
-            r2 += (double)fb2 * fb2;
-            if (fabs(d) > mx) mx = fabs(d);
+    /* Check: one block (the launcher's grid), the two arms against the card's own rows, each into
+     * its OWN accumulator: the CPU arm's residual stays in CtStats and the tail's goes to GtCheck,
+     * so a wrong tail cannot be averaged into the CPU arm's number (gputail.cpp applies the
+     * threshold, and it is the tail's number it judges). */
+    for (int pass = 0; pass < 2; ++pass) {
+        const int cnt = pass ? n_g : n;
+        const int32_t* lst = pass ? ctl->glist : ctl->list;
+        if (cnt > 0) {
+            double d2 = 0, r2 = 0, mx = 0;
+            for (int r = 0; r < cnt; ++r) {
+                const int row = lst[r];
+                const uint16_t* src = plane + (size_t)row * n_embd;
+                const uint16_t* ref = edn + (size_t)row * n_embd;
+                for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+                    const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    const float fa = __uint_as_float((uint32_t)a << 16);
+                    const float fb2 = __uint_as_float((uint32_t)ref[i] << 16);
+                    const double d = (double)fa - (double)fb2;
+                    d2 += d * d;
+                    r2 += (double)fb2 * fb2;
+                    if (fabs(d) > mx) mx = fabs(d);
+                }
+            }
+            for (int o = warpSize / 2; o > 0; o >>= 1) {
+                d2 += __shfl_down(d2, o, warpSize);
+                r2 += __shfl_down(r2, o, warpSize);
+                mx = fmax(mx, __shfl_down(mx, o, warpSize));
+            }
+            const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+            if (lane == 0) { s_d2[wave] = d2; s_r2[wave] = r2; s_mx[wave] = mx; }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
+                    d2 += s_d2[w]; r2 += s_r2[w]; mx = fmax(mx, s_mx[w]);
+                }
+                if (pass == 0) {
+                    rad::CtStats& st = ctl->st;
+                    st.sum_d2 += d2;
+                    st.sum_r2 += r2;
+                    if (mx > st.max_abs) st.max_abs = mx;
+                    st.checked_rows += (unsigned long long)cnt;
+                    __hip_atomic_store(&host_st->sum_d2, st.sum_d2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->sum_r2, st.sum_r2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->max_abs, st.max_abs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&host_st->checked_rows, st.checked_rows, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                } else if (gchk) {
+                    /* Pinned host memory, read by the host at the close: system-scope stores, the
+                     * same discipline the CPU arm's counters already use. */
+                    __hip_atomic_store(&gchk->sum_d2, gchk->sum_d2 + d2, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->sum_r2, gchk->sum_r2 + r2, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->max_abs, fmaxf(gchk->max_abs, (float)mx), __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->rows, gchk->rows + (unsigned long long)cnt, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&gchk->seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+            }
         }
+        __syncthreads();
     }
-    for (int o = warpSize / 2; o > 0; o >>= 1) {
-        d2 += __shfl_down(d2, o, warpSize);
-        r2 += __shfl_down(r2, o, warpSize);
-        mx = fmax(mx, __shfl_down(mx, o, warpSize));
-    }
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
-    if (lane == 0) { s_d2[wave] = d2; s_r2[wave] = r2; s_mx[wave] = mx; }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
-            d2 += s_d2[w]; r2 += s_r2[w]; mx = fmax(mx, s_mx[w]);
-        }
-        rad::CtStats& st = ctl->st;
-        st.sum_d2 += d2;
-        st.sum_r2 += r2;
-        if (mx > st.max_abs) st.max_abs = mx;
-        st.checked_rows += (unsigned long long)n;
-        __hip_atomic_store(&host_st->sum_d2, st.sum_d2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->sum_r2, st.sum_r2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->max_abs, st.max_abs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&host_st->checked_rows, st.checked_rows, __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* THE TAIL'S PUBLISH, ON THE CARD. The worker used to publish the tail's done word itself, after
+ * `rad_stream_sync` returned -- and on this rig that sync's sleep-and-wake costs ~90 us a pass over
+ * the enqueued work it waits for (measured: a pass's stream is 244.5 us and the sync around it
+ * 329.3 at RADIANCE_AQL_PROFILE=1; the clean pair is ~220 and ~312). The merge reads the done word
+ * on the rank card, so the host was in the path only for the wait. One thread, one packet, last on
+ * the pass's stream: the merge now sees the word the instant the card's own work is complete, and
+ * whatever the host spends afterwards is off the token's critical path. */
+__global__ void ct_tail_pub_k(uint32_t* done, uint32_t seq) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(done, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -377,23 +627,34 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
-                                  int wq0, int wq1, int wmax, void* stream) {
+                                  int wq0, int wq1, int wmax, rad::GtBox* gbox,
+                                  const uint32_t* gdone, rad::CtStats* host_st, void* stream) {
+    /* The pass's bound is the MAILBOX's tile, not the fallback's: a pass wider than this is one
+     * `ct_post` never posted, and for a netted expert that pass has no address anywhere. The
+     * fallback's own 16-row tile is the merge's, and a job wider than it is recomputed in as many
+     * sub-tiles (ct_merge_k). */
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax);
+                       layer, wq0, wq1, wmax, gbox, gdone, host_st);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
-                                   uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
-                                   const rad::CtBox* box, float* fb, unsigned long long limit,
-                                   int max_timeouts, void* stream) {
+extern "C" int rad_ct_tail_pub(uint32_t* done, uint32_t seq, void* stream) {
+    hipLaunchKernelGGL(ct_tail_pub_k, dim3(1), dim3(1), 0, (hipStream_t)stream, done, seq);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
+                                   const uint16_t* plane, uint16_t* edn, int n_embd, int check,
+                                   rad::CtStats* host_st, const rad::CtBox* box, float* fb,
+                                   rad::GtCheck* gchk, unsigned long long limit, int max_timeouts,
+                                   void* stream) {
     if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
     hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
-                       (hipStream_t)stream, ctl, done, plane, edn, n_embd, check, host_st, box, fb,
-                       limit, max_timeouts);
+                       (hipStream_t)stream, ctl, done, gdone, plane, edn, n_embd, check, host_st,
+                       box, fb, gchk, limit, max_timeouts);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

@@ -2150,9 +2150,15 @@ int Engine::step_loop() {
             tp_lock.reset();
             gpu_work_pending = false;
         }
-        /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
-         * recomputed them, the output is correct) and the switch-off, logged. */
-        for (auto& rk : ranks_) rk->ctx.ct_poll();
+        /* The tails (core/runtime/cputail.h, gputail.h): merges that ran past the watchdog -- the
+         * card recomputed them, so the output is correct -- and the switch-off, logged. Two of its
+         * answers are not recoverable, because the pool was sized net of the tail: a refused post
+         * and a timed-out job the host pool no longer holds leave rows of the step computed by
+         * nobody, and both stop the loop instead of serving a layer that is quietly short. */
+        for (auto& rk : ranks_) {
+            const int prc = rk->ctx.ct_poll();
+            if (prc < 0) return fail_loop(prc);
+        }
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
         /* The step's sampler chain, verify op included, has returned: one line at the first
