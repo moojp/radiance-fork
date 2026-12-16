@@ -188,7 +188,7 @@ inline int feed_forward(const Geometry& g, const float* gateup, const float* gat
     return rc;
 }
 
-}
+}  /* namespace detail */
 
 enum Stage { STAGE_FFN1 = 0, STAGE_ATTN = 1, STAGE_CONV = 2, STAGE_FFN2 = 3, STAGE_ALL = 4 };
 
@@ -297,9 +297,8 @@ inline int stack(const Geometry& g, const Layer* layers, int64_t depth, const fl
     return detail::rmsnorm(issue, ctx, g.dtype, ws.x.data(), final_norm_w, out, ws.rows,
                            g.hidden, g.eps);
 }
-
-}
-}
-}
+}  /* namespace cohenc */
+}  /* namespace arch */
+}  /* namespace rad */
 
 #endif

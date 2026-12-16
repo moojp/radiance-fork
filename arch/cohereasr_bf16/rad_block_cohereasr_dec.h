@@ -134,7 +134,7 @@ inline int rmsnorm(Issue issue, void* ctx, const char* dtype, const float* x, co
     return issue(ctx, "rmsnorm", t, 3, p, 4);
 }
 
-}
+}  /* namespace detail */
 
 enum Stage { STAGE_SELF = 0, STAGE_CROSS = 1, STAGE_FFN = 2, STAGE_ALL = 3 };
 
@@ -270,9 +270,8 @@ inline int layer(const Geometry& g, const Layer& L, Workspace& ws, Issue issue, 
                 mat(ws.x.data(), RAD_F32, R, H, H), mat(ws.x.data(), RAD_F32, R, H, H),
                 R, H, g.ffn);
 }
-
-}
-}
-}
+}  /* namespace cohdec */
+}  /* namespace arch */
+}  /* namespace rad */
 
 #endif

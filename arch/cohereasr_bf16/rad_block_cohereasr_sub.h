@@ -85,7 +85,7 @@ inline RadTensor none() {
     return r;
 }
 
-}
+}  /* namespace detail */
 
 inline int conv2d(Issue issue, void* ctx, const char* dtype,
                   const RadTensor& x, const RadTensor& w, const RadTensor& cu,
@@ -175,9 +175,8 @@ inline int forward(const Geometry& g, const Weights& W, Workspace& ws, Issue iss
                 mat(const_cast<float*>(W.out_b), F32, 1, g.hidden, g.hidden), none(),
                 mat(out, F32, M, g.hidden, g.hidden), M, g.hidden, g.flat());
 }
-
-}
-}
-}
+}  /* namespace cohsub */
+}  /* namespace arch */
+}  /* namespace rad */
 
 #endif

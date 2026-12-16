@@ -833,7 +833,7 @@ static const RadAudioFormat* audio_format(const RadModelMeta* meta) {
     return &f;
 }
 
-}
+}  /* namespace cohereasr_bf16 */
 
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(cohereasr_bf16, "cohereasrv2", "", "0.1.0",
