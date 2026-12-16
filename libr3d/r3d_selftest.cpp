@@ -7308,6 +7308,17 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h128_gqa8w_i8", 8, 1, 1, nullptr, false, 1, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 4, 1, nullptr, false, 2048, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 8, 1, nullptr, false, 31, 128 },
+        /* The h128 i8 lattice below gqa 8, one case per row (the oracle windows causal rows
+         * only, so the windowed cases are causal): gqa 1 and 2 window 0, the gqa 2 windowed
+         * pair, and the gqa 1/4 any-window rows (window 1024 bites at context 2500, not at 100). */
+        { "attn_decode_h128_gqa1_i8", 1, 8, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa1_i8", 1, 20, 1, nullptr, false, 0, 128 },
+        { "attn_window_h128_gqa1_i8kv", 1, 5, 1, nullptr, false, 1024, 128 },
+        { "attn_decode_h128_gqa2_i8", 2, 8, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa2_i8", 2, 20, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa2w_i8", 2, 16, 1, nullptr, false, 2048, 128 },
+        { "attn_prefill_h128_gqa2w_i8", 2, 20, 1, nullptr, false, 1024, 128 },
+        { "attn_window_h128_gqa4_i8kv", 4, 5, 1, nullptr, false, 1024, 128 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
