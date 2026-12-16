@@ -1276,6 +1276,9 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* Skip the media encoder for rows a prefix-cache hit already covers. On by default; false
+     * always runs the encoder, for debugging a media/prefix-cache interaction. */
+    bool prefix_cache_media_skip = true;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

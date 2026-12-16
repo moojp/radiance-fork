@@ -386,6 +386,10 @@ struct Item {
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
+    /* Set when a prefix-cache hit already covers every row of this item: the scheduler marks it
+     * encoded without running the tower, and embd stays empty. If an admission later needs rows
+     * this item would have encoded, the item is cleared back to unencoded and encoded then. */
+    bool prefix_covered = false;
     /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
      * instead of burning GPU passes and head-of-line blocking live requests. */
     std::atomic<bool> cancelled{false};

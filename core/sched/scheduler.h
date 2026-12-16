@@ -160,6 +160,12 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* A media item a prefix-cache hit already covers is marked encoded without encoding. If
+     * admission cannot reuse that hit after all (an adoption failure, a capacity rewrite, an
+     * eviction), the request falls back to encoding its media: media_no_skip stops the pre-check
+     * from trusting the next hit, and media_skip_checked records that the one pre-check has run. */
+    bool     media_no_skip = false;
+    bool     media_skip_checked = false;
 
     /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
@@ -928,7 +934,14 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
-    /* Are all of this request's items encoded? The ones that are not are queued for the encoder. */
+    /* The effective prefix length admission could reuse for this request now, with the same
+     * checkpoint, exact-grid, window and drafter-refill rules. Used before encoding to tell whether
+     * a media item's rows are already covered. 0 when nothing can be reused. */
+    int64_t media_prefix_reuse(const Request& r) const;
+    /* True when every media run of `it` ends at or before `reuse`. */
+    bool    media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const;
+    /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
+     * encoded without running the tower; the rest are queued, one Item::queued at a time. */
     bool media_ready(SchedReq& s);
 
     /* Set by shutdown(); add() refuses from then on. */

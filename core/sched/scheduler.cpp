@@ -761,6 +761,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    s.media_no_skip = false;
+    s.media_skip_checked = false;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -2408,6 +2410,38 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         }
     }
 
+    /* A media item marked encoded from a prefix hit has no embeddings, so the reuse admission
+     * finally got must cover every row it expands to. Any cut the hit took after the pre-check (a
+     * restore cut, an adoption or window-seed failure, a capacity rewrite) invalidates that; clear
+     * the covered marks, keep the hit for the retry, and let the encoder run. */
+    if (r.media) {
+        bool need_encoder = false;
+        for (const mm::Placed& p : r.media->items) {
+            const mm::Item& it = *p.item;
+            if (!it.encoded ||
+                (it.prefix_covered && !media_item_covered(r, it, r.n_computed))) {
+                need_encoder = true;
+                break;
+            }
+        }
+        if (need_encoder) {
+            if (r.n_computed > 0 || s.ckpt_src >= 0) undo_hit(s);
+            if (const int wrc = arm_rswa(); wrc < 0) return wrc;
+            if (cfg_.prefix_cache) pc_->hold(r);
+            s.media_no_skip = true;
+            s.media_skip_checked = true;
+            for (mm::Placed& p : r.media->items) {
+                mm::Item& it = *p.item;
+                if (it.prefix_covered) {
+                    it.encoded = false;
+                    it.prefix_covered = false;
+                    it.queued = false;
+                }
+            }
+            return kAdmitWait;
+        }
+    }
+
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
     int64_t want;
@@ -3563,17 +3597,68 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
+int64_t Scheduler::media_prefix_reuse(const Request& r) const {
+    if (!cfg_.prefix_cache || !pc_ || !kv_ || r.prompt.empty()) return 0;
+    /* Read-only lookup: the same capped hit admission would get, but without adopting blocks,
+     * restoring from the host tier, or advancing the cache's use clocks. */
+    HitCap cap;
+    const bool capped = refill_cap(r, &cap);
+    const CacheHit h = pc_->probe_cached(r, capped ? &cap : nullptr);
+    int64_t reuse = h.n_attn_tokens;
+    if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
+    const int64_t last = (int64_t)r.prompt.size() - 1;
+    if (reuse > last) reuse = last;
+    if (reuse < 0) reuse = 0;
+    if (geo_.exact && reuse > 0 &&
+        !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens)) {
+        const int64_t g = geo_.grid_floor(reuse);
+        if (g < reuse) reuse = g;
+    }
+    if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
+    const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
+                         h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
+    if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
+    return reuse;
+}
+
+bool Scheduler::media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const {
+    if (!r.media || reuse <= 0) return false;
+    bool found = false, any_positive = false;
+    for (const mm::RopeLayout::Run& run : r.media->rope.runs) {
+        if (run.item < 0 || (size_t)run.item >= r.media->items.size()) continue;
+        if (r.media->items[(size_t)run.item].item.get() != &it) continue;
+        found = true;
+        if (run.n > 0) any_positive = true;
+        if ((int64_t)run.tok < 0 || (int64_t)run.tok + (int64_t)run.n > reuse) return false;
+    }
+    return found && any_positive;
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
+    Request& r = *s.req;
     bool ready = true;
-    for (mm::Placed& p : s.req->media->items) {
+    const bool can_probe = !s.media_skip_checked && !s.media_no_skip &&
+                           cfg_.prefix_cache && cfg_.prefix_cache_media_skip &&
+                           pc_ && r.n_computed == 0;
+    int64_t reuse = -1;
+    for (mm::Placed& p : r.media->items) {
         mm::Item& it = *p.item;
         if (it.encoded) continue;
+        if (can_probe) {
+            if (reuse < 0) reuse = media_prefix_reuse(r);
+            if (reuse > 0 && media_item_covered(r, it, reuse)) {
+                it.encoded = true;
+                it.prefix_covered = true;
+                continue;
+            }
+        }
         ready = false;
         if (!it.queued) {
             it.queued = true;
             enc_want_.push_back(p.item);
         }
     }
+    if (can_probe) s.media_skip_checked = true;
     return ready;
 }
 

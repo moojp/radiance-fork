@@ -25,6 +25,21 @@
 
 namespace rad {
 
+void* Engine::PinnedBytes::reserve(int64_t want) {
+    if (want <= 0) return p;
+    if (p && bytes >= want) return p;
+    void* np = rad_dev_alloc(want, RAD_MEM_HOST_PINNED);
+    if (!np) return nullptr;
+    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    p = np;
+    bytes = want;
+    return p;
+}
+
+Engine::PinnedBytes::~PinnedBytes() {
+    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+}
+
 int Engine::run_encodes() {
     std::vector<std::shared_ptr<mm::Item>> items;
     sched_.take_encodes(&items);
@@ -237,76 +252,92 @@ int Engine::run_encodes() {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
             const int64_t first = it.row_at(p.seg0);
             const int64_t rows = it.row_at(p.seg0 + p.n_seg) - first;
-            const int64_t bytes = rows * n_embd * (int64_t)sizeof(uint16_t);
             if (!it.types.empty()) {
                 if (enc.n_aux > 0) return finish_copies(RAD_E_UNSUPPORTED);
                 typed.push_back(TypedPart{ &it, row * n_embd * (int64_t)sizeof(uint16_t), rows });
-                row += rows;
-                continue;
-            }
-            const int copy_status = rad_memcpy_async(it.embd.data() + first * n_embd,
-                                     static_cast<const char*>(out) +
-                                         row * n_embd * (int64_t)sizeof(uint16_t),
-                                     bytes, r0.ctx.stream());
-            if (copy_status < 0) return finish_copies(copy_status);
-            for (int tap = 0; tap < enc.n_aux; ++tap) {
-                const int aux_status = rad_memcpy_async(it.aux_embd[(size_t)tap].data() + first * n_embd,
-                                         aux[tap] + row * n_embd * (int64_t)sizeof(uint16_t),
-                                         bytes, r0.ctx.stream());
-                if (aux_status < 0) return finish_copies(aux_status);
             }
             row += rows;
         }
-        /* Sync every rank's stream: the next pass rewrites every rank's staging and arena. */
-        RAD_TRY(finish_copies(RAD_OK));
-
-        /* Typed spans: the image rows take the pass's output, every other position the
-         * encoder's learned row for its type (0 start, 2 newline, 3 end). */
-        if (!typed.empty()) {
-            int64_t ncopy = 0;
-            for (const TypedPart& t : typed)
-                ncopy = std::max(ncopy, t.off / (int64_t)sizeof(uint16_t) + t.rows * n_embd);
-            /* `out` is the encoder's device buffer. The untyped path copies with
-             * rad_memcpy_async; a host memcpy of that pointer faults. */
-            std::vector<uint16_t> host_out((size_t)ncopy, 0);
-            if (ncopy > 0 &&
-                rad_memcpy_async(host_out.data(), out,
-                                 host_out.size() * sizeof(uint16_t), r0.ctx.stream()) < 0)
-                return RAD_E_STATE;
-            auto drain_typed = [&]() {
-                if (rad_stream_sync(r0.ctx.stream()) < 0)
-                    fatal("encoder typed readback did not drain; host staging is still owned");
-            };
-            std::vector<uint16_t> sr((size_t)(4 * n_embd), 0);
-            if (enc.span_rows) {
-                void* sp = r0.ctx.buf_ptr(enc.span_rows);
-                if (sp &&
-                    rad_memcpy_async(sr.data(), sp, (size_t)(4 * n_embd) * sizeof(uint16_t),
-                                     r0.ctx.stream()) < 0) {
-                    drain_typed();
-                    return RAD_E_STATE;
-                }
+        const int64_t total_rows = row;
+        /* One landing buffer for the pass: a device-to-host copy into a pageable host vector
+         * bounces synchronously through the runtime's staging buffer and blocks the step loop
+         * (Engine::Readback's note). Read every produced plane into pinned memory, then copy from
+         * there into the items; the buffer is reused and grows to the largest pass. */
+        const int64_t plane_bytes = total_rows * n_embd * (int64_t)sizeof(uint16_t);
+        void* span_ptr = (!typed.empty() && enc.span_rows)
+            ? r0.ctx.buf_ptr(enc.span_rows) : nullptr;
+        const bool have_span = span_ptr != nullptr;
+        const int64_t span_bytes = have_span
+            ? 4 * n_embd * (int64_t)sizeof(uint16_t) : 0;
+        const int64_t host_bytes = plane_bytes * (1 + enc.n_aux) + span_bytes;
+        char* host = nullptr;
+        std::vector<char> pageable;
+        if (host_bytes > 0) {
+            host = static_cast<char*>(enc_readback_.reserve(host_bytes));
+            if (!host) {
+                pageable.resize((size_t)host_bytes);
+                host = pageable.data();
             }
-            drain_typed();
-            for (const TypedPart& t : typed) {
-                mm::Item& it = *t.it;
-                const uint16_t* src = host_out.data() + t.off / (int64_t)sizeof(uint16_t);
-                it.embd.assign((size_t)it.expand.size() * (size_t)n_embd, 0);
-                int64_t k = 0;
-                for (size_t pos = 0; pos < it.types.size() && pos < it.expand.size(); ++pos) {
-                    const size_t ty = it.types[pos];
-                    const uint16_t* from = src + k * n_embd;
-                    if (ty != 1) {
-                        if (ty > 3) return RAD_E_INVAL;
-                        from = sr.data() + ty * (size_t)n_embd;
-                    }
-                    std::memcpy(it.embd.data() + pos * (size_t)n_embd, from,
-                                (size_t)n_embd * sizeof(uint16_t));
-                    if (ty == 1) ++k;
+            int copy_rc = RAD_OK;
+            if (plane_bytes > 0) {
+                copy_rc = rad_memcpy_async(host, out, plane_bytes, r0.ctx.stream());
+                for (int tap = 0; tap < enc.n_aux && copy_rc >= 0; ++tap)
+                    copy_rc = rad_memcpy_async(host + plane_bytes * (1 + tap), aux[tap],
+                                               plane_bytes, r0.ctx.stream());
+            }
+            if (copy_rc >= 0 && have_span)
+                copy_rc = rad_memcpy_async(host + plane_bytes * (1 + enc.n_aux), span_ptr,
+                                           span_bytes, r0.ctx.stream());
+            if (copy_rc < 0) return finish_copies(copy_rc);
+            RAD_TRY(finish_copies(RAD_OK));
+        } else {
+            RAD_TRY(finish_copies(RAD_OK));
+        }
+        const char* main_host = host;
+        std::vector<uint16_t> zero_span;
+        const uint16_t* span = have_span
+            ? reinterpret_cast<const uint16_t*>(host + plane_bytes * (1 + enc.n_aux))
+            : nullptr;
+        if (!typed.empty() && !span) {
+            zero_span.assign((size_t)(4 * n_embd), 0);
+            span = zero_span.data();
+        }
+        row = 0;
+        for (const BatchBuilder::EncoderPart& p : parts) {
+            mm::Item& it = *const_cast<mm::Item*>(p.item);
+            const int64_t first = it.row_at(p.seg0);
+            const int64_t rows = it.row_at(p.seg0 + p.n_seg) - first;
+            const int64_t bytes = rows * n_embd * (int64_t)sizeof(uint16_t);
+            if (!it.types.empty()) { row += rows; continue; }
+            if (bytes > 0) {
+                std::memcpy(it.embd.data() + first * n_embd,
+                            main_host + row * n_embd * (int64_t)sizeof(uint16_t), (size_t)bytes);
+                for (int tap = 0; tap < enc.n_aux; ++tap)
+                    std::memcpy(it.aux_embd[(size_t)tap].data() + first * n_embd,
+                                host + plane_bytes * (1 + tap) +
+                                    row * n_embd * (int64_t)sizeof(uint16_t), (size_t)bytes);
+            }
+            row += rows;
+        }
+        /* Typed spans: the image rows take the pass's output, every other position the encoder's
+         * learned row for its type (0 start, 2 newline, 3 end). */
+        for (const TypedPart& t : typed) {
+            mm::Item& it = *t.it;
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(main_host + t.off);
+            it.embd.assign((size_t)it.expand.size() * (size_t)n_embd, 0);
+            int64_t k = 0;
+            for (size_t pos = 0; pos < it.types.size() && pos < it.expand.size(); ++pos) {
+                const size_t ty = it.types[pos];
+                const uint16_t* from = src + k * n_embd;
+                if (ty != 1) {
+                    if (ty > 3) return RAD_E_INVAL;
+                    from = span + ty * (size_t)n_embd;
                 }
+                std::memcpy(it.embd.data() + pos * (size_t)n_embd, from,
+                            (size_t)n_embd * sizeof(uint16_t));
+                if (ty == 1) ++k;
             }
         }
-
         if (dump_dir && *dump_dir && !dump_bufs.empty()) {
             for (const DumpBuf& d : dump_bufs) {
                 for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {

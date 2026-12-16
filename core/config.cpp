@@ -1535,6 +1535,11 @@ const std::vector<ConfigOpt>& config_opts() {
 
         opt_opt_i("--image-min-pixels", "N", "an image is resized to at least N pixels (default: the container's)",
                 &Config::image_min_pixels, 1, INT64_MAX, "the container's"),
+        opt_bool("--prefix-cache-media-skip", "BOOL",
+                "true (default): a request whose media rows a prefix-cache hit\n"
+                "                                    already covers skips the encoder; false always encodes\n"
+                "                                    the media (for debugging)",
+                &Config::prefix_cache_media_skip, "true", "false"),
         opt_opt_i("--image-max-pixels", "N", "and to at most N; one encoder pass (--mm-max-patches) still bounds it",
                 &Config::image_max_pixels, 1, INT64_MAX, "the container's"),
         opt_opt_i("--video-min-pixels", "N", "a video's sampled frames together resize to at least N pixels",
