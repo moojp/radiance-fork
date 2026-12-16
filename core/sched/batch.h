@@ -219,6 +219,8 @@ private:
      * slab and never move. */
     struct Set {
         int64_t host_bytes = 0, dev_bytes = 0;
+        int32_t*    h_xslot = nullptr;
+        int32_t*    d_xslot = nullptr;
         /* Everything below `bt_base` is uploaded whole every build. Past it, the card holds every
          * group's block tables at fixed places, while the host span holds the payload (changed
          * table entries, packed) followed by the ranges saying where each run lands (see
@@ -392,6 +394,7 @@ private:
      * (see RadBatch::mm_embd). The staging is refilled only after its last upload has run
      * (`mm_ev_`). */
     bool                   mm_on_ = false;
+    bool                   xr_on_ = false;
     bool                   bidi_on_ = false;   /* RadEncoderDecl::bidirectional */
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */

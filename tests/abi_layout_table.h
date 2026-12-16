@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 50 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 52 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -52,7 +52,7 @@
 { "RadArgs", "world_size", 60, 4 },
 { "RadArgs", "kv_used_max_h", 64, 4 },
 { "RadArgs", "wgp_count", 68, 4 },
-{ "RadBatch", "", 0, 552 },
+{ "RadBatch", "", 0, 568 },
 { "RadBatch", "phase", 0, 4 },
 { "RadBatch", "step", 4, 4 },
 { "RadBatch", "n_tok", 8, 8 },
@@ -124,6 +124,8 @@
 { "RadBatch", "n_mm_aux", 504, 4 },
 { "RadBatch", "mm_aux", 512, 32 },
 { "RadBatch", "filt_b", 544, 8 },
+{ "RadBatch", "enc_item", 552, 4 },
+{ "RadBatch", "cross_slot", 560, 8 },
 { "RadBufDecl", "", 0, 80 },
 { "RadBufDecl", "dtype", 0, 4 },
 { "RadBufDecl", "rank", 4, 4 },
@@ -132,7 +134,7 @@
 { "RadBufDecl", "domain", 60, 4 },
 { "RadBufDecl", "derive", 64, 8 },
 { "RadBufDecl", "kv", 72, 4 },
-{ "RadBuildCtx", "", 0, 240 },
+{ "RadBuildCtx", "", 0, 248 },
 { "RadBuildCtx", "rank", 0, 4 },
 { "RadBuildCtx", "world_size", 4, 4 },
 { "RadBuildCtx", "max_tok", 8, 8 },
@@ -170,6 +172,7 @@
 { "RadBuildCtx", "expert_split", 208, 8 },
 { "RadBuildCtx", "dspark_walk", 216, 4 },
 { "RadBuildCtx", "kv_host_tokens", 224, 8 },
+{ "RadBuildCtx", "media_regions", 240, 8 },
 { "RadBuildCtx", "trunk_shard", 232, 4 },
 { "RadBuildCtx", "attn_shard", 236, 4 },
 { "RadAudioGenBatch", "", 0, 360 },
@@ -391,7 +394,7 @@
 { "RadEncPlane", "kind", 28, 4 },
 { "RadEncPlane", "block", 32, 16 },
 { "RadEncPlane", "extent", 48, 16 },
-{ "RadEncoderDecl", "", 0, 88 },
+{ "RadEncoderDecl", "", 0, 96 },
 { "RadEncoderDecl", "name", 0, 8 },
 { "RadEncoderDecl", "modalities", 8, 4 },
 { "RadEncoderDecl", "patch_dim", 16, 8 },
@@ -404,6 +407,7 @@
 { "RadEncoderDecl", "span_rows", 60, 4 },
 { "RadEncoderDecl", "n_aux", 64, 8 },
 { "RadEncoderDecl", "aux_out", 72, 16 },
+{ "RadEncoderDecl", "per_item_region", 88, 4 },
 { "RadEncoding", "", 0, 568 },
 { "RadEncoding", "scheme", 0, 24 },
 { "RadEncoding", "transform", 24, 24 },

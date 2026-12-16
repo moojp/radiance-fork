@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 52 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -231,7 +231,7 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)248);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -248,7 +248,7 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)552);
+    CHECK_EQ(sizeof(RadBatch), (size_t)568);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
@@ -332,6 +332,13 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
+}
+
+TEST(the_per_item_region_fields_are_appended_past_the_old_ends) {
+    CHECK_EQ(offsetof(RadEncoderDecl, per_item_region), (size_t)88);
+    CHECK_EQ(offsetof(RadBuildCtx, media_regions), (size_t)240);
+    CHECK_EQ(offsetof(RadBatch, enc_item), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, cross_slot), (size_t)560);
 }
 
 RAD_TEST_MAIN()

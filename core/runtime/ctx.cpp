@@ -1040,7 +1040,7 @@ int Ctx::lane_join(int from, int to) {
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552 + 16,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1048,8 +1048,10 @@ static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
 uint64_t Ctx::pass_key(const RadBatch* b) const {
     /* Not recordable: encoder passes are shaped by their media, and passes carrying encoder rows
      * issue the scatter only when they have some (and the second attention over a run read both
-     * ways, n_bidi, only on such a pass). */
-    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask) return 0;
+     * ways, n_bidi, only on such a pass). A step whose sequences name per-item cross regions is
+     * not recordable either: its cross operands are staged from the host identity on the step
+     * that issues them, and a replay would read the staging of whichever step filled it last. */
+    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask || b->cross_slot) return 0;
     /* Auxiliary vision planes are consumed only with media rows, excluded above. */
     /* A plugin with no pass-key callback cannot key a launch that splits its KV by the live
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.

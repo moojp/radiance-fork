@@ -147,6 +147,7 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each sequence's words for the plugin, carved only when the program declared a bound. */
     pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
     pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    pair(&s.h_xslot, &s.d_xslot, xr_on_ ? S : 0);
     static_assert(sizeof(AdvCvecInit) % sizeof(int32_t) == 0, "AdvCvecInit must be int32-aligned");
     pair(&s.h_cvec_init, &s.d_cvec_init,
          proj_on_handle_ != RAD_NULL_HANDLE
@@ -530,6 +531,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
             bidi_grp_ = (int32_t)i;
     lora_on_ = cfg.lora.enabled();
     pw_cap_ = prog.plugin_words;
+    xr_on_ = prog.audio_encoder.per_item_region != 0;
     return RAD_OK;
 }
 
@@ -1394,6 +1396,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         k += e.n_tokens;
         s.h_cu[i + 1] = (int32_t)k;
         s.h_sid[i] = e.card;
+        if (xr_on_) s.h_xslot[i] = e.req && e.req->media && !e.req->media->items.empty()
+                                      ? e.req->media->items[0].item->cross_region
+                                            .load(std::memory_order_relaxed)
+                                      : 0;
         s.h_q[i]   = e.n_tokens;
         s.h_ctx[i] = e.ctx_len;
         s.h_acc[i] = e.n_accepted;
@@ -1577,6 +1583,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.token_ids = on_rank(base, b0, s.d_tok);
         B.positions = on_rank(base, b0, s.d_pos);
         B.positions_h = s.h_pos;
+        if (xr_on_ && n_seq > 0) B.cross_slot = s.h_xslot;
         B.cu_seqlens = on_rank(base, b0, s.d_cu);
         B.seq_ids = on_rank(base, b0, s.d_sid);
         B.n_out = n_out;
@@ -1814,6 +1821,8 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.enc_max_seg = (int32_t)max_seg;
         B.enc_seg_h = enc_seg_h_host_.data();
         B.enc_seg_w = enc_seg_w_host_.data();
+        if (enc.per_item_region && parts.size() == 1)
+            B.enc_item = parts[0].item->cross_region.load(std::memory_order_relaxed);
     }
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;

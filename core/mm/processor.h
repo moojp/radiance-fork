@@ -392,6 +392,7 @@ struct Item {
     /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
      * instead of burning GPU passes and head-of-line blocking live requests. */
     std::atomic<bool> cancelled{false};
+    std::atomic<int32_t> cross_region{-1};
     /* Segments already encoded across prior passes of Engine::run_encodes. Engine thread only. */
     int32_t seg_done = 0;
 

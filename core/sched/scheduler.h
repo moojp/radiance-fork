@@ -411,6 +411,8 @@ public:
     bool     encodes_pending() const;
     bool     encode_due() const;
     bool     has_running() const;
+    static constexpr int64_t kMediaRegions = 8;
+    static int64_t media_region_capacity(const Config& ) { return kMediaRegions; }
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added
@@ -893,6 +895,14 @@ private:
 
     std::vector<std::unique_ptr<SchedReq>> reqs_;   /* by slot */
     std::vector<int32_t> free_slots_;
+    std::vector<int32_t> free_regions_;
+    int32_t lease_region() {
+        if (free_regions_.empty()) return 0;
+        const int32_t r = free_regions_.back();
+        free_regions_.pop_back();
+        return r;
+    }
+    void free_region(int32_t r) { if (r > 0) free_regions_.push_back(r); }
     std::vector<int32_t> free_cards_;   /* card indices not held by any sequence; see SchedReq::card */
     std::unordered_map<uint64_t, int32_t> by_id_;
 

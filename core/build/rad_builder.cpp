@@ -1561,6 +1561,11 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
                          "encoder", nm, (int)d->bidirectional);
         return RAD_E_INVAL;
     }
+    if (d->per_item_region != 0 && d->per_item_region != 1) {
+        err(RAD_E_INVAL, "declare_encoder '%s': per_item_region %d is neither 0 nor 1", nm,
+            (int)d->per_item_region);
+        return RAD_E_INVAL;
+    }
     for (int i = 0; i < d->n_aux; ++i)
         if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel))
             return RAD_E_INVAL;

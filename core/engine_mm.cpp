@@ -161,6 +161,7 @@ int Engine::run_encodes() {
         }
         if (seg == first) break;
         parts.push_back({ &it, first, seg - first });
+        if (enc.per_item_region) break;
         if (one_seg && non_sep_segs > 0) break;
     }
 

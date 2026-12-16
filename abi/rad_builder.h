@@ -356,6 +356,8 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+
+    int64_t  media_regions;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -1138,6 +1140,8 @@ typedef struct RadEncoderDecl {
      * follow out exactly. The core retains them before the next encoder pass. */
     int64_t     n_aux;
     rad_buf     aux_out[RAD_ENCODER_MAX_AUX];
+
+    int32_t     per_item_region;
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);

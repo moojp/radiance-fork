@@ -558,6 +558,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     free_cards_.resize((size_t)cfg.max_seqs);
     for (int64_t c = 0; c < cfg.max_seqs; ++c)
         free_cards_[(size_t)c] = (int32_t)(cfg.max_seqs - 1 - c);   /* 0 is taken first */
+    free_regions_.reserve((size_t)media_region_capacity(cfg));
+    for (int64_t r = media_region_capacity(cfg); r >= 1; --r)
+        free_regions_.push_back((int32_t)r);
     reqs_.reserve((size_t)cfg.max_seqs);
     completed_.reserve((size_t)cfg.max_seqs);
     committed_.reserve((size_t)cfg.max_seqs);
@@ -1390,6 +1393,10 @@ void Scheduler::take_completed(std::vector<uint64_t>* out) {
 void Scheduler::release_locked(SchedReq& s) {
     if (s.pending_free) { free_kv(s); s.pending_free = false; --n_deferred_; }
     if (s.reap_pending) { s.reap_pending = false; --n_deferred_; }
+    if (s.req->media)
+        for (mm::Placed& p : s.req->media->items)
+            if (const int32_t r = p.item->cross_region.exchange(0, std::memory_order_relaxed))
+                free_region(r);
     by_id_.erase(s.req->id);
     s.req.reset();
     free_slots_.push_back(s.slot);
@@ -3570,14 +3577,22 @@ bool Scheduler::prefill_continues() const {
 }
 
 bool Scheduler::media_ready(SchedReq& s) {
+    const bool per_item = prog_ && (prog_->audio_encoder.per_item_region ||
+                                    prog_->encoder.per_item_region);
     bool ready = true;
-    for (mm::Placed& p : s.req->media->items) {
-        mm::Item& it = *p.item;
+    for (size_t n = 0; n < s.req->media->items.size(); ++n) {
+        mm::Item& it = *s.req->media->items[n].item;
         if (it.encoded) continue;
         ready = false;
+        if (per_item && n == 0 &&
+            it.cross_region.load(std::memory_order_relaxed) <= 0) {
+            const int32_t r = lease_region();
+            if (r <= 0) return false;
+            it.cross_region.store(r, std::memory_order_relaxed);
+        }
         if (!it.queued) {
             it.queued = true;
-            enc_want_.push_back(p.item);
+            enc_want_.push_back(s.req->media->items[n].item);
         }
     }
     return ready;

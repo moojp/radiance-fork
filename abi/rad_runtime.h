@@ -398,6 +398,9 @@ typedef struct RadBatch {
     /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
      * payload. Null on every other step. */
     const struct RadFilterBatch* filt_b;
+
+    int32_t        enc_item;
+    const int32_t* cross_slot;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
