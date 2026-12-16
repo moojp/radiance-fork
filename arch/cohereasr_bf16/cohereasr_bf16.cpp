@@ -1,6 +1,7 @@
 #include <arch/rad_arch.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace cohereasr_bf16 {
@@ -148,9 +149,20 @@ struct Encoder {
     rad_weight w_norm = 0, w_bridge = 0;
     rad_buf b_h = 0, b_gu = 0, b_u = 0, b_tmp = 0, b_qkv = 0, b_att = 0;
     rad_buf b_pc1 = 0, b_glu = 0, b_dw = 0, b_pos = 0, b_out = 0;
+    static constexpr int kMaxRegions = 8;
+    int32_t regions = 1;
     rad_buf b_cu = 0, b_cuk = 0;
-    mutable int32_t cuk_host[2] = { 0, 0 };
+    mutable int32_t cuk_host[(kMaxRegions + 1) * 2] = { 0 };
+    int32_t pass_region(const RadBatch* b) const {
+        const int32_t reg = b->enc_item;
+        return reg > 0 && reg <= regions ? reg : 0;
+    }
+    int32_t seq_region(const RadBatch* b, int64_t i) const {
+        const int32_t reg = b->cross_slot ? b->cross_slot[i] : 0;
+        return reg > 0 && reg <= regions ? reg : 0;
+    }
     rad_buf b_bridge = 0;
+    int64_t dhidden = 0;
     rad_op  op_norm = 0, op_bridge = 0;
 
     static bool present(const RadModelMeta* m) {
@@ -191,6 +203,9 @@ int Encoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     head_dim = heads > 0 ? hidden / heads : 0;
     P = ctx->max_audio_frames;
     R = P / merge;
+    regions = ctx->media_regions > 0 && ctx->media_regions <= kMaxRegions
+                  ? (int32_t)ctx->media_regions : 1;
+    dhidden = dec_hidden;
     w0 = mel / 2; w1 = mel / 4; wq = mel >> stages;
     if (mel <= 0 || chan <= 0 || hidden <= 0 || ffn <= 0 || heads <= 0 || depth <= 0 ||
         depth > kMaxEncLayers || conv_k <= 0 || (conv_k & 1) == 0 || stages == 0 ||
@@ -261,14 +276,15 @@ int Encoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     b_dw  = decl_b(b, nm.f("enc.dw"),  RAD_BF16, { R, hidden });
     b_out = decl_b(b, nm.f("enc.out"), RAD_BF16, { R, hidden });
     b_cu  = decl_b(b, nm.f("enc.cu"),  RAD_I32, { 2 }, RAD_BUF_PERSIST);
-    b_cuk = decl_b(b, nm.f("enc.cuk"), RAD_I32, { 2 }, RAD_BUF_PERSIST);
+    b_cuk = decl_b(b, nm.f("enc.cuk"), RAD_I32, { (kMaxRegions + 1) * 2 }, RAD_BUF_PERSIST);
     b_pos = decl_b(b, nm.f("enc.pos"), RAD_I32, { R });
     op_pos = rw(b, RAD_OP(b, "iota",
                           RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("start", 0),
                                      RAD_INT("step", 1)),
                           RAD_NOWEIGHTS),
                 {}, { b_pos });
-    b_bridge = decl_b(b, nm.f("enc.bridged"), RAD_BF16, { R, dec_hidden }, RAD_BUF_PERSIST);
+    b_bridge = decl_b(b, nm.f("enc.bridged"), RAD_BF16,
+                      { (int64_t)(regions + 1) * R, dec_hidden }, RAD_BUF_PERSIST);
 
     L.resize((size_t)depth);
     for (int64_t l = 0; l < depth; ++l) {
@@ -361,6 +377,7 @@ int Encoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
         e.n_embd      = hidden;
         e.out         = b_out;
         e.one_grid    = 1;
+        e.per_item_region = 1;
         RAD_ARCH_TRY(rad_declare_encoder(b, &e));
     }
     rad_note(b, "cohere-asr encoder: %lld mel bins, %lld channels, merge %lld; %lld blocks of "
@@ -444,18 +461,24 @@ void Encoder::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, y.a2, Rn, brows(b_x, Rn), brows(b_tmp, Rn), brows(b_x, Rn));
     }
     RAD_ISSUE_N(c, op_norm, Rn, brows(b_x, Rn), RAD_W(w_norm), brows(b_out, Rn));
-    RAD_ISSUE_N(c, op_bridge, Rn, brows(b_out, Rn), RAD_W(w_bridge), brows(b_bridge, Rn));
+    const int32_t reg = pass_region(batch);
+    RAD_ISSUE_N(c, op_bridge, Rn, brows(b_out, Rn), RAD_W(w_bridge),
+                brow_slice(b_bridge, (int64_t)reg * R, Rn, dhidden));
 
-    cuk_host[1] = (int32_t)Rn;
-    if (void* dst = rad_buf_ptr(c, b_cuk))
-        rad_memcpy_async(dst, cuk_host, sizeof cuk_host, rad_stream(c));
+    if (reg > 0) {
+        cuk_host[reg * 2] = reg * (int32_t)R;
+        cuk_host[reg * 2 + 1] = (int32_t)(reg * R + Rn);
+        if (void* dst = rad_buf_ptr(c, b_cuk))
+            rad_memcpy_async(static_cast<char*>(dst) + reg * 2 * sizeof(int32_t),
+                             &cuk_host[reg * 2], 2 * sizeof(int32_t), rad_stream(c));
+    }
 }
 
 static Encoder g_enc[MAX_SLOTS];
 
 struct Decoder {
     int64_t H = 0, heads = 0, kv_heads = 0, hd = 0, ffn = 0, enc_H = 0, depth = 0, vocab = 0;
-    int64_t T = 0, LR = 0, R = 0, CX = 0, KV = 0, QKV = 0, nseq = 1;
+    int64_t T = 0, LR = 0, R = 0, CX = 0, KV = 0, QKV = 0;
     double  eps = 0.0, theta = 10000.0;
     bool    on = false;
     rad_kvgroup kv = 0;
@@ -486,7 +509,7 @@ struct Decoder {
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
                 const Encoder& enc);
     void step(RadCtx* c, const RadBatch* batch, const Encoder& enc) const;
-    void cross_step(RadCtx* c, const Encoder& enc, int64_t Rn) const;
+    void cross_step(RadCtx* c, const Encoder& enc, int64_t Rn, int32_t reg) const;
 };
 
 int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
@@ -517,7 +540,6 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     KV       = kv_heads * hd;
     QKV      = H + 2 * KV;
     enc_H    = enc.hidden;
-    nseq = ctx->max_seqs > 0 && ctx->max_seqs <= 4096 ? ctx->max_seqs : 1;
     if (H <= 0 || depth <= 0 || depth > kMaxDecLayers || heads <= 0 || kv_heads <= 0 || hd <= 0 ||
         heads % kv_heads || heads * hd != H || ffn <= 0 || vocab <= 0 || !(eps > 0.0) ||
         !(theta > 0.0) || T <= 0 || !enc.on) {
@@ -633,7 +655,6 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
                                           RAD_F64("scale", 1.0 / std::sqrt((double)hd))),
                                RAD_NOWEIGHTS),
                      { b_cq, y.b_k, y.b_v }, { b_att });
-        (void)nseq;
         y.co  = gemm_plain_op(b, 1, dt, T, H, H, y.cross_o, { b_att }, b_tmp);
         y.coad = add_op(b, 1, dt, T, H, b_x, b_tmp, b_x);
 
@@ -643,8 +664,9 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
         y.dn  = gemm_plain_op(b, 1, dt, T, H, ffn, y.ffn_dn, { b_u }, b_tmp);
         y.dna = add_op(b, 1, dt, T, H, b_x, b_tmp, b_x);
 
-        y.b_k = decl_b(b, nm.f("xk.%d", (int)l), RAD_BF16, { R, CX }, RAD_BUF_PERSIST);
-        y.b_v = decl_b(b, nm.f("xv.%d", (int)l), RAD_BF16, { R, CX }, RAD_BUF_PERSIST);
+        const int64_t pool = (int64_t)(enc.regions + 1) * R;
+        y.b_k = decl_b(b, nm.f("xk.%d", (int)l), RAD_BF16, { pool, CX }, RAD_BUF_PERSIST);
+        y.b_v = decl_b(b, nm.f("xv.%d", (int)l), RAD_BF16, { pool, CX }, RAD_BUF_PERSIST);
         y.xk  = gemm_plain_op(b, 1, dt, R, CX, H, y.cross_k, { enc.b_bridge }, y.b_k);
         y.xkn = norm_op(b, 1, dt, R * heads, hd, eps, y.cross_kn, y.b_k, y.b_k);
         y.xv  = gemm_plain_op(b, 1, dt, R, CX, H, y.cross_v, { enc.b_bridge }, y.b_v);
@@ -669,13 +691,16 @@ int Decoder::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ct
     return RAD_OK;
 }
 
-void Decoder::cross_step(RadCtx* c, const Encoder& enc, int64_t Rn) const {
-    const RadOperand bridged = brows(enc.b_bridge, Rn);
+void Decoder::cross_step(RadCtx* c, const Encoder& enc, int64_t Rn, int32_t reg) const {
+    const int64_t base = (int64_t)reg * R;
+    const RadOperand bridged = brow_slice(enc.b_bridge, base, Rn, enc.dhidden);
     for (const Layer& y : L) {
-        RAD_ISSUE_N(c, y.xk, Rn, bridged, RAD_W(y.cross_k), brows(y.b_k, Rn));
-        RAD_ISSUE_N(c, y.xkn, Rn * heads, brows(y.b_k, Rn), RAD_W(y.cross_kn),
-                    brows(y.b_k, Rn));
-        RAD_ISSUE_N(c, y.xv, Rn, bridged, RAD_W(y.cross_v), brows(y.b_v, Rn));
+        RAD_ISSUE_N(c, y.xk, Rn, bridged, RAD_W(y.cross_k),
+                    brow_slice(y.b_k, base, Rn, CX));
+        RAD_ISSUE_N(c, y.xkn, Rn * heads, brow_slice(y.b_k, base, Rn, CX), RAD_W(y.cross_kn),
+                    brow_slice(y.b_k, base, Rn, CX));
+        RAD_ISSUE_N(c, y.xv, Rn, bridged, RAD_W(y.cross_v),
+                    brow_slice(y.b_v, base, Rn, CX));
     }
 }
 
@@ -683,9 +708,9 @@ void Decoder::step(RadCtx* c, const RadBatch* batch, const Encoder& enc) const {
     const int64_t T = batch->n_tok;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     if (!on || !kvb || !kvb->slot_mapping || !kvb->block_table || !kvb->seqused ||
-        batch->n_seq > 1) {
-        rad_step_fail(c, "cohereasr: a trunk step with no self-attention cache bound, or more "
-                         "sequences than the one the encoder pass served");
+        (batch->n_seq > 0 && !batch->cross_slot)) {
+        rad_step_fail(c, "cohereasr: a trunk step without its self-attention cache bounds, or "
+                         "without the per-sequence cross-attention identity the program needs");
         return;
     }
     const RadOperand slot  = praw(kvb->slot_mapping, RAD_I32, T);
@@ -694,7 +719,7 @@ void Decoder::step(RadCtx* c, const RadBatch* batch, const Encoder& enc) const {
     const RadOperand used  = praw(kvb->seqused, RAD_I32, batch->n_seq);
     const RadOperand cu    = praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1);
     const RadOperand pos   = praw(batch->positions, RAD_I32, T);
-    const RadOperand cuk = RAD_B(enc.b_cuk);
+    const int32_t* const cuk_dev = static_cast<const int32_t*>(rad_buf_ptr(c, enc.b_cuk));
 
     RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_embed), brows(b_x, T));
     for (int64_t l = 0; l < depth; ++l) {
@@ -713,8 +738,14 @@ void Decoder::step(RadCtx* c, const RadBatch* batch, const Encoder& enc) const {
         RAD_ISSUE_N(c, y.ln_cross, T, brows(b_x, T), RAD_W(y.n_cross), brows(b_h, T));
         RAD_ISSUE_N(c, y.cq, T, brows(b_h, T), RAD_W(y.cross_q), brows(b_cq, T));
         RAD_ISSUE_N(c, y.cqn, T * heads, brows(b_cq, T), RAD_W(y.cross_qn), brows(b_cq, T));
-        RAD_ISSUE_N(c, y.cross, T, brows(b_cq, T), RAD_B(y.b_k), RAD_B(y.b_v), cu, cuk,
-                    brows(b_att, T));
+        for (int64_t i = 0; i < batch->n_seq; ++i) {
+            const int32_t reg = enc.seq_region(batch, i);
+            RAD_ISSUE_N(c, y.cross, T,
+                        brows(b_cq, T), RAD_B(y.b_k), RAD_B(y.b_v),
+                        praw(batch->cu_seqlens + i, RAD_I32, 2),
+                        praw(cuk_dev + 2 * reg, RAD_I32, 2),
+                        brows(b_att, T));
+        }
         RAD_ISSUE_N(c, y.co, T, brows(b_att, T), RAD_W(y.cross_o), brows(b_tmp, T));
         RAD_ISSUE_N(c, y.coad, T, brows(b_x, T), brows(b_tmp, T), brows(b_x, T));
 
@@ -768,7 +799,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (batch->enc == (int32_t)RAD_MM_AUDIO) {
         const int64_t Rn = batch->enc_n_patch / (enc.merge > 0 ? enc.merge : 1);
         enc.step(c, batch);
-        if (dec.on) dec.cross_step(c, enc, Rn);
+        if (dec.on) dec.cross_step(c, enc, Rn, enc.pass_region(batch));
         return;
     }
     dec.step(c, batch, enc);
