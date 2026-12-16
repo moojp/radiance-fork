@@ -321,13 +321,16 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             if (own - need < mid_sh) mid_sh = own - need;
             ar->mid_shadow = mid_sh;
             /* Match one class's turnover ceiling (RAD_PLACE_TURNOVER_SLOTS widest = half of
-             * two unpooled classes' 2x turnover). Under turnover_adaptive, steady-state turn_now
-             * still tracks 3 * demand_mean_ down to floor, while turn_boost_ can absorb full
-             * 64-move/step bursts across KV recalls without starving. */
+             * two unpooled classes' 2x turnover), capped at 320 MiB/rank so large unsharded
+             * experts on 16 GB cards never dump ~1 GiB of hot lent experts on a transient burst
+             * while sharded experts on 32 GB cards still get the full 160-slot ceiling. */
+            const int64_t max_turn_bytes =
+                std::min<int64_t>(RAD_PLACE_TURNOVER_SLOTS * ar->widest, (int64_t)320 << 20);
             const int64_t turn_cap_slots =
                 cfg.copyless_residents
                     ? sh_slots
-                    : std::min<int64_t>(std::max(cfg.turnover_slots, 0), RAD_PLACE_TURNOVER_SLOTS);
+                    : std::min<int64_t>(std::max(cfg.turnover_slots, 0),
+                                        std::max<int64_t>(sh_slots, max_turn_bytes / ar->widest));
             ar->turn_max = plan.dynamic ? turn_cap_slots * ar->widest : 0;
             const int64_t floor_slots = std::min<int64_t>(
                 turn_cap_slots, std::max<int64_t>(cfg.turnover_floor / 2, 8));
@@ -2804,8 +2807,12 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
     /* Keep one shared shadow runway + adaptive turnover (only when lent capacity is present),
      * plus a small cross-class floor so neither side starves while free bytes sit in the other's
      * interior holes. */
-    const bool has_loans = (ar.lent_offered_bytes(loan_) > 0);
-    const int64_t want_reserve = ar.mid_shadow + (has_loans ? ar.turn_now : 0);
+    const int64_t lent_offered = ar.lent_offered_bytes(loan_);
+    const bool has_loans = (lent_offered > 0);
+    /* Never let turnover reserve exceed half of currently offered lent memory (so a boost on a
+     * tight loan never empties the lent pool). */
+    const int64_t eff_turn = has_loans ? std::min<int64_t>(ar.turn_now, lent_offered / 2) : 0;
+    const int64_t want_reserve = ar.mid_shadow + eff_turn;
     int64_t short_bytes = want_reserve - total_free_bytes;
     const int64_t cross_free = ar.gap() + free_lent_bytes + pending_flex_bytes;
     if (has_loans && cross_free < 4 * ar.widest)
@@ -2879,7 +2886,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                 break;
             }
             own_runway += pools_[(size_t)unit_[(size_t)victim].klass].stride;
-            drained = true;
+            *touched = true;
         }
     }
     if (drained) { *touched = true; return RAD_OK; }
