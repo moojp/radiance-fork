@@ -551,7 +551,7 @@ private:
     std::vector<float>  hann_;          /* the window, float32 as the reference stores it */
     std::vector<double> mel_;           /* [n_mels, fft/2 + 1]: filter b's weight on bin k */
     std::vector<int32_t> mel_lo_, mel_hi_;  /* filter b's nonzero bins, [lo, hi) */
-    std::vector<double> tw_re_, tw_im_;
+    std::vector<double> tw_re_, tw_im_;     /* exp(-2 pi i k / fft), k < fft/2 */
     std::vector<int32_t> brev_;             /* the FFT's bit-reversal permutation */
     std::vector<int32_t> radix_;            /* a non-power-of-two FFT's factors, smallest first */
     std::function<std::vector<int32_t>(const std::string&)> encode_text_;
