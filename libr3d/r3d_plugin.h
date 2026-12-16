@@ -535,8 +535,12 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
 int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
-/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the geometries RDNA3 asks, renamed. */
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the geometries RDNA3 asks, renamed.
+ * h128/gqa8 is Qwen4-35B-A3B's DFlash2 drafter (16 over 2, a 2048-token window), which the RDNA4
+ * catalogue serves at r4d_attn_paged_h128_gqa8w: the bf16 entry is the WMMA prefill wrapper, the
+ * int8 one the windowed kernel at the cache drafter_kv_group pins. */
 int     r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h128_gqa8_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
@@ -544,6 +548,7 @@ int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
 int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_window_h128_scratch  (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
 int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
 

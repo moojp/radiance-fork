@@ -1200,12 +1200,14 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
-/* libhalo's windowed kernels: any q_len, causal or not, `window` a runtime field (head_dim 256 / gqa 2 and 512 / gqa 8 as Gemma 4 asks). They rank below the decode rows. */
+/* libhalo's windowed kernels: any q_len, causal or not, `window` a runtime field (head_dim 256 / gqa 2 and 512 / gqa 8 as Gemma 4 asks; head_dim 128 / gqa 8 as Qwen4-35B-A3B's DFlash2 drafter asks -- 16 query heads over 2 kv heads at a 2048-token window, the band the RDNA4 catalogue serves at r4d_attn_paged_h128_gqa8w). They rank below the decode rows. */
 #define R3D_WIN_C(NAME, HD, G, KV, WMIN)                                                           \
     static const RadConstraint NAME[] = {                                                          \
         C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
+R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 0)
+R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
 R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
@@ -2843,6 +2845,8 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
   nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
   r3dh_rad_attn_window_h##HD##_scratch,                                                             \
   nullptr, nullptr, SH },
+R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)

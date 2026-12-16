@@ -666,6 +666,23 @@ static void check_shapes() {
                   PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
                   PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 1),
                   PI("max_ctx", 132096) } },
+        /* Qwen4-35B-A3B's DFlash2 drafter, batched and beyond the decode band: head_dim 128, eight
+         * queries per KV head over a 2048-token window -- on RDNA4 r4d_attn_paged_h128_gqa8w, on
+         * RDNA3 the window row attn_window_h128_gqa8_*. The verify launch is the drafter's whole
+         * block (q_len 8); decode is q_len 1. The int8 cache is the one drafter_kv_group pins where
+         * the model's cache is i4r/i6r; bf16 covers a bf16 kv-cache-dtype config. */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 4),
+                          PI("max_ctx", 200000) } },
+        { "attn_paged", { PI("q_len", 1), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 4),
+                          PI("max_ctx", 200000) } },
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 16), PI("max_seqs", 4),
+                          PI("max_ctx", 200000) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -7168,6 +7185,18 @@ static void check_attn_decode_h256_i8() {
         { "attn_window_h512_gqa8_i8kv", 8, 1, 1, nullptr, false, 0, 512 },
         { "attn_window_h512_gqa8_i8kv", 8, 9, 1, nullptr, false, 0, 512 },
         { "attn_qrow_h512_gqa8_i8kv", 8, 5, 1, nullptr, false, 0, 512 },
+        /* Qwen4-35B-A3B's DFlash2 drafter: head_dim 128, gqa 8 over a 2048-token window -- the band
+         * the df2 containers resolve to on RDNA3 (attn_window_h128_gqa8_*). q_len 8 is the drafter's
+         * whole block verify, q_len 1 its decode; causal and not, over the int8 cache drafter_kv_group
+         * pins where the model's cache is i4r/i6r and over bf16. Context 2500 reaches past the
+         * window, 100 does not. */
+        { "attn_window_h128_gqa8_i8kv", 8, 1, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa8_i8kv", 8, 8, 1, nullptr, false, 2048, 128 },
+        /* Non-causal rides at window 0: the oracle windows causal rows only, so at context 2500 a
+         * non-causal windowed row disagrees with it by construction (the h128/gqa4 cases above). */
+        { "attn_window_h128_gqa8_i8kv", 8, 8, 0, nullptr, false, 0, 128 },
+        { "attn_window_h128_gqa8_bf16kv", 8, 1, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa8_bf16kv", 8, 8, 1, nullptr, true, 2048, 128 },
         { "attn_window_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },
         { "attn_qrow_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024, 256 },
         { "attn_qrow_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },

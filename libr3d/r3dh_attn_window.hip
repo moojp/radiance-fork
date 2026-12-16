@@ -1378,6 +1378,14 @@ int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
     return r3dh_win::launch_attn<128, 8, 0>(a, s);
 }
 
+/* The windowed kernel at the DFlash2 drafter's geometry (h128/gqa8) over the int8 cache: the row
+ * df2 containers resolve to, where the bf16 entry above is the WMMA prefill wrapper. The drafter's
+ * kv group is pinned to i8 wherever the model's cache is i4r/i6r (rad_arch.h's drafter_kv_group),
+ * so this is the entry the container's band needs at every q_len, causal or not. */
+int r3dh_rad_attn_window_h128_gqa8_i8(const RadArgs* a, RadStream s) {
+    return r3dh_win::launch_attn<128, 8, 2>(a, s);
+}
+
 /* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the two geometries. */
 #define R3DH_WIN_DEF(HD, G)                                                                        \
     int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
@@ -1402,6 +1410,7 @@ R3DH_WIN_TREE_DEF(256, 2)
 #undef R3DH_WIN_TREE_DEF
 
 /* Called at declare with no tensors: the partials are capped, so the size is a constant. */
+int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
 int64_t r3dh_rad_attn_window_h256_scratch(const RadArgs*) { return r3dh_win::scratch_need<256>(); }
 int64_t r3dh_rad_attn_window_h512_scratch(const RadArgs*) { return r3dh_win::scratch_need<512>(); }
 
