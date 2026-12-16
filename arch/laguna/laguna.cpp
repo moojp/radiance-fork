@@ -55,6 +55,7 @@ struct Model {
     Geom    g{};
     bool    iqr = false;
     rad_kvgroup kv = 0;
+    rad_kvgroup kv_win = 0;    /* the 36 sliding layers: paged, bounded by sliding_window */
     rad_buf x = 0, h = 0, hq8 = 0, hs8 = 0, hout = 0, logits = 0;
     rad_weight tok = 0, norm = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, final_norm = 0, gather = 0, logits_op = 0;
@@ -229,6 +230,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     kd.head_dim = g.head_dim;
     m.kv = rad_decl_kv_group(b, m.nm.f("kv_attn"), &kd);
     if (!m.kv) return RAD_E_INVAL;
+    /* Sliding layers keep only the last sliding_window positions, so they get their own
+     * RAD_KV_WINDOW group (as gptoss does) instead of full-length pages in kv_attn: the
+     * worst-case KV reservation drops from 48 full layers to 12 (~4x). */
+    RadKVGroupDecl kw = kd;
+    kw.kind = RAD_KV_WINDOW;
+    kw.window = rad_meta_geti(meta, "sliding_window", 512);
+    m.kv_win = rad_decl_kv_group(b, m.nm.f("kv_win"), &kw);
+    if (!m.kv_win) return RAD_E_INVAL;
     g.kv_dtype = rad_dtype_name(kd.dtype);
 
     const int64_t T = g.max_tok, E = g.n_embd;
@@ -452,7 +461,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         a.gatebuf = decl_b(b, m.nm.f("blk.%lld.attn_gate", (long long)l), RAD_BF16, {T, a.heads});
         if (!a.qb || !a.kb || !a.vb || !a.attn || !a.gatebuf) return RAD_E_INVAL;
 
-        a.kv = m.kv;
+        a.kv = a.local ? m.kv_win : m.kv;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, a.kv));
         a.anorm = norm(a.an, m.x, m.h, E, T);
         a.qp = gemm(a.qdim, E, a.q, m.h, a.qb);
