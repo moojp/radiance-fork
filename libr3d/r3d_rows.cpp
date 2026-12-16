@@ -794,6 +794,12 @@ static const RadConstraint cQuantFp8[]   = { C_IN("dtype", "bf16"), C_EQ("group"
 static const RadConstraint cQuantActFp8G32[] = {
     C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+/* libhalo's scale_rows (r3dh_scale_rows.hip): the shared expert's one-scalar row gate. The kernel
+ * serves act none/sigmoid; the selftest's make_params emits the plain form for this op. */
+extern "C" int r3dh_rad_scale_rows(const RadArgs*, RadStream);
+static const RadConstraint cScaleRows[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
@@ -1564,6 +1570,31 @@ static const RadConstraint cHcaAttn[] = {
     C_LE("heads", 64),  C_GE("ratio", 0),     C_GE("window", 1),     C_GE("block_size", 1),
     C_LE("block_size", 256), C_IN("dtype", "bf16")
 };
+/* libr4d's wide-head dense rows at 640 and 1024 (r3dh_attn_wide.hip: libhalo's wide kernel at
+ * those widths; the kernel and the entry checks are libhalo's). */
+static const RadConstraint cAttnDenseH640[] = {
+    C_EQ("head_dim", 640), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH1024[] = {
+    C_EQ("head_dim", 1024), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+/* libhalo's Nemotron embedder attention (r3dh_nemotron.hip): eager whole-segment, non-causal. */
+static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M", 1),
+                                                 C_LE("M", 2147483647), C_EQ("head_dim", 64),
+                                                 C_EQ("causal", 0) };
+static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1),
+                                                  C_LE("M", 2147483647), C_EQ("head_dim", 128),
+                                                  C_EQ("causal", 0) };
+/* libhalo's SAM tower attention (r3dh_sam_attn.hip). */
+static const RadConstraint cSamAttn[] = {
+    C_EQ("head_dim", 64), C_IN("dtype", "bf16"),
+};
+/* libr4d's UMT5 attention (r3dh_attn_umt5.hip): the geometry is fixed (head_dim 64, <= 512 tokens). */
+static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+/* libr4d's Inkling 2 block-attention residuals (r3dh_attn_res_mix.hip). */
+static const RadConstraint cAttnResMixMulti[] = {
+    C_GE("n_state", 0), C_LE("n_state", 15), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cConv2dBf16[] = { C_IN("dtype", "bf16") };
 
 static int r3d_conv_geom(const RadParam* p, int n_p, const RadTensor* pl, int n,
@@ -2315,6 +2346,56 @@ ROW_DEV_NOTUNE("hca_attn_bf16", "hca_attn", "attn",
     "bf16 Q/cache/out, f32 or bf16 sinks, f32 online softmax and split merge",
     R3D_PRIO_ONLY, cHcaAttn, r3dh_rad_hca_attn, r3dh_rad_hca_attn_scratch, nullptr, nullptr, r3d_shape_hca_attn),
 
+/* libr4d's two wide widths, on libhalo's wide kernel instantiated at them (r3dh_attn_wide.hip). */
+ROW_DEV_NOTUNE("attn_dense_h640_bf16", "attn_dense", "attn",
+    "one 640-wide head over every pixel in each video frame",
+    "head_dim 640 split across eight waves, 16 queries a workgroup",
+    "dense varlen attention over cu_seqlens, bidirectional (no window, blocks or cu_div)",
+    R3D_PRIO_ONLY, cAttnDenseH640, r3dh_rad_attn_dense_wide),
+ROW_DEV_NOTUNE("attn_dense_h1024_bf16", "attn_dense", "attn",
+    "one 1024-wide head over every pixel in each video frame",
+    "head_dim 1024 split across eight waves, 16 queries a workgroup",
+    "dense varlen attention over cu_seqlens, bidirectional (no window, blocks or cu_div)",
+    R3D_PRIO_ONLY, cAttnDenseH1024, r3dh_rad_attn_dense_wide),
+
+/* ---- the Nemotron embedder's eager attention (r3dh_nemotron.hip) ------------------------------ */
+ROW_DEV_NOTUNE("embed_attn_h64_bf16", "embed_attn", "attn",
+    "Three-pass BF16 eager whole-segment attention",
+    "head_dim 64, pitched active rows",
+    "bf16",
+    R3D_PRIO_ONLY, cNemotronAttn64, r3dh_rad_embed_attn, r3dh_nemotron_scratch),
+ROW_DEV_NOTUNE("embed_attn_h128_bf16", "embed_attn", "attn",
+    "Three-pass BF16 eager whole-segment attention",
+    "head_dim 128, pitched active rows",
+    "bf16",
+    R3D_PRIO_ONLY, cNemotronAttn128, r3dh_rad_embed_attn, r3dh_nemotron_scratch),
+
+/* ---- the SAM tower's windowed attention (r3dh_sam_attn.hip) ------------------------------------ */
+ROW_DEV_NOTUNE("sam_attn_bf16", "sam_attn", "attn",
+    "Unlimited-OCR's SAM tower attention: windowed tiles with a decomposed relative-position term",
+    "head_dim 64; any grid, window and segment count (a segment is one grid_h*grid_w); q/k/v/out at their own row pitch (column slices of one fused projection); rel_pos tables of any row count >= 1 (a table that is not 2*tile-1 rows is linear-resampled on read)",
+    "bf16 query / key / value / out and rel_pos tables, i32 cu_seqlens, fp32 accumulate",
+    R3D_PRIO_ONLY, cSamAttn, r3dh_rad_sam_attn),
+
+/* ---- UMT5's signed relative-position attention (r3dh_attn_umt5.hip, from libr4d) --------------- */
+ROW_DEV_NOTUNE("attn_umt5_bf16", "attn_umt5", "attn",
+    "UMT5 signed relative-position attention",
+    "head_dim 64, up to 512 tokens per sequence",
+    "bf16 operands and learned bias, f32 softmax",
+    R3D_PRIO_ONLY, cAttnUmt5, r3dh_rad_attn_umt5),
+
+/* ---- Inkling 2's block-attention residuals (r3dh_attn_res_mix.hip, from libr4d) ---------------- */
+ROW_DEV_NOTUNE("attn_res_mix3_bf16", "attn_res_mix3", "norm",
+    "Inkling 2 three-query block attention residuals sharing states and cur reads, optional gains",
+    "any M and n; n_state <= 15; register-cached fast path when n_state <= 4 and n <= 3072",
+    "bf16 states, cur and y0..y2; f32 q0..q2; optional f32 or bf16 w0..w2",
+    R3D_PRIO_ONLY, cAttnResMixMulti, r3dh_rad_attn_res_mix3, nullptr, nullptr, nullptr, r3d_shape_attn_res_mix3),
+
+ROW_DEV_NOTUNE("attn_res_mix4_bf16", "attn_res_mix4", "norm",
+    "Inkling 2 four-query block attention residuals sharing states and cur reads",
+    "any M and n; n_state <= 15; register-cached fast path when n_state <= 4 and n <= 3072",
+    "bf16 states, cur and y0..y3; f32 q0..q3",
+    R3D_PRIO_ONLY, cAttnResMixMulti, r3dh_rad_attn_res_mix4, nullptr, nullptr, nullptr, r3d_shape_attn_res_mix4),
 ROW_DEV_NOTUNE("conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
     "2D convolution over NHWC activations (halo_conv2d_nhwc.hip): implicit GEMM over tap-major weights",
     "any NHWC shape, k=1/3, stride=1/2, same/valid pad, optional 2x nearest upsample",
@@ -2411,6 +2492,13 @@ ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "n a multiple of 32, group 32; the same kernel as quant_act_fp8_bf16 at its group, ue8m0 0 only, as that row",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
     R3D_PRIO_ONLY, cQuantActFp8G32, r3d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_quant_act_fp8),
+
+ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
+    "one scalar a row, optionally through a sigmoid, broadcast across the row",
+    "any M and n; the scalar stream is [M] or [M, 1]",
+    "bf16 in and out, fp32 arithmetic",
+    R3D_PRIO_ONLY, cScaleRows, r3dh_rad_scale_rows, nullptr, nullptr, nullptr, r3d_shape_scale_rows),
+
 ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
     "symmetric per-(row, group) int8: scale = amax / 127, 1 for an all-zero group, ties to even",
     "group 128; n a multiple of 4; a wave covers four columns a lane, so a lane's codes are one dword and a wave's are 128 contiguous bytes",

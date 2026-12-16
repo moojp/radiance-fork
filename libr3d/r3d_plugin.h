@@ -149,6 +149,18 @@ int r3dh_rad_vha_postmix_finish(const RadArgs* a, RadStream s);
 int r3dh_rad_hca_compress(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_hca_attn_scratch(const RadArgs* a);
 int r3dh_rad_hca_attn(const RadArgs* a, RadStream s);
+/* --- r3dh_nemotron.hip (libhalo's halo_nemotron_bf16.hip) --- */
+int64_t r3dh_nemotron_scratch(const RadArgs* a);
+int r3dh_rad_embed_attn(const RadArgs* a, RadStream s);
+/* --- r3dh_sam_attn.hip (libhalo's halo_sam_attn_bf16.hip) --- */
+int r3dh_rad_sam_attn(const RadArgs* a, RadStream s);
+/* --- r3dh_attn_umt5.hip (libr4d's r4d_attn_dense_bf16.hip UMT5 section) --- */
+int r3dh_rad_attn_umt5(const RadArgs* a, RadStream s);
+/* --- r3dh_attn_res_mix.hip (libr4d's r4d_inkling.hip attn_res_mix3/4 section) --- */
+int r3dh_rad_attn_res_mix3(const RadArgs* a, RadStream s);
+int r3dh_rad_attn_res_mix4(const RadArgs* a, RadStream s);
+/* --- r3dh_attn_wide.hip (libhalo's halo_attn_gen.hip wide kernel at 640/1024) --- */
+int r3dh_rad_attn_dense_wide(const RadArgs* a, RadStream s);
 int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
 int halo_rad_lora_shrink(const RadArgs* a, RadStream s);
 int halo_rad_lora_expand(const RadArgs* a, RadStream s);
@@ -402,6 +414,8 @@ int r3d_shape_mla_attn_paged  (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_gather_rows     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_scatter_rows    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_quant_act_fp8   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gate_quant_fp8  (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_scale_rows      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_had_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
