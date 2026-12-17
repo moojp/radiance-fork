@@ -1428,6 +1428,12 @@ typedef struct RadGeneratorDecl {
     int64_t     vit_short_min, vit_short_max;
     /* 1: a reference picture is cut to its multiple from the top-left corner; 0: centred. */
     int32_t     ref_crop_top_left;
+
+    /* ---- appended with MOSS-Image's reference pictures */
+    /* JOINT_STEP: the most rows of prompt after `drop_prefix` a conditioning keeps when
+     * `cond_rows` also holds room for pictures a request may not carry; a longer prompt is
+     * refused. 0: the prompt may take what its pictures leave of `cond_rows`. */
+    int64_t     text_rows;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */

@@ -305,7 +305,8 @@ TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+    CHECK_EQ(offsetof(RadGeneratorDecl, text_rows), (size_t)536);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)544);
 }
 
 /* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */
