@@ -168,6 +168,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
+| `edit-lora` | none | An image model's edit adapter, `NAME` or `NAME:SCALE` from its `lora` or `lora-dir`: every `/v1/images/edits` request runs with it alone, and one naming adapters of its own is refused. Set it on the model, not under `defaults:` |
 | `control-vector` | off | Additive or CAST v3 geometry-preserving steering vector file(s); up to 2 stacked slots |
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |

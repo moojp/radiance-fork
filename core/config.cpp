@@ -11,6 +11,7 @@
 #include "sample/host_ref.h"
 #include "server/oai.h"
 #include "server/http.h"
+#include "server/loras.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
 #include "util/kernel_list.h"
@@ -1004,14 +1005,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs with; an edit that names adapters of its own is\n"
                 "                                    refused. Generations are unchanged",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
-                    const char* colon = std::strrchr(v, ':');
-                    char* end = nullptr;
-                    const double w = colon ? std::strtod(colon + 1, &end) : 1.0;
-                    if (colon && (end == colon + 1 || *end || !std::isfinite(w))) colon = nullptr;
-                    c->lora.edit.assign(v, colon ? (size_t)(colon - v) : std::strlen(v));
-                    c->lora.edit_scale = colon ? w : 1.0;
-                    if (c->lora.edit.empty()) { RAD_ERR("--edit-lora wants NAME[:SCALE], got '%s'", v); return false; }
-                    return true;
+                    if (server::split_lora(v, &c->lora.edit, &c->lora.edit_scale)) return true;
+                    RAD_ERR("--edit-lora wants NAME or NAME:SCALE, got '%s'", v);
+                    return false;
                 },
                 [](const Config& c) {
                     return c.lora.edit.empty() ? std::string("none")
