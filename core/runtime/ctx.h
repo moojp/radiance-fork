@@ -46,6 +46,14 @@ struct CtOpen;
 struct CtState;
 struct GtState;
 struct GtOpen;
+struct GtSnapshot {
+    bool        on = false;
+    int         dev = -1;
+    std::string arch;
+    int64_t     experts = 0, slab_bytes = 0;
+    int64_t     passes = 0, expert_runs = 0, rows = 0, pads = 0, empty = 0, failed = 0;
+    int64_t     bytes_read = 0, act_bytes = 0, busy_ns = 0, wait_ns = 0;
+};
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -385,6 +393,7 @@ public:
     void ct_close();
     bool ct_on() const { return ct_ != nullptr; }
     bool gt_on() const { return gt_ != nullptr; }
+    GtSnapshot gt_snapshot() const;
     /* Whether the GPU tail mirrored this layer (`gt_serves`, gputail.cpp). The routed block posts the
      * mailbox for a layer EITHER arm can serve, and the two arms' predicates are not the same one:
      * the CPU arm reads plain int8 planes, the tail reads whatever its own row was given. */

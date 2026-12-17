@@ -334,6 +334,9 @@ private:
     /* --expert-pin-top: a decode-hot resident the planner pinned is never a demotion candidate,
      * even where a later pass made its unit movable again. */
     std::vector<uint8_t> pinned_;
+    /* GPU-tail-claimed units: their fallback tier is Tier::SSD, but in normal operation they run
+     * in place on the tail card's VRAM rather than streaming across PCIe. */
+    std::vector<uint8_t> tail_;
     std::vector<int32_t> layer_of_;
     /* Bit 0: promoted before. Bit 1: demoted before. Feeds the readmit counters. */
     std::vector<uint8_t> ever_;

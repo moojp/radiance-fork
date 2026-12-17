@@ -35,29 +35,31 @@ void snapshot_from(const SchedMetrics& m, LiveSnapshot* out) {
 
 namespace {
 
-/* Tier -> colour, in rad::Tier order: VRAM, HostPinned, HostPageable, SSD, Mapped. Green is
- * resident, red is on disk, so the plane shows at a glance where the model lives. */
+/* Tier -> colour, in rad::Tier order: VRAM, HostPinned, HostPageable, SSD, Mapped, plus GPU tail
+ * (kLiveTierTail). Green is resident, cyan is tail VRAM, red is on disk. */
 const char* tier_colour(uint8_t t) {
     switch (t) {
         case 0: return "\033[32m";   /* VRAM */
         case 1: return "\033[33m";   /* host, pinned */
         case 2: return "\033[35m";   /* host, pageable */
         case 4: return "\033[36m";   /* the container's mapping */
+        case kLiveTierTail: return "\033[36m"; /* GPU tail VRAM */
         default: return "\033[31m";  /* SSD */
     }
 }
 /* Tier names, in rad::Tier order. */
 const char* const kTierNames[kLiveTiers] = {"vram", "pinned", "host", "ssd", "mapped"};
 
-/* How slow a tier is to read, in rad::Tier order, for a column's worst tier: SSD is the slowest,
- * so it outranks the mapping though it comes first in the enum. */
-const uint8_t kTierRank[kLiveTiers] = {0, 1, 2, 4, 3};
+/* How slow a tier is to read, in rad::Tier order + kLiveTierTail, for a column's worst tier: SSD
+ * is the slowest, so it outranks the mapping though it comes first in the enum. */
+const uint8_t kTierRank[kLiveTiers + 1] = {0, 2, 3, 5, 4, 1};
 
 char tier_glyph(uint8_t t) {
     switch (t) {
         case 0: return '#';
         case 1: return '+';
         case 2: return '-';
+        case kLiveTierTail: return '=';
         default: return '.';
     }
 }
@@ -246,8 +248,11 @@ std::string LiveView::render_line(const LiveSnapshot& s) const {
         o += " experts";
         for (int t = 0; t < kLiveTiers; ++t)
             o += std::string(" ") + kTierNames[t] + "=" + std::to_string(s.experts.units[t]);
+        if (s.experts.tail_units > 0)
+            o += " gpu_tail=" + std::to_string(s.experts.tail_units);
         o += " resident=" + f2(s.experts.n_units
-                                   ? 100.0 * (double)s.experts.units[0] / (double)s.experts.n_units
+                                   ? 100.0 * (double)(s.experts.units[0] + s.experts.tail_units) /
+                                         (double)s.experts.n_units
                                    : 0.0) + "%";
         /* Hit rate, which residency does not imply: a plan holding most units still misses on
          * most tokens if the hot ones are outside. */
@@ -327,6 +332,15 @@ std::string LiveView::render_screen(const LiveSnapshot& s) const {
          * share differ because the tiers hold different weight classes. */
         char tl[192];
         for (int t = 0; t < kLiveTiers; ++t) {
+            if (t == 1 && s.experts.tail_units > 0) {
+                snprintf(tl, sizeof tl, "%s%c %-8s\033[0m %s  %s  %s   ",
+                         tier_colour(kLiveTierTail), tier_glyph(kLiveTierTail),
+                         "gpu tail",
+                         grouped(s.experts.tail_units).c_str(),
+                         share((double)s.experts.tail_units / (double)s.experts.n_units).c_str(),
+                         size_iec(s.experts.tail_bytes).c_str());
+                o += tl;
+            }
             if (!s.experts.units[t]) continue;
             snprintf(tl, sizeof tl, "%s%c %-6s\033[0m %s  %s  %s   ",
                      tier_colour((uint8_t)t), tier_glyph((uint8_t)t),
@@ -353,7 +367,7 @@ std::string LiveView::render_screen(const LiveSnapshot& s) const {
                     size_t idx = (size_t)l * s.experts.n_experts + e + k;
                     if (idx >= s.experts.tier.size()) continue;
                     const uint8_t t = s.experts.tier[idx];
-                    if (t < kLiveTiers && kTierRank[t] > kTierRank[worst]) worst = t;
+                    if (t <= kLiveTierTail && kTierRank[t] > kTierRank[worst]) worst = t;
                 }
                 o += tier_colour(worst);
                 o += tier_glyph(worst);

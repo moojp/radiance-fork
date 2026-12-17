@@ -37,8 +37,9 @@ struct CardStat {
 
 /* rad::kTierCount, restated so this header need not include the program description (a tier
  * arrives here as a byte). liveview.cpp static_asserts that the two agree, since the per-tier
- * arrays below are indexed by tier. */
-enum { kLiveTiers = 5 };
+ * arrays below are indexed by tier. `kLiveTierTail` tags GPU-tail-claimed units in the plane
+ * bitmap without altering rad::Tier. */
+enum { kLiveTiers = 5, kLiveTierTail = 5 };
 
 /* The expert plane and the placement engine's activity on it.
  *
@@ -59,6 +60,10 @@ struct ExpertPlane {
      * SSD bucket. `bytes` is this rank's shard, which is what must add up against the VRAM bar. */
     int64_t units[kLiveTiers] = {0};
     int64_t bytes[kLiveTiers] = {0};
+    /* GPU-tail-claimed units: their cold fallback is Tier::SSD, but they execute in place on the
+     * tail card's VRAM and are tallied separately so they are not reported as SSD-resident. */
+    int64_t tail_units = 0;
+    int64_t tail_bytes = 0;
     int64_t n_units = 0;           /* expert units in the plan; not n_layers * n_experts, which
                                     * counts cells a ragged model never had */
     int64_t total_bytes = 0;
@@ -178,6 +183,15 @@ struct PassStat {
     int64_t dispatched = 0, unordered = 0;
 };
 
+struct GpuTailStat {
+    bool        present = false;
+    int         dev = -1;
+    std::string arch;
+    int64_t     experts = 0, slab_bytes = 0;
+    int64_t     passes = 0, expert_runs = 0, rows = 0, pads = 0, empty = 0, failed = 0;
+    int64_t     bytes_read = 0, act_bytes = 0, busy_ns = 0, wait_ns = 0;
+};
+
 struct LiveSnapshot {
     int64_t     step = 0;
     std::string model;
@@ -193,6 +207,7 @@ struct LiveSnapshot {
     ExpertPlane           experts;
     LinkStat              link;
     PassStat              passes;
+    GpuTailStat           gpu_tail;
 };
 
 void snapshot_from(const SchedMetrics& m, LiveSnapshot* out);

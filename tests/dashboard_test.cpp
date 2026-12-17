@@ -124,6 +124,13 @@ void populated(LiveSnapshot& s) {
     s.link.kv_streaming = true; s.link.kv_stream_active = true; s.link.kv_stream_bytes = 600;
     s.passes.present = true;
     s.passes.played = 10; s.passes.recorded = 2;
+    s.gpu_tail.present = true;
+    s.gpu_tail.dev = 0; s.gpu_tail.arch = "gfx1201";
+    s.gpu_tail.experts = 1368; s.gpu_tail.slab_bytes = 4LL << 30;
+    s.gpu_tail.passes = 100; s.gpu_tail.expert_runs = 800; s.gpu_tail.rows = 12000;
+    s.gpu_tail.pads = 400; s.gpu_tail.empty = 1; s.gpu_tail.failed = 0;
+    s.gpu_tail.bytes_read = 2000LL << 20; s.gpu_tail.act_bytes = 120LL << 20;
+    s.gpu_tail.busy_ns = 50000000; s.gpu_tail.wait_ns = 25000000;
 }
 
 struct Dash {
@@ -375,6 +382,7 @@ TEST(every_field_the_page_reads_is_one_the_routes_emit) {
         { "draft_positions", &stats["draft_positions"][0] },
         { "experts", &stats["experts"] },
         { "tiers", &stats["experts"]["tiers"][0] },
+        { "gpu_tail", &stats["gpu_tail"] },
         { "sessions", &sessions },
         { "session", &sessions["sessions"][0] },
     };
@@ -414,7 +422,7 @@ TEST(the_sampler_yields_every_charted_figure_from_the_stats_route) {
     for (const char* k : { "decode", "prefill", "running", "waiting", "preempted", "flight", "hit", "kvUsed", "kvCap",
                            "kvKept", "kvRead", "jobRun", "jobDone", "prefillRate", "reqRate", "stepAny", "step",
                            "accept", "tokStep", "lkAr", "lkUp", "lkDn", "lkSsd", "lkStream", "expHit", "expIn",
-                           "expOut", "encBusy", "encRate", "encPatch", "encWait", "dropVram", "dropDead",
+                           "expOut", "gtAct", "gtPass", "gtWait", "gtRows", "gtBw", "encBusy", "encRate", "encPatch", "encWait", "dropVram", "dropDead",
                            "dropHost", "dropToHost", "dropRun", "dropHit", "snapRet", "snapFull", "snapTtl",
                            "snapRel", "snapDead" }) {
         CHECK(have.count(k) == 1);
@@ -473,6 +481,75 @@ TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     CHECK_EQ(p.kv_tokens_total, (int64_t)(200 * 16));
     CHECK_EQ(p.kv_tokens_used, (int64_t)(190 * 16));
     CHECK_EQ(p.kv_tokens_max, (int64_t)(100 * 16));
+}
+
+TEST(gpu_tail_metrics_emitted_only_when_armed) {
+    server::Metrics m("m", 4096);
+    CHECK(!has(m.render(), "radiance:gpu_tail_"));
+
+    server::GpuTailCounters g;
+    g.on = true;
+    g.experts = 1368;
+    g.slab_bytes = 4LL << 30;
+    g.passes = 42;
+    g.expert_runs = 300;
+    g.rows = 5000;
+    g.pads = 120;
+    g.empty = 2;
+    g.failed = 1;
+    g.bytes_read = 900LL << 20;
+    g.act_bytes = 40LL << 20;
+    g.busy_ns = 12500000;
+    g.wait_ns = 7500000;
+    m.sample_gpu_tail(g);
+    const std::string out = m.render();
+    CHECK(has(out, "radiance:gpu_tail_slab_bytes{"));
+    CHECK(has(out, "radiance:gpu_tail_experts{"));
+    CHECK(has(out, "radiance:gpu_tail_passes_total{"));
+    CHECK(has(out, "radiance:gpu_tail_rows_total{"));
+    CHECK(has(out, "radiance:gpu_tail_bytes_read_total{"));
+    CHECK(has(out, "radiance:gpu_tail_busy_seconds_total{"));
+    CHECK(has(out, "radiance:gpu_tail_wait_seconds_total{"));
+    CHECK(has(out, "radiance:gpu_tail_failed_passes_total{"));
+}
+
+TEST(gpu_tail_units_appear_in_their_own_tier_bucket_not_ssd) {
+    StatsScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.live = [](LiveSnapshot& s) {
+        s.experts.n_layers = 1;
+        s.experts.n_experts = 4;
+        s.experts.tier = { 0, (uint8_t)kLiveTierTail, (uint8_t)kLiveTierTail, (uint8_t)kLiveTierTail };
+        s.experts.units[0] = 1;
+        s.experts.bytes[0] = 3 << 20;
+        s.experts.tail_units = 3;
+        s.experts.tail_bytes = 9 << 20;
+        s.experts.n_units = 4;
+        s.experts.total_bytes = 12 << 20;
+        s.experts.layer_units = { 4 };
+        s.experts.layer_resident = { 4 };
+    };
+    ServerOptions o;
+    o.model_id = "dash";
+    o.max_seqs = 4;
+    Server srv(d, o);
+    const HttpResponse r = srv.router().call("GET", "/stats");
+    REQUIRE_EQ(r.status, 200);
+    const json st = json::parse(r.body);
+    CHECK(st["experts"].value("tiered", false));
+    const json& tiers = st["experts"]["tiers"];
+    REQUIRE_EQ(tiers.size(), (size_t)kTierCount + 1);
+    CHECK_EQ(tiers[0].value("name", ""), std::string("vram"));
+    CHECK_EQ(tiers[0].value("units", (int64_t)0), (int64_t)1);
+    CHECK_EQ(tiers[1].value("name", ""), std::string("gpu tail"));
+    CHECK_EQ(tiers[1].value("units", (int64_t)0), (int64_t)3);
+    CHECK_EQ(tiers[1].value("bytes", (int64_t)0), (int64_t)(9 << 20));
+    /* SSD bucket stays zero when the experts live on the GPU tail. */
+    CHECK_EQ(tiers[4].value("name", ""), std::string("ssd"));
+    CHECK_EQ(tiers[4].value("units", (int64_t)0), (int64_t)0);
 }
 
 RAD_TEST_MAIN()

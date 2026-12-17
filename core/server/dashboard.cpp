@@ -722,14 +722,16 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["bytes"]      = s.experts.total_bytes;
             e["movable"]    = s.experts.movable;
             e["heat"]       = s.experts.heat_enabled;
-            /* True when any unit lives below the VRAM tier: only then are there hits to rate or
-             * moves to count. */
+            /* True when any unit lives below the rank VRAM tier (including the GPU tail): only
+             * then are there hits to rate or moves to count. */
             {
-                int64_t below = 0;
+                int64_t below = s.experts.tail_units;
                 for (int t = 1; t < kTierCount; ++t) below += s.experts.units[t];
                 e["tiered"] = below > 0;
             }
-            /* One named row per tier, so the page holds no copy of the enum's order. */
+            /* One named row per tier, so the page holds no copy of the enum's order. When a GPU
+             * tail holds units, insert its row right after VRAM so accelerator tiers read together
+             * and tail experts are not misreported as SSD. */
             json tiers = json::array();
             for (int t = 0; t < kTierCount; ++t) {
                 json r;
@@ -737,6 +739,13 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                 r["units"] = s.experts.units[t];
                 r["bytes"] = s.experts.bytes[t];
                 tiers.push_back(std::move(r));
+                if (t == (int)Tier::VRAM && s.experts.tail_units > 0) {
+                    json tr;
+                    tr["name"]  = "gpu tail";
+                    tr["units"] = s.experts.tail_units;
+                    tr["bytes"] = s.experts.tail_bytes;
+                    tiers.push_back(std::move(tr));
+                }
             }
             e["tiers"] = std::move(tiers);
             e["layer_units"]    = s.experts.layer_units;
@@ -812,6 +821,24 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                 l["ar_uncounted_calls"] = s.link.ar_uncounted_calls;
             }
             o["link"] = std::move(l);
+        }
+        if (s.gpu_tail.present) {
+            o["gpu_tail"] = {
+                { "dev",         s.gpu_tail.dev },
+                { "arch",        s.gpu_tail.arch },
+                { "experts",     s.gpu_tail.experts },
+                { "slab_bytes",  (double)s.gpu_tail.slab_bytes },
+                { "passes",      s.gpu_tail.passes },
+                { "expert_runs", s.gpu_tail.expert_runs },
+                { "rows",        s.gpu_tail.rows },
+                { "pads",        s.gpu_tail.pads },
+                { "empty",       s.gpu_tail.empty },
+                { "failed",      s.gpu_tail.failed },
+                { "bytes_read",  (double)s.gpu_tail.bytes_read },
+                { "act_bytes",   (double)s.gpu_tail.act_bytes },
+                { "busy_ns",     (double)s.gpu_tail.busy_ns },
+                { "wait_ns",     (double)s.gpu_tail.wait_ns },
+            };
         }
         if (s.passes.present) {
             json p;

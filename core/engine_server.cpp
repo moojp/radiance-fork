@@ -124,19 +124,26 @@ int Engine::run_server() {
                     const MoveUnit& mu = p.units[u];
                     if (mu.expert < 0 || mu.layer < 0) continue;
                     const Tier t = live_tier ? heat.tier_published((int32_t)u) : mu.tier;
+                    const bool on_tail = mu.tail && t == Tier::SSD;
                     s.experts.tier[(size_t)mu.layer * (size_t)n_expert + (size_t)mu.expert]
-                        = (uint8_t)t;
+                        = on_tail ? (uint8_t)server::kLiveTierTail : (uint8_t)t;
                     /* Count residency over units, not plane cells: the plane is a rectangle a
                      * model need not fill (a draft head's expert count can differ), and empty
-                     * cells default to VRAM. */
-                    const int ti = (int)t >= 0 && (int)t < kTierCount ? (int)t : (int)Tier::SSD;
-                    s.experts.units[ti]++;
-                    s.experts.bytes[ti] += mu.bytes;
+                     * cells default to VRAM. GPU-tail-claimed units live in the tail card's VRAM
+                     * (Tier::SSD is only their cold fallback on disk), so tally them separately. */
+                    if (on_tail) {
+                        s.experts.tail_units++;
+                        s.experts.tail_bytes += mu.bytes;
+                    } else {
+                        const int ti = (int)t >= 0 && (int)t < kTierCount ? (int)t : (int)Tier::SSD;
+                        s.experts.units[ti]++;
+                        s.experts.bytes[ti] += mu.bytes;
+                    }
                     s.experts.n_units++;
                     s.experts.total_bytes += mu.bytes;
                     if (mu.movable) s.experts.movable++;
                     s.experts.layer_units[(size_t)mu.layer]++;
-                    if (t == Tier::VRAM) s.experts.layer_resident[(size_t)mu.layer]++;
+                    if (t == Tier::VRAM || on_tail) s.experts.layer_resident[(size_t)mu.layer]++;
                 }
                 s.experts.promotions   = (int64_t)ms.promotions;
                 s.experts.demotions    = (int64_t)ms.demotions;
@@ -276,6 +283,28 @@ int Engine::run_server() {
             if (s.link.kv_streaming)
                 s.link.kv_stream_bytes =
                     (int64_t)ranks_[0]->kv.stream_stats().bytes_in * (int64_t)ranks_.size();
+            s.gpu_tail = {};
+            for (const auto& rk : ranks_) {
+                const GtSnapshot gt = rk->ctx.gt_snapshot();
+                if (!gt.on) continue;
+                if (!s.gpu_tail.present) {
+                    s.gpu_tail.present = true;
+                    s.gpu_tail.dev = gt.dev;
+                    s.gpu_tail.arch = gt.arch;
+                }
+                s.gpu_tail.experts     += gt.experts;
+                s.gpu_tail.slab_bytes  += gt.slab_bytes;
+                s.gpu_tail.passes      += gt.passes;
+                s.gpu_tail.expert_runs += gt.expert_runs;
+                s.gpu_tail.rows        += gt.rows;
+                s.gpu_tail.pads        += gt.pads;
+                s.gpu_tail.empty       += gt.empty;
+                s.gpu_tail.failed      += gt.failed;
+                s.gpu_tail.bytes_read  += gt.bytes_read;
+                s.gpu_tail.act_bytes   += gt.act_bytes;
+                s.gpu_tail.busy_ns     += gt.busy_ns;
+                s.gpu_tail.wait_ns     += gt.wait_ns;
+            }
         }
     };
 
@@ -283,6 +312,31 @@ int Engine::run_server() {
     d.sched = &sched_bridge;
     d.background = &background_jobs_;
     d.front = front_;
+    bool any_gt = false;
+    for (const auto& rk : ranks_) if (rk->ctx.gt_on()) { any_gt = true; break; }
+    if (any_gt) {
+        d.gpu_tail_stats = [this] {
+            server::GpuTailCounters c;
+            for (const auto& rk : ranks_) {
+                const GtSnapshot gt = rk->ctx.gt_snapshot();
+                if (!gt.on) continue;
+                c.on = true;
+                c.experts     += gt.experts;
+                c.slab_bytes  += gt.slab_bytes;
+                c.passes      += gt.passes;
+                c.expert_runs += gt.expert_runs;
+                c.rows        += gt.rows;
+                c.pads        += gt.pads;
+                c.empty       += gt.empty;
+                c.failed      += gt.failed;
+                c.bytes_read  += gt.bytes_read;
+                c.act_bytes   += gt.act_bytes;
+                c.busy_ns     += gt.busy_ns;
+                c.wait_ns     += gt.wait_ns;
+            }
+            return c;
+        };
+    }
     /* Disaggregated prefill (docs/DISAGG.md): either end only with the tiers' transfer on, which
      * is what gives the engine a parcel layout. */
     if (!gen_ && parcel_layout_.valid() &&

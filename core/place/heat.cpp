@@ -25,6 +25,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     movable_.assign(n, 0u);
     evictable_.assign(n, 0u);
     pinned_.assign(n, 0u);
+    tail_.assign(n, 0u);
     layer_of_.assign(n, -1);
     bytes_.assign(n, 0);
     ever_.assign(n, 0u);
@@ -76,6 +77,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         bytes_[u] = mu.bytes;
         movable_[u] = mu.movable ? 1u : 0u;
         pinned_[u] = mu.pinned ? 1u : 0u;
+        tail_[u] = mu.tail ? 1u : 0u;
         if (mu.movable) ++movable;
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
@@ -343,6 +345,7 @@ void HeatEngine::set_movable(int32_t unit, bool movable) {
 void HeatEngine::set_place(int32_t unit) {
     const size_t u = (size_t)unit, p = (size_t)pos_[u];
     const bool vram = tier_[u] == Tier::VRAM;
+    const bool on_acc = vram || tail_[u] != 0;
     /* Two candidate lists share rank 2/1 (heat.h): promotions rank movable units off the
      * device; demotions rank movable -- or hot-cache -- units on it. A hot-cache unit joins
      * only the demotion end, and only while resident. A pinned resident (main) is never a
@@ -351,8 +354,10 @@ void HeatEngine::set_place(int32_t unit) {
     rank_as_[p] = busy_[u] ? 0u
         : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
         : (movable_[u] ? 1u : 0u);
-    routed_as_[p] = vram ? 2u : 1u;
-    miss_bytes_[p] = vram ? 0 : bytes_[u];
+    /* A GPU-tail unit runs in place on the tail card's VRAM rather than streaming across PCIe:
+     * count it as accelerator-resident for hit rate and charge zero host-stream bytes. */
+    routed_as_[p] = on_acc ? 2u : 1u;
+    miss_bytes_[p] = on_acc ? 0 : bytes_[u];
 }
 
 void HeatEngine::end_rebuild(size_t slot) {

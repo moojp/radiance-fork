@@ -6019,4 +6019,54 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
     }
 }
 
+TEST(gpu_tail_units_count_as_resident_with_zero_host_stream_bytes) {
+    Fixture f;
+    build_moe_layers(f, 1, 8, 1 * MiB, MiB / 2);
+    Config c = make_config("expert_tiered", 17);
+    const int64_t reserve = file_stage_reserve(MiB + MiB / 2, true);
+    c.host_pool_mib = (reserve + 16 * MiB) / MiB;
+    c.weights_disk_tier = true;
+    Plan plan;
+    std::vector<TailClaim> claims = { {0, 4}, {0, 5}, {0, 6}, {0, 7} };
+    {
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        in.tail = &claims;
+        REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK);
+    }
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, HeatParams{}), RAD_OK);
+    /* Find one rank-VRAM expert, one pinned host expert, and one GPU-tail expert. */
+    int32_t e_vram = -1, e_host = -1, e_tail = -1;
+    int64_t host_bytes = 0;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.layer != 0 || mu.expert < 0) continue;
+        if (mu.tail && e_tail < 0) e_tail = mu.expert;
+        else if (!mu.tail && mu.tier == Tier::VRAM && e_vram < 0) e_vram = mu.expert;
+        else if (!mu.tail && mu.tier != Tier::VRAM && e_host < 0) { e_host = mu.expert; host_bytes = mu.bytes; }
+    }
+    REQUIRE(e_vram >= 0 && e_host >= 0 && e_tail >= 0);
+
+    int32_t counts[8] = {};
+    counts[e_vram] = 2;
+    counts[e_tail] = 5;
+    h.observe(0, counts, 8, 1.0f);
+    HeatStats st = h.stats();
+    CHECK_EQ(st.routed, (uint64_t)2);
+    CHECK_EQ(st.routed_resident, (uint64_t)2);
+    CHECK_EQ(st.stream_bytes, (uint64_t)0);
+    /* Tail unit must not be proposed for promotion even with high heat. */
+    Swap sw;
+    CHECK(!h.pick(&sw));
+
+    /* Routing a non-tail host expert still counts as a miss and bills stream_bytes. */
+    int32_t counts2[8] = {};
+    counts2[e_host] = 1;
+    counts2[e_tail] = 1;
+    h.observe(0, counts2, 8, 1.0f);
+    st = h.stats();
+    CHECK_EQ(st.routed, (uint64_t)4);
+    CHECK_EQ(st.routed_resident, (uint64_t)3);
+    CHECK_EQ(st.stream_bytes, (uint64_t)host_bytes);
+}
+
 RAD_TEST_MAIN()

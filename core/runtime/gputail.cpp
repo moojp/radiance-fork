@@ -1540,17 +1540,35 @@ void gt_worker(GtState& x) {
         }
         last = seq;
         const uint64_t t0 = rad_mono_ns();
-        if (pub_ns && t0 > pub_ns) x.st.wait_us += (double)(t0 - pub_ns) * 1e-3;
+        uint64_t wait_delta_ns = 0;
+        if (pub_ns && t0 > pub_ns) {
+            wait_delta_ns = t0 - pub_ns;
+            x.st.wait_us += (double)wait_delta_ns * 1e-3;
+        }
         pub_ns = 0;
         const GtOut o = gt_dispatch(x);
         const uint64_t t1 = rad_mono_ns();
-        x.st.busy_us += (double)(t1 - t0) * 1e-3;
-        x.st.max_pass_us = std::max(x.st.max_pass_us, (double)(t1 - t0) * 1e-3);
-        if (t1 - t0 > 1000000ull) ++x.st.slow_passes;
+        const uint64_t busy_delta_ns = t1 > t0 ? (t1 - t0) : 0;
+        x.st.busy_us += (double)busy_delta_ns * 1e-3;
+        x.st.max_pass_us = std::max(x.st.max_pass_us, (double)busy_delta_ns * 1e-3);
+        if (busy_delta_ns > 1000000ull) ++x.st.slow_passes;
+        auto publish_live = [&] {
+            x.live.passes.store(x.st.layers, std::memory_order_relaxed);
+            x.live.expert_runs.store(x.st.jobs, std::memory_order_relaxed);
+            x.live.rows.store(x.st.rows, std::memory_order_relaxed);
+            x.live.pads.store(x.st.pads, std::memory_order_relaxed);
+            x.live.empty.store(x.st.empty, std::memory_order_relaxed);
+            x.live.failed.store(x.st.failed, std::memory_order_relaxed);
+            x.live.bytes_read.store(x.st.bytes, std::memory_order_relaxed);
+            x.live.act_bytes.store(x.st.act_bytes, std::memory_order_relaxed);
+            if (busy_delta_ns) x.live.busy_ns.fetch_add(busy_delta_ns, std::memory_order_relaxed);
+            if (wait_delta_ns) x.live.wait_ns.fetch_add(wait_delta_ns, std::memory_order_relaxed);
+        };
         if (o.rc == GtRc::Fail) {
             /* NOTHING is published: ct_merge's watchdog fires, the rank's card recomputes this
              * layer's tail jobs itself, and the next ct_post declines to claim the mailbox. */
             ++x.st.failed;
+            publish_live();
             if (++x.fails_in_row <= 4)
                 RAD_WARN("rank %d: gpu tail: mailbox %u (layer %d, %d rows) failed: %s (%d); "
                          "nothing published, so the card's own fallback serves the layer",
@@ -1571,20 +1589,7 @@ void gt_worker(GtState& x) {
         }
         if (x.split) x.st.split_us[6] += (double)(rad_mono_ns() - p0) * 1e-3;
         pub_ns = t1;
-        if (t1 - x.last_log_ns > 10000000000ull) {
-            x.last_log_ns = t1;
-            RAD_INFO("rank %d: gpu tail (card %d, %s): %llu layer-passes, %.2f rows and %.2f experts "
-                     "a pass, %.1f us a pass, %.1f GB/s of expert bytes actually read, %.1f us "
-                     "waiting, %llu pad rows, %llu empty, %llu failed",
-                     x.rank, x.dev, x.arch.c_str(), (unsigned long long)x.st.layers,
-                     x.st.layers ? (double)x.st.rows / (double)x.st.layers : 0.0,
-                     x.st.layers ? (double)x.st.jobs / (double)x.st.layers : 0.0,
-                     x.st.layers ? x.st.busy_us / (double)x.st.layers : 0.0,
-                     x.st.busy_us > 0 ? (double)x.st.bytes / (x.st.busy_us * 1e3) : 0.0,
-                     x.st.layers ? x.st.wait_us / (double)x.st.layers : 0.0,
-                     (unsigned long long)x.st.pads, (unsigned long long)x.st.empty,
-                     (unsigned long long)x.st.failed);
-        }
+        publish_live();
     }
     rad_dev_set(x.home);
 }
@@ -3120,7 +3125,6 @@ void Ctx::gt_open(const GtOpen& o) {
     for (const GtLayer& L : x->layers)
         if (L.bound) ++n_layers_bound;
     x->slots = (int)mirrored;
-    x->last_log_ns = rad_mono_ns();
     GtState* xs = x.get();
     gt_ = std::move(x);
     try {
@@ -3218,6 +3222,28 @@ void gt_check_report(int rank, GtState& x) {
 }
 
 }  /* namespace */
+
+GtSnapshot Ctx::gt_snapshot() const {
+    GtSnapshot s;
+    if (!gt_) return s;
+    const GtState& x = *gt_;
+    s.on = true;
+    s.dev = x.dev;
+    s.arch = x.arch;
+    s.experts = x.slots;
+    s.slab_bytes = x.slab_bytes;
+    s.passes = (int64_t)x.live.passes.load(std::memory_order_relaxed);
+    s.expert_runs = (int64_t)x.live.expert_runs.load(std::memory_order_relaxed);
+    s.rows = (int64_t)x.live.rows.load(std::memory_order_relaxed);
+    s.pads = (int64_t)x.live.pads.load(std::memory_order_relaxed);
+    s.empty = (int64_t)x.live.empty.load(std::memory_order_relaxed);
+    s.failed = (int64_t)x.live.failed.load(std::memory_order_relaxed);
+    s.bytes_read = (int64_t)x.live.bytes_read.load(std::memory_order_relaxed);
+    s.act_bytes = (int64_t)x.live.act_bytes.load(std::memory_order_relaxed);
+    s.busy_ns = (int64_t)x.live.busy_ns.load(std::memory_order_relaxed);
+    s.wait_ns = (int64_t)x.live.wait_ns.load(std::memory_order_relaxed);
+    return s;
+}
 
 void Ctx::gt_close() {
     if (!gt_) return;

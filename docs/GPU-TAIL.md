@@ -142,8 +142,11 @@ models:
     the mailbox while the tail owns experts of the layer (`declined`), the engine stops with an
     `ERR` naming the layer rather than serving corrupt output.
 
-At shutdown, the close summary prints layer-pass counts, mean experts/rows per pass, pass wall time
-vs wait time, effective VRAM bandwidth, quiet/failed passes, and merge poll counts.
+Live telemetry is exposed on `/metrics` (`radiance:gpu_tail_*` gauges and counters, omitted when
+GPU tailing is off) and in the dashboard Performance view (`/stats` `gpu_tail` + pass time and
+throughput charts). At shutdown, the close summary logs layer-pass counts, mean experts/rows per
+pass, pass wall time vs wait time, effective VRAM bandwidth, quiet/failed passes, and merge poll
+counts.
 
 ## Measured
 

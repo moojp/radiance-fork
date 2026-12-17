@@ -74,6 +74,7 @@
  * reused rather than invented.
  */
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -451,6 +452,13 @@ struct GtStats {
     uint64_t conv_experts = 0;
 };
 
+/* Thread-safe live counters updated once per pass by gt_worker and read on scrape by /metrics
+ * and /stats without locking the dispatch path. */
+struct GtLive {
+    std::atomic<uint64_t> passes{0}, expert_runs{0}, rows{0}, pads{0}, empty{0}, failed{0};
+    std::atomic<uint64_t> bytes_read{0}, act_bytes{0}, busy_ns{0}, wait_ns{0};
+};
+
 struct GtState {
     /* The card. `dev` is the tail's device index, as --device numbers them; `home` is the rank's
      * own card, which the teardown rebinds the calling thread to. */
@@ -537,9 +545,9 @@ struct GtState {
     bool        started = false;
     bool        stop = false;
     bool        warned_ag = false;   /* the mailbox's scale group disagreed with the op's, once */
-    uint64_t    last_log_ns = 0;
     uint32_t    fails_in_row = 0;    /* consecutive mailboxes that published nothing */
     GtStats     st;
+    GtLive      live;
 
     /* Out of line (gputail.cpp): it destroys the unique_ptrs above, whose types this header does not
      * complete. */
