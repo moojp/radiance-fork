@@ -45,8 +45,10 @@
  * keys followed by the pictures' (`attn_cross`). The core lays a picture's latent rows into every
  * entry (the JOINT_STEP layout); the plugin drops them from the pass it runs (plan_refs). One
  * picture is in flight at a time (kMaxLanes), so one set of keys and values serves. They take 42
- * blocks x 2 x 3072 bf16 values a picture token, about 2.4 GB at tp 1 for each picture a request
- * may carry, so they are declared only with the option.
+ * blocks x 2 x 3072 bf16 values a picture token, 2.2 GiB at tp 1 for each picture a request may
+ * carry (with the encoder's working set about 2.5 GiB), so they are declared only with the
+ * option. The store keeps the prompt's rows alone, and a prompt may not take the rows the core
+ * reserves for pictures a request does not carry.
  *
  * ============================== TWO RANKS ==============================
  *
@@ -159,12 +161,24 @@ struct DitLayer {
     rad_op op_kvcap = 0, op_kvj = 0, op_xattn = 0;
 };
 
+/* A denoising pass with reference pictures, as the plugin runs it: the core lays each entry out
+ * as [prompt | pictures | image], and the pictures' rows are left out, since their keys and values
+ * are the COND pass's. `src` names each row's source as RadGenBatch::src does (a store row at
+ * `cond_rows` a lane and branch, or an image row), `cu` bounds each entry's rows and `img` places
+ * the compact image order's rows. Each entry's attention reads its own keys and then the pictures'
+ * `nr`: `ck` bounds those runs, and `kv` names each key's source for gather_rows2 -- the pictures'
+ * cache row k, or -(1 + r) for row r of the pass. */
+struct RefPlan {
+    std::vector<int32_t> src, cu, ck, kv, img;
+};
+
 struct Model {
     Names nm{""};
     Geom  gt{}, gd{};
     int64_t max_tok = 0;
-    /* A conditioning's rows: the prompt's, then the reference pictures' (`ref_rows` for
-     * `max_refs` of them, 0 without the `references` option). */
+    /* A conditioning's rows in the store: the prompt's. The core's conditioning also lays out the
+     * reference pictures (`ref_rows` for `max_refs` of them, 0 without the `references` option),
+     * which the store does not keep (REFERENCE PICTURES). */
     int64_t cond_rows = kMaxCond;
     int64_t max_refs = 0, ref_rows = 0;
     int64_t pass_rows = 0;
@@ -239,6 +253,11 @@ struct Model {
     rad_op  op_ri = 0;
     rad_buf b_kv = 0, b_kvj = 0, b_jsrc = 0, b_jcu = 0, b_jck = 0, b_jkv = 0, b_jimg = 0,
             b_kidx = 0, b_rcu = 0;
+    /* The plan on the device and what it was made from (S, the entries, their lanes and the
+     * pictures' rows): a request's steps share one. `kidx_up`: b_kidx holds its identity. */
+    mutable RefPlan              plan;
+    mutable std::vector<int32_t> plan_key;
+    mutable bool                 kidx_up = false;
 
     /* ---- the decoder */
     Vae        dec{};
@@ -260,7 +279,7 @@ static const RadOptionSpec kOptions[] = {
       "reference pictures for /v1/images/edits: none, or prefix-t0, each picture encoded once at "
       "timestep 0 attending only to the pictures, its keys and values kept for every block and "
       "attended by the prompt and the image (what edit adapters for this model are trained on; "
-      "about 2.4 GB of VRAM at tp 1 for each picture --image-gen-max-refs allows, 1 by default)" },
+      "about 2.5 GiB of VRAM at tp 1 for each picture --image-gen-max-refs allows, 1 by default)" },
     { "tp-split", RAD_OPT_ENUM, "auto", kTpSplitValues, 3,
       "what two cards divide: branches, the whole model on each card and one of a guided step's "
       "two passes each (faster, the one-card picture, more VRAM a card); weights, every linear "
@@ -712,15 +731,17 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* ---- the reference pictures' keys and values, an entry's own joined to them, and the plan
      * arrays that address both (plan_refs) */
+    /* An entry's keys are its rows and the pictures'. */
+    const int64_t KR = R + 2 * kMaxLanes * m.ref_rows;
     if (m.max_refs) {
         const int64_t E = 2 * kMaxLanes + 1;
         m.b_kv   = decl_b(b, nm.f("dit.refkv"), RAD_BF16, { g.n_layer * m.ref_rows, 2 * qd },
                           RAD_BUF_PERSIST);
-        m.b_kvj  = decl_b(b, nm.f("dit.kvj"), RAD_BF16, { R, 2 * qd });
+        m.b_kvj  = decl_b(b, nm.f("dit.kvj"), RAD_BF16, { KR, 2 * qd });
         m.b_jsrc = decl_b(b, nm.f("dit.jsrc"), RAD_I32, { R }, RAD_BUF_PERSIST);
         m.b_jcu  = decl_b(b, nm.f("dit.jcu"), RAD_I32, { E }, RAD_BUF_PERSIST);
         m.b_jck  = decl_b(b, nm.f("dit.jck"), RAD_I32, { E }, RAD_BUF_PERSIST);
-        m.b_jkv  = decl_b(b, nm.f("dit.jkv"), RAD_I32, { R }, RAD_BUF_PERSIST);
+        m.b_jkv  = decl_b(b, nm.f("dit.jkv"), RAD_I32, { KR }, RAD_BUF_PERSIST);
         m.b_jimg = decl_b(b, nm.f("dit.jimg"), RAD_I32, { R }, RAD_BUF_PERSIST);
         m.b_kidx = decl_b(b, nm.f("dit.kidx"), RAD_I32, { m.ref_rows }, RAD_BUF_PERSIST);
         m.b_rcu  = decl_b(b, nm.f("dit.rcu"), RAD_I32, { 2 }, RAD_BUF_PERSIST);
@@ -782,7 +803,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         L.op_attn = dit_attn_dense(b, "attn_dense", R, hd, g.gqa(), 0, { m.b_qkv }, m.b_attn, R);
         if (m.max_refs) {
             L.op_kvcap = rows_op(b, "gather_rows", m.ref_rows, 2 * qd, { m.b_qkv }, { m.b_kv });
-            L.op_kvj = rows_op(b, "gather_rows2", R, 2 * qd, { m.b_kv, m.b_qkv }, { m.b_kvj });
+            L.op_kvj = rows_op(b, "gather_rows2", KR, 2 * qd, { m.b_kv, m.b_qkv }, { m.b_kvj });
             L.op_xattn = dit_attn_dense(b, "attn_cross", R, hd, g.gqa(), 0, { m.b_qkv, m.b_kvj },
                                         m.b_attn);
             if (!L.op_kvcap || !L.op_kvj || !L.op_xattn) return RAD_E_INVAL;
@@ -1160,9 +1181,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.ref_rows = m.max_refs * ref_tokens_max();
     /* The conditioning rides in every denoising step (JOINT_STEP), so a pass is the conditioning
      * and the image together, twice with guidance: `probe()` states that sum to the core, which is
-     * what --max-model-len must cover. */
-    m.cond_rows = kMaxCond + m.ref_rows;
-    m.pass_rows = std::max<int64_t>(m.gt.max_tok, 2 * (m.cond_rows + m.max_tok));
+     * what --max-model-len must cover. The core's pass also carries the pictures' rows, which the
+     * plugin's pass leaves out; their own pass is `ref_rows` at most. */
+    m.cond_rows = kMaxCond;
+    m.pass_rows = std::max({ m.gt.max_tok - 2 * m.ref_rows, m.ref_rows,
+                             2 * (m.cond_rows + m.max_tok) });
 
     /* ---- in issue order: the two unused sub-models, the trunk, the text refiner, the DiT, the
      * decoder (whose latent buffers the DiT declares). */
@@ -1228,10 +1251,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.cfg_original = 0;
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
-        d.cond_rows = m.cond_rows;
-        /* With pictures the conditioning's rows outnumber the trunk's, so a longer prompt is cut
-         * to the trunk's rows instead of refused. */
-        if (m.max_refs) d.max_text_tokens = kMaxCond;
+        d.cond_rows = m.cond_rows + m.ref_rows;
+        if (m.max_refs) d.text_rows = m.cond_rows;
         /* Unused: the positions are the plugin's own [4, rows] buffer. */
         d.rope_hw_scale = 1.0;
         d.rope_text_l = 0;
@@ -1352,17 +1373,6 @@ static void write_ref_positions(RadCtx* c, const RadGenBatch* G, const Model& m,
         }
     }
 }
-
-/* A denoising pass with reference pictures, as the plugin runs it: the core lays each entry out
- * as [prompt | pictures | image], and the pictures' rows are left out, since their keys and values
- * are the COND pass's. `src` names each row's source as RadGenBatch::src does (a store row at
- * `cond_rows` a lane and branch, or an image row), `cu` bounds each entry's rows and `img` places
- * the compact image order's rows. Each entry's attention reads its own keys and then the pictures'
- * `nr`: `ck` bounds those runs, and `kv` names each key's source for gather_rows2 -- the pictures'
- * cache row k, or -(1 + r) for row r of the pass. */
-struct RefPlan {
-    std::vector<int32_t> src, cu, ck, kv, img;
-};
 
 static void plan_refs(int64_t S, const int32_t* entry_h, const int32_t* lane, int64_t cond_rows,
                       int64_t nr, RefPlan* p) {
@@ -1626,13 +1636,16 @@ static void step_refs(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
     static thread_local std::vector<int32_t> rcu, kidx;
     rcu = { 0, (int32_t)nr };
-    kidx.resize((size_t)nr);
-    for (int64_t k = 0; k < nr; ++k) kidx[(size_t)k] = (int32_t)k;
-    if (!upload(c, m.b_rcu, rcu) || !upload(c, m.b_kidx, kidx)) {
+    if (!m.kidx_up) {
+        kidx.resize((size_t)m.ref_rows);
+        for (int64_t k = 0; k < m.ref_rows; ++k) kidx[(size_t)k] = (int32_t)k;
+    }
+    if (!upload(c, m.b_rcu, rcu) || (!m.kidx_up && !upload(c, m.b_kidx, kidx))) {
         rad_step_fail(c, "mossimage: uploading the reference pictures' rows failed");
         return;
     }
     rad_stream_sync(rad_stream(c));
+    m.kidx_up = true;
     write_ref_positions(c, G, m, nr);
 
     RAD_ISSUE_N(c, m.op_temb, 1, praw(G->sigma, RAD_F32, 1), brows(m.b_tpr, 1));
@@ -1724,16 +1737,25 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const int32_t* src_d = G->src;
     const int32_t* img_d = G->img_rows;
     RefRows rr{};
-    if (nr > 0) {
-        static thread_local RefPlan plan;
-        plan_refs(S, G->entry_h, G->lane_dh, m.cond_rows, nr, &plan);
-        if (!upload(c, m.b_jsrc, plan.src) || !upload(c, m.b_jcu, plan.cu) ||
-            !upload(c, m.b_jck, plan.ck) || !upload(c, m.b_jkv, plan.kv) ||
-            !upload(c, m.b_jimg, plan.img)) {
-            rad_step_fail(c, "mossimage: uploading the denoising plan failed");
-            return;
+    /* The store keeps `cond_rows` a lane and branch where the core's `src` counts its own
+     * conditioning's, so with the option every pass runs the plugin's rows. */
+    if (m.max_refs) {
+        const RefPlan& plan = m.plan;
+        std::vector<int32_t> key = { (int32_t)S, (int32_t)nr };
+        key.insert(key.end(), G->entry_h, G->entry_h + 4 * S);
+        key.insert(key.end(), G->lane_dh, G->lane_dh + S);
+        if (key != m.plan_key) {
+            plan_refs(S, G->entry_h, G->lane_dh, m.cond_rows, nr, &m.plan);
+            if (!upload(c, m.b_jsrc, plan.src) || !upload(c, m.b_jcu, plan.cu) ||
+                !upload(c, m.b_jck, plan.ck) || !upload(c, m.b_jkv, plan.kv) ||
+                !upload(c, m.b_jimg, plan.img)) {
+                m.plan_key.clear();
+                rad_step_fail(c, "mossimage: uploading the denoising plan failed");
+                return;
+            }
+            rad_stream_sync(rad_stream(c));
+            m.plan_key = std::move(key);
         }
-        rad_stream_sync(rad_stream(c));
         N = (int64_t)plan.src.size();
         cu_d = (const int32_t*)rad_buf_ptr(c, m.b_jcu);
         src_d = (const int32_t*)rad_buf_ptr(c, m.b_jsrc);

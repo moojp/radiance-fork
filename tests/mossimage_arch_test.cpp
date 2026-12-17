@@ -54,19 +54,21 @@ RadBuildCtx moss_ctx(const RadModelMeta* meta, int rank = 0, int world = 1) {
     return c;
 }
 
-bool has_buf(const RadBuilder& b, const std::string& name) {
+const RecBuf* buf(const RadBuilder& b, const std::string& name) {
     for (const RecBuf& r : b.bufs)
-        if (r.name == name) return true;
-    return false;
+        if (r.name == name) return &r;
+    return nullptr;
 }
 
 }  /* namespace */
 
 /* Off by default: no pictures, no cache and the conditioning of a prompt alone. With the option
  * one picture a request unless --image-gen-max-refs says more, its rows in the conditioning and
- * the probe, and the encoder read under the names the containers already hold. */
+ * the probe but not in the DiT's pass, and the encoder read under the names the containers
+ * already hold. */
 TEST(mossimage_declares_reference_pictures_only_with_the_option) {
     MetaKV mk = moss_meta();
+    int64_t pass_rows[2] = {};
     for (bool on : { false, true }) {
         const RadModelMeta* meta = with_refs(mk, on);
         RadBuilder b;
@@ -76,14 +78,18 @@ TEST(mossimage_declares_reference_pictures_only_with_the_option) {
         const int64_t rows = on ? mossimage::ref_tokens_max() : 0;
         CHECK_EQ(d.max_refs, (int64_t)(on ? 1 : 0));
         CHECK_EQ(d.cond_rows, (int64_t)mossimage::kMaxCond + rows);
-        CHECK_EQ(d.max_text_tokens, on ? (int32_t)mossimage::kMaxCond : 0);
-        CHECK_EQ(has_buf(b, "dit.refkv"), on);
+        CHECK_EQ(d.max_text_tokens, 0);
+        CHECK_EQ(d.text_rows, on ? (int64_t)mossimage::kMaxCond : 0);
+        CHECK_EQ(buf(b, "dit.refkv") != nullptr, on);
+        REQUIRE(buf(b, "dit.h") != nullptr);
+        pass_rows[on] = buf(b, "dit.h")->d.shape[0];
         bool enc = false;
         for (const RecMap& mp : b.maps)
             enc |= mp.declared == "venc.conv_in.weight" &&
                    mp.src == std::vector<std::string>({ "vae.encoder.conv_in.weight" });
         CHECK(enc);
     }
+    CHECK_EQ(pass_rows[0], pass_rows[1]);
     const RadModelMeta* meta = with_refs(mk, true);
     RadBuildCtx ctx = moss_ctx(meta);
     ctx.gen_max_refs = 9;
