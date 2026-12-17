@@ -6,6 +6,8 @@
 
 #include "cputail.h"
 #include "gputail.h"   /* GtBox/GtCheck: dereferenced below, so the definitions must follow cputail.h */
+#include "../device/chain_kernel.h"
+#include "../device/device.h"
 
 namespace {
 
@@ -41,12 +43,20 @@ __device__ bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {
     return false;
 }
 
-__global__ __launch_bounds__(kPostThreads) void ct_post_k(
+__device__ __forceinline__ float ct_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
+__device__ __forceinline__ uint16_t ct_f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ void ct_post_body(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
-    const uint32_t* gdone, rad::CtStats* host_st) {
+    const uint32_t* gdone, rad::CtStats* host_st, const void* ew, int ew_f32, int gather_mode) {
     /* Keep the 10 KiB LDS copy for small/decode passes; spill wider prefill passes to ctl->sorted_tmp
      * in VRAM so the kernel never exceeds RDNA's 64 KiB LDS budget. */
     constexpr int kPostLdsSlots = 2560;
@@ -114,7 +124,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     if (tid < ne) {
         c0 = eoff[tid];
         cnt = eoff[tid + 1] - c0;
-        if (cnt > 0 && map) {
+        if (cnt > 0 && map && pools.n > 0) {
             host = 1;
             for (int k = 0; k < 4; ++k) {
                 void* const* ent = (void* const*)__hip_atomic_load(
@@ -189,11 +199,14 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         box->jobs[nj + jg] = { p[0], p[1], p[2], p[3], tid & 1, grow0, cnt, 0,
                                host ? rad::kCtJobTail : rad::kCtJobTailOnly, { 0 } };
         for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[grow0 + i] = s_tmp[c0 + i];
-            box->slot[grow0 + i] = s_tmp[c0 + i];
+            const int f = s_tmp[c0 + i];
+            if (!check) sorted[grow0 + i] = gather_mode ? -1 : f;
+            box->slot[grow0 + i] = f;
             ctl->glist[gpre + i] = grow0 + i;
-            gbox->slot[gpre + i] = s_tmp[c0 + i];
+            gbox->slot[gpre + i] = f;
             gbox->row[gpre + i] = grow0 + i;
+            if (gather_mode && ew)
+                gbox->ew[gpre + i] = ew_f32 ? ((const float*)ew)[f] : ct_bf(((const uint16_t*)ew)[f]);
         }
     }
     /* The tail's offsets, for EVERY expert of the layer: an expert the tail does not hold must
@@ -233,6 +246,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                 gbox->layer = layer; gbox->n_reg = ne; gbox->top_k = top_k; gbox->rows = rows;
                 gbox->n_embd = n_embd; gbox->a_group = n_embd / n_as;
                 gbox->wq0 = wq0; gbox->wq1 = wq1; gbox->wmax = wmax; gbox->n_rows = gt_tot;
+                gbox->gather_mode = gather_mode;
             }
         }
     }
@@ -269,16 +283,33 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     }
 }
 
+__global__ __launch_bounds__(kPostThreads) void ct_post_k(
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
+    rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
+    int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
+    const uint32_t* gdone, rad::CtStats* host_st, const void* ew, int ew_f32, int gather_mode) {
+    ct_post_body(eoff, sorted, T, ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check,
+                 box, done, ctl, layer, wq0, wq1, wmax, gbox, gdone, host_st, ew, ew_f32,
+                 gather_mode);
+}
+
+__global__ __launch_bounds__(kPostThreads) void r4dchain_ct_post_k(
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
+    rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
+    int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, rad::GtBox* gbox,
+    const uint32_t* gdone, rad::CtStats* host_st, const void* ew, int ew_f32, int gather_mode) {
+    rad_chain_wait();
+    ct_post_body(eoff, sorted, T, ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check,
+                 box, done, ctl, layer, wq0, wq1, wmax, gbox, gdone, host_st, ew, ew_f32,
+                 gather_mode);
+    rad_chain_done();
+}
+
 constexpr int kMergeThreads = 256;
 constexpr int kMergeBlocks = rad::kCtMergeBlocks;
 
-__device__ __forceinline__ float ct_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
-__device__ __forceinline__ uint16_t ct_f2bf(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
 __device__ __forceinline__ int ct_dot16(uint4 a, uint4 w) {
     const uint32_t av[4] = { a.x, a.y, a.z, a.w }, wv[4] = { w.x, w.y, w.z, w.w };
     int s = 0;
@@ -400,15 +431,15 @@ static_assert(kFbLds + kFbScalars == rad::tail_fb_tile_lds(kMergeThreads),
 static_assert(rad::tail_fb_tile_fits(kMergeThreads),
               "the fallback tile exceeds a block's 64 KiB of LDS on this merge's thread count");
 
-__global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
-                                                          const uint32_t* gdone,
-                                                          const uint16_t* plane, uint16_t* edn,
-                                                          int n_embd, int check,
-                                                          rad::CtStats* host_st,
-                                                          const rad::CtBox* box, float* fb,
-                                                          rad::GtCheck* gchk,
-                                                          unsigned long long limit,
-                                                          int max_timeouts) {
+__device__ __forceinline__ void ct_merge_body(rad::CtCtl* ctl, const uint32_t* done,
+                                              const uint32_t* gdone,
+                                              const uint16_t* plane, uint16_t* edn,
+                                              int n_embd, int check,
+                                              rad::CtStats* host_st,
+                                              const rad::CtBox* box, float* fb,
+                                              rad::GtCheck* gchk,
+                                              unsigned long long limit,
+                                              int max_timeouts) {
     const int n = ctl->n_list;
     const int n_g = ctl->n_glist;
     if (n <= 0 && n_g <= 0) return;
@@ -608,6 +639,252 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     }
 }
 
+__global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
+                                                          const uint32_t* gdone,
+                                                          const uint16_t* plane, uint16_t* edn,
+                                                          int n_embd, int check,
+                                                          rad::CtStats* host_st,
+                                                          const rad::CtBox* box, float* fb,
+                                                          rad::GtCheck* gchk,
+                                                          unsigned long long limit,
+                                                          int max_timeouts) {
+    ct_merge_body(ctl, done, gdone, plane, edn, n_embd, check, host_st, box, fb, gchk, limit,
+                  max_timeouts);
+}
+
+__global__ __launch_bounds__(kMergeThreads) void r4dchain_ct_merge_k(
+    rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone, const uint16_t* plane,
+    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st, const rad::CtBox* box, float* fb,
+    rad::GtCheck* gchk, unsigned long long limit, int max_timeouts) {
+    rad_chain_wait();
+    ct_merge_body(ctl, done, gdone, plane, edn, n_embd, check, host_st, box, fb, gchk, limit,
+                  max_timeouts);
+    rad_chain_done();
+}
+
+/* Fused D2H link copy (128 threads, 16 uint4 loads in flight = 32 KiB BDP, matching aql_copy_link)
+ * plus system-scope publish of gdone: eliminates one full kernel launch and HSA barrier per pass. */
+__global__ __launch_bounds__(128) void gt_copy_pub_k(uint4* __restrict__ dst,
+                                                     const uint4* __restrict__ src, uint64_t n16,
+                                                     uint32_t* done, uint32_t seq) {
+    constexpr int kDepth = 16;
+    uint64_t i = threadIdx.x;
+    for (; i + (uint64_t)(kDepth - 1) * 128 < n16; i += (uint64_t)kDepth * 128) {
+        uint4 v[kDepth];
+#pragma unroll
+        for (int k = 0; k < kDepth; ++k) v[k] = src[i + (uint64_t)k * 128];
+#pragma unroll
+        for (int k = 0; k < kDepth; ++k) dst[i + (uint64_t)k * 128] = v[k];
+    }
+    if (i < n16) {
+        uint4 v[kDepth];
+#pragma unroll
+        for (int k = 0; k < kDepth; ++k) {
+            const uint64_t j = i + (uint64_t)k * 128;
+            v[k] = src[j < n16 ? j : n16 - 1];
+        }
+#pragma unroll
+        for (int k = 0; k < kDepth; ++k) {
+            const uint64_t j = i + (uint64_t)k * 128;
+            if (j < n16) dst[j] = v[k];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0)
+        __hip_atomic_store(done, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* On-tail-GPU weighted top-k partial gather in native bf16 + optional fused last-block gdone
+ * publish. Reduces `y_out` [ng, n_embd] into `n_tok` per-token bf16 partial sums directly into
+ * pinned host `plane`, then publishes `gdone` (when non-null) once all blocks finish. */
+__device__ __forceinline__ void gt_gather_pub_body(
+    uint16_t* __restrict__ plane, const uint16_t* __restrict__ y_out,
+    const int32_t* __restrict__ tok_off, const uint16_t* __restrict__ tok_ridx,
+    const float* __restrict__ tok_w, int n_tok, int n_embd,
+    uint32_t* done_cnt, uint32_t* gdone, uint32_t* gdone_peer, uint32_t seq) {
+    constexpr int kMaxSlots = 32;
+    __shared__ uint16_t s_ridx[kMaxSlots];
+    __shared__ float    s_w[kMaxSlots];
+    const int tid = threadIdx.x;
+
+    for (int u = blockIdx.x; u < n_tok; u += gridDim.x) {
+        const int p0 = tok_off[u];
+        const int p1 = tok_off[u + 1];
+        const int cnt = p1 - p0;
+        const int cached = cnt <= kMaxSlots ? cnt : 0;
+        if (tid < cached) {
+            s_ridx[tid] = tok_ridx[p0 + tid];
+            s_w[tid] = tok_w[p0 + tid];
+        }
+        __syncthreads();
+
+        /* BF16 output: 8 cols (uint4 = 16 B) per thread -> 512 B coalesced PCIe bursts. */
+        uint16_t* dst = plane + (size_t)u * n_embd;
+        for (int c = tid * 8; c < n_embd; c += 128 * 8) {
+            float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            for (int k = 0; k < cnt; ++k) {
+                const int r = cached ? (int)s_ridx[k] : (int)tok_ridx[p0 + k];
+                const float w = cached ? s_w[k] : tok_w[p0 + k];
+                const uint4 v = *(const uint4*)(y_out + (size_t)r * n_embd + c);
+                const uint32_t d[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    a[2 * q]     += w * ct_bf((uint16_t)(d[q] & 0xFFFFu));
+                    a[2 * q + 1] += w * ct_bf((uint16_t)(d[q] >> 16));
+                }
+            }
+            uint32_t o[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint16_t lo = ct_f2bf(a[2 * q]);
+                const uint16_t hi = ct_f2bf(a[2 * q + 1]);
+                o[q] = (uint32_t)lo | ((uint32_t)hi << 16);
+            }
+            *(uint4*)(dst + c) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+        __syncthreads();
+    }
+
+    __threadfence_system();
+    __syncthreads();
+    if ((gdone || gdone_peer) && tid == 0) {
+        if (gridDim.x == 1) {
+            if (gdone_peer)
+                __hip_atomic_store(gdone_peer, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (gdone)
+                __hip_atomic_store(gdone, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        } else {
+            const unsigned prev =
+                __hip_atomic_fetch_add(done_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            if (prev + 1u == gridDim.x) {
+                __hip_atomic_store(done_cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                if (gdone_peer)
+                    __hip_atomic_store(gdone_peer, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (gdone)
+                    __hip_atomic_store(gdone, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) void gt_gather_pub_k(
+    uint16_t* __restrict__ plane, const uint16_t* __restrict__ y_out,
+    const int32_t* __restrict__ tok_off, const uint16_t* __restrict__ tok_ridx,
+    const float* __restrict__ tok_w, int n_tok, int n_embd,
+    uint32_t* done_cnt, uint32_t* gdone, uint32_t* gdone_peer, uint32_t seq) {
+    gt_gather_pub_body(plane, y_out, tok_off, tok_ridx, tok_w, n_tok, n_embd, done_cnt, gdone,
+                       gdone_peer, seq);
+}
+
+__global__ __launch_bounds__(128) void r4dchain_gt_gather_pub_k(
+    uint16_t* __restrict__ plane, const uint16_t* __restrict__ y_out,
+    const int32_t* __restrict__ tok_off, const uint16_t* __restrict__ tok_ridx,
+    const float* __restrict__ tok_w, int n_tok, int n_embd,
+    uint32_t* done_cnt, uint32_t* gdone, uint32_t* gdone_peer, uint32_t seq) {
+    rad_chain_wait();
+    gt_gather_pub_body(plane, y_out, tok_off, tok_ridx, tok_w, n_tok, n_embd, done_cnt, gdone,
+                       gdone_peer, seq);
+    rad_chain_done();
+}
+
+/* Rank-card post-gather merge: waits for the tail GPU's partial sums (extending the overlap window
+ * by sh_down + moe_gather) and adds the n_tok reduced rows directly into `dst` (w.h.x / w.moe). */
+__device__ __forceinline__ void ct_merge_add_body(
+    rad::CtCtl* ctl, const uint32_t* gdone, const rad::GtOutMeta* gmeta, const void* plane,
+    uint16_t* dst, int n_embd, rad::CtStats* host_st, unsigned long long limit, int max_timeouts) {
+    const int n_g = ctl->n_glist;
+    if (n_g <= 0) return;
+    const uint32_t want = ctl->ctr;
+    __shared__ int s_ok;
+    if (threadIdx.x == 0) {
+        int ok = 1;
+        if (blockIdx.x == 0) {
+            const uint64_t tpub = ctl->gpub;
+            const uint64_t g0 = wall_clock64();
+            uint64_t g1 = g0;
+            unsigned int spins = 0;
+            if (gdone) {
+                while (__hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                    ++spins;
+                    g1 = wall_clock64();
+                    if (g1 - g0 > limit) { ok = 0; break; }
+                    __builtin_amdgcn_s_sleep(8);
+                }
+            }
+            ctl->gwindow_ticks += g0 - tpub;
+            ctl->gmerge_spins += (unsigned long long)spins;
+            ++ctl->gmerge_n;
+            if (ok) {
+                __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                const unsigned long long t = ++ctl->st.timeouts;
+                __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&host_st->wait_ticks, (unsigned long long)(g1 - g0), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&host_st->timeouts, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&host_st->unbacked, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                (void)max_timeouts;
+            }
+            __hip_atomic_store(&ctl->verdict_ok, (uint32_t)ok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&ctl->verdict_seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else {
+            while (__hip_atomic_load(&ctl->verdict_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != want)
+                __builtin_amdgcn_s_sleep(1);
+            ok = (int)__hip_atomic_load(&ctl->verdict_ok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        s_ok = ok;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (!s_ok || !gmeta) return;
+
+    __shared__ int s_ntok, s_tok;
+    if (threadIdx.x == 0)
+        s_ntok = (int)__hip_atomic_load(&gmeta->n_tok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    const int n_tok = s_ntok;
+    const int w4 = n_embd / 4;
+
+    for (int u = blockIdx.x; u < n_tok; u += gridDim.x) {
+        if (threadIdx.x == 0)
+            s_tok = (int)__hip_atomic_load(&gmeta->tok[u], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __syncthreads();
+        const int t = s_tok;
+        uint64_t* dst64 = (uint64_t*)(dst + (size_t)t * n_embd);
+        const uint64_t* src64 = (const uint64_t*)((const uint16_t*)plane + (size_t)u * n_embd);
+        for (int w = threadIdx.x; w < w4; w += blockDim.x) {
+            const uint64_t sv = __hip_atomic_load(src64 + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            const uint64_t dv = dst64[w];
+            uint64_t out = 0ull;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t a = (uint16_t)((dv >> (16 * k)) & 0xFFFFu);
+                const uint16_t b = (uint16_t)((sv >> (16 * k)) & 0xFFFFu);
+                const uint16_t s = ct_f2bf(ct_bf(a) + ct_bf(b));
+                out |= ((uint64_t)s) << (16 * k);
+            }
+            dst64[w] = out;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(kMergeThreads) void ct_merge_add_k(
+    rad::CtCtl* ctl, const uint32_t* gdone, const rad::GtOutMeta* gmeta, const void* plane,
+    uint16_t* dst, int n_embd, rad::CtStats* host_st, unsigned long long limit, int max_timeouts) {
+    ct_merge_add_body(ctl, gdone, gmeta, plane, dst, n_embd, host_st, limit, max_timeouts);
+}
+
+__global__ __launch_bounds__(kMergeThreads) void r4dchain_ct_merge_add_k(
+    rad::CtCtl* ctl, const uint32_t* gdone, const rad::GtOutMeta* gmeta, const void* plane,
+    uint16_t* dst, int n_embd, rad::CtStats* host_st, unsigned long long limit, int max_timeouts) {
+    rad_chain_wait();
+    ct_merge_add_body(ctl, gdone, gmeta, plane, dst, n_embd, host_st, limit, max_timeouts);
+    rad_chain_done();
+}
+
 /* THE TAIL'S PUBLISH, ON THE CARD. The worker used to publish the tail's done word itself, after
  * `rad_stream_sync` returned -- and on this rig that sync's sleep-and-wake costs ~90 us a pass over
  * the enqueued work it waits for (measured: a pass's stream is 244.5 us and the sync around it
@@ -637,7 +914,8 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
                                   int wq0, int wq1, int wmax, rad::GtBox* gbox,
-                                  const uint32_t* gdone, rad::CtStats* host_st, void* stream) {
+                                  const uint32_t* gdone, rad::CtStats* host_st, const void* ew,
+                                  int ew_f32, int gather_mode, void* stream) {
     /* The pass's bound is the MAILBOX's tile, not the fallback's: a pass wider than this is one
      * `ct_post` never posted, and for a netted expert that pass has no address anywhere. The
      * fallback's own 16-row tile is the merge's, and a job wider than it is recomputed in as many
@@ -645,14 +923,47 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
-    hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
-                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax, gbox, gdone, host_st);
+    if (rad_dev_chain_enabled() && rows <= 16 && !check)
+        hipLaunchKernelGGL(r4dchain_ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream,
+                           eoff, sorted, T, ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap,
+                           check, box, done, ctl, layer, wq0, wq1, wmax, gbox, gdone, host_st, ew,
+                           ew_f32, gather_mode);
+    else
+        hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff,
+                           sorted, T, ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check,
+                           box, done, ctl, layer, wq0, wq1, wmax, gbox, gdone, host_st, ew, ew_f32,
+                           gather_mode);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
 extern "C" int rad_ct_tail_pub(uint32_t* done, uint32_t seq, void* stream) {
     hipLaunchKernelGGL(ct_tail_pub_k, dim3(1), dim3(1), 0, (hipStream_t)stream, done, seq);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_gt_copy_pub(void* dst, const void* src, uint64_t bytes, uint32_t* done,
+                               uint32_t seq, void* stream) {
+    if (((uintptr_t)dst | (uintptr_t)src | (uintptr_t)bytes) & 15u) return -1;
+    hipLaunchKernelGGL(gt_copy_pub_k, dim3(1), dim3(128), 0, (hipStream_t)stream, (uint4*)dst,
+                       (const uint4*)src, bytes / 16, done, seq);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_gt_gather_pub(uint16_t* plane, const uint16_t* y_out, const int32_t* tok_off,
+                                 const uint16_t* tok_ridx, const float* tok_w, int n_tok,
+                                 int n_embd, uint32_t* done_cnt, uint32_t* gdone,
+                                 uint32_t* gdone_peer, uint32_t seq, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || (n_embd % 8) != 0 || n_embd > rad::kCtMaxEmbd) return -1;
+    const int cap = n_tok <= 16 ? n_tok : 32;
+    const unsigned blocks = (unsigned)(n_tok < cap ? n_tok : cap);
+    if (rad_dev_chain_enabled())
+        hipLaunchKernelGGL(r4dchain_gt_gather_pub_k, dim3(blocks), dim3(128), 0,
+                           (hipStream_t)stream, plane, y_out, tok_off, tok_ridx, tok_w, n_tok,
+                           n_embd, done_cnt, gdone, gdone_peer, seq);
+    else
+        hipLaunchKernelGGL(gt_gather_pub_k, dim3(blocks), dim3(128), 0, (hipStream_t)stream, plane,
+                           y_out, tok_off, tok_ridx, tok_w, n_tok, n_embd, done_cnt, gdone,
+                           gdone_peer, seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -662,8 +973,29 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const 
                                    rad::GtCheck* gchk, unsigned long long limit, int max_timeouts,
                                    void* stream) {
     if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
-    hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
-                       (hipStream_t)stream, ctl, done, gdone, plane, edn, n_embd, check, host_st,
-                       box, fb, gchk, limit, max_timeouts);
+    if (rad_dev_chain_enabled() && !check)
+        hipLaunchKernelGGL(r4dchain_ct_merge_k, dim3(kMergeBlocks), dim3(kMergeThreads), 0,
+                           (hipStream_t)stream, ctl, done, gdone, plane, edn, n_embd, check,
+                           host_st, box, fb, gchk, limit, max_timeouts);
+    else
+        hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
+                           (hipStream_t)stream, ctl, done, gdone, plane, edn, n_embd, check,
+                           host_st, box, fb, gchk, limit, max_timeouts);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_ct_merge_add_launch(rad::CtCtl* ctl, const uint32_t* gdone,
+                                       const rad::GtOutMeta* gmeta, const void* plane,
+                                       uint16_t* dst, int n_embd, rad::CtStats* host_st,
+                                       unsigned long long limit, int max_timeouts, void* stream) {
+    if (n_embd % 64 || n_embd > rad::kCtMaxEmbd) return -1;
+    if (rad_dev_chain_enabled())
+        hipLaunchKernelGGL(r4dchain_ct_merge_add_k, dim3(kMergeBlocks), dim3(kMergeThreads), 0,
+                           (hipStream_t)stream, ctl, gdone, gmeta, plane, dst, n_embd, host_st,
+                           limit, max_timeouts);
+    else
+        hipLaunchKernelGGL(ct_merge_add_k, dim3(kMergeBlocks), dim3(kMergeThreads), 0,
+                           (hipStream_t)stream, ctl, gdone, gmeta, plane, dst, n_embd, host_st,
+                           limit, max_timeouts);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

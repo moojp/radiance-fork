@@ -197,10 +197,11 @@ struct GtBox {
     int32_t  wq0, wq1;               /* the two parity classes' expert widths */
     int32_t  wmax;                   /* the wider class: the quantiser's and the down GEMM's K */
     int32_t  n_rows;                 /* the tail's row count: off[n_reg], stated */
-    int32_t  pad0;
+    int32_t  gather_mode;            /* 0 = edn rows, 1 = partial gather bf16 */
     int32_t  off[kCtMaxNe + 1];
     int32_t  slot[kCtMaxSlots];
     int32_t  row[kCtMaxSlots];
+    float    ew[kCtMaxSlots];        /* router weights for each packed tail row (gather_mode > 0) */
 
     /* Set once by gt_open, before any pass: the rank's card's own copy of the tail's slot map --
      * an int32 per (layer, expert), -1 for an expert the tail does not hold. ct_post reads it as
@@ -226,6 +227,14 @@ struct GtBox {
      * so the two arms of one layer look at one number. */
     alignas(64) uint32_t seq;
     uint32_t pad[15];
+};
+
+/* Metadata published by the tail worker (pinned host memory) describing the reduced per-token
+ * rows written to `plane` when `gather_mode > 0`. Ordered ahead of `gdone`. */
+struct GtOutMeta {
+    int32_t  n_tok;
+    int32_t  mode;                   /* 1 = bf16 [n_tok, n_embd] */
+    int32_t  tok[kCtMaxRows];        /* original token index in [0, rows) for each reduced row */
 };
 
 /* The tail arm's half of the by-value check (RADIANCE_GPU_TAIL_CHECK=1).
@@ -271,12 +280,14 @@ inline int gt_pad_rows(int n, int top_k) {
 struct GtPack {
     int64_t codes = 0, scales = 0, offs = 0, sorted = 0;
     int64_t tab[4] = { 0, 0, 0, 0 };
+    int64_t tok_off = 0, tok_ridx = 0, tok_w = 0;
     int64_t total = 0;
 };
 
 inline int64_t gt_pack16(int64_t at) { return (at + 15) & ~(int64_t)15; }
 
-inline GtPack gt_pack(int64_t rows, int64_t T, int64_t n_embd, int64_t nas, int64_t ne) {
+inline GtPack gt_pack(int64_t rows, int64_t T, int64_t n_embd, int64_t nas, int64_t ne,
+                      int64_t n_tok_g = 0, int64_t ng_g = 0) {
     GtPack p;
     p.codes  = 0;
     p.scales = gt_pack16(p.codes + rows * n_embd);
@@ -286,6 +297,14 @@ inline GtPack gt_pack(int64_t rows, int64_t T, int64_t n_embd, int64_t nas, int6
     for (int k = 0; k < 4; ++k) {
         p.tab[k] = at;
         at = gt_pack16(at + ne * 8);
+    }
+    if (n_tok_g > 0 && ng_g > 0) {
+        p.tok_off = at;
+        at = gt_pack16(at + (n_tok_g + 1) * 4);
+        p.tok_ridx = at;
+        at = gt_pack16(at + ng_g * 2);
+        p.tok_w = at;
+        at = gt_pack16(at + ng_g * 4);
     }
     p.total = at;
     return p;
@@ -363,6 +382,8 @@ struct GtLayer {
     int64_t DK0 = 0, DK1 = 0;       /* down's two classes' K (the expert widths) */
     std::vector<int32_t> slot;      /* [n_reg], the slot index inside the layer, -1 if not mirrored */
     int32_t k_gu = -1, k_gq = -1, k_dn = -1;   /* kernel cache indices, at the FULL expert count */
+    bool    gu_gated = false;                  /* gate_up uses fused moe_gemm_q_gated (skips k_gq) */
+    bool    gu_token = false;                  /* gate_up reads a_order="token" (unique tokens) */
     /* The slab holds a DECODED copy of this layer's experts (gtconvert), not the container's form,
      * so the rows are admitted against the destination encoding instead of the container's. */
     bool    decoded = false;
@@ -477,6 +498,8 @@ struct GtState {
                                       * SHAPE; 2 keeps the host marks and drops the stage table,
                                       * and its figures are the pass as the token pays it */
     int      verify = 0;             /* mailboxes left to read back (RADIANCE_GPU_TAIL_VERIFY) */
+    int      d2h_mode = 1;           /* RADIANCE_GPU_TAIL_D2H: 0=legacy edn, 1=partial bf16 */
+    bool     p2p_enable = true;      /* RADIANCE_GPU_TAIL_P2P: direct tail->rank VRAM D2H */
 
     /* The slab: one allocation, a uniform stride a slot (the wider class's footprint), one guard
      * slot after the last expert so a table entry that points at slot 0 can never read past the
@@ -494,9 +517,11 @@ struct GtState {
     /* The rank's card's copy of the slot map (int32 per (layer, expert)), and the pinned mailbox. */
     uint64_t  slot_map = 0;
     GtBox*    box = nullptr;
+    GtOutMeta* gmeta = nullptr;      /* pinned per-pass partial-gather token list + format */
     uint32_t* gdone = nullptr;       /* its own 64-byte line: the card publishes it at the end of
                                       * a pass (ct_tail_pub_k), the host only for the passes
                                       * that never reach the card (Nop) */
+    uint64_t  done_cnt = 0;          /* tail-VRAM atomic completion counter for multi-block gt_gather_pub_k */
     bool      published = false;     /* this pass's done word was written by the card */
     GtCheck*  gchk = nullptr;        /* the merge's tail-arm check, read by gt_close */
 
@@ -513,6 +538,8 @@ struct GtState {
     uint64_t q_q   = 0;              /* [tmax][wmax]   i8    the gated quantiser's codes */
     uint64_t q_s   = 0;              /* [tmax][wmax/128] f32 */
     uint64_t y_out = 0;              /* [tmax][n_embd] bf16  down's output (CHECK / VERIFY mode) */
+    uint16_t* p2p_plane = nullptr;   /* [kCtMaxRows][nmax] bf16 on RANK card VRAM (P2P direct D2H) */
+    uint32_t* p2p_gdone = nullptr;   /* 64 B release word on RANK card VRAM (P2P direct publish) */
 
     /* Pinned host staging: the same packed prefix, then the pointer tables (verify's room after). */
     void*    stage = nullptr;
@@ -532,8 +559,12 @@ struct GtState {
      * e]` counts the rows an expert ever had, which is the ranking the mirror would use next time
      * (0 for a mirrored expert the post never sent a row: a demoted one, or a wrong pick). */
     std::vector<uint32_t> layer_pass, expert_hits;
-    /* Worker-local copies of GtBox::row and GtBox::slot (bulk-copied per pass off PCIe). */
-    std::vector<int32_t>  row_l, slot_l;
+    /* Worker-local copies of GtBox::row, slot, and ew (bulk-copied per pass off PCIe), plus
+     * generation-stamped token compaction & CSR maps for a_order="token" and partial gather. */
+    std::vector<int32_t>  row_l, slot_l, tok_map, tok_cnt, tok_cur;
+    std::vector<float>    ew_l;
+    std::vector<uint32_t> tok_seen;
+    uint32_t              tok_gen = 0;
 
     /* The declared program (the weight forms the refusal filter reads) and where the per-pass
      * pointer tables live inside the pinned staging. */

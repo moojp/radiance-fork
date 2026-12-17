@@ -1116,6 +1116,9 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
+    rad_buf           ew;           /* [rows, top_k] routing weights (bf16 or f32) */
+    int32_t           ew_f32;       /* 1 if ew is f32 (sigmoid router), 0 if bf16 */
+    int32_t           gather_tail;  /* 1 to allow on-tail-GPU partial weighted gather */
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
 /* Whether a tail card holds experts of `layer`: the mailbox must then be posted for that layer even
@@ -1128,6 +1131,7 @@ int rad_cpu_tail_on(RadCtx* c);
 int rad_tail_serves(RadCtx* c, int layer);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
+int rad_cpu_tail_merge_add(RadCtx* c, rad_buf dst, int64_t r0, int64_t n_embd);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

@@ -2696,7 +2696,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * pays exactly the one call it always paid. The tail is asked even when `ct_ok` holds -- and it
      * must be, because the arms are exclusive per RANK and not per model: an int8-rotated model on a
      * rank that arms a tail is `ct_ok` true, and its wide prefill passes are the tail's to serve. */
-    bool ct_posted = false;
+    int ct_mode = 0;  /* 0 = off, 1 = edn merge before gather, 2 = partial gather merge_add after gather */
     const bool mail_ok = rad_cpu_tail_on(c_);
     const bool gt_here = mail_ok && rad_tail_serves(c_, (int)layer) > 0;
     /* THE TILE IS WHICHEVER ARM SERVES THE PASS (abi/rad_tail_tile.h). The CPU arm keeps its whole
@@ -2706,6 +2706,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool tile_ok = gt_here ? (rows <= RAD_TAIL_TILE_ROWS && rows * k <= RAD_TAIL_TILE_SLOTS)
                                  : (rows <= RAD_CPU_TAIL_MAX_ROWS &&
                                     rows * k <= RAD_CPU_TAIL_MAX_SLOTS);
+    const bool run_gather = op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6);
     if ((ct_ok || gt_here) && tile_ok && !op_pgu && mail_ok) {
         RadCpuTail d{};
         d.layer = layer;
@@ -2714,7 +2715,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_ok ? ct_parts.data() : nullptr;
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
-        ct_posted = rad_cpu_tail_post(c_, &d) > 0;
+        d.ew = w.ew;
+        d.ew_f32 = (c.sigmoid_router || c.ext_router) ? 1 : 0;
+        d.gather_tail = (gt_here && !gather_inv && !op_dn_bias && run_gather) ? 1 : 0;
+        ct_mode = rad_cpu_tail_post(c_, &d);
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
      * `eoff` sliced at its base, as the protected experts' pair does, and its own class runs --
@@ -2744,7 +2748,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }
     };
-    const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
+    const bool use_gu_gated = op_gu_gated && (!ct_mode || gt_here) && !split_on && !op_gu_bias;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -2810,7 +2814,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
          * zeroes what no cohort routed. */
         issue_cohorts(1, w_dn, w_dns, brows(gq_exp.a.cq(), rows * k),
                       brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k));
-    if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
+    if (ct_mode == 1) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
     if (op_dn_bias)
         RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
                     brows(w.eoff, ne + 1));
@@ -2883,12 +2887,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+    if (run_gather)
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
                     brows(gather_inv ? w.inv : w.sorted, rows * k),
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    if (ct_mode == 2)
+        (void)rad_cpu_tail_merge_add(c_, op_combine ? w.moe : w.h.x, r0, g.n_embd);
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);

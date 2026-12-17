@@ -921,7 +921,7 @@ static GtProjForm gt_proj_form(const Program& P, Registry* reg, rad_weight hw, r
  * widths. */
 static Geometry gt_make_gu_geom(int64_t N0, int64_t N1, int64_t n_embd, int64_t n_expert,
                                 int64_t top_k, int64_t parts, int64_t a_group,
-                                std::string_view dtype) {
+                                std::string_view dtype, std::string_view a_order = "sorted") {
     Geometry gg;
     gg.set_i("M", kCtMaxKernM);
     gg.set_i("N", N0);
@@ -929,7 +929,7 @@ static Geometry gt_make_gu_geom(int64_t N0, int64_t N1, int64_t n_embd, int64_t 
     gg.set_i("n_expert", n_expert);
     gg.set_i("top_k", top_k);
     gg.set_i("group", 128);
-    gg.set_s("a_order", "sorted");
+    gg.set_s("a_order", a_order);
     gg.set_s("dtype", dtype);
     gg.set_i("N_odd", N1);
     gg.set_i("K_odd", n_embd);
@@ -1010,10 +1010,11 @@ static int32_t gt_compact_kern(GtState& x, GtLayer& L, int layer, int64_t ne_eff
     const Registry::RowFilter fdn = L.decoded ? gt_dest_filter(L.n_embd, L.wmax)
                                               : gt_weight_filter(*x.prog, *L.dn_op);
     const Geometry gg = gt_make_gu_geom(L.gu_N0, L.gu_N1, L.n_embd, ne_eff, L.top_k, L.parts,
-                                        L.a_group, L.dtype_gu);
+                                        L.a_group, L.dtype_gu, L.gu_token ? "token" : "sorted");
     int32_t rgu = -1, rdn = -1;
     const bool ok =
-        gt_kern(x, "moe_gemm_q", gg, L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.gu_op),
+        gt_kern(x, L.gu_gated ? "moe_gemm_q_gated" : "moe_gemm_q", gg,
+                L.decoded ? kGtDestDtype : gt_form_key(*x.prog, *L.gu_op),
                 &fgu, &rgu, /*quiet=*/true) >= 0;
     const Geometry gd = gt_make_dn_geom(L.n_embd, L.DK0, L.DK1, ne_eff, L.top_k, L.qgroup,
                                         L.dtype_dn);
@@ -1109,15 +1110,19 @@ GtOut gt_dispatch(GtState& x) {
      * `ng > kCtMaxSlots` and reaches memcpy as ~2^64 entries. */
     if (ng < 0 || ng > (int64_t)kCtMaxSlots)
         return gt_fail(RAD_E_SHAPE, "the mailbox's row count is outside [0, kCtMaxSlots]");
+    const int gmode = b.gather_mode;
     int32_t off_l[kCtMaxNe + 1];
     int32_t* const row_l = x.row_l.data();
     int32_t* const slot_l = x.slot_l.data();
+    float* const ew_l = x.ew_l.data();
     std::memcpy(off_l, b.off, sizeof(int32_t) * (size_t)(n_reg + 1));
     std::memcpy(row_l, b.row, sizeof(int32_t) * (size_t)ng);
     std::memcpy(slot_l, b.slot, sizeof(int32_t) * (size_t)ng);
+    if (gmode > 0 && ng > 0) std::memcpy(ew_l, b.ew, sizeof(float) * (size_t)ng);
     const int32_t* const boff = off_l;
     const int32_t* const brow = row_l;
     const int32_t* const bslot = slot_l;
+    const float* const bew = ew_l;
     if (ng != (int64_t)boff[(size_t)n_reg])
         return gt_fail(RAD_E_STATE, "the mailbox's row count and its offset table disagree");
     GtLayer& L = x.layers[(size_t)layer];
@@ -1173,7 +1178,7 @@ GtOut gt_dispatch(GtState& x) {
     if (plane_rows <= 0)
         return gt_fail(RAD_E_SHAPE, "the merge's plane holds no row at this width");
     const int64_t row_off = x.check ? 0 : (int64_t)brow[0];
-    if (!x.check) {
+    if (!x.check && gmode == 0) {
         if (row_off < 0 || row_off + ng > plane_rows)
             return gt_fail(RAD_E_SHAPE,
                            "the live block would be stored past the merge's plane");
@@ -1181,14 +1186,16 @@ GtOut gt_dispatch(GtState& x) {
             if (brow[i] != row_off + i)
                 return gt_fail(RAD_E_STATE, "the tail's plane rows are not one contiguous block");
     }
-    for (int64_t e = 0; e < n_reg; ++e) {
-        const int64_t lo = boff[e], hi = boff[e + 1];
-        if (hi <= lo) continue;
-        if (brow[lo] < 0 || brow[hi - 1] >= plane_rows)
-            return gt_fail(RAD_E_SHAPE, "a run's rows leave the merge's plane");
-        for (int64_t i = lo; i < hi; ++i)
-            if (brow[i] != brow[lo] + (i - lo))
-                return gt_fail(RAD_E_STATE, "a run's plane rows are not contiguous");
+    if (gmode == 0) {
+        for (int64_t e = 0; e < n_reg; ++e) {
+            const int64_t lo = boff[e], hi = boff[e + 1];
+            if (hi <= lo) continue;
+            if (brow[lo] < 0 || brow[hi - 1] >= plane_rows)
+                return gt_fail(RAD_E_SHAPE, "a run's rows leave the merge's plane");
+            for (int64_t i = lo; i < hi; ++i)
+                if (brow[i] != brow[lo] + (i - lo))
+                    return gt_fail(RAD_E_STATE, "a run's plane rows are not contiguous");
+        }
     }
 
     /* ATTACH is over: the mailbox is read, its row map validated, the plane bounds checked. What
@@ -1201,6 +1208,7 @@ GtOut gt_dispatch(GtState& x) {
     if (!cb) return gt_fail(RAD_E_STATE, "the CPU arm's mailbox vanished under the tail");
     if (cb->rows <= 0 || cb->rows > (int32_t)kCtMaxRows)
         return gt_fail(RAD_E_SHAPE, "the mailbox's row count is outside [1, kCtMaxRows]");
+    static_assert(kCtMaxSlots <= 65536, "tok_ridx stores packed row indices in uint16_t");
     RadStream s = x.stream;
     /* ---- the compact expert space -----------------------------------------------------------
      *
@@ -1277,10 +1285,87 @@ GtOut gt_dispatch(GtState& x) {
     for (int64_t k = nl; k < ne_eff; ++k) coff[k] = (int32_t)ng;
     coff[ne_eff] = (int32_t)ng;
     const int64_t ccnt0 = (ne_eff + 1) / 2, ccnt1 = ne_eff / 2;
-    /* The pass's staged prefix (GtPack, gputail.h): the four regions packed back to back, at the
-     * same bases in the pinned staging and on the tail card, so ONE copy moves them. The gather
-     * below writes through these pointers, so they are bound from the pass's own counts here. */
-    const GtPack pk = gt_pack(ng, T, n_embd, nas, ne_eff);
+    /* Fast division/modulo when top_k is a power of two (8 for Qwen4) to avoid 64-bit idiv
+     * across 16k prefill rows. */
+    const bool tk_pow2 = top_k > 0 && (top_k & (top_k - 1)) == 0;
+    const int tk_shift = tk_pow2 ? __builtin_ctzll((unsigned long long)top_k) : 0;
+    const int32_t tk_mask = tk_pow2 ? (int32_t)(top_k - 1) : 0;
+    auto slot_tok = [&](int32_t sl) -> int64_t {
+        return tk_pow2 ? (int64_t)(sl >> tk_shift) : (int64_t)(sl / top_k);
+    };
+    auto slot_rem = [&](int32_t sl) -> int32_t {
+        return tk_pow2 ? (sl & tk_mask) : (int32_t)(sl % top_k);
+    };
+
+    /* Decide how many activation rows to stage and send H2D, and (when gmode > 0) identify the
+     * unique active tokens in ascending order for both H2D compaction and on-tail-GPU partial
+     * weighted gather. */
+    int64_t n_act_rows = ng;
+    int64_t n_tok_g = 0;
+    bool compact_tok = false;
+    if (gmode > 0) {
+        if (!x.gmeta) return gt_fail(RAD_E_STATE, "partial gather requested without gmeta buffer");
+        if (++x.tok_gen == 0u) {
+            std::fill(x.tok_seen.begin(), x.tok_seen.end(), 0u);
+            x.tok_gen = 1u;
+        }
+        const uint32_t gen = x.tok_gen;
+        for (int64_t i = 0; i < ng; ++i) {
+            const int32_t slot = bslot[i];
+            const int64_t tok = slot_tok(slot);
+            if (slot < 0 || tok < 0 || tok >= cb->rows)
+                return gt_fail(RAD_E_STATE,
+                               "a packed row names an activation row the mailbox does not hold");
+            if (x.tok_seen[(size_t)tok] != gen) {
+                x.tok_seen[(size_t)tok] = gen;
+                x.tok_cnt[(size_t)tok] = 1;
+            } else {
+                ++x.tok_cnt[(size_t)tok];
+            }
+        }
+        int64_t nt = 0;
+        for (int64_t t = 0; t < cb->rows; ++t) {
+            if (x.tok_seen[(size_t)t] != gen) continue;
+            x.tok_map[(size_t)t] = (int32_t)nt;
+            x.gmeta->tok[nt] = (int32_t)t;
+            ++nt;
+        }
+        x.gmeta->n_tok = (int32_t)nt;
+        x.gmeta->mode = 1;
+        n_tok_g = nt;
+        if (L.gu_token) {
+            n_act_rows = nt;
+            compact_tok = (nt < cb->rows);
+        }
+    } else if (L.gu_token) {
+        if (cb->rows <= 16 || ng >= (int64_t)cb->rows * 2) {
+            n_act_rows = cb->rows;
+        } else {
+            compact_tok = true;
+            if (++x.tok_gen == 0u) {
+                std::fill(x.tok_seen.begin(), x.tok_seen.end(), 0u);
+                x.tok_gen = 1u;
+            }
+            const uint32_t gen = x.tok_gen;
+            int64_t nt = 0;
+            for (int64_t i = 0; i < ng; ++i) {
+                const int32_t slot = bslot[i];
+                const int64_t tok = slot_tok(slot);
+                if (slot < 0 || tok < 0 || tok >= cb->rows)
+                    return gt_fail(RAD_E_STATE,
+                                   "a packed row names an activation row the mailbox does not hold");
+                if (x.tok_seen[(size_t)tok] != gen) {
+                    x.tok_seen[(size_t)tok] = gen;
+                    x.tok_map[(size_t)tok] = (int32_t)nt++;
+                }
+            }
+            n_act_rows = nt;
+        }
+    }
+    /* The pass's staged prefix (GtPack, gputail.h): the regions packed back to back, at the same
+     * bases in the pinned staging and on the tail card, so ONE copy moves them. */
+    const GtPack pk = gt_pack(n_act_rows, T, n_embd, nas, ne_eff, gmode > 0 ? n_tok_g : 0,
+                              gmode > 0 ? ng : 0);
     /* `tab_off` is the prefix's ceiling on both sides of the link (gt_open's pack_cap); the guard is
      * what makes that a checked property rather than an arithmetic one. */
     if (pk.total > x.tab_off)
@@ -1308,55 +1393,145 @@ GtOut gt_dispatch(GtState& x) {
                 tp[p][idx] = (void*)(uintptr_t)(base + (uint64_t)L.poff[p]);
         }
     }
+    /* At heavy decode (many experts sharing a few contiguous activation rows), reading tiny
+     * pinned x.stage directly saves the H2D copy launch (L2 serves the reuse). Elsewhere we gather
+     * activations on the host and move the packed prefix with one rad_memcpy_async: a GPU-side
+     * chained staging kernel (gt_stage_k pulling aq/as directly from pinned CtBox) was prototyped
+     * and measured at +2.5% prefill (13.4% offload) / +3.0% (82% offload) for ~215 lines of HIP
+     * and host plumbing, so host staging + rad_memcpy_async is kept for simplicity. */
+    const bool use_direct_dec = cb->rows <= 16 && ne_eff >= 10 && !compact_tok && gmode > 0 &&
+                                L.gu_token && !x.check && !x.split && x.verify == 0;
+    if (gmode > 0) {
+        int32_t* const toff = (int32_t*)((int8_t*)x.stage + pk.tok_off);
+        uint16_t* const tridx = (uint16_t*)((int8_t*)x.stage + pk.tok_ridx);
+        float* const tw = (float*)((int8_t*)x.stage + pk.tok_w);
+        int32_t acc = 0;
+        for (int64_t u = 0; u < n_tok_g; ++u) {
+            const int32_t t = x.gmeta->tok[u];
+            toff[u] = acc;
+            x.tok_cur[(size_t)u] = acc;
+            acc += x.tok_cnt[(size_t)t];
+        }
+        toff[n_tok_g] = acc;
+        if (L.gu_token && compact_tok) {
+            for (int64_t i = 0; i < ng; ++i) {
+                const int32_t slot = bslot[i];
+                const int32_t u = x.tok_map[(size_t)slot_tok(slot)];
+                const int32_t pos = x.tok_cur[(size_t)u]++;
+                tridx[pos] = (uint16_t)i;
+                tw[pos] = bew[i];
+                sst[i] = u * (int32_t)top_k + slot_rem(slot);
+            }
+        } else {
+            for (int64_t i = 0; i < ng; ++i) {
+                const int32_t slot = bslot[i];
+                const int32_t u = x.tok_map[(size_t)slot_tok(slot)];
+                const int32_t pos = x.tok_cur[(size_t)u]++;
+                tridx[pos] = (uint16_t)i;
+                tw[pos] = bew[i];
+            }
+            if (L.gu_token) std::memcpy(sst, bslot, (size_t)ng * sizeof(int32_t));
+        }
+    }
     hmark(1);   /* the compact expert space: its count, the kernel resolution it needs, and the
                  * four pointer tables packed into the staged prefix */
-    for (int64_t i = 0; i < ng; ++i) {
-        const int32_t slot = bslot[i];
-        const int64_t tok = (int64_t)(slot / top_k);
-        if (slot < 0 || tok < 0 || tok >= cb->rows)
-            return gt_fail(RAD_E_STATE,
-                           "a packed row names an activation row the mailbox does not hold");
-        std::memcpy(sq + (size_t)i * n_embd, cb->aq + (size_t)tok * n_embd, (size_t)n_embd);
-        std::memcpy(ss + (size_t)i * nas, cb->as + (size_t)tok * nas, (size_t)nas * sizeof(float));
-        sst[i] = slot;
+    if (L.gu_token && !compact_tok) {
+        if (gmode == 0) {
+            for (int64_t i = 0; i < ng; ++i) {
+                const int32_t slot = bslot[i];
+                const int64_t tok = slot_tok(slot);
+                if (slot < 0 || tok < 0 || tok >= cb->rows)
+                    return gt_fail(RAD_E_STATE,
+                                   "a packed row names an activation row the mailbox does not hold");
+            }
+            std::memcpy(sst, bslot, (size_t)ng * sizeof(int32_t));
+        }
+        std::memcpy(sq, cb->aq, (size_t)n_act_rows * (size_t)n_embd);
+        std::memcpy(ss, cb->as, (size_t)n_act_rows * (size_t)nas * sizeof(float));
+    } else if (L.gu_token && compact_tok) {
+        const uint32_t gen = x.tok_gen;
+        for (int64_t t = 0; t < cb->rows; ++t) {
+            if (x.tok_seen[(size_t)t] != gen) continue;
+            const int64_t cid = x.tok_map[(size_t)t];
+            std::memcpy(sq + (size_t)cid * (size_t)n_embd, cb->aq + (size_t)t * (size_t)n_embd,
+                        (size_t)n_embd);
+            std::memcpy(ss + (size_t)cid * (size_t)nas, cb->as + (size_t)t * (size_t)nas,
+                        (size_t)nas * sizeof(float));
+        }
+        if (gmode == 0) {
+            for (int64_t i = 0; i < ng; ++i) {
+                const int32_t slot = bslot[i];
+                const int32_t cid = x.tok_map[(size_t)slot_tok(slot)];
+                sst[i] = cid * (int32_t)top_k + slot_rem(slot);
+            }
+        }
+    } else {
+        for (int64_t i = 0; i < ng; ++i) {
+            const int32_t slot = bslot[i];
+            const int64_t tok = slot_tok(slot);
+            if (slot < 0 || tok < 0 || tok >= cb->rows)
+                return gt_fail(RAD_E_STATE,
+                               "a packed row names an activation row the mailbox does not hold");
+            std::memcpy(sq + (size_t)i * n_embd, cb->aq + (size_t)tok * n_embd, (size_t)n_embd);
+            std::memcpy(ss + (size_t)i * nas, cb->as + (size_t)tok * nas, (size_t)nas * sizeof(float));
+            sst[i] = slot;
+        }
     }
     /* The pad rows are dead: moe_i8_seg_kernel stages a row whose sorted entry is -1 as zeros and
      * never reads its activation (libr2d/r2d_moe_gemm.hip, `s_tok` and the group loop's `t >= 0`), so they are
      * written here as -1 and no activation is written for them at all -- the codes region of the
-     * pack ends at `ng` rows and what follows it is the scales' own first row. */
+     * pack ends at `n_act_rows` rows and what follows it is the scales' own first row. */
     for (int64_t i = ng; i < T; ++i) sst[i] = -1;
 
     const int64_t cnt0 = ccnt0, cnt1 = ccnt1;
-    void* const actq = (void*)((int8_t*)(uintptr_t)x.act + pk.codes);
-    void* const acts = (void*)((int8_t*)(uintptr_t)x.act + pk.scales);
+    const uint64_t dev_base = use_direct_dec ? (uint64_t)(uintptr_t)x.stage : x.act;
+    void* const actq = (void*)((int8_t*)(uintptr_t)dev_base + pk.codes);
+    void* const acts = (void*)((int8_t*)(uintptr_t)dev_base + pk.scales);
     void* const egu = (void*)(uintptr_t)x.egu;
     void* const qq = (void*)(uintptr_t)x.q_q;
     void* const qs = (void*)(uintptr_t)x.q_s;
-    void* const off_dev = (void*)((int8_t*)(uintptr_t)x.act + pk.offs);
-    void* const st_dev = (void*)((int8_t*)(uintptr_t)x.act + pk.sorted);
-    const uint64_t gu_tab  = x.act + (uint64_t)pk.tab[0];
-    const uint64_t gus_tab = x.act + (uint64_t)pk.tab[1];
-    const uint64_t dn_tab  = x.act + (uint64_t)pk.tab[2];
-    const uint64_t dns_tab = x.act + (uint64_t)pk.tab[3];
-    const int64_t act_bytes = (int64_t)ng * n_embd + (int64_t)ng * nas * 4;
+    void* const off_dev = (void*)((int8_t*)(uintptr_t)dev_base + pk.offs);
+    void* const st_dev = (void*)((int8_t*)(uintptr_t)dev_base + pk.sorted);
+    const uint64_t gu_tab  = dev_base + (uint64_t)pk.tab[0];
+    const uint64_t gus_tab = dev_base + (uint64_t)pk.tab[1];
+    const uint64_t dn_tab  = dev_base + (uint64_t)pk.tab[2];
+    const uint64_t dns_tab = dev_base + (uint64_t)pk.tab[3];
+    const int64_t act_bytes = (int64_t)n_act_rows * n_embd + (int64_t)n_act_rows * nas * 4;
 
     hmark(2);  /* the host gather: ng rows of codes and scales into the pinned staging */
     mark(1);   /* the host gather is over: the rows are in the pinned staging */
-    /* ONE copy for what used to be four. The codes, their scales, the compact offsets and the sorted
-     * rows are contiguous on both sides and in the same order (GtPack), so the pass enqueues its
-     * whole prefix in one rad_memcpy_async. The four it used to enqueue did not overlap and did not
-     * pipeline: each is a launch and a round trip over the link, and the tail's four measured 47 us
-     * of a mailbox's attach -- more than the three launches of the pass itself. */
-    if (rad_memcpy_async((void*)(uintptr_t)x.act, x.stage, pk.total, s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the pass's packed prefix did not reach the tail card");
+
+    /* Enqueue the H2D prefix copy before corking compute kernels so DMA starts immediately, then
+     * batch gate_up + down + gather_pub under a single HDP flush + doorbell ring. */
+    if (use_direct_dec) {
+        gt_sfence();
+        rad_dev_host_wrote();
+    } else {
+        if (gmode > 0) gt_sfence();
+        if (rad_memcpy_async((void*)(uintptr_t)x.act, x.stage, pk.total, s) < 0)
+            return gt_fail(RAD_E_DEVICE, "the pass's packed prefix did not reach the tail card");
+    }
     mark(2);   /* the copy is enqueued; the mark's sync is its */
 
-    /* ---- gate_up ------------------------------------------------------------------------- */
+    struct BatchGuard {
+        RadStream s;
+        bool active;
+        BatchGuard(RadStream st, bool on) : s(st), active(on) {
+            if (active) rad_dev_stream_batch(s, 1);
+        }
+        void flush() {
+            if (active) { rad_dev_stream_batch(s, 0); active = false; }
+        }
+        ~BatchGuard() { flush(); }
+    } batch(s, !x.split && x.verify == 0);
+
+    /* ---- gate_up (fused moe_gemm_q_gated when available, else gate_up + quantiser) -------- */
     {
         const int64_t N = L.gu_N0 > L.gu_N1 ? L.gu_N0 : L.gu_N1;
+        const int64_t a_rows = L.gu_token ? n_act_rows : T;
         RadTensor t[10];
-        t[0] = gt_t2(actq, RAD_I8, T, n_embd);
-        t[1] = gt_t2(acts, RAD_F32, T, nas);
+        t[0] = gt_t2(actq, RAD_I8, a_rows, n_embd);
+        t[1] = gt_t2(acts, RAD_F32, a_rows, nas);
         int64_t wrows[4], wcols[4];
         gt_tab_shape(L, 0, L.gu_N0, n_embd, &wrows[0], &wcols[0]);
         gt_tab_shape(L, 1, L.gu_N0, n_embd / 128, &wrows[1], &wcols[1]);
@@ -1365,32 +1540,33 @@ GtOut gt_dispatch(GtState& x) {
                        wcols[1]);
         t[4] = gt_t1(st_dev, RAD_I32, T);
         t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
-        /* The odd class is the SAME projection: its table is the second half of the same pointer
-         * block and it declares the same form, so its dtype and its plane shape are record 0/1 --
-         * not 2/3, which are the down projection's (`gputail.h`, GtExpertSrc::pdt). Asking the
-         * down's record here put `w4nl64a8i8h`'s plane dtype on a trellis table, and the kernel
-         * refused the launch with RAD_E_DTYPE (measured: 0x107 against 0x41f10046). */
         gt_tab_shape(L, 0, L.gu_N1, n_embd, &wrows[2], &wcols[2]);
         gt_tab_shape(L, 1, L.gu_N1, n_embd / 128, &wrows[3], &wcols[3]);
         t[6] = gt_wtab((void*)(uintptr_t)(gu_tab + (uint64_t)cnt0 * 8),
                        gt_tab_dt(L, 0, RAD_I8), cnt1, wrows[2], wcols[2]);
         t[7] = gt_wtab((void*)(uintptr_t)(gus_tab + (uint64_t)cnt0 * 8),
                        gt_tab_dt(L, 1, RAD_BF16), cnt1, wrows[3], wcols[3]);
-        t[8] = gt_t2(egu, RAD_BF16, T, N);
-        const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 9, s, x.rank, x.world, x.wgp);
-        if (rc < 0) return gt_fail(rc, "the gate_up moe_gemm_q refused to launch");
-        mark(3);
-    }
-    /* ---- the gated quantiser ------------------------------------------------------------- */
-    {
-        RadTensor t[4];
-        t[0] = gt_t2(egu, RAD_BF16, T, 2 * wmax);
-        t[1] = gt_t2(qq, RAD_I8, T, wmax);
-        t[2] = gt_t2(qs, RAD_F32, T, nqs);
-        t[3] = RadTensor{};   /* out_bf16: absent, the tail reads the codes alone */
-        const int rc = gt_launch(kgq, t, 4, s, x.rank, x.world, x.wgp);
-        if (rc < 0) return gt_fail(rc, "the gated quantiser refused to launch");
-        mark(4);
+        if (L.gu_gated) {
+            t[8] = gt_t2(qq, RAD_I8, T, wmax);
+            t[9] = gt_t2(qs, RAD_F32, T, nqs);
+            const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 10, s, x.rank, x.world, x.wgp);
+            if (rc < 0) return gt_fail(rc, "the fused gate_up moe_gemm_q_gated refused to launch");
+            mark(3);
+            mark(4);
+        } else {
+            t[8] = gt_t2(egu, RAD_BF16, T, N);
+            const int rc = gt_launch(*x.kerns[(size_t)k_gu], t, 9, s, x.rank, x.world, x.wgp);
+            if (rc < 0) return gt_fail(rc, "the gate_up moe_gemm_q refused to launch");
+            mark(3);
+            RadTensor qt[4];
+            qt[0] = gt_t2(egu, RAD_BF16, T, 2 * wmax);
+            qt[1] = gt_t2(qq, RAD_I8, T, wmax);
+            qt[2] = gt_t2(qs, RAD_F32, T, nqs);
+            qt[3] = RadTensor{};   /* out_bf16: absent, the tail reads the codes alone */
+            const int qrc = gt_launch(kgq, qt, 4, s, x.rank, x.world, x.wgp);
+            if (qrc < 0) return gt_fail(qrc, "the gated quantiser refused to launch");
+            mark(4);
+        }
     }
     /* ---- down ---------------------------------------------------------------------------- */
     /* THE DOWN GEMM NEVER WRITES TO THE MERGE'S PLANE ANY MORE. `y` is the tail card's own VRAM in
@@ -1434,7 +1610,30 @@ GtOut gt_dispatch(GtState& x) {
          * enqueued first) and covered by the sync that precedes the publish, so the merge can never
          * see a half-copied block. CHECK mode scatters per run below instead -- nothing was moved
          * there, so the rows are at their own positions. */
-        if (!x.check) {
+        const bool fused_pub = !x.check && x.verify == 0 && !x.split && x.gdone != nullptr;
+        if (gmode > 0 && !x.check && x.verify == 0 && x.gdone && x.done_cnt) {
+            const int32_t* tok_off_dev = (const int32_t*)((const int8_t*)(uintptr_t)dev_base + pk.tok_off);
+            const uint16_t* tok_ridx_dev = (const uint16_t*)((const int8_t*)(uintptr_t)dev_base + pk.tok_ridx);
+            const float* tok_w_dev = (const float*)((const int8_t*)(uintptr_t)dev_base + pk.tok_w);
+            uint16_t* const dst_plane = x.p2p_plane ? x.p2p_plane : x.plane;
+            if (rad_gt_gather_pub(dst_plane, (const uint16_t*)(uintptr_t)x.y_out, tok_off_dev,
+                                  tok_ridx_dev, tok_w_dev, (int)n_tok_g, (int)n_embd,
+                                  (uint32_t*)(uintptr_t)x.done_cnt, x.gdone, x.p2p_gdone, seq,
+                                  s) < 0)
+                return gt_fail(RAD_E_DEVICE, "the partial gather + publish failed to launch");
+            x.published = true;
+        } else if (fused_pub) {
+            if (rad_gt_copy_pub(x.plane + (size_t)row_off * (size_t)n_embd,
+                                (void*)(uintptr_t)x.y_out, (uint64_t)ng * (uint64_t)n_embd * 2ull,
+                                x.gdone, seq, s) == 0) {
+                x.published = true;
+            } else {
+                if (rad_memcpy_async(x.plane + (size_t)row_off * (size_t)n_embd,
+                                     (void*)(uintptr_t)x.y_out, (int64_t)ng * n_embd * 2, s) < 0)
+                    return gt_fail(RAD_E_DEVICE, "the live rows did not reach the merge's plane");
+                if (rad_ct_tail_pub(x.gdone, seq, s) == 0) x.published = true;
+            }
+        } else if (!x.check) {
             if (rad_memcpy_async(x.plane + (size_t)row_off * (size_t)n_embd,
                                  (void*)(uintptr_t)x.y_out, (int64_t)ng * n_embd * 2, s) < 0)
                 return gt_fail(RAD_E_DEVICE, "the live rows did not reach the merge's plane");
@@ -1484,11 +1683,44 @@ GtOut gt_dispatch(GtState& x) {
      * word after its stream sync, and the sync's wake put the host in the merge's path for ~90 us a
      * pass. Enqueued last, so a failed enqueue above leaves it out and the merge's watchdog takes the
      * mailbox, which is the contract that was already here. */
-    if (x.gdone && rad_ct_tail_pub(x.gdone, seq, s) == 0) x.published = true;
-    hmark(3);  /* the enqueuing: the one bulk copy of the rows and the three launches, all queued */
-    if (rad_stream_sync(s) < 0)
-        return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
-    hmark(4);  /* THE WAIT: the pass's one sync, i.e. how long the card took to finish it */
+    if (!x.published && x.gdone && rad_ct_tail_pub(x.gdone, seq, s) == 0) x.published = true;
+    batch.flush();
+    hmark(3);  /* the enqueuing: the one bulk copy of the rows and the launches, all queued */
+    if (x.published && !x.split && x.verify == 0) {
+        /* Spin on the coherent pinned gdone word instead of calling rad_stream_sync(s), which
+         * submits an extra HSA barrier + interrupt signal (~90 us OS wakeup latency). Fall back
+         * to rad_stream_sync only on a long stall (> 1.5 s) so a GPU fault is still detected. */
+        const uint64_t w0 = rad_mono_ns();
+        while (__atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) != seq) {
+            for (int sp = 0; sp < 4000; ++sp) {
+                if (__atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) == seq) break;
+                gt_pause();
+            }
+            if (__atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) == seq) break;
+            if (rad_mono_ns() - w0 > 1500000000ull) {
+                if (rad_stream_sync(s) < 0 || __atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) != seq)
+                    return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
+                break;
+            }
+#if defined(__x86_64__)
+            if (ct_have_mwaitx()) {
+                ct_arm(x.gdone);
+                if (__atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) != seq) ct_nap();
+            } else if (ct_have_waitpkg()) {
+                ct_arm_u(x.gdone);
+                if (__atomic_load_n(x.gdone, __ATOMIC_ACQUIRE) != seq) ct_nap_u();
+            } else {
+                gt_pause();
+            }
+#else
+            gt_pause();
+#endif
+        }
+    } else {
+        if (rad_stream_sync(s) < 0)
+            return gt_fail(RAD_E_DEVICE, "the tail card's pass did not complete");
+    }
+    hmark(4);  /* THE WAIT: how long the card took to finish the pass */
     if (x.split) {
         const uint64_t now = rad_mono_ns();
         x.st.split_us[5] += (double)(now - split_t) * 1e-3;
@@ -1525,7 +1757,8 @@ GtOut gt_dispatch(GtState& x) {
     x.st.act_bytes += (uint64_t)act_bytes;
     x.st.max_T = std::max<uint64_t>(x.st.max_T, (uint64_t)T);
     x.st.max_plane_row = std::max<uint64_t>(
-        x.st.max_plane_row, (uint64_t)(x.check ? brow[ng - 1] : row_off + ng - 1));
+        x.st.max_plane_row,
+        (uint64_t)(gmode > 0 ? (n_tok_g - 1) : (x.check ? brow[ng - 1] : row_off + ng - 1)));
     if (x.check) x.st.check_rows += (uint64_t)ng;
     if (x.layer_pass.size()) ++x.layer_pass[(size_t)layer];
     return gt_ok(GtRc::Done);
@@ -1622,7 +1855,7 @@ void gt_worker(GtState& x) {
         };
         if (o.rc == GtRc::Fail) {
             /* Drain any partially enqueued work on the tail stream before the next mailbox can
-             * overwrite x.stage. */
+             * overwrite x.stage / x.gmeta. */
             if (x.stream) (void)rad_stream_sync(x.stream);
             /* NOTHING is published: ct_merge's watchdog fires, the rank's card recomputes this
              * layer's tail jobs itself, and the next ct_post declines to claim the mailbox. */
@@ -1795,6 +2028,12 @@ GtState::~GtState() {
         rad_stream_destroy(stream);
         stream = nullptr;
     }
+    if (home >= 0 && (p2p_plane || p2p_gdone)) {
+        rad_dev_set(home);
+        if (p2p_plane) { rad_dev_free(p2p_plane, RAD_MEM_DEVICE); p2p_plane = nullptr; }
+        if (p2p_gdone) { rad_dev_free_uncached(p2p_gdone); p2p_gdone = nullptr; }
+        if (dev >= 0) rad_dev_set(dev);
+    }
     auto dfree = [](uint64_t& p, int kind) {
         if (p) { rad_dev_free((void*)(uintptr_t)p, kind); p = 0; }
     };
@@ -1804,11 +2043,13 @@ GtState::~GtState() {
     dfree(q_q, RAD_MEM_DEVICE);
     dfree(q_s, RAD_MEM_DEVICE);
     dfree(y_out, RAD_MEM_DEVICE);
+    dfree(done_cnt, RAD_MEM_DEVICE);
     dfree(slab, RAD_MEM_DEVICE);
     if (home >= 0) rad_dev_set(home);
     dfree(slot_map, RAD_MEM_DEVICE);
     if (stage) { rad_dev_free(stage, RAD_MEM_HOST_PINNED); stage = nullptr; }
     if (box) { rad_dev_free(box, RAD_MEM_HOST_PINNED); box = nullptr; }
+    if (gmeta) { rad_dev_free(gmeta, RAD_MEM_HOST_PINNED); gmeta = nullptr; }
     if (gdone) { rad_dev_free(gdone, RAD_MEM_HOST_PINNED); gdone = nullptr; }
     if (gchk) { rad_dev_free(gchk, RAD_MEM_HOST_PINNED); gchk = nullptr; }
     /* Give the tail card, its bytes, and this rank's home claim back to the process's ledger,
@@ -2109,6 +2350,18 @@ void Ctx::gt_open(const GtOpen& o) {
                  x->check ? "in CHECK mode" : "without it", x->check ? "checked" : "unchecked");
     x->verify = std::max(0, env_int("RADIANCE_GPU_TAIL_VERIFY", 0));
     {
+        const char* d2h = std::getenv("RADIANCE_GPU_TAIL_D2H");
+        if (x->check || x->verify > 0) {
+            x->d2h_mode = 0;
+        } else if (d2h && *d2h) {
+            if (!std::strcmp(d2h, "0") || !std::strcmp(d2h, "legacy")) x->d2h_mode = 0;
+            else x->d2h_mode = 1;
+        } else {
+            x->d2h_mode = 1;
+        }
+    }
+    x->p2p_enable = env_int("RADIANCE_GPU_TAIL_P2P", 1) != 0;
+    {
         const int splitv = env_int("RADIANCE_GPU_TAIL_SPLIT", 0);
         x->split = splitv == 1;      /* the stage table: one rad_stream_sync a stage */
         x->hostm = splitv >= 1;      /* the host half: no syncs of its own, so 2 is the honest run */
@@ -2381,16 +2634,45 @@ void Ctx::gt_open(const GtOpen& o) {
             const Registry::RowFilter fdn_l = L.decoded
                 ? gt_dest_filter(g.n_embd, L.wmax)
                 : gt_weight_filter(*program_, *lp.dn);
-            const Geometry gg = gt_make_gu_geom(L.gu_N0, L.gu_N1, L.n_embd, L.n_reg, L.top_k,
-                                                g.parts, g.a_group,
-                                                L.decoded ? kGtDestDtype : g.dtype);
-            if (gt_kern(*x, "moe_gemm_q", gg, L.decoded ? kGtDestDtype : gt_form_key(*program_, *lp.gu),
-                        &fgu_l, &L.k_gu) < 0) {
-                RAD_WARN("rank %d: gpu tail off: card %d (%s) has no moe_gemm_q row that can read this "
-                         "model's routed gate_up experts (layer %d, dtype '%s', ff %lld/%lld); the "
-                         "tail takes no VRAM and serves nothing", rank_, dev, props.arch, l,
-                         g.dtype.c_str(), (long long)g.wq0, (long long)g.wq1);
-                return;
+            const std::string gu_form = L.decoded ? std::string(kGtDestDtype)
+                                                  : gt_form_key(*program_, *lp.gu);
+            const std::string_view gu_dt = L.decoded ? std::string_view(kGtDestDtype)
+                                                     : std::string_view(g.dtype);
+            L.gu_gated = false;
+            L.gu_token = false;
+            bool gu_ok = false;
+            /* Prefer fused moe_gemm_q_gated (a_order="token") on cards whose plugin supports it
+             * (e.g. libr4d): eliminates intermediate egu bf16 buffer + gated_had_quant_i8g launch,
+             * activates sdot4 paired decode & 64x256 WMMA prefill, and cuts H2D to unique tokens. */
+            if (g.parts == 2 && gu_dt == "i8a8h" && L.qgroup == 128 && lp.q.act == "silu" &&
+                lp.q.dtype == "bf16" && (L.gu_N0 % 256) == 0 && (L.gu_N1 % 256) == 0) {
+                const Geometry ggg = gt_make_gu_geom(L.gu_N0, L.gu_N1, L.n_embd, L.n_reg, L.top_k,
+                                                     g.parts, g.a_group, gu_dt, "token");
+                if (gt_kern(*x, "moe_gemm_q_gated", ggg, gu_form, &fgu_l, &L.k_gu,
+                            /*quiet=*/true) >= 0) {
+                    L.gu_gated = true;
+                    L.gu_token = true;
+                    gu_ok = true;
+                }
+            }
+            if (!gu_ok) {
+                const Geometry ggt = gt_make_gu_geom(L.gu_N0, L.gu_N1, L.n_embd, L.n_reg, L.top_k,
+                                                     g.parts, g.a_group, gu_dt, "token");
+                if (gt_kern(*x, "moe_gemm_q", ggt, gu_form, &fgu_l, &L.k_gu, /*quiet=*/true) >= 0) {
+                    L.gu_token = true;
+                    gu_ok = true;
+                }
+            }
+            if (!gu_ok) {
+                const Geometry gg = gt_make_gu_geom(L.gu_N0, L.gu_N1, L.n_embd, L.n_reg, L.top_k,
+                                                    g.parts, g.a_group, gu_dt, "sorted");
+                if (gt_kern(*x, "moe_gemm_q", gg, gu_form, &fgu_l, &L.k_gu) < 0) {
+                    RAD_WARN("rank %d: gpu tail off: card %d (%s) has no moe_gemm_q row that can "
+                             "read this model's routed gate_up experts (layer %d, dtype '%s', ff "
+                             "%lld/%lld); the tail takes no VRAM and serves nothing", rank_, dev,
+                             props.arch, l, g.dtype.c_str(), (long long)g.wq0, (long long)g.wq1);
+                    return;
+                }
             }
             const Geometry gd = gt_make_dn_geom(L.n_embd, L.DK0, L.DK1, L.n_reg, L.top_k, L.qgroup,
                                                 L.decoded ? kGtDestDtype : g.dtype_dn);
@@ -2438,16 +2720,24 @@ void Ctx::gt_open(const GtOpen& o) {
     }
     x->row_l.resize(kCtMaxSlots);
     x->slot_l.resize(kCtMaxSlots);
+    x->ew_l.resize(kCtMaxSlots);
+    x->tok_map.assign(kCtMaxRows, 0);
+    x->tok_cnt.assign(kCtMaxRows, 0);
+    x->tok_cur.assign(kCtMaxRows, 0);
+    x->tok_seen.assign(kCtMaxRows, 0);
     x->tmax = std::min<int64_t>(kCtMaxSlots, (int64_t)kCtMaxRows * topk_max) + topk_max;
     const int64_t nas_all = nmax / 128;
     const int64_t nqs_all = wmax_all / 128;
     const bool verify_room = x->verify > 0 && !x->check;
-    /* The staged prefix's ceiling (GtPack): the widest pass's codes, scales, offsets, sorted rows,
-     * and four compact pointer tables, plus 16-byte alignment padding per region. The verify
-     * readback room (when enabled) begins at `tab_off`. */
+    /* The staged prefix's ceiling (GtPack): codes, scales, offsets, sorted rows, four compact
+     * pointer tables, plus optional partial-gather CSR (tok_off, tok_ridx, tok_w). */
     const int64_t tab_pack = 4 * gt_pack16((int64_t)kCtMaxNe * 8);
+    const int64_t gather_pack = gt_pack16(((int64_t)kCtMaxRows + 1) * 4) +
+                                gt_pack16((int64_t)kCtMaxSlots * 2) +
+                                gt_pack16((int64_t)kCtMaxSlots * 4);
     const int64_t pack_cap = x->tmax * nmax + x->tmax * nas_all * 4 +
-                             ((int64_t)kCtMaxNe + 1) * 4 + x->tmax * 4 + tab_pack + 128;
+                             ((int64_t)kCtMaxNe + 1) * 4 + x->tmax * 4 + tab_pack +
+                             gather_pack + 128;
     const int64_t fixed_stage = pack_cap + (verify_room ? 2 * x->tmax * nmax * 2 : 0);
     {
         EngineScope plain(0, nullptr);
@@ -2456,24 +2746,53 @@ void Ctx::gt_open(const GtOpen& o) {
         x->q_q   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * wmax_all, align), RAD_MEM_DEVICE);
         x->q_s   = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nqs_all * 4, align), RAD_MEM_DEVICE);
         x->y_out = (uint64_t)(uintptr_t)rad_dev_alloc(align_up(x->tmax * nmax * 2, align), RAD_MEM_DEVICE);
+        x->done_cnt = (uint64_t)(uintptr_t)rad_dev_alloc(256, RAD_MEM_DEVICE);
         x->stage_bytes = align_up(fixed_stage, (int64_t)RAD_ALIGN_UNIT);
         x->stage = rad_dev_alloc(x->stage_bytes, RAD_MEM_HOST_PINNED);
         x->tab_off = pack_cap;
     }
     x->box = (GtBox*)rad_dev_alloc((int64_t)sizeof(GtBox), RAD_MEM_HOST_PINNED);
+    x->gmeta = (GtOutMeta*)rad_dev_alloc((int64_t)sizeof(GtOutMeta), RAD_MEM_HOST_PINNED);
     x->gdone = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->gchk = (GtCheck*)rad_dev_alloc(sizeof(GtCheck), RAD_MEM_HOST_PINNED);
-    if (!x->act || !x->egu || !x->q_q || !x->q_s || !x->y_out ||
-        !x->stage || !x->box || !x->gdone || !x->gchk) {
+    if (!x->act || !x->egu || !x->q_q || !x->q_s || !x->y_out || !x->done_cnt ||
+        !x->stage || !x->box || !x->gmeta || !x->gdone || !x->gchk) {
         RAD_WARN("rank %d: gpu tail off: card %d or the host refused the tail's buffers", rank_, dev);
         return;
     }
     std::memset(x->stage, 0, (size_t)x->stage_bytes);
     std::memset(x->box, 0, sizeof(GtBox));
+    std::memset(x->gmeta, 0, sizeof(GtOutMeta));
     std::memset(x->gdone, 0, 64);
     std::memset(x->gchk, 0, sizeof(GtCheck));
     if (rad_stream_create(&x->stream, 0) < 0 || !x->stream) {
         RAD_WARN("rank %d: gpu tail off: no stream on card %d", rank_, dev);
+        return;
+    }
+    /* Optional PCIe P2P direct D2H: let the tail card write reduced bf16 rows and publish gdone
+     * directly into the rank card's VRAM (8 MiB for n_embd=2048), eliminating the rank card's
+     * PCIe readback at merge (~400 us/layer on prefill). Cleanly falls back to pinned host plane
+     * when peer access is unavailable or VRAM is tight. */
+    if (x->p2p_enable && x->d2h_mode > 0 && dev != device_ && dev_peer_access(dev, device_) == 1 &&
+        rad_dev_enable_peer(dev, device_) == 0) {
+        rad_dev_set(device_);
+        const int64_t p2p_bytes = align_up((int64_t)kCtMaxRows * nmax * 2, (int64_t)RAD_ALIGN_UNIT);
+        auto* pp = (uint16_t*)rad_dev_alloc_peer(p2p_bytes);
+        auto* pg = (uint32_t*)rad_dev_alloc_uncached(64);
+        if (pp && pg && rad_memset_async(pg, 0, 64, stream_) == 0 && rad_stream_sync(stream_) == 0) {
+            x->p2p_plane = pp;
+            x->p2p_gdone = pg;
+            RAD_INFO("rank %d: gpu tail: P2P direct D2H armed (card %d -> card %d VRAM, %s)",
+                     rank_, dev, device_, humanb(p2p_bytes).c_str());
+        } else {
+            if (pp) rad_dev_free(pp, RAD_MEM_DEVICE);
+            if (pg) rad_dev_free_uncached(pg);
+        }
+        rad_dev_set(dev);
+    }
+    if (rad_memset_async((void*)(uintptr_t)x->done_cnt, 0, 256, x->stream) < 0 ||
+        rad_stream_sync(x->stream) < 0) {
+        RAD_WARN("rank %d: gpu tail off: failed to clear completion counter on card %d", rank_, dev);
         return;
     }
 

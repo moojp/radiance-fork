@@ -75,6 +75,13 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     last_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        for (int32_t op_i = layers_[i].first_op + 1;
+             op_i < layers_[i].last_op && (size_t)op_i < prog.ops.size(); ++op_i) {
+            if (prog.ops[(size_t)op_i].op == "moe_gemm_q_gated") {
+                first_of_[(size_t)op_i] = (int32_t)i;
+                break;
+            }
+        }
         if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
     }
 
@@ -473,9 +480,17 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
         return RAD_E_STATE;
     }
     first_of_.assign(prog.ops.size(), -1);
-    for (size_t i = 0; i < layers_.size(); ++i)
+    for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size())
             first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        for (int32_t op_i = layers_[i].first_op + 1;
+             op_i < layers_[i].last_op && (size_t)op_i < prog.ops.size(); ++op_i) {
+            if (prog.ops[(size_t)op_i].op == "moe_gemm_q_gated") {
+                first_of_[(size_t)op_i] = (int32_t)i;
+                break;
+            }
+        }
+    }
     mover_ = mover;
     if (wide) {
         std::vector<int32_t> more;

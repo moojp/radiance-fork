@@ -61,6 +61,7 @@ namespace rad {
 
 struct GtBox;
 struct GtCheck;
+struct GtOutMeta;
 
 /* What ct_open takes from the engine, beyond the pools. The mailbox, the pinned plane and the merge
  * are opened for the GPU tail too, so "the mailbox exists" is not the same decision as "the CPU arm
@@ -234,13 +235,24 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
                                   rad::GtBox* gbox, const uint32_t* gdone,
-                                  rad::CtStats* host_st, void* stream);
+                                  rad::CtStats* host_st, const void* ew, int ew_f32,
+                                  int gather_mode, void* stream);
 /* The tail card's own publish of a pass's done word (cputail.hip, ct_tail_pub_k): the last packet
  * of the pass's stream, so the merge on the rank card sees it when the card finishes and not when
  * the host's stream sync returns -- see the kernel's note for the measurement. */
 extern "C" int rad_ct_tail_pub(uint32_t* done, uint32_t seq, void* stream);
+extern "C" int rad_gt_copy_pub(void* dst, const void* src, uint64_t bytes, uint32_t* done,
+                               uint32_t seq, void* stream);
+extern "C" int rad_gt_gather_pub(uint16_t* plane, const uint16_t* y_out, const int32_t* tok_off,
+                                 const uint16_t* tok_ridx, const float* tok_w, int n_tok,
+                                 int n_embd, uint32_t* done_cnt, uint32_t* gdone,
+                                 uint32_t* gdone_peer, uint32_t seq, void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint32_t* gdone,
                                    const uint16_t* plane, uint16_t* edn, int n_embd, int check,
                                    rad::CtStats* host_st, const rad::CtBox* box, float* fb,
                                    rad::GtCheck* gchk, unsigned long long limit, int max_timeouts,
                                    void* stream);
+extern "C" int rad_ct_merge_add_launch(rad::CtCtl* ctl, const uint32_t* gdone,
+                                       const rad::GtOutMeta* gmeta, const void* plane,
+                                       uint16_t* dst, int n_embd, rad::CtStats* host_st,
+                                       unsigned long long limit, int max_timeouts, void* stream);

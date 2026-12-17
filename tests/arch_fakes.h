@@ -719,6 +719,7 @@ extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_tail_serves(RadCtx* c, int layer) { (void)c; (void)layer; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
+extern "C" int rad_cpu_tail_merge_add(RadCtx* c, rad_buf d, int64_t r0, int64_t n) { (void)c; (void)d; (void)r0; (void)n; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer

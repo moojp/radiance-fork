@@ -400,6 +400,7 @@ public:
     bool gt_serves(int32_t layer) const;
     int  ct_post(const RadCpuTail* d);
     int  ct_merge(rad_buf edn, int64_t n_embd);
+    int  ct_merge_add(rad_buf dst, int64_t r0, int64_t n_embd);
     /* Once a step is issued (run_step): keeps the workers polling. */
     void ct_kick();
     /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */

@@ -31,7 +31,8 @@ extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  rad::GtBox*, const uint32_t*, rad::CtStats*, void*) {
+                                  rad::GtBox*, const uint32_t*, rad::CtStats*, const void*, int,
+                                  int, void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint32_t*, const uint16_t*,
@@ -39,7 +40,18 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint32_t*
                                    rad::GtCheck*, unsigned long long, int, void*) {
     return -1;
 }
+extern "C" int rad_ct_merge_add_launch(rad::CtCtl*, const uint32_t*, const rad::GtOutMeta*,
+                                       const void*, uint16_t*, int, rad::CtStats*,
+                                       unsigned long long, int, void*) {
+    return -1;
+}
 extern "C" int rad_ct_tail_pub(uint32_t*, uint32_t, void*) { return -1; }
+extern "C" int rad_gt_copy_pub(void*, const void*, uint64_t, uint32_t*, uint32_t, void*) { return -1; }
+extern "C" int rad_gt_gather_pub(uint16_t*, const uint16_t*, const int32_t*, const uint16_t*,
+                                 const float*, int, int, uint32_t*, uint32_t*, uint32_t*, uint32_t,
+                                 void*) {
+    return -1;
+}
 #endif
 
 namespace rad {
@@ -1079,6 +1091,16 @@ int Ctx::ct_post(const RadCpuTail* d) {
     const char* aq = (const char*)buf_ptr(d->aq);
     const char* as = (const char*)buf_ptr(d->as);
     if (!eoff || !sorted || !aq || !as) return 0;
+    const char* ew_base = d->ew ? (const char*)buf_ptr(d->ew) : nullptr;
+    const void* ew = ew_base ? (const void*)(ew_base + d->r0 * d->top_k * (d->ew_f32 ? 4 : 2)) : nullptr;
+    const int gather_mode = (tail_here && !x.cpu_arm && !x.check && d->gather_tail && ew &&
+                             gt_ && gt_->d2h_mode > 0 && gt_->gmeta && gt_->done_cnt)
+                                ? gt_->d2h_mode
+                                : 0;
+    /* Always pass host-pinned gt_->gdone to ct_post: it is published unconditionally on every
+     * pass (gather_mode 0, 1, and GtRc::Nop), so timeout-recovery claims across gather_mode
+     * transitions never poll a stale p2p_gdone. p2p_gdone is used exclusively by ct_merge_add. */
+    const uint32_t* gd = gt_ ? gt_->gdone : nullptr;
     const int64_t n_as = d->n_embd / d->a_group;
     if (rad_ct_post_launch(eoff, sorted, (int)(d->rows * d->top_k), (int)d->n_reg,
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
@@ -1086,14 +1108,13 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax,
-                           gt_ ? gt_->box : nullptr,
-                           gt_ ? gt_->gdone : nullptr,
-                           x.hst, (void*)cur_stream())) {
+                           gt_ ? gt_->box : nullptr, gd,
+                           x.hst, ew, d->ew_f32, gather_mode, (void*)cur_stream())) {
         ++x.post_failed;      /* the card refused the launch: no arm was handed this pass */
         return RAD_E_DEVICE;
     }
     ++x.post_launched;
-    return 1;
+    return gather_mode > 0 ? 2 : 1;
 }
 
 int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
@@ -1105,6 +1126,19 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
                             (int)n_embd,
                             x.check, x.hst, x.box, x.fb, gt_ ? gt_->gchk : nullptr, x.limit,
                             x.max_timeouts, (void*)cur_stream()))
+        return RAD_E_DEVICE;
+    return RAD_OK;
+}
+
+int Ctx::ct_merge_add(rad_buf dst, int64_t r0, int64_t n_embd) {
+    if (!ct_ || !gt_) return RAD_OK;
+    CtState& x = *ct_;
+    uint16_t* y = (uint16_t*)buf_ptr(dst);
+    if (!y) return RAD_E_INVAL;
+    const uint32_t* gd = gt_->p2p_gdone ? gt_->p2p_gdone : gt_->gdone;
+    const void* pl = gt_->p2p_plane ? (const void*)gt_->p2p_plane : (const void*)x.plane;
+    if (rad_ct_merge_add_launch(x.ctl, gd, gt_->gmeta, pl, y + r0 * n_embd,
+                                (int)n_embd, x.hst, x.limit, x.max_timeouts, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return RAD_OK;
 }
