@@ -48,7 +48,8 @@ def digest():
 # The interfaces of dashboard/src/lib/api.ts that describe a route's object, and the name the
 # engine's test knows each object by.
 READS = [("Stats", "stats"), ("RunningRequest", "requests"), ("DraftPosition", "draft_positions"),
-         ("Experts", "experts"), ("ExpertTier", "tiers"), ("Sessions", "sessions"), ("Session", "session")]
+         ("Experts", "experts"), ("ExpertTier", "tiers"), ("GpuTail", "gpu_tail"),
+         ("Sessions", "sessions"), ("Session", "session")]
 
 
 def reads():

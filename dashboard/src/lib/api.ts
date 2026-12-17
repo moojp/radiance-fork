@@ -59,6 +59,9 @@ export interface RunningRequest {
 export interface DraftPosition { reached: number; rate: number }
 export interface ExpertTier { name: string; units: number; bytes: number }
 export interface Experts { n_units: number; tiered?: boolean; tiers: ExpertTier[]; layer_units?: number[]; layer_resident?: number[] }
+export interface GpuTail {
+  dev: number; arch: string; experts: number; slab_bytes: number; failed: number
+}
 export interface Stats {
   model: string; uptime_s: number
   in_flight: number; max_num_seqs?: number
@@ -76,6 +79,7 @@ export interface Stats {
   draft_positions?: DraftPosition[]
   requests?: RunningRequest[]
   experts?: Experts
+  gpu_tail?: GpuTail
   loras?: LoRAStat[]
   // The vision encoder: images and patches encoded and the time spent on them (counters since the
   // model loaded), and the images waiting for it now.
