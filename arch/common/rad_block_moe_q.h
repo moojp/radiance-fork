@@ -598,8 +598,9 @@ struct MoeQ {
     /* Which wires the consumer of this block's all-reduce takes. Set before declare; see
      * AttnGatedQ::ar_out_take. */
     int    ar_out_take = kArOutNorm;
-    /* A consumer that takes this block's exact all-reduce on every step of at most this many
-     * rows, whatever the world (deepseek41's three-rank fused collapse); 0: none. */
+    /* When positive with `ar_out`, this row cap completely governs whether the consumer takes
+     * this block's all-reduce (T <= ar_out_rows), overriding ar_taken() (deepseek41's fused
+     * post-collapse norm at TP3/TP4); 0: defer to ar_taken(). */
     int64_t ar_out_rows = 0;
     /* Reads the stored expert format from layer `l`'s first expert's gate_up encoding into `cfg`
      * (expert_w4, expert_rot, ...). That name map is declared here and skipped by declare(). Called
@@ -763,7 +764,7 @@ struct MoeQ {
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
-        if (ar_out && T <= ar_out_rows) return false;
+        if (ar_out && ar_out_rows > 0) return op_ar && T > ar_out_rows;
         return op_ar && !ar_taken(g, T, ar_out, ar_out_take);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the

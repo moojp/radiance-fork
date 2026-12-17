@@ -614,6 +614,56 @@ TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
     }
 }
 
+/* When ar_wide_write_rows exceeds kArPcnMaxRows (e.g. TP4 with max_seqs=8, max_spec=5 -> 48 > 32),
+ * steps with T in (32, 48] fall back to the plain post-collapse norm instead of ar_pcn_a, so MoeQ
+ * must still issue its own all_reduce rather than deferring to ar_taken() / ar_wide_write_exact().
+ * Verified at T=32 (fused), T=40 (in the (32, 48] gap), and T=56 (> 48) on TP4 (exact and lossy)
+ * and TP3 (exact). */
+TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
+    const std::string fused = "ar_mhc_post_collapse_rmsnorm";
+    struct Case { int world; int wire_lossy; };
+    for (const Case& tc : std::vector<Case>{ { 4, 0 }, { 4, 1 }, { 3, 0 } }) {
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.expert_count", "24");   /* divisible by 2*world for both TP3 and TP4 */
+        mk.m.n_expert = 24;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, tc.world);
+        build.max_tok = 64;
+        build.max_seqs = 8;
+        build.max_spec = 5;            /* ar_wide_write_rows = 8 * 6 = 48 > kArPcnMaxRows (32) */
+        build.tp_wire_lossy = tc.wire_lossy;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE(rad::arch::ar_wide_write_rows(m.g) == 48);
+        int n_fused_a = 0, n_fused_f = 0;
+        for (int l = 0; l < 4; ++l) {
+            n_fused_a += m.layers[(size_t)l].ar_pcn_a != 0;
+            n_fused_f += m.layers[(size_t)l].ar_pcn_f != 0;
+        }
+        REQUIRE_EQ(n_fused_a, 3);      /* layers 1..3 fuse the previous layer's MoE all_reduce */
+        for (int T : { 32, 40, 56 }) {
+            const bool inside = T <= deepseek41::kArPcnMaxRows;
+            for (int l = 0; l < 3; ++l)
+                CHECK_EQ(m.layers[(size_t)l].moe.issues_ar(T, T), !inside);
+            CHECK(m.layers[3].moe.issues_ar(T, T));   /* last layer has no next ar_pcn_a */
+            auto k = kit(b, {}, { T }, 0);
+            const auto ws = run_passes(b, deepseek41::step, { k.get() }, 0, tc.world);
+            CHECK(steps_ok(ws));
+            const auto ops = issued_ops(b, *ws[0]);
+            /* Embedding + 4 layers * (attention + MoE) = 9 collectives total: fused or all_reduce. */
+            const int want_fused = inside ? (n_fused_a + n_fused_f) : 0;
+            CHECK_EQ(count_issued(ops, fused), want_fused);
+            CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
+        }
+    }
+}
+
 /* Over several ranks a one-token step row-shards each Engram projection (Model::e_cols): a rank
  * keeps the replicated weight and also declares its block of the (hc + 1) * D = 1280 output rows,
  * the blocks tile the width in rank order, and at one token the rank's GEMM writes its block before

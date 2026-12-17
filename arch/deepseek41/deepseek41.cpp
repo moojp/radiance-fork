@@ -2391,7 +2391,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
             if (!m.layers[i + 1].ar_pcn_a) continue;
             m.layers[i].moe.ar_out = true;
-            m.layers[i].moe.ar_out_take = kArOutExact;
             m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
         }
     }
@@ -2994,8 +2993,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         L.moe.step(x, batch, bs);
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
-        /* The fused form only while the step fits its cap. A wider prefill keeps the plain op,
-         * and the MoE block has not skipped its all-reduce (ar_taken uses the same row bound). */
+        /* The fused form only while the step fits its cap. A wider step keeps the plain op,
+         * and the MoE block has not skipped its all-reduce (ar_out_rows uses the same row bound). */
         if (nx && nx->ar_pcn_a && T <= kArPcnMaxRows)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
