@@ -306,6 +306,8 @@ struct ServerOptions {
     /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
      * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
     bool gen_lora_merge = false;
+    /* --edit-lora: the adapter every /v1/images/edits request runs with, alone. Empty: none. */
+    std::vector<std::pair<std::string, double>> gen_edit_loras;
 
     std::string api_key;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an

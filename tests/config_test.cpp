@@ -295,6 +295,10 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     CHECK(e.lora.enabled());
     CHECK_EQ(e.lora.slots(), 2);
     CHECK_EQ(e.lora.rank(true), 64);
+    Config f;
+    CHECK_OK(parse({ "--lora", "a=/ad/a", "--edit-lora", "a:0.8" }, &f));
+    CHECK_EQ(f.lora.edit, std::string("a"));
+    CHECK_EQ(f.lora.edit_scale, 0.8);
 
     auto refused = [](std::initializer_list<const char*> v, const char* why) {
         int st = RAD_OK;
@@ -314,6 +318,8 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn.q_proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", ".*proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", " , " }, "names no module");
+    refused({ "--edit-lora", "a" }, "none is served");
+    refused({ "--lora", "a=/x", "--edit-lora", "b" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-lora", "a" }, "in KL mode");
     refused({ "--lora", "a=/x", "--kld-lora", "b", "--kld-ref", "/r" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-ref", "/r", "--kld-lora-sources", "d" }, "give --kld-lora");
@@ -794,6 +800,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
         { "--lora-merge", { "auto", "--lora-dir", "/" } },
+        { "--edit-lora", { "a:0.8", "--lora", "a=/adapters/a" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",

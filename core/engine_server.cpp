@@ -669,6 +669,7 @@ int Engine::run_server() {
         o.gen_max_loras = cfg_.lora.slots();
         o.gen_max_lora_rank = cfg_.lora.rank(true);
         o.gen_lora_merge = cfg_.lora.merge != LoraConfig::kMergeOff;
+        if (!cfg_.lora.edit.empty()) o.gen_edit_loras = { { cfg_.lora.edit, cfg_.lora.edit_scale } };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
             return lora_load(n, d, e);
         };

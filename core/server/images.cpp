@@ -314,6 +314,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err_unsupported(field.c_str(), "this server was started without "
                                                                  "adapters (--lora, --lora-dir)"),
                                   req.peer);
+        if (edit && !opt_.gen_edit_loras.empty()) {
+            if (!loras.empty())
+                return error_response(err_unsupported(field.c_str(),
+                                                      "edits run with the server's edit adapter "
+                                                      "(--edit-lora) alone"),
+                                      req.peer);
+            loras = opt_.gen_edit_loras;
+        }
     }
     /* An empty prompt becomes " ", as in the diffusers pipelines, unless the model pads a short
      * prompt itself (ImageGenInfo::min_tokens), as ComfyUI's tokenizers do. */
