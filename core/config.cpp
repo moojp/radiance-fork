@@ -793,6 +793,13 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--gpu-headroom-mib", "N",
                 "VRAM left unclaimed on every card (default 96).\n"
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
+        opt_bool("--gpu-headroom-auto", "BOOL",
+                "true: let a single-model expert slab grow into free VRAM\n"
+                "                                    beyond --gpu-headroom-mib and give it back when free\n"
+                "                                    memory falls. The configured headroom remains the\n"
+                "                                    planned reserve (default 96 MiB). Not with\n"
+                "                                    --gpu-memory-mib",
+                &Config::gpu_headroom_auto, "true", "false"),
         opt_custom("--kv-cache-dtype", "T",
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
@@ -1899,6 +1906,11 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+    if (c->gpu_headroom_auto && c->given.count("--gpu-memory-mib")) {
+        RAD_ERR("--gpu-memory-mib claims the whole card; --gpu-headroom-auto needs "
+                "--gpu-headroom-mib as its planned reserve");
         return RAD_E_INVAL;
     }
 

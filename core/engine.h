@@ -872,6 +872,7 @@ private:
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();
     int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory);
+    bool                          auto_flex_room(int64_t bytes) const;
     /* run_quiet's handoff to the step loop (quiet_service). */
     std::mutex quiet_call_mu_;  /* one caller owns the pending callback through completion */
     std::mutex                    quiet_mu_;

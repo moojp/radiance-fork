@@ -1134,6 +1134,9 @@ struct Config {
     int64_t vram_weights_mib = 0;
     int64_t vram_kv_mib = 0;
     int64_t gpu_headroom_mib = 96;     /* --gpu-headroom-mib, left unclaimed on every card */
+    /* --gpu-headroom-auto: let a single-model expert flex grow into free VRAM beyond the
+     * configured gpu_headroom_mib, and shrink it back when other processes need room. */
+    bool gpu_headroom_auto = false;
     /* memory.card-headroom-mib, by card index: what that card keeps free in place of
      * gpu_headroom_mib (a card that drives a display). Set by the fleet; no flag sets it. */
     std::map<int, int64_t> card_headroom_mib;

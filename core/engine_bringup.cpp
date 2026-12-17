@@ -3755,11 +3755,13 @@ int Engine::start() {
      * it from the top down, in bytes, as the step loop backs it (xflex_tick); the fleet takes it
      * back first when it needs room, which costs the slab an address change per unit. */
     xflex_cap_ = 0;
-    if (broker_ && VMem::supported() && !ranks_.empty() && ranks_[0]->heat.enabled()) {
+    if ((broker_ || cfg_.gpu_headroom_auto) && VMem::supported() && !ranks_.empty() &&
+        ranks_[0]->heat.enabled()) {
         /* flex.experts.max-mib bounds the experts' VRAM on a card, the claim's share included;
          * a bound the claim already spends leaves no flex, and no bound (negative) leaves the
-         * slab's own ceiling. */
-        int64_t cap = broker_->flex_experts_max_bytes();
+         * slab's own ceiling. An auto headroom has no fleet bound: the free-VRAM check at each
+         * growth is the ceiling. */
+        int64_t cap = broker_ ? broker_->flex_experts_max_bytes() : -1;
         if (cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
         const int64_t g = VMem::granularity();
         if (cap != 0 && g > 0) {
@@ -3789,13 +3791,16 @@ int Engine::start() {
             if (cap > 0) ceil = std::min(ceil, cap / g * g);
             xflex_cap_ = ceil;
             if (ceil > 0)
-                RAD_INFO("expert flex: the slab may grow by up to %s a card into memory no model of "
-                         "the fleet holds, while the model is busy", humanb(ceil).c_str());
+                RAD_INFO("expert flex: the slab may grow by up to %s a card into free VRAM, while "
+                         "the model is busy", humanb(ceil).c_str());
             else
                 for (auto& r : ranks_) r->xflex.release();
         }
         (void)rad_dev_set(ranks_[0]->device);
     }
+    if (cfg_.gpu_headroom_auto)
+        RAD_INFO("auto headroom: planned reserve %lld MiB; single-model expert flex %s",
+                 (long long)cfg_.gpu_headroom_mib, xflex_cap_ > 0 ? "on" : "off");
 
     /* Immediate recall: when a request needs more cache than is in hand, rank 0's cache calls this
      * from the scheduler between dispatches, with every rank thread parked. Each rank's slab is

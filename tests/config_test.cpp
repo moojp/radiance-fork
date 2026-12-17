@@ -1997,6 +1997,25 @@ TEST(gpu_headroom_parses_under_both_spellings) {
     CHECK_EQ(d.gpu_headroom_mib, 96ll);
 }
 
+TEST(gpu_headroom_auto_is_a_switch_with_a_custom_planned_reserve) {
+    Config a, b, c, d;
+    CHECK_EQ(parse({ "--gpu-headroom-auto", "true" }, &a), RAD_OK);
+    CHECK(a.gpu_headroom_auto);
+    CHECK_EQ(a.gpu_headroom_mib, 96ll);
+    CHECK_EQ(parse({ "--gpu-headroom-auto", "true", "--gpu-headroom-mib", "2048" }, &b), RAD_OK);
+    CHECK(b.gpu_headroom_auto);
+    CHECK_EQ(b.gpu_headroom_mib, 2048ll);
+    CHECK_EQ(parse({ "--gpu-headroom-auto", "true", "--gpu-headroom", "1024" }, &c), RAD_OK);
+    CHECK(c.gpu_headroom_auto);
+    CHECK_EQ(c.gpu_headroom_mib, 1024ll);
+    CHECK_EQ(parse({ "--gpu-headroom-auto", "true", "--gpu-memory-mib", "28000" }, &d), RAD_E_INVAL);
+    Config e;
+    CHECK_EQ(parse({ "--gpu-headroom-mib", "256" }, &e), RAD_OK);
+    CHECK(!e.gpu_headroom_auto);
+    CHECK_EQ(e.gpu_headroom_mib, 256ll);
+    CHECK_EQ(parse({ "--gpu-headroom-mib", "auto" }, &e), RAD_E_INVAL);
+}
+
 /* --gpu-memory-mib is the inverse of --gpu-headroom-mib; they cannot be combined. The default
  * headroom is not "given", so memory alone is legal and leaves the default until the resolver. */
 TEST(gpu_memory_mib_parses_and_excludes_headroom) {

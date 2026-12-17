@@ -106,7 +106,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | Key | Default | Purpose |
 |---|---|---|
 | `cards` | `all` | `all` or card index list `[0, 1]` |
-| `gpu-headroom-mib` | `96` | VRAM left free per card (mutually exclusive with `gpu-memory-mib`) |
+| `gpu-headroom-mib` | `96` | VRAM left free per card as the planned reserve (mutually exclusive with `gpu-memory-mib`) |
+| `gpu-headroom-auto` | `false` | With `gpu-headroom-mib`: let a single-model expert slab grow into free VRAM and give it back when free memory falls; not with `gpu-memory-mib` |
 | `gpu-memory-mib` | auto | Fixed VRAM budget per card |
 | `host-mib` / `host-headroom-mib` | auto / `4096` | Pinned host RAM cap or reserve left for OS |
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |

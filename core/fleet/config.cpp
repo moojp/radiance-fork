@@ -51,7 +51,7 @@ const char* const kServerKeys[] = {
 /* The memory level's options: the per-card pair (gpu-memory-mib, gpu-headroom-mib) and the host
  * headroom. Under memory: they apply to every model; a model that states either half of the card
  * pair itself replaces the memory level's pair, which is how models sharing a card divide it. */
-const char* const kMemoryFlagKeys[] = { "gpu-headroom-mib", "gpu-memory-mib", "host-headroom-mib" };
+const char* const kMemoryFlagKeys[] = { "gpu-headroom-mib", "gpu-headroom-auto", "gpu-memory-mib", "host-headroom-mib" };
 
 /* Options with no YAML key: the switches the YAML spells differently, and help. */
 struct Replaced { const char* flag; const char* instead; };

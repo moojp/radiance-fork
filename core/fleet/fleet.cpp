@@ -558,6 +558,8 @@ private:
     void   promote_tick();
     /* An idle model makes way for a busy tiered model's experts (§6.7). */
     void   xflex_tick();
+    /* Single-model auto headroom: give expert flex back when the card's free memory drops. */
+    void   auto_headroom_tick();
     /* Tells the Front which pool members have room (§8.5): room_beside_busy for each. */
     void   pool_tick();
     /* Whether `m`, not serving, could come onto its cards now without a busy model leaving: the
@@ -773,6 +775,7 @@ private:
     std::string             warming_;     /* the one loading now, under mu_ */
     std::atomic<uint64_t>   fill_wait_ns_{ 0 };   /* no host fill before this (rad_mono_ns) */
     uint64_t                xflex_ns_ = 0;        /* xflex_tick's last pass */
+    uint64_t                auto_headroom_ns_ = 0; /* auto_headroom_tick's last pass */
     uint64_t                pool_ns_ = 0;         /* pool_tick's last pass */
     int64_t                 warm_unloads_ = -1;   /* unloads when the warm-up began */
     int64_t           host_budget_ = 0;    /* memory.host-mib, or 75% of the host: all pinned memory */
@@ -3489,6 +3492,46 @@ void Fleet::xflex_tick() {
     }
 }
 
+/* Once a second for the single-model auto headroom: if the card's HIP free falls under the
+ * configured floor (the auto headroom plus 256 MiB), ask the engine to give expert-flex backing
+ * back until it is above the floor plus another 256 MiB. The engine's step loop performs the
+ * recall between steps; growth itself is xflex_tick's job. This never touches the KV cache. */
+void Fleet::auto_headroom_tick() {
+    const uint64_t now = rad_mono_ns();
+    if (now - auto_headroom_ns_ < 1000000000ull) return;
+    auto_headroom_ns_ = now;
+    if (loads_in_flight_.load(std::memory_order_acquire) > 0) return;
+    for (auto& mp : models_) {
+        Model& m = *mp;
+        if (!m.entry.cfg.gpu_headroom_auto) continue;
+        std::shared_ptr<Engine> engine;
+        std::vector<int> cards;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!m.engine || m.parked || !m.resident || m.op.load() != kIdle) continue;
+            engine = m.engine;
+            cards = m.cards;
+        }
+        if (!engine || cards.empty() || engine->expert_flex_bytes() <= 0) continue;
+        int64_t need = 0;
+        for (int c : cards) {
+            const int64_t head = headroom_on(c);
+            const int64_t low = head + ((int64_t)256 << 20);
+            const int64_t high = head + ((int64_t)512 << 20);
+            const int64_t free = free_on(c) - pending_on(c);
+            if (free < low) need = std::max(need, high - free);
+        }
+        if (need <= 0) continue;
+        const int64_t got = engine->flex_release(need, false, 100, /*kv=*/false);
+        if (got > 0)
+            RAD_INFO("model %s: auto headroom released %s of expert flex (card free asked for %s)",
+                     m.entry.name.c_str(), humanb(got).c_str(), humanb(need).c_str());
+        else if (got < 0 && got != RAD_E_STATE)
+            RAD_WARN("model %s: auto headroom release failed: %s", m.entry.name.c_str(),
+                     rad_strerror((int)got));
+    }
+}
+
 void Fleet::pool_tick() {
     const uint64_t now = rad_mono_ns();
     if (fc_.virtuals.empty() || now - pool_ns_ < 500ull * 1000 * 1000) return;
@@ -4534,6 +4577,7 @@ void Fleet::loop() {
         fill_tick();
         promote_tick();
         xflex_tick();
+        auto_headroom_tick();
         pool_tick();
     }
     std::deque<std::function<void(bool)>> leftover;
