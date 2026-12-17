@@ -140,7 +140,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
      * existed, so a tail-only configuration (`cap == 0`) leaves the CPU arm nothing. */
     int n_host = 0;
     const int hpos = ct_scan(host, s_w, &n_host);
-    const int cpu = host && !gts && hpos < cap && hpos < rad::kCtMaxJobs;
+    const int cpu = host && !gts && rows <= rad::kCtCpuRows && T <= rad::kCtCpuSlots &&
+                    hpos < cap && hpos < rad::kCtMaxJobs;
     /* `box->jobs` is read by the merge's fallback, and both arms need an entry there: if together
      * they want more than it holds, NOTHING is offloaded this pass. No list, no job, no sequence:
      * the card computes every row, which is the same contract as a skipped claim, and neither arm
@@ -189,6 +190,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
                                host ? rad::kCtJobTail : rad::kCtJobTailOnly, { 0 } };
         for (int i = 0; i < cnt; ++i) {
             if (!check) sorted[grow0 + i] = s_tmp[c0 + i];
+            box->slot[grow0 + i] = s_tmp[c0 + i];
             ctl->glist[gpre + i] = grow0 + i;
             gbox->slot[gpre + i] = s_tmp[c0 + i];
             gbox->row[gpre + i] = grow0 + i;
@@ -247,7 +249,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         ++ctl->gpass_n;
         const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
-        __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t fl = (nj > 0 ? 1u : 0u) | ((gbox && gt_tot > 0) ? 2u : 0u);
+        __hip_atomic_store(&ctl->in_flight, fl, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         /* The CPU arm's mailbox, published only when this pass has rows FOR the CPU arm. An armed
          * arm with `cap = 0` claims no expert, and publishing to it costs a wake of its whole pool
          * (17,880 times in one run) for nothing. `ct_ctl_try_claim_box` no longer waits for `done`
@@ -508,9 +511,11 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
              * nothing to fall back to, so the step is unrecoverable -- say so once, switch the
              * engine off, and let the host stop rather than serve a row nobody computed. */
             if (jb.kind >= rad::kCtJobTailOnly) {
-                __hip_atomic_store(&host_st->unbacked, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (threadIdx.x == 0) {
+                    __hip_atomic_store(&host_st->unbacked, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
                 continue;
             }
             /* A JOB IS AN EXPERT, AND AN EXPERT CAN OWN MORE ROWS THAN THE FALLBACK'S TILE holds in

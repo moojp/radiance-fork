@@ -186,24 +186,22 @@ RAD_CT_HD inline uint32_t ct_ctl_next_seq(uint32_t ctr) {
 }
 
 /* Returns true if `ct_post` may claim `CtBox` for the next layer. Fast path (`in_flight == 0`)
- * touches only `ctl` with zero host-memory reads. After a merge timeout (`in_flight == 1`), it
- * checks `*done == ctl->ctr` with acquire ordering so `ct_post` never overwrites `CtBox` while
- * late CPU workers may still be reading it. */
+ * touches only `ctl` with zero host-memory reads. `in_flight` is a producer bitmask set at publish
+ * (bit 0 = CPU arm, bit 1 = GPU arm), independent of `n_list`/`n_glist` (which a skipped pass
+ * zeroes so ct_merge_k is a no-op). After a merge timeout, it waits for every in-flight producer
+ * to publish `ctr` with acquire ordering before allowing the box to be overwritten. */
 RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done,
                                           const uint32_t* gdone = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
     if (__hip_atomic_load(&ctl->dead, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0)
         return false;
-    if (__hip_atomic_load(&ctl->in_flight, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) {
+    const uint32_t fl = __hip_atomic_load(&ctl->in_flight, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (fl != 0u) {
         const uint32_t cur = ctl->ctr;
-        /* BOTH producers of mailbox `cur` must have published before this box may be rewritten:
-         * the CPU workers and, when the GPU tail is on AND was handed rows for this mailbox, the tail
-         * card's worker. A quiet pass publishes nothing to the tail (cputail.hip), so its word is
-         * never advanced and must not be waited for. */
-        if (ctl->n_list > 0 &&
+        if ((fl & 1u) &&
             __hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
             return false;
-        if (gdone && __hip_atomic_load(&ctl->n_glist, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > 0 &&
+        if ((fl & 2u) && gdone &&
             __hip_atomic_load(gdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
             return false;
         __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -212,13 +210,12 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done,
 #else
     if (__atomic_load_n(&ctl->dead, __ATOMIC_RELAXED) != 0)
         return false;
-    if (__atomic_load_n(&ctl->in_flight, __ATOMIC_RELAXED) != 0) {
+    const uint32_t fl = __atomic_load_n(&ctl->in_flight, __ATOMIC_RELAXED);
+    if (fl != 0u) {
         const uint32_t cur = ctl->ctr;
-        if (__atomic_load_n(&ctl->n_list, __ATOMIC_RELAXED) > 0 &&
-            __atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
+        if ((fl & 1u) && __atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
             return false;
-        if (gdone && __atomic_load_n(&ctl->n_glist, __ATOMIC_RELAXED) > 0 &&
-            __atomic_load_n(gdone, __ATOMIC_ACQUIRE) != cur)
+        if ((fl & 2u) && gdone && __atomic_load_n(gdone, __ATOMIC_ACQUIRE) != cur)
             return false;
         __atomic_store_n(&ctl->in_flight, 0u, __ATOMIC_RELAXED);
     }

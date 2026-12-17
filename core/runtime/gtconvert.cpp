@@ -101,8 +101,8 @@ bool trellis_of(const RadEncoding* enc, int64_t rows, int64_t cols, Trellis* t) 
     /* the table's own extent is the state count: 2^L, and L is what the seam is counted in (A4) */
     const int64_t nstates = enc->plane[x.it].extent[0];
     x.L = 0;
-    while (x.L < 40 && ((int64_t)1 << x.L) < nstates) ++x.L;
-    if (x.L >= 40 || ((int64_t)1 << x.L) != nstates || x.bits <= 0) return false;
+    while (x.L < 31 && ((int64_t)1 << x.L) < nstates) ++x.L;
+    if (x.L >= 31 || ((int64_t)1 << x.L) != nstates || x.bits <= 0) return false;
     x.run = enc->plane[x.it].block[0];
     x.seam = (x.L + x.bits - 1) / x.bits;
     *t = x;
@@ -346,11 +346,13 @@ int decode_codebook(const GtCodec* row, const GtConvIn* in, const GtConvOut* out
                     }
                 }
             }
-            const float S = bf16_round(amax > 0.0f ? amax / 127.0f : 1.0f);   /* A8, A9 */
+            float S = bf16_round(amax > 0.0f ? amax / 127.0f : 1.0f);   /* A8, A9 */
+            const bool zero_blk = !(S > 0.0f);
+            if (zero_blk) S = 1.0f;
             srow[b] = rad_f32_to_bf16(S);
             int8_t* oc = orow + b * kGtGroup;
             for (int64_t jj = 0; jj < kGtGroup; ++jj) {
-                const float q = std::round(buf[jj] / S);
+                const float q = zero_blk ? 0.0f : std::round(buf[jj] / S);
                 const float cl = q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q);
                 if (cl != q) ++sat;
                 const int8_t code = (int8_t)cl;
@@ -480,7 +482,7 @@ bool row_matches(const GtCodec* row, const RadEncoding* enc, int64_t rows, int64
     }
     if (cols % kGtGroup) {
         *w = form_msg(scheme, "K is %lld columns, not a whole number of the destination's %d-column "
-                              "groups (r2d_moe_gemm_q_i8's `group`)", (long long)cols, (int)kGtGroup);
+                              "groups (the int8 tail group)", (long long)cols, (int)kGtGroup);
         return false;
     }
     /* A2: the decode writes the stored basis unchanged, so the row carries the basis spellings it

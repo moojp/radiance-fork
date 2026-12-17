@@ -21,7 +21,12 @@ namespace rad {
 bool ct_have_mwaitx();
 __attribute__((target("mwaitx"))) void ct_arm(const volatile void* line);
 __attribute__((target("mwaitx"))) void ct_nap();
+bool ct_have_waitpkg();
+__attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line);
+__attribute__((target("waitpkg"))) void ct_nap_u();
 #endif
+void ct_futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms);
+void ct_futex_wake_all(std::atomic<uint32_t>* w);
 
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {

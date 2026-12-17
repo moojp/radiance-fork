@@ -15,12 +15,9 @@
  * TWO TILES, NOT ONE, because the two arms serve what their own kernels hold. The CPU arm's kernels
  * keep the whole activation tile in LDS (16 rows; 64 would be 160 KiB on a 64 KiB CU), so a pass
  * wider than RAD_CPU_TAIL_MAX_ROWS is not its to serve and its post refuses one. The mailbox's tile
- * is the tail card's: 256 rows, because the tail is also the prefill's throughput knob -- a 64-row
- * pass re-reads each layer's experts 32x more often per row than a 2048-row pass, and the pair
- * measured 849.6 tok/s of prefill against the single card's 1406.7 on a 3,570-token prompt -- a
- * ratio of 0.60, which is the tile. At 256 rows the pass amortises the same reads over 4x more rows
- * while the mailbox stays 21 MiB of merge plane and 1 MiB of pinned activation, and decode is
- * untouched (it is 1..16 rows either way). 256 rows and top_k 10 of them is 2,560 slots.
+ * is the tail card's: 2048 rows (matching the default prefill chunk, up to top_k=10 -> 20,480
+ * slots) so GPU tailing does not chop prefill into narrow passes or disable the >1024-token prefill
+ * stager, while decode stays 1..16 rows either way.
  *
  * The arch therefore asks which arm serves the pass and tests that arm's tile: a run with no tail
  * posts exactly the passes it posted before this file existed, and pays no call to find out.

@@ -83,15 +83,18 @@ __attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line) {
     _umonitor(const_cast<void*>(line));
 }
 __attribute__((target("waitpkg"))) void ct_nap_u() { (void)_umwait(0, __rdtsc() + kNapCycles); }
-namespace {
-
-void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
+void ct_futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
     timespec ts{ ms / 1000, (ms % 1000) * 1000000L };
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
 }
-void futex_wake_all(std::atomic<uint32_t>* w) {
+void ct_futex_wake_all(std::atomic<uint32_t>* w) {
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
+namespace {
+using rad::ct_futex_wait;
+using rad::ct_futex_wake_all;
+inline void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) { ct_futex_wait(w, v, ms); }
+inline void futex_wake_all(std::atomic<uint32_t>* w) { ct_futex_wake_all(w); }
 
 /* Waits until done() or *stop; spins a while, then naps with MWAITX on `line` (a store there wakes
  * it). Every ~1 ms of naps it asks idle(), which may block the thread on a futex (and must return
@@ -722,7 +725,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
         x->pools.hi[x->pools.n] = hi[i];
         ++x->pools.n;
     }
-    if (x->pools.n == 0) return;
+    if (x->pools.n == 0 && (!o.gpu_arm || o.cpu_arm)) return;
     if (rad_dev_set(device_) < 0) return;
     /* THE TILE THIS MAILBOX IS OPENED FOR (CtOpen::gpu_arm). With no tail on this rank the widest
      * pass that can reach the mailbox is the CPU arm's 16 rows, so its plane, its fallback buffer
@@ -742,8 +745,9 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n, const CtOpen& o
                                      RAD_MEM_DEVICE);
     const bool ok = x->box && x->done && x->plane && x->maps && x->hst && x->ctl && x->fb &&
                     rad_dev_device_ptr(x->box) == (void*)x->box &&
-                    rad_dev_device_ptr((void*)(uintptr_t)x->pools.lo[0]) ==
-                        (void*)(uintptr_t)x->pools.lo[0] &&
+                    (x->pools.n == 0 ||
+                     rad_dev_device_ptr((void*)(uintptr_t)x->pools.lo[0]) ==
+                         (void*)(uintptr_t)x->pools.lo[0]) &&
                     rad_memset_async(x->ctl, 0, sizeof(CtCtl), stream_) >= 0 &&
                     rad_stream_sync(stream_) >= 0;
     if (!ok) {
@@ -1107,9 +1111,9 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
 
 void Ctx::ct_kick() {
     CtState& x = *ct_;
-    x.eng_idle.store(0);
-    x.kick.fetch_add(1);
-    if (x.t0_sleeping.load()) futex_wake_all(&x.kick);
+    const int was_idle = x.eng_idle.exchange(0, std::memory_order_acq_rel);
+    x.kick.fetch_add(1, std::memory_order_release);
+    if (was_idle || x.t0_sleeping.load(std::memory_order_acquire)) ct_futex_wake_all(&x.kick);
 }
 
 void Ctx::ct_idle() {

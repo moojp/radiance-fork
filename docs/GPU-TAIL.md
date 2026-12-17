@@ -36,8 +36,9 @@ Because `--host-pool-mib` is pinned at bring-up, tail placement is resolved befo
    skipping VRAM-resident experts) up to `gt_capacity`: free VRAM on the tail card minus
    `gpu-tail-headroom-mib`, minus any slab already committed on that card by this process, minus
    `320 MiB` for fixed pass buffers and the tail stream queue, capped by `gpu-tail-memory-mib`.
-3. `--host-pool-mib` is reduced by the claimed slab bytes (floored above the file stager's pinned
-   staging reserve so a small pool is never pushed to disk).
+3. `--host-pool-mib` is reduced by the claimed units' host-pool `slot_bytes` whenever the pool
+   exceeds that total (floored strictly above the file stager's pinned staging reserve; a pool
+   already smaller than the claimed total nets 0 bytes so overflow experts are not pushed to disk).
 4. The real plan marks claimed units with `MoveUnit::tail = true` (skipping host-pool residency) and
    `gt_open` mirrors that exact list into one contiguous VRAM slab. If the tail card can no longer
    back every claimed expert at `gt_open`, startup fails cleanly rather than leaving unbacked slots.
@@ -74,8 +75,9 @@ The GPU tail shares the CPU arm's mailbox (`core/runtime/cputail.h`, `core/runti
    - `ct_tail_pub_k` publishes the done word directly from the tail card.
 3. `ct_merge_k` on the rank card waits for the done word and copies the tail rows into `edn`.
 
-Compact `n_expert` kernel rows (`1..32`) are pre-warmed at `gt_open`, and kernel scratch is sized at
-`M = kCtMaxRows` so `libr4d` allocates its blockmap for wide prefill passes.
+Compact `n_expert` kernel rows (`1..32` exact for decode, plus multiples of `32` up to `n_reg` for
+wide prefill) are pre-warmed at `gt_open`, and kernel scratch is sized at `M = kCtMaxRows` so
+`libr4d` allocates its blockmap for wide prefill passes.
 
 **Tile bounds** (`abi/rad_tail_tile.h`): the GPU tail mailbox accepts passes up to
 `RAD_TAIL_TILE_ROWS = 2048` rows and `RAD_TAIL_TILE_SLOTS = 20480` slots (matching default
@@ -88,8 +90,8 @@ keeps its own `16`-row / `256`-slot LDS tile unchanged.
 Checked at open before allocating any VRAM:
 
 - Routed layer uses a two-op gated `moe_gemm_q` pair (`gate_up` + `down`) with `gated_had_quant_i8g`,
-  int8 rotated activations (`i8a8h`), two parity classes, `n_embd <= 2560`, and `ff <= 640`
-  (128-aligned, matching `kCtFbEmbd` / `kCtFbFf`).
+  int8 rotated activations (`i8a8h`), two equal-width parity classes (`wq0 == wq1`), `n_reg <= 512`,
+  `n_embd <= 2560`, and `ff <= 640` (128-aligned, matching `kCtFbEmbd` / `kCtFbFf`).
 - The tail card's kernel plugins resolve both `moe_gemm_q` projections and `gated_had_quant_i8g`.
 - The tail device is not any rank's compute card, is not already claimed by another rank's tail, and
   has a real accelerator behind it. Ranks whose entry is invalid fall back to the CPU arm and log
@@ -101,7 +103,7 @@ Three CLI / fleet YAML options on the model entry:
 
 | CLI flag | fleet YAML | default | effect |
 |---|---|---|---|
-| `--gpu-tail DEV` | `gpu-tail:` | off | Tail card HIP index (single value for all ranks, or comma list per rank, max 16, no duplicates). Ignored under `--deterministic`. |
+| `--gpu-tail DEV` | `gpu-tail:` | off | Tail card HIP index (`--tp 1`: single index; `--tp > 1`: comma list of distinct tail cards, one per rank, max 16). Ignored under `--deterministic`. |
 | `--gpu-tail-memory-mib N` | `gpu-tail-memory-mib:` | `0` (auto) | Max VRAM for the tail slab (`0` uses free VRAM minus headroom and fixed buffers). |
 | `--gpu-tail-headroom-mib N` | `gpu-tail-headroom-mib:` | `1024` | VRAM left free on the tail card (raise if the card also drives a display). |
 

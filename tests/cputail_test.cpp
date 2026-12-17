@@ -335,13 +335,32 @@ TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
     ctl.n_list = 1u;
     __atomic_store_n(&b->seq, s1, __ATOMIC_RELEASE);
 
-    /* Simulate a merge timeout before thread 0 wakes: `ctl.in_flight` stays 1. */
+    /* Simulate a merge timeout before thread 0 wakes: `ctl.in_flight` stays 1 even when skipped
+     * passes zero `ctl.n_list` and `ctl.n_glist` (as ct_post_k does so ct_merge_k is a no-op). */
     CHECK(!p.wait_done(s1, 10));
     for (int attempt = 0; attempt < 10; ++attempt) {
         CHECK(!ct_ctl_try_claim_box(&ctl, p.done));
+        ctl.n_list = 0;
+        ctl.n_glist = 0;
         CHECK_EQ(ctl.in_flight, 1u);
         CHECK_EQ(ctl.ctr, s1);
         CHECK_EQ(b->layer, 7);
+    }
+
+    /* GPU arm bit (2u) must likewise survive consecutive skips with zeroed n_list/n_glist. */
+    {
+        CtCtl gctl{};
+        uint32_t gdone = 0;
+        gctl.ctr = 5u;
+        gctl.in_flight = 2u;
+        CHECK(!ct_ctl_try_claim_box(&gctl, p.done, &gdone));
+        gctl.n_list = 0;
+        gctl.n_glist = 0;
+        CHECK(!ct_ctl_try_claim_box(&gctl, p.done, &gdone));
+        CHECK_EQ(gctl.in_flight, 2u);
+        __atomic_store_n(&gdone, 5u, __ATOMIC_RELEASE);
+        CHECK(ct_ctl_try_claim_box(&gctl, p.done, &gdone));
+        CHECK_EQ(gctl.in_flight, 0u);
     }
 
     /* Wake thread 0: it reads the intact mailbox 1 and publishes `*done = s1`. */

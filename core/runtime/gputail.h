@@ -91,6 +91,7 @@ class Plan;
 class Program;
 class RadFile;
 class Registry;
+struct CtState;
 struct GtKern;
 struct OpInfo;
 struct MoveUnit;   /* core/place/planner.h */
@@ -389,6 +390,8 @@ struct GtLayer {
     int64_t     sh4[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
     int64_t     pb4[4] = { 0, 0, 0, 0 };
     bool        laid4[4] = { false, false, false, false };
+    /* Actual bytes read per active expert from the slab (native stored, relay, or decoded). */
+    int64_t     slot_read_bytes = 0;
 };
 
 /* What the tail is and what it has done. Every number here exists to answer one question the first
@@ -516,6 +519,7 @@ struct GtState {
     int64_t  stage_bytes = 0;
     uint16_t* plane = nullptr;       /* the CPU arm's plane, shared: the merge copies one buffer */
     const CtBox* ctbox = nullptr;    /* the CPU arm's mailbox: the pass's activation rows live there */
+    CtState* ct = nullptr;           /* shared mailbox state for idle sleep / ct_kick wakeup */
 
     /* The kernel cache: one resolved row a distinct geometry (gate_up and down, and any layer whose
      * widths differ), so a model pays two selections rather than two a layer. GtKern is defined in

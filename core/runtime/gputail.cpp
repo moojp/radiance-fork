@@ -82,7 +82,9 @@
 #include "plugin/registry.h"
 #include "wtab.h"
 
-#include <immintrin.h>   /* _mm_sfence: the release the worker publishes its done word with */
+#if defined(__x86_64__)
+#include <immintrin.h>   /* _mm_sfence, _mm_pause: x86 worker publish / spin */
+#endif
 #include <pthread.h>
 
 #include <algorithm>
@@ -130,13 +132,29 @@ constexpr int kGtMaxPools = kCtMaxPools;
  * Deliberately leaked: a worker thread may still be inside gt_close when static destructors run. */
 struct GtClaims {
     std::mutex mu;
-    std::map<int, int>     home;        /* card -> rank that computes on it */
+    std::map<int, int>     home;        /* card -> active compute-rank refcount */
     std::map<int, int>     tail;        /* card -> rank whose tail holds it */
     std::map<int, int64_t> committed;   /* card -> bytes this process's tails have taken */
 };
 GtClaims& gt_claims() {
     static GtClaims* c = new GtClaims();
     return *c;
+}
+
+static inline void gt_pause() {
+#if defined(__x86_64__)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+static inline void gt_sfence() {
+#if defined(__x86_64__)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
 }
 
 int env_int(const char* k, int dflt) {
@@ -462,6 +480,14 @@ bool gt_layer_decl(const Program& P, Registry* reg, const Plan& plan, int32_t la
         return refuse("layer %d declares no gated_had_quant_i8g at its wider class's width (%lld, "
                       "its classes being %lld/%lld) before its down op", layer, (long long)g.wmax,
                       (long long)g.wq0, (long long)g.wq1);
+    /* Refuse layers whose gather reads the inverse scatter map (`moe_gather_inv`): ct_post
+     * permutes `sorted` without updating `inv`, matching ct_ok's `!gather_inv` guard. */
+    for (size_t oi = (size_t)dn->index + 1; oi < P.ops.size(); ++oi) {
+        const std::string& nm = P.ops[oi].op;
+        if (nm == "moe_gather_inv")
+            return refuse("layer %d uses moe_gather_inv, which is incompatible with ct_post", layer);
+        if (nm == "moe_gather" || nm == "moe_gemm_q" || nm == "moe_gemm_q_gated") break;
+    }
     /* THE MAILBOX'S AND QUANTISER'S BOUNDS (tail_limits.h): ct_post refuses a layer outside them,
      * and gt_open requires silu/sigmoid over bf16 with group 128 or 256. Checked here so gt_reserve
      * and gt_open agree on every layer. */
@@ -1148,9 +1174,9 @@ GtOut gt_dispatch(GtState& x) {
         return gt_fail(RAD_E_SHAPE, "the merge's plane holds no row at this width");
     const int64_t row_off = x.check ? 0 : (int64_t)brow[0];
     if (!x.check) {
-        if (row_off < 0 || row_off + T > plane_rows)
+        if (row_off < 0 || row_off + ng > plane_rows)
             return gt_fail(RAD_E_SHAPE,
-                           "the padded block would be stored past the merge's plane");
+                           "the live block would be stored past the merge's plane");
         for (int64_t i = 0; i < ng; ++i)
             if (brow[i] != row_off + i)
                 return gt_fail(RAD_E_STATE, "the tail's plane rows are not one contiguous block");
@@ -1173,6 +1199,8 @@ GtOut gt_dispatch(GtState& x) {
     /* ---- the activation rows, gathered in packed order into the pinned staging -------------- */
     const CtBox* cb = x.ctbox;
     if (!cb) return gt_fail(RAD_E_STATE, "the CPU arm's mailbox vanished under the tail");
+    if (cb->rows <= 0 || cb->rows > (int32_t)kCtMaxRows)
+        return gt_fail(RAD_E_SHAPE, "the mailbox's row count is outside [1, kCtMaxRows]");
     RadStream s = x.stream;
     /* ---- the compact expert space -----------------------------------------------------------
      *
@@ -1479,9 +1507,13 @@ GtOut gt_dispatch(GtState& x) {
     for (int64_t e = 0; e < n_reg; ++e) {
         const int64_t lo = boff[e], hi = boff[e + 1];
         if (hi <= lo) continue;
-        const int64_t fc = (e & 1) ? L.wq1 : L.wq0;
-        const GtParts p = gt_parts(n_embd, fc);
-        read_bytes += (uint64_t)(p.gu + p.gus + p.dn + p.dns);
+        if (L.slot_read_bytes > 0) {
+            read_bytes += (uint64_t)L.slot_read_bytes;
+        } else {
+            const int64_t fc = (e & 1) ? L.wq1 : L.wq0;
+            const GtParts p = gt_parts(n_embd, fc);
+            read_bytes += (uint64_t)(p.gu + p.gus + p.dn + p.dns);
+        }
         if (x.expert_hits.size())
             x.expert_hits[(size_t)layer * kCtMaxNe + (size_t)e] += (uint32_t)(hi - lo);
         ++x.st.jobs;
@@ -1526,22 +1558,44 @@ void gt_worker(GtState& x) {
              * timer bounds a miss at a few microseconds. */
             for (int i = 0; i < 4000; ++i) {
                 if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) != last) break;
-                _mm_pause();
+                gt_pause();
             }
             if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last) {
+                if (x.ct && x.ct->eng_idle.load(std::memory_order_acquire)) {
+                    const uint64_t since = x.ct->idle_since_ns.load(std::memory_order_acquire);
+                    const uint64_t now = rad_mono_ns();
+                    if (now >= since && now - since >= x.ct->idle_ns) {
+                        pub_ns = 0;
+                        const uint32_t k = x.ct->kick.load(std::memory_order_acquire);
+                        if (x.ct->eng_idle.load(std::memory_order_acquire) &&
+                            __atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last &&
+                            !__atomic_load_n(&x.stop, __ATOMIC_ACQUIRE))
+                            ct_futex_wait(&x.ct->kick, k, 200);
+                        continue;
+                    }
+                }
+#if defined(__x86_64__)
                 if (ct_have_mwaitx()) {
                     ct_arm(&x.box->seq);
                     if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last) ct_nap();
+                } else if (ct_have_waitpkg()) {
+                    ct_arm_u(&x.box->seq);
+                    if (__atomic_load_n(&x.box->seq, __ATOMIC_ACQUIRE) == last) ct_nap_u();
                 } else {
-                    _mm_pause();
+                    gt_pause();
                 }
+#else
+                gt_pause();
+#endif
             }
             continue;
         }
         last = seq;
         const uint64_t t0 = rad_mono_ns();
         uint64_t wait_delta_ns = 0;
-        if (pub_ns && t0 > pub_ns) {
+        /* Ignore inter-request idle pauses (> 100 ms) so idle gaps do not skew per-pass wait
+         * metrics or flatten the dashboard pass-time chart. */
+        if (pub_ns && t0 > pub_ns && (t0 - pub_ns) < 100000000ull) {
             wait_delta_ns = t0 - pub_ns;
             x.st.wait_us += (double)wait_delta_ns * 1e-3;
         }
@@ -1552,7 +1606,7 @@ void gt_worker(GtState& x) {
         x.st.busy_us += (double)busy_delta_ns * 1e-3;
         x.st.max_pass_us = std::max(x.st.max_pass_us, (double)busy_delta_ns * 1e-3);
         if (busy_delta_ns > 1000000ull) ++x.st.slow_passes;
-        auto publish_live = [&] {
+        auto publish_live = [&](bool done_pass) {
             x.live.passes.store(x.st.layers, std::memory_order_relaxed);
             x.live.expert_runs.store(x.st.jobs, std::memory_order_relaxed);
             x.live.rows.store(x.st.rows, std::memory_order_relaxed);
@@ -1561,14 +1615,19 @@ void gt_worker(GtState& x) {
             x.live.failed.store(x.st.failed, std::memory_order_relaxed);
             x.live.bytes_read.store(x.st.bytes, std::memory_order_relaxed);
             x.live.act_bytes.store(x.st.act_bytes, std::memory_order_relaxed);
-            if (busy_delta_ns) x.live.busy_ns.fetch_add(busy_delta_ns, std::memory_order_relaxed);
-            if (wait_delta_ns) x.live.wait_ns.fetch_add(wait_delta_ns, std::memory_order_relaxed);
+            if (done_pass) {
+                if (busy_delta_ns) x.live.busy_ns.fetch_add(busy_delta_ns, std::memory_order_relaxed);
+                if (wait_delta_ns) x.live.wait_ns.fetch_add(wait_delta_ns, std::memory_order_relaxed);
+            }
         };
         if (o.rc == GtRc::Fail) {
+            /* Drain any partially enqueued work on the tail stream before the next mailbox can
+             * overwrite x.stage. */
+            if (x.stream) (void)rad_stream_sync(x.stream);
             /* NOTHING is published: ct_merge's watchdog fires, the rank's card recomputes this
              * layer's tail jobs itself, and the next ct_post declines to claim the mailbox. */
             ++x.st.failed;
-            publish_live();
+            publish_live(false);
             if (++x.fails_in_row <= 4)
                 RAD_WARN("rank %d: gpu tail: mailbox %u (layer %d, %d rows) failed: %s (%d); "
                          "nothing published, so the card's own fallback serves the layer",
@@ -1584,12 +1643,12 @@ void gt_worker(GtState& x) {
         x.published = false;
         const uint64_t p0 = rad_mono_ns();
         if (!already) {
-            _mm_sfence();
+            gt_sfence();
             __atomic_store_n(x.gdone, seq, __ATOMIC_RELEASE);
         }
         if (x.split) x.st.split_us[6] += (double)(rad_mono_ns() - p0) * 1e-3;
         pub_ns = t1;
-        publish_live();
+        publish_live(o.rc == GtRc::Done);
     }
     rad_dev_set(x.home);
 }
@@ -1725,6 +1784,10 @@ void gt_expert_source(const Program& P, Registry* reg, const MoveUnit& u, const 
  * finis its instances (Ctx::gt_close closes the registry after this). */
 GtState::~GtState() {
     __atomic_store_n(&stop, true, __ATOMIC_RELEASE);
+    if (ct) {
+        ct->kick.fetch_add(1, std::memory_order_release);
+        ct_futex_wake_all(&ct->kick);
+    }
     if (thr.joinable()) thr.join();
     if (dev >= 0) rad_dev_set(dev);
     if (stream) {
@@ -1765,7 +1828,9 @@ GtState::~GtState() {
         }
         if (home >= 0) {
             auto hm = c.home.find(home);
-            if (hm != c.home.end() && hm->second == rank) c.home.erase(hm);
+            if (hm != c.home.end()) {
+                if (--hm->second <= 0) c.home.erase(hm);
+            }
         }
         ledger_added = false;
     }
@@ -1808,10 +1873,11 @@ GtCapacity gt_capacity(const GtReserveCfg& cfg) {
         auto it = k.committed.find(cfg.dev);
         if (it != k.committed.end()) c.committed = it->second;
     }
-    /* What the tail card has for a slab: its free VRAM, less the desktop's reserve, less what this
-     * process already put there, less the mailbox's fixed buffers. */
+    /* What the tail card has for a slab: its live free VRAM (which already excludes live ROCm
+     * allocations from any earlier tail on this card), less the desktop's reserve and fixed pass
+     * buffers. `c.committed` is kept for diagnostics rather than subtracted a second time. */
     c.kept = std::max<int64_t>(0, cfg.reserve_mib) * kMiB + kGtFixedBytes;
-    c.bytes = c.free - c.committed - c.kept;
+    c.bytes = c.free - c.kept;
     if (cfg.budget_mib > 0) c.bytes = std::min(c.bytes, cfg.budget_mib * kMiB);
     if (c.bytes <= 0) {
         c.bytes = 0;
@@ -1906,7 +1972,10 @@ int gt_reserve(const Plan& plan, const GtReserveCfg& cfg,
         return a.expert < b.expert;
     });
     const int64_t cap = std::max<int64_t>(0, cfg.max_experts);
-    int64_t spend = 0;
+    int64_t max_slot = 0;
+    for (const Cand& c : cands) max_slot = std::max(max_slot, c.slot);
+    /* Reserve the trailing guard slot upfront so gt_reserve matches gt_open's slab arithmetic. */
+    int64_t spend = align_up(max_slot, (int64_t)256);
     for (const Cand& c : cands) {
         if (cap > 0 && (int64_t)claims->size() >= cap) break;
         const int64_t slot = c.slot + 4096;      /* the tail's own layout, padded */
@@ -1989,9 +2058,9 @@ void Ctx::gt_open(const GtOpen& o) {
     }
     const int64_t reserve_mib = std::max<int64_t>(0, o.reserve_mib);
     const int64_t reserve = (int64_t)reserve_mib * kMiB;
-    if (props.vram_free - committed <= reserve) {
-        RAD_WARN("rank %d: gpu tail off: card %d (%s) has %s free, %s already committed by another "
-                 "tail in this process, and the reserve is %lld MiB", rank_, dev, props.arch,
+    if (props.vram_free <= reserve) {
+        RAD_WARN("rank %d: gpu tail off: card %d (%s) has %s free (%s already committed by another "
+                 "tail in this process), and the reserve is %lld MiB", rank_, dev, props.arch,
                  humanb(props.vram_free).c_str(), humanb(committed).c_str(),
                  (long long)reserve_mib);
         return;
@@ -2049,6 +2118,7 @@ void Ctx::gt_open(const GtOpen& o) {
     x->expert_hits.assign((size_t)kCtMaxLayers * kCtMaxNe, 0);
     x->plane = ct_->plane;
     x->ctbox = ct_->box;
+    x->ct = ct_.get();
     x->prog = program_;
 
     /* The tail card's own registry: a new object over the same loaded set, filtered to that card's
@@ -2097,8 +2167,9 @@ void Ctx::gt_open(const GtOpen& o) {
         hi[n_pool] = o.pool_hi[i];
         ++n_pool;
     }
-    if (n_pool == 0) {
-        RAD_WARN("rank %d: gpu tail off: no host pool to mirror from", rank_);
+    if (n_pool == 0 && !o.file) {
+        RAD_WARN("rank %d: gpu tail off: neither a host pool nor a container file to mirror from",
+                 rank_);
         return;
     }
     if (!program_) {
@@ -2576,6 +2647,7 @@ void Ctx::gt_open(const GtOpen& o) {
          * the layer shares the layout, so it is computed once here. */
         int64_t region_sz[4];
         gt_slot_regions(g, region_sz, nullptr);
+        L.slot_read_bytes = region_sz[0] + region_sz[1] + region_sz[2] + region_sz[3];
 
         /* Assign this layer's slots in expert order and copy the four parts of each. */
         int32_t next = 0;
@@ -2604,26 +2676,8 @@ void Ctx::gt_open(const GtOpen& o) {
             /* The part's stored bytes are the region it was matched to (a part is identified by
              * exactly that size above), so the fit is already stated by the match; only a broken
              * declaration -- a weight that states no bytes at all -- is refused here. */
-            std::vector<rad_weight> parts(4, 0);
-            for (rad_weight w : u.weights) {
-                if (!w || (size_t)w >= program_->weights.size()) continue;
-                const WeightInfo& wi = program_->weights[(size_t)w];
-                /* A layout_tag says the container's stored form is not the row's operand layout --
-                 * which is why the surface here is the STORED bytes, and why skipping these skipped
-                 * every plane of a 4-bit model. */
-                const int64_t nb = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-                /* A PART IS THE SIZE ITS REGION RESERVED. The slot was laid out from this unit's own
-                 * stored planes (gt_slot_regions), so the four sizes are its identity and the dtype
-                 * is not: a 4-bit container's codes are not RAD_I8 and its scale plane is not
-                 * RAD_BF16, and a dtype test here is what silently refused to copy every one of
-                 * this model's experts. A layer whose planes are NOT its slot's regions (a decoded
-                 * one) matches nothing and falls through to the decode below, which is right. */
-                int which = -1;
-                for (int k = 0; k < 4; ++k)
-                    if (nb == region_sz[k]) { which = k; break; }
-                if (which >= 0 && parts[(size_t)which] == 0) parts[(size_t)which] = w;
-            }
-            bool usable = parts[0] && parts[1] && parts[2] && parts[3];
+            rad_weight parts[4] = { 0, 0, 0, 0 };
+            bool usable = gt_part_weights(*program_, u, parts);
             void* src[4] = { nullptr, nullptr, nullptr, nullptr };
             int64_t want[4] = { 0, 0, 0, 0 };
             bool in_pool[4] = { false, false, false, false };
@@ -2646,7 +2700,8 @@ void Ctx::gt_open(const GtOpen& o) {
             for (int k = 0; k < 4 && usable; ++k) {
                 const WeightInfo& wi = program_->weights[(size_t)parts[(size_t)k]];
                 want[k] = gt_part_bytes(wi);
-                if (want[k] <= 0) usable = false;
+                if (want[k] <= 0 || (!L.laid4[k] && !L.decoded && want[k] > region_sz[k]))
+                    usable = false;
             }
             for (int k = 0; k < 4 && usable; ++k) {
                 const WeightInfo& wi = program_->weights[(size_t)parts[(size_t)k]];
@@ -3143,7 +3198,7 @@ void Ctx::gt_open(const GtOpen& o) {
             if (c.home.count(dev) || c.tail.count(dev) || c.tail.count(device_)) {
                 conflict = true;
             } else {
-                c.home[device_] = rank_;
+                ++c.home[device_];
                 c.tail[dev] = rank_;
                 c.committed[dev] += xs->slab_bytes;
                 xs->ledger_added = true;   /* and only now may the teardown give it back */
@@ -3247,10 +3302,20 @@ GtSnapshot Ctx::gt_snapshot() const {
 
 void Ctx::gt_close() {
     if (!gt_) return;
-    /* Stop, join and drain FIRST, then close the registry: fini_instances() must not run while a
-     * launch is in flight (review finding 5). The registry is a share(), so closing it after the
-     * state is gone finis only this registry's own instances and leaves the engine's plugin set
-     * loaded (loader.cpp:1045-1066). */
+    /* Stop, join and drain the worker FIRST before moving gt_->reg or reading non-atomic worker
+     * counters/stats: nothing may still be inside gt_dispatch or using gt_->reg when we log or
+     * tear down. */
+    __atomic_store_n(&gt_->stop, true, __ATOMIC_RELEASE);
+    if (gt_->ct) {
+        gt_->ct->kick.fetch_add(1, std::memory_order_release);
+        ct_futex_wake_all(&gt_->ct->kick);
+    }
+    if (gt_->thr.joinable()) gt_->thr.join();
+    if (gt_->stream) {
+        if (gt_->dev >= 0) rad_dev_set(gt_->dev);
+        rad_stream_sync(gt_->stream);
+        if (gt_->home >= 0) rad_dev_set(gt_->home);
+    }
     std::unique_ptr<Registry> reg = std::move(gt_->reg);
     {
         GtState& x = *gt_;
@@ -3300,25 +3365,21 @@ void Ctx::gt_close() {
                                    "this at RADIANCE_GPU_TAIL_SPLIT=2)" : "");
             /* What the post saw: a tail that armed and was never asked is either a pool that
              * drained (the mover promoted the mirrored experts into VRAM) or this tail's gate. */
-            if (x.box)
+            if (x.box) {
                 RAD_INFO("rank %d: gpu tail: the post looked at %u layer-passes; the tail held %u "
                          "experts of those and they carried %u rows (%u host-tier experts resolved "
                          "in the pool, so those stayed on the card)",
                          rank_, x.box->seen_pass, x.box->seen_tail, x.box->seen_rows,
                          x.box->seen_host);
-            RAD_INFO("rank %d: gpu tail: %u of those layer-passes were QUIET (no tail expert: nothing "
-                     "was published and the worker was not woken), so %u mailboxes were served",
-                     rank_, x.box->seen_quiet, x.box->seen_pass - x.box->seen_quiet);
-            /* THE MACHINERY'S EXPOSURE, and the number that decides whether a denser tail is worth
-             * it: a pass the host refuses to post costs nothing at all; a pass it posts costs the
-             * two kernel boundaries (~31.6 us, cputail.cpp) whether or not the tail ends up with a
-             * row. `host_skip` is the first number, `seen_pass` the second, and their ratio is how
-             * much of a decode the mailbox machinery is exposed to at this coverage. */
-            RAD_INFO("rank %d: gpu tail: %llu layer-passes were never posted at all (no expert of the "
-                     "layer is in the tail and no CPU arm claims one), so the mailbox pair cost this "
-                     "run %llu passes of two kernel boundaries",
-                     rank_, (unsigned long long)x.st.host_skip,
-                     (unsigned long long)x.box->seen_pass);
+                RAD_INFO("rank %d: gpu tail: %u of those layer-passes were QUIET (no tail expert: nothing "
+                         "was published and the worker was not woken), so %u mailboxes were served",
+                         rank_, x.box->seen_quiet, x.box->seen_pass - x.box->seen_quiet);
+                RAD_INFO("rank %d: gpu tail: %llu layer-passes were never posted at all (no expert of the "
+                         "layer is in the tail and no CPU arm claims one), so the mailbox pair cost this "
+                         "run %llu passes of two kernel boundaries",
+                         rank_, (unsigned long long)x.st.host_skip,
+                         (unsigned long long)x.box->seen_pass);
+            }
             /* Which layers and which experts earned their VRAM: the mirror's ranking is the
              * container's static profile, and this is the measured answer to compare it against. */
             if (x.layer_pass.size()) {

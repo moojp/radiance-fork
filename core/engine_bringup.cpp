@@ -595,11 +595,15 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     /* Host memory the table would pin (each rank its shard) after the pools and the prefix cache's
      * host tier still to be allocated; no memlock check, since card-read pins are not charged. */
     const int64_t emb_pin = (int64_t)cfg_.tp * align_up(emb_max, (int64_t)MiB);
-    /* Each rank's GPU tail slab is netted out of host_pool_mib before the pool is allocated, so do
-     * not charge those slab bytes against host RAM when placing the embedding/vision/ngram tables. */
+    /* Each rank's GPU tail slab is netted out of host_pool_mib before the pool is allocated (only
+     * when host_pool_mib exceeds the slab, matching Engine::plan's `spares` rule), so do not
+     * charge those netted bytes against host RAM when placing the embedding/vision/ngram tables. */
     int64_t tail_net = 0;
-    for (const VramFacts& f : facts)
-        tail_net += std::min<int64_t>(cfg_.host_pool_mib * MiB, std::max<int64_t>(0, f.expert_tail));
+    const int64_t pool_bytes = cfg_.host_pool_mib * MiB;
+    for (const VramFacts& f : facts) {
+        if (f.expert_tail > 0 && pool_bytes > f.expert_tail)
+            tail_net += f.expert_tail;
+    }
     const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB - tail_net +
                                 cfg_.prefix_cache_mib * MiB + host_late;
     std::string emb_room_why;
@@ -3149,9 +3153,18 @@ int Engine::plan() {
             tcfg.reserve_mib = rc.gpu_tail_headroom_mib;
             tcfg.max_experts = gt_max_exp > 0 ? (int64_t)std::min<long long>(gt_max_exp, 1000000) : 0;
             tcfg.program     = &r->program;
-            tcfg.reg         = reg_.get();   /* the slot's size is a function of the source */
+            /* Price slots against the tail card's own architecture, not the rank card's, so
+             * heterogeneous pairs (e.g. RDNA4 rank + RDNA2/3 tail) resolve the exact same source
+             * (native / relay / decode) in gt_reserve() as in gt_open(). */
+            std::unique_ptr<Registry> treg = reg_ ? reg_->share() : nullptr;
+            if (treg) {
+                treg->set_code_device(tdev);
+                treg->set_device_fact(RAD_FACT_P2P, 0);
+            }
+            tcfg.reg = treg ? treg.get() : reg_.get();
             std::string why;
             gt_reserve(probe, tcfg, &r->tail_claim, &r->tail_slab_bytes, &why);
+            if (treg) treg->close();
             if (!why.empty())
                 RAD_INFO("gpu tail: rank %d takes no expert: %s", r->index, why.c_str());
             int64_t freed = 0;
@@ -3559,12 +3572,19 @@ int Engine::start() {
         for (const auto& t : ranks_) {
             const int d = gt_device_of(cfg_.gpu_tail, t->index);
             if (d < 0) continue;
-            for (const auto& o : ranks_)
+            for (const auto& o : ranks_) {
                 if (o->device == d) {
                     RAD_ERR("gpu-tail: rank %d names card %d, and rank %d computes on it: a tail is "
                             "a card of its own", t->index, d, o->index);
                     return RAD_E_INVAL;
                 }
+                if (o->index > t->index && gt_device_of(cfg_.gpu_tail, o->index) == d) {
+                    RAD_ERR("gpu-tail: ranks %d and %d both name card %d: each rank's tail must be "
+                            "a distinct card (use a comma-separated list for --tp > 1)",
+                            t->index, o->index, d);
+                    return RAD_E_INVAL;
+                }
+            }
         }
     }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
@@ -3900,7 +3920,7 @@ int Engine::start() {
              * arm, which is neither asked for nor reported. */
             const int gt_dev = gt_on ? gt_device_of(cfg_.gpu_tail, r->index) : -1;
             const bool tail_here = gt_on && !cfg_.deterministic && gt_dev >= 0 && gt_dev != r->device;
-            if (n > 0) {
+            if (n > 0 || tail_here) {
                 CtOpen co;
                 co.cpu_arm = ct_env_on && !tail_here;
                 co.check   = gt_check;
@@ -3911,7 +3931,7 @@ int Engine::start() {
                 RAD_WARN("gpu tail: rank %d names device %d, which is this rank's own compute "
                          "card: no tail is armed there, and the CPU arm keeps the rank", r->index,
                          gt_dev);
-            if (tail_here && n > 0) {
+            if (tail_here) {
                 rad::GtOpen o;
                 o.plan = &r->plan;
                 /* The container, for the one reader that cannot use the pool's copy: a form the
