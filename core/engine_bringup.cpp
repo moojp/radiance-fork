@@ -3215,6 +3215,7 @@ int Engine::plan() {
                 if (after < 0) after = 0;
                 if (after != before) rank_cfg_[ri].host_pool_mib = after;
                 const int64_t netted = (before - after) * kMiB;
+                if (netted > 0) tail_host_netted_.fetch_add(netted, std::memory_order_relaxed);
                 const bool floored = spares && netted < freed;
                 decide(fmt("gpu tail reserve (rank %d)", r->index),
                        fmt("%lld experts on card %d, %s of slab, %s of host pool netted (from a "
@@ -3588,10 +3589,19 @@ int Engine::start() {
         }
     }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
-     * Claim every engine's cards before it creates any work on them. The backend records the
-     * claim before draining outstanding work, so teardown also releases it on a drain failure. */
-    cards_claimed_ = true;
-    const int cs = rad_dev_cards_claim(devs.data(), cfg_.tp, 1);
+     * Claim every card this engine executes on (both ranks and any GPU tail cards) before it
+     * creates work on them. The backend records the claim before draining outstanding work, so
+     * teardown also releases it on a drain failure. */
+    tail_host_netted_.store(0, std::memory_order_relaxed);
+    claimed_cards_.assign(devs.begin(), devs.begin() + cfg_.tp);
+    if (!cfg_.gpu_tail.empty() && !cfg_.deterministic) {
+        for (int i = 0; i < cfg_.tp; ++i) {
+            const int td = gt_device_of(cfg_.gpu_tail, i);
+            if (td >= 0 && std::find(claimed_cards_.begin(), claimed_cards_.end(), td) == claimed_cards_.end())
+                claimed_cards_.push_back(td);
+        }
+    }
+    const int cs = rad_dev_cards_claim(claimed_cards_.data(), (int)claimed_cards_.size(), 1);
     if (cs < 0) {
         RAD_ERR("device: the ranks' cards could not be claimed: %s", rad_strerror(cs));
         return cs;

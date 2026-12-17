@@ -552,4 +552,31 @@ TEST(gpu_tail_units_appear_in_their_own_tier_bucket_not_ssd) {
     CHECK_EQ(tiers[4].value("units", (int64_t)0), (int64_t)0);
 }
 
+TEST(fleet_history_attributes_tail_card_vram_and_hardware_telemetry) {
+    const json fleet = {
+        { "cards", json::array({
+            { { "card", 0 }, { "busy", 0.5 }, { "vram_bytes", 32LL << 30 }, { "free_bytes", 6LL << 30 } },
+            { { "card", 1 }, { "busy", 0.9 }, { "vram_bytes", 32LL << 30 }, { "free_bytes", 1LL << 30 } },
+        }) },
+        { "models", json::array({
+            { { "id", "m" }, { "state", "resident" },
+              { "cards", json::array({ 1 }) },
+              { "tail_cards", json::array({ 0 }) },
+              { "vram_bytes_by_card", { { "0", 24LL << 30 }, { "1", 30LL << 30 } } } },
+        }) },
+    };
+    const History::Row frow = History::fleet_row(fleet);
+    std::map<std::string, double> fm(frow.begin(), frow.end());
+    CHECK_EQ(fm["c0:m"], (double)(24LL << 30));
+    CHECK_EQ(fm["c1:m"], (double)(30LL << 30));
+
+    History h;
+    h.fleet_sample(fleet, 100.0, fleet.dump());
+    const json st = { { "started_at", 1 }, { "running", 1 } };
+    h.model_sample("m", st, 100.0, st.dump());
+    const json hist = h.model_since("m", 0);
+    CHECK(hist["c"].contains("busy0"));
+    CHECK(hist["c"].contains("busy1"));
+}
+
 RAD_TEST_MAIN()

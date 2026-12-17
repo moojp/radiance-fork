@@ -134,12 +134,17 @@ public:
     /* For the broker while its grant waits for room: other engines' bring-ups go on meanwhile,
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
-    /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
-     * host tier, as configured, and a prefill end's handoff pool as opened. */
+    /* What this engine keeps pinned in host memory: its pools (net of any host-pool bytes
+     * handed off to a GPU tail), its tables and its prefix cache's host tier, as configured,
+     * and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        const int64_t raw = (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
+                              cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+        const int64_t net = tail_host_netted_.load(std::memory_order_relaxed);
+        return std::max<int64_t>(raw - net, 0);
     }
+    /* Distinct armed GPU tail card indices, sorted ascending; empty when no GPU tail is armed. */
+    std::vector<int> tail_devices() const;
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
 
@@ -492,7 +497,8 @@ private:
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
-    bool cards_claimed_ = false;    /* rad_dev_cards_claim, balanced during teardown */
+    std::vector<int> claimed_cards_; /* rad_dev_cards_claim (ranks + GPU tails), balanced on teardown */
+    std::atomic<int64_t> tail_host_netted_{ 0 }; /* host-pool bytes netted out by gt_reserve */
 
     /* RadModelMeta holds bare char*, so the strings behind its key/value table must outlive
      * every declare. */

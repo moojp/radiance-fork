@@ -326,6 +326,18 @@ std::vector<int> Engine::rank_devices() const {
     return cards;
 }
 
+std::vector<int> Engine::tail_devices() const {
+    std::vector<int> cards;
+    for (const auto& r : ranks_) {
+        if (!r->ctx.gt_on()) continue;
+        const int d = r->ctx.gt_snapshot().dev;
+        if (d >= 0 && std::find(cards.begin(), cards.end(), d) == cards.end())
+            cards.push_back(d);
+    }
+    std::sort(cards.begin(), cards.end());
+    return cards;
+}
+
 /* The step loop's rest point for a park: idle, nothing issued that still runs. The streams are
  * drained before the loop answers, so the fleet may page the memory out at once. */
 void Engine::hold_point(StallWatch* watch) {
@@ -381,7 +393,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     };
     const auto t0 = clk::now();
     auto page_out = [&] {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(claimed_cards_.empty() ? rank_devices() : claimed_cards_);
         PageOut r = req;
         r.discard_elastic = true;
         return dev_page_out(owner_, r, got);
@@ -1205,10 +1217,9 @@ Engine::~Engine() {
                       r->index, rad_dev_last_error());
             r->ctx.shutdown();
         }
-        if (cards_claimed_) {
-            const std::vector<int> cards = rank_devices();
-            (void)rad_dev_cards_claim(cards.data(), (int)cards.size(), 0);
-            cards_claimed_ = false;
+        if (!claimed_cards_.empty()) {
+            (void)rad_dev_cards_claim(claimed_cards_.data(), (int)claimed_cards_.size(), 0);
+            claimed_cards_.clear();
         }
         /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
          * since a pass reads them. Safe after a failed bring-up. */
