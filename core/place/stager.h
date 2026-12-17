@@ -193,6 +193,9 @@ private:
     bool     next_prefill_ = false;
     bool     first_op_ = false;        /* the pass has issued nothing yet */
     int32_t  next_ = 0;                /* the next layer to stage this pass */
+    int32_t  pass_cap_ = 0;            /* layers_.size(), or skip_cap_ on a tail-skipped prefill */
+    int32_t  skip_cap_ = 0;            /* routed layers before ds41_skip_layer_ (0 = disabled) */
+    int64_t  skip_suffix_ = 0;
     /* The next trunk pass's first layers, staged at this pass's end: layers [0, n_early_). */
     int32_t  n_early_ = 0;
 

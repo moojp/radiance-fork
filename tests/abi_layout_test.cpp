@@ -248,7 +248,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, prefill_skip_from), (size_t)552);
+    CHECK_EQ(sizeof(RadBatch), (size_t)560);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }

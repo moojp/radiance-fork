@@ -1645,6 +1645,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.ckpt_cut = ck_cut;
         B.ckpt_cu = ck_cut > 0 ? on_rank(base, b0, s.d_ckcu) : nullptr;
         B.n_ahead = n_ahead;
+        B.prefill_skip_from = plan.prefill_skip_from;
     }
     /* Record the flight behind everything reading this span: the upload and the derivation
      * copies. */

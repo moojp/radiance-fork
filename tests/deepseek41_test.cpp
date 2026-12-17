@@ -871,3 +871,118 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }
+
+/* RADIANCE_DS41_PREFILL_SKIP_TAIL=1: on a model whose last full-KV source layer (r == 1) sits below
+ * a window+sparse tail with no Engram past it, an early single-sequence prefill chunk with
+ * n_out == 0, n_checkpoints == 0, and n_ahead >= skip_suffix stops after populating skip_from's
+ * KV/index caches and zeroing layers skip_from..n_layer-1's window slots. All ranks agree on
+ * collectives (rank 2 attention-zero breaks before layer skip_from), and any chunk with n_ahead <
+ * skip_suffix, n_out > 0, or n_checkpoints > 0 runs all layers full. */
+TEST(ds41_prefill_skip_tail_skips_window_tail_layers_on_early_chunks) {
+    struct SkipGuard {
+        int prev;
+        explicit SkipGuard(int v) : prev(deepseek41::prefill_skip_tail_override) {
+            deepseek41::prefill_skip_tail_override = v;
+        }
+        ~SkipGuard() { deepseek41::prefill_skip_tail_override = prev; }
+    };
+    /* 4-layer model with ratio 0 at L0 and ratio 1 at L1..L3; L1 is the sole r==1 KV/index source
+     * -> skip_from == 1, skip_suffix == 4096. */
+    Ds41Meta dm(1, false, false, 4);
+
+    /* Default off: skip_from == 0, kvn_zero == 0. */
+    {
+        SkipGuard off(0);
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 3);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+        CHECK_EQ(deepseek41::models[0]->skip_from, 0);
+        CHECK_EQ(deepseek41::models[0]->kvn_zero, (rad_op)0);
+    }
+
+    SkipGuard on(1);
+    int ar_counts[3] = { -1, -1, -1 };
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, 3);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+
+        const auto& m = *deepseek41::models[rank];
+        CHECK_EQ(m.skip_from, 1);
+        CHECK_EQ(m.skip_suffix, (int64_t)4096);
+        CHECK_EQ(m.kvn_zero != 0, rank != 2);
+
+        /* Sizing declare (shape_probe) matches the real declare on every rank. */
+        RadBuilder probe;
+        probe.kv_block = 1;
+        ds41_encs(probe);
+        RadBuildCtx pctx = build;
+        pctx.max_tok = 16;
+        pctx.shape_probe = 1;
+        REQUIRE_EQ(deepseek41::declare(&probe, &dm.meta, &pctx), RAD_OK);
+        CHECK_EQ(ops_differing(b, probe, 16), 0);
+
+        /* 1) Early prefill chunk (scheduler set prefill_skip_from = m.skip_from) -> SKIPS L1..L3. */
+        auto early = kit(b, {}, { 40 }, 0);
+        early->b.n_out = 0;
+        early->b.n_checkpoints = 0;
+        early->b.prefill_skip_from = m.skip_from;
+
+        /* 2) Normal prefill chunk (prefill_skip_from = 0, e.g. final/suffix/checkpointed) -> FULL 4L. */
+        auto full_c = kit(b, {}, { 40 }, 0);
+        full_c->b.n_out = 1;
+        full_c->b.n_checkpoints = 0;
+        full_c->b.prefill_skip_from = 0;
+
+        /* 3) Mismatched skip layer -> ignored, FULL 4L. */
+        auto wrong_l = kit(b, {}, { 40 }, 0);
+        wrong_l->b.n_out = 0;
+        wrong_l->b.prefill_skip_from = m.skip_from + 1;
+
+        const auto st = run_passes(b, deepseek41::step,
+                                   { early.get(), full_c.get(), wrong_l.get() },
+                                   rank, 3);
+        REQUIRE(steps_ok(st));
+
+        const auto ops_early = issued_ops(b, *st[0]);
+        const auto ops_full = issued_ops(b, *st[1]);
+        const auto ops_wrong = issued_ops(b, *st[2]);
+        auto count_h = [](const RadCtx& c, rad_op h) {
+            int n = 0;
+            for (const auto& is : c.issues) n += (is.op == h);
+            return n;
+        };
+
+        ar_counts[rank] = count_issued(ops_early, "all_reduce");
+        if (rank != 2) {
+            /* Early chunk: only L0 runs attention; L1 stores compressed KV + index keys (2 entry_stores);
+             * L0..L3 all issue kv_store (L0 real + L1..L3 zeroed); m.kvn_zero runs once. */
+            CHECK_EQ(count_issued(ops_early, "attn_sparse_sink"), 1);
+            CHECK_EQ(count_issued(ops_early, "entry_store"), 2);
+            CHECK_EQ(count_issued(ops_early, "kv_store"), 4);
+            CHECK_EQ(count_h(*st[0], m.kvn_zero), 1);
+            /* Non-skipped chunks run all 4 layers full and never issue m.kvn_zero. */
+            CHECK_EQ(count_issued(ops_full, "attn_sparse_sink"), 4);
+            CHECK_EQ(count_issued(ops_wrong, "attn_sparse_sink"), 4);
+            CHECK_EQ(count_h(*st[1], m.kvn_zero), 0);
+            CHECK_EQ(count_h(*st[2], m.kvn_zero), 0);
+        } else {
+            /* Attention-zero rank 2 issues L0's attn_fill only (not L1..L3) on early chunk. */
+            CHECK_EQ(count_h(*st[0], m.layers[0].attn_fill), 1);
+            CHECK_EQ(count_h(*st[0], m.layers[1].attn_fill), 0);
+            CHECK_EQ(count_h(*st[1], m.layers[0].attn_fill), 1);
+            CHECK_EQ(count_h(*st[1], m.layers[3].attn_fill), 1);
+        }
+    }
+    /* Every rank (including attention-zero rank 2) issues the exact same collective count! */
+    CHECK_EQ(ar_counts[0], ar_counts[1]);
+    CHECK_EQ(ar_counts[0], ar_counts[2]);
+    CHECK_EQ(ar_counts[0], 3);   /* embed_ar + L0 attn_ar + L0 moe_ar (T=40 > kArPcnMaxRows) */
+}

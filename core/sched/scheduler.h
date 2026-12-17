@@ -702,6 +702,11 @@ private:
     KVGeom        kvgeom_{};
     /* Does this model carry recurrent state a prefix hit would have to restore? See admit_one. */
     bool          has_linear_state_ = false;
+    /* RADIANCE_DS41_PREFILL_SKIP_TAIL=1: > 0 when early prefill chunks skip layers ds41_skip_layer_..
+     * and require at least ds41_skip_suffix_ prompt tokens in the final full-layer suffix. */
+    int32_t       ds41_skip_layer_ = 0;
+    int64_t       ds41_skip_suffix_ = 0;
+    int64_t       ds41_tail_ckpt(int64_t n_target) const;
     /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
     int64_t       stage_rows_ = 0;
     /* set_span_min: the shortest prefill a span is taken for, 0 for any. */

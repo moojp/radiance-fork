@@ -9,6 +9,9 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1760,4 +1763,45 @@ struct ConfigFlag {
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);
+
+/* Opt-in RADIANCE_DS41_PREFILL_SKIP_TAIL=1 (default off): on DeepSeek-V4.1-Flash models where the
+ * last full-KV source layer `out_layer` sits below a tail of sliding-window + sparse-read layers
+ * (no linear/conv/full-KV producer past `out_layer`, no drafter), early single-sequence prefill
+ * chunks with at least `out_suffix` prompt tokens remaining skip layers `out_layer..n_layers-1`
+ * after populating `out_layer`'s KV/index caches. */
+inline bool ds41_prefill_skip_tail_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DS41_PREFILL_SKIP_TAIL");
+        return e && *e == '1';
+    }();
+    return on;
+}
+inline bool ds41_prefill_skip_tail_spec(const Program& prog, int32_t* out_layer,
+                                        int64_t* out_suffix) {
+    if (!ds41_prefill_skip_tail_env()) return false;
+    if (!prog.meta.arch_id || std::strcmp(prog.meta.arch_id, "deepseek41") != 0 ||
+        prog.drafter.kind != RAD_DRAFT_NONE)
+        return false;
+    const int32_t nl = (int32_t)prog.meta.n_layers;
+    if (nl <= 1) return false;
+    int32_t last_full = -1, max_state = -1;
+    int64_t win = 0;
+    for (size_t i = 1; i < prog.kv_groups.size(); ++i) {
+        const KVGroupInfo& g = prog.kv_groups[i];
+        if (g.drafter) continue;
+        if (g.decl.kind == RAD_KV_FULL) {
+            for (int l : g.layers) if (l > last_full) last_full = l;
+        } else if (g.decl.kind == RAD_KV_WINDOW) {
+            if (g.decl.window > win) win = g.decl.window;
+        } else {
+            for (int l : g.layers) if (l > max_state) max_state = l;
+        }
+    }
+    if (last_full <= 0 || last_full >= nl || max_state >= last_full || win <= 0) return false;
+    const int64_t need = ((int64_t)(nl - last_full) + 1) * win;
+    const int64_t suffix = std::max<int64_t>(4096, (need + 15) / 16 * 16);
+    if (out_layer) *out_layer = last_full;
+    if (out_suffix) *out_suffix = suffix;
+    return true;
+}
 }

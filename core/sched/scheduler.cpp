@@ -202,6 +202,14 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     has_linear_state_ = false;
     for (const auto& g : kvgeom_.g) if (!g.paged) has_linear_state_ = true;
+    ds41_skip_layer_ = 0;
+    ds41_skip_suffix_ = 0;
+    if (ds41_prefill_skip_tail_spec(prog, &ds41_skip_layer_, &ds41_skip_suffix_))
+        RAD_INFO("scheduler: RADIANCE_DS41_PREFILL_SKIP_TAIL=1: early single-seq prefill chunks "
+                 "skip layers %d..%lld (>= %lld suffix tokens remaining; mid-prompt checkpoints "
+                 "suppressed on skipped chunks)",
+                 ds41_skip_layer_, (long long)(prog.meta.n_layers - 1),
+                 (long long)ds41_skip_suffix_);
 
     /* R-SWA: which groups carry runtime per-sequence windows, and the W they arm a sequence
      * with. Empty unless the engine declared one (KVManager::declare_runtime_window), so a model
@@ -1048,6 +1056,10 @@ bool Scheduler::publish_prefix(SchedReq& s) {
                     const int64_t keep = s.req->checkpoint_at / geo_.quantum * geo_.quantum;
                     if (keep <= prompt_done && keep > n_pub) n_pub = keep;
                 }
+                if (ds41_skip_suffix_ > 0) {
+                    const int64_t tail_ck = ds41_tail_ckpt((int64_t)s.req->prompt.size());
+                    if (tail_ck > 0 && tail_ck <= prompt_done && tail_ck > n_pub) n_pub = tail_ck;
+                }
                 if (n_pub <= 0) return false;
             }
             const int rc = pc_->insert(*s.req, pub_blocks_, n_pub);
@@ -1655,6 +1667,16 @@ int64_t Scheduler::chunk_end(const Request& r, int64_t n_target) const {
  * The checkpoint clamp comes before the quantum clamp. The interval is a multiple of the quantum,
  * so a chunk clamped to it is already aligned; in the other order a chunk past the checkpoint
  * would be rounded down and miss the boundary. */
+int64_t Scheduler::ds41_tail_ckpt(int64_t n_target) const {
+    if (ds41_skip_suffix_ <= 0 || !cfg_.prefix_cache || !geo_.checkpoints() ||
+        n_target <= cfg_.max_tok)
+        return -1;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    const int64_t margin = std::max<int64_t>(Q, 16);
+    const int64_t t = (n_target - margin) / Q * Q;
+    return t >= ds41_skip_suffix_ ? t : -1;
+}
+
 int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                               int64_t* checkpoint_pos, int64_t keep_at, const Request* r) const {
     if (checkpoint_pos) *checkpoint_pos = -1;
@@ -1663,7 +1685,35 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
 
     int64_t want = remaining < budget ? remaining : budget;
 
-    if (geo_.checkpoints() && geo_.exact) {
+    if (ds41_skip_suffix_ > 0 && n_target > cfg_.max_tok) {
+        /* Multi-chunk ds41 prompt with RADIANCE_DS41_PREFILL_SKIP_TAIL=1: early chunks skip
+         * layers ds41_skip_layer_..n_layers-1 whenever >= ds41_skip_suffix_ full-layer tokens
+         * follow before the next checkpoint (keep_at or the end-of-prompt tail snapshot end_ck)
+         * and before n_target. Every checkpoint is preceded by >= ds41_skip_suffix_ full-layer
+         * tokens so its deep-layer window snapshot is 100% bit-exact, while multi-turn chat
+         * resumes from end_ck right near the end of the prompt. */
+        const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+        const int64_t keep = keep_at > 0 ? keep_at / Q * Q : -1;
+        const int64_t end_ck = ds41_tail_ckpt(n_target);
+        int64_t bar = -1;
+        for (int64_t c : { keep, end_ck })
+            if (c > n_computed && c <= n_target && (bar < 0 || c < bar)) bar = c;
+        if (bar > n_computed) {
+            const int64_t cut = bar > ds41_skip_suffix_ ? (bar - ds41_skip_suffix_) / Q * Q : 0;
+            if (n_computed < cut && n_computed + want > cut && bar - n_computed > budget &&
+                cut - n_computed >= ds41_skip_suffix_) {
+                want = cut - n_computed;
+            } else if (n_computed + want >= bar) {
+                want = bar - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = bar;
+            }
+        } else if (remaining > budget && remaining - want < ds41_skip_suffix_ &&
+                   remaining >= 2 * ds41_skip_suffix_) {
+            const int64_t cut = (n_target - ds41_skip_suffix_) / Q * Q;
+            if (cut - n_computed >= ds41_skip_suffix_ && cut - n_computed <= budget)
+                want = cut - n_computed;
+        }
+    } else if (geo_.checkpoints() && geo_.exact) {
         /* --prefix-resume exact: checkpoints only where an idle cold prefill of this prompt starts
          * a chunk (ChunkGeometry::grid), so a hit that resumes at one recomputes the cold run's
          * own chunks. Splits at the interval and a span's end as nearest does (below). The tail
@@ -3468,6 +3518,32 @@ const RadBatch* Scheduler::step(int* status) {
                 (unsigned long long)e.seq, (int)e.ckpt_restore);
         if (pc_) pc_->retire_ckpt_slot(e.ckpt_restore);
         lost_restore = true;
+    }
+
+    /* Single source of truth for RADIANCE_DS41_PREFILL_SKIP_TAIL=1: allow skipping layers
+     * ds41_skip_layer_..n_layers-1 ONLY on a pure single-sequence prefill chunk with no logits,
+     * no checkpoint on this chunk, and at least ds41_skip_suffix_ full-layer tokens remaining
+     * before BOTH the prompt end AND any upcoming checkpoint (keep_at or tail snapshot). */
+    plan_.prefill_skip_from = 0;
+    if (ds41_skip_layer_ > 0 && !lost_restore && plan_.draft_pass == 0 && plan_.e.size() == 1) {
+        const StepEntry& e = plan_.e[0];
+        if (e.is_prefill && !e.produces_token && e.ckpt_slot < 0 && e.hidden_row < 0 &&
+            e.req && !e.req->embed && !e.req->score) {
+            const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+            const int64_t end_pos = (int64_t)e.ctx_len + e.n_tokens;
+            const int64_t total = (int64_t)e.req->prompt.size() + (int64_t)e.req->output.size();
+            const int64_t n_target = chunk_end(*e.req, total);
+            bool safe = n_target > cfg_.max_tok && (n_target - end_pos) >= ds41_skip_suffix_;
+            if (safe && e.req->checkpoint_at > 0) {
+                const int64_t keep = e.req->checkpoint_at / Q * Q;
+                if (keep > e.ctx_len && (keep - end_pos) < ds41_skip_suffix_) safe = false;
+            }
+            if (safe) {
+                const int64_t end_ck = ds41_tail_ckpt(n_target);
+                if (end_ck > e.ctx_len && (end_ck - end_pos) < ds41_skip_suffix_) safe = false;
+            }
+            if (safe) plan_.prefill_skip_from = ds41_skip_layer_;
+        }
     }
 
     step_start_ = std::chrono::steady_clock::now();

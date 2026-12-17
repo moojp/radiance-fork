@@ -98,11 +98,13 @@ struct StepPlan {
     int64_t n_tok_decode = 0;
     int32_t max_q_len = 0;
     int32_t max_ctx_len = 0;
+    int32_t prefill_skip_from = 0;    /* >0 on an early ds41 prefill chunk skipping tail layers */
 
     void reset() {
         e.clear();
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
+        prefill_skip_from = 0;
     }
 };
 

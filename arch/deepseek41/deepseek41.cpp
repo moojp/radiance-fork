@@ -58,6 +58,21 @@ using namespace rad::arch;
         }                                                                                        \
     } while (0)
 
+/* RADIANCE_DS41_PREFILL_SKIP_TAIL=1 (opt-in, default off): on DeepSeek-V4.1-Flash models whose last
+ * full-KV source layer `skip_from` (r == 1) sits below a sliding-window + sparse-read tail with no
+ * Engram or drafter past it, early single-sequence prefill chunks with >= skip_suffix prompt tokens
+ * remaining populate `skip_from`'s KV/index caches from layer `skip_from - 1`'s output, zero the
+ * tail layers' window slots, and skip attention/MoE for layers `skip_from..n_layer - 1`. */
+static int prefill_skip_tail_override = -1;
+static bool prefill_skip_tail_env() {
+    if (prefill_skip_tail_override >= 0) return prefill_skip_tail_override != 0;
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DS41_PREFILL_SKIP_TAIL");
+        return e && *e == '1';
+    }();
+    return on;
+}
+
 /* ------------------------------------------------------------------ the configuration */
 struct Cfg {
     int64_t n_layer = 0, n_embd = 0, n_head = 0, head_dim = 0, rope = 0, q_lora = 0;
@@ -470,6 +485,12 @@ struct Model {
     int64_t win_bs = 0;
     /* model-wide weights and ops */
     rad_weight token = 0, head = 0, final_gain = 0, tmap = 0, ple_table = 0;
+    /* RADIANCE_DS41_PREFILL_SKIP_TAIL=1: layer index of the last full-KV source (r == 1) below a
+     * window-only tail, minimum trailing prompt tokens required for bit-exactness, and a fill(0)
+     * op over m.kvn used to cleanly zero skipped layers' window slots. */
+    int skip_from = 0;
+    int64_t skip_suffix = 0;
+    rad_op kvn_zero = 0;
     /* The Engram table stored as affine planes (a GGUF's IQ4_NL): views gathered in place by
      * embed_lookup_planes, `ple_group` values a scale; 0 for a plain bf16 table. */
     rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
@@ -1458,6 +1479,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
                        RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16") },
                      {}, { m.kvn }, {});
+        if (prefill_skip_tail_env() && m.skip_from > 0 && l == m.skip_from && !m.kvn_zero) {
+            m.kvn_zero = op(b, "fill",
+                            { RAD_RANGE("M", 1, T), RAD_INT("n", hd), RAD_STR("dtype", "bf16"),
+                              RAD_F64("value", 0.0) },
+                            {}, {}, { m.kvn });
+            if (!m.kvn_zero) return RAD_E_INVAL;
+        }
         if (!m.win_bs) {
             m.win_bs = rad_kv_block_size(b, m.win);
             if (m.win_bs < 1) return RAD_E_INVAL;
@@ -2229,6 +2257,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     DS_TRY(dsp_config(b, m, meta, ctx));
     const auto& c = m.c;
     auto& g = m.g;
+    if (prefill_skip_tail_env() && !m.dsp.on && c.window > 0) {
+        int last_src = -1, max_ple = -1;
+        for (int l = 0; l < c.n_layer; ++l)
+            if (c.is_src(l)) last_src = l;
+        for (int l : c.ple)
+            if (l > max_ple) max_ple = l;
+        if (last_src > 0 && last_src < c.n_layer && c.ratio[(size_t)last_src] == 1 &&
+            max_ple < last_src) {
+            m.skip_from = last_src;
+            const int64_t win = c.window + g.max_spec;
+            const int64_t need = ((int64_t)(c.n_layer - last_src) + 1) * win;
+            m.skip_suffix = std::max<int64_t>(4096, (need + 15) / 16 * 16);
+            if (g.rank == 0 && !ctx->shape_probe)
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PREFILL_SKIP_TAIL=1: early "
+                                "single-seq prefill chunks (>= %lld tokens ahead) stop after layer "
+                                "%d KV/index (skipping layers %d..%lld)\n",
+                        (long long)m.skip_suffix, m.skip_from, m.skip_from,
+                        (long long)(c.n_layer - 1));
+        }
+    }
     int64_t rmin = 0;
     for (int l = 0; l < c.n_layer; ++l)
         if (c.ratio[(size_t)l] > 0 && (rmin == 0 || c.ratio[(size_t)l] < rmin)) rmin = c.ratio[(size_t)l];
@@ -2675,9 +2723,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_NONE);
     }
 
+    const bool skip_tail = prefill_skip_tail_env() && m.skip_from > 0 &&
+        batch->draft_pass == 0 && batch->n_out == 0 && batch->prefill_skip_from == m.skip_from;
+
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
+        if (skip_tail && l == m.skip_from && m.zero) break;
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
@@ -2908,6 +2960,25 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
 
+            if (skip_tail && l == m.skip_from) {
+                /* Early single-seq prefill chunk: populate the last full-KV/index source from
+                 * layer l-1's output (m.xn), zero skipped layers' window slots so stale VRAM never
+                 * reaches the final suffix's first 127 tokens, then skip layers l..n_layer-1. */
+                c_gemm(); c_norm();
+                k_gemm(); c_tab();
+                k_norm(); l_rope(); k_rope();
+                l_q(); k_q(); l_st(); k_st();
+                if (m.kvn_zero) {
+                    RAD_ISSUE_N(x, m.kvn_zero, T, brows(m.kvn, T));
+                    for (int sl = m.skip_from; sl < c.n_layer; ++sl) {
+                        const Layer& SL = m.layers[(size_t)sl];
+                        RAD_ISSUE_N(x, SL.kv_st, T, bcol(m.kvn, 0, hd / 2, T),
+                                    bcol(m.kvn, hd / 2, hd / 2, T),
+                                    praw(wb->slot_mapping, RAD_I32, T), kv_cache(m.win, sl));
+                    }
+                }
+                break;
+            }
             /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
              * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
@@ -3012,6 +3083,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
     }
+    if (skip_tail) return;
     if (m.pcn_fin) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

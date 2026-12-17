@@ -398,6 +398,11 @@ typedef struct RadBatch {
     /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
      * payload. Null on every other step. */
     const struct RadFilterBatch* filt_b;
+    /* Opt-in RADIANCE_DS41_PREFILL_SKIP_TAIL=1: when non-zero, the scheduler verified this single-
+     * sequence early prefill chunk can safely skip tail layers `prefill_skip_from..n_layers-1`
+     * after populating `prefill_skip_from`'s KV/index caches (all downstream checkpoints and final
+     * logits have >= skip_suffix full-layer tokens ahead of them). 0 on every normal step. */
+    int32_t        prefill_skip_from;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

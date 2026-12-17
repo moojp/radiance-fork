@@ -86,6 +86,21 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     head_ = 0;
     min_rows_ = min_rows;
     n_early_ = 0;
+    skip_cap_ = 0;
+    skip_suffix_ = 0;
+    pass_cap_ = (int32_t)layers_.size();
+    {
+        int32_t skip_from = 0;
+        int64_t suffix = 0;
+        if (ds41_prefill_skip_tail_spec(prog, &skip_from, &suffix)) {
+            int32_t cap = 0;
+            while (cap < (int32_t)layers_.size() && layers_[(size_t)cap].layer < skip_from) ++cap;
+            if (cap > 0 && cap < (int32_t)layers_.size()) {
+                skip_cap_ = cap;
+                skip_suffix_ = suffix;
+            }
+        }
+    }
     ring_order_.clear();
     spare_.clear();
     after_.clear();
@@ -138,6 +153,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     next_ = 0;
     first_li_ = -1;
     last_li_ = -1;
+    pass_cap_ = (skip_cap_ > 0 && b->prefill_skip_from > 0) ? skip_cap_ : (int32_t)layers_.size();
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -262,7 +278,7 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
  * is skipped; one without room yet, or whose pace layer the run has not reached, stops the walk
  * until a later op. */
 int PrefillStager::stage_ahead(int32_t cur, bool* resync) {
-    while ((size_t)next_ < layers_.size()) {
+    while (next_ < pass_cap_) {
         const int32_t g = next_ - kLead;
         RadEvent gate = nullptr;
         if (g >= first_li_) {
@@ -377,7 +393,7 @@ int PrefillStager::end_pass(RadStream s) {
         retire(p);
     }
     if (rc < 0 || !next_prefill_) return rc;
-    const int32_t n = (int32_t)layers_.size();
+    const int32_t n = pass_cap_;
     for (int32_t k = 0; k < kLead && k < n; ++k) {
         const int32_t g = n - kLead + k;
         if (g < first_li_ || gate_li_[g % kGates] != g) break;
