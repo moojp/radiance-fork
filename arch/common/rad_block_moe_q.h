@@ -1262,7 +1262,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     groups.size(), c.expert_ggml ? "GGUF-block" : "plain bf16");
             return RAD_E_UNSUPPORTED;
         }
-        if (c.ext_router || c.sigmoid_router) {
+        /* The sigmoid router (GlmRouter, declared below by this block) reads its projection and
+         * corrections in label order like the plain one; a group-limited selection (n_group > 1)
+         * would see its groups cut across, so that stays refused. */
+        if (c.ext_router || (c.sigmoid_router && c.n_group > 1)) {
             /* Not the block's to relabel: without Config::expert_ids the architecture reads its
              * own router in the checkpoint's numbering, and a mixed layer needs both routers and
              * the counts in one order. ErnieMoe passes the order; these must do the same. */
@@ -1390,6 +1393,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (c.router_k) rg.n_embd = c.router_k;
         RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
         w_router = glm_router.projection;
+        if (!label_ids.empty()) {
+            if ((int64_t)label_ids.size() != c.n_expert_all) return RAD_E_INVAL;
+            for (const rad_weight rw_ : { glm_router.projection, glm_router.correction,
+                                          glm_router.correction_vl_w })
+                if (rw_) RAD_ARCH_TRY(rad_weight_row_order(b, rw_, label_ids.data(), c.n_expert_all));
+        }
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
     } else if (!c.ext_router) {

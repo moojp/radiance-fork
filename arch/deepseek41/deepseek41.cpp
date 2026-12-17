@@ -1030,6 +1030,48 @@ static void index_runs(Model& m) {
  * for the replicated projection. */
 static bool engram_split = true;
 
+/* IQR routed experts (a computed trellis or int8 codes, libr4d's IQR grouped GEMM) read the routed
+ * arm's activations as rotated int8 at one scale a 128 of K (MoeQ::a8): the gated product's pair
+ * (`eff`) and a rotated copy of the block input for gate_up (`hr`), as glm5next declares them. A bf16
+ * or GGUF expert reads the bf16 planes and gets neither. Declared once, by the first layer whose
+ * probe (MoeQ::probe, which maps the experts) finds IQR or int8 experts. */
+/* Those pairs at `rows` tokens: the model's Geom says bf16 linears
+ * (Geom::w_bf16), so these are declared through a copy that does not. */
+static int moe_iqr_pairs(RadBuilder* b, Model& m, MoeQ::Wire& mw, const char* pfx, int64_t rows,
+                         int64_t top_k) {
+    Geom gq = m.g;
+    gq.w_bf16 = false;
+    char n[64];
+    std::snprintf(n, sizeof n, "%sexpert_ff", pfx);
+    DS_TRY(mw.eff.declare_qs(b, m.nm, gq, n, m.c.n_ff, rows * top_k, true, false, RAD_SCALE_GROUP));
+    mw.eff.q8_fed = mw.eff.q8_rot = true;
+    std::snprintf(n, sizeof n, "%snormalized_rot", pfx);
+    DS_TRY(mw.hr.declare_qs(b, m.nm, gq, n, m.c.n_embd, rows, true, false, RAD_SCALE_GROUP));
+    mw.hr.q8_fed = mw.hr.q8_rot = true;
+    return RAD_OK;
+}
+/* An IQR trunk's shared expert: its down projection reads `shared_ff` as an int8 pair, which the
+ * linear quantises from the bf16 plane itself (not fed). The model's Geom says bf16 linears, so the
+ * pair is declared through a copy that does not. Any IQR dense linear declared so far (m.wsc, the
+ * attention ahead of the FFN) says the trunk is IQR. */
+static int shared_iqr_pair(RadBuilder* b, Model& m, MoeQ::Wire& mw, const char* pfx, int64_t rows) {
+    if (m.wsc.empty() || m.g.n_ff <= 0) return RAD_OK;
+    Geom gq = m.g;
+    gq.w_bf16 = false;
+    char n[64];
+    /* The shared gate_up's input: the trunk's is the shared iqr_q8 pair (buffers()); the drafter's
+     * normed activation has none until here. */
+    if (!mw.h.q8 && mw.h.x) {
+        std::snprintf(n, sizeof n, "%sffn_normed", pfx);
+        DS_TRY(mw.h.declare_qs(b, m.nm, gq, n, m.c.n_embd, rows, true, false, RAD_SCALE_GROUP));
+    }
+    if (!mw.sff.q8 && mw.sff.x) {
+        std::snprintf(n, sizeof n, "%sshared_ff", pfx);
+        DS_TRY(mw.sff.declare_qs(b, m.nm, gq, n, m.g.n_ff, rows, true, false, RAD_SCALE_GROUP));
+    }
+    return RAD_OK;
+}
+
 static int buffers(RadBuilder* b, Model& m) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1683,7 +1725,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
+    DS_TRY(shared_iqr_pair(b, m, m.mw, "", g.max_tok));
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
+    if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !m.mw.eff.q8)
+        DS_TRY(moe_iqr_pairs(b, m, m.mw, "", g.max_tok, c.top_k));
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
@@ -1896,7 +1941,10 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    DS_TRY(shared_iqr_pair(b, m, d.mw, "dspark_", d.Q));
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
+    if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !d.mw.eff.q8)
+        DS_TRY(moe_iqr_pairs(b, m, d.mw, "dspark_", d.Q, d.top_k));
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     return L.mix_a && L.col_a && L.post_a && L.mix_f && L.col_f && L.norm_f && L.post_f ? RAD_OK : RAD_E_INVAL;
