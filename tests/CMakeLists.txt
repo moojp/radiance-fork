@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -769,6 +769,25 @@ if(RAD_HIP_FOUND AND TARGET libv20 AND TARGET libref)
   set_tests_properties(v20_attn_dense_device_test_card PROPERTIES
     LABELS gpu
     RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# DS41 prefill small-kernel timings/exactness: loads both libr4d and libgeneric.
+if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libgeneric)
+  add_executable(r4d_ds41_pf_small_device_test
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_pf_small_device_test.cpp)
+  set_target_properties(r4d_ds41_pf_small_device_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(r4d_ds41_pf_small_device_test
+    PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(r4d_ds41_pf_small_device_test libr4d libgeneric)
+  add_test(NAME r4d_ds41_pf_small_device_test_card
+    COMMAND r4d_ds41_pf_small_device_test
+      ${RAD_PLUGIN_OUT}/kernels/libr4d.so ${RAD_PLUGIN_OUT}/kernels/libgeneric.so)
+  set_tests_properties(r4d_ds41_pf_small_device_test_card PROPERTIES
+    LABELS gpu
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV}")
