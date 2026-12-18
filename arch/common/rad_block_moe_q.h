@@ -251,6 +251,9 @@ struct MoeQ {
         /* With `relu2_limit`: round the clamp to bf16 before squaring, as the routed experts'
          * reference does (per the reference MoE); 0 squares in f32 and rounds once. */
         int     relu2_round = 1;
+        /* Or, for ungated experts, `clamped_relu2` at this scale (GateQuant::relu2_clamp, the form
+         * arch/nemochonk serves); 0 is off. Not with relu2_limit. */
+        double  relu2_clamp = 0.0;
         /* The situ product's caps (GateQuant's situ_beta/situ_linear_beta) when the model's
          * differ from the defaults: 0 leaves the defaults in place. */
         double  situ_gate_cap = 0.0, situ_up_cap = 0.0;
@@ -1809,6 +1812,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * (rad_linear.h: GateQuant). */
         Geom gx = g;
         gx.w_bf16 = true;
+        gq_exp.relu2_clamp = c.relu2_clamp;
         if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
         if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
         gq_exp.relu2_round = c.relu2_round != 0;
@@ -2046,6 +2050,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     Geom gx = g;
     gx.w_bf16 = false;
     gq_exp.relu2_round = c.relu2_round != 0;
+    gq_exp.relu2_clamp = c.relu2_clamp;
     if (c.n_expert < c.n_expert_all) {
         gq_exp.active_rows_buf = w.eoff;
         gq_exp.active_rows_off = c.n_expert;
@@ -2232,6 +2237,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (c.situ_gate_cap > 0) gq_prot.situ_beta = c.situ_gate_cap;
         if (c.situ_up_cap > 0) gq_prot.situ_linear_beta = c.situ_up_cap;
         gq_prot.relu2_round = c.relu2_round != 0;
+        gq_prot.relu2_clamp = c.relu2_clamp;
         RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, gact, c.rows * c.top_k, true,
                                      false, act_limit, c.swiglu_step != 0, c.swiglu_alpha));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
@@ -2408,6 +2414,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gq_sh.silu_only = c.shared_situ;
         if ((c.situ || c.shared_situ) && c.situ_gate_cap > 0) gq_sh.situ_beta = c.situ_gate_cap;
         if ((c.situ || c.shared_situ) && c.situ_up_cap > 0) gq_sh.situ_linear_beta = c.situ_up_cap;
+        gq_sh.relu2_clamp = c.relu2_clamp;
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));

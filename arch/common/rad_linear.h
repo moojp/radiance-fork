@@ -728,7 +728,10 @@ struct GateQuant {
      *
      * With `limit` > 0 the ungated product is Mistral's tanh-clamped one instead (NemoChonk's
      * routed, shared and dense feed-forwards; the MistralLarge5 specification):
-     * `relu2_clamped`, max(limit tanh(x / limit), 0)^2, a single-operand op (`relu2_unary`). */
+     * `relu2_clamped`, max(limit tanh(x / limit), 0)^2, a single-operand op (`relu2_unary`).
+     * With `relu2_clamp` > 0 instead it is `clamped_relu2`, relu(scale * tanh(x / scale))^2 in f32
+     * with one rounding (libref's ref_tanh; NaN to zero), the form arch/nemochonk serves and was
+     * checked against; the two are not bit-identical, so each architecture keeps its own. */
     bool   ungated = false;
     bool   relu2_unary = false;
     /* Set before declare, with "relu2" and a limit: round the clamp to the plane's dtype before
@@ -740,6 +743,8 @@ struct GateQuant {
     rad_buf active_rows_buf = 0;
     int64_t active_rows_off = 0;
     bool    clamped_fp8 = false;
+    bool   ungated_clamp = false;
+    double relu2_clamp = 0.0;
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -778,6 +783,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     clamped_fp8 = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
     ungated = std::strcmp(act_name, "relu2") == 0;
+    ungated_clamp = ungated && relu2_clamp > 0.0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
         if (!gate_up || (want_x && !a.x) || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
@@ -895,14 +901,23 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         const RadParam pc[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                  RAD_F64("limit", limit), RAD_STR("dtype", g.dtype),
                                  RAD_INT("round", 1) };
-        op = clipped
-            ? rw(b, rad_decl_op(b, "relu2_clamped", pc, relu2_round ? 5 : 4, RAD_NOWEIGHTS),
-                 { gate_up }, { a.x })
-            : rw(b, RAD_OP(b, "act_mul",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
-                                RAD_STR("dtype", g.dtype)),
-                     RAD_NOWEIGHTS),
-                 { gate_up }, { a.x });
+        if (ungated_clamp) {
+            if (clipped || !std::isfinite(relu2_clamp)) return RAD_E_INVAL;
+            op = rw(b, RAD_OP(b, "clamped_relu2",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                  RAD_F64("scale", relu2_clamp), RAD_STR("dtype", g.dtype)),
+                       RAD_NOWEIGHTS),
+                   { gate_up }, { a.x });
+        } else {
+            op = clipped
+                ? rw(b, rad_decl_op(b, "relu2_clamped", pc, relu2_round ? 5 : 4, RAD_NOWEIGHTS),
+                     { gate_up }, { a.x })
+                : rw(b, RAD_OP(b, "act_mul",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
+                                    RAD_STR("dtype", g.dtype)),
+                         RAD_NOWEIGHTS),
+                     { gate_up }, { a.x });
+        }
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
         /* Fed rotated int8 (ActQ::q8_rot: a rotated down projection under an int8 routed
@@ -1063,7 +1078,7 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
             }
             return;
         }
-        if (relu2_unary)
+        if (relu2_unary || ungated_clamp)
             RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
         else
             RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),

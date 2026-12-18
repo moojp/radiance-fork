@@ -77,6 +77,9 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `relu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `relu2_clamped` | `M`(range) `n` `limit`:f64 `round`/opt `dtype` | `x` → `y` (`max(limit·tanh(x/limit), 0)²` in f32, rounded once; `round` 1 rounds the clamp to y's dtype before squaring) |
 | `clamp` | `M`(range) `n` `dtype` | `x`, `lo`w, `hi`w → `y` |
+| `clamped_relu2` | `M`(range) `n` `scale`:f64 `dtype` | `x` → `y` |
+| `wide_read` | `M`(range) `n` `hc` `dtype` | `h`, `logit`w → `x` |
+| `wide_write` | `M`(range) `n` `hc` `max_forget`:f64 `dtype` | `h`:inout, `update`, `write_logit`w, `retention_logit`w |
 | `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt `stride_w`/opt `groups`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
 | `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
 | `pixtral_merge` | `M`(range) `n` `merge` `dtype` | `x`, `coord` → `y` |
@@ -403,6 +406,10 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | `gdn_recurrent_update_tree` | as `gdn_recurrent_update` | as `gdn_recurrent_update`; `spec_parent` |
 | `gdn_conv_recurrent_update_tree` | as `gdn_conv_recurrent_update` | as `gdn_conv_recurrent_update`; `spec_parent` |
 | `gdn_gated_rmsnorm` | `M`(range) `channels` `eps`:f64 `act`:str | `x`, `z`, `w`w → `o` |
+| `cu_mul` | `M`(range) `mult` | `len` → `out` |
+| `gdp_prep` | `M`(range) `head_k` `head_v` `num_householder` `chunk` `l2_eps`:f64/opt `softplus_thr`:f64/opt `lower_bound`:f64/opt | `x`, `a`, `b`, `A_log`w, `dt_bias`w, `cu` → `q`, `k`, `v`, `g`, `beta` |
+| `gdp_recurrent_update` | `M`(range) `head_k` `head_v` `num_householder` `scale`:f64 `l2_eps`:f64/opt `softplus_thr`:f64/opt `lower_bound`:f64/opt `state_form`:str/opt | `x`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `num_accepted`, `cu` → `o` |
+| `gdp_gated_norm` | `M`(range) `heads` `head_v` `num_householder` `eps`:f64 | `x`, `z`, `w`w → `o` |
 
 ## Collectives
 

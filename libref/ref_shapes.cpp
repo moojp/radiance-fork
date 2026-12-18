@@ -73,6 +73,7 @@
 #include "rad_kv_i4r.h"
 #include "rad_plugin.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_N */
+#include "rad_gdp_anchor.h"
 #include "rad_sample.h"
 
 #include <algorithm>
@@ -293,6 +294,15 @@ static bool gdn_heads(const RadParam* p, int n_p, int64_t* Hk, int64_t* Hv) {
     *Hk = G("n_head_k");
     *Hv = G("n_head_v");
     return *Hk > 0 && *Hv > 0;
+}
+
+/* Gated DeltaProduct's head count: the same container hints, with a plain `heads` accepted for
+ * descriptions that carry it. */
+static int64_t gdp_heads_of(const RadParam* p, int n_p) {
+    int64_t H = gi(p, n_p, "heads", 0);
+    if (H <= 0) H = gi(p, n_p, "n_head_k", 0);
+    if (H <= 0) H = gi(p, n_p, "n_head_v", 0);
+    return H;
 }
 
 /* Sequences in the described batch: 1 by default; a caller may pass `n_seq` for a ragged batch,
@@ -829,6 +839,22 @@ SHAPE_FN(mul_weight) {
 }
 
 DEF_BINARY(act_mul)
+DEF_UNARY(clamped_relu2)
+
+SHAPE_FN(wide_read) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc");
+    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, hc, n }).t(D, { hc }).t(D, { M, n }).finish("wide_read", operand, out);
+}
+
+SHAPE_FN(wide_write) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc");
+    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, hc, n }).t(D, { M, n }).t(D, { hc }).t(D, { hc })
+        .finish("wide_write", operand, out);
+}
 
 SHAPE_FN(position_scale) {
     const int64_t M = G("M"), n = G("n");
@@ -1112,6 +1138,7 @@ SHAPE_FN(dsa_token_score) {
      .idx({ M }, cols).t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU).f32({ M, cols });
     return o.skip().finish("dsa_token_score", operand, out);
 }
+
 SHAPE_FN(dsa_token_select) {
     const int64_t M = G("M"), topk = G("topk");
     const int64_t win = G("window"), bs = G("block_size"), S = G("seqs");
@@ -2819,6 +2846,77 @@ SHAPE_FN(rda_v_scale) {
     const uint32_t Dt = act_dt(p, n_p);
     return Opd().t(Dt, { M, H * D }).f32({ M, H }).f32({ M, H }).t(Dt, { M, H * D })
         .finish("rda_v_scale", operand, out);
+}
+
+/* Gated DeltaProduct (GDP): expanded-row prefill, decode recurrence and gated norm. */
+SHAPE_FN(cu_mul) {
+    const int64_t M = G("M");
+    if (M <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().i32({ M }).i32({ M }).finish("cu_mul", operand, out);
+}
+
+SHAPE_FN(gdp_prep) {
+    const int64_t M = G("M"), K = G("head_k"), V = G("head_v");
+    const int64_t U = G("num_householder"), chunk = G("chunk");
+    const int64_t H = gdp_heads_of(p, n_p), S = n_seq_of(p, n_p);
+    if (M <= 0 || K <= 0 || V <= 0 || U <= 0 || chunk <= 0 || H <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t conv_dim = H * (K + U * K + U * V);
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, conv_dim }).t(D, { M, H }).t(D, { M, H * U });
+    o.f32({ H }).f32({ H }).cu(S);
+    o.bf16({ U * M, H * K }).bf16({ U * M, H * K }).bf16({ U * M, H * V });
+    o.t_fill((uint32_t)RAD_F32, { U * M, H }, (uint32_t)RAD_FILL_GATE_CUMSUM, chunk)
+     .sig({ U * M, H });
+    return o.finish("gdp_prep", operand, out);
+}
+
+SHAPE_FN(gdp_recurrent_update) {
+    const int64_t M = G("M"), K = G("head_k"), V = G("head_v");
+    const int64_t U = G("num_householder");
+    const int64_t H = gdp_heads_of(p, n_p);
+    int64_t N = n_seq_of(p, n_p);
+    const char* form = gs(p, n_p, "state_form");
+    if (form && std::strcmp(form, "anchor") == 0) {
+        /* The anchor form (rad_gdp_anchor.h): two slots a sequence named by a six-column row (the
+         * core's two copies), every column a distinct slot so the anchor and record slots never
+         * alias, and enough sequences that the even split gives none more rows than a head's
+         * record block holds. `num_accepted` 1 replays the first record of the drawn block. */
+        const int64_t tmax = (K > 0 && V > 0 && U > 0) ? rad_gdp_anchor_tmax(K, V, U) : 0;
+        if (M <= 0 || K <= 0 || V <= 0 || U <= 0 || H <= 0 || tmax < 1) return RAD_E_UNSUPPORTED;
+        if (N < (M + tmax - 1) / tmax) N = (M + tmax - 1) / tmax;
+        const int64_t cols = 6, slots = N * cols;
+        const int64_t conv_dim = H * (K + U * K + U * V);
+        const uint32_t D = act_dt(p, n_p);
+        Opd o;
+        o.t(D, { M, conv_dim }).t(D, { M, H }).t(D, { M, H * U });
+        o.f32({ H }).f32({ H }).f32({ slots, H, V, K });
+        o.idx_u({ N, cols }, slots).idx_c({ N }, GD("num_accepted", 1)).cu(N);
+        o.bf16({ M, H * V });
+        return o.finish("gdp_recurrent_update", operand, out);
+    }
+    if (form && std::strcmp(form, "per_candidate") != 0) return RAD_E_UNSUPPORTED;
+    int64_t width = GD("width", 1);
+    if (width < 1) width = 1;
+    int64_t slots = GD("n_slots", N * width);
+    if (slots < 1) slots = N * width;
+    if (M <= 0 || K <= 0 || V <= 0 || U <= 0 || H <= 0 || N <= 0 || slots <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t conv_dim = H * (K + U * K + U * V);
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, conv_dim }).t(D, { M, H }).t(D, { M, H * U });
+    o.f32({ H }).f32({ H }).f32({ slots, H, V, K });
+    o.idx_u({ N, width }, slots).idx_c({ N }, 1).cu(N);
+    o.bf16({ M, H * V });
+    return o.finish("gdp_recurrent_update", operand, out);
+}
+
+SHAPE_FN(gdp_gated_norm) {
+    const int64_t M = G("M"), H = G("heads"), V = G("head_v"), U = G("num_householder");
+    if (M <= 0 || H <= 0 || V <= 0 || U <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().bf16({ U * M, H, V }).bf16({ M, H * V }).f32({ H * V })
+        .bf16({ M, H, V }).finish("gdp_gated_norm", operand, out);
 }
 
 /* ================================================================== collectives */

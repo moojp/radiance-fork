@@ -268,8 +268,11 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
      * meta_from_params_json; NemoChonk's mistrallarge5): mistral_common's ImageEncoder is the
      * processor (nemochonk-ref spec mtp_vision_io.md §2.6), its geometry tekken.json's `image`
      * section, which repeats vision_encoder's patch_size / max_image_size / spatial_merge_size.
-     * The placeholder ids are the block's own; the spellings are tekken's. */
-    if (!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") &&
+     * The placeholder ids are the block's own; the spellings are tekken's. The `nemochonk`
+     * plugin's containers carry the same block through a staging config.json (model_type
+     * nemochonk, prep_meta.py copies params.json's `vision_encoder` verbatim). */
+    if ((!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") ||
+         !std::strcmp(mt, "nemochonk")) &&
         rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0) {
         family = Family::Pixtral;
         pixtral_mistral_common = true;
