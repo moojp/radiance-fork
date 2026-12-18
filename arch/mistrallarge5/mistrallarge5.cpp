@@ -189,6 +189,9 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.gdp.conv_width = rad_meta_geti(meta, "gdp.conv_kernel_size", 0);
     s.gdp.householder = rad_meta_geti(meta, "gdp.num_householder", 0);
     s.gdp.norm_eps = meta->rms_eps;
+    s.gdp.lower_bound = has(meta, "gdp.decay.lower_bound")
+        ? rad_meta_getf(meta, "gdp.decay.lower_bound", 1.0)
+        : -INFINITY;
 
     s.moe.embd = s.n_embd;
     s.moe.dense_ff = s.ff_dense;
@@ -218,9 +221,10 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     /* The variant keys Flash differs from Nano by. Nano serves a null decay lower bound and a
      * score-space router bias; a value for either is a different model, and its math is not
      * written here, so it is refused by name. */
-    if (s.n_gdp && has(meta, "gdp.decay.lower_bound")) {
-        fprintf(stderr, "radiance: mistrallarge5: gdp.decay.lower_bound is %s; this plugin serves "
-                        "null (NemoChonk-Nano), a bounded decay is not written yet\n",
+    if (s.n_gdp && has(meta, "gdp.decay.lower_bound") &&
+        (!std::isfinite(s.gdp.lower_bound) || s.gdp.lower_bound > 0.0)) {
+        fprintf(stderr, "radiance: mistrallarge5: gdp.decay.lower_bound is '%s'; expected null or "
+                        "a finite non-positive bound (e.g. -20.0)\n",
                 gets(meta, "gdp.decay.lower_bound"));
         return RAD_E_UNSUPPORTED;
     }

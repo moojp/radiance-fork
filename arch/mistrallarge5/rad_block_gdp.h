@@ -93,6 +93,7 @@ struct GdpQ {
         int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT, §7) */
         double  norm_eps    = 1e-5; /* o_norm's eps (norm_eps, §1) */
         double  l2_eps      = 1e-6; /* q/k L2 eps, inside the root (§4) */
+        double  lower_bound = -INFINITY; /* gdp.decay.lower_bound (null: -inf; Flash: -20.0) */
 
         int64_t q_dim()    const { return n_head * head_k; }
         int64_t k_dim()    const { return n_head * householder * head_k; }
@@ -190,7 +191,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     kv_conv = conv;
     if (cfg.n_head < 1 || cfg.n_head_all != cfg.n_head * g.world || cfg.head_k < 1 ||
         cfg.head_k > 128 || cfg.head_v < 1 || cfg.head_v > 128 || cfg.householder < 1 ||
-        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1) {
+        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1 ||
+        std::isnan(cfg.lower_bound) || cfg.lower_bound > 0.0) {
         fprintf(stderr, "radiance: gdp: %lld heads a rank of %lld at world %d, head_k %lld, "
                         "head_v %lld, %lld Householder steps is not a geometry this block serves "
                         "(whole heads a rank, dims <= 128, 1..4 steps)\n",
@@ -268,60 +270,50 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
     const char* sf = g.max_spec > 0 ? "anchor" : "per_candidate";
+    const bool has_lb = std::isfinite(cfg.lower_bound);
+    auto decl_u = [&](bool with_norm_eps, const rad_weight* ws, int nws) {
+        RadParam ps[12];
+        int np = 0;
+        ps[np++] = RAD_RANGE("M", 1, g.max_tok);
+        ps[np++] = RAD_INT("heads", H);
+        ps[np++] = RAD_INT("head_k", cfg.head_k);
+        ps[np++] = RAD_INT("head_v", cfg.head_v);
+        ps[np++] = RAD_INT("householder", n);
+        ps[np++] = RAD_F64("scale", scale);
+        ps[np++] = RAD_F64("l2_eps", cfg.l2_eps);
+        ps[np++] = RAD_STR("mode", "verify");
+        ps[np++] = RAD_STR("dtype", "bf16");
+        ps[np++] = RAD_STR("state_form", sf);
+        if (with_norm_eps) ps[np++] = RAD_F64("norm_eps", cfg.norm_eps);
+        if (has_lb) ps[np++] = RAD_F64("lower_bound", cfg.lower_bound);
+        return rad_decl_op(b, "gdp_update", ps, np, ws, nws);
+    };
     fuse_conv = cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4;
     fuse_ab = fuse_conv && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
     if (fuse_gate) {
-        op_update = rw(b, RAD_OP(b, "gdp_update",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                            RAD_INT("head_k", cfg.head_k),
-                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                            RAD_STR("state_form", sf),
-                                            RAD_F64("norm_eps", cfg.norm_eps)),
-                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain)),
-                       { w.in, w.h.x }, { w.o.x, w.o.cq(), w.o.cs() });
+        const rad_weight ws[5] = { w_a_log, w_dt_bias, w_conv, w_ab, w_gain };
+        op_update = rw(b, decl_u(true, ws, 5), { w.in, w.h.x }, { w.o.x, w.o.cq(), w.o.cs() });
     } else if (fuse_ab) {
-        op_update = rw(b, RAD_OP(b, "gdp_update",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                            RAD_INT("head_k", cfg.head_k),
-                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                            RAD_STR("state_form", sf)),
-                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab)),
-                       { w.in, w.h.x }, { w.core });
+        const rad_weight ws[4] = { w_a_log, w_dt_bias, w_conv, w_ab };
+        op_update = rw(b, decl_u(false, ws, 4), { w.in, w.h.x }, { w.core });
     } else if (fuse_conv) {
-        op_update = rw(b, RAD_OP(b, "gdp_update",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                            RAD_INT("head_k", cfg.head_k),
-                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                            RAD_STR("state_form", sf)),
-                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv)),
-                       { w.in, w.ab }, { w.core });
+        const rad_weight ws[3] = { w_a_log, w_dt_bias, w_conv };
+        op_update = rw(b, decl_u(false, ws, 3), { w.in, w.ab }, { w.core });
     } else {
-        op_update = rw(b, RAD_OP(b, "gdp_update",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                            RAD_INT("head_k", cfg.head_k),
-                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                            RAD_STR("state_form",
-                                                    g.max_spec > 0 ? "anchor" : "per_candidate")),
-                                 RAD_WEIGHTS(w_a_log, w_dt_bias)),
-                       { w.qkv, w.ab }, { w.core });
+        const rad_weight ws[2] = { w_a_log, w_dt_bias };
+        op_update = rw(b, decl_u(false, ws, 2), { w.qkv, w.ab }, { w.core });
     }
-    op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                       RAD_INT("head_k", cfg.head_k),
-                                       RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                       RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
-                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16")),
-                            RAD_WEIGHTS(w_a_log, w_dt_bias)),
+    const RadParam pc[] = {
+        RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
+        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_INT("chunk", cfg.chunk),
+        RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
+        RAD_F64("lower_bound", cfg.lower_bound)
+    };
+    const rad_weight w_decay[2] = { w_a_log, w_dt_bias };
+    op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc,
+                                 (int)(sizeof pc / sizeof pc[0]) - (has_lb ? 0 : 1), w_decay, 2),
                   { w.qkv, w.ab }, { w.core });
 
     if (!op_gate_fused) {
