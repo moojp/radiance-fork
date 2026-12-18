@@ -3527,7 +3527,10 @@ TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
     CHECK_EQ(f.sch.metrics().running, 3);
 
     /* Three running, K = 2: no row drafts, the step is counted, but every sequence still gets its
-     * context row (the drafter's KV keeps growing) and nothing is left half-staged. */
+     * context row (the drafter's KV keeps growing) and nothing is left half-staged. This fixture's
+     * drafter has no window, the one shape that cannot skip the pass and let a window slide past the
+     * hole (a windowed drafter does skip it: draft_max_lanes_skips_the_context_pass_and_waits_for_
+     * the_window). */
     Scheduler::BlockRow rows[4];
     CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
     CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
@@ -4033,11 +4036,231 @@ TEST(a_split_drafter_refill_and_the_lane_gate_together) {
     }
     CHECK_EQ(n, 0);                                         /* two decoding > K = 1: gated */
     CHECK(f.sch.metrics().draft_gated_steps > 0);
+    /* Both decode now, so the step is all decode rows: a gated one runs no context pass, and each
+     * sequence's range is invalidated at the committed end rather than stretched over the positions
+     * nothing wrote. */
+    REQUIRE(f.sch.step() != nullptr);
+    {
+        int prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.is_prefill) ++prefill;
+        REQUIRE(prefill == 0);
+    }
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain(12);
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    const int64_t at = f.sch.find(a)->n_computed;
+    CHECK_EQ(lo, at);
+    CHECK_EQ(hi, at);
+    REQUIRE(f.sch.draft_range(b, &lo, &hi));
+    CHECK_EQ(lo, f.sch.find(b)->n_computed);
     CHECK_OK(f.sch.cancel(b));
     CHECK_OK(f.sch.reap(b));
-    f.step_commit(12);
-    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);   /* one left: drafts, hole already refilled */
+    f.step_commit(13);
+    /* One left, at K: the gate is off, but the drafter's window has not slid past the invalidated
+     * point (that takes 511 tokens of decode), so no row is offered and nothing drafts. Refilling
+     * the window takes the ungated steps that follow, not a pass this step skipped. This prompt's
+     * 64-token budget ends long first, so proposals never come back here. */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(!f.sch.block_context_skipped());
+    /* The ungated pass runs again (a row is a row whether or not it may draft) and fills forward
+     * from the committed end; only the proposal is held back. */
+    CHECK(f.sch.block_context(1) != nullptr);
     f.sch.block_end();
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    CHECK_EQ(lo, at);                              /* the floor the gated step left, unmoved */
+    CHECK(hi > lo);                                /* and the skipped positions filled forward */
+}
+
+namespace {
+/* `n` requests of a 16-token prompt with room to decode far past a drafter window, stepped until
+ * each has produced a token, so every one of them decodes from here. */
+void decode_with_room(Fixture& f, uint64_t* ids, int n) {
+    for (int i = 0; i < n; ++i) ids[i] = f.submit(16, 4000);
+    for (int k = 0; k < 8; ++k) {
+        f.step_commit();
+        bool all = true;
+        for (int i = 0; i < n; ++i)
+            if (f.sch.find(ids[i])->output.empty()) all = false;
+        if (all) break;
+    }
+}
+}  /* namespace */
+
+/* --draft-max-lanes, the true zero-draft step: with a windowed drafter and a step of decode rows
+ * only, a gated step runs no pass of the drafter's at all. Its range is invalidated at the
+ * committed end, and proposals stay away until the window has slid a whole window past it. */
+TEST(draft_max_lanes_skips_the_context_pass_and_waits_for_the_window) {
+    const int32_t win = 64;
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 1;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;              /* the window lives in the drafter's own group */
+    f.add_draft_window("draft.kv_draft_local", win, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+    for (int i = 0; i < 3; ++i) REQUIRE(!f.sch.find(ids[i])->output.empty());
+
+    /* On the card, as the engine stages it: block_begin before the commit, block_end after. Three
+     * decoding over K = 1, every entry a decode row: no row, no context batch, no hidden states
+     * staged. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 0);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    CHECK(!f.sch.block_context_skipped());         /* cleared: the next step decides again */
+
+    /* The committed end, and the range emptied there rather than stretched across the skipped
+     * positions. */
+    const int64_t at = f.sch.find(ids[0])->n_computed;
+    int64_t lo = -1, hi = -1;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t n = f.sch.find(ids[i])->n_computed;
+        REQUIRE(f.sch.draft_range(ids[i], &lo, &hi));
+        CHECK_EQ(n, at);
+        CHECK_EQ(lo, n);
+        CHECK_EQ(hi, n);
+    }
+
+    /* The gate drops (one sequence left, at K). No row is offered while the step's reads still
+     * reach the invalidated point, so nothing drafts; the pass itself runs again and fills from
+     * the committed end. The first proposal comes back exactly when the window has slid past the
+     * point: the on-card anchor is next_lo = pre + 1 for a decode row (pre, the committed end
+     * before the step, plus the one token the step computes), and the guard admits it at
+     * next_lo - win + 1 >= at, i.e. next_lo = at + win - 1. */
+    CHECK_OK(f.sch.cancel(ids[1]));
+    CHECK_OK(f.sch.cancel(ids[2]));
+    f.step_commit();
+    CHECK_OK(f.sch.reap(ids[1]));
+    CHECK_OK(f.sch.reap(ids[2]));
+    int64_t resumed = -1, prev_anchor = -1;
+    for (int k = 0; k < 4 * win; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t pre = f.sch.find(ids[0])->n_computed;
+        const int64_t next_lo = pre + 1;                      /* block_begin(on_card) anchor */
+        const int n = f.sch.block_begin(8, 7, 0, 99, rows, 4, true);
+        CHECK(!f.sch.block_context_skipped());                /* gate off: never a skip now */
+        CHECK(f.sch.block_context(1) != nullptr);             /* the pass refills behind the wait */
+        f.commit_plain();
+        f.sch.block_end();
+        if (k == 0) {
+            CHECK_EQ(n, 0);
+            REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+            CHECK_EQ(lo, at);                                 /* the invalidated floor */
+        }
+        if (n > 0) { resumed = next_lo; break; }
+        prev_anchor = next_lo;
+    }
+    CHECK_EQ(resumed, at + (int64_t)win - 1);
+    CHECK_EQ(prev_anchor + 1, resumed);   /* not a token earlier: one short of the guard's edge */
+}
+
+/* A step that keeps a prefill row keeps the context pass, and so keeps draft_hi moving: its hidden
+ * states are the drafter's to read and no later pass can rebuild them. Also the step after a skip
+ * decides anew, so the marker never leaks into a pass. */
+TEST(draft_max_lanes_keeps_the_context_pass_when_the_step_has_a_prefill_row) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;
+    f.add_draft_window("draft.kv_draft_local", 64, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+
+    /* A gated all-decode step first: that one skips the pass. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+
+    /* A long prompt beside the three: the plan holds one prefill chunk and still loads the gate
+     * past K, so the context pass runs as before and draft_hi moves over the rows. */
+    const uint64_t slow = f.submit(1500, 64);
+    bool mixed = false;
+    for (int k = 0; k < 8 && !mixed; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        int decode = 0, prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.is_prefill) ++prefill;
+            else ++decode;
+        }
+        mixed = prefill > 0 && decode >= 3;
+        if (mixed) break;
+        f.commit_plain();
+    }
+    REQUIRE(mixed);
+    CHECK(f.sch.find(slow)->output.empty());                     /* still mid-prompt */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* gated, but a prefill row is in it */
+    CHECK(!f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) != nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+    CHECK(hi > lo);                          /* old behaviour: the range keeps growing */
+}
+
+/* Neither a drafter with no window nor a tree can take the zero-draft step: the one would have no
+ * window to slide past the skipped positions (its floor would stop it for good), the other restages
+ * its accepted path from the card. Both keep the context pass when gated. */
+TEST(draft_max_lanes_still_runs_the_context_pass_without_a_window_and_for_a_tree) {
+    {
+        Fixture f;                                              /* no windowed group anywhere */
+        f.start_block_drafter(7, /*max_lanes=*/2);
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
+    {
+        Fixture f;
+        f.cfg.n_spec = 7;
+        f.cfg.draft_max_lanes = 2;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.window = 512;                            /* a window, and still a tree */
+        f.prog.drafter_tree = true;
+        CHECK_OK(f.start());
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 512, 99, rows, 4, true), 0);
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
 }
 
 TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {

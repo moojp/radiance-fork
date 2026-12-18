@@ -1171,8 +1171,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                      block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
 
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
-     * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
-     * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
+     * drafter will need, and skipping would leave a permanent hole in its cache. The one exception is
+     * a step --draft-max-lanes gated off whole, all of it decode rows and the drafter's reads
+     * windowed: block_context() answers null there on purpose, block_end() invalidates the range at
+     * the committed end, and the reach guard holds proposals back until the window has slid past it
+     * (Scheduler::block_begin). A tree verify's context rows store only the accepted path, at its
+     * committed positions (ADV_CTXTREE). */
     const RadBatch* const cb = sched_.block_context(step);
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
@@ -1182,9 +1186,10 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * and before the query pass and the step issued ahead (save_checkpoints). */
     if (drafter_snap_) {
         /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
-         * that saves a snapshot (every row reaped or cancelled, say) would leave the drafter's
-         * window in the slot as the previous tenant's pages. Such a checkpoint is not committed
-         * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
+         * that saves a snapshot (every row reaped or cancelled, a step --draft-max-lanes gated off
+         * whole, say) would leave the drafter's window in the slot as the previous tenant's pages.
+         * Such a checkpoint is not committed (Scheduler::skip_ckpt_commit), so no hit resumes from
+         * it, and is counted; warned once. */
         if (cfg_.checkpoint_draft_window && !cb) {
             for (const StepEntry& e : sched_.plan().e)
                 if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
@@ -1192,9 +1197,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     if (!ckpt_stale_warned_) {
                         ckpt_stale_warned_ = true;
                         RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
-                                 "behind it, so the drafter's window in that slot would be stale: "
-                                 "not committed (radiance:draft_window_stale_ckpt_total; "
-                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot);
+                                 "behind it (%s), so the drafter's window in that slot would be "
+                                 "stale: not committed (radiance:draft_window_stale_ckpt_total; "
+                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot,
+                                 sched_.block_context_skipped()
+                                     ? "this step was --draft-max-lanes gated off whole"
+                                     : "no live row had one");
                     }
                 }
         }

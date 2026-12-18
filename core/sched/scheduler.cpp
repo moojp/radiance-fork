@@ -390,11 +390,23 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         else if (cfg.draft_max_lanes >= cfg.max_seqs)
             RAD_WARN("--draft-max-lanes %lld is not below --max-num-seqs %lld, so the drafter is "
                      "never gated", (long long)cfg.draft_max_lanes, (long long)cfg.max_seqs);
+        else if (const int64_t win = prog.drafter.window > 0 ? (int64_t)prog.drafter.window
+                                                           : draft_local_window_;
+                 win > 0 && !tree_)
+            RAD_INFO("--draft-max-lanes %lld: the block drafter drafts while at most %lld sequences "
+                     "decode; above that every sequence takes the plain target step and the drafter "
+                     "runs neither pass on an all-decode step, its %lld-token window refilling from "
+                     "the committed end before it proposes again (steps gated off: "
+                     "radiance:draft_gated_steps_total)",
+                     (long long)cfg.draft_max_lanes, (long long)cfg.draft_max_lanes, (long long)win);
         else
             RAD_INFO("--draft-max-lanes %lld: the block drafter drafts while at most %lld sequences "
                      "decode; above that every sequence takes the plain target step and the drafter "
-                     "only runs its context pass (steps gated off: radiance:draft_gated_steps_total)",
-                     (long long)cfg.draft_max_lanes, (long long)cfg.draft_max_lanes);
+                     "still runs its context pass (%s), so drafting resumes at once "
+                     "(steps gated off: radiance:draft_gated_steps_total)",
+                     (long long)cfg.draft_max_lanes, (long long)cfg.draft_max_lanes,
+                     tree_ ? "a tree reads its accepted path"
+                           : "its attention has no window to slide past the skipped positions");
     }
     acc_flips_ = 0;
     gate_flips_ = 0;
@@ -4701,6 +4713,7 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
                            bool on_card) {
     std::lock_guard<std::mutex> lk(mu_);
     block_.clear();
+    block_skip_ = false;
     block_len_ = 0;
     block_depth_ = 0;
     block_win_ = 0;
@@ -4720,10 +4733,22 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
      * speculate (not a mid-prefill chunk, not a request that cannot speculate), so an admission
      * still prefilling does not switch drafting off. Nothing is rolled back here: a draft already
      * published was verified by the step just run and its rejected suffix was rolled back by that
-     * commit. The context pass below still runs for every row, so each sequence's drafter KV stays
-     * whole ([draft_lo, draft_hi) keeps growing) and drafting resumes at once, with no hole and no
-     * refill, when the load falls back to K. */
+     * commit. The context pass below still runs for every row by default, so each sequence's
+     * drafter KV stays whole ([draft_lo, draft_hi) keeps growing) and drafting resumes at once, with
+     * no hole and no refill, when the load falls back to K.
+     *
+     * A gated step also skips that context pass when every entry of its plan is a decode row and the
+     * drafter's reads are windowed (its own window, or a window group only its layers read) and it
+     * is no tree: then no pass of the drafter's runs, which saves its whole cost at a load past K.
+     * block_end() invalidates each sequence's drafter range at the committed end instead of moving
+     * draft_hi over positions nothing wrote, so the reach guard holds every proposal back until the
+     * sequence has decoded a whole window past that point, and the ungated context passes that
+     * follow fill from the committed end forward with no hole. A full-attention drafter cannot take
+     * this path (it has no window to slide past the point, so its floor would stop it for good), a
+     * tree restages its accepted path from the card, and a prefill row has hidden states no later
+     * pass can rebuild: those keep the pass and draft_hi as before. */
     int64_t gate_load = 0;
+    bool gated = false;
     if (cfg_.draft_max_lanes > 0) {
         for (const StepEntry& e : plan_.e) {
             /* a mid-prompt chunk produces no token and is not counted */
@@ -4731,7 +4756,7 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
             const SchedReq* gp = draft_slot_locked(e.slot, e.seq);
             if (gp && gp->req->may_speculate) ++gate_load;
         }
-        const bool gated = gate_load > cfg_.draft_max_lanes;
+        gated = gate_load > cfg_.draft_max_lanes;
         if (gated && may_draft) {
             may_draft = false;
             ++m_.draft_gated_steps;
@@ -4754,6 +4779,18 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     const int64_t mixed = geo_.shared_tok > 0 ? geo_.shared_tok : cfg_.max_tok;
     if ((int64_t)max * block > mixed) max = (int)(mixed / block);
     if (max <= 0) return 0;
+
+    /* The zero-draft step (see the gate above): no context rows are built, so block_context()
+     * answers null and block_end() invalidates the ranges after commit. Every entry must be a
+     * decode row, and the drafter must have a window to slide past the skipped positions. */
+    if (gated && !tree_ && (window > 0 || draft_local_window_ > 0) && !plan_.e.empty()) {
+        block_skip_ = true;
+        for (const StepEntry& e : plan_.e)
+            if (e.is_prefill || !e.produces_token) {
+                block_skip_ = false;
+                break;
+            }
+    }
 
     int n_draft_rows = 0;
     for (size_t i = 0; i < plan_.e.size(); ++i) {
@@ -4871,7 +4908,7 @@ void Scheduler::retire_ckpt_slot(int32_t slot) {
 
 const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (block_.empty()) return nullptr;
+    if (block_.empty() || block_skip_) return nullptr;
 
     /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
      * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
@@ -4955,13 +4992,26 @@ const RadBatch* Scheduler::block_query(int step) {
 
 /* The filled range moves over what the context pass wrote. The query pass's K and V are
  * speculative and not counted; the next step's context pass rewrites them from the trunk's real
- * hidden states. */
+ * hidden states.
+ *
+ * On a step the gate skipped (block_skip_) nothing was written, so the range is invalidated at the
+ * committed end instead: draft_lo = draft_hi = n_computed. The positions between the old draft_hi
+ * and that end hold no drafter K or V, and moving draft_hi over them would let a later pass read
+ * pages nobody wrote. With the floor there, block_begin's reach guard declines until the sequence
+ * has decoded a whole window past it, by which point the ungated context passes have filled the
+ * range forward from the committed end. */
 void Scheduler::block_end() {
     std::lock_guard<std::mutex> lk(mu_);
+    const bool skipped = block_skip_;
+    block_skip_ = false;
     for (const BlockSeq& d : block_) {
         if (d.mirror) continue;                /* finished; it has no draft cache to track */
         SchedReq* sp = draft_slot_locked(d.slot, d.seq, /*need_running=*/false);
         if (!sp) continue;
+        if (skipped) {
+            sp->draft_lo = sp->draft_hi = sp->req->n_computed;
+            continue;
+        }
         if (sp->draft_hi == 0 && sp->draft_lo == 0) sp->draft_lo = draft_floor(*sp, d.ctx_len);
         const int64_t hi = (int64_t)d.ctx_len + d.n_tokens;
         if (hi > sp->draft_hi) sp->draft_hi = hi;
@@ -4969,6 +5019,22 @@ void Scheduler::block_end() {
     /* The snapshot ends here: both passes are built, and keeping the rows would keep deferring
      * the release of a request cancelled or reaped while the passes ran. */
     block_.clear();
+}
+
+bool Scheduler::draft_range(uint64_t seq, int64_t* lo, int64_t* hi) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& up : reqs_) {
+        if (!up || !up->req || up->req->id != seq) continue;
+        if (lo) *lo = up->draft_lo;
+        if (hi) *hi = up->draft_hi;
+        return true;
+    }
+    return false;
+}
+
+bool Scheduler::block_context_skipped() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return block_skip_;
 }
 
 int32_t Scheduler::conv_window() const {
