@@ -57,6 +57,9 @@ struct CalibRows {
         return res.write(dir, what, rank, domain);
     }
 
+    /* The sample is on the host and written: let go of it (a Gram's host sum is released the same way). */
+    void release() { res = RowReservoir{}; }
+
     bool start(int64_t k, uint32_t dtype) {
         if (res.ready()) return true;
         if (k <= 0) { failed = true; return false; }
@@ -72,7 +75,8 @@ struct CalibRows {
 
 /* Copies the rows several taps keep into one pinned staging buffer and waits for them once. Queue
  * with bf16() / q8(), then flush() (the destructor flushes). A queued batch plans its picks at once
- * (the reservoir's `seen` moves), so a tap's batches are queued in stream order. */
+ * (the reservoir's `seen` moves), so a tap's batches are queued in stream order. One live stager
+ * per (slot, rank): they share that rank's staging buffer, each filling it from offset 0. */
 class RowStager {
 public:
     RowStager(RadStream stream, int slot, int rank) : stream_(stream), slot_(slot), rank_(rank) {}
@@ -143,14 +147,13 @@ public:
         if (picks.empty()) return;
         const int64_t qrow = k, srow = ((k + group - 1) / group) * 4;
         std::vector<int64_t> from = sources(picks, first, src);
-        auto decode = [t = &t, k, group, codes](float* d, const uint8_t* cq, const uint8_t* cs) {
+        auto decode = [k, group, codes](float* d, const uint8_t* cq, const uint8_t* cs) {
             for (int64_t x = 0; x < k; ++x) {
                 float sc;
                 std::memcpy(&sc, cs + (x / group) * 4, 4);
                 const float v = codes == RowCodes::FP8E4M3 ? rad_fp8e4m3_to_f32(cq[x]) : (float)(int8_t)cq[x];
                 d[x] = v * sc;
             }
-            (void)t;
         };
         int64_t lo = 0, span = 0;
         if (block(from, qrow + srow, &lo, &span)) {
@@ -218,6 +221,10 @@ public:
 
 private:
     static constexpr int64_t kStageBytes = 64LL << 20;
+    /* block(): taken when the picks fall in more than this many runs of consecutive rows, and a separate copy
+     * costs about as much as moving this many bytes (so the rows between the runs are cheaper than the copies). */
+    static constexpr size_t  kBlockMinRuns = 8;
+    static constexpr int64_t kCopyCostBytes = 64 << 10;
     using Issue = std::function<bool(const std::vector<int64_t>&, size_t, size_t, uint8_t*)>;
     using Scatter = std::function<bool(const std::vector<RowReservoir::Pick>&, const std::vector<int64_t>&, size_t, size_t,
                                         const uint8_t*)>;
@@ -239,7 +246,7 @@ private:
     /* Whether to copy the rows between the first and the last source row in one piece and pick on the
      * host: when the picks fall in many runs, so many small copies would cost more than the rows between. */
     static bool block(const std::vector<int64_t>& from, int64_t stage_row, int64_t* lo, int64_t* span) {
-        if (from.size() < 9) return false;
+        if (from.size() <= kBlockMinRuns) return false;
         size_t runs = 1;
         int64_t mn = from[0], mx = from[0];
         for (size_t i = 1; i < from.size(); ++i) {
@@ -249,7 +256,7 @@ private:
         }
         *lo = mn;
         *span = mx - mn + 1;
-        return runs > 8 && (int64_t)runs * 65536 > *span * stage_row && *span * stage_row <= kStageBytes;
+        return runs > kBlockMinRuns && (int64_t)runs * kCopyCostBytes > *span * stage_row && *span * stage_row <= kStageBytes;
     }
 
     /* `bytes_total` != 0: the whole batch is one piece of that many bytes (block mode). */
@@ -262,7 +269,10 @@ private:
         for (size_t b = 0; b < pk->size() && !t.failed; b += per) {
             const size_t e = std::min(pk->size(), b + per);
             const size_t bytes = bytes_total ? bytes_total : (e - b) * (size_t)stage_row;
-            if (used_ + bytes > (size_t)kStageBytes && !flush()) return;
+            if (used_ + bytes > (size_t)kStageBytes && !flush()) {
+                t.fail(rank_, "the earlier rows of this pass could not be stored");   /* t's batch is planned: its slots would stay empty */
+                return;
+            }
             if (!stage_ && !(stage_ = staging(slot_, rank_, kStageBytes))) {
                 t.fail(rank_, "no pinned staging");
                 return;

@@ -1,7 +1,7 @@
 /* The calibration row sample's host side (arch/common/rad_row_reservoir.h): which rows the
  * reservoir keeps, that the choice is repeatable and independent of how a stream is cut into
- * steps, and the RADROWS1 file. The device copy and the Gram it must agree with are read in
- * engine_e2e_test.cpp. */
+ * steps, and the RADROWS1 file. The device copy is read in calib_rows_device_test.cpp, the whole tap
+ * against its Gram in engine_e2e_test.cpp. */
 #include "rad_test.h"
 #include "../arch/common/rad_row_reservoir.h"
 
@@ -96,6 +96,27 @@ TEST(a_batch_names_each_slot_once) {
     }
     for (const auto& kv : slots) CHECK_EQ(kv.second, 1);
     CHECK_EQ(r.seen(), (int64_t)100008);
+}
+
+/* The host-memory bound the header states: the store never holds more than cap * row_bytes, at any cap (a
+ * vector's geometric growth alone overshoots it, 1.7x at cap 600). */
+TEST(the_store_never_holds_more_than_the_cap) {
+    for (int64_t cap : { 1, 7, 100, 600, 1000, 4096 }) {
+        RowReservoir r;
+        r.init(33, cap, RAD_ROWS_F32, 1);
+        std::vector<RowReservoir::Pick> picks;
+        r.plan(cap + 500, &picks);
+        for (const auto& p : picks) REQUIRE(r.slot(p.slot) != nullptr);
+        CHECK(r.capacity_bytes() <= (size_t)(cap * r.row_bytes()));
+        CHECK_EQ(r.stored(), cap);
+    }
+    /* and a run shorter than the cap holds only what it saw */
+    RowReservoir r;
+    r.init(33, 100000, RAD_ROWS_F32, 1);
+    std::vector<RowReservoir::Pick> picks;
+    r.plan(10, &picks);
+    for (const auto& p : picks) r.slot(p.slot);
+    CHECK(r.capacity_bytes() < (size_t)(64 * r.row_bytes()));
 }
 
 TEST(a_row_file_round_trips) {

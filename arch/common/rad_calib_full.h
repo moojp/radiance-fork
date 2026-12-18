@@ -164,6 +164,9 @@ struct CalibFull {
         s.k_local = k_local;
         s.col0    = col0;
         s.col_pitch = col_pitch;
+        if (col0 && !col_pitch && calib_rows_cap() > 0)
+            std::fprintf(stderr, "radiance: calibration rows: %s is a column slice of a wider buffer and "
+                                 "its caller gave no row width; it is not sampled\n", s.stem.c_str());
         s.owner   = (layer < 0 ? 0 : owner_of(layer)) == rank;
         const bool split = k_local != K;
         if (split) {
@@ -297,11 +300,12 @@ struct CalibFull {
         if (seen < target) return;
         written = true;
         int n = 0, bad = finish() ? 0 : 1;
-        for (const Site& s : sites) {
+        for (Site& s : sites) {
             if (!s.owner || s.tri.empty()) continue;
             ++n;
             if (!write(s)) ++bad;
             if (!s.rows.write(dir, s.stem.c_str(), rank, s.domain)) ++bad;
+            s.rows.release();
         }
         std::fprintf(stderr, "radiance: calibration: rank %d wrote %d Hessian(s) of layers %lld:%lld "
                              "after %lld rows to %s%s\n", rad_rank(c), n, (long long)lo, (long long)hi,

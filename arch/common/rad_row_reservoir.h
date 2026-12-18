@@ -7,12 +7,13 @@
  * there. The same taps can keep the rows: a reservoir (Vitter's algorithm R) of N rows per tap over
  * the whole calibration run, written when the Gram is.
  *
- * Off unless RADIANCE_CALIB_ROWS is a positive count, and then costs nothing a Gram run does not:
- * the unset path is one cached environment read per tap per step. On, a tap copies only the rows
- * the reservoir keeps (all of them for the first N, then about N * T / seen of a T-row step) into
- * pinned host staging and waits for that copy, so a calibration run is a little slower and the
- * host holds at most N * K * 2 bytes per tap (4 for an int8 trunk's rows, below). Rows are
- * allocated as the reservoir fills: a run shorter than N rows holds the rows it saw.
+ * Off unless RADIANCE_CALIB_ROWS is a positive count: unset, a tap costs one cached environment
+ * read per step. On, a tap copies only the rows the reservoir keeps (all of them for the first N,
+ * then about N * T / seen of a T-row step) into pinned host staging and waits for that copy (one
+ * stream wait per tap per step; measured +4 to +30 % of calibration time, more with more taps and
+ * a larger N). The host holds at most N * K * 2 bytes per tap (4 for a quantised input's f32
+ * rows, below); the store grows with the rows seen (never past that bound), so a run shorter than
+ * N rows holds the rows it saw.
  *
  * Which rows: row i of a tap's stream (0-based over every row the tap was stepped on, steps in
  * issue order) is kept in slot i while i < N, and after that replaces slot j when
@@ -21,9 +22,12 @@
  * seed, and every tap that sees the same rows picks the same ones: layer 3's sample and layer 40's
  * are the same tokens. RADIANCE_CALIB_ROWS_SEED sets the seed (default 0).
  *
- * File, <dir>/rows.r<rank>.<what>.bin, written as `<path>.tmp` and renamed like a Gram, with `what`
- * the name of the Gram's file (the tap's name; the stem for --calib-dir): a 64-byte header, then
- * `stored` rows of k elements, row-major, in slot order (the order is not the corpus's):
+ * File, <dir>/rows.r<rank>.<stem>.bin, written as `<path>.tmp` and renamed like a Gram, with the
+ * stem of the Gram's file (gram.r<rank>.<stem>.bin): the plugin writes a tap's rows under the stem
+ * it gives that tap's Gram, once per stem when one input has several Grams (attn_q / attn_k /
+ * attn_v). A column-split input (o_proj, down_proj under TP; stem `...part`) holds this rank's
+ * columns only, as its Gram does; the rank is in the name and in the header. A 64-byte header,
+ * then `stored` rows of k elements, row-major, in slot order (the order is not the corpus's):
  *
  *   char     magic[8] = "RADROWS1"
  *   uint32_t k          the row width
@@ -152,17 +156,24 @@ public:
         if (data_.size() < need) {
             const size_t full = (size_t)(cap_ * row_bytes());
             size_t to = std::min(full, std::max(need, data_.size() * 2));
-            try { data_.resize(to); } catch (const std::bad_alloc&) { return nullptr; }
+            /* reserve first: resize alone grows the capacity geometrically past `to` (1.7x the full store at some caps) */
+            try { data_.reserve(to); data_.resize(to); } catch (const std::bad_alloc&) { return nullptr; }
         }
         return data_.data() + (size_t)(s * row_bytes());
     }
+    /* Host bytes the store holds (its capacity): at most cap * row_bytes(). */
+    size_t capacity_bytes() const { return data_.capacity(); }
     const uint8_t* slot(int64_t s) const {
         return (size_t)((s + 1) * row_bytes()) <= data_.size() ? data_.data() + (size_t)(s * row_bytes()) : nullptr;
     }
 
     /* <dir>/rows.r<rank>.<what>.bin (the file comment). */
     bool write(const char* dir, const char* what, int rank, uint32_t domain) const {
-        if (!dir || !*dir || !ready() || seen_ <= 0 || data_.size() < (size_t)(stored() * row_bytes())) return false;
+        if (!dir || !*dir || !ready() || seen_ <= 0) return false;
+        if (data_.size() < (size_t)(stored() * row_bytes())) {
+            std::fprintf(stderr, "radiance: calibration rows: the sample of %s was not stored whole; not written\n", what);
+            return false;
+        }
         char path[512], stage[520];
         std::snprintf(path, sizeof path, "%s/rows.r%d.%s.bin", dir, rank, what);
         std::snprintf(stage, sizeof stage, "%s.tmp", path);
