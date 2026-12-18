@@ -4507,6 +4507,14 @@ __global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_ker
                         acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
                 }
             }
+            /* Keep every wave-wide WMMA above the divergent causal-mask epilogue: at H == 8 each
+             * acc[rt][ct] has one consumer, and ROCm 7.2 LLVM otherwise sinks v_wmma inside
+             * `col < row_rem[t]`, clobbering masked lanes' -inf register and zeroing fragments. */
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct)
+                    asm volatile("" : "+v"(acc[rt][ct]));
 
 #pragma unroll
             for (int rt = 0; rt < kRT; ++rt) {
