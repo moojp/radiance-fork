@@ -1238,6 +1238,12 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        /* min >= max: every row's cut is max whatever the states say, so issue the verify
+         * straight behind the drafter instead of waiting on the host for it. */
+        if (const int k = draft_depth_block_cut_fixed(mn, mx)) {
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k;
+            return RAD_OK;
+        }
         bool any_coupled = false;
         for (int i = 0; i < n; ++i) {
             if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
