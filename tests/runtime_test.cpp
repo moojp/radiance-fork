@@ -34,10 +34,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <mutex>
+#include <string>
 #include <thread>
 
 using rad::Ctx;
@@ -3666,6 +3669,532 @@ TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
     REQUIRE(h != nullptr);
     CHECK_EQ(h[0], 7);
     if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
+}
+
+/* ================================================================== an asynchronous host op
+ *
+ * A host op the plugin marks RAD_STR("host_async","1") is started by the play at the pass's last
+ * kTapeFlush -- put there by a device op marked RAD_STR("tape_flush","1") -- and waited for at the
+ * step that recorded it (runtime/ctx.h, Ctx::HostAsync). What has to hold: the host op still runs
+ * once a step, the op issued after it never sees anything but what it wrote, a failure comes back
+ * as the step's status, and nothing an abort started outlives the pass. */
+static std::atomic<int> g_async_runs{ 0 };
+static int g_async_wrote = 0, g_consumer_saw = 0;
+static int k_async_write(const RadArgs*, RadStream) { ++g_async_runs; g_async_wrote = 7; return RAD_OK; }
+static int k_async_fail(const RadArgs*, RadStream) { ++g_async_runs; return RAD_E_UNSUPPORTED; }
+static int k_consume(const RadArgs*, RadStream) { g_consumer_saw = g_async_wrote; return RAD_OK; }
+static int k_flush_mark(const RadArgs*, RadStream) { return RAD_OK; }
+
+namespace {
+/* A pass that issues a device op asking for the submission boundary, then a host op, then a host op
+ * that reads what the first one wrote. The first step records it, the second plays it. */
+struct AsyncPass {
+    Fixture f;
+    rad_buf x, y;
+    rad_op pre, host, cons;
+};
+
+void build_async_pass(AsyncPass& a, RadLaunchFn fn) {
+    a.x = a.f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    a.y = a.f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    a.pre = a.f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    a.f.P.ops[a.pre].base.set_s("tape_flush", "1");       /* a device op: the boundary */
+    a.host = a.f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(a.f, a.host, fn, "async_host");
+    a.f.P.ops[a.host].base.set_s("host_async", "1");
+    a.cons = a.f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(a.f, a.cons, k_consume, "consumer");
+}
+
+/* expect_ok = false: a failing host op returns its status from issue() on a recorded pass, and every
+ * later issue() returns the step's status (negative_launch_aborts_the_step_by_name), so the body
+ * does not check them; the step's status is the test's evidence. */
+int run_async_pass(AsyncPass& a, int step_no, bool expect_ok = true) {
+    return a.f.step(1, step_no, [&](Ctx& c) {
+        const RadOperand o[2] = { RAD_B(a.x), RAD_B(a.y) };
+        for (const rad_op op : { a.pre, a.host, a.cons }) {
+            const int rc = c.issue(op, o, 2, RAD_N_BATCH);
+            if (expect_ok) CHECK_OK(rc);
+        }
+    });
+}
+}  /* namespace */
+
+TEST(an_async_host_op_of_a_played_pass_runs_once_and_the_play_waits_before_its_consumer) {
+    AsyncPass a;
+    build_async_pass(a, k_async_write);
+    CHECK_OK(a.f.start(nullptr, false, /*record=*/true));
+    CHECK_OK(a.f.ctx.set_op_domain(a.host, RAD_DOMAIN_HOST));
+    CHECK_OK(a.f.ctx.set_op_domain(a.cons, RAD_DOMAIN_HOST));
+    g_async_runs = 0;
+    g_async_wrote = 0;
+    g_consumer_saw = 0;
+    CHECK_OK(run_async_pass(a, 0));
+    CHECK_EQ(g_async_runs.load(), 1);
+    CHECK_EQ(g_consumer_saw, 7);
+    if (!a.f.ctx.records_passes()) return;      /* no tape: the pass ran through issue() */
+    /* Played: the host op runs on the thread started at the kTapeFlush, and the next op's launch
+     * happens only after the play has waited for it. */
+    g_async_wrote = 0;
+    g_consumer_saw = 0;
+    for (int i = 1; i <= 3; ++i) {
+        CHECK_OK(run_async_pass(a, i));
+        CHECK_EQ(g_async_wrote, 7);
+        CHECK_EQ(g_consumer_saw, 7);
+    }
+    CHECK_EQ(g_async_runs.load(), 4);
+}
+
+TEST(an_async_host_op_that_fails_reports_it_and_leaves_nothing_running) {
+    AsyncPass a;
+    build_async_pass(a, k_async_fail);
+    CHECK_OK(a.f.start(nullptr, false, /*record=*/true));
+    CHECK_OK(a.f.ctx.set_op_domain(a.host, RAD_DOMAIN_HOST));
+    CHECK_OK(a.f.ctx.set_op_domain(a.cons, RAD_DOMAIN_HOST));
+    g_async_runs = 0;
+    g_consumer_saw = -1;
+    CHECK_EQ(run_async_pass(a, 0, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(g_consumer_saw, -1);                /* the op after the failed one never launched */
+    if (!a.f.ctx.records_passes()) return;
+    /* The played pass fails at the step that recorded the host op, not after whatever ran on. */
+    CHECK_EQ(run_async_pass(a, 1, false), RAD_E_UNSUPPORTED);
+    /* Its thread was joined by the drain on the way out: the next step is unaffected. */
+    CHECK_EQ(run_async_pass(a, 2, false), RAD_E_UNSUPPORTED);
+}
+
+/* The op asking for the boundary can be issued twice in one pass (DeepSeek 4.1's last Engram
+ * ngram_ids, once for a mixed batch's decode rows and once for its prefill rows, or in two pieces
+ * around a checkpoint cut). What the asynchronous op reads is only complete behind the last one:
+ * here a host op between the two cuts writes a flag a little late, and the asynchronous op must
+ * see it on every played step. Started at the first cut it reads the flag before it is set. */
+static std::atomic<int> g_late_flag{ 0 }, g_async_saw_late{ -1 };
+static int k_late_set(const RadArgs*, RadStream) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    g_late_flag = 1;
+    return RAD_OK;
+}
+static int k_async_read_late(const RadArgs*, RadStream) {
+    g_async_saw_late = g_late_flag.load();
+    return RAD_OK;
+}
+
+TEST(an_async_host_op_starts_at_the_last_flush_of_its_pass) {
+    Fixture f;
+    const rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    const rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    const rad_op pre1 = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    f.P.ops[pre1].base.set_s("tape_flush", "1");
+    const rad_op mid = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(f, mid, k_late_set, "late_set");
+    const rad_op pre2 = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    f.P.ops[pre2].base.set_s("tape_flush", "1");
+    const rad_op host = f.add_op("rope", "M", { 8192 }, { k_pre }, { "prefill" }, nullptr, {});
+    attach_host_row(f, host, k_async_read_late, "async_read_late");
+    f.P.ops[host].base.set_s("host_async", "1");
+    CHECK_OK(f.start(nullptr, false, /*record=*/true));
+    CHECK_OK(f.ctx.set_op_domain(mid, RAD_DOMAIN_HOST));
+    CHECK_OK(f.ctx.set_op_domain(host, RAD_DOMAIN_HOST));
+    for (int i = 0; i <= 3; ++i) {
+        g_late_flag = 0;
+        g_async_saw_late = -1;
+        CHECK_OK(f.step(1, i, [&](Ctx& c) {
+            const RadOperand o[2] = { RAD_B(x), RAD_B(y) };
+            CHECK_OK(c.issue(pre1, o, 2, RAD_N_BATCH));
+            CHECK_OK(c.issue(mid, o, 2, RAD_N_BATCH));
+            CHECK_OK(c.issue(pre2, o, 2, RAD_N_BATCH));
+            CHECK_OK(c.issue(host, o, 2, RAD_N_BATCH));
+        }));
+        CHECK_EQ(g_async_saw_late.load(), 1);
+    }
+}
+
+
+/* ------------------------------------------------------------------ Engram gather-ahead tests */
+
+struct GaCtl {
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::thread::id         main_tid{};
+    bool                    block_ahead = false;
+    bool                    open = false;
+    std::atomic<int>        live_calls{0}, worker_calls{0}, worker_done{0}, blocked{0};
+};
+static GaCtl g_ga;
+static void ga_reset() {
+    std::lock_guard<std::mutex> lk(g_ga.mu);
+    g_ga.main_tid = std::this_thread::get_id();
+    g_ga.block_ahead = false;
+    g_ga.open = false;
+    g_ga.live_calls = 0;
+    g_ga.worker_calls = 0;
+    g_ga.worker_done = 0;
+    g_ga.blocked = 0;
+}
+
+struct ScopedEnv {
+    std::string name, old;
+    bool had = false;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        const char* p = std::getenv(n);
+        had = p != nullptr;
+        if (had) old = p;
+        if (v) setenv(n, v, 1); else unsetenv(n);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
+    }
+};
+
+static int64_t ga_id_at(const RadTensor& t, int64_t m) {
+    int64_t off = 0;
+    if (t.rank >= 2 && t.shape[1] > 0) {
+        const int64_t H = t.shape[1];
+        off = (m / H) * t.stride[0] + (m % H) * t.stride[1];
+    } else {
+        off = m * (t.stride[0] > 0 ? t.stride[0] : 1);
+    }
+    if (t.dtype == RAD_I64) {
+        int64_t v = 0;
+        std::memcpy(&v, (const char*)t.data + (size_t)off * 8, 8);
+        return v;
+    }
+    int32_t v = 0;
+    std::memcpy(&v, (const char*)t.data + (size_t)off * 4, 4);
+    return v;
+}
+
+static int k_ga_gather(const RadArgs* a, RadStream) {
+    const bool on_worker = std::this_thread::get_id() != g_ga.main_tid;
+    if (on_worker) {
+        std::unique_lock<std::mutex> lk(g_ga.mu);
+        if (g_ga.block_ahead) {
+            g_ga.blocked.fetch_add(1);
+            g_ga.cv.notify_all();
+            (void)g_ga.cv.wait_for(lk, std::chrono::seconds(2), [&] { return g_ga.open; });
+        }
+    }
+    if (on_worker) g_ga.worker_calls.fetch_add(1);
+    else g_ga.live_calls.fetch_add(1);
+    long long E = 0;
+    rad_args_geti(a, "n_embd", &E);
+    const RadTensor& tok = a->t[0];
+    const RadTensor& tab = a->t[1];
+    const RadTensor& out = a->t[2];
+    if (E <= 0) return RAD_E_INVAL;
+    const int64_t M = rad_tensor_numel(&out) / E;
+    const size_t rb = (size_t)E * 2;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = ga_id_at(tok, m);
+        if (id < 0) return RAD_E_INVAL;
+        std::memcpy((char*)out.data + (size_t)m * rb, (const char*)tab.data + (size_t)id * rb, rb);
+    }
+    if (on_worker) { g_ga.worker_done.fetch_add(1); g_ga.cv.notify_all(); }
+    return RAD_OK;
+}
+
+static int32_t ga_ahead_src[256];
+static const int32_t* g_ga_ahead_ptr = nullptr;
+static int k_ga_ids(const RadArgs* a, RadStream) {
+    const RadTensor& dst = a->t[0];
+    const int64_t n = rad_tensor_numel(&dst);
+    std::memcpy(dst.data, ga_ahead_src, (size_t)n * sizeof(int32_t));
+    return RAD_OK;
+}
+
+static const RadParamSpec g_ga_params[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "n_embd", RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab", RAD_P_INT, RAD_REQUIRED }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec g_ga_opds[] = {
+    { "tokens", RAD_OPD_IN, 0 }, { "table", RAD_OPD_WEIGHT, 0 }, { "x", RAD_OPD_OUT, 0 },
+};
+static const RadOpSchema g_ga_schema = {
+    "embed_lookup_planes", g_ga_params, 4, g_ga_opds, 3, "test gather"
+};
+static const RadParamSpec g_ga_ids_params[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec g_ga_ids_opds[] = {
+    { "ahead", RAD_OPD_OUT, 0 },
+};
+static const RadOpSchema g_ga_ids_schema = {
+    "ngram_ids", g_ga_ids_params, 1, g_ga_ids_opds, 1, "test ahead ids writer"
+};
+
+struct GaEnv {
+    Fixture f;
+    int T, H, E, rows, kAhead;
+    uint16_t table[64]{};
+    int32_t ids[64]{};
+    rad_buf ib, ab, ob, db;
+    rad_weight w;
+    rad_op gather, writer;
+
+    GaEnv(int t, int h, int e, int nrows, int kahead)
+        : T(t), H(h), E(e), rows(nrows), kAhead(kahead) {
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < E; ++c)
+                table[r * E + c] = (uint16_t)(0x1000 + r * 0x40 + c);
+        ib = f.add_buffer("tokens", RAD_I32, T, H, 0);
+        ab = f.add_buffer("ahead", RAD_I32, kAhead * T, H, 256);
+        ob = f.add_buffer("out", RAD_BF16, T, H * E, 512);
+        db = f.add_buffer("devpad", RAD_BF16, 8, 1, 768);
+        for (rad_buf b : {ib, ab, ob}) f.P.buffers[b].decl.domain = RAD_DOMAIN_HOST;
+        w = f.add_weight("per_layer_token_embd.weight", RAD_BF16, rows, E, table);
+        rad::WeightInfo& wi = f.P.weights[w];
+        wi.tier = rad::Tier::Mapped;
+        wi.site = rad::Site::Host;
+        wi.logical_bytes = wi.stored_bytes = rows * E * 2;
+        wi.stored_dtype = RAD_BF16;
+        wi.stored_rank = 2;
+        wi.stored_shape[0] = rows;
+        wi.stored_shape[1] = E;
+        gather = f.add_op("embed_lookup_planes", "M", { 8192 }, { nullptr }, { nullptr },
+                          &g_ga_schema, { w });
+        f.P.ops[gather].base.set_i("n_embd", E);
+        f.P.ops[gather].base.set_i("n_vocab", rows);
+        attach_host_row(f, gather, k_ga_gather, "ga_gather");
+        writer = f.add_op("ngram_ids", "M", { 8192 }, { nullptr }, { nullptr },
+                          &g_ga_ids_schema, {});
+        attach_host_row(f, writer, k_ga_ids, "ga_ids");
+        for (rad::Band& band : f.P.ops[gather].bands) {
+            auto& g = band.dom[RAD_DOMAIN_HOST].geom;
+            g.set_i("M", band.hi);
+            g.set_i("n_embd", E);
+            g.set_i("n_vocab", rows);
+            g.set_i("ahead_buf", ab);
+            g.set_s("dtype", "bf16");
+        }
+        for (rad::Band& band : f.P.ops[writer].bands) {
+            auto& g = band.dom[RAD_DOMAIN_HOST].geom;
+            g.set_i("M", band.hi);
+            g.set_i("ahead_buf", ab);
+        }
+        f.row_prefetch = false;
+    }
+    int start() {
+        const int s = f.start();
+        if (s < 0) return s;
+        if (f.ctx.set_op_domain(gather, RAD_DOMAIN_HOST) != RAD_OK) return RAD_E_STATE;
+        if (f.ctx.set_op_domain(writer, RAD_DOMAIN_HOST) != RAD_OK) return RAD_E_STATE;
+        return RAD_OK;
+    }
+    void set_ids(const int32_t* src, int n) { std::memcpy(ids, src, (size_t)n * 4); }
+    int run(int t, int step, bool write_ahead, int ahead_rows, int n_ahead) {
+        f.batch.n_ahead = n_ahead;
+        if (write_ahead && ahead_rows > 0)
+            std::memcpy(ga_ahead_src, g_ga_ahead_ptr, (size_t)ahead_rows * H * 4);
+        return f.step(t, step, [&](Ctx& c) {
+            if (write_ahead && ahead_rows > 0) {
+                const RadOperand d[1] = { RAD_B_N(ab, 0, ahead_rows) };
+                CHECK_OK(c.issue(writer, d, 1, RAD_N_BATCH));
+            }
+            const RadOperand o[3] = { RAD_B_N(ib, 0, t), RAD_W(w), RAD_B_N(ob, 0, t) };
+            CHECK_OK(c.issue(gather, o, 3, (int64_t)t * H));
+        });
+    }
+    bool check_out(const int32_t* src_ids, int ntok) {
+        const char* got = (const char*)f.ctx.buf_ptr(ob);
+        const size_t rb = (size_t)E * 2;
+        for (int m = 0; m < ntok * H; ++m) {
+            const int32_t id = src_ids[m];
+            const char* want = (const char*)table + (size_t)id * rb;
+            if (std::memcmp(got + (size_t)m * rb, want, rb) != 0) return false;
+        }
+        return true;
+    }
+};
+TEST(engram_gather_ahead_reuses_an_exact_match_and_falls_back_when_ids_or_ahead_are_missing) {
+    if (!rad::device_is_host()) SKIP("host gather runs on the host backend's host domain");
+    ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+    const int T = 4, H = 2, E = 4, rows = 8;
+    const int32_t ids0[8] = { 1, 0, 2, 1, 3, 2, 4, 3 };
+    const int32_t ids1[8] = { 5, 4, 6, 5, 7, 6, 0, 7 };
+    const int32_t ids_bad[8] = { 5, 4, 6, 5, 7, 6, 1, 2 };
+    ga_reset();
+    {
+        std::lock_guard<std::mutex> lk(g_ga.mu);
+        g_ga.block_ahead = true;
+        g_ga.open = false;
+    }
+    GaEnv e(T, H, E, rows, 2);
+    g_ga_ahead_ptr = ids1;
+    REQUIRE_EQ(e.start(), RAD_OK);
+    e.set_ids(ids0, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+
+    /* Chunk 1: live gather, then schedule the next chunk's rows on the helper. The helper blocks
+     * in its kernel on the gate, so the step returning proves the schedule did not join it. */
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_OK(e.run(T, 0, /*write_ahead*/ true, T, 2));
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 500.0);
+    for (int i = 0; i < 500 && g_ga.blocked.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK_EQ(g_ga.blocked.load(), 1);
+    CHECK_EQ(g_ga.live_calls.load(), 1);
+    CHECK_EQ(g_ga.worker_done.load(), 0);
+    CHECK_EQ(e.f.ctx.gather_ahead_jobs(), (int64_t)1);
+    CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)0);
+    CHECK(e.check_out(ids0, T));
+
+    /* Chunk 2: exact ids match; the rows copied from the slot equal the gather's bytes and no
+     * kernel launches on this thread. */
+    {
+        std::lock_guard<std::mutex> lk(g_ga.mu);
+        g_ga.open = true;
+    }
+    g_ga.cv.notify_all();
+    std::memset(e.f.ctx.buf_ptr(e.ob), 0xAA, (size_t)T * H * E * 2);
+    e.set_ids(ids1, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids1, sizeof ids1);
+    CHECK_OK(e.run(T, 1, /*write_ahead*/ false, 0, 0));
+    CHECK_EQ(g_ga.live_calls.load(), 1);
+    CHECK_EQ(g_ga.worker_calls.load(), 1);
+    CHECK_EQ(g_ga.worker_done.load(), 1);
+    CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)1);
+    CHECK_EQ(e.f.ctx.gather_ahead_bytes(), (int64_t)T * H * E * 2);
+    CHECK(e.check_out(ids1, T));
+
+    /* Chunk 3: missing ahead rows (no slot was gathered for these ids) -> normal gather. Then the
+     * step schedules chunk 4's rows from the ahead ids. */
+    {
+        std::lock_guard<std::mutex> lk(g_ga.mu);
+        g_ga.block_ahead = false;
+    }
+    std::memset(e.f.ctx.buf_ptr(e.ob), 0, (size_t)T * H * E * 2);
+    e.set_ids(ids_bad, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids_bad, sizeof ids_bad);
+    CHECK_OK(e.run(T, 2, /*write_ahead*/ true, T, 2));
+    CHECK_EQ(g_ga.live_calls.load(), 2);
+    CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)1);
+    CHECK_EQ(e.f.ctx.gather_ahead_jobs(), (int64_t)2);
+    CHECK(e.check_out(ids_bad, T));
+
+    /* Chunk 4: the slot holds chunk 4's ahead rows (ids1), but the live ids differ at the last
+     * token -> mismatch, normal gather bytes, miss counted. */
+    const int32_t ids4[8] = { 5, 4, 6, 5, 7, 6, 2, 3 };
+    e.set_ids(ids4, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids4, sizeof ids4);
+    std::memset(e.f.ctx.buf_ptr(e.ob), 0x55, (size_t)T * H * E * 2);
+    CHECK_OK(e.run(T, 3, /*write_ahead*/ false, 0, 0));
+    CHECK_EQ(g_ga.live_calls.load(), 3);
+    CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)1);
+    CHECK_EQ(e.f.ctx.gather_ahead_misses(), (int64_t)1);
+    CHECK(e.check_out(ids4, T));
+    e.f.ctx.shutdown();
+}
+
+TEST(engram_gather_ahead_handles_a_short_last_chunk) {
+    if (!rad::device_is_host()) SKIP("host gather runs on the host backend's host domain");
+    ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+    const int T = 4, H = 2, E = 4, rows = 8, N = 2;
+    const int32_t ids0[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const int32_t ids_last[4] = { 7, 6, 5, 4 };
+    ga_reset();
+    GaEnv e(T, H, E, rows, 2);
+    g_ga_ahead_ptr = ids_last;
+    REQUIRE_EQ(e.start(), RAD_OK);
+    e.set_ids(ids0, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+    CHECK_OK(e.run(T, 0, /*write_ahead*/ true, N, 2));
+    e.set_ids(ids_last, 4);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids_last, sizeof ids_last);
+    std::memset(e.f.ctx.buf_ptr(e.ob), 0x33, (size_t)T * H * E * 2);
+    CHECK_OK(e.run(N, 1, /*write_ahead*/ false, 0, 0));
+    CHECK_EQ(g_ga.live_calls.load(), 1);
+    CHECK_EQ(g_ga.worker_calls.load(), 1);
+    CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)1);
+    CHECK_EQ(e.f.ctx.gather_ahead_bytes(), (int64_t)N * H * E * 2);
+    CHECK(e.check_out(ids_last, N));
+    e.f.ctx.shutdown();
+}
+
+TEST(engram_gather_ahead_does_not_schedule_in_decode_mixed_or_off_by_default) {
+    if (!rad::device_is_host()) SKIP("host gather runs on the host backend's host domain");
+    const int T = 4, H = 2, E = 4, rows = 8;
+    const int32_t ids0[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const int32_t ids1[2] = { 7, 0 };
+    ga_reset();
+    {
+        ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", nullptr);
+        GaEnv e(T, H, E, rows, 2);
+        g_ga_ahead_ptr = ids0;
+        REQUIRE_EQ(e.start(), RAD_OK);
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+        CHECK_OK(e.run(T, 0, /*write_ahead*/ true, T, 2));
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+        CHECK_OK(e.run(T, 1, /*write_ahead*/ true, T, 2));
+        CHECK_EQ(g_ga.live_calls.load(), 2);
+        CHECK_EQ(g_ga.worker_calls.load(), 0);
+        CHECK_EQ(e.f.ctx.gather_ahead_jobs(), (int64_t)0);
+        CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)0);
+        e.f.ctx.shutdown();
+    }
+    {
+        ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+        GaEnv e(T, H, E, rows, 2);
+        REQUIRE_EQ(e.start(), RAD_OK);
+        /* Decode: T = 1, ids one token's two heads. */
+        ga_reset();
+        e.set_ids(ids1, 2);
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids1, 8);
+        CHECK_OK(e.run(1, 0, /*write_ahead*/ false, 0, 2));
+        /* Mixed phase: prefill batch with a decode token count. */
+        e.f.batch.n_tok_decode = 1;
+        e.set_ids(ids0, 8);
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+        CHECK_OK(e.run(T, 1, /*write_ahead*/ false, 0, 2));
+        e.f.batch.n_tok_decode = 0;
+        CHECK_EQ(g_ga.live_calls.load(), 2);
+        CHECK_EQ(g_ga.worker_calls.load(), 0);
+        CHECK_EQ(e.f.ctx.gather_ahead_jobs(), (int64_t)0);
+        CHECK(e.check_out(ids0, T));
+        e.f.ctx.shutdown();
+    }
+}
+
+TEST(engram_gather_ahead_shutdown_joins_an_in_flight_helper_job) {
+    if (!rad::device_is_host()) SKIP("host gather runs on the host backend's host domain");
+    ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+    const int T = 4, H = 2, E = 4, rows = 8;
+    const int32_t ids0[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const int32_t ids1[8] = { 7, 6, 5, 4, 3, 2, 1, 0 };
+    ga_reset();
+    {
+        std::lock_guard<std::mutex> lk(g_ga.mu);
+        g_ga.block_ahead = true;
+        g_ga.open = false;
+    }
+    GaEnv e(T, H, E, rows, 2);
+    g_ga_ahead_ptr = ids1;
+    REQUIRE_EQ(e.start(), RAD_OK);
+    e.set_ids(ids0, 8);
+    std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+    CHECK_OK(e.run(T, 0, /*write_ahead*/ true, T, 2));
+    for (int i = 0; i < 500 && g_ga.blocked.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK_EQ(g_ga.blocked.load(), 1);
+    CHECK_EQ(g_ga.worker_done.load(), 0);
+    std::atomic<bool> go{false};
+    std::thread opener([&] {
+        while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        {
+            std::lock_guard<std::mutex> lk(g_ga.mu);
+            g_ga.open = true;
+        }
+        g_ga.cv.notify_all();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    go = true;
+    e.f.ctx.shutdown();
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    opener.join();
+    CHECK(ms >= 20.0);
+    CHECK_EQ(g_ga.worker_done.load(), 1);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

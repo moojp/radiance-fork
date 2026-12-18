@@ -40,6 +40,12 @@ int Ctx::init(const CtxDesc& d) {
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
     rowpf_.reserve(4096);
+    /* Engram gather-ahead (issue.cpp): off unless set in the environment; the arch declares the
+     * ahead ids and the gather's ahead_buf param only when its own flag is on. */
+    gather_ahead_on_ = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */
@@ -74,11 +80,17 @@ int Ctx::quiesce() {
 void Ctx::shutdown() {
     if (quiesce() < 0)
         fatal("refusing to free a runtime context whose compute streams did not drain");
+    gather_ahead_shutdown();   /* join the gather-ahead helper before weights or arenas are freed */
     oracle_close();
     xp_close();
     ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
+    if (ahead_worker_) {
+        std::lock_guard<std::mutex> lk(ahead_mu_);
+        ahead_pages_ += ahead_worker_->finish();
+        ahead_worker_.reset();
+    }
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
      * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands.
      * Drain any in-flight KV stage DMA list before the final stream sync and before the host
@@ -113,6 +125,7 @@ void Ctx::shutdown() {
     for (int i = 0; i < 2; ++i) {
         if (lane_ev_[i]) { rad_event_destroy(lane_ev_[i]); lane_ev_[i] = nullptr; }
         if (host_touch_ev_[i]) { rad_event_destroy(host_touch_ev_[i]); host_touch_ev_[i] = nullptr; }
+        if (async_ev_[i]) { rad_event_destroy(async_ev_[i]); async_ev_[i] = nullptr; }
         host_touch_pending_[i] = false;
     }
     if (own_lane1_ && lane1_) rad_stream_destroy(lane1_);
@@ -1038,9 +1051,10 @@ int Ctx::lane_join(int from, int to) {
  * geometries fail closed via the pass-key contract, while Qwen keys its full-group maximum in the
  * architecture callback. `agen_b`, `vgen_b`, `sgen_b` and `filt_b` are set only on generator
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
- * `vl_mask`: an image span is never recorded.
+ * `ckpt_next` is mixed: an architecture may take a different graph (a prompt chunk that skips its upper
+ * layers) by how far the next snapshot is. `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 560,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1083,6 +1097,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     mix((uint64_t)b->n_checkpoints);   mix((uint64_t)b->n_seq_decode);
     mix((uint64_t)b->n_tok_decode);    mix((uint64_t)b->max_q_len_decode);
     mix((uint64_t)b->max_q_len_prefill); mix((uint64_t)b->n_draft_out); mix((uint64_t)b->n_ahead);
+    mix((uint64_t)b->ckpt_next);
     mix((uint64_t)b->rope_mixed);      ptr(b->rope_pos);  mix((uint64_t)b->score_only);
     ptr(b->token_ids);  ptr(b->positions);  ptr(b->cu_seqlens);    ptr(b->seq_ids);
     ptr(b->out_ids);    ptr(b->q_lens);     ptr(b->ctx_lens);      ptr(b->num_accepted);
@@ -1374,6 +1389,37 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
     int play_a = -1, play_b = -1;
+    /* The asynchronous host ops of this pass (TapeHost::async): started together at the pass's
+     * last kTapeFlush, waited for each at the step that recorded it, and drained on every way out
+     * of the play, so none outlives the pass. A pass with none - every pass recorded with the flag
+     * off - skips all of it. */
+    std::vector<int> async_slot(t.host.size(), -1);
+    bool async_armed = false;
+    bool async_launched = false;
+    /* Started at the pass's last kTapeFlush, not its first: the op that asks for the boundary can
+     * be issued more than once a pass (a mixed batch's decode and prefill rows, or a chunk cut by
+     * a checkpoint), and only the last cut has every piece of the ids behind it. */
+    const TapeStep* last_flush = nullptr;
+    for (const TapeStep& s : t.steps) {
+        if (s.kind == kTapeHost && t.host[(size_t)s.a].async) async_armed = true;
+        if (s.kind == kTapeFlush) last_flush = &s;
+    }
+    auto launch_async = [&]() -> int {
+        async_ev_on_[0] = true;
+        async_ev_on_[1] = lane1_ != nullptr;
+        for (const TapeStep& s : t.steps) {
+            if (s.kind != kTapeHost) continue;
+            const TapeHost& th = t.host[(size_t)s.a];
+            if (!th.async || async_slot[(size_t)s.a] >= 0) continue;
+            /* The lane the step was recorded on decides the launch stream, as it does for the
+             * synchronous path. */
+            const RadStream ls = s.lane && lane1_ ? lane1_ : stream_;
+            const int slot = async_start(th, ls, stream_, lane1_, lane1_ != nullptr);
+            if (slot < 0) return slot;
+            async_slot[(size_t)s.a] = slot;
+        }
+        return RAD_OK;
+    };
     auto flush_play = [&]() -> int {
         if (play_a >= play_b) return RAD_OK;
         const int r = tape_play(t.dev, play_a, play_b);
@@ -1396,6 +1442,17 @@ int Ctx::play_pass(PassTape& t) {
                 if (rc >= 0) { play_a = st.a; play_b = st.b; }
             }
             break;
+        case kTapeFlush: {
+            /* The plugin asked for a submission boundary here (RAD_STR("tape_flush","1")): post
+             * what is recorded so far, then start this pass's asynchronous host ops, whose ids are
+             * inside it. Their reads then run under everything the play submits below. */
+            rc = flush_play();
+            if (rc >= 0 && async_armed && !async_launched && &st == last_flush) {
+                async_launched = true;
+                rc = launch_async();
+            }
+            break;
+        }
         case kTapeTable: {
             WeightTable& wt = wtabs_[(size_t)st.a];
             if (wt.full || !wt.pend.empty()) {
@@ -1433,6 +1490,20 @@ int Ctx::play_pass(PassTape& t) {
              * (a host gather on the previous step's row ids). */
             host_touch_pending_[0] = host_touch_pending_[0] || th.touch[0];
             host_touch_pending_[1] = host_touch_pending_[1] || th.touch[1];
+            if (th.async && async_slot[(size_t)st.a] >= 0) {
+                /* Its join, read-ahead and launch already ran on the thread started at the
+                 * kTapeFlush above; all that is left is to wait for it before the play submits the
+                 * op that reads what it wrote. */
+                rc = async_join(async_slot[(size_t)st.a]);
+                if (rc >= 0 && th.drain) {
+                    host_touch_pending_[0] = false;
+                    host_touch_pending_[1] = false;
+                }
+                lane_ = l0;
+                if (rc < 0) step_fail_ = fmt("an asynchronous host op of a recorded pass (op %u) "
+                                            "failed: %s", (unsigned)th.h, rad_strerror(rc));
+                break;
+            }
             rc = host_join_wait(th.drain);
             if (rc >= 0) {
                 th.args.t = th.t;
@@ -1498,17 +1569,20 @@ int Ctx::play_pass(PassTape& t) {
         }
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
+            async_drain();
             return rc;
         }
     }
     if (const int rc = flush_play(); rc < 0) {
         if (step_status_ >= 0) step_status_ = rc;
+        async_drain();
         return rc;
     }
     for (const auto& rp : t.route) {
         const int rc = route_report_impl(rp.first, &rp.second, false);
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
+            async_drain();
             return rc;
         }
     }
@@ -1530,6 +1604,7 @@ int Ctx::play_pass(PassTape& t) {
     if (t.lane1_used) lane1_used_ = true;
     ++t.plays;
     t.used = ++tape_clock_;
+    async_drain();   /* nothing an asynchronous host op started outlives its pass */
     return RAD_OK;
 }
 
@@ -1538,12 +1613,15 @@ int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
-    if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    if (!tape_on_ || staging_) {
+        bump(pc_unkeyed_); arch_step_(this, b); live_pass_done(); return RAD_OK;
+    }
     const uint64_t key = pass_key(b);
-    if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); live_pass_done(); return RAD_OK; }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {
         bump(pc_refused_);
         arch_step_(this, b);
+        live_pass_done();
         return RAD_OK;
     }
     PassTape* t = nullptr;
@@ -1588,6 +1666,7 @@ int Ctx::run_pass(const RadBatch* b) {
     if (b->phase != RAD_PHASE_DECODE && !tape_seen(key)) {
         bump(pc_first_);
         arch_step_(this, b);
+        live_pass_done();
         return RAD_OK;
     }
 

@@ -21,6 +21,7 @@
 #include "ctx.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "rad_plugin.h"
 #include "util/simd.h"
 #include "wtab.h"
 
@@ -1109,19 +1110,42 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * kernel's faults wait on reads already in flight rather than issuing them one at a time
      * (runtime/rowprefetch.h). After the join, since the ids may be a device op's output. Timed
      * with the op when profiling: it is the op's own read. */
+    /* The op that hashes the next chunk's ids (ngram_ids, `ahead_buf` naming its output buffer) binds
+     * only the rows it hashed, so the count the gather's walker covers comes from here, not from the
+     * buffer's declared size. On any other op the count carries over. */
+    {
+        long long ab = -1;
+        if (rad_args_geti(&ip.args, "ahead_buf", &ab) && ab >= 0)
+            for (int i = 0; i < n_opd; ++i)
+                if (opd[i].kind == RAD_OPK_BUF && (long long)opd[i].handle == ab) {
+                    ahead_ids_ = rad_tensor_numel(&t[i]);
+                    break;
+                }
+    }
     RowPrefetch rowpf{};
-    if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
-        !(ip.row && ip.row->fetches_rows)) {
+    const bool ga_eligible = gather_ahead_on_ && dom == RAD_DOMAIN_HOST && p.row_gather &&
+                             !(ip.row && ip.row->fetches_rows);
+    if (ga_eligible) {
+        if (row_prefetch_on_) {
+            row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
+            /* Gather-ahead reads the ahead ids itself; do not also start the AHEAD page walk on
+             * this op (it would walk pages for rows the helper is about to read into its slot). */
+            rowpf.ahead_buf = -1;
+        }
+    } else if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
+               !(ip.row && ip.row->fetches_rows)) {
         row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
-        if (rowpf.n) {
-            if (profiling_) {
-                const auto r0 = std::chrono::steady_clock::now();
-                row_prefetch_run(rowpf, t, n);
-                prof_ms_[(size_t)h] += std::chrono::duration<double, std::milli>(
-                                           std::chrono::steady_clock::now() - r0).count();
-            } else {
-                row_prefetch_run(rowpf, t, n);
-            }
+    }
+    const int ga_slot = ga_eligible ? gather_ahead_find(h) : -1;
+    const bool ga_matched = ga_slot >= 0 && gather_ahead_try(ga_slot, t, ip.args.n_t, n);
+    if (rowpf.n && !ga_matched) {
+        if (profiling_) {
+            const auto r0 = std::chrono::steady_clock::now();
+            row_prefetch_run(rowpf, t, n);
+            prof_ms_[(size_t)h] += std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - r0).count();
+        } else {
+            row_prefetch_run(rowpf, t, n);
         }
     }
 
@@ -1181,6 +1205,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         th.args = ip.args;
         th.n = n;
         th.drain = host_join_drains(opd, n_opd);
+        /* RAD_STR("host_async","1"): a play runs this host op on a thread from the pass's last
+         * kTapeFlush and waits for it here (ctx.h, HostAsync); unchanged on a recorded pass. */
+        th.async = rad_param_gets(ip.args.p, ip.args.n_p, "host_async", nullptr) != nullptr;
         th.touch[0] = touch0[0];
         th.touch[1] = touch0[1];
         th.rp = rowpf;
@@ -1217,7 +1244,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool peer = p.collective && dom == RAD_DOMAIN_DEVICE;
     if (peer) rad_dev_peer_launch(1);
     int s;
-    if (profiling_ && dom == RAD_DOMAIN_HOST) {
+    if (ga_matched) {
+        /* The rows were copied from the ahead slot in gather_ahead_try, which already counted the
+         * wait and copy as this host op's time; no kernel launch. */
+        s = RAD_OK;
+    } else if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
         /* A host-site op is timed on the host wall clock; a device event pair around it would
          * measure nothing. It includes page faults and link reads, which can make a host op (e.g.
@@ -1323,6 +1354,23 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         host_touch_pending_[l] = true;
     }
     if (horacle) oracle_after(h, *horacle, ip, ip.args.n_t);
+
+    /* After this chunk's rows are ready, start the next chunk's gather on the helper thread. */
+    if (ga_eligible && !rec_ && s >= 0)
+        gather_ahead_schedule(h, ip.args, ip.launch, cur_stream(), opd, n_opd, t, n);
+
+    /* A device op whose plugin asks for a submission boundary (RAD_STR("tape_flush","1")): put the
+     * packets recorded so far on the card here, so a play can start this pass's asynchronous host
+     * ops against them instead of at the gather's own position. The ids such a gather needs are in
+     * this stretch, and its read then runs under the dispatches the play submits after it. */
+    if (rec_ && dom != RAD_DOMAIN_HOST &&
+        rad_param_gets(ip.args.p, ip.args.n_p, "tape_flush", nullptr)) {
+        tape_cut();
+        TapeStep st;
+        st.kind = kTapeFlush;
+        st.lane = (uint8_t)lane_;
+        rec_->steps.push_back(st);
+    }
     return RAD_OK;
 }
 
@@ -1404,6 +1452,7 @@ int Ctx::host_join(const RadOperand* opd, int n_opd) {
 void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, const RadTensor* t,
                             RowPrefetch* out) const {
     out->n = 0;
+    out->ahead_buf = -1;
     if (n_opd < 2 || (opd[0].kind != RAD_OPK_BUF && opd[0].kind != RAD_OPK_RAW) || !t[0].data)
         return;
     long long vocab = 0, voff = 0;
@@ -1424,9 +1473,20 @@ void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, 
     }
     out->rows = vocab;
     out->voff = voff;
+    /* The step's own ids are read ahead as above; the ids it also hashes for the prompt after it
+     * (`ahead_ids`, an operand the kernel writes and this issue does not read) are walked off the
+     * step path, because their pages are the next chunk's gather. It is a hint: nothing this issue
+     * produces depends on the walk. */
+    long long ab = -1;
+    if (out->n > 0 && ahead_ids_ > 0 && rad_args_geti(&a, "ahead_buf", &ab) && ab >= 0 &&
+        (size_t)ab < buf_host_.size() && buf_host_[(size_t)ab] && buf_tmpl_[(size_t)ab].data) {
+        out->ahead_buf = (int32_t)ab;
+        out->ahead_rows = ahead_ids_ < buf_numel_[(size_t)ab] ? ahead_ids_ : buf_numel_[(size_t)ab];
+    }
 }
 
 void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
+    ahead_run(rp, t);
     const int64_t have = rad_tensor_numel(&t[0]);
     const int64_t m = have > 0 && have < n ? have : n;
     if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
@@ -1444,6 +1504,24 @@ void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n)
     if (pages < 0) return;
     ++rowpf_calls_;
     rowpf_pages_ += pages;
+}
+
+/* The ids of the next chunk, walked off the step path. The op that hashes them runs before this
+ * issue on the same lane and its buffer is host-domain, so the join above has already waited for
+ * it; the walk outlives the issue and is stopped by async_drain() at the end of the pass, before
+ * anything may write those ids again. */
+void Ctx::ahead_run(const RowPrefetch& rp, const RadTensor* t) {
+    if (rp.ahead_buf < 0 || rp.ahead_rows <= 0) return;
+    const RadTensor& id = buf_tmpl_[(size_t)rp.ahead_buf];
+    const int64_t m = rp.ahead_rows;
+    if (m <= 0 || !id.data) return;
+    RowPrefetch r = rp;
+    r.ahead_buf = -1;
+    std::lock_guard<std::mutex> lk(ahead_mu_);
+    if (!ahead_worker_) ahead_worker_ = std::make_unique<RowPrefetchWorker>();
+    if (ahead_worker_->busy()) return;   /* one walk is enough for both layers */
+    ahead_worker_->start(r, id, m, t);
+    ++ahead_calls_;
 }
 
 /* The kernel a read-ahead ran beside has returned (or never launched): stop the helper and wait
@@ -1483,6 +1561,388 @@ int Ctx::host_join_wait(bool drain) {
         host_touch_pending_[l] = false;
     }
     return RAD_OK;
+}
+
+/* ================================================================== an asynchronous host op
+ *
+ * A host op the plugin marks RAD_STR("host_async","1") is started by the play at the pass's last
+ * kTapeFlush instead of at its own step: the join that makes its ids visible, its row read-ahead
+ * and its launch run on a thread, and the play waits for it where the tape recorded it. The bytes,
+ * the kernel and the buffer are the same as the synchronous path; what changes is where the host
+ * stalls - under the dispatches the play posts between the flush and the gather, which is about
+ * half a millisecond, instead of on an empty lane at seq 55.
+ *
+ * The thread waits on events recorded on the main thread right after the flush, so it sees exactly
+ * the stretch that carries the ids and nothing the play submits later. */
+int Ctx::async_start(const TapeHost& th, RadStream ls, RadStream s0, RadStream s1, bool lane1) {
+    auto slot = std::make_unique<HostAsync>();
+    HostAsync* A = slot.get();
+    async_.push_back(std::move(slot));
+    const int idx = (int)async_.size() - 1;
+    for (int l = 0; l < 2; ++l) {
+        if (!async_ev_on_[l]) continue;
+        if (!async_ev_[l]) {
+            const int ec = rad_event_create(&async_ev_[l]);
+            if (ec < 0) return ec;
+        }
+        const int er = rad_event_record(async_ev_[l], l ? s1 : s0);
+        if (er < 0) return er;
+    }
+    const RadTensor*  tp = th.t;
+    const RowPrefetch rp = th.rp;
+    const int64_t     n  = th.n;
+    const RadLaunchFn lf = th.launch;
+    RadArgs           args = th.args;
+    RadEvent          e0 = async_ev_on_[0] ? async_ev_[0] : nullptr;
+    RadEvent          e1 = async_ev_on_[1] && lane1 ? async_ev_[1] : nullptr;
+    A->started = true;
+    A->th = std::thread([this, A, tp, rp, n, lf, args, e0, e1, ls]() mutable {
+        int rc = RAD_OK;
+        if (e0) rc = rad_event_sync(e0);
+        if (rc >= 0 && e1) rc = rad_event_sync(e1);
+        if (rc >= 0 && rp.n > 0 && tp[0].data) {
+            /* The same walk the synchronous path runs, on this thread's own scratch: the mapped
+             * tier's rows for the step, read ahead before the gather asks for them. */
+            const int64_t have = rad_tensor_numel(&tp[0]);
+            const int64_t m = have > 0 && have < n ? have : n;
+            RowPrefetchScratch sc;
+            sc.reserve(4096);
+            const int64_t pages = row_prefetch(rp, tp[0], m, tp, &sc);
+            if (pages > 0) A->pages += pages;
+        }
+        if (rc >= 0 && rp.ahead_buf >= 0) {
+            /* The next chunk's rows, on their own helper: this thread's gather is the one that
+             * issues them, and the helper is started and stopped under its own lock, so the
+             * pass-end drain can stop it after this thread has joined. */
+            ahead_run(rp, tp);
+        }
+        if (rc >= 0) {
+            args.t = tp;                     /* bound as a play binds it */
+            rc = lf(&args, ls);
+            rad_dev_host_wrote();
+        }
+        A->rc = rc;
+    });
+    return idx;
+}
+
+/* The play has reached the step that recorded the asynchronous host op: wait for it and fold in
+ * what it did. Called once; a second call is a no-op. */
+int Ctx::async_join(int slot) {
+    if (slot < 0 || (size_t)slot >= async_.size()) return RAD_OK;
+    HostAsync& a = *async_[slot];
+    if (!a.started) return RAD_OK;
+    a.started = false;
+    if (a.th.joinable()) a.th.join();
+    ++n_host_syncs_;
+    ++rowpf_calls_;
+    rowpf_pages_ += a.pages;
+    return a.rc;
+}
+
+/* Every way out of a play: nothing started here may outlive the pass. */
+void Ctx::async_drain() {
+    for (auto& a : async_)
+        if (a && a->started) {
+            a->started = false;
+            if (a->th.joinable()) a->th.join();
+        }
+    async_.clear();
+    async_ev_on_[0] = async_ev_on_[1] = false;
+    /* The next chunk's ids were walked on their own helper; stop it here, before the next pass's
+     * ngram_ids may write that buffer again. A hint only, so its page count is all it leaves. */
+    {
+        std::lock_guard<std::mutex> lk(ahead_mu_);
+        if (ahead_worker_ && ahead_worker_->busy()) ahead_pages_ += ahead_worker_->finish();
+    }
+    ahead_ids_ = 0;   /* the next chunk's ids are the next pass's business */
+}
+
+/* ------------------------------------------------------------------ Engram gather-ahead */
+
+static bool ga_tensor_same(const RadTensor& a, const RadTensor& b) {
+    if (a.data != b.data || a.dtype != b.dtype || a.rank != b.rank) return false;
+    for (uint32_t d = 0; d < a.rank && d < RAD_MAX_RANK; ++d)
+        if (a.shape[d] != b.shape[d] || a.stride[d] != b.stride[d]) return false;
+    return true;
+}
+
+static bool ga_whole_bytes(uint32_t dt, int64_t* eb) {
+    const int bits = rad_dtype_bits(dt);
+    if (bits <= 0 || bits % 8) return false;
+    *eb = bits / 8;
+    return true;
+}
+
+/* End of a live pass. The gather-ahead helper is left running: its job is the next chunk's rows
+ * and may still be gathering while the device finishes this chunk; the next gather waits for it
+ * and matches its ids. Only the per-pass ahead-id count is cleared, so an op that does not hash
+ * ahead ids cannot schedule the next gather from a stale count. */
+void Ctx::live_pass_done() { ahead_ids_ = 0; }
+
+int Ctx::gather_ahead_find(rad_op h) const {
+    if (!gather_ahead_) return -1;
+    for (size_t i = 0; i < gather_ahead_->slots.size(); ++i)
+        if (gather_ahead_->slots[i].h == h) return (int)i;
+    return -1;
+}
+
+int Ctx::gather_ahead_slot(rad_op h) {
+    int si = gather_ahead_find(h);
+    if (si >= 0) return si;
+    if (!gather_ahead_) gather_ahead_ = std::make_unique<GatherAheadState>();
+    GatherAheadState& st = *gather_ahead_;
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.slots.size() >= 64) return -1;
+    GatherAheadSlot sl;
+    sl.h = h;
+    st.slots.push_back(std::move(sl));
+    return (int)st.slots.size() - 1;
+}
+
+void Ctx::gather_ahead_worker() {
+    GatherAheadState& st = *gather_ahead_;
+    for (;;) {
+        GatherAheadJob job;
+        {
+            std::unique_lock<std::mutex> lk(st.mu);
+            st.cv.wait(lk, [&] { return st.stop || !st.queue.empty(); });
+            if (st.queue.empty()) {
+                if (st.stop) return;
+                continue;
+            }
+            job = std::move(st.queue.front());
+            st.queue.pop_front();
+        }
+        job.args.t = job.t;
+        const int rc = job.launch ? job.launch(&job.args, job.stream) : RAD_E_INVAL;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if ((size_t)job.slot < st.slots.size()) {
+                GatherAheadSlot& sl = st.slots[(size_t)job.slot];
+                if (sl.gen == job.gen) {
+                    sl.rc = rc;
+                    sl.have = (rc == RAD_OK);
+                    sl.ahead_m = (rc == RAD_OK) ? job.m : 0;
+                    sl.busy = false;
+                }
+            }
+        }
+        st.cv.notify_all();
+    }
+}
+
+void Ctx::gather_ahead_shutdown() {
+    if (!gather_ahead_) return;
+    GatherAheadState& st = *gather_ahead_;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.stop = true;
+        st.queue.clear();
+    }
+    st.cv.notify_all();
+    if (st.worker.joinable()) st.worker.join();
+    gather_ahead_.reset();
+}
+
+bool Ctx::gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n) {
+    if (!gather_ahead_ || si < 0) return false;
+    GatherAheadState& st = *gather_ahead_;
+    if ((size_t)si >= st.slots.size()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    GatherAheadSlot& s = st.slots[(size_t)si];
+    bool have = false;
+    int64_t ahead_m = 0;
+    int rc = RAD_E_INVAL;
+    {
+        std::unique_lock<std::mutex> lk(st.mu);
+        st.cv.wait(lk, [&] { return !s.busy; });
+        have = s.have;
+        ahead_m = s.ahead_m;
+        rc = s.rc;
+    }
+    bool matched = false;
+    if (have && rc == RAD_OK && n > 0) {
+        const int out_i = s.out_i;
+        if (out_i >= 0 && out_i < n_t && n_t == s.n_fixed && s.n_fixed > 0) {
+            const RadTensor& tok = t[0];
+            const RadTensor& out = t[out_i];
+            int64_t E = s.e;
+            int64_t row_bytes = s.row_bytes;
+            if (tok.data && out.data && E > 0 && row_bytes > 0 &&
+                out.dtype == s.out_dtype && rad_tensor_is_contiguous(&out)) {
+                const int64_t numel = rad_tensor_numel(&out);
+                if (numel > 0 && numel % E == 0) {
+                    const int64_t M = numel / E;
+                    if (M == n && M <= ahead_m && rad_tensor_numel(&tok) >= M &&
+                        (int64_t)s.rows.size() >= M * row_bytes &&
+                        (int64_t)s.ids.size() >= M) {
+                        bool ok = true;
+                        for (int i = 1; i < n_t && ok; ++i) {
+                            if (i == out_i) continue;
+                            if (!ga_tensor_same(s.fixed[i], t[i])) ok = false;
+                        }
+                        for (int64_t m = 0; m < M && ok; ++m) {
+                            int64_t id = 0;
+                            if (!row_id_at(tok, m, &id) || id != s.ids[(size_t)m]) ok = false;
+                        }
+                        if (ok) {
+                            std::memcpy(out.data, s.rows.data(), (size_t)M * (size_t)row_bytes);
+                            matched = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (matched) {
+        s.have = false;
+        ga_hits_.fetch_add(1, std::memory_order_relaxed);
+        ga_bytes_.fetch_add((int64_t)n * s.row_bytes, std::memory_order_relaxed);
+        if (profiling_) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+            if ((size_t)s.h < prof_ms_.size()) prof_ms_[(size_t)s.h] += ms;
+            if ((size_t)s.h < prof_calls_.size()) prof_calls_[(size_t)s.h] += 1;
+            if ((size_t)s.h < prof_host_.size()) prof_host_[(size_t)s.h] = 1;
+        }
+    } else if (have) {
+        s.have = false;
+        ga_misses_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return matched;
+}
+
+void Ctx::gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, RadStream ls,
+                                const RadOperand* opd, int n_opd, const RadTensor* t, int64_t n) {
+    if (!gather_ahead_on_ || !launch || !batch_ || !program_) return;
+    if (batch_->phase != RAD_PHASE_PREFILL || batch_->n_tok_decode != 0 ||
+        batch_->n_seq != 1 || batch_->n_ahead <= 0)
+        return;
+    if (ahead_ids_ <= 0 || a.scratch_bytes != 0) return;
+    const int64_t T = batch_->n_tok;
+    long long E = 0, ab = -1;
+    if (T <= 0 || !rad_args_geti(&a, "n_embd", &E) || E <= 0) return;
+    if (!rad_args_geti(&a, "ahead_buf", &ab) || ab < 0) return;
+    if ((size_t)ab >= buf_host_.size() || !buf_host_[(size_t)ab] ||
+        !buf_tmpl_[(size_t)ab].data)
+        return;
+    const RadTensor& aid = buf_tmpl_[(size_t)ab];
+    const int64_t A_ids = std::min<int64_t>(ahead_ids_, rad_tensor_numel(&aid));
+    if (A_ids <= 0) return;
+    if ((size_t)h >= plans_.size()) return;
+    const OpInfo* oi = plans_[(size_t)h].info;
+    const RadOpSchema* sc = oi ? oi->schema : nullptr;
+    if (!sc) return;
+    int out_i = -1, n_out = 0;
+    for (int i = 0; i < sc->n_operands; ++i) {
+        if (sc->operands[i].role == RAD_OPD_OUT || sc->operands[i].role == RAD_OPD_INOUT) {
+            out_i = i;
+            ++n_out;
+        }
+    }
+    if (n_out != 1 || out_i >= a.n_t || out_i >= n_opd) return;
+    for (int i = 0; i < sc->n_operands; ++i) {
+        const int role = sc->operands[i].role;
+        if (role == RAD_OPD_WTAB) return;
+        if (role != RAD_OPD_WEIGHT) continue;
+        if (i < n_opd && opd[i].kind == RAD_OPK_WEIGHT) {
+            if (opd[i].handle == RAD_NULL_HANDLE ||
+                (size_t)opd[i].handle >= program_->weights.size())
+                return;
+            if (program_->weights[(size_t)opd[i].handle].tier != Tier::Mapped) return;
+            if (!t[i].data) return;
+        } else if (!sc->operands[i].optional ||
+                   (i < n_opd && opd[i].handle != RAD_NULL_HANDLE)) {
+            return;
+        }
+    }
+    const RadTensor& tok = t[0];
+    const RadTensor& out = t[out_i];
+    if (!tok.data || !out.data || !rad_tensor_is_contiguous(&out)) return;
+    if (out.rank < 1 || out.rank > 2) return;
+    int64_t eb = 0;
+    if (!ga_whole_bytes(out.dtype, &eb) || eb <= 0) return;
+    const int64_t numel = rad_tensor_numel(&out);
+    if (numel <= 0 || numel % E) return;
+    const int64_t M = numel / E;
+    if (M != n || M <= 0) return;
+    const int64_t H = (tok.rank >= 2 && tok.shape[1] > 0) ? tok.shape[1]
+                                                          : (T > 0 ? n / T : 0);
+    if (H <= 0 || n != T * H) return;
+    const int64_t A_tok = A_ids / H;
+    if (A_tok <= 0) return;
+    const int64_t N = std::min<int64_t>(A_tok, T);
+    if (N <= 0) return;
+    const int64_t M_a = N * H;
+    if (M_a > rad_tensor_numel(&aid)) return;
+    const int64_t row_bytes = (int64_t)E * eb;
+    if (row_bytes <= 0) return;
+    int si = gather_ahead_slot(h);
+    if (si < 0) return;
+    GatherAheadState& st = *gather_ahead_;
+    GatherAheadSlot& s = st.slots[(size_t)si];
+    {
+        std::unique_lock<std::mutex> lk(st.mu);
+        st.cv.wait(lk, [&] { return !s.busy; });
+    }
+    s.ids.resize((size_t)M_a);
+    for (int64_t m = 0; m < M_a; ++m) {
+        int64_t id = 0;
+        if (!row_id_at(aid, m, &id)) return;
+        s.ids[(size_t)m] = id;
+    }
+    const size_t need = (size_t)M_a * (size_t)row_bytes;
+    if (s.rows.size() < need) s.rows.resize(need);
+    GatherAheadJob job;
+    job.slot = si;
+    job.launch = launch;
+    job.args = a;
+    job.args.t = nullptr;
+    job.m = M_a;
+    job.stream = ls;
+    const int nt = a.n_t;
+    if (nt <= 0 || nt > MAX_OPERANDS) return;
+    for (int i = 0; i < nt; ++i) job.t[i] = t[i];
+    RadTensor idt{};
+    idt.data = (void*)s.ids.data();
+    idt.dtype = RAD_I64;
+    idt.rank = 1;
+    idt.shape[0] = M_a;
+    idt.stride[0] = 1;
+    job.t[0] = idt;
+    RadTensor outt = out;
+    outt.data = s.rows.data();
+    if (outt.rank == 1)
+        outt.shape[0] = M_a * E;
+    else
+        outt.shape[0] = N;
+    rad_tensor_pack(&outt);
+    job.t[out_i] = outt;
+    job.args.n_t = nt;
+    job.gen = ++s.gen;
+    s.out_i = out_i;
+    s.e = E;
+    s.row_bytes = row_bytes;
+    s.out_dtype = out.dtype;
+    s.n_fixed = nt;
+    for (int i = 0; i < nt; ++i) s.fixed[i] = t[i];
+    s.sched_args = a;
+    s.sched_args.t = nullptr;
+    s.have = false;
+    s.ahead_m = 0;
+    s.rc = RAD_OK;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.started) {
+            st.worker = std::thread([this] { gather_ahead_worker(); });
+            st.started = true;
+        }
+        s.busy = true;
+        st.queue.push_back(std::move(job));
+    }
+    st.cv.notify_all();
+    ga_jobs_.fetch_add(1, std::memory_order_relaxed);
 }
 
 /* ================================================================== the cold paths */

@@ -307,6 +307,11 @@ struct Layer {
     /* This Engram layer's row ids [T, heads]: one buffer a layer, since step() writes every
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
+    /* The prompt after this chunk, hashed by the same ngram_ids (engram_ahead_on above). */
+    rad_buf ids_ahead = 0;
+    /* This layer's gathered rows when the gather runs on a thread (engram_async_on): both
+     * layers' gathers start at the same flush, so they cannot share m.emb. 0 = use m.emb. */
+    rad_buf emb = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
@@ -1026,6 +1031,38 @@ static void index_runs(Model& m) {
  * for the replicated projection. */
 static bool engram_split = true;
 
+/* RADIANCE_DS41_ENGRAM_AHEAD=1: ngram_ids also hashes the prompt that follows a prefill chunk into
+ * an `ahead` buffer (the kernel takes it at operand 10 and hashes `A` rows past the chunk's own,
+ * with no state of its own), and the layer's gather walker reads those rows off the step path, so
+ * the pages the next chunk gathers are already resident when it asks for them. A hint and nothing
+ * more: no output depends on it, and with the flag off nothing is declared, issued or walked. Off
+ * by default. */
+static bool engram_ahead_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_AHEAD");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+/* RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1: during chunk k, a helper thread gathers chunk k+1's
+ * Engram rows into a persistent runtime buffer, using the ahead ids ngram_ids already hashes for
+ * it. At chunk k+1 the host gather compares the chunk's ids with the ids the helper used and, on
+ * an exact match, copies those rows instead of gathering them; on any mismatch it gathers normally.
+ * The ids buffer and operand are the same ones engram_ahead_on declares, so the runtime can find
+ * the ahead ids through the gather's ahead_buf param. Bit-exact by construction. Off by default. */
+static bool engram_gather_ahead_on() {
+    const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* The ahead ids buffer is needed by either the page-walk hint or the gather-ahead copy. */
+static bool engram_ids_ahead_on() { return engram_ahead_on() || engram_gather_ahead_on(); }
+
+/* core/sched/batch.cpp's k_ahead_chunks: how many chunks of the following prompt RadBatch::n_ahead
+ * may name, and so how many rows of ids an ahead buffer must have room for. */
+static constexpr int64_t kAheadChunks = 2;
+
 static int buffers(RadBuilder* b, Model& m) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1070,7 +1107,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     m.cs_b = decl_b(b, nm.f("rope_compressed"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     if (!c.ple.empty()) {
-        m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32, { T });
+        m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32,
+                        { engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T });
         /* The gathered rows are host domain, as rad_block_ple.h's: a host gather (the table on the
          * disk or RAM tier) whose operands are all host-arena buffers joins on the last device op
          * that touched the host arena, where a device-domain operand drains the stream
@@ -1226,7 +1264,20 @@ static void moe_names(Model& m, int l, MoeQ::Src* s) {
     s->experts_down = nm.f("blk.%d.ffn_down_exps.weight", l);
 }
 
-/* ------------------------------------------------------------------ one layer */
+/* RADIANCE_DS41_ENGRAM_ASYNC=1: the engram gather's host read-ahead leaves the lane (core runtime,
+ * kTapeFlush and TapeHost::async in runtime/ctx.h). The ids op of the last engram layer asks for a
+ * submission boundary, so a play posts the pre-gather stretch there and runs both gathers -- same
+ * join, same read-ahead over the same rows, same kernel into the same buffer -- on a thread under
+ * the dispatches of layers 0 and up instead of stalling an empty lane at seq 55. Off by default;
+ * with it on the tokens, the logprobs and the step's output bytes are unchanged. */
+static bool engram_async_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_ASYNC");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1304,31 +1355,65 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * block, far ahead of this layer's gather. */
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                        RAD_DOMAIN_HOST);
-        L.e_ids = op(b, "ngram_ids",
-                     { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
-                       RAD_INT("eos", c.pad) },
-                     { L.e_mult, L.e_vsz, L.e_off }, { m.ctok }, { L.ids });
-        if (m.ple_group > 0 && m.ple_tab)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale, m.ple_tab }, { L.ids }, { m.emb });
-        else if (m.ple_group > 0)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale }, { L.ids }, { m.emb });
-        else
-            L.e_emb = op(b, "embed_lookup",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_STR("dtype", "bf16") },
-                         { m.ple_table }, { L.ids }, { m.emb });
+        /* One chunk's worth past this one, room for the two the core may name (kAheadChunks). Its
+         * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
+         * ids do and on the host side of the arena. */
+        if (engram_ids_ahead_on())
+            L.ids_ahead = decl_b(b, nm.f("blk.%d.engram_ahead", l), RAD_I32, { kAheadChunks * T, H },
+                                 RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
+        std::vector<RadParam> eid_p{ RAD_RANGE("M", 1, engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T),
+                                     RAD_INT("heads", H),
+                                     RAD_INT("ngram", c.ngram), RAD_INT("eos", c.pad) };
+        /* The last engram layer's ids are the last device op of the step's opening loop, so the cut
+         * they ask for is the one that leaves both layers' ids behind it and the gathers in front
+         * (engram_async_on above). */
+        if (engram_async_on() && c.ple_index(l + 1) < 0)
+            eid_p.push_back(RAD_STR("tape_flush", "1"));
+        /* The ahead buffer this layer hashes into, so the runtime knows how many ids there are to
+         * walk when the gather issues (RowPrefetch::ahead_rows). */
+        if (engram_ids_ahead_on()) eid_p.push_back(RAD_INT("ahead_buf", (int64_t)L.ids_ahead));
+        L.e_ids = op(b, "ngram_ids", eid_p, { L.e_mult, L.e_vsz, L.e_off }, { m.ctok },
+                     engram_ids_ahead_on() ? std::initializer_list<rad_buf>{ L.ids, L.ids_ahead }
+                                           : std::initializer_list<rad_buf>{ L.ids });
+        std::vector<RadParam> emb_base{ RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
+                                        RAD_INT("n_vocab", c.ple_rows) };
+        if (engram_async_on()) emb_base.push_back(RAD_STR("host_async", "1"));
+        /* The ahead ids name the gather's table, so the walker needs this layer's buffer, not just a
+         * row list: it goes in as a param the runtime reads as a buffer handle and walks off the
+         * step path (core/runtime/issue.cpp, RowPrefetch::ahead_buf). A hint: the gather itself never
+         * reads it, so no operand and no schema changes. */
+        if (engram_ids_ahead_on()) emb_base.push_back(RAD_INT("ahead_buf", (int64_t)L.ids_ahead));
+        /* Asynchronous, every Engram layer's gather starts at the one flush and writes while the
+         * blocks before its own run: into m.emb, the second layer's rows would land on the first's
+         * before the first layer's cast had read them, and a liveness-shared buffer could be
+         * another op's scratch at that point. So each layer gets its own, persistent. */
+        if (engram_async_on())
+            L.emb = decl_b(b, nm.f("blk.%d.engram_rows", l), RAD_BF16, { T, H * c.ple_dim },
+                           RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
+        const rad_buf rows = L.emb ? L.emb : m.emb;
+        if (m.ple_group > 0 && m.ple_tab) {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_INT("group", m.ple_group));
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale, m.ple_tab },
+                         { L.ids },
+                         { rows });
+        } else if (m.ple_group > 0) {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_INT("group", m.ple_group));
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale },
+                         { L.ids },
+                         { rows });
+        } else {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup", p, { m.ple_table }, { L.ids }, { rows });
+        }
         L.e_copy = op(b, "cast",
                       { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
                         RAD_STR("to", "bf16") },
-                      {}, { m.emb }, { m.embd });
+                      {}, { rows }, { m.embd });
         L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
         if (m.e_cols) {
             L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
@@ -2375,7 +2460,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       RAD_SHARD_NONE, grp_model());
             if (!m.ple_codes || !m.ple_scale || (tp && !m.ple_tab)) return RAD_E_INVAL;
         }
-        m.tok_map = op(b, "token_map", { RAD_RANGE("M", 1, T), RAD_INT("n_vocab", c.n_vocab) },
+        m.tok_map = op(b, "token_map",
+                       { RAD_RANGE("M", 1, engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T),
+                         RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
     }
     m.layers.resize((size_t)c.n_layer);
@@ -2640,9 +2727,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
     if (m.shared_one) RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
     RAD_ISSUE_N(x, m.rope_a, T, pos, brows(m.cs_a, g.max_ctx));
     RAD_ISSUE_N(x, m.rope_b_step, T, pos, brows(m.cs_b, g.max_ctx));
+    /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
+     * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
+     * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
+    const int64_t ahead_rows =
+        engram_ids_ahead_on() && batch->n_ahead > 0
+            ? std::min<int64_t>(batch->n_ahead, kAheadChunks * T)
+            : 0;
     if (m.tok_map)
-        RAD_ISSUE_N(x, m.tok_map, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tmap),
-                    brows(m.ctok, T));
+        RAD_ISSUE_N(x, m.tok_map, T + ahead_rows,
+                    praw(batch->token_ids, RAD_I32, T + ahead_rows), RAD_W(m.tmap),
+                    brows(m.ctok, T + ahead_rows));
 
     /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
      * layer's token history), never of an activation, so every Engram layer's ngram_ids is issued
@@ -2685,12 +2780,16 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     if (p == 0) rad_ckpt_snap(x, m.tok, l);
                 }
             } else
-                RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
+                /* The prompt past the chunk rides along when the core staged it (ahead_rows above);
+                 * a step cut by a checkpoint hashes none, since the hint is only worth it on a
+                 * plain chunk. */
+                RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
+                            kv_cache(m.tok, l),
                             praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
                             RAD_W(L.e_vsz), RAD_W(L.e_off),
                             praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
                             praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                            RAD_NONE);
+                            ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
         }
     }
 
@@ -2699,14 +2798,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
         const int64_t r = L.r;
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
+            const rad_buf rows = L.emb ? L.emb : m.emb;   /* see Layer::emb */
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
             if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
+                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
             else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
-            RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
+            RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
             if (L.e_gath && T == 1) {
                 lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
                           m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));

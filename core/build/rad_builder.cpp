@@ -710,6 +710,26 @@ void Builder::fill_tune_instances() {
             }
 }
 
+/* Runtime hints: op parameters the runtime reads off the op's resolved geometry
+ * (core/runtime/issue.cpp) and no kernel reads, so no op schema declares them. decl_op checks them
+ * by name and type here, keeps them out of the schema check, and then carries them in the geometry
+ * like any fixed parameter. A key the op's own schema declares is that schema's, never a hint. */
+struct RuntimeHint { const char* key; int kind; };
+static constexpr RuntimeHint kRuntimeHints[] = {
+    { "tape_flush", RAD_P_STR },  /* a device op: the play's submission boundary (kTapeFlush) */
+    { "host_async", RAD_P_STR },  /* a host op: started on a thread at the pass's last flush */
+    { "ahead_buf",  RAD_P_INT },  /* the buffer of the next chunk's ids (RowPrefetch::ahead_buf) */
+};
+
+static const RuntimeHint* runtime_hint(const RadOpSchema* own, const char* key) {
+    if (!key) return nullptr;
+    for (int j = 0; own && j < own->n_params; ++j)
+        if (own->params[j].key && std::strcmp(own->params[j].key, key) == 0) return nullptr;
+    for (const RuntimeHint& h : kRuntimeHints)
+        if (std::strcmp(h.key, key) == 0) return &h;
+    return nullptr;
+}
+
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                         const rad_weight* w, int n_w, bool optional) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
@@ -720,8 +740,23 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
      * one-ranged-parameter rule. Its message is written for plugin authors and passed through
      * unchanged. */
+    std::vector<RadParam> kp;   /* the parameters the schema owns: all but the runtime hints */
+    kp.reserve((size_t)n_p);
+    {
+        const RadOpSchema* own = reg_.schema(opname);
+        for (int i = 0; i < n_p; ++i) {
+            const RuntimeHint* h = runtime_hint(own, p[i].key);
+            if (!h) { kp.push_back(p[i]); continue; }
+            if (p[i].kind != h->kind || (h->kind == RAD_P_STR && !p[i].sval))
+                return err(RAD_E_SCHEMA, "%s: runtime hint '%s' must be %s", opname, p[i].key,
+                           h->kind == RAD_P_STR ? "a string" : "an integer");
+            for (int j = 0; j < i; ++j)
+                if (p[j].key && std::strcmp(p[j].key, p[i].key) == 0)
+                    return err(RAD_E_SCHEMA, "%s: parameter '%s' is given twice", opname, p[i].key);
+        }
+    }
     std::string verr;
-    const int v = reg_.validate(opname, p, n_p, &verr);
+    const int v = reg_.validate(opname, kp.data(), (int)kp.size(), &verr);
     if (v < 0) return err(v, "%s", verr.c_str());
 
     const RadOpSchema* sc = reg_.schema(opname);

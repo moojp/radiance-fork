@@ -26,7 +26,10 @@
 #include "device/device.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <deque>
 #include <vector>
@@ -453,6 +456,15 @@ public:
     /* Of the calls, those whose read-ahead ran beside the kernel (runtime/rowprefetch.h). */
     int64_t     row_prefetch_beside_calls() const { return rowpf_beside_calls_; }
     bool        row_prefetch_busy() const { return rowpf_worker_ && rowpf_worker_->busy(); }
+    /* The next chunk's ids walked off the step path, and the pages they advised; tests read them. */
+    int64_t     ahead_calls() const { return ahead_calls_; }
+    int64_t     ahead_pages() const { return ahead_pages_; }
+    /* Engram gather-ahead: jobs queued for a following prefill chunk, rows reused on an exact id
+     * match, mismatches that fell back to the normal gather, and bytes copied; tests read them. */
+    int64_t     gather_ahead_jobs() const { return ga_jobs_.load(std::memory_order_relaxed); }
+    int64_t     gather_ahead_hits() const { return ga_hits_.load(std::memory_order_relaxed); }
+    int64_t     gather_ahead_misses() const { return ga_misses_.load(std::memory_order_relaxed); }
+    int64_t     gather_ahead_bytes() const { return ga_bytes_.load(std::memory_order_relaxed); }
     /* This rank's all-reduce traffic. The inter-card link carries both the tensor-parallel
      * all-reduce and the expert mover's transfers; the mover counts its own (MoverStats), so the
      * two can be told apart.
@@ -656,7 +668,12 @@ private:
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
                               kTapeKvStage = 7, kTapeKvStageAfter = 8,
-                              kTapeCtTable = 9 };   /* the CPU tail's early refresh (cputail.cpp) */
+                              kTapeCtTable = 9,   /* the CPU tail's early refresh (cputail.cpp) */
+                              kTapeFlush = 10 };  /* a device op asked for a submission boundary
+                                                    (RAD_STR("tape_flush","1")): the play submits
+                                                    up to here and starts the asynchronous host
+                                                    ops of this pass, which then wait only for
+                                                    what is in flight (TapeHost::async) */
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -680,6 +697,11 @@ private:
          * pass issued before it among them, which a play submits again without passing issue(). */
         bool             touch[2] = { false, false };
         RowPrefetch      rp{};             /* its rows read ahead at every play (rowprefetch.h) */
+        /* RAD_STR("host_async","1") on the op: a play starts this host op at the pass's last
+         * kTapeFlush (its join, read-ahead and launch on a thread) instead of running it here, and
+         * waits for it at this step. The bytes, the kernel and the buffer are the same; only the
+         * host stall moves off the lane, into the dispatches the play submits after the flush. */
+        bool             async = false;
     };
     struct PassTape {
         uint64_t key = 0;
@@ -915,6 +937,25 @@ private:
     int       host_join(const RadOperand* opd, int n_opd);
     bool      host_join_drains(const RadOperand* opd, int n_opd) const;
     int       host_join_wait(bool drain);
+
+    /* An asynchronous host op of the pass being played (TapeHost::async). The play starts it at the
+     * pass's last kTapeFlush -- the ids it gathers are in the stretch just submitted -- and waits
+     * for it at the step that recorded it, so the read runs under the dispatches the play posts in
+     * between. async_drain() joins anything still in flight; every exit from play_pass goes through
+     * it, so no gather outlives the pass that started it. */
+    struct HostAsync {
+        std::thread th;
+        bool        started = false;
+        int         rc = RAD_OK;
+        int64_t     pages = 0;
+    };
+    std::vector<std::unique_ptr<HostAsync>> async_;
+    RadEvent  async_ev_[2] = { nullptr, nullptr };   /* the ids of this pass, as submitted */
+    bool      async_ev_on_[2] = { false, false };
+    int       async_start(const TapeHost& th, RadStream launch, RadStream s0, RadStream s1,
+                          bool lane1);
+    int       async_join(int slot);
+    void      async_drain();
     /* Read ahead a host gather's rows on the mapped tier (runtime/rowprefetch.h): which tables
      * this issue reads there, then the madvise over the rows `t[0]` names -- in front of the
      * kernel, or beside it on rowpf_worker_ when longer than kRowAheadInline and its sampled rows
@@ -925,10 +966,75 @@ private:
     int64_t   rowpf_calls_ = 0, rowpf_pages_ = 0, rowpf_beside_calls_ = 0;
     std::unique_ptr<RowPrefetchWorker> rowpf_worker_;
     bool      rowpf_beside_ = false;   /* a read-ahead runs beside the kernel being launched */
+    /* The next chunk's ids (RowPrefetch::ahead): walked on its own helper from the gather's issue
+     * to the end of the pass, because the kernel that hashes them is the only one that can, and the
+     * pages they name are the *next* chunk's gather. Hint only; stopped by async_drain(). */
+    int64_t   ahead_calls_ = 0, ahead_pages_ = 0, ahead_ids_ = 0;
+    std::unique_ptr<RowPrefetchWorker> ahead_worker_;
+    /* Two gathers of one pass can issue on two lanes at once when the asynchronous gather is on,
+     * so the helper is started and stopped under a lock. One walk at a time is enough: it is a
+     * hint, and the second layer's ids sit in the same pages as the first's. */
+    std::mutex ahead_mu_;
+    void      ahead_run(const RowPrefetch& rp, const RadTensor* t);
     void      row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd,
                                 const RadTensor* t, RowPrefetch* out) const;
     void      row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n);
     void      row_prefetch_done();
+    /* Engram gather-ahead (RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1, with an op's ahead_buf param):
+     * one helper thread per Ctx runs whole-gather jobs for the next prefill chunk, one per host
+     * row-gather op, into a per-op slot buffer. At the next issue the slot's ids are compared with
+     * the live ids; an exact prefix match lets the issue copy the rows and skip the kernel, any
+     * difference falls back to the normal gather. See issue.cpp. */
+    struct GatherAheadJob {
+        int           slot = -1;
+        uint64_t      gen = 0;
+        RadLaunchFn   launch = nullptr;
+        RadArgs       args{};
+        RadTensor     t[MAX_OPERANDS]{};
+        int64_t       m = 0;
+        RadStream     stream = nullptr;
+    };
+    struct GatherAheadSlot {
+        rad_op        h = 0;
+        int           out_i = -1;
+        int64_t       e = 0;
+        int64_t       row_bytes = 0;
+        uint32_t      out_dtype = 0;
+        int           n_fixed = 0;
+        RadTensor     fixed[MAX_OPERANDS]{};
+        RadArgs       sched_args{};
+        std::vector<unsigned char> rows;
+        std::vector<int64_t> ids;
+        int64_t       ahead_m = 0;
+        bool          have = false;
+        bool          busy = false;
+        int           rc = RAD_OK;
+        uint64_t      gen = 0;
+    };
+    struct GatherAheadState {
+        std::vector<GatherAheadSlot> slots;
+        std::deque<GatherAheadJob>   queue;
+        std::thread                  worker;
+        std::mutex                   mu;
+        std::condition_variable      cv;
+        bool                         stop = false;
+        bool                         started = false;
+    };
+    bool      gather_ahead_on_ = false;
+    std::unique_ptr<GatherAheadState> gather_ahead_;
+    std::atomic<int64_t> ga_jobs_{0}, ga_hits_{0}, ga_misses_{0}, ga_bytes_{0};
+    void      gather_ahead_worker();
+    int       gather_ahead_find(rad_op h) const;
+    int       gather_ahead_slot(rad_op h);
+    bool      gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n);
+    void      gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, RadStream ls,
+                                    const RadOperand* opd, int n_opd, const RadTensor* t,
+                                    int64_t n);
+    void      gather_ahead_shutdown();
+    /* End of a live (unrecorded/unplayed) pass: clear the per-pass ahead id count so an op that
+     * does not hash ahead ids cannot schedule from a stale count. The gather-ahead helper and the
+     * read-ahead page walk are kept running across the pass boundary. */
+    void      live_pass_done();
     /* A lane issued a scratch user and the other lane has not been joined behind it since. Keeps
      * two lanes off the shared region at once; lane_join clears its `from` side. See the scratch
      * block in Ctx::issue. */

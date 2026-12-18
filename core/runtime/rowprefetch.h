@@ -69,6 +69,11 @@ struct RowPrefetch {
     int64_t  row_bytes[kRowTablesMax] = {};
     int64_t  rows = 0;                      /* ids - voff index [0, rows) */
     int64_t  voff = 0;
+    /* The next chunk's ids (ngram_ids' `ahead` output, named by the op's `ahead_buf` param as a buffer
+     * handle): rows this issue does not read, walked off the step path so the pages are resident by
+     * the pass that does. -1 when the op names none. */
+    int32_t  ahead_buf = -1;
+    int64_t  ahead_rows = 0;   /* how many ids it holds (the op that hashed them bound that many) */
 };
 
 /* Whether `op` is a row gather this applies to. */

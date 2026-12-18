@@ -17,6 +17,7 @@
 #include "build/startup.h"
 #include "mem/kv.h"
 #include "rad_internal.h"
+#include "rad_plugin.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -534,6 +535,62 @@ TEST(schema_mismatches_are_named) {
     CHECK(has(b.errors().back(), "2 weight operands declared"));
 
     CHECK_EQ(b.status(), RAD_E_SCHEMA);
+}
+
+/* Runtime hints (rad_builder.cpp kRuntimeHints) are read by the runtime off the resolved geometry,
+ * not by a kernel, so no schema declares them. Declared the way an architecture plugin does,
+ * through decl_op: accepted, carried into every band's geometry where issue.cpp reads them, and
+ * the kernel picked per band is the one picked without them. A misspelt hint, a hint of the wrong
+ * type and a repeated hint are still refused. */
+TEST(runtime_hints_reach_the_geometry_without_a_schema_entry) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    rad_weight w = decl_w(b, "w");
+    const rad_op plain = decl_gemm(b, w);
+    const RadParam p[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                           RAD_STR("dtype", "bf16"), RAD_STR("tape_flush", "1"),
+                           RAD_STR("host_async", "1"), RAD_INT("ahead_buf", 7) };
+    const rad_op h = b.decl_op("t_gemm", p, 7, &w, 1);
+    REQUIRE(h != RAD_NULL_HANDLE);
+    CHECK_OK(b.status());
+
+    const OpInfo* o = b.program().op(h);
+    const OpInfo* o0 = b.program().op(plain);
+    REQUIRE_EQ(o->bands.size(), o0->bands.size());
+    int resolved = 0;
+    for (size_t i = 0; i < o->bands.size(); ++i) {
+        const Resolved& r = o->bands[i].dom[RAD_DOMAIN_DEVICE];
+        const Resolved& r0 = o0->bands[i].dom[RAD_DOMAIN_DEVICE];
+        CHECK_EQ((bool)r, (bool)r0);
+        if (!r || !r0) continue;
+        ++resolved;
+        CHECK_EQ(std::string(r.row->info->name), std::string(r0.row->info->name));
+        const char* tf = rad_param_gets(r.geom.params(), r.geom.n_params(), "tape_flush", nullptr);
+        const char* ha = rad_param_gets(r.geom.params(), r.geom.n_params(), "host_async", nullptr);
+        CHECK(tf && std::string(tf) == "1");
+        CHECK(ha && std::string(ha) == "1");
+        long long ab = -1;
+        CHECK(r.geom.get_i("ahead_buf", &ab));
+        CHECK_EQ(ab, 7LL);
+    }
+    CHECK(resolved > 0);
+
+    Builder bad(reg, make_meta(), make_ctx());
+    rad_weight wb = decl_w(bad, "w");
+    const RadParam typo[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_STR("tape_flushh", "1") };
+    CHECK_EQ(bad.decl_op("t_gemm", typo, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "no parameter 'tape_flushh' in this op's schema"));
+    const RadParam type[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_INT("host_async", 1) };
+    CHECK_EQ(bad.decl_op("t_gemm", type, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "runtime hint 'host_async' must be a string"));
+    const RadParam twice[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16"), RAD_INT("ahead_buf", 1),
+                               RAD_INT("ahead_buf", 2) };
+    CHECK_EQ(bad.decl_op("t_gemm", twice, 6, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "'ahead_buf' is given twice"));
+    CHECK_EQ(bad.status(), RAD_E_SCHEMA);
 }
 
 /* declare_scores binds the scored readout: bf16 hidden rows and a bf16 head table of the same
