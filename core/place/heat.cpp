@@ -69,6 +69,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     cls_layer_busy_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
     cls_total_res_.assign((size_t)n_cls_, 0);
     cls_active_layers_.assign((size_t)n_cls_, 0);
+    cls_host_off_.assign((size_t)n_cls_, 0);
     std::vector<uint8_t> cls_has_layer((size_t)n_cls_ * (size_t)n_layer_, 0u);
 
     /* Each layer's units by expert id, and each slot's other movable units in plan order (slot
@@ -89,6 +90,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         movable_[u] = mu.movable ? 1u : 0u;
         pinned_[u] = mu.pinned ? 1u : 0u;
         if (mu.movable) ++movable;
+        if (cls_[u] >= 0 && (mu.tier == Tier::HostPinned || mu.tier == Tier::SSD))
+            ++cls_host_off_[(size_t)cls_[u]];
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
             continue;
@@ -327,6 +330,13 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
                 std::fill(end_ok_.begin(), end_ok_.end(), 0u);
         }
     }
+    const int32_t c_all = cls_[(size_t)unit];
+    if (c_all >= 0 && was != t) {
+        const bool was_h = was == Tier::HostPinned || was == Tier::SSD;
+        const bool is_h  = t == Tier::HostPinned || t == Tier::SSD;
+        if (was_h && !is_h) --cls_host_off_[(size_t)c_all];
+        else if (!was_h && is_h) ++cls_host_off_[(size_t)c_all];
+    }
     tier_[(size_t)unit] = t;
     tier_pub_.set((size_t)unit, (uint8_t)t);
     set_place(unit);
@@ -373,16 +383,19 @@ void HeatEngine::set_movable(int32_t unit, bool movable) {
 void HeatEngine::set_place(int32_t unit) {
     const size_t u = (size_t)unit, p = (size_t)pos_[u];
     const bool vram = tier_[u] == Tier::VRAM;
+    const bool peer = tier_[u] == Tier::PeerVRAM;
     /* Two candidate lists share rank 2/1 (heat.h): promotions rank movable units off the
-     * device; demotions rank movable -- or hot-cache -- units on it. A hot-cache unit joins
-     * only the demotion end, and only while resident. A pinned resident (main) is never a
-     * candidate to leave the card: it ranks as off-device only, so a promotion can still target
-     * it but a demotion cannot. */
+     * device (HostPinned or movable PeerVRAM); demotions rank movable -- or hot-cache -- units on
+     * it. A hot-cache unit joins only the demotion end, and only while resident. A pinned resident
+     * (main) is never a candidate to leave the card: it ranks as off-device only, so a promotion
+     * can still target it but a demotion cannot. */
     rank_as_[p] = busy_[u] ? 0u
         : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
         : (movable_[u] ? 1u : 0u);
-    routed_as_[p] = vram ? 2u : 1u;
-    miss_bytes_[p] = vram ? 0 : bytes_[u];
+    /* A PeerVRAM unit computes in place on the peer GPU rather than streaming weights over PCIe:
+     * count it as accelerator-resident for hit rate and bill zero host-stream bytes. */
+    routed_as_[p] = (vram || peer) ? 2u : 1u;
+    miss_bytes_[p] = (vram || peer) ? 0 : bytes_[u];
 }
 
 void HeatEngine::end_rebuild(size_t slot) {
@@ -428,10 +441,14 @@ bool HeatEngine::can_demote_unit(int32_t unit) const {
 bool HeatEngine::pick(Swap* out) const {
     if (!enabled_ || !warm() || !out) return false;
 
-    /* Per class, since a swap stays in its class (heat.h: `cls_`). */
+    /* Per class, since a swap stays in its class (heat.h: `cls_`). Keep HostPinned/SSD candidates
+     * ahead of PeerVRAM so a hot host-streaming unit always takes priority over an expert already
+     * executing in tail GDDR6; fall back to PeerVRAM when no host/SSD unit passes the guard. */
     std::vector<int32_t> hot((size_t)n_cls_, -1), cold((size_t)n_cls_, -1);
     std::vector<float>   hot_h((size_t)n_cls_, 0.0f), cold_h((size_t)n_cls_, 0.0f);
     std::vector<int32_t> hot_res((size_t)n_cls_, 0), cold_res((size_t)n_cls_, 0);
+    std::vector<int32_t> hot_p((size_t)n_cls_, -1), hot_p_res((size_t)n_cls_, 0);
+    std::vector<float>   hot_p_h((size_t)n_cls_, 0.0f);
 
     for (size_t i = 0; i < movable_.size(); ++i) {
         if (busy_[i] || (!movable_[i] && !evictable_[i])) continue;
@@ -448,37 +465,45 @@ bool HeatEngine::pick(Swap* out) const {
                 cold[c] = (int32_t)i; cold_h[c] = h; cold_res[c] = rc;
             }
         } else if (movable_[i]) {
-            /* Hotter wins; on a tie, the layer with the fewest resident units, whose tokens miss
-             * most often.
-             *
-             * Both Tier::SSD and Tier::HostPinned units are candidates: promotion is from wherever
-             * the unit is, and the mover knows the source. Demotion never targets the file tier,
-             * since a frequency counter cannot justify a bet that a unit will not be needed; it
-             * targets the host pool, and only the planner assigns SSD. The hot VRAM cache's units
-             * are excluded here while they sit on it (movable_ is false for them): admission is
-             * the stager's decision, not a swap. */
-            if (hot[c] < 0 || h > hot_h[c] || (h == hot_h[c] && rc < hot_res[c])) {
-                hot[c] = (int32_t)i; hot_h[c] = h; hot_res[c] = rc;
+            if (tier_[i] == Tier::PeerVRAM) {
+                if (hot_p[c] < 0 || h > hot_p_h[c] || (h == hot_p_h[c] && rc < hot_p_res[c])) {
+                    hot_p[c] = (int32_t)i; hot_p_h[c] = h; hot_p_res[c] = rc;
+                }
+            } else {
+                if (hot[c] < 0 || h > hot_h[c] || (h == hot_h[c] && rc < hot_res[c])) {
+                    hot[c] = (int32_t)i; hot_h[c] = h; hot_res[c] = rc;
+                }
             }
         }
     }
 
     /* Both guards: the ratio stops trading one warm unit for another, and the additive floor
-     * stops swaps against a zero-heat victim, which any ratio passes. Of the classes whose pair
-     * passes, take the one with the hotter candidate. */
-    int32_t best = -1;
-    for (int32_t c = 0; c < n_cls_; ++c) {
-        if (hot[(size_t)c] < 0 || cold[(size_t)c] < 0) continue;
-        if (hot_h[(size_t)c] < cold_h[(size_t)c] * params_.hysteresis + params_.min_gain) continue;
-        if (best < 0 || hot_h[(size_t)c] > hot_h[(size_t)best] ||
-            (hot_h[(size_t)c] == hot_h[(size_t)best] &&
-             (hot_res[(size_t)c] < hot_res[(size_t)best] ||
-              (hot_res[(size_t)c] == hot_res[(size_t)best] && hot[(size_t)c] < hot[(size_t)best]))))
-            best = c;
+     * stops swaps against a zero-heat victim, which any ratio passes. Prefer classes with a
+     * passing HostPinned/SSD candidate before falling back to PeerVRAM. */
+    auto select_best = [&](const std::vector<int32_t>& cand, const std::vector<float>& ch,
+                           const std::vector<int32_t>& cres) -> int32_t {
+        int32_t best = -1;
+        for (int32_t c = 0; c < n_cls_; ++c) {
+            if (cand[(size_t)c] < 0 || cold[(size_t)c] < 0) continue;
+            if (ch[(size_t)c] < cold_h[(size_t)c] * params_.hysteresis + params_.min_gain) continue;
+            if (best < 0 || ch[(size_t)c] > ch[(size_t)best] ||
+                (ch[(size_t)c] == ch[(size_t)best] &&
+                 (cres[(size_t)c] < cres[(size_t)best] ||
+                  (cres[(size_t)c] == cres[(size_t)best] && cand[(size_t)c] < cand[(size_t)best]))))
+                best = c;
+        }
+        return best;
+    };
+    int32_t best = select_best(hot, hot_h, hot_res);
+    if (best >= 0) {
+        out->promote = hot[(size_t)best];
+        out->demote = cold[(size_t)best];
+        return true;
     }
+    best = select_best(hot_p, hot_p_h, hot_p_res);
     if (best < 0) return false;
 
-    out->promote = hot[(size_t)best];
+    out->promote = hot_p[(size_t)best];
     out->demote = cold[(size_t)best];
     return true;
 }
@@ -618,6 +643,10 @@ int HeatEngine::step(std::vector<Swap>* out) {
                     if (!layer_can_demote(c, l)) continue;
                     keep_best(cold + c * k, &n_cold[c], k, r, colder);
                 } else {
+                    /* Do not trade fast PeerVRAM capacity for slow HostPinned streaming while
+                     * HostPinned/SSD units are still off-card in this class. */
+                    if (tier_[(size_t)u] == Tier::PeerVRAM && cls_host_off_[(size_t)c] > 0)
+                        continue;
                     keep_best(hot + c * k, &n_hot[c], k, r, hotter);
                 }
             }

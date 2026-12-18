@@ -360,6 +360,9 @@ private:
     std::vector<int32_t> cls_layer_busy_res_;
     std::vector<int32_t> cls_total_res_;
     std::vector<int32_t> cls_active_layers_;
+    /* Per-class count of off-card HostPinned/SSD units; while non-zero, step() avoids swapping
+     * PeerVRAM units into VRAM (which would demote a VRAM resident into slower host RAM). */
+    std::vector<int32_t> cls_host_off_;
     bool layer_can_demote(int32_t c, int32_t l) const {
         if (c < 0 || l < 0 || l >= n_layer_ || params_.layer_floor_frac <= 0.0f) return true;
         const int32_t active = cls_active_layers_[(size_t)c];

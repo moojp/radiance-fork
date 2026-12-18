@@ -162,6 +162,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
                 (long long)cfg.prefill_span, (long long)g.shared_tok, (long long)g.quantum);
         return RAD_E_INVAL;
     }
+    g.top_k = prog.meta.n_expert_used;
 
     /* One full quantum must fit in one step; otherwise no chunk ends on a boundary and
      * checkpoints land wherever a step ends (§7.3). */
