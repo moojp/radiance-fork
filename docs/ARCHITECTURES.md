@@ -27,6 +27,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
 | `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/relicy2k` | `relicy2k` | Relic-Y2K-20B-Chat, sliding and full attention with distinct RoPE bases, BF16 or IQ8R-V4 |
 | `arch/laguna` | `laguna` | Poolside Laguna S 2.1 (118B-A8B): 48 hybrid global/SWA layers, per-head softplus gates, sigmoid top-10 over 256 experts plus a shared expert. BF16 with a GPTQ-calibrated IQR-V4 expert recipe and a DFlash drafter |
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
 | `arch/lfm2_bf16`, `lfm3_bf16` | `lfm2`, `lfm3` | LiquidAI LFM2 / LFM2-VL and LFM3-1.7B (BF16 / IQ8R) |
@@ -124,6 +125,42 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 ---
 
 ## Per-Model Notes & Traps
+
+### Relic-Y2K-20B-Chat (`relicy2k`)
+
+The [General Reasoning checkpoint](https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat/tree/cbaa70b4916569483293b65ea74b383b87b7364f) reports `model_type=qwen3` and `architectures=["Y2kSwaForCausalLM"]`. Each group of five layers uses four 1,024-token windows (RoPE base 10,000) followed by one full-attention layer (base 1,000,000). Both use absolute positions and Q/K RMSNorm.
+
+Set `CHECKPOINT` to the local checkpoint directory. For BF16, omit the recipe and use a separate output file. Add `--plan-only` to inspect the mapping without writing weights.
+
+```sh
+export RADIANCE_HOME="$PWD/build/radiance_home"
+build/bin/rad-convert "$CHECKPOINT" --cpu --kernels libref --max-spec 0 \
+    --chat-template "$CHECKPOINT/chat_template.jinja" -o relic-bf16.rad
+```
+
+For IQ8R-V4, set `CALIB` to the directory of BF16-domain RADGRAM2 files for this checkpoint (see [calibration](TOOLS.md)). The [recipe](../data/recipes/relic-y2k-20b-iq8r-v4.recipe) rotates the transformer linears with FWHT128, leaves the int8 output head unrotated and keeps the token embeddings in BF16.
+
+```sh
+CALIB="${CALIB:?set CALIB to the Gram directory}" build/bin/rad-convert "$CHECKPOINT" \
+    --cpu --kernels libref --max-spec 0 --chat-template "$CHECKPOINT/chat_template.jinja" \
+    --recipe data/recipes/relic-y2k-20b-iq8r-v4.recipe -o relic-iq8r.rad
+```
+
+Use one GPU for IQ8R-V4. The 22,400-wide down projection has 175 groups of 128, so equal TP2 shards would split a scale group. For a 32 GiB card, save this as `relic.yaml` and run `build/bin/radiance --config relic.yaml` from the directory containing the container.
+
+```yaml
+models:
+  chaty2k:
+    model: relic-iq8r.rad
+    tp: 1
+    cards: [0]
+    placement: all_vram
+    max-model-len: 32768
+    max-num-batched-tokens: 512
+    max-num-seqs: 1
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+```
 
 ### Poolside Laguna S 2.1 (`laguna`)
 

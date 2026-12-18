@@ -293,6 +293,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     if (const char* mt = gs("model_type")) {
         out->arch.clear();
         for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
+        /* Relic uses Qwen3's config class, but has its own causal attention schedule.
+         * Select it before the Qwen3 retrieval metadata pass. */
+        if (std::strcmp(mt, "qwen3") == 0) {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "Y2kSwaForCausalLM") == 0) out->arch = "relicy2k";
+        }
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
          * its tower. `model_type` stays in the free-form keys. */
         if (out->arch == "lfm2vl") out->arch = "lfm2";

@@ -526,3 +526,10 @@ Parts of the DeepSeek-V4.1-Flash support are ported from mikoskinen/r9700-exact-
 (core/engine_bringup.cpp, tools/rad_sidecar.cpp), and the scheduler's depth-0 and lookup / head
 hybrid drafting (core/sched/draft.cpp, core/sched/scheduler.cpp). The commits each came from are
 named in this repository's history.
+
+Relic-Y2K
+---------
+
+The relicy2k architecture, checkpoint dispatch, IQ8R-V4 recipe and tests are adapted
+from Brilliance (https://github.com/adamczhang/Brilliance), Apache License 2.0.
+The model weights and tokenizer belong to General Reasoning and are distributed separately.

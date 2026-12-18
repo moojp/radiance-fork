@@ -653,6 +653,19 @@ TEST(alternatives_take_the_first_tensor_present) {
     expect_resolve_fail(ck, prog, "unmapped", nullptr, RAD_E_NOTFOUND);
 }
 
+TEST(relicy2k_dispatch_requires_the_exact_qwen3_architecture) {
+    for (bool relic : {false, true}) {
+        const std::string dir = fresh_dir();
+        write_file(dir + "/config.json", relic
+            ? R"({"model_type":"qwen3","architectures":["Y2kSwaForCausalLM"]})"
+            : R"({"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]})");
+        write_shard(dir + "/model.safetensors", {bf16("a.weight", {2, 3}, 0.0f)});
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string(relic ? "relicy2k" : "qwen3"));
+    }
+}
+
 TEST(qwen3_retrieval_modules_preserve_task_and_namespaced_metadata) {
     for (bool rerank : {false, true}) {
         const std::string dir = fresh_dir();
