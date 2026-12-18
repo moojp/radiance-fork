@@ -213,8 +213,11 @@ void run(bool bf16, int64_t world = 1) {
         Pass p = rig.fill(r0, rows, (uint32_t)(11 + pi));
         const int64_t slots = p.off[(size_t)rig.ne];   /* the live slots */
         live_total += slots;
-        rig.m.calib_rows_pass(&rig.ctx, r0, rows);
-        rig.m.calib_rows_experts(&rig.ctx, p.off, r0);
+        std::vector<int32_t> off;     /* the one read of the pass's offsets, shared by every consumer */
+        REQUIRE(rig.m.calib_read_offsets(&rig.ctx, rows * rig.k, &off));
+        CHECK(off == p.off);
+        rig.m.calib_rows_pass(&rig.ctx, r0, rows, off[(size_t)rig.ne]);
+        rig.m.calib_rows_experts(&rig.ctx, off, r0);
         for (int64_t t = 0; t < rows; ++t)
             want_pgu.insert(want_pgu.end(), rig.hx.begin() + (r0 + t) * E, rig.hx.begin() + (r0 + t + 1) * E);
         want_pdn.insert(want_pdn.end(), rig.ex.begin(), rig.ex.begin() + slots * K);
@@ -276,6 +279,19 @@ TEST(moe_row_samples_hold_each_experts_rows_fp8_experts) { run(false); }
 /* Expert parallel x4: the pooled down sample holds only this rank's live rows (the run on the card had 75 % empty rows without this). */
 TEST(expert_parallel_pooled_down_rows_are_the_live_slots_only_bf16) { run(true, 4); }
 TEST(expert_parallel_pooled_down_rows_are_the_live_slots_only_fp8) { run(false, 4); }
+
+/* Offsets that do not describe the pass's sorted rows are refused, loudly, rather than read as "all slots live"
+ * (which would fill the pooled down sample with empty rows). */
+TEST(offsets_that_do_not_fit_the_pass_are_refused) {
+    Rig rig(true, 24, 16);
+    Pass p = rig.fill(0, 20, 5);
+    std::vector<int32_t> off;
+    CHECK(rig.m.calib_read_offsets(&rig.ctx, 20 * rig.k, &off));
+    CHECK(!rig.m.calib_read_offsets(&rig.ctx, p.off[(size_t)rig.ne] - 1, &off));   /* ends past the sorted rows */
+    int32_t bad = 7;
+    std::memcpy(bufs()[rig.m.w.eoff].data(), &bad, 4);                              /* does not start at 0 */
+    CHECK(!rig.m.calib_read_offsets(&rig.ctx, 20 * rig.k, &off));
+}
 
 /* A per-expert cap below an expert's rows keeps exactly the cap, drawn from that expert's stream only. */
 TEST(moe_expert_sample_is_a_reservoir_over_the_experts_own_rows) {
