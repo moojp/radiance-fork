@@ -25,6 +25,8 @@ namespace {
 /* An entry's flags (docs/OPS.md, flow_euler): RadGenBatch's RAD_GEN_F_* values, restated because a
  * kernel library compiles against rad_abi.h, not the run phase's header. */
 enum { kFirst = 1, kInpaint = 2, kPreview = 4 };
+/* RadGenBatch::samp_coef's columns a row. */
+constexpr int kCoefN = 8;
 
 inline float rbf(float v) { return round_dt(RAD_BF16, v); }
 
@@ -431,7 +433,13 @@ int ref_randn_lanes(const RadArgs* a, RadStream) {
  * latent -- to the lane's preview rows; kInpaint puts the kept region back afterwards:
  * x' = bf16(m x' + (1 - m)((1 - sigma_next) src + sigma_next noise)), m the lane's mask row and
  * noise the image's own stream (randn_lanes). At the last step sigma_next is 0 and the kept
- * region is the picture's latent exactly. */
+ * region is the picture's latent exactly.
+ *
+ * With `sampler`, `step`, `coef` and `hist`, an entry whose sampler is not 0 steps by its coef
+ * row instead (RadGenBatch::samp_coef), in f32, each product and sum rounded once in this order:
+ * D = x - sigma v', D1 = k1 (D - H0) and D2 = k2 (D1 - H1) (0 where k is 0), then
+ * x' = bf16(cx x + cd D + c1 D1 + c2 D2 + cz z), z the seed's stream 1 + step; `hist` [rows, 2n]
+ * f32 holds H0 | H1 and takes D | D1. */
 int ref_flow_euler(const RadArgs* a, RadStream) {
     /* inp, mask and preview are optional: a sampler without repaint or previews passes none. */
     if (!have(a, 9) || !t_in(a, 11)) return RAD_E_INVAL;
@@ -441,6 +449,7 @@ int ref_flow_euler(const RadArgs* a, RadStream) {
     const RadTensor *inp = t_in(a, 9), *mask = t_in(a, 10);
     const RadTensor *st = t_in(a, 11);
     const RadTensor *pv = t_in(a, 12);
+    const RadTensor *smp = t_in(a, 13), *stp = t_in(a, 14), *cf = t_in(a, 15), *hs = t_in(a, 16);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     const int64_t renorm = p_int(a, "renorm", 0);
     if (renorm != 0 && renorm != 1) return RAD_E_INVAL;
@@ -465,6 +474,16 @@ int ref_flow_euler(const RadArgs* a, RadStream) {
         const float dts = round_dt(dt, sn - s);
         if ((f & kInpaint) && (!inp || !mask)) return RAD_E_INVAL;
         if ((f & kPreview) && !pv) return RAD_E_INVAL;
+        const bool gen = smp && numel(smp) > e && ld_int(smp->dtype, smp->data, offlin(smp, e));
+        if (gen && (!stp || !cf || !hs || numel(stp) <= e || numel(cf) < (e + 1) * kCoefN ||
+                    rows_of(hs, 2 * n) < st_rows))
+            return RAD_E_INVAL;
+        float cr[kCoefN] = {};
+        uint64_t stream = 0;
+        if (gen) {
+            for (int j = 0; j < kCoefN; ++j) cr[j] = ldt(cf, offlin(cf, e * kCoefN + j));
+            stream = (uint64_t)(uint32_t)(1 + ld_int(stp->dtype, stp->data, offlin(stp, e)));
+        }
         REF_PAR_FOR(len * n * 8)
         for (int64_t k = 0; k < len; ++k) {
             const int64_t vb = rowoff(v, b0 + k, n), vs = laststride(v);
@@ -494,7 +513,26 @@ int ref_flow_euler(const RadArgs* a, RadStream) {
                     const int64_t pb = rowoff(pv, L * stride + k, n);
                     stt(pv, pb + c * laststride(pv), x - s * vv);
                 }
-                float xn = round_dt(dt, x + round_dt(dt, dts * vv));
+                float xn;
+                if (gen) {
+                    const int64_t hb = rowoff(hs, L * stride + k, 2 * n), hss = laststride(hs);
+                    const float D = x - s * vv;
+                    const float D1 = cr[4] != 0.0f ? cr[4] * (D - ldt(hs, hb + c * hss)) : 0.0f;
+                    const float D2 = cr[5] != 0.0f ? cr[5] * (D1 - ldt(hs, hb + (n + c) * hss))
+                                                   : 0.0f;
+                    const float z = cr[6] != 0.0f
+                                        ? rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c))
+                                        : 0.0f;
+                    float y = cr[0] * x + cr[1] * D;
+                    y = y + cr[2] * D1;
+                    y = y + cr[3] * D2;
+                    y = y + cr[6] * z;
+                    stt(hs, hb + c * hss, D);
+                    stt(hs, hb + (n + c) * hss, D1);
+                    xn = round_dt(dt, y);
+                } else {
+                    xn = round_dt(dt, x + round_dt(dt, dts * vv));
+                }
                 if (f & kInpaint) {
                     const float m = ldt(mask, offlin(mask, L * stride + k));
                     const float src = ldt(inp, rowoff(inp, L * stride + k, n) + c * laststride(inp));

@@ -43,6 +43,8 @@ namespace {
 /* An entry's flags (docs/OPS.md, flow_euler): RadGenBatch's RAD_GEN_F_* values, restated as
  * libref restates them, since a kernel library compiles against rad_abi.h only. */
 enum { kFirst = 1, kInpaint = 2, kPreview = 4 };
+/* RadGenBatch::samp_coef's columns a row. */
+constexpr int kCoefN = 8;
 
 /* Entry `i` of a cu_seqlens operand, and the entry owning row `r` (libref's linear scan). */
 inline int64_t cu_at(const RadTensor* cu, int64_t i) { return ldi(cu, offlin(cu, i)); }
@@ -543,13 +545,16 @@ AVX_KERNEL(randn_lanes) {
  * flag 4 writes x - sigma v' to the lane's preview, and flag 2 restores the kept region,
  * x' = bf16(m x' + (1 - m)((1 - sigma_next) src + sigma_next noise)). inp, mask and preview are
  * optional, as in libref: an entry whose flags need one that is absent is refused. Every entry is
- * checked before any lane is written. */
+ * checked before any lane is written. An entry whose `sampler` is not 0 steps by its `coef` row,
+ * libref's f32 arithmetic element by element, `keep` holding each product to its own rounding. */
 AVX_KERNEL(flow_euler) {
     if (!rad_args_have(a, 9) || !rad_arg_in(a, 11)) return RAD_E_INVAL;
     const RadTensor *V = &a->t[0], *sg = &a->t[1], *sgn = &a->t[2], *cfg = &a->t[3];
     const RadTensor *pair = &a->t[4], *lane = &a->t[5], *fl = &a->t[6], *seed = &a->t[7];
     const RadTensor *cu = &a->t[8], *inp = rad_arg_in(a, 9), *mask = rad_arg_in(a, 10);
     const RadTensor *st = &a->t[11], *pv = rad_arg_in(a, 12);
+    const RadTensor *smp = rad_arg_in(a, 13), *stp = rad_arg_in(a, 14), *cf = rad_arg_in(a, 15);
+    const RadTensor *hs = rad_arg_in(a, 16);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     const int64_t renorm = p_int(a, "renorm", 0);
     if (renorm != 0 && renorm != 1) return RAD_E_INVAL;
@@ -569,6 +574,10 @@ AVX_KERNEL(flow_euler) {
             return RAD_E_SHAPE;
         const int64_t f = ldi(fl, offlin(fl, e));
         if (((f & kInpaint) && (!inp || !mask)) || ((f & kPreview) && !pv)) return RAD_E_INVAL;
+        if (smp && numel(smp) > e && ldi(smp, offlin(smp, e)) &&
+            (!stp || !cf || !hs || numel(stp) <= e || numel(cf) < (e + 1) * kCoefN ||
+             rows_of(hs, 2 * n) < st_rows))
+            return RAD_E_INVAL;
     }
     const uint32_t dt = st->dtype;
     for (int64_t e = 0; e < n_seq; ++e) {
@@ -583,6 +592,13 @@ AVX_KERNEL(flow_euler) {
         const uint64_t sd = seed_of(seed, e);
         const float dts = narrow1(dt, sn - s);
         const float one_sn = 1.0f - sn;
+        const bool gen = smp && numel(smp) > e && ldi(smp, offlin(smp, e));
+        float cr[kCoefN] = {};
+        uint64_t stream = 0;
+        if (gen) {
+            for (int j = 0; j < kCoefN; ++j) cr[j] = ldt(cf, offlin(cf, e * kCoefN + j));
+            stream = (uint64_t)(uint32_t)(1 + ldi(stp, offlin(stp, e)));
+        }
         AVX_PARALLEL_FOR_IF(len * n * 8 >= AVX_PAR_MIN)
         for (int64_t k = 0; k < len; ++k) {
             float* buf = scratch_f32((size_t)(5 * n + 80));
@@ -629,7 +645,26 @@ AVX_KERNEL(flow_euler) {
                 for (; c < n; ++c) tmp[c] = x[c] - keep(s * vv[c]);
                 out_row(pv, rowoff(pv, L * stride + k, n), n, tmp);
             }
-            {
+            if (gen) {
+                const int64_t hb = rowoff(hs, L * stride + k, 2 * n), hss = laststride(hs);
+                for (int64_t c = 0; c < n; ++c) {
+                    const float D = x[c] - keep(s * vv[c]);
+                    const float D1 = cr[4] != 0.0f ? cr[4] * (D - ldt(hs, hb + c * hss)) : 0.0f;
+                    const float D2 = cr[5] != 0.0f
+                                         ? cr[5] * (D1 - ldt(hs, hb + (n + c) * hss)) : 0.0f;
+                    const float z = cr[6] != 0.0f
+                                        ? rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c))
+                                        : 0.0f;
+                    float y = keep(cr[0] * x[c]) + keep(cr[1] * D);
+                    y = y + keep(cr[2] * D1);
+                    y = y + keep(cr[3] * D2);
+                    y = y + keep(cr[6] * z);
+                    stt(hs, hb + c * hss, D);
+                    stt(hs, hb + (n + c) * hss, D1);
+                    u[c] = y;
+                }
+                narrow_row(dt, u, n, tmp);
+            } else {
                 const vf vd = vf_set1(dts);
                 int64_t c = 0;
                 for (; c + VF_N <= n; c += VF_N) vf_storeu(u + c, vf_mul(vd, vf_loadu(vv + c)));

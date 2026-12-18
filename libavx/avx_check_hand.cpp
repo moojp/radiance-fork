@@ -2113,6 +2113,28 @@ void gen_cases(std::vector<Hand>& hs) {
              .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
             hs.push_back(std::move(h));
         }
+        for (const int64_t n : { 64, 37 }) {
+            /* The coef-row step (LCM, ER-SDE): entry 0 guided with a preview and a repaint,
+             * entry 2 by its row with a repaint, entry 3 Euler; noise and both differences. */
+            static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
+            static const float kCoef[32] = { 0.25f, 0.7f, 0.3f, -0.2f, 1.5f, 2.5f, 0.4f, 0.0f,
+                                             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                             0.0f, 0.6f, 0.0f, 0.0f, 0.0f, 0.0f, 0.4f, 0.0f,
+                                             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            add(hs, ("coef rows, guided, repainted, previewed, n " + std::to_string(n) + sfx)
+                       .c_str(), "flow_euler", 0.0).df(dt, { 17, n }, 221)
+                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
+                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
+                .fc(RAD_F32, { 4 }, 3.5f).idx({ 1, -2, -1, -1 })
+                .idx({ 0, 1, 2, 3 }).idx({ 6, 0, 2, 0 }).raw(RAD_U32, { 8 }, kSeeds)
+                .idx({ 0, 5, 10, 13, 17 }).df(dt, { 24, n }, 222)
+                .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
+                .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true)
+                .idx({ 4, 0, 3, 0 }).idx({ 2, 0, 5, 0 })
+                .dense(RAD_F32, { 4, 8 }, [](int64_t i) { return kCoef[i]; })
+                .df(RAD_F32, { 24, 2 * n }, 235, true).pi("M", 17).pi("n", n).pi("stride", 6)
+                .ps("dtype", dn);
+        }
         {
             Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
             h.none().none()

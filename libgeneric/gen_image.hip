@@ -398,12 +398,34 @@ __global__ __launch_bounds__(kT) void randn_lanes_kernel(
         rad_philox_normal(seed_of(seed, e), (uint64_t)i));
 }
 
+// A step by the entry's samp_coef row (libref's ref_flow_euler): D = x - sigma v, D1 and D2 its
+// divided differences against the lane's last D and D1 in `hs` ([rows, 2n] f32), which this
+// step's replace, then the coefficients' sum before the state's rounding.
+__device__ __forceinline__ float flow_coef_step(const float* __restrict__ cr, float x, float s,
+                                                float vv, float* __restrict__ h0,
+                                                float* __restrict__ h1, uint64_t sd,
+                                                uint64_t stream, uint64_t idx) {
+    const float D = x - s * vv;
+    const float D1 = cr[4] != 0.0f ? cr[4] * (D - *h0) : 0.0f;
+    const float D2 = cr[5] != 0.0f ? cr[5] * (D1 - *h1) : 0.0f;
+    const float z = cr[6] != 0.0f ? rad_philox_normal_s(sd, stream, idx) : 0.0f;
+    float y = cr[0] * x + cr[1] * D;
+    y = y + cr[2] * D1;
+    y = y + cr[3] * D2;
+    y = y + cr[6] * z;
+    *h0 = D;
+    *h1 = D1;
+    return bfr(y);
+}
+
 __global__ __launch_bounds__(kT) void flow_euler_kernel(
     const uint16_t* __restrict__ v, const float* __restrict__ sg, const float* __restrict__ sgn,
     const float* __restrict__ cfg, const int* __restrict__ pair, const int* __restrict__ lane,
     const int* __restrict__ flags, const uint32_t* __restrict__ seed, const int* __restrict__ cu,
     const uint16_t* __restrict__ inp, const float* __restrict__ mask, uint16_t* __restrict__ st,
-    uint16_t* __restrict__ pv, int n, int stride, int v_ld, int i_ld, int st_ld, int pv_ld) {
+    uint16_t* __restrict__ pv, const int* __restrict__ smp, const int* __restrict__ stp,
+    const float* __restrict__ cf, float* __restrict__ hs, int n, int stride, int v_ld, int i_ld,
+    int st_ld, int pv_ld, int h_ld) {
     const int e = blockIdx.y;
     const int pr = pair[e];
     if (pr == -2) return;
@@ -422,7 +444,14 @@ __global__ __launch_bounds__(kT) void flow_euler_kernel(
     const size_t so = ((size_t)L * stride + k) * st_ld + c;
     const float x = bf2f(st[so]);
     if ((f & 4) && pv) pv[((size_t)L * stride + k) * pv_ld + c] = f32_to_bf16(x - s * vv);
-    float xn = bfr(x + bfr(bfr(sn - s) * vv));
+    float xn;
+    if (smp && smp[e]) {
+        float* h = hs + ((size_t)L * stride + k) * h_ld;
+        xn = flow_coef_step(cf + 8 * e, x, s, vv, h + c, h + n + c, seed_of(seed, e),
+                            (uint64_t)(uint32_t)(1 + stp[e]), (uint64_t)i);
+    } else {
+        xn = bfr(x + bfr(bfr(sn - s) * vv));
+    }
     if ((f & 2) && inp && mask) {
         const float m = mask[(size_t)L * stride + k];
         const float src = bf2f(inp[((size_t)L * stride + k) * i_ld + c]);
@@ -437,7 +466,9 @@ __global__ __launch_bounds__(kT) void flow_euler_renorm_kernel(
     const float* __restrict__ cfg, const int* __restrict__ pair, const int* __restrict__ lane,
     const int* __restrict__ flags, const uint32_t* __restrict__ seed, const int* __restrict__ cu,
     const uint16_t* __restrict__ inp, const float* __restrict__ mask, uint16_t* __restrict__ st,
-    uint16_t* __restrict__ pv, int n, int stride, int v_ld, int i_ld, int st_ld, int pv_ld) {
+    uint16_t* __restrict__ pv, const int* __restrict__ smp, const int* __restrict__ stp,
+    const float* __restrict__ cf, float* __restrict__ hs, int n, int stride, int v_ld, int i_ld,
+    int st_ld, int pv_ld, int h_ld) {
     const int e = blockIdx.y;
     const int pr = pair[e];
     if (pr == -2) return;
@@ -473,7 +504,14 @@ __global__ __launch_bounds__(kT) void flow_euler_renorm_kernel(
         const size_t so = ((size_t)L * stride + k) * st_ld + c;
         const float x = bf2f(st[so]);
         if ((f & 4) && pv) pv[((size_t)L * stride + k) * pv_ld + c] = f32_to_bf16(x - s * vv);
-        float xn = bfr(x + bfr(dts * vv));
+        float xn;
+        if (smp && smp[e]) {
+            float* h = hs + ((size_t)L * stride + k) * h_ld;
+            xn = flow_coef_step(cf + 8 * e, x, s, vv, h + c, h + n + c, seed_of(seed, e),
+                                (uint64_t)(uint32_t)(1 + stp[e]), (uint64_t)(k * n + c));
+        } else {
+            xn = bfr(x + bfr(dts * vv));
+        }
         if ((f & 2) && inp && mask) {
             const float m = mask[(size_t)L * stride + k];
             const float src = bf2f(inp[((size_t)L * stride + k) * i_ld + c]);
@@ -1244,21 +1282,28 @@ extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {
     const RadTensor *pair = gen_opt(a, 4), *lane = gen_opt(a, 5), *fl = gen_opt(a, 6);
     const RadTensor *seed = gen_opt(a, 7), *cu = gen_opt(a, 8), *inp = gen_opt(a, 9);
     const RadTensor *mask = gen_opt(a, 10), *st = gen_opt(a, 11), *pv = gen_opt(a, 12);
+    const RadTensor *smp = gen_opt(a, 13), *stp = gen_opt(a, 14), *cf = gen_opt(a, 15);
+    const RadTensor *hs = gen_opt(a, 16);
     if (!v || !sg || !sgn || !cfg || !pair || !lane || !fl || !seed || !cu || !st)
         return GEN_NO(RAD_E_INVAL);
+    if (smp && (!stp || !cf || !hs)) return GEN_NO(RAD_E_INVAL);
     if (!is_bf16(v) || !is_bf16(st) || (pv && !is_bf16(pv)) || (inp && !is_bf16(inp)) ||
-        (mask && mask->dtype != RAD_F32))
+        (mask && mask->dtype != RAD_F32) || (cf && cf->dtype != RAD_F32) ||
+        (hs && hs->dtype != RAD_F32))
         return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", 0), stride = gen_geti_or(a, "stride", 0);
     const long long renorm = gen_geti_or(a, "renorm", 0);
     if (renorm != 0 && renorm != 1) return GEN_NO(RAD_E_INVAL);
-    long long rv = 0, rst = 0, rp = 0, ri = 0, n_seq = 0;
+    long long rv = 0, rst = 0, rp = 0, ri = 0, rh = 0, n_seq = 0;
     const long long vl = gen_rows_pitch(v, n, &rv), sl = gen_rows_pitch(st, n, &rst);
     const long long pl = pv ? gen_rows_pitch(pv, n, &rp) : 0;
     const long long il = inp ? gen_rows_pitch(inp, n, &ri) : 0;
-    if (vl < 0 || sl < 0 || pl < 0 || il < 0) return GEN_NO(RAD_E_STRIDE);
+    const long long hl = hs ? gen_rows_pitch(hs, 2 * n, &rh) : 0;
+    if (vl < 0 || sl < 0 || pl < 0 || il < 0 || hl < 0) return GEN_NO(RAD_E_STRIDE);
     IMG_NEED(check_seq_scalars(n, stride, cu, seed, &n_seq, { sg, sgn, cfg, pair, lane, fl }));
-    if (rst < stride || (pv && rp < rst) || (inp && ri < rst) || (mask && gen_numel(mask) < rst))
+    if (rst < stride || (pv && rp < rst) || (inp && ri < rst) || (mask && gen_numel(mask) < rst) ||
+        (smp && (gen_numel(smp) < n_seq || gen_numel(stp) < n_seq ||
+                 gen_numel(cf) < 8 * n_seq || rh < rst)))
         return GEN_NO(RAD_E_SHAPE);
     if (renorm) {
         const unsigned rblocks = (unsigned)((stride + (kT / 32) - 1) / (kT / 32));
@@ -1268,8 +1313,10 @@ extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {
                         (const int*)fl->data, (const uint32_t*)seed->data, (const int*)cu->data,
                         inp ? (const uint16_t*)inp->data : nullptr,
                         mask ? (const float*)mask->data : nullptr, (uint16_t*)st->data,
-                        pv ? (uint16_t*)pv->data : nullptr, (int)n, (int)stride, (int)vl, (int)il,
-                        (int)sl, (int)pl);
+                        pv ? (uint16_t*)pv->data : nullptr, smp ? (const int*)smp->data : nullptr,
+                        stp ? (const int*)stp->data : nullptr,
+                        cf ? (const float*)cf->data : nullptr, hs ? (float*)hs->data : nullptr,
+                        (int)n, (int)stride, (int)vl, (int)il, (int)sl, (int)pl, (int)hl);
     }
     return gen_emit(s, flow_euler_kernel, dim3(blocks_for(stride * n), (unsigned)n_seq), dim3(kT),
                     0, (const uint16_t*)v->data, (const float*)sg->data, (const float*)sgn->data,
@@ -1277,8 +1324,10 @@ extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {
                     (const int*)fl->data, (const uint32_t*)seed->data, (const int*)cu->data,
                     inp ? (const uint16_t*)inp->data : nullptr,
                     mask ? (const float*)mask->data : nullptr, (uint16_t*)st->data,
-                    pv ? (uint16_t*)pv->data : nullptr, (int)n, (int)stride, (int)vl, (int)il,
-                    (int)sl, (int)pl);
+                    pv ? (uint16_t*)pv->data : nullptr, smp ? (const int*)smp->data : nullptr,
+                    stp ? (const int*)stp->data : nullptr, cf ? (const float*)cf->data : nullptr,
+                    hs ? (float*)hs->data : nullptr, (int)n, (int)stride, (int)vl, (int)il,
+                    (int)sl, (int)pl, (int)hl);
 }
 
 extern "C" int gen_rad_kd_input(const RadArgs* a, RadStream s) {

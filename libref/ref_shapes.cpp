@@ -2953,7 +2953,10 @@ SHAPE_FN(flow_euler) {
     return Opd().bf16({ M, n }).f32({ S }).f32({ S }).f32({ S }).idx({ S }, S)
         .idx_u({ S }, REF_LANES).idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30).cu(S)
         .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st }).bf16({ REF_LANES * st, n })
-        .bf16({ REF_LANES * st, n }).finish("flow_euler", operand, out);
+        .bf16({ REF_LANES * st, n })
+        /* Some entries by a coef row (sampler 1), the rest Euler. */
+        .idx({ S }, 2).idx({ S }, 100).f32({ S, 8 }).f32({ REF_LANES * st, 2 * n })
+        .finish("flow_euler", operand, out);
 }
 
 /* The k-diffusion sampler's two ops over flow_euler's entries: two equal-length entries where M

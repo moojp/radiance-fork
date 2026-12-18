@@ -10282,6 +10282,39 @@ TEST(flow_euler_guides_previews_and_repaints_as_stated) {
     CHECK_EQ(state.at(8), 7.0f); CHECK_EQ(state.at(9), 8.0f);
 }
 
+/* flow_euler by a coef row: entry 0 (sampler 4) steps on D = x - sigma v with its divided
+ * differences against the lane's history, which takes D and D1; entry 1 (sampler 0) is the Euler
+ * step as before and leaves its history alone. No noise (cz 0). */
+TEST(flow_euler_steps_by_a_coef_row_and_keeps_its_history) {
+    const int64_t n = 2, st = 1;
+    T v(RAD_BF16, {2, n}); v.f({1, -2, 1, 1});
+    T sg(RAD_F32, {2}); sg.f({0.5f, 1});
+    T sgn(RAD_F32, {2}); sgn.f({0.25f, 0.5f});
+    T cfg(RAD_F32, {2}); cfg.f({1, 1});
+    T pair(RAD_I32, {2}); pair.n({-1, -1});
+    T lane(RAD_I32, {2}); lane.n({0, 1});
+    T fl(RAD_I32, {2}); fl.n({0, 0});
+    T sd(RAD_U32, {2, 2}); sd.n({1, 2, 3, 4});
+    T cu(RAD_I32, {3}); cu.n({0, 1, 2});
+    T state(RAD_BF16, {2 * st, n}); state.f({2, 4, 1, 1});
+    T smp(RAD_I32, {2}); smp.n({4, 0});
+    T stp(RAD_I32, {2}); stp.n({2, 0});
+    T coef(RAD_F32, {2, 8});
+    coef.f({0.5f, 0.25f, 2, 4, 0.5f, 2, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0});
+    T hist(RAD_F32, {2 * st, 2 * n}); hist.f({1, 2, 0.25f, 0.5f, 9, 9, 9, 9});
+    CHECK_OK(run("flow_euler", A().t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(sd).t(cu)
+                 .tnull().tnull().t(state).tnull().t(smp).t(stp).t(coef).t(hist)
+                 .i("M", 2).i("n", n).i("stride", st).s("dtype", "bf16")));
+    /* D = [1.5, 5], D1 = 0.5 (D - [1, 2]) = [0.25, 1.5], D2 = 2 (D1 - [0.25, 0.5]) = [0, 2];
+     * x' = 0.5 x + 0.25 D + 2 D1 + 4 D2 = [1 + 0.375 + 0.5, 2 + 1.25 + 3 + 8]. */
+    CHECK_EQ(state.at(0), 1.875f); CHECK_EQ(state.at(1), 14.25f);
+    CHECK_EQ(hist.at(0), 1.5f); CHECK_EQ(hist.at(1), 5.0f);
+    CHECK_EQ(hist.at(2), 0.25f); CHECK_EQ(hist.at(3), 1.5f);
+    /* Entry 1: Euler, x' = x - 0.5 v; its history is untouched. */
+    CHECK_EQ(state.at(2), 0.5f); CHECK_EQ(state.at(3), 0.5f);
+    CHECK_EQ(hist.at(4), 9.0f);
+}
+
 /* flow_euler with renorm=1 rescales guided comb velocity to ||v_cond||_2 per token row, leaves
  * unguided rows unchanged, and refuses invalid renorm values with RAD_E_INVAL. */
 TEST(flow_euler_renorm_rescales_guided_velocity_to_cond_norm) {
