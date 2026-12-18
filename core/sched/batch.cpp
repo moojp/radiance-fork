@@ -1451,6 +1451,66 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         }
     }
 
+    /* RadBatch::ckpt_next: how far past this chunk's end the nearest position lies at which the
+     * same sequence could write a snapshot -- the next interval checkpoint, the next grid position
+     * when --prefix-resume exact cuts the prompt at a cold run's chunk starts, the request's own
+     * Request::checkpoint_at, or where its chat history ends. A plugin that skips prompt layers
+     * reads it so a snapshot's window chain is never taken over rows those skipped chunks would
+     * have written (arch/deepseek41/deepseek41.cpp, ced_skip_after_layer).
+     *
+     * Conservative: every candidate is snapped down to a quantum (which can only move it closer),
+     * both tail positions a geometry can choose (the target rounded down to a quantum, and under a
+     * sliding window the target less one quantum and a block) are candidates whether or not the
+     * scheduler will write them, the extent is the one the chunk plan and the lookahead cover
+     * (prompt and output, so a re-prefill after preemption sees them too), and a geometry that plans
+     * snapshots at positions this cannot name reports 0, which a plugin must treat as "here". -1
+     * means no snapshot before the prompt ends. The answer is capped at the lookahead's own bound
+     * (`at least this far`): the plugin compares it with a margin below that bound, and a key over
+     * the field stays stable at the far end. */
+    int64_t ckpt_next = 0;
+    if (n_seq > 0 && plan.draft_pass == 0 && plan.tok_shift == 0) {
+        const StepEntry& e = plan.e[(size_t)(n_seq - 1)];
+        if (e.req && e.is_prefill) {
+            const int64_t end   = (int64_t)e.ctx_len + e.n_tokens;
+            /* The extent the lookahead above and the chunk planner use: a re-prefill after
+             * preemption continues into the sequence's own output. */
+            const int64_t total = (int64_t)e.req->prompt.size() + (int64_t)e.req->output.size();
+            const int64_t Q     = geo_.quantum > 0 ? geo_.quantum : 1;
+            int64_t best = -1;
+            const auto take = [&](int64_t pos) {
+                pos = pos / Q * Q;
+                /* A snapshot at this chunk's own end is this chunk's checkpoint (the entry's
+                 * ckpt_tok). */
+                if (pos <= end || pos >= total) return;
+                if (best < 0 || pos < best) best = pos;
+            };
+            if (geo_.checkpoints()) {
+                const int64_t I = geo_.checkpoint_interval;
+                take((end / I + 1) * I);
+                if (geo_.exact && geo_.grid > 0)
+                    take(end < geo_.grid_origin
+                             ? geo_.grid_origin
+                             : geo_.grid_origin +
+                                   ((end - geo_.grid_origin) / geo_.grid + 1) * geo_.grid);
+            } else if (geo_.window_ckpt || geo_.window_periodic) {
+                /* Window snapshots without an interval grid take positions plan_chunk picks; the
+                 * only one this cannot name is reported as "here". */
+                best = 0;
+            }
+            if (best != 0) {
+                if (e.req->checkpoint_at > 0) take(e.req->checkpoint_at);
+                if (e.req->history_end > 0) take(e.req->history_end);
+                /* The sequence's tail snapshot, where a next turn resumes: nearest resume rounds
+                 * the target down to a quantum, and a window geometry (KVManager's
+                 * has_window_snapshot) one quantum and a block below that. Either may be absent. */
+                take(total);
+                take(total - std::max<int64_t>(Q, 16));
+                ckpt_next = best < 0 ? -1
+                                     : std::min<int64_t>(best - end, k_ahead_chunks * max_tok_);
+            }
+        }
+    }
+
     /* build_groups consumes the manager's change marks, so any failure before every rank's
      * upload is issued must forget_tables(). */
     uint64_t bad_seq = 0;
@@ -1645,6 +1705,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.ckpt_cut = ck_cut;
         B.ckpt_cu = ck_cut > 0 ? on_rank(base, b0, s.d_ckcu) : nullptr;
         B.n_ahead = n_ahead;
+        B.ckpt_next = ckpt_next;
     }
     /* Record the flight behind everything reading this span: the upload and the derivation
      * copies. */

@@ -35,6 +35,7 @@
 #include <arch/rad_block_vit.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2278,6 +2279,32 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 }
 
 /* ------------------------------------------------------------------ declare */
+/* The CED prefill skip's two switches, read here so declare() can say which way they point and the
+ * step can honour them. See the comment over ced_skip_after_layer for what the skip is. */
+static bool ced_skip_enabled() {
+    const char* s = std::getenv("RADIANCE_DS41_CED_SKIP");
+    return !(s && s[0] == '0' && s[1] == '\0');
+}
+
+/* The layer the skip cuts after: the last layer that writes a global compressed/index KV, or -1
+ * when this model has none (nothing below it covers a chunk's tail). */
+static int ced_skip_layer(const Cfg& c) {
+    int max_src = -1;
+    for (int64_t s : c.kv_src)
+        if ((int)s > max_src) max_src = (int)s;
+    if (max_src < 0 || max_src + 1 >= c.n_layer) return -1;
+    /* An Engram layer above it reads n-gram tables the skip would leave unwritten. */
+    for (int64_t p : c.ple)
+        if (p > max_src) return -1;
+    return max_src;
+}
+
+/* The prompt tokens a chunk must have after it for the skip to be exact, and the tokens of the chain
+ * a snapshot or a logits row needs behind it. */
+static int64_t ced_skip_margin(const Cfg& c, int after) {
+    return (c.n_layer - after) * c.window;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
@@ -2522,10 +2549,80 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
         rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
+    {
+        const bool on = ced_skip_enabled();
+        const int after = ced_skip_layer(c);
+        const int64_t margin = after >= 0 ? ced_skip_margin(c, after) : 0;
+        const int64_t ahead = 2 * ctx->max_tok;
+        const bool starved = on && after >= 0 && ahead < margin;
+        rad_note(b, "CED prefill skip %s: a prompt chunk runs layers 0..%d and stops, when at least "
+                    "%lld tokens of the prompt follow it%s",
+                 on ? "on" : "off (RADIANCE_DS41_CED_SKIP=0)", after, (long long)margin,
+                 starved ? ": never at this --max-num-batched-tokens (its lookahead is below that)" : "");
+        if (!ctx->shape_probe && ctx->rank == 0) {
+            if (after < 0)
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off: this model has no "
+                                "layer whose KV covers a prompt chunk's tail\n");
+            else if (!on)
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off "
+                                "(RADIANCE_DS41_CED_SKIP=0): cold prefill runs every layer, about half "
+                                "the speed of the default\n");
+            else if (starved)
+                fprintf(stderr,
+                        "radiance: deepseek41: the CED prefill skip cannot engage at "
+                        "--max-num-batched-tokens %lld: a prompt chunk needs %lld tokens of prompt "
+                        "after it, and the lookahead is at most %lld; set --max-num-batched-tokens to "
+                        "%lld or more\n",
+                        (long long)ctx->max_tok, (long long)margin, (long long)ahead,
+                        (long long)((margin + 1) / 2));
+            else
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is on: a prompt chunk runs "
+                                "layers 0..%d and stops when at least %lld tokens of prompt follow it "
+                                "(RADIANCE_DS41_CED_SKIP=0 turns it off); a chunk that writes a "
+                                "checkpoint runs every layer, and so do the chunks in the %lld tokens "
+                                "below one\n",
+                        after, (long long)margin, (long long)margin);
+        }
+    }
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ step */
+static int ced_skip_after_layer(const Cfg& c, const RadBatch* batch) {
+    if (!ced_skip_enabled()) return -1;
+    if (!batch || batch->phase != RAD_PHASE_PREFILL || batch->n_seq != 1 || batch->n_tok <= 16 ||
+        batch->n_out != 0)
+        return -1;
+    if (batch->n_checkpoints != 0 || batch->ckpt_cut > 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: the CED skip is not taken on a chunk that writes a "
+                            "checkpoint; --checkpoint-interval above the chunk width lets the chunks "
+                            "between two checkpoints skip\n");
+        return -1;
+    }
+    const int max_src = ced_skip_layer(c);
+    if (max_src < 0) return -1;
+    const int64_t margin = ced_skip_margin(c, max_src);
+    if (batch->n_ahead < margin) return -1;
+    if (batch->ckpt_next >= 0 && batch->ckpt_next < margin) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: the CED skip stands down while a checkpoint is %lld "
+                            "tokens away: a snapshot needs the %lld tokens behind it computed by "
+                            "chunks that ran every layer (--checkpoint-interval wider than the "
+                            "chunk, and a multiple of it, keeps most chunks skipping)\n",
+                    (long long)batch->ckpt_next, (long long)margin);
+        return -1;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        fprintf(stderr, "radiance: deepseek41: the CED skip engaged: %lld-token prompt chunks run "
+                        "layers 0..%d only, with at least %lld tokens of prompt behind them\n",
+                (long long)batch->n_tok, max_src, (long long)batch->n_ahead);
+    return max_src;
+}
+
 /* The drafter's context pass (draft_pass < 0): the trunk step's rows, in order. */
 static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     const auto& d = m.dsp;
@@ -2793,6 +2890,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
     }
 
+    const int ced_skip_after = ced_skip_after_layer(c, batch);
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
@@ -2850,9 +2948,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
+        const bool ced_stop = ced_skip_after >= 0 && l == ced_skip_after;
         col_a();
-        if (!late) mix_a();
+        if (!late && !ced_stop) mix_a();
         if (m.zero) {
+            if (ced_stop) break;
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
             if (L.norm_a)
@@ -3044,6 +3144,22 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
 
+            if (ced_stop && L.c_gemm) {
+                /* Final KV-source layer on a non-final prefill chunk: write only the global
+                 * compressed latent + index keys, then exit before L20 attention/MoE and L21..39. */
+                c_gemm();
+                c_work();
+                c_pool();
+                c_tail();
+                c_norm();
+                k_gemm();
+                c_tab();
+                k_norm();
+                l_rope(); k_rope();
+                l_q(); k_q(); l_st(); k_st();
+                break;
+            }
+
             /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
              * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
@@ -3148,6 +3264,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
     }
+    if (ced_skip_after >= 0) return;
     if (m.pcn_fin) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

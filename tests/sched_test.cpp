@@ -12299,3 +12299,102 @@ TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq)
     }
     CHECK_OK(f.sch.cancel(mm_req));
 }
+
+/* RadBatch::ckpt_next is how far past a prefill chunk's end the nearest position lies at which the
+ * same sequence could write a snapshot: the next interval checkpoint, a chat history's end, a
+ * request's own position, or (under --prefix-resume exact) the next grid position. -1 when the
+ * prompt ends first, 0 when the geometry cannot say. An op that skips prompt layers reads it so a
+ * snapshot's window chain is never taken over rows those skipped chunks would have written
+ * (arch/deepseek41/deepseek41.cpp, ced_skip_after_layer). */
+TEST(the_batch_reports_the_distance_to_the_next_checkpoint) {
+    Fixture f;                                       /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());                             /* the geometry is only live once it starts */
+    CHECK_EQ(f.sch.geometry().checkpoint_interval, (int64_t)256);
+    CHECK_EQ(f.sch.geometry().quantum, (int64_t)64);
+    alignas(16) char pool[0x400];
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog, pool });
+    f.init_batch_builder(bb, rio);
+
+    Request r;
+    r.prompt.resize(4096);
+    CHECK_OK(f.kv.add_sequence(7));
+    CHECK_OK(f.kv.ensure(7, 4096));
+
+    auto at = [&](int64_t ctx, int32_t n_tok) {
+        StepPlan p;
+        p.reset();
+        StepEntry e;
+        e.req = &r;
+        e.seq = 7;
+        e.card = 0;
+        e.ctx_len = (int32_t)ctx;
+        e.n_tokens = n_tok;
+        e.is_prefill = true;
+        p.e.push_back(e);
+        p.n_tok = n_tok;
+        const RadBatch* b = bb.build(p, f.kv, 0);
+        return b ? b->ckpt_next : INT64_MIN;   /* a failed build fails the CHECK below */
+    };
+    /* Aligned: a chunk that ends on the grid reports the distance to the next checkpoint. */
+    CHECK_EQ(at(0, 256), (int64_t)256);
+    /* Off the grid, as every chunk after a shortened one is: 384 -> 512. */
+    CHECK_EQ(at(256, 128), (int64_t)128);
+    CHECK_EQ(at(576, 64), (int64_t)128);     /* 640 -> 768 */
+    /* The prompt ends before the next checkpoint: nothing to protect. */
+    CHECK_EQ(at(3840, 256), (int64_t)-1);
+    /* A resumed turn parts from where its chat history ends, snapped down to a quantum: 800 -> 896
+     * comes before the interval's 1024. */
+    r.history_end = 950;
+    CHECK_EQ(at(736, 64), (int64_t)96);
+    /* A request's own snapshot position stands beside the interval, the nearer one wins: 1152 ->
+     * 1216 (snapped) beats the interval's 1280. */
+    r.checkpoint_at = 1250;
+    CHECK_EQ(at(1088, 64), (int64_t)64);
+    r.checkpoint_at = 0;
+    r.history_end = 0;
+    /* A re-prefill after preemption runs into the sequence's own output, so the extent is prompt plus
+     * output: the interval checkpoint at 4096 is still ahead of a chunk that ends at 4000, and the
+     * tail candidate 4416 sits farther off. */
+    r.output.assign(400, 0);
+    CHECK_EQ(at(3900, 100), (int64_t)96);
+    r.output.clear();
+    /* Only a prefill chunk of the last entry reports it: a second sequence joining the step ends the
+     * plan, and a decode entry has no chunk to protect. */
+    CHECK_OK(f.kv.add_sequence(8));
+    CHECK_OK(f.kv.ensure(8, 128));
+    {
+        StepPlan p;
+        p.reset();
+        StepEntry e;
+        e.req = &r;
+        e.seq = 7;
+        e.card = 0;
+        e.ctx_len = 0;
+        e.n_tokens = 256;
+        e.is_prefill = true;
+        p.e.push_back(e);
+        StepEntry d;
+        d.req = &r;
+        d.seq = 8;
+        d.card = 1;
+        d.ctx_len = 127;
+        d.n_tokens = 1;
+        d.produces_token = true;
+        p.e.push_back(d);
+        p.n_tok = 257;
+        const RadBatch* b = bb.build(p, f.kv, 0);
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->ckpt_next, (int64_t)0);
+        /* With the prefill last, the chunk's own distance is reported. */
+        StepPlan q;
+        q.reset();
+        q.e.push_back(d);
+        q.e.push_back(e);
+        q.n_tok = 257;
+        b = bb.build(q, f.kv, 0);
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->ckpt_next, (int64_t)256);
+    }
+}

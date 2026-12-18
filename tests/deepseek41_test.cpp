@@ -791,6 +791,97 @@ TEST(ds41_step_trims_are_on_and_each_changes_only_its_own_ops) {
     }
 }
 
+/* ==================================================================== the CED prefill skip */
+
+/* A prompt chunk shaped as ced_skip_after_layer reads one: one sequence, no logits, no checkpoint. */
+namespace {
+RadBatch prefill_chunk(int64_t n_tok, int64_t n_ahead) {
+    RadBatch b{};
+    b.phase = RAD_PHASE_PREFILL;
+    b.n_seq = 1;
+    b.n_tok = n_tok;
+    b.n_ahead = n_ahead;
+    /* No snapshot lies before the prompt's end (RadBatch::ckpt_next), so the lookahead test alone
+     * decides: the shape of a chunk in the prompt's last stretch. */
+    b.ckpt_next = -1;
+    return b;
+}
+}  // namespace
+
+/* RADIANCE_DS41_CED_SKIP is open by default -- unset, or anything but "0", skips -- and closed only
+ * for the exact value "0"; RADIANCE_DS41_CED_REPLAY stays the narrow window (128) margin. A chunk is
+ * skipped only with the full (n_layer - max_kv_src - 1) * window lookahead behind it, no output row,
+ * one sequence, more than 16 tokens, and no checkpoint written. */
+TEST(ds41_ced_skip_is_on_by_default_and_gated_by_lookahead_and_checkpoints) {
+    Ds41Meta dm(2, false, false, 4);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_tok = 4096;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[0].get();
+    REQUIRE(m != nullptr);
+    /* Four layers, the kv and index source at layer 1: the cut is after layer 1, and the lookahead
+     * it needs is (4 - 1) * 128 = 384 tokens. */
+    CHECK_EQ(deepseek41::ced_skip_layer(m->c), 1);
+    CHECK_EQ(deepseek41::ced_skip_margin(m->c, 1), 384);
+
+    unsetenv("RADIANCE_DS41_CED_SKIP");
+    RadBatch chunk = prefill_chunk(32, 384);
+    CHECK(deepseek41::ced_skip_enabled());
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), 1);   /* unset: on */
+
+    setenv("RADIANCE_DS41_CED_SKIP", "1", 1);
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), 1);
+
+    setenv("RADIANCE_DS41_CED_SKIP", "0", 1);
+    CHECK(!deepseek41::ced_skip_enabled());
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), -1);  /* "0": off */
+
+    setenv("RADIANCE_DS41_CED_SKIP", "off", 1);                     /* only "0" turns it off */
+    CHECK(deepseek41::ced_skip_enabled());
+
+    unsetenv("RADIANCE_DS41_CED_SKIP");
+    /* One token under the margin, and the chunk stays a full pass. */
+    RadBatch short_ahead = prefill_chunk(32, 383);
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &short_ahead), -1);
+    /* A chunk that writes a checkpoint, or holds one inside it, runs every layer. */
+    RadBatch ckpt = prefill_chunk(32, 384);
+    ckpt.n_checkpoints = 1;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &ckpt), -1);
+    RadBatch cut = prefill_chunk(32, 384);
+    cut.ckpt_cut = 8;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &cut), -1);
+    /* Rows of logits, a second sequence, a short chunk and a decode step never skip. */
+    RadBatch out = prefill_chunk(32, 384);
+    out.n_out = 1;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &out), -1);
+    RadBatch two = prefill_chunk(32, 384);
+    two.n_seq = 2;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &two), -1);
+    RadBatch tiny = prefill_chunk(16, 384);
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &tiny), -1);
+    RadBatch dec = prefill_chunk(32, 384);
+    dec.phase = RAD_PHASE_DECODE;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &dec), -1);
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, nullptr), -1);
+
+    /* RadBatch::ckpt_next: a snapshot within the margin past the chunk's end needs the chunks
+     * under it to have run every layer, so the skip stands down there; 0 is "cannot say", which
+     * is a refusal too, and -1 (no snapshot before the prompt ends) leaves n_ahead to decide. */
+    RadBatch at_ckpt = prefill_chunk(32, 384);
+    at_ckpt.ckpt_next = 0;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &at_ckpt), -1);
+    RadBatch near_ckpt = prefill_chunk(32, 384);
+    near_ckpt.ckpt_next = 383;   /* one under the margin */
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &near_ckpt), -1);
+    RadBatch clear_ckpt = prefill_chunk(32, 384);
+    clear_ckpt.ckpt_next = 384;
+    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &clear_ckpt), 1);
+
+}
+
 /* A decode step issues the fused window-key op (kv_f: the window key's norm, rope and round trip)
  * right behind the query's second projection (q_b) on every attention layer, so it runs under
  * that GEMV. Beside the query norm it was ordered ahead of q_b, which waits for every dispatch in
