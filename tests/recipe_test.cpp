@@ -1137,4 +1137,20 @@ TEST(the_flux2_klein_recipes_decide_the_text_encoder_dit_and_vae) {
                        "dit.proj_out.weight" });
 }
 
+/* MOSS-Image's VAE ships f32 and its decoder and encoder run conv2d_nhwc, whose device kernels
+ * read bf16 weights only and relayout them, which the loader cannot do after narrowing. So every
+ * moss-image recipe casts both: the encoder is declared `venc.*`, not under the decoder's `vae.*`. */
+TEST(the_moss_image_recipes_cast_the_whole_vae_to_bf16) {
+    for (const char* file : { "moss-image-bf16.recipe", "moss-image-bf16dit.recipe",
+                              "moss-image-iq8r.recipe" }) {
+        Recipe r;
+        REQUIRE(load_shipped(file, &r));
+        check_rules(r, { "vae.decoder.conv_in.weight", "vae.bn.mean", "venc.conv_in.weight",
+                         "venc.d0.ds.weight", "venc.d1.r0.sc.weight", "venc.m.r1.conv2.weight",
+                         "venc.m.to_q.weight", "venc.out_norm.weight", "venc.out.weight",
+                         "venc.q.weight", "venc.q.bias" },
+                    "cast", { { "dtype", "bf16" } });
+    }
+}
+
 RAD_TEST_MAIN()
