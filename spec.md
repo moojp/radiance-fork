@@ -356,6 +356,9 @@ a checkpoint use it: `rad-convert` (§4.4) and the engine loading a checkpoint d
 `rad-convert`, the recipe. The plugin declares the ops that read it (int8 codes and scale plane to
 `gemm_nt_q`, int4 rotated experts behind `had_quant_act_i8g`, bf16 to the bf16 GEMM) and refuses by
 name an encoding it has no path for. No container key exists only to say how a weight was packed.
+`rad_weight_bf16_exact` answers whether a stored f32 weight holds only bf16 values, read from the
+container's bytes, so the plugin can declare it bf16 and lose nothing; a checkpoint or a recipe
+answers no.
 
 Each plugin exports these; `rad_arch_quant`, `rad_arch_claims`, `rad_arch_serves_imports`,
 `rad_arch_multi_instance`, `rad_arch_probe`, `rad_arch_chat_format` and `rad_arch_audio_format`

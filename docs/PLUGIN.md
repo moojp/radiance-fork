@@ -458,6 +458,13 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
   of additions alone is not bound to the container it was written from, so it can serve every
   container of the model with the same architecture id; one that also replaces entries is bound.
+- **Weights stored wider than their values.** `rad_weight_bf16_exact` answers 1 when the
+  container holds a weight as one plain f32 plane whose every value is a bf16 value (the loader's
+  narrowing, `rad_f32_to_bf16`, and widening give back the same bits). Declaring it bf16 then
+  loses nothing and halves what the kernel reads; DeepSeek V4.1 does this for its routers. It
+  answers 0 for any other plane and for a checkpoint or a recipe, which show no bytes at declare,
+  and `RAD_E_NOTFOUND` when no source holds the name. Ask after the name-map entry, as for
+  `rad_weight_encoding`.
 
 ---
 

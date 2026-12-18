@@ -290,19 +290,27 @@ TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_route
 /* A router's f32 projection is held as bf16 and read by gemm_nt_f32's bf16-weight form only where
  * the core says every stored value of it is a bf16 value (rad_weight_bf16_exact). Here layer 0's
  * router is and layer 1's is not: layer 0 declares bf16 and passes w_dtype bf16 to each of its
- * projections (the column share at three ranks too), layer 1 keeps stock's f32 weight and ops; with
- * no router exact, nothing changes anywhere. The journal says how many routers were held. */
+ * projections (the column share at two and three ranks too), layer 1 keeps stock's f32 weight and
+ * ops; with no router exact, nothing changes anywhere. The journal says how many routers were
+ * held. */
 TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
-    for (int world : { 1, 3 })
+    for (int world : { 1, 2, 3 })
         for (bool any : { false, true }) {
             Ds41Meta dm(2);
+            MetaKV mk(dm.meta);
+            /* Twelve experts split into column shares of whole 16-byte rows at three ranks only;
+             * sixteen split at two. */
+            if (world == 2) {
+                mk.set("deepseek41.expert_count", "16");
+                mk.m.n_expert = 16;
+            }
             RadBuilder b;
             b.kv_block = 2;
             ds41_encs(b);
             if (any) b.bf16_exact = { "blk.0.glm_router.weight" };
             const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
             int rc = RAD_OK;
-            const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+            const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
             if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
             REQUIRE_EQ(rc, RAD_OK);
             int w0 = 0, w1 = 0, op0 = 0, op1 = 0, bad = 0;
@@ -322,10 +330,11 @@ TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
             }
             CHECK_EQ(w0, 1);
             CHECK_EQ(w1, 1);
-            CHECK_EQ(op0, world == 1 ? 1 : 2);   /* the projection, and its column share at three ranks */
+            /* One rank runs the projection; two and three ranks also run its column share. */
+            CHECK_EQ(op0, world == 1 ? 1 : 2);
             CHECK_EQ(op1, op0);
             CHECK_EQ(bad, 0);
-            int said = 0;   /* Ds41Meta has three layers, each with its router */
+            int said = 0;   /* Ds41Meta has three layers, each with its router. */
             for (const auto& note : b.notes)
                 said += note == (any ? "routers held as bf16 (every stored value a bf16 value): 1 of 3"
                                      : "routers held as bf16 (every stored value a bf16 value): 0 of 3");

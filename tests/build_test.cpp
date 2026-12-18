@@ -1371,11 +1371,11 @@ TEST(a_weight_is_bf16_exact_only_when_every_stored_value_survives_the_narrowing)
     for (size_t i = 0; i < v.size(); ++i)
         v[i] = (uint32_t)((0x3f80u + 37u * (uint32_t)i) | (i % 2 ? 0x8000u : 0u)) << 16;
     v[3] = 0;
-    v[4] = 0x80000000u;                     /* -0 */
-    v[5] = 0x7f800000u;                     /* inf */
-    v[6] = 0x7fc00000u;                     /* a quiet NaN: the narrowing keeps it */
+    v[4] = 0x80000000u;                     /* Negative zero is a bf16 value. */
+    v[5] = 0x7f800000u;                     /* So is infinity. */
+    v[6] = 0x7fc00000u;                     /* The narrowing keeps a quiet NaN. */
     std::vector<uint32_t> snan = v;
-    snan[7] = 0x7f810000u;                  /* a signalling NaN: quietened, so not exact */
+    snan[7] = 0x7f810000u;                  /* It quietens a signalling NaN, so not exact. */
     auto plain = [](uint32_t dt) {
         WeightSource ws;
         std::strcpy(ws.enc.scheme, "plain");
@@ -1396,7 +1396,7 @@ TEST(a_weight_is_bf16_exact_only_when_every_stored_value_survives_the_narrowing)
     src["bf16"] = plain(RAD_BF16);
     src["bf16"].plane0 = (const uint8_t*)v.data();
     src["bf16"].plane0_bytes = v.size() * 4;
-    src["unread"] = plain(RAD_F32);          /* a checkpoint's answer: no bytes at declare */
+    src["unread"] = plain(RAD_F32);          /* A checkpoint shows no bytes at declare. */
     src["short"] = src["w"];
     src["short"].plane0_bytes = v.size() * 4 - 4;
     Registry reg;
@@ -1415,10 +1415,10 @@ TEST(a_weight_is_bf16_exact_only_when_every_stored_value_survives_the_narrowing)
     CHECK_EQ(rad_weight_bf16_exact(&b, "missing"), RAD_E_NOTFOUND);
     CHECK_EQ(rad_weight_bf16_exact(nullptr, "w"), RAD_E_INVAL);
     CHECK_EQ(rad_weight_bf16_exact(&b, ""), RAD_E_INVAL);
-    v[17] |= 1;                             /* one value off the bf16 grid, read again */
+    v[17] |= 1;                             /* One value off the bf16 grid is read again. */
     CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
     v[17] &= ~0xffffu;
-    v[29] |= 0x8000u;                       /* the last value, its rounding bit alone */
+    v[29] |= 0x8000u;                       /* The last value has its rounding bit alone. */
     CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
     v[29] &= ~0xffffu;
     CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 1);

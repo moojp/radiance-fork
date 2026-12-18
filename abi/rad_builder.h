@@ -553,10 +553,10 @@ int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int
 /* 1 when the stored weight `source` is one plain f32 plane and every value in it is a bf16 value:
  * rounding it to bf16 (the loader's narrowing, rad_f32_to_bf16) and widening it back gives the same
  * bits, so declaring it bf16 loses nothing. 0 otherwise, and 0 when the source cannot show its
- * bytes at declare (a checkpoint, rad-convert's recipe, a builder with no model behind it).
- * RAD_E_NOTFOUND for a weight the model does not have. Reads the plane once a call; ask after the
- * weight's name map entry, as for rad_weight_encoding. Additive export; RAD_ABI_VERSION does not
- * move. */
+ * bytes at declare (a checkpoint, rad-convert's recipe). RAD_E_NOTFOUND for a weight no source
+ * holds, which is every weight of a builder with no model behind it; RAD_E_INVAL for an empty
+ * name. Reads the plane once a call; ask after the weight's name map entry, as for
+ * rad_weight_encoding. Additive export; RAD_ABI_VERSION does not move. */
 int rad_weight_bf16_exact(RadBuilder* b, const char* source);
 
 /* ================================================================== buffers */
