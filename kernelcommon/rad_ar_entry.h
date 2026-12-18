@@ -415,8 +415,9 @@ int ar8_settle(ArInst* in, int rank, int world) {
  * the even split. A link sysfs does not describe leaves the shards even. Weights apply from the first
  * element: the one-shot below `ts_min` carries the small messages, so only two-shot messages see them.
  * The table changes which link a word crosses, never its fold, so the result has the same bits
- * (r4d_ar_shards.h). Only the plain exact two-shot takes it: the coded lane form, the tiered-int8 wire
- * and the one-shot keep their own layouts. */
+ * (r4d_ar_shards.h). Both four-rank two-shot forms take it, the plain one (ar_twoshot_4rank_exact_w) and
+ * the coded one, whose kernel already reads the same table (ar_twoshot_4rank_exact_coded_w,
+ * r4d_ar_twoshot_4rank_coded_u4.h); the tiered-int8 wire and the one-shot keep their own layouts. */
 int ar4_settle(ArInst* in, int rank, int world) {
     Rendezvous& rv = rv_for(in->group);
     static std::once_flag said;
@@ -428,15 +429,32 @@ int ar4_settle(ArInst* in, int rank, int world) {
     }
     const int rc = rv_barrier(rv, rank, world);
     if (rc != RAD_OK) return rc;
+    /* Diagnostic override, not a tuning knob: R4D_AR4_SHARD_WEIGHTS=w0,w1,w2,w3 forces the table, so
+     * a board with four equal links can run the weighted plain and coded two-shot forms the way a
+     * mixed x8/x4 board does (the selftest and serve checks of outside PR #1 use it). Read after
+     * the barrier, so every rank publishes and meets whatever the environment says, and parsed by
+     * the eight-rank settings' parser. The value must be the same on every rank: a rank reading a
+     * different table hangs its peers' handshakes and folds a different message. A forced table
+     * moves words onto links that should carry more of them, so the time it reports is not the
+     * box's speed; only the bits it produces are meaningful. */
+    int forced[RAD_AR_SYM(MAX_RANKS)] = { 0 };
+    bool is_forced = false;
+    if (const char* s4 = std::getenv("R4D_AR4_SHARD_WEIGHTS")) {
+        is_forced = RAD_AR_FN(ar_shard_weights_parse)(s4, world, forced);
+        if (!is_forced && rank == 0)
+            std::fprintf(stderr, "[" RAD_AR_TAG "] R4D_AR4_SHARD_WEIGHTS '%s': not %d comma-separated "
+                         "non-negative integers, ignored\n", s4, world);
+    }
     double gbs[RAD_AR_SYM(MAX_RANKS)] = { 0 };
     for (int r = 0; r < world; ++r) gbs[r] = RAD_AR_FN(ar_link_gbs)(rv.ar8_link[r]);
     int w[RAD_AR_SYM(MAX_RANKS)] = { 0 };
-    if (!RAD_AR_FN(ar_weights_duplex)(gbs, world, w)) return RAD_OK;   /* a rate unknown: even */
-    bool same = true;
+    if (!is_forced && !RAD_AR_FN(ar_weights_duplex)(gbs, world, w)) return RAD_OK;  /* a rate unknown */
+    if (is_forced) std::memcpy(w, forced, sizeof w);
+    bool same = !is_forced;   /* a forced table is weighted even when every weight is equal */
     for (int r = 1; r < world; ++r) same = same && w[r] == w[0];
     if (same) return RAD_OK;                                        /* equal links: even */
     const RAD_AR_LINK_T* all = rv.ar8_link;
-    std::call_once(said, [all, world, &w] {
+    std::call_once(said, [all, world, &w, is_forced] {
         std::string l;
         for (int r = 0; r < world; ++r) {
             char one[96];
@@ -444,8 +462,12 @@ int ar4_settle(ArInst* in, int rank, int world) {
                           all[r].gts, all[r].width, RAD_AR_FN(ar_link_gbs)(all[r]), w[r]);
             l += one;
         }
-        std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights from the slowest PCIe hop of "
-                     "each card:%s\n", l.c_str());
+        if (is_forced)
+            std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights forced by "
+                         "R4D_AR4_SHARD_WEIGHTS, not derived from the links:%s\n", l.c_str());
+        else
+            std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights from the slowest PCIe hop of "
+                         "each card:%s\n", l.c_str());
     });
     in->shard_weighted = 1;
     std::memcpy(in->shard_w, w, sizeof(in->shard_w));

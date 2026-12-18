@@ -170,6 +170,10 @@ struct Plugin {
     void (*pin_ar_stages)(int) = nullptr;
     void (*pin_ar_form)(int) = nullptr;
     void (*pin_ar4_form)(int) = nullptr;
+    /* One rank's card-to-card traffic counters (kernelcommon/rad_ar_entry.h, ar_traffic_rank):
+     * `routes` takes calls and payload bytes for each wire form, so a case can tell which form the
+     * entry actually took rather than trusting the capability flags. */
+    int (*traffic_rank)(int, long long*, int, long long*, int, long long*) = nullptr;
     int (*record)(const void**, int) = nullptr;
     void (*ar8_settings)(const R4DAr8Settings*) = nullptr;
     /* The two gates on a bounded all-reduce slot, read from the plugin rather than restated here:
@@ -286,6 +290,7 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
     okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
     okall &= sym(pl->h, "r4d_ar4_form_pin", &pl->pin_ar4_form);
+    okall &= sym(pl->h, "r4d_ar_traffic_rank", &pl->traffic_rank);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
     okall &= sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
     okall &= sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
@@ -32245,6 +32250,7 @@ struct ArPatternRun {
     const char* dtype; std::vector<int64_t> sizes; int oop;
     std::vector<int> pieces = {};      /* per size, as ArPattern::pieces */
     int form = -1;                     /* as ArPattern::form */
+    int overlap = 0;                   /* as ArPattern::overlap: 1 for the lane rows */
 };
 
 /* Starts one ArPattern thread a rank, the ranks sharing a barrier when they share a card. */
@@ -32268,7 +32274,7 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
     std::vector<ArPattern> t((size_t)world);
     for (ArPattern& x : t) {
         x.row = row; x.dtype = run.dtype; x.sizes = run.sizes; x.out_of_place = run.oop;
-        x.pieces = run.pieces; x.form = run.form;
+        x.pieces = run.pieces; x.form = run.form; x.overlap = run.overlap;
     }
     ar_pattern_run(t, devs);
     const std::string what = name + " " + run.dtype;
@@ -32530,6 +32536,86 @@ static void ar_wide_weighted(const Plugin& pl, const std::vector<int>& devs, con
            as_wanted == W,
            std::to_string(as_wanted) + " of 8 ranks as expected, rc " +
                std::to_string(t[0].rc_launch));
+    }
+}
+
+/* ---- four ranks under a forced shard table: the plain and the coded two-shot ----------------
+ * ar4_settle gives a box whose four links are not equal a shard weight table (1,0,1,0 for two x8
+ * and two x4 slots), and until this PR the four-rank exact two-shot took the coded wire form only
+ * when no table existed (!weights && want_coded), so such a box never ran it. The table is forced
+ * here through the diagnostic override R4D_AR4_SHARD_WEIGHTS (read in ar4_settle, applied on every
+ * rank before anything is sized, documented as a diagnostic), and every arm is held to the fold on
+ * all four ranks: the table changes which link a word crosses, never the result. 1,0,1,0 and
+ * 0,1,0,1 leave two ranks with a zero-length shard; 2,1,2,1 and 3,1,1,1 are uneven but non-empty;
+ * "" is the even split as the engine runs it today and is the arm the others must equal.
+ *
+ * Sizes: 64 (below the row's 262144-byte coded floor, which the plain weighted form carries), 5120
+ * and 30720 and 491520 (one, six and 96 rows at 5120), 5128 (a whole number of 16-byte words but
+ * not a multiple of 64, so the coded form must refuse it and the plain weighted form carry it),
+ * 131072 (the coded floor), 3999936, 4000000 and 4000064 (either side of the two-piece threshold).
+ * 8192 rows (41,943,040) is left out on purpose: 2*(n*2)/4 is over the 32 MiB slot this box's init
+ * sizes, so both weighted forms refuse it by design (RAD_E_SCRATCH), which the plain form's own
+ * case already covers. The lane row (tArTs4Lane, `lane ? 16L : c.nblocks`) is driven as its own row
+ * at its 64-element minimum and at the coded floor. */
+static void ar4_coded_w(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const char* what = "ar4 coded weighted two-shot";
+    if (devs.size() < 4) { skip(what, "needs four cards"); return; }
+    FIND_ROW_OR_RETURN(row, pl, name);
+    if (!ar_peer_path_ok(devs, 4)) {
+        skip(what, "no peer path between the four cards (device.p2p)");
+        return;
+    }
+    static const char* const kTables[] = { "", "1,0,1,0", "0,1,0,1", "2,1,2,1", "3,1,1,1" };
+    static const int64_t kSizes[] = { 64, 5120, 5128, 30720, 131072, 491520,
+                                      3999936, 4000000, 4000064 };
+    const std::vector<int64_t> sizes(kSizes, kSizes + (int)(sizeof(kSizes) / sizeof(kSizes[0])));
+    const std::string at0 = std::string(what) + " " + (name ? name : "") + " table ";
+    for (const char* table : kTables) {
+        if (*table) setenv("R4D_AR4_SHARD_WEIGHTS", table, 1);
+        else unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        const ArPatternRun run = { "bf16", sizes, 0 };
+        const bool up = ar_pattern_check(row, devs, at0 + (*table ? table : "even"), 4, run);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        if (!up) return;
+    }
+    /* The route counters say which form ran (r4d_ar_traffic_rank; route 2 is the coded two-shot),
+     * so a silent fallback cannot pass for coverage. One table-forced message at the coded floor,
+     * where the entry prefers the coded form, must take that route on rank 0. */
+    if (pl.traffic_rank) {
+        long long c[10] = { 0 };
+        const int got = pl.traffic_rank(0, nullptr, 0, c, 5, nullptr);
+        const long long before = got >= 3 ? c[4] : -1;
+        setenv("R4D_AR4_SHARD_WEIGHTS", "1,0,1,0", 1);
+        const ArPatternRun one = { "bf16", { 131072 }, 0 };
+        const bool up = ar_pattern_check(row, devs, std::string(what) + " coded weighted route", 4, one);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        long long d[10] = { 0 };
+        const int got2 = pl.traffic_rank(0, nullptr, 0, d, 5, nullptr);
+        const long long after = got2 >= 3 ? d[4] : -1;
+        ok("ar4 coded weighted two-shot takes the coded weighted route",
+           up && before >= 0 && after > before,
+           "route 2 calls " + std::to_string(before) + " -> " + std::to_string(after));
+    } else {
+        skip("ar4 coded weighted two-shot route", "the plugin has no r4d_ar_traffic_rank");
+    }
+    /* The lane form is its own row (tArTs4Lane), whose table does not declare `overlap`, so drive
+     * that row rather than passing it to the whole one. Its 16 blocks and its 64-element minimum
+     * are the two boundaries the coded form's block clamp and its group size meet first. */
+    const RadKernelInfo* lane_row = find(pl, "ar_twoshot_4rank_exact_lane");
+    if (!lane_row) {
+        skip("ar4 coded weighted two-shot, lane", "no ar_twoshot_4rank_exact_lane row");
+        return;
+    }
+    for (const char* table : { "", "1,0,1,0", "2,1,2,1" }) {
+        if (*table) setenv("R4D_AR4_SHARD_WEIGHTS", table, 1);
+        else unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        ArPatternRun run = { "bf16", { 64, 131072 }, 0 };
+        run.overlap = 1;
+        const bool up = ar_pattern_check(lane_row, devs,
+                                        std::string(what) + " lane table " +
+                                            (*table ? table : "even"), 4, run);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        if (!up) return;
     }
 }
 
@@ -40671,6 +40757,10 @@ static void device_phase(const Plugin& pl) {
             } else if (std::strstr(base, "twoshot")) {
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);
                 if (world == 8) ar_wide_weighted(pl, devs8, n.c_str());
+                /* Its own four-rank case: the plain and the coded two-shot under a forced shard
+                 * table, on the row that has no host twin (a host twin's mailbox is the link). */
+                else if (world == 4 && !std::strstr(n.c_str(), "_host"))
+                    ar4_coded_w(pl, devs, n.c_str());
             } else {
                 ar_wide_rank(pl, devs, n.c_str(), world);
                 /* The one-shot through the same per-element oracle: both rows of the op agree
