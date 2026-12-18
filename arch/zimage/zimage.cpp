@@ -215,7 +215,7 @@ struct Model {
     int64_t   g8 = RAD_SCALE_GROUP;
 
     /* ---- per-image state and conditioning store (PERSIST) */
-    rad_buf b_state = 0, b_prev = 0, b_store = 0;
+    rad_buf b_state = 0, b_prev = 0, b_hist = 0, b_store = 0;
 
     /* ---- the decoder */
     Vae         dec{};
@@ -596,7 +596,7 @@ static int declare_dit(RadBuilder* b, Model& m) {
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                   { m.b_v }, { m.b_vn });
-    m.op_euler = dit_flow_euler(b, NI, kC, m.max_img, m.b_vn, m.b_state, m.b_prev);
+    m.op_euler = dit_flow_euler(b, NI, kC, m.max_img, m.b_vn, m.b_state, m.b_prev, m.b_hist);
     return m.op_gimg && m.op_nout && m.op_pout && m.op_neg && m.op_euler ? RAD_OK : RAD_E_INVAL;
 }
 
@@ -690,6 +690,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = m.lanes * m.max_img;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, kC }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, kC }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, lane_rows, kC);
     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16, { 2 * m.lanes * kMaxText, gd.n_embd },
                        RAD_BUF_PERSIST);
     const int64_t nr = rad_meta_geti(meta, "transformer.n_refiner_layers", 2);
@@ -727,6 +728,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dit_fill_scheduler(d, meta, 3.0, 0, 0.5, 1.15, 256, 4096);
         d.cfg_original = 1;
         d.default_cfg = 0.0;
+        d.samplers = dit_flow_samplers;
         d.default_negative = "";
         d.max_lanes = m.lanes;
         d.image_out = m.vdec.b_img;
@@ -916,7 +918,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_fz, NI), RAD_W(m.w_pout), RAD_W(m.b_pout), RAD_NONE,
                 brows(m.b_v, NI));
     RAD_ISSUE_N(c, m.op_neg, NI, brows(m.b_v, NI), brows(m.b_vn, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_vn, m.b_state, m.b_prev, LR);
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_vn, m.b_state, m.b_prev, m.b_hist,
+                         LR);
 }
 
 static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {

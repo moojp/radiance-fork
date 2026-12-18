@@ -167,7 +167,7 @@ struct Model {
     QuantAct  q_ctx{};
 
     /* ---- the per-image state and the conditioning store (PERSIST) */
-    rad_buf b_state = 0, b_prev = 0, b_store = 0;
+    rad_buf b_state = 0, b_prev = 0, b_hist = 0, b_store = 0;
 
     /* ---- the VAE */
     Vae     dec{};
@@ -625,7 +625,8 @@ static int declare_dit(RadBuilder* b, Model& m) {
         if (!m.w_final) return RAD_E_INVAL;
         m.op_final = gemm_op(b, NI, C, D, m.w_final, m.b_fz, m.b_v);
     }
-    m.op_euler = dit_flow_euler(b, NI, C, (int64_t)kMaxImageTokens, m.b_v, m.b_state, m.b_prev);
+    m.op_euler = dit_flow_euler(b, NI, C, (int64_t)kMaxImageTokens, m.b_v, m.b_state, m.b_prev,
+                                m.b_hist);
     return m.op_g3 && m.op_fn && m.op_final && m.op_euler ? RAD_OK : RAD_E_INVAL;
 }
 
@@ -792,6 +793,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = (int64_t)kMaxLanes * kMaxImageTokens;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, lane_rows, m.C);
     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
                        { 2 * (int64_t)kMaxLanes * kCondRows, m.ga.n_embd }, RAD_BUF_PERSIST);
     m.w_temb_norm = decl_w(b, nm.f("%s", marker), RAD_BF16, { gd.n_embd }, RAD_ACCESS_PER_TOKEN,
@@ -844,6 +846,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.sigma_grid = 1000;
         d.cfg_original = 0;
         d.default_cfg = m.variant == 2 ? 1.0 : 4.0;
+        d.samplers = dit_flow_samplers;
         d.default_negative = kNegative;
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
@@ -1041,7 +1044,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_fn, NI, RAD_NONE, RAD_NONE, brows(m.b_fmod, S), RAD_NONE, icu,
                 brows(m.b_h, NI), brows(m.b_fz, NI));
     RAD_ISSUE_N(c, m.op_final, NI, brows(m.b_fz, NI), RAD_W(m.w_final), brows(m.b_v, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, m.b_hist,
+                         LR);
 }
 
 /* One image's latent to RGB: denormalised, unpacked to the VAE's grid, decoded. */

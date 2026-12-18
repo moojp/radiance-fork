@@ -197,7 +197,7 @@ struct Model {
     rad_op      op_enc_project = 0, op_enc_store = 0;
 
     /* ---- per-lane state & conditioning store (PERSIST) */
-    rad_buf          b_state = 0, b_prev = 0, b_store = 0;
+    rad_buf          b_state = 0, b_prev = 0, b_hist = 0, b_store = 0;
     mutable CondMeta cond_meta[2 * kMaxLanes]{};
 
     /* ---- 60L Dual-Stream MMDiT */
@@ -813,7 +813,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
     m.op_pout    = dit_dense_bias(b, nm, "dit.proj_out", "transformer.proj_out", C, D, T_tgt,
                                   m.b_fz, m.b_v, &m.w_pout, &m.b_pout, acc_tok, gx);
     m.op_euler   = dit_flow_euler(b, T_tgt, C, m.max_image_tokens, m.b_v, m.b_state, m.b_prev,
-                                  0, 0, 1);
+                                  m.b_hist, 0, 0, 1);
     return m.op_gtgt_h && m.op_gtgt_ao && m.op_fgate && m.op_nout && m.op_pout && m.op_euler
                ? RAD_OK : RAD_E_INVAL;
 }
@@ -884,6 +884,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = m.lanes * m.max_image_tokens;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, lane_rows, m.C);
     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
                        { 2 * m.lanes * m.store_rows, gd.n_embd }, RAD_BUF_PERSIST);
     if (!m.b_state || !m.b_prev || !m.b_store) return RAD_E_INVAL;
@@ -938,6 +939,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.default_steps = rad_meta_geti(meta, "pipeline.default_steps", 40);
         dit_fill_scheduler(d, meta, 1.0, 1, 0.5, 0.9, 256, 8192);
         d.default_cfg = rad_meta_getf(meta, "pipeline.default_cfg", 4.0);
+        d.samplers = dit_flow_samplers;
         d.default_negative = " ";
         d.max_lanes = m.lanes;
         d.image_out = m.dec.b_img;
@@ -1298,7 +1300,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, Model& m) {
     RAD_ISSUE_N(c, m.op_nout, NI, RAD_NONE, RAD_NONE, brows(m.b_fmod, S), RAD_NONE, icu,
                 brows(m.b_hi, NI), brows(m.b_fz, NI));
     RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_fz, NI), RAD_W(m.w_pout), RAD_W(m.b_pout), RAD_NONE, brows(m.b_v, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, m.b_hist,
+                         LR);
 }
 
 /* ================================================================== step: DECODE */

@@ -1138,9 +1138,11 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
-        in.default_sampler = gd.default_sampler;
-        in.default_scheduler = gd.default_scheduler;
+        in.discrete = gd.train_steps > 0;
+        in.flow_beta = !in.discrete && !in.fixed_schedule && !(gd.ln_std > 0.0);
+        in.samplers = gd.samplers;
+        in.default_sampler = in.discrete ? gd.default_sampler : RAD_GEN_SAMPLER_EULER;
+        in.default_scheduler = in.discrete ? gd.default_scheduler : -1;
         in.chunk_tokens = gd.chunk_tokens;
         in.chunk_bos = gd.chunk_bos;
         in.chunk_eos = gd.chunk_eos;
@@ -1160,7 +1162,7 @@ int Engine::run_server() {
                  (long long)in.default_height, (long long)in.max_tokens, (long long)in.max_refs,
                  in.fixed_schedule ? (std::to_string(in.fixed_steps) + " fixed steps").c_str()
                                    : (std::to_string(in.default_steps) + " steps by default").c_str());
-        if (in.samplers)
+        if (in.discrete)
             RAD_INFO("images: sampler %s, scheduler %s by default", gen::sampler_name(in.default_sampler),
                      gen::scheduler_name(in.default_scheduler));
     }

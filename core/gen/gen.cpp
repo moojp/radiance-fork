@@ -59,6 +59,20 @@ double empirical_mu(int64_t tokens, int32_t steps) {
     return a * (double)steps + b;
 }
 
+void shift_sigmas(const RadGeneratorDecl& d, int64_t tokens, int32_t steps, std::vector<float>* s) {
+    if (d.dyn_shift) {
+        const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
+        const double b = d.base_shift - m * (double)d.base_seq;
+        const double mu = d.shift_empirical_mu ? empirical_mu(tokens, steps)
+                                               : (double)tokens * m + b;
+        const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
+        for (float& t : *s) t = e / (e + (1.0f / t - 1.0f));
+    } else {
+        const float sh = (float)d.shift;
+        for (float& t : *s) t = sh * t / (1.0f + (sh - 1.0f) * t);
+    }
+}
+
 /* diffusers' FlowMatchEulerDiscreteScheduler.set_timesteps with explicit sigmas, as the pipeline
  * calls it and at its precision: the sigmas are f32 and every shift is numpy f32 arithmetic, with
  * the Python scalars (exp(mu), the shift, the terminal) taking the array's type. */
@@ -107,17 +121,7 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
         }
     }
     if (fixed.empty()) {
-        if (d.dyn_shift) {
-            const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
-            const double b = d.base_shift - m * (double)d.base_seq;
-            const double mu = d.shift_empirical_mu ? empirical_mu(tokens, (int32_t)s.size())
-                                                   : (double)tokens * m + b;
-            const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
-            for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
-        } else {
-            const float sh = (float)d.shift;
-            for (float& t : s) t = sh * t / (1.0f + (sh - 1.0f) * t);
-        }
+        shift_sigmas(d, tokens, (int32_t)s.size(), &s);
         if (d.shift_terminal > 0 && d.shift_terminal < 1.0 && !s.empty() && s.back() < 1.0f) {
             const float scale = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
             for (float& t : s) t = 1.0f - ((1.0f - t) / scale);
@@ -211,6 +215,9 @@ std::vector<float> schedule_discrete(const RadGeneratorDecl& d, const DiscreteTa
             s.push_back(t.sigmas[t.sigmas.size() - 1 - (size_t)((double)i * stride)]);
         break;
     }
+    case RAD_GEN_SCHED_BETA:
+        for (int32_t k : beta_steps((int32_t)t.sigmas.size() - 1, n)) s.push_back(t.sigmas[k]);
+        break;
     case RAD_GEN_SCHED_SGM_UNIFORM:
     case RAD_GEN_SCHED_NORMAL:
     default: {
@@ -227,10 +234,132 @@ std::vector<float> schedule_discrete(const RadGeneratorDecl& d, const DiscreteTa
     return s;
 }
 
+/* ================================================================== the beta scheduler */
 namespace {
-const char* const kSamplers[RAD_GEN_SAMPLER_COUNT] = { "euler", "euler_ancestral", "dpmpp_2m" };
+/* The regularised incomplete beta function I_x(a, b): the continued fraction (modified Lentz)
+ * on the side of the mean where it converges fast. */
+double inc_beta(double x, double a, double b) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    if (x > (a + 1.0) / (a + b + 2.0)) return 1.0 - inc_beta(1.0 - x, b, a);
+    const double lead = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) +
+                                 a * std::log(x) + b * std::log1p(-x)) / a;
+    const double tiny = 1e-300;
+    double c = 1.0, d = 1.0 - (a + b) * x / (a + 1.0);
+    d = 1.0 / (std::fabs(d) < tiny ? tiny : d);
+    double f = d;
+    for (int m = 1; m <= 300; ++m) {
+        for (int odd = 0; odd < 2; ++odd) {
+            const double num = odd ? -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))
+                                   : m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m));
+            d = 1.0 + num * d;
+            d = 1.0 / (std::fabs(d) < tiny ? tiny : d);
+            c = 1.0 + num / c;
+            if (std::fabs(c) < tiny) c = tiny;
+            f *= c * d;
+        }
+        if (std::fabs(c * d - 1.0) < 1e-15) break;
+    }
+    return lead * f;
+}
+}  /* namespace */
+
+double beta_ppf(double q, double a, double b) {
+    if (!(q > 0.0)) return 0.0;
+    if (!(q < 1.0)) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 100; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (inc_beta(mid, a, b) < q ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+std::vector<int32_t> beta_steps(int32_t last, int32_t steps) {
+    std::vector<int32_t> ks;
+    for (int32_t i = 0; i < steps; ++i) {
+        const double q = 1.0 - (double)i / (double)steps;
+        const int32_t k = (int32_t)std::nearbyint(beta_ppf(q, 0.6, 0.6) * (double)last);
+        if (ks.empty() || ks.back() != k) ks.push_back(k);
+    }
+    return ks;
+}
+
+std::vector<float> schedule_beta(const RadGeneratorDecl& d, int32_t steps, int64_t tokens) {
+    const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
+    const int32_t N = d.sigma_grid > 0 ? d.sigma_grid : 1000;
+    std::vector<float> s;
+    for (int32_t k : beta_steps(N - 1, n)) s.push_back((float)(k + 1) / (float)N);
+    shift_sigmas(d, tokens, n, &s);
+    s.push_back(0.0f);
+    return s;
+}
+
+/* ================================================================== the flow samplers */
+void er_sde_start(const RadGeneratorDecl& d, int64_t tokens, int32_t steps,
+                  std::vector<float>* sigmas) {
+    if (sigmas->size() < 2 || sigmas->front() < 1.0f) return;
+    std::vector<float> t{ 1.0f - 1e-4f };
+    shift_sigmas(d, tokens, steps, &t);
+    sigmas->front() = t[0];
+}
+
+namespace {
+/* ER-SDE's noise scaler, x (e^(x^0.3) + 10). */
+double er_scale(double x) { return x * (std::exp(std::pow(x, 0.3)) + 10.0); }
+/* sigma / alpha of a flow-matching sigma, alpha = 1 - sigma. */
+double er_lambda(double s) { return s / (1.0 - s); }
+}  /* namespace */
+
+void flow_coef(int32_t sampler, const std::vector<float>& sigmas, int32_t i, float* c) {
+    for (int k = 0; k < RAD_GEN_COEF_N; ++k) c[k] = 0.0f;
+    const double s = sigmas[(size_t)i], sn = sigmas[(size_t)i + 1];
+    if (sn == 0.0 || sampler == RAD_GEN_SAMPLER_EULER) {
+        /* Euler on the clean estimate, x' = (sn / s) x + (1 - sn / s) D; D at sigma 0. */
+        c[RAD_GEN_COEF_CX] = (float)(sn / s);
+        c[RAD_GEN_COEF_CD] = (float)(1.0 - sn / s);
+        return;
+    }
+    if (sampler == RAD_GEN_SAMPLER_LCM) {
+        /* ComfyUI's sample_lcm: D re-noised to the next sigma with fresh noise. */
+        c[RAD_GEN_COEF_CD] = (float)(1.0 - sn);
+        c[RAD_GEN_COEF_CZ] = (float)sn;
+        return;
+    }
+    /* ComfyUI's sample_er_sde on a CONST model: stage min(3, i + 1), 200 integration points,
+     * s_noise 1. */
+    const int stage = std::min(3, i + 1);
+    const double ls = er_lambda(s), lt = er_lambda(sn);
+    const double at = 1.0 - sn, r_alpha = at / (1.0 - s);
+    const double r = er_scale(lt) / er_scale(ls);
+    c[RAD_GEN_COEF_CX] = (float)(r_alpha * r);
+    c[RAD_GEN_COEF_CD] = (float)(at * (1.0 - r));
+    if (stage >= 2) {
+        const double dt = lt - ls, h = -dt / 200.0;
+        double s1 = 0.0, su = 0.0;
+        for (int j = 0; j < 200; ++j) {
+            const double p = lt + j * h, sp = er_scale(p);
+            s1 += 1.0 / sp;
+            su += (p - ls) / sp;
+        }
+        s1 *= h;
+        su *= h;
+        c[RAD_GEN_COEF_C1] = (float)(at * (dt + s1 * er_scale(lt)));
+        c[RAD_GEN_COEF_K1] = (float)(1.0 / (ls - er_lambda(sigmas[(size_t)i - 1])));
+        if (stage >= 3) {
+            c[RAD_GEN_COEF_C2] = (float)(at * (dt * dt / 2.0 + su * er_scale(lt)));
+            c[RAD_GEN_COEF_K2] = (float)(2.0 / (ls - er_lambda(sigmas[(size_t)i - 2])));
+        }
+    }
+    const double v = lt * lt - ls * ls * r * r;
+    c[RAD_GEN_COEF_CZ] = v > 0.0 ? (float)(at * std::sqrt(v)) : 0.0f;
+}
+
+namespace {
+const char* const kSamplers[RAD_GEN_SAMPLER_COUNT] = { "euler", "euler_ancestral", "dpmpp_2m",
+                                                       "lcm", "er_sde" };
 const char* const kScheds[RAD_GEN_SCHED_COUNT] = { "normal", "karras", "exponential",
-                                                   "sgm_uniform", "simple" };
+                                                   "sgm_uniform", "simple", "beta" };
 }  /* namespace */
 
 const char* sampler_name(int32_t id) {

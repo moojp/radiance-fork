@@ -34,7 +34,8 @@ namespace detail {
 enum { I_TOK, I_POS, I_ROPE, I_CU, I_MMROW, I_ENCPIX, I_ENCCRD, I_ENCCU, I_SRC, I_GROPE,
        I_SEG, I_SLOT, I_PX, I_MASK, I_SIG, I_SIGN, I_CFG, I_PAIR, I_LANE, I_FLAGS, I_SEED,
        I_BT, I_USED, I_ROPEF, I_ICU, I_IROWS, I_MCU, I_VCU, I_MROWS, I_MSRC, I_MCCU, I_MROPE,
-       I_AUX, I_SIGP, I_TSTEP, I_SAMP, I_STEPI, I_SIZE, I_REF_BIAS, I_MODE_SIGMA, I_REG_N };
+       I_AUX, I_SIGP, I_TSTEP, I_SAMP, I_STEPI, I_SIZE, I_REF_BIAS, I_MODE_SIGMA, I_COEF,
+       I_REG_N };
 
 struct ImageCond {
     Layout   lay;
@@ -132,7 +133,8 @@ private:
            R_MCCU = detail::I_MCCU, R_MROPE = detail::I_MROPE, R_AUX = detail::I_AUX,
            R_SIGP = detail::I_SIGP, R_TSTEP = detail::I_TSTEP, R_SAMP = detail::I_SAMP,
            R_STEPI = detail::I_STEPI, R_SIZE = detail::I_SIZE, R_REF_BIAS = detail::I_REF_BIAS,
-           R_MODE_SIGMA = detail::I_MODE_SIGMA, R_N = detail::I_REG_N };
+           R_MODE_SIGMA = detail::I_MODE_SIGMA, R_COEF = detail::I_COEF,
+           R_N = detail::I_REG_N };
 
     void fini_extra();
     void on_next_reset() { dec_bytes_ = 0; }
@@ -162,6 +164,10 @@ private:
     /* A discrete-time model's sigma table (RadGeneratorDecl::train_steps), empty otherwise. */
     DiscreteTable         table_;
     bool discrete() const { return decl_.train_steps > 0; }
+    /* A flow-matching schedule the beta scheduler can stand in for: shifted, not fixed. */
+    bool flow_beta() const {
+        return !discrete() && fixed_.empty() && decl_.n_sigmas == 0 && !(decl_.ln_std > 0.0);
+    }
     int64_t               max_tok_ = 0, max_seqs_ = 0, max_enc_ = 0, patch_dim_ = 0;
     int64_t               max_rows_ = 0;     /* the longest conditioning sequence */
     int64_t               max_px_ = 0;       /* pixels the staging holds */

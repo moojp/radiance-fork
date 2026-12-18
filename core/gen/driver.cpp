@@ -91,6 +91,7 @@ int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n
         2 * z.S * 4,             /* R_SIZE */
         J * z.S * 4,             /* R_REF_BIAS */
         J * 3 * z.S * 4,         /* R_MODE_SIGMA */
+        RAD_GEN_COEF_N * z.S * 4,  /* R_COEF */
     };
     return carve_regions(want, bytes, n);
 }
@@ -301,6 +302,13 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                        !(decl_.samplers & (1u << r->sampler)) || r->scheduler < 0 ||
                        r->scheduler >= RAD_GEN_SCHED_COUNT))
         return no("the sampler or scheduler is not one this model serves");
+    /* A flow-matching model: Euler or one of its samplers, and its own schedule unless the
+     * request asks for beta. */
+    if (!discrete() &&
+        ((r->sampler != RAD_GEN_SAMPLER_EULER &&
+          (r->sampler < 0 || r->sampler >= 32 || !(decl_.samplers & (1u << r->sampler)))) ||
+         (r->scheduler == RAD_GEN_SCHED_BETA && !flow_beta())))
+        return no("the sampler or scheduler is not one this model serves");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
         return no("a conditioning option (rebalance or a mask) this model does not serve");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
@@ -441,9 +449,14 @@ int Driver::admit_locked() {
             sampling.max_seq = 4096;
             sampling.shift_terminal = 0;
             j.sigmas = schedule(sampling, {}, r.steps ? r.steps : 8, j.tokens);
+        } else if (r.scheduler == RAD_GEN_SCHED_BETA && flow_beta()) {
+            j.sigmas = schedule_beta(decl_, r.steps, j.tokens);
         } else {
             j.sigmas = schedule(decl_, fixed_, r.steps, j.tokens);
         }
+        if (!discrete() && r.sampler == RAD_GEN_SAMPLER_ER_SDE)
+            er_sde_start(decl_, j.tokens, r.steps ? r.steps : (int32_t)decl_.default_steps,
+                         &j.sigmas);
         const int32_t n_steps = (int32_t)j.sigmas.size() - 1;
         for (int b = 0; b < j.n_branch; ++b) {
             Cond& c = j.cond[b];
@@ -889,6 +902,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
     float* size = hptr<float>(R_SIZE);
     float* ref_bias = joint() ? hptr<float>(R_REF_BIAS) : nullptr;
     float* mode_sigma = joint() ? hptr<float>(R_MODE_SIGMA) : nullptr;
+    float* coef = discrete() ? nullptr : hptr<float>(R_COEF);
     host_entry_.assign((size_t)(4 * S), 0);
     int64_t row = 0;
     cu[0] = 0;
@@ -944,6 +958,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         tstep[i] = discrete() ? j.tsteps[(size_t)ln.step] : 0.0f;
         samp[i] = j.req->sampler;
         stepi[i] = ln.step;
+        if (coef) flow_coef(j.req->sampler, j.sigmas, ln.step, coef + RAD_GEN_COEF_N * i);
         size[2 * i] = (float)j.req->height;
         size[2 * i + 1] = (float)j.req->width;
         host_entry_[(size_t)(4 * i)] = joint() ? (int32_t)c.lay.rows : 0;
@@ -1018,6 +1033,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
     reg_[R_SIG].used = reg_[R_SIGN].used = reg_[R_CFG].used = S * 4;
     reg_[R_SIGP].used = reg_[R_TSTEP].used = reg_[R_SAMP].used = reg_[R_STEPI].used = S * 4;
     reg_[R_SIZE].used = 2 * S * 4;
+    reg_[R_COEF].used = discrete() ? 0 : RAD_GEN_COEF_N * S * 4;
     reg_[R_PAIR].used = reg_[R_LANE].used = reg_[R_FLAGS].used = S * 4;
     reg_[R_SEED].used = 2 * S * 4;
     reg_[R_BT].used = joint() ? 0 : S * pitch * 4;
@@ -1047,6 +1063,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         G.sampler = dptr<int32_t>(ri, R_SAMP);
         G.step = dptr<int32_t>(ri, R_STEPI);
         G.size_px = dptr<float>(ri, R_SIZE);
+        G.samp_coef = discrete() ? nullptr : dptr<float>(ri, R_COEF);
         G.entry_h = host_entry_.data();
         if (joint()) {
             G.src = dptr<int32_t>(ri, R_SRC);

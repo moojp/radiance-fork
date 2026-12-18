@@ -546,7 +546,21 @@ typedef struct RadGenBatch {
     /* DENOISE: three timesteps a sequence, one per text/reference/target span.
      * Registered outfill leaves the source reference at timestep zero. */
     const float*   mode_sigma;
+    /* ---- appended with the flow-matching samplers (the release assigns the ABI version)
+     * DENOISE, a flow-matching model: [n_seq, RAD_GEN_COEF_N] f32, each entry's step on the
+     * clean estimate D = x - sigma v (v guided):
+     *   D1 = k1 (D - H0)   D2 = k2 (D1 - H1)   (0 where k is 0)
+     *   x' = cx x + cd D + c1 D1 + c2 D2 + cz z
+     * H0 and H1 the lane's D and D1 of its previous step, which this one replaces, and z the
+     * seed's normal stream 1 + step. Read for an entry whose `sampler` is not Euler. */
+    const float*   samp_coef;
 } RadGenBatch;
+
+/* RadGenBatch::samp_coef, by column. */
+enum {
+    RAD_GEN_COEF_CX = 0, RAD_GEN_COEF_CD = 1, RAD_GEN_COEF_C1 = 2, RAD_GEN_COEF_C2 = 3,
+    RAD_GEN_COEF_K1 = 4, RAD_GEN_COEF_K2 = 5, RAD_GEN_COEF_CZ = 6, RAD_GEN_COEF_N = 8
+};
 
 /* A request's conditioning options on a COND pass (RadGenBatch::cond_opts). */
 enum {

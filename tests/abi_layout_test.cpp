@@ -268,7 +268,12 @@ TEST(the_alignment_fields_are_appended_past_the_audio_formats_end) {
 TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
     CHECK_EQ(offsetof(RadGenBatch, ref_log_bias), (size_t)408);
     CHECK_EQ(offsetof(RadGenBatch, mode_sigma), (size_t)416);
-    CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
+}
+
+/* The flow samplers' coefficient rows sit past the generator batch's old 424-byte end. */
+TEST(the_sampler_coefficients_are_appended_past_the_generator_batchs_end) {
+    CHECK_EQ(offsetof(RadGenBatch, samp_coef), (size_t)424);
+    CHECK_EQ(sizeof(RadGenBatch), (size_t)432);
 }
 
 /* ABI 45/48: a schedule's own lower bound sits past the generator declaration's old end,

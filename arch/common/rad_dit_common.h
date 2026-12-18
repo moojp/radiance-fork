@@ -135,8 +135,9 @@ inline rad_op dit_lane_store(RadBuilder* b, int64_t rows, int64_t n, int64_t str
     return src ? rw(b, op, { src, dst }, { dst }) : rw(b, op, { dst }, { dst });
 }
 
+/* `b_hist` (f32 [lane rows, 2 C], dit_flow_hist) lets the step serve dit_flow_samplers. */
 inline rad_op dit_flow_euler(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
-                             rad_buf b_v, rad_buf b_state, rad_buf b_prev,
+                             rad_buf b_v, rad_buf b_state, rad_buf b_prev, rad_buf b_hist,
                              rad_buf b_inp = 0, rad_buf b_mask = 0, int renorm = 0) {
     rad_op op = renorm
         ? RAD_OP(b, "flow_euler",
@@ -148,8 +149,23 @@ inline rad_op dit_flow_euler(RadBuilder* b, int64_t rows, int64_t C, int64_t str
                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
                             RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
                  RAD_NOWEIGHTS);
+    if (b_hist)
+        return b_inp ? rw(b, op, { b_v, b_inp, b_mask, b_state, b_prev, b_hist },
+                          { b_state, b_prev, b_hist })
+                     : rw(b, op, { b_v, b_state, b_prev, b_hist }, { b_state, b_prev, b_hist });
     return b_inp ? rw(b, op, { b_v, b_inp, b_mask, b_state, b_prev }, { b_state, b_prev })
                  : rw(b, op, { b_v, b_state, b_prev }, { b_state, b_prev });
+}
+
+/* The samplers a flow step with a history serves (RadGeneratorDecl::samplers). */
+constexpr uint32_t dit_flow_samplers = (1u << RAD_GEN_SAMPLER_EULER) |
+                                       (1u << RAD_GEN_SAMPLER_LCM) |
+                                       (1u << RAD_GEN_SAMPLER_ER_SDE);
+
+/* The sampler history dit_flow_euler keeps: each lane row's last clean estimate and its first
+ * divided difference, f32. */
+inline rad_buf dit_flow_hist(RadBuilder* b, Names& nm, int64_t lane_rows, int64_t C) {
+    return decl_b(b, nm.f("sampler_hist"), RAD_F32, { lane_rows, 2 * C }, RAD_BUF_PERSIST);
 }
 
 inline rad_op dit_attn_dense(RadBuilder* b, const char* op_name, int64_t rows, int64_t hd,
@@ -216,8 +232,19 @@ inline void dit_issue_randn_gather(RadCtx* c, rad_op op_randn, rad_op op_lgather
 inline void dit_issue_flow_euler(RadCtx* c, rad_op op_euler, int64_t rows, int64_t S,
                                  const RadGenBatch* G, const RadOperand& lanes,
                                  const RadOperand& cu, rad_buf b_v, rad_buf b_state,
-                                 rad_buf b_prev, int64_t LR,
+                                 rad_buf b_prev, rad_buf b_hist, int64_t LR,
                                  rad_buf b_inp = 0, rad_buf b_mask = 0) {
+    if (b_hist && G->samp_coef) {
+        RAD_ISSUE_N(c, op_euler, rows, brows(b_v, rows), praw(G->sigma, RAD_F32, S),
+                    praw(G->sigma_next, RAD_F32, S), praw(G->cfg, RAD_F32, S),
+                    praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
+                    praw(G->seed, RAD_U32, 2 * S), cu,
+                    b_inp ? brows(b_inp, LR) : RAD_NONE, b_mask ? brows(b_mask, LR) : RAD_NONE,
+                    brows(b_state, LR), brows(b_prev, LR), praw(G->sampler, RAD_I32, S),
+                    praw(G->step, RAD_I32, S), praw(G->samp_coef, RAD_F32, RAD_GEN_COEF_N * S),
+                    brows(b_hist, LR));
+        return;
+    }
     RAD_ISSUE_N(c, op_euler, rows, brows(b_v, rows), praw(G->sigma, RAD_F32, S),
                 praw(G->sigma_next, RAD_F32, S), praw(G->cfg, RAD_F32, S),
                 praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),

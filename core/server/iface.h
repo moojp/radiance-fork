@@ -696,11 +696,13 @@ struct ImageGenInfo {
      * most `aux_max_tokens` ids of it. */
     bool    aux_tokens = false;
     int64_t aux_max_tokens = 0;
-    /* A discrete-time model (RadGeneratorDecl::train_steps): the samplers it serves (1 << id)
-     * and the sampler and scheduler a request gets when it names none. 0 samplers: flow
-     * matching, which takes neither field. */
+    /* The samplers the model serves (1 << id, RadGeneratorDecl::samplers) and the sampler and
+     * scheduler a request gets when it names none. A flow-matching model (`discrete` false) has
+     * its own schedule (default_scheduler -1) and takes "beta" in its place where `flow_beta`;
+     * with no samplers and no beta it takes neither field. */
     uint32_t samplers = 0;
     int32_t  default_sampler = 0, default_scheduler = 0;
+    bool     discrete = false, flow_beta = false;
     /* The prompt in windows (RadGeneratorDecl::chunk_tokens): tokens a window, its markers and
      * its padding token; 0 for a prompt read whole. */
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;

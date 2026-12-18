@@ -172,7 +172,7 @@ struct Model {
             op_gfin = 0, op_pout = 0, op_euler = 0, op_randn = 0, op_lgather = 0, op_ti = 0;
     rad_buf b_lat = 0, b_h = 0, b_hm = 0, b_qkv = 0, b_attn = 0, b_ao = 0, b_gu = 0,
             b_ff = 0, b_mod = 0, b_head = 0, b_tpr = 0, b_te1 = 0, b_te1s = 0, b_temb = 0,
-            b_state = 0, b_prev = 0, b_v = 0, b_hi = 0;
+            b_state = 0, b_prev = 0, b_hist = 0, b_v = 0, b_hi = 0;
     rad_buf b_pos = 0, b_posc = 0;
     /* One branch a rank (`bp`): every rank's velocity rows, rank r's at r times its own count --
      * the pass's entry order, the positive entry first. */
@@ -769,6 +769,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t LR = (int64_t)kMaxLanes * m.max_tok;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { LR, C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { LR, C }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, LR, C);
     m.b_pos   = decl_b(b, nm.f("dit.posf"), RAD_F32, { 4, R }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     /* The first entry's positions alone, plane-pitched by its own rows, for the skip layer's
      * sliced issue: the negative branch skips block 22, so that block runs over the positive
@@ -790,7 +791,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         if (!m.b_vall || !m.op_vgather) return RAD_E_INVAL;
     }
     m.op_euler   = dit_flow_euler(b, R, C, m.max_tok, m.bp ? m.b_vall : m.b_v, m.b_state,
-                                  m.b_prev);
+                                  m.b_prev, m.b_hist);
     if (!m.op_randn || !m.op_lgather || !m.op_euler) return RAD_E_INVAL;
     return RAD_OK;
 }
@@ -1097,6 +1098,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.sigma_lower = 5.0 / 1004.0;
         /* `uncond + s * (cond - uncond)`, so a scale of 1 is off (cfg_original 0). */
         d.default_cfg = 3.0;
+        d.samplers = dit_flow_samplers;
         d.cfg_original = 0;
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
@@ -1505,7 +1507,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     if (m.bp)
         RAD_ISSUE_N(c, m.op_vgather, NIe * m.C, brows(m.b_v, NIe), brows(m.b_vall, 2 * NIe));
     dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.bp ? m.b_vall : m.b_v, m.b_state,
-                         m.b_prev, LR);
+                         m.b_prev, m.b_hist, LR);
 }
 
 /* One picture through the decoder: the BatchNorm's denormalisation, the 2x2 unpack and the FLUX.2

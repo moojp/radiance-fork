@@ -1226,7 +1226,8 @@ typedef struct RadGeneratorDecl {
     /* The size a request that names none is made at. */
     int64_t default_width, default_height;
 
-    /* The sampler: flow matching, Euler steps from sigma 1 towards 0.
+    /* The sampler: flow matching, Euler steps from sigma 1 towards 0 (or another of `samplers`,
+     * below).
      *   A fixed schedule: `n_sigmas` values, the terminal 0 implied; a request may not change the
      *   step count. Otherwise `default_steps` sigmas from 1 to 1/steps (or to `sigma_lower`, or
      *   off `sigma_grid`'s table), shifted:
@@ -1296,7 +1297,9 @@ typedef struct RadGeneratorDecl {
      * serves) and a scheduler (RAD_GEN_SCHED_*), which places the request's steps between the
      * table's largest and smallest sigma, 0 last. A DENOISE pass carries each entry's sigma,
      * next and previous sigma in these units, the timestep the denoiser is conditioned on, the
-     * sampler and the step (RadGenBatch). n_sigmas, shift and the dynamic shift are unused. */
+     * sampler and the step (RadGenBatch). n_sigmas, shift and the dynamic shift are unused.
+     * A flow-matching model may set `samplers` too: Euler and the LCM and ER-SDE samplers its step
+     * serves (RadGenBatch::samp_coef); 0 is Euler alone. Its default is Euler. */
     double      beta_start, beta_end;
     int32_t     train_steps;
     int32_t     beta_schedule;
@@ -1397,23 +1400,30 @@ enum { RAD_GEN_ROPE_GRID = 0, RAD_GEN_ROPE_QWEN = 1 };
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
  * "scaled_linear"), or linear in beta. */
 enum { RAD_GEN_BETAS_SCALED_LINEAR = 0, RAD_GEN_BETAS_LINEAR = 1 };
-/* A discrete-time model's samplers, as k-diffusion (and ComfyUI) name and define them. */
+/* The samplers, as k-diffusion (and ComfyUI) name and define them. A discrete-time model serves
+ * the first three; a flow-matching model Euler and, where its `samplers` holds them, LCM and
+ * ER-SDE (each step's coefficients RadGenBatch::samp_coef). */
 enum {
     RAD_GEN_SAMPLER_EULER           = 0,   /* "euler" */
     RAD_GEN_SAMPLER_EULER_ANCESTRAL = 1,   /* "euler_ancestral", eta 1 */
     RAD_GEN_SAMPLER_DPMPP_2M        = 2,   /* "dpmpp_2m" */
-    RAD_GEN_SAMPLER_COUNT           = 3
+    RAD_GEN_SAMPLER_LCM             = 3,   /* "lcm" */
+    RAD_GEN_SAMPLER_ER_SDE          = 4,   /* "er_sde", three stages */
+    RAD_GEN_SAMPLER_COUNT           = 5
 };
-/* ... and its schedulers, ComfyUI's: "normal" (timesteps evenly spaced, the last at the smallest
- * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point) and
- * "simple" (the table read at even strides). */
+/* ... and the schedulers, ComfyUI's: "normal" (timesteps evenly spaced, the last at the smallest
+ * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point),
+ * "simple" (the table read at even strides) and "beta" (the table read at the quantiles of
+ * Beta(0.6, 0.6), repeats dropped). A flow-matching model has its own schedule and serves only
+ * "beta", over a table of `sigma_grid` (0: 1000) timesteps shifted as its schedule is. */
 enum {
     RAD_GEN_SCHED_NORMAL      = 0,
     RAD_GEN_SCHED_KARRAS      = 1,
     RAD_GEN_SCHED_EXPONENTIAL = 2,
     RAD_GEN_SCHED_SGM_UNIFORM = 3,
     RAD_GEN_SCHED_SIMPLE      = 4,
-    RAD_GEN_SCHED_COUNT       = 5
+    RAD_GEN_SCHED_BETA        = 5,
+    RAD_GEN_SCHED_COUNT       = 6
 };
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);

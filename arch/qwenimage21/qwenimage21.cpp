@@ -165,7 +165,7 @@ struct Model {
     rad_buf b_v = 0;
 
     /* ---- the per-image state (PERSIST) and what crosses passes */
-    rad_buf b_state = 0, b_prev = 0, b_inp = 0, b_mask = 0, b_img = 0, b_reflat = 0;
+    rad_buf b_state = 0, b_prev = 0, b_hist = 0, b_inp = 0, b_mask = 0, b_img = 0, b_reflat = 0;
     rad_op  op_lstore_lat = 0, op_lstore_mask = 0, op_enc_aff = 0, op_dec_aff = 0, op_rgba = 0;
     /* More than one rank: the decoder's bands gathered, and the bytes made from the gather. */
     rad_op  op_bands = 0, op_rgba_bands = 0;
@@ -619,7 +619,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_v = decl_b(b, nm.f("dit.v"), RAD_BF16, { T, C });
     m.op_pout = dit_dense(b, nm, "dit.proj_out", "transformer.proj_out", C, D, T, m.a_hm.x, m.b_v,
                           &m.w_pout, RAD_ACCESS_PER_TOKEN, gx);
-    m.op_euler = dit_flow_euler(b, T, C, m.max_image_tokens, m.b_v, m.b_state, m.b_prev,
+    m.op_euler = dit_flow_euler(b, T, C, m.max_image_tokens, m.b_v, m.b_state, m.b_prev, m.b_hist,
                                 m.b_inp, m.b_mask);
     return m.op_pout && m.op_euler ? RAD_OK : RAD_E_INVAL;
 }
@@ -718,6 +718,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = (int64_t)kMaxLanes * m.max_image_tokens;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, lane_rows, C);
     m.b_inp   = decl_b(b, nm.f("lat_repaint"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
     m.b_mask  = decl_b(b, nm.f("lat_mask"), RAD_F32, { lane_rows, 1 }, RAD_BUF_PERSIST);
     m.max_ref_rows = m.max_refs * ref_tokens_max();
@@ -784,6 +785,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.sigmas = sig.empty() ? nullptr : sig.data();
         dit_fill_scheduler(d, meta, 1.0, 0, 0.5, 1.15, 256, 4096);
         d.default_cfg = 1.0;
+        d.samplers = dit_flow_samplers;
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
@@ -1042,8 +1044,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     praw(kvb->seqused, RAD_I32, S), nullptr, false);
         RAD_ISSUE_N(c, m.op_nout_ln, N, brows(m.b_h, N), brows(m.b_modo, S), cu, brows(m.a_hm.x, N));
         RAD_ISSUE_N(c, m.op_pout, N, brows(m.a_hm.x, N), RAD_W(m.w_pout), brows(m.b_v, N));
-        dit_issue_flow_euler(c, m.op_euler, N, S, G, lanes, cu, m.b_v, m.b_state, m.b_prev, L,
-                             m.b_inp, m.b_mask);
+        dit_issue_flow_euler(c, m.op_euler, N, S, G, lanes, cu, m.b_v, m.b_state, m.b_prev,
+                             m.b_hist, L, m.b_inp, m.b_mask);
         return;
     }
     case RAD_GEN_PASS_DECODE: {

@@ -257,6 +257,7 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
     Images s;
     const json flow = s.gen({ { "prompt", "x" }, { "sampler", "euler" } }, 400);
     CHECK_EQ(str_at(flow["error"], "param"), std::string("sampler"));
+    s.img.inf.discrete = true;
     s.img.inf.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_DPMPP_2M);
     s.img.inf.default_sampler = RAD_GEN_SAMPLER_EULER;
     s.img.inf.default_scheduler = RAD_GEN_SCHED_NORMAL;
@@ -284,6 +285,31 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
     CHECK(bad["error"]["supported"] == json::array({ "euler", "dpmpp_2m" }));
     const json badk = s.gen({ { "prompt", "x" }, { "scheduler", "ddim_uniform" } }, 400);
     CHECK_EQ(str_at(badk["error"], "param"), std::string("scheduler"));
+}
+
+/* A flow-matching model with samplers takes `lcm` and `er_sde` and the `beta` scheduler in place
+ * of its own schedule (-1), and refuses a discrete-time scheduler. */
+TEST(a_flow_model_takes_its_samplers_and_the_beta_scheduler) {
+    Images s;
+    s.img.inf.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_LCM) |
+                         (1u << RAD_GEN_SAMPLER_ER_SDE);
+    s.img.inf.default_scheduler = -1;
+    s.img.inf.flow_beta = true;
+    s.gen({ { "prompt", "x" } });
+    REQUIRE(!s.img.got.empty());
+    CHECK_EQ(s.last().sampler, (int32_t)RAD_GEN_SAMPLER_EULER);
+    CHECK_EQ(s.last().scheduler, (int32_t)-1);
+    s.gen({ { "prompt", "x" }, { "sampler", "er_sde" }, { "scheduler", "beta" } });
+    CHECK_EQ(s.last().sampler, (int32_t)RAD_GEN_SAMPLER_ER_SDE);
+    CHECK_EQ(s.last().scheduler, (int32_t)RAD_GEN_SCHED_BETA);
+    s.gen({ { "prompt", "x" }, { "sampler", "lcm" } });
+    CHECK_EQ(s.last().sampler, (int32_t)RAD_GEN_SAMPLER_LCM);
+    const json bad = s.gen({ { "prompt", "x" }, { "scheduler", "karras" } }, 400);
+    CHECK_EQ(str_at(bad["error"], "param"), std::string("scheduler"));
+    CHECK(bad["error"]["supported"] == json::array({ "beta" }));
+    s.img.inf.flow_beta = false;
+    const json fixed = s.gen({ { "prompt", "x" }, { "scheduler", "beta" } }, 400);
+    CHECK_EQ(str_at(fixed["error"], "param"), std::string("scheduler"));
 }
 
 /* A model that cuts its prompt (RadGeneratorDecl::max_text_tokens) has it cut after the fixed

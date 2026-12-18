@@ -246,7 +246,7 @@ struct Model {
     rad_buf b_fz = 0, b_v = 0;
 
     /* ---- the per-image state and the conditioning store (PERSIST) */
-    rad_buf b_state = 0, b_prev = 0, b_store = 0;
+    rad_buf b_state = 0, b_prev = 0, b_hist = 0, b_store = 0;
 
     /* ---- the VAE */
     Vae     enc{};
@@ -826,7 +826,8 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                  { m.b_fmod, m.b_hi }, { m.b_hi, m.b_fz });
     m.op_pout = dit_dense_bias(b, nm, "dit.proj_out", "transformer.final_layer.linear", C, D, NI,
                                m.b_fz, m.b_v, &m.w_pout, &m.b_pout, RAD_ACCESS_PER_TOKEN, gx);
-    m.op_euler = dit_flow_euler(b, NI, C, (int64_t)m.max_image_tokens, m.b_v, m.b_state, m.b_prev);
+    m.op_euler = dit_flow_euler(b, NI, C, (int64_t)m.max_image_tokens, m.b_v, m.b_state, m.b_prev,
+                                m.b_hist);
     return m.op_g2 && m.op_gimg && m.w_fn && m.op_fn && m.op_pout && m.op_euler ? RAD_OK
                                                                                : RAD_E_INVAL;
 }
@@ -974,6 +975,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = m.lanes * m.max_image_tokens;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+    m.b_hist  = dit_flow_hist(b, nm, lane_rows, m.C);
     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
                        { 2 * m.lanes * m.store_rows, gd.n_embd }, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(declare_lora_names(b));
@@ -1018,6 +1020,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.turbo) d.base_shift = d.max_shift = 1.15;
         d.cfg_original = 1;
         d.default_cfg = m.turbo ? 0.0 : 4.5;
+        d.samplers = dit_flow_samplers;
         d.default_negative = "";
         d.max_lanes = m.lanes;
         d.image_out = m.dec.b_img;
@@ -1271,7 +1274,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_hi, NI), brows(m.b_fz, NI));
     RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_fz, NI), RAD_W(m.w_pout), RAD_W(m.b_pout), RAD_NONE,
                 brows(m.b_v, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, m.b_hist,
+                         LR);
 }
 
 /* One image's latent to RGB: denormalised, unpacked to the VAE's grid, decoded (in row bands

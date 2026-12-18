@@ -14,7 +14,9 @@
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
  * `num_inference_steps`, and `width` / `height` instead of `size`. A fixed-schedule (distilled)
  * model accepts only its own step count. A model whose card guides by default does so with its
- * own negative prompt unless the request names one or turns guidance off.
+ * own negative prompt unless the request names one or turns guidance off. `sampler` and
+ * `scheduler` take ComfyUI's names: a discrete-time model's samplers and schedulers, or on a
+ * flow-matching model `euler`, `lcm` and `er_sde` and the `beta` scheduler.
  *
  * Refused: `response_format: url`, since no image is stored to serve later; only b64_json.
  *
@@ -392,15 +394,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         else if (r.quality == "medium") steps = std::max<int64_t>(1, info.default_steps * 3 / 4);
     }
     r.steps = (int32_t)steps;
-    /* A discrete-time model's sampler and scheduler, by ComfyUI's names. */
+    /* The sampler and scheduler, by ComfyUI's names. A flow-matching model's scheduler is its
+     * own unless the request names beta. */
     {
         std::string sname, kname;
         if (str("sampler", &sname) < 0)
             return error_response(err_bad("sampler", "expected a string"), req.peer);
         if (str("scheduler", &kname) < 0)
             return error_response(err_bad("scheduler", "expected a string"), req.peer);
-        if (!info.samplers && (!sname.empty() || !kname.empty()))
-            return error_response(err_unsupported(sname.empty() ? "scheduler" : "sampler",
+        const bool bad_sampler = !info.samplers && !sname.empty();
+        if (bad_sampler || (!info.discrete && !info.flow_beta && !kname.empty()))
+            return error_response(err_unsupported(bad_sampler ? "sampler" : "scheduler",
                                                   "this model samples with flow-matching Euler "
                                                   "on its own schedule"), req.peer);
         r.sampler = info.default_sampler;
@@ -416,11 +420,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         if (!kname.empty()) {
             r.scheduler = gen::scheduler_id(kname);
-            if (r.scheduler < 0) {
+            if (r.scheduler < 0 || (!info.discrete && r.scheduler != RAD_GEN_SCHED_BETA)) {
                 ApiError e = err_bad("scheduler", "'" + kname + "' is not a scheduler this model "
                                                   "serves");
                 for (int32_t i = 0; i < RAD_GEN_SCHED_COUNT; ++i)
-                    e.supported.push_back(gen::scheduler_name(i));
+                    if (info.discrete || i == RAD_GEN_SCHED_BETA)
+                        e.supported.push_back(gen::scheduler_name(i));
                 return error_response(e, req.peer);
             }
         }

@@ -80,7 +80,8 @@ struct Request {
     float    cfg = 1.0f;
     int32_t  width = 0, height = 0;     /* pixels, whole multiples of the declared multiple */
     int32_t  steps = 0;                 /* 0: the model's default (or its fixed schedule) */
-    /* A discrete-time model's sampler and scheduler (RAD_GEN_SAMPLER_*, RAD_GEN_SCHED_*). */
+    /* The sampler and scheduler (RAD_GEN_SAMPLER_*, RAD_GEN_SCHED_*); a flow-matching model reads
+     * the scheduler only to take beta in place of its own schedule. */
     int32_t  sampler = 0, scheduler = 0;
     int32_t  n = 1;
     uint64_t seed = 0;                  /* image i draws its noise from seed + i */
@@ -112,6 +113,24 @@ struct Request {
  * f32, matching the reference. */
 std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>& fixed,
                             int32_t steps, int64_t tokens);
+/* `s`, unshifted sigmas, shifted as the decl's schedule shifts them for an image of `tokens`
+ * latent tokens made in `steps` steps (no terminal stretch). */
+void shift_sigmas(const RadGeneratorDecl& d, int64_t tokens, int32_t steps, std::vector<float>* s);
+/* ComfyUI's beta scheduler (alpha = beta = 0.6) over the decl's flow table: `sigma_grid` (0:
+ * 1000) timesteps k / N shifted, read at the table indices beta_steps gives, then 0. */
+std::vector<float> schedule_beta(const RadGeneratorDecl& d, int32_t steps, int64_t tokens);
+/* The table indices of ComfyUI's beta_scheduler over a table whose last index is `last`:
+ * rint(ppf(1 - i / steps) last), a repeat of the previous index dropped. */
+std::vector<int32_t> beta_steps(int32_t last, int32_t steps);
+/* The Beta(a, b) distribution's quantile (scipy.stats.beta.ppf), to about 1e-15. */
+double beta_ppf(double q, double a, double b);
+/* ER-SDE's first sigma: ComfyUI's offset_first_sigma_for_snr, a schedule starting at 1 moved to
+ * the shifted 1 - 1e-4. */
+void er_sde_start(const RadGeneratorDecl& d, int64_t tokens, int32_t steps,
+                  std::vector<float>* sigmas);
+/* Step i's RadGenBatch::samp_coef row (RAD_GEN_COEF_N values) for a flow-matching `sampler`
+ * over `sigmas` (step i goes from sigmas[i] to sigmas[i + 1]). */
+void flow_coef(int32_t sampler, const std::vector<float>& sigmas, int32_t i, float* c);
 /* The mu of RadGeneratorDecl::shift_empirical_mu for an image of `tokens` latent tokens made in
  * `steps` steps. */
 double empirical_mu(int64_t tokens, int32_t steps);

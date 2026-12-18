@@ -205,6 +205,128 @@ TEST(a_sigma_grid_is_comfyui_simple_schedule) {
     for (size_t i = 0; i < s7.size(); ++i) CHECK_NEAR(s7[i], want7[i], 1e-8);
 }
 
+/* ComfyUI's beta_scheduler: its quantiles are scipy.stats.beta.ppf(q, 0.6, 0.6), its indices
+ * rint(ppf 999) with repeats dropped, and over a flow table of shift 3 its sigmas are what
+ * ModelSamplingDiscreteFlow hands the sampler (reference values from scipy and numpy). */
+TEST(the_beta_scheduler_is_comfyuis) {
+    CHECK_NEAR(gen::beta_ppf(1.0 - 1.0 / 8, 0.6, 0.6), 0.942843636377586, 1e-12);
+    CHECK_NEAR(gen::beta_ppf(1.0 - 2.0 / 8, 0.6, 0.6), 0.824319621347305, 1e-12);
+    CHECK_NEAR(gen::beta_ppf(1.0 - 1.0 / 30, 0.6, 0.6), 0.9936028642967099, 1e-12);
+    CHECK(gen::beta_steps(999, 8) == std::vector<int32_t>({ 999, 942, 823, 670, 500, 329, 176,
+                                                            57 }));
+    CHECK(gen::beta_steps(999, 30) ==
+          std::vector<int32_t>({ 999, 993, 979, 959, 936, 908, 876, 842, 805, 765, 724, 681,
+                                 637, 591, 546, 500, 453, 408, 362, 318, 275, 234, 194, 157,
+                                 123, 91, 63, 40, 20, 6 }));
+    RadGeneratorDecl d = decl_base();
+    d.shift = 3.0;
+    const double want[] = { 1.0, 0.9802494049072266, 0.9335348010063171, 0.8595218062400818,
+                            0.7507492899894714, 0.5963855385780334, 0.39217135310173035,
+                            0.15591397881507874, 0 };
+    const std::vector<float> s = gen::schedule_beta(d, 8, 4096);
+    REQUIRE_EQ(s.size(), (size_t)9);
+    for (size_t i = 0; i < s.size(); ++i) CHECK_NEAR(s[i], want[i], 1e-7);
+}
+
+namespace {
+/* A lane of one element through flow_coef's steps as flow_euler takes them (RadGenBatch::
+ * samp_coef), with the model's clean estimate `den[i]` and the noise `noi[i]` at step i. */
+float run_coef(int32_t sampler, const std::vector<float>& sg, const float* den, const float* noi) {
+    float x = 0.3f, h0 = 0.0f, h1 = 0.0f, c[RAD_GEN_COEF_N];
+    for (int32_t i = 0; i + 1 < (int32_t)sg.size(); ++i) {
+        gen::flow_coef(sampler, sg, i, c);
+        const float D = den[i];
+        const float D1 = c[RAD_GEN_COEF_K1] != 0.0f ? c[RAD_GEN_COEF_K1] * (D - h0) : 0.0f;
+        const float D2 = c[RAD_GEN_COEF_K2] != 0.0f ? c[RAD_GEN_COEF_K2] * (D1 - h1) : 0.0f;
+        x = c[RAD_GEN_COEF_CX] * x + c[RAD_GEN_COEF_CD] * D + c[RAD_GEN_COEF_C1] * D1 +
+            c[RAD_GEN_COEF_C2] * D2 + c[RAD_GEN_COEF_CZ] * noi[i];
+        h0 = D;
+        h1 = D1;
+    }
+    return x;
+}
+}  /* namespace */
+
+/* LCM and ER-SDE as ComfyUI's sample_lcm and sample_er_sde take a CONST (flow) model, its first
+ * sigma moved off 1 for ER-SDE: the coefficients over a lane of one element end where those
+ * loops end, given the same clean estimates and noise (reference values from the loops in numpy
+ * f32). Euler's are the flow step x + (sn - s) v. */
+TEST(the_flow_samplers_are_comfyuis) {
+    RadGeneratorDecl d = decl_base();
+    d.shift = 3.0;
+    std::vector<float> sg = { 1.0f, 0.9f, 0.75f, 0.5f };
+    gen::er_sde_start(d, 4096, 3, &sg);
+    CHECK_NEAR(sg[0], 0.9999666810035706, 1e-7);
+    const float den[] = { 0.8f, 0.7f, 0.65f, 0.6f, 0.62f, 0.61f };
+    const float noi[] = { 0.5f, -1.0f, 0.25f, 1.5f, -0.75f, 0.0f };
+    CHECK_NEAR(run_coef(RAD_GEN_SAMPLER_ER_SDE, sg, den, noi), 0.31949955224990845, 2e-5);
+    std::vector<float> sl = { 1.0f, 0.9f, 0.75f, 0.5f };
+    CHECK_NEAR(run_coef(RAD_GEN_SAMPLER_LCM, sl, den, noi), 0.45, 1e-6);
+    /* The last step lands on the clean estimate. */
+    sl.push_back(0.0f);
+    CHECK_NEAR(run_coef(RAD_GEN_SAMPLER_LCM, sl, den, noi), 0.6f, 1e-7);
+    gen::er_sde_start(d, 4096, 4, &sl);
+    CHECK_NEAR(run_coef(RAD_GEN_SAMPLER_ER_SDE, sl, den, noi), 0.6f, 1e-7);
+    /* Euler: with D = x - s v, x' = x + (sn - s) v. */
+    const std::vector<float> se = { 0.8f, 0.5f };
+    float c[RAD_GEN_COEF_N];
+    gen::flow_coef(RAD_GEN_SAMPLER_EULER, se, 0, c);
+    const float x = 0.3f, v = -0.4f;
+    CHECK_NEAR(c[RAD_GEN_COEF_CX] * x + c[RAD_GEN_COEF_CD] * (x - 0.8f * v), x + (0.5f - 0.8f) * v,
+               1e-6);
+}
+
+/* A flow-matching step carries each entry's coefficient row for its sampler over its schedule:
+ * ER-SDE on the beta schedule, its first sigma moved off 1; a sampler the model does not
+ * declare is refused. */
+TEST(a_flow_step_carries_its_samplers_coefficients) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.shift = 3.0;
+    d.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_ER_SDE);
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](int32_t sampler) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 8;
+        r->sampler = sampler;
+        r->scheduler = RAD_GEN_SCHED_BETA;
+        r->pos.tokens = { 1, 2, 3 };
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    std::string why;
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(RAD_GEN_SAMPLER_LCM), &why), (int)RAD_E_INVAL);
+    REQUIRE_EQ(drv.submit(mk(RAD_GEN_SAMPLER_ER_SDE), &why), (int)RAD_OK);
+    REQUIRE(drv.next(0) != nullptr);
+    CHECK_OK(drv.done());
+    std::vector<float> s = gen::schedule_beta(d, 8, 16);
+    gen::er_sde_start(d, 16, 8, &s);
+    for (int step = 0; step < 2; ++step) {
+        const RadBatch* b = drv.next(1 + step);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+        const RadGenBatch* G = b->gen_b;
+        REQUIRE(G->samp_coef != nullptr);
+        CHECK_EQ(G->sigma[0], s[(size_t)step]);
+        CHECK_EQ(G->sampler[0], (int32_t)RAD_GEN_SAMPLER_ER_SDE);
+        float c[RAD_GEN_COEF_N];
+        gen::flow_coef(RAD_GEN_SAMPLER_ER_SDE, s, step, c);
+        for (int k = 0; k < RAD_GEN_COEF_N; ++k) CHECK_EQ(G->samp_coef[k], c[k]);
+        CHECK_OK(drv.done());
+    }
+}
+
 /* A fixed schedule is taken as declared (with shift 1), then closed with 0. */
 TEST(a_fixed_schedule_is_used_as_declared) {
     RadGeneratorDecl d = decl_base();
@@ -221,7 +343,8 @@ RadGeneratorDecl decl_discrete() {
     d.beta_schedule = RAD_GEN_BETAS_SCALED_LINEAR;
     d.beta_start = 0.00085;
     d.beta_end = 0.012;
-    d.samplers = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+    d.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                 (1u << RAD_GEN_SAMPLER_DPMPP_2M);
     d.default_steps = 5;
     return d;
 }

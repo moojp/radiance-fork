@@ -1673,7 +1673,9 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     }
     if (d->train_steps > 0) {
         /* A discrete-time denoiser: its own schedule, a sampler it serves by default. */
-        const uint32_t all = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+        const uint32_t all = (1u << RAD_GEN_SAMPLER_EULER) |
+                             (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                             (1u << RAD_GEN_SAMPLER_DPMPP_2M);
         if (d->train_steps < 2 || !(d->beta_start > 0) || !(d->beta_end > d->beta_start) ||
             !(d->beta_end < 1) ||
             (d->beta_schedule != RAD_GEN_BETAS_SCALED_LINEAR &&
@@ -1692,6 +1694,8 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             return RAD_E_INVAL;
         }
     } else if (d->n_sigmas < 0 || (d->n_sigmas > 0 && !d->sigmas) ||
+        (d->samplers & ~((1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_LCM) |
+                         (1u << RAD_GEN_SAMPLER_ER_SDE))) ||
         (d->n_sigmas == 0 && d->default_steps <= 0) ||
         !(d->default_cfg >= (d->cfg_original ? 0.0 : 1.0)) ||
         (d->dyn_shift && (d->max_seq <= d->base_seq || d->base_seq <= 0)) ||
