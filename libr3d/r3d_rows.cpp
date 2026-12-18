@@ -873,8 +873,11 @@ static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert
  * E8M0 scales) are a different dtype and a different row. */
 static const RadConstraint cMoeGemmQ[] = { C_IN("dtype", "fp8a8f32"), C_GE("n_expert", 1),
                                            C_GE("top_k", 1) };
+/* a_group: the activation scale's group, a multiple of 32 (ERNIE-5.5 quantises its expert
+ * activations per 32). A row that ignored it read a g32 scale table at the g128 column. */
 static const RadConstraint cMoeGemmMxfp4[] = { C_IN("dtype", "mxfp4a8"), C_GE("n_expert", 1),
-                                               C_GE("top_k", 1) };
+                                               C_GE("top_k", 1), C_GE("a_group", 32),
+                                               C_DIV("a_group", 32) };
 #ifdef R3D_EXPERT_IQR
 #define IQR_GATE_CONSTRAINTS(even, odd) { C_IN("dtype", "i8a8h"), C_IN("a_order", "token"), \
        C_GE("M", 1), C_LE("M", 2048), C_EQ("N", even), C_EQ("N_odd", odd), C_EQ("K", 2560), \
@@ -2369,7 +2372,7 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
  ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
     "The grouped GEMM with canonical MXFP4 experts: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted row i",
     "16x16 tiles through LDS; the E4M3 activation and the E2M1 weight (decoded exactly to E4M3) upcast to f16 in registers, the f16 wave-matrix (f32 accumulate); the E8M0 weight scales fold in f32 per 32 of K; the block walks the runs in its 16 rows; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`",
-    "E4M3 a with f32 a_scale per (row, 128 of K); E2M1 (packed, two a byte) weight tables with E8M0 w_scale per (row, 32 of K); K % 128; equal classes; token or sorted a; y bf16 in sorted order",
+    "E4M3 a with f32 a_scale per (row, a_group of K), a_group 128 or 32; E2M1 (packed, two a byte) weight tables with E8M0 w_scale per (row, 32 of K); K % 128; equal classes; token or sorted a; y bf16 in sorted order",
     R3D_PRIO_ONLY, cMoeGemmMxfp4, r3d_rad_moe_gemm_mxfp4a8, nullptr, nullptr, nullptr, nullptr, nullptr),
 
   /* ------------------------------------------------------------------ r3d_moe_gemm_w4a8.hip
