@@ -10254,6 +10254,28 @@ TEST(randn_lanes_is_the_seed_stream_independent_of_lane_and_batch) {
     for (int64_t i = 0; i < st * n; ++i) CHECK_EQ(d1.at(i), dst.at(st * n + i));
 }
 
+/* randn_lanes with flag 32 and the lanes' picture latents: a first step from a picture is that
+ * picture noised to the entry's sigma with the seed's stream; a plain first step is the stream. */
+TEST(randn_lanes_starts_a_lane_from_its_picture_noised_to_sigma) {
+    const int64_t n = 2, st = 1;
+    const uint64_t seed = 0x2468ace0ull;
+    T fl(RAD_I32, {2}); fl.n({1 | 32, 1});
+    T sd(RAD_U32, {2, 2}); sd.n({(int64_t)seed, 0, (int64_t)seed, 0});
+    T lane(RAD_I32, {2}); lane.n({0, 1});
+    T cu(RAD_I32, {3}); cu.n({0, 1, 2});
+    T dst(RAD_BF16, {2 * st, n});
+    T sg(RAD_F32, {2}); sg.f({0.25f, 0.75f});
+    T inp(RAD_BF16, {2 * st, n}); inp.f({2, -1, 5, 5});
+    CHECK_OK(run("randn_lanes", A().t(fl).t(sd).t(lane).t(cu).t(dst).t(sg).t(inp).i("M", 2)
+                 .i("n", n).i("stride", st).s("dtype", "bf16")));
+    const float src[2] = { 2, -1 };
+    for (int64_t c = 0; c < n; ++c) {
+        const float z = rad_philox_normal(seed, (uint64_t)c);
+        CHECK_EQ(dst.at(c), round_dt(RAD_BF16, 0.75f * src[c] + 0.25f * z));
+        CHECK_EQ(dst.at(n + c), round_dt(RAD_BF16, z));
+    }
+}
+
 /* flow_euler: entry 0 is guided by entry 1 (pair 1) and previews, entry 1 is a negative
  * conditioning (pair -2) that moves no lane, entry 2 is unguided and repaints its kept region
  * (mask 0) at the last step (sigma_next 0), which is its source latent exactly. */

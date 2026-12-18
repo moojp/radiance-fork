@@ -387,15 +387,21 @@ __device__ __forceinline__ uint64_t seed_of(const uint32_t* seed, int e) {
 template <typename TD>
 __global__ __launch_bounds__(kT) void randn_lanes_kernel(
     const int* __restrict__ flags, const uint32_t* __restrict__ seed, const int* __restrict__ lane,
-    const int* __restrict__ cu, TD* __restrict__ dst, int n, int stride, int d_ld) {
+    const int* __restrict__ cu, TD* __restrict__ dst, const float* __restrict__ sg,
+    const uint16_t* __restrict__ inp, int n, int stride, int d_ld, int i_ld) {
     const int e = blockIdx.y;
     if (!(flags[e] & 1)) return;
     const int64_t i = (int64_t)blockIdx.x * kT + threadIdx.x;
     const int64_t len = cu[e + 1] - cu[e];
     if (i >= len * n) return;
     const int64_t k = i / n, c = i % n;
-    st1(dst + ((size_t)lane[e] * stride + k) * d_ld + c,
-        rad_philox_normal(seed_of(seed, e), (uint64_t)i));
+    float z = rad_philox_normal(seed_of(seed, e), (uint64_t)i);
+    // flag 32: the lane's picture latent noised to sigma (libref's ref_randn_lanes).
+    if ((flags[e] & 32) && inp) {
+        const float s = sg[e];
+        z = (1.0f - s) * bf2f(inp[((size_t)lane[e] * stride + k) * i_ld + c]) + s * z;
+    }
+    st1(dst + ((size_t)lane[e] * stride + k) * d_ld + c, z);
 }
 
 __global__ __launch_bounds__(kT) void flow_euler_kernel(
@@ -1220,23 +1226,29 @@ extern "C" int gen_rad_lane_store(const RadArgs* a, RadStream s) {
 
 extern "C" int gen_rad_randn_lanes(const RadArgs* a, RadStream s) {
     const RadTensor *fl = gen_opt(a, 0), *seed = gen_opt(a, 1), *lane = gen_opt(a, 2);
-    const RadTensor *cu = gen_opt(a, 3), *dst = gen_opt(a, 4);
-    if (!fl || !seed || !lane || !cu || !dst) return GEN_NO(RAD_E_INVAL);
-    if (!is_bf16(dst) && dst->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    const RadTensor *cu = gen_opt(a, 3), *dst = gen_opt(a, 4), *sg = gen_opt(a, 5);
+    const RadTensor *inp = gen_opt(a, 6);
+    if (!fl || !seed || !lane || !cu || !dst || (!sg != !inp)) return GEN_NO(RAD_E_INVAL);
+    if ((!is_bf16(dst) && dst->dtype != RAD_F32) || (inp && !is_bf16(inp)) ||
+        (sg && sg->dtype != RAD_F32))
+        return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", 0), stride = gen_geti_or(a, "stride", 0);
-    long long rd = 0, n_seq = 0;
+    long long rd = 0, ri = 0, n_seq = 0;
     const long long dl = gen_rows_pitch(dst, n, &rd);
-    if (dl < 0) return GEN_NO(RAD_E_STRIDE);
+    const long long il = inp ? gen_rows_pitch(inp, n, &ri) : 0;
+    if (dl < 0 || il < 0) return GEN_NO(RAD_E_STRIDE);
     IMG_NEED(check_seq_scalars(n, stride, cu, seed, &n_seq, { fl, lane }));
-    if (rd < stride) return GEN_NO(RAD_E_SHAPE);
+    if (rd < stride || (inp && (ri < rd || gen_numel(sg) < n_seq))) return GEN_NO(RAD_E_SHAPE);
     const dim3 grid(blocks_for(stride * n), (unsigned)n_seq);
+    const float* sgp = sg ? (const float*)sg->data : nullptr;
+    const uint16_t* ip = inp ? (const uint16_t*)inp->data : nullptr;
     return dst->dtype == RAD_F32
         ? gen_emit(s, randn_lanes_kernel<float>, grid, dim3(kT), 0, (const int*)fl->data,
                    (const uint32_t*)seed->data, (const int*)lane->data, (const int*)cu->data,
-                   (float*)dst->data, (int)n, (int)stride, (int)dl)
+                   (float*)dst->data, sgp, ip, (int)n, (int)stride, (int)dl, (int)il)
         : gen_emit(s, randn_lanes_kernel<uint16_t>, grid, dim3(kT), 0, (const int*)fl->data,
                    (const uint32_t*)seed->data, (const int*)lane->data, (const int*)cu->data,
-                   (uint16_t*)dst->data, (int)n, (int)stride, (int)dl);
+                   (uint16_t*)dst->data, sgp, ip, (int)n, (int)stride, (int)dl, (int)il);
 }
 
 extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {

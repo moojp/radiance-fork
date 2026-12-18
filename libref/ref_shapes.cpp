@@ -2930,10 +2930,12 @@ SHAPE_FN(randn_lanes) {
     const int64_t S = lane_entries(p, n_p, M, st);
     if (M > S * st) return RAD_E_UNSUPPORTED;
     Opd o;
-    /* Flags drawn over all three bits, so only some entries are first steps. */
-    o.idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30);
+    /* Flags drawn over six bits, so only some entries are first steps, some from a
+     * picture. */
+    o.idx({ S }, 64).idx({ 2 * S }, (int64_t)1 << 30);
     /* Distinct: two first steps in one lane would be a race between their seeds. */
     o.idx_u({ S }, REF_LANES).cu(S).bf16({ REF_LANES * st, n });
+    o.f32({ S }).bf16({ REF_LANES * st, n });
     return o.finish("randn_lanes", operand, out);
 }
 
