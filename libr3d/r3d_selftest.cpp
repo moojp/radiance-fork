@@ -2634,6 +2634,7 @@ static int build_moe_gemm_fp8_common(Case& c, const RadOpSchema* s, bool is_mxfp
     case_set_params(c, { st_pi("M", T), st_pi("N", N), st_pi("K", K), st_pi("n_expert", NE),
                          st_pi("top_k", TK), st_pi("group", 128), st_ps("a_order", "token"),
                          st_ps("dtype", is_mxfp4 ? "mxfp4a8" : "fp8a8f32") });
+    if (is_mxfp4) c.p[c.n_p++] = st_pi("a_group", 128);
 
     StLcg32 rng(is_mxfp4 ? 0x7A6B5C4Du : 0x0E0E5A1Cu);
     auto rnd = [&]() { return rng.next_u8(); };
@@ -4522,12 +4523,17 @@ static void check_moe_numerics() {
             else compare(what.c_str(), ref, y, 1e-2);
         }
 
-        /* ---- moe_gemm_q at fp8a8f32 (every impl arm) and mxfp4a8: the even and odd classes. */
-        for (int mx = 0; mx < 2; ++mx) {
+        /* ---- moe_gemm_q at fp8a8f32 (every impl arm) and mxfp4a8: the even and odd classes.
+         * mxfp4a8 runs at a_group 128, 64 and 32 (ERNIE-5.5's per-32 expert activations): the
+         * activation scale of k is column k / a_group. */
+        static const int kVar[][2] = { { 0, 128 }, { 1, 128 }, { 1, 64 }, { 1, 32 } };
+        for (const auto& var : kVar) {
+            const int mx = var[0];
+            const long long ag = var[1];
             const long long K = 256, NB = (N + 127) / 128;
             Dev dv;
             std::vector<uint8_t> ha(AR * K);
-            std::vector<float> has(AR * (K / 128));
+            std::vector<float> has(AR * (K / ag));
             for (auto& x : ha) x = e4();
             for (auto& x : has) x = 0.25f + std::fabs(rndf());
             /* Expert e's codes and scales, and their values for the reference. */
@@ -4565,7 +4571,7 @@ static void check_moe_numerics() {
                 for (long long n = 0; n < N; ++n) {
                     double acc = 0;
                     for (long long k = 0; k < K; ++k)
-                        acc += (double)e4m3_to_f32(ha[tk * K + k]) * has[tk * (K / 128) + k / 128] *
+                        acc += (double)e4m3_to_f32(ha[tk * K + k]) * has[tk * (K / ag) + k / ag] *
                                wval(e, n, k);
                     ref[i * N + n] = acc;
                 }
@@ -4578,7 +4584,7 @@ static void check_moe_numerics() {
             const uint32_t wdt = mx ? (uint32_t)RAD_FP4E2M1 : (uint32_t)RAD_F8E4M3;
             const uint32_t sdt = mx ? (uint32_t)RAD_U8 : (uint32_t)RAD_F32;
             RadTensor t[9] = { dense(dv.put_vec(ha), RAD_F8E4M3, AR, K),
-                               dense(dv.put_vec(has), RAD_F32, AR, K / 128),
+                               dense(dv.put_vec(has), RAD_F32, AR, K / ag),
                                table(dv, wc0, wdt, N, K), table(dv, ws0, sdt, srows, scols),
                                vec(dv.put(r.sorted.data(), T * 4), RAD_I32, T),
                                vec(dv.put(r.off.data(), (NE + 1) * 4), RAD_I32, NE + 1),
@@ -4590,7 +4596,7 @@ static void check_moe_numerics() {
                 const RadParam p[] = { pi("M", T), pi("N", N), pi("K", K), pi("n_expert", NE),
                                        pi("top_k", TK), pi("group", 128), ps("a_order", order),
                                        ps("dtype", mx ? "mxfp4a8" : "fp8a8f32"), pi("impl", impl),
-                                       pi("vgpr", 128), pi("acc", 0) };
+                                       pi("vgpr", 128), pi("acc", 0), pi("a_group", ag) };
                 RadArgs a{ t, 9, p, (int)(sizeof(p) / sizeof(p[0])), nullptr, 0, nullptr, 0, 1 };
                 const int rc = (mx ? mx_launch : q_launch)(&a, nullptr);
                 std::vector<uint16_t> y(T * N);
@@ -4598,7 +4604,9 @@ static void check_moe_numerics() {
                 StDevScope::get_into(t[8].data, y);
                 char what[96];
                 std::snprintf(what, sizeof what, "moe_gemm_q %s%s, a_order %s",
-                              mx ? "mxfp4a8" : "fp8a8f32",
+                              mx ? (ag == 128 ? "mxfp4a8" : ag == 64 ? "mxfp4a8 a_group 64"
+                                                                     : "mxfp4a8 a_group 32")
+                                 : "fp8a8f32",
                               mx ? "" : (impl == 0 ? " impl 0" : impl == 1 ? " impl 1" : " impl 2"),
                               order);
                 if (rc != 0) fail("%s: the launch returned %d", what, rc);

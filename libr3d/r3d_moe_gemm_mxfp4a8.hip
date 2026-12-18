@@ -2,7 +2,8 @@
  *
  *   y[i, n] = sum_k a[tok(i), k] * w_e[n, k],   e = the expert of sorted row i
  *
- * The activation is E4M3 with one f32 scale per (row, 128 of K). The weight is canonical MXFP4:
+ * The activation is E4M3 with one f32 scale per (row, a_group of K), a_group any multiple of 32
+ * (128 by default; NemoChonk and ERNIE-5.5 quantise their expert activations per 32). The weight is canonical MXFP4:
  * packed E2M1 codes (two a byte) with one E8M0 scale per 32 of K. E2M1's eight magnitudes
  * {0, .5, 1, 1.5, 2, 3, 4, 6} are exactly representable in E4M3, so each weight code is decoded to
  * an E4M3 byte (the v_perm_b32 unpack, the exact d=0 row) and both operands run on the f16
@@ -40,10 +41,11 @@ __device__ __forceinline__ void e2m1x8_to_e4m3x8(uint32_t wv, uint32_t* lo, uint
 }
 
 /* An E8M0 byte to f32: the byte is the f32 exponent field (bias 127). Code 255 is NaN, code 0 is
- * 2^-127 (a representable subnormal). */
+ * 2^-127 (a representable subnormal: f32 bits 0x00400000, as abi's rad_e8m0_to_f32; 0x00200000
+ * would be 2^-128, half the value). */
 __device__ __forceinline__ float e8m0_to_f32(uint32_t e)
 {
-    return __uint_as_float(e == 255 ? 0x7fc00000u : e ? (e << 23) : 0x00200000u);
+    return __uint_as_float(e == 255 ? 0x7fc00000u : e ? (e << 23) : 0x00400000u);
 }
 
 __device__ __forceinline__ _Float16 h16(uint32_t w) { return __builtin_bit_cast(_Float16, (uint16_t)w); }
@@ -52,7 +54,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
     const uint8_t* __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
-    int n_expert, int top_k, int a_sorted)
+    int n_expert, int top_k, int a_sorted, int ag32n)
 {
     __shared__ __align__(16) uint32_t s_a[16 * kAPitch];
     __shared__ __align__(16) uint32_t s_w[kNBlock * kWPitch];
@@ -140,9 +142,11 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
                     blk = wmma_f16(fa, fb, blk);
                 }
                 group_barrier();
-                // Fold the g32-group's scales: the weight E8M0 (per 32) and the activation f32 (per 128).
+                // Fold the g32-group's scales: the weight E8M0 (per 32) and the activation f32 (per
+                // a_group: 32-group 4 b + g32 lies in column (4 b + g32) / (a_group / 32)).
                 const float sw = e8m0_to_f32((uint32_t)wsb[(size_t)wn * ws_ld + b * 4 + g32]);
-                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, b, lane);
+                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld,
+                                     (b * 4 + g32) / ag32n, lane);
             }
         }
 
@@ -164,6 +168,13 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     if (c.a->dtype != RAD_F8E4M3 || c.a_scale->dtype != RAD_F32 || c.y->dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
     if (c.K % kGroup) return R3D_NO(RAD_E_SHAPE);   // the N tail clamps
+    /* The activation scale's group: a whole number of 32-wide groups (each E8M0 group then lies
+     * inside one activation group), 128 by default. Anything else is refused rather than read at
+     * the wrong column. */
+    const long long a_group = r3d_geti_or(a, "a_group", 128);
+    if (a_group < 32 || a_group % 32) return R3D_NO(RAD_E_SHAPE);
+    if (c.a_scale->rank != 2 || c.a_scale->shape[1] < (c.K + a_group - 1) / a_group)
+        return R3D_NO(RAD_E_SHAPE);
     R3dMoeTabs tw;
     rc = r3d_moe_q_tabs(c, RAD_FP4E2M1, 4, RAD_E8M0, 8, c.N, c.K / 32, &tw);
     if (rc != RAD_OK) return rc;
@@ -175,7 +186,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     moe_mx_kernel<<<grid, blk, 0, (hipStream_t)s>>>(
         (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), (const int32_t*)r3d_p(c.sorted),
         (const int32_t*)r3d_p(c.off), tw, (uint16_t*)r3d_wp(c.y), (int)c.T, (int)c.N, (int)c.K,
-        a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted);
+        a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted, (int)(a_group / 32));
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
