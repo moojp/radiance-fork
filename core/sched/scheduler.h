@@ -670,6 +670,11 @@ public:
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
     void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    /* Tests: arm RADIANCE_DS41_PREFILL_SKIP_TAIL's plan without a deepseek41 program (after start()). */
+    void    set_ds41_skip_tail_for_test(int32_t layer, int64_t suffix) {
+        ds41_skip_layer_ = layer;
+        ds41_skip_suffix_ = suffix;
+    }
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
@@ -706,7 +711,10 @@ private:
      * and require at least ds41_skip_suffix_ prompt tokens in the final full-layer suffix. */
     int32_t       ds41_skip_layer_ = 0;
     int64_t       ds41_skip_suffix_ = 0;
-    int64_t       ds41_tail_ckpt(int64_t n_target) const;
+    /* The end-of-prompt tail snapshot of a skip-tail prompt: 16-31 tokens before n_target, and never
+     * past where a chat prompt's history ends (r->history_end, on the quantum below it), where the
+     * next turn parts from this prompt. -1 when there is none. */
+    int64_t       ds41_tail_ckpt(int64_t n_target, const Request* r) const;
     /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
     int64_t       stage_rows_ = 0;
     /* set_span_min: the shortest prefill a span is taken for, 0 for any. */

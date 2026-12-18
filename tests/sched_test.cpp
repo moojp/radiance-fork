@@ -816,6 +816,34 @@ TEST(a_chat_prompt_snapshots_where_its_history_ends) {
     CHECK_EQ(ck, -1);
 }
 
+/* RADIANCE_DS41_PREFILL_SKIP_TAIL's end-of-prompt snapshot (ds41_tail_ckpt) never lies past where a
+ * chat prompt's history ends: the next turn replaces the generation prompt with the reply, so a
+ * snapshot inside it would serve only an identical prompt. */
+TEST(a_ds41_skip_tail_snapshot_stays_inside_the_history) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);   /* interval 256, quantum 64 */
+    CHECK_OK(f.start());
+    f.sch.set_ds41_skip_tail_for_test(/*layer=*/20, /*suffix=*/256);
+    Request r;
+    int64_t ck = -1;
+    /* A 2000-token prompt: the tail snapshot at 1920, 64-79 tokens before the end. */
+    CHECK_EQ(f.sch.plan_chunk(1536, 2000, 512, &ck), 384);
+    CHECK_EQ(ck, 1920);
+    /* A generation prompt shorter than that margin: the history (1990, on 1984) is past it. */
+    r.history_end = 1990;
+    CHECK_EQ(f.sch.plan_chunk(1536, 2000, 512, &ck, 0, &r), 384);
+    CHECK_EQ(ck, 1920);
+    /* A longer one: the snapshot moves back to the history's end (1800, on 1792). */
+    r.history_end = 1800;
+    CHECK_EQ(f.sch.plan_chunk(1536, 2000, 512, &ck, 0, &r), 256);
+    CHECK_EQ(ck, 1792);
+    CHECK_EQ(f.sch.plan_chunk(1792, 2000, 512, &ck, 0, &r), 208);
+    CHECK_EQ(ck, -1);
+    /* A history too short for a full-layer suffix before it: no tail snapshot at all. */
+    r.history_end = 200;
+    CHECK_EQ(f.sch.plan_chunk(1536, 2000, 512, &ck, 0, &r), 464);
+    CHECK_EQ(ck, -1);
+}
+
 /* The history's end follows the tail's rule (tail_checkpoint): a prompt inside the first interval
  * takes no snapshot slot, nor one whose history ends less than a quarter interval past the
  * interval snapshot below; and either way no tail snapshot is taken past the history. */

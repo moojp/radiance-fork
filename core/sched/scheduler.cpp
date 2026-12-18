@@ -1057,7 +1057,7 @@ bool Scheduler::publish_prefix(SchedReq& s) {
                     if (keep <= prompt_done && keep > n_pub) n_pub = keep;
                 }
                 if (ds41_skip_suffix_ > 0) {
-                    const int64_t tail_ck = ds41_tail_ckpt((int64_t)s.req->prompt.size());
+                    const int64_t tail_ck = ds41_tail_ckpt((int64_t)s.req->prompt.size(), s.req.get());
                     if (tail_ck > 0 && tail_ck <= prompt_done && tail_ck > n_pub) n_pub = tail_ck;
                 }
                 if (n_pub <= 0) return false;
@@ -1667,13 +1667,16 @@ int64_t Scheduler::chunk_end(const Request& r, int64_t n_target) const {
  * The checkpoint clamp comes before the quantum clamp. The interval is a multiple of the quantum,
  * so a chunk clamped to it is already aligned; in the other order a chunk past the checkpoint
  * would be rounded down and miss the boundary. */
-int64_t Scheduler::ds41_tail_ckpt(int64_t n_target) const {
+int64_t Scheduler::ds41_tail_ckpt(int64_t n_target, const Request* r) const {
     if (ds41_skip_suffix_ <= 0 || !cfg_.prefix_cache || !geo_.checkpoints() ||
         n_target <= cfg_.max_tok)
         return -1;
     const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
     const int64_t margin = std::max<int64_t>(Q, 16);
-    const int64_t t = (n_target - margin) / Q * Q;
+    int64_t t = (n_target - margin) / Q * Q;
+    /* A snapshot past the history lies in the generation prompt, which the next turn replaces
+     * with the reply: only an identical prompt could resume there. */
+    if (r && r->history_end > 0) t = std::min<int64_t>(t, r->history_end / Q * Q);
     return t >= ds41_skip_suffix_ ? t : -1;
 }
 
@@ -1694,7 +1697,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * resumes from end_ck right near the end of the prompt. */
         const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
         const int64_t keep = keep_at > 0 ? keep_at / Q * Q : -1;
-        const int64_t end_ck = ds41_tail_ckpt(n_target);
+        const int64_t end_ck = ds41_tail_ckpt(n_target, r);
         int64_t bar = -1;
         for (int64_t c : { keep, end_ck })
             if (c > n_computed && c <= n_target && (bar < 0 || c < bar)) bar = c;
@@ -3539,7 +3542,7 @@ const RadBatch* Scheduler::step(int* status) {
                 if (keep > e.ctx_len && (keep - end_pos) < ds41_skip_suffix_) safe = false;
             }
             if (safe) {
-                const int64_t end_ck = ds41_tail_ckpt(n_target);
+                const int64_t end_ck = ds41_tail_ckpt(n_target, e.req);
                 if (end_ck > e.ctx_len && (end_ck - end_pos) < ds41_skip_suffix_) safe = false;
             }
             if (safe) plan_.prefill_skip_from = ds41_skip_layer_;
