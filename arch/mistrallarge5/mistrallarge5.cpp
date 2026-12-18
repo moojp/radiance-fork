@@ -196,6 +196,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.moe.route_scale = rad_meta_getf(meta, "moe.routed_scale", 0.0);
     s.moe.clamp = s.clamp;
     s.moe.eps = meta->rms_eps;
+    s.moe.router_bias_logit = is(meta, "moe.router_bias_space", "logit");
 
     /* dsa.sharing: one entry a sublayer, `full` exactly at the `*` sublayers (each SDSA layer has
      * its own indexer, skeleton.md §2.3). Absent is the same reading. */
@@ -220,9 +221,10 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         return RAD_E_UNSUPPORTED;
     }
     if (s.n_moe && has(meta, "moe.router_bias_space") &&
-        !is(meta, "moe.router_bias_space", "score")) {
-        fprintf(stderr, "radiance: mistrallarge5: moe.router_bias_space is %s; this plugin serves "
-                        "score (NemoChonk-Nano), a logit-space router bias is not written yet\n",
+        !is(meta, "moe.router_bias_space", "score") &&
+        !is(meta, "moe.router_bias_space", "logit")) {
+        fprintf(stderr, "radiance: mistrallarge5: moe.router_bias_space is '%s'; expected 'score' "
+                        "or 'logit'\n",
                 gets(meta, "moe.router_bias_space"));
         return RAD_E_UNSUPPORTED;
     }
@@ -272,9 +274,10 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
                         rad_meta_getf(meta, "dsa.norm_eps", 0.0) == Sdsa::kIdxEps &&
                         off(meta, "dsa.ssmax_scaling")) },
         { "dsa.sharing full exactly at the sparse-attention sublayers", sharing_ok },
-        { "NORMALIZED_SIGMOID routing with a score-space load-balancing bias",
+        { "NORMALIZED_SIGMOID routing with a score- or logit-space load-balancing bias",
           !any_moe || (is(meta, "moe.renorm_strategy", "NORMALIZED_SIGMOID") &&
-                       is(meta, "moe.router_bias_space", "score") &&
+                       (is(meta, "moe.router_bias_space", "score") ||
+                        is(meta, "moe.router_bias_space", "logit")) &&
                        !off(meta, "moe.use_load_balancing_bias")) },
         { "ungrouped routing every layer", !any_moe ||
               (rad_meta_geti(meta, "moe.num_expert_groups", 1) == 1 &&

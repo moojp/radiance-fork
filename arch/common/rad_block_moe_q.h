@@ -2541,7 +2541,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
-    if (c.sigmoid_router && c.router_fuse) {
+    if (c.sigmoid_router && c.router_fuse && (!c.router_score || !*c.router_score)) {
         if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
             static bool told = false;
             if (!told) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "

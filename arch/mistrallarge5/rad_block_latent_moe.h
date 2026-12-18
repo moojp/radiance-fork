@@ -105,6 +105,7 @@ struct NemoChonkFfnShape {
     double  route_scale = 3.16;   /* moe.routed_scale, applied once by the router (§4.2) */
     double  clamp = 16.0;         /* squared_relu_tanh_clamp_scale (§3) */
     double  eps = 1e-5;           /* norm_eps, routed_expert_norm's (§3) */
+    bool    router_bias_logit = false; /* moe.router_bias_space: false "score", true "logit" */
 
     int check() const {
         const bool ok = embd > 0 && dense_ff > 0 && experts >= 1 && experts <= 512 && top_k >= 1 &&
@@ -409,6 +410,7 @@ struct NemoChonkMoe {
          * (§4.2). */
         mc.sigmoid_router = 1;
         mc.router_fuse = 1;
+        mc.router_score = s.router_bias_logit ? "sigmoid_logit" : nullptr;
         mc.norm_topk = 1;
         mc.route_scale = s.route_scale;
         mc.router_k = s.embd;
