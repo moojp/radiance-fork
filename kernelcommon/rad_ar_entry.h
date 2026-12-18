@@ -549,6 +549,17 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             in->slot16 = need16;
             in->slot_bytes = need16 * 16;
         }
+#if RAD_AR_EXTENDED
+        /* The coded form of the four-rank shard pair is 1/128 wider than the plain one. */
+        if (world == 4 && dtype_code == 0 && !host) {
+            const long coded = align16(
+                RAD_AR_FN(ar_twoshot_4rank_coded_w_bytes)((long)cap_numel, in->shard_w));
+            if (coded > in->slot_bytes) {
+                in->slot_bytes = coded;
+                in->slot16 = coded / 16;
+            }
+        }
+#endif
     }
 
     int maxb = 0, nb_design = 0, max_peers = 0;
@@ -1797,6 +1808,21 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
 #if RAD_AR_EXTENDED
         const bool want_coded = lane || (!in->host && (long long)n * in->esize >= 262144LL);
+        if (weights && !in->host && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+            RAD_AR_FN(ar_twoshot_4rank_coded_w_ok)(n, in->dtype, in->slot16, weights)) {
+            const long gate = link_gate(a), early = off + n < c.numel ? 0L : gate;
+            traffic_twoshot(in, n, weights, kTrCoded, 121, 160);
+            RAD_AR_TRY("ar_twoshot_4rank_exact (coded, weighted)",
+                RAD_AR_FN(ar_twoshot_4rank_exact_coded_w)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                                   in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                                   in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                                   inp, out, n, in->rank, (long)(uintptr_t)s,
+                                                   lane ? 16L : c.nblocks, 256L, c.drain, c.acq, c.pub,
+                                                   early, early ? in->gate_ctr : 0L, ar_chain(a, n),
+                                                   weights));
+            if (early) return RAD_LINK_ENDED;
+            continue;
+        }
         if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #else
         if (lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&

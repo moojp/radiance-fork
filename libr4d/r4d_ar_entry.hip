@@ -4,6 +4,7 @@
 #include "r4d_args.h"
 #include "r4d_ar_gather_admit.h"
 #include "r4d.h"
+#include "r4d_ar_coded_w.h"
 #include "r4d_ar_shards.h"
 #include "r4d_ar_links.h"
 #include "r4d_chain.h"
