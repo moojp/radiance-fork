@@ -330,10 +330,13 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         if (p.runtime_win && !p.zero)
             fixed += align_up(max_seqs_ * p.ring_blocks_max() * p.bytes_per_block, RAD_ALIGN_UNIT);
 
-    /* The checkpoint stage (ckpt_stage): one snapshot of the linear state, where a lone spanned
-     * prefill may take its tail snapshot inside its last chunk (--prefill-span above 1,
-     * --prefill-tail-snapshot on), the engine snapshots into a prefix cache and the slot carries
-     * no window. */
+    /* The checkpoint stage (ckpt_stage): one snapshot of the linear state, where a lone prefill may
+     * take its snapshot inside its last chunk -- a spanned tail (--prefill-span above 1,
+     * --prefill-tail-snapshot on) or a chat prompt's history end (Scheduler::history_checkpoint) --
+     * the engine snapshots into a prefix cache. The stage is the linear section alone: a slot beside
+     * a window section is written out page by page from the live group
+     * (checkpoint_stage_out), so a model with both takes an inside snapshot like one with only
+     * linear state. */
     stage_bytes_ = 0;
     {
         /* At the declared dtypes, as the plugin snaps the state (rad_ckpt_snap);
@@ -341,8 +344,8 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         int64_t lin = 0;
         for (const auto& p : plans_) if (p.stateful() && !p.zero) lin += p.bytes_per_state;
         if (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot &&
-            cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 && lin > 0 &&
-            lin == checkpoint_live_bytes_)
+            cfg.prefix_cache && cfg.checkpoint_slots != 0 && lin > 0 &&
+            lin + window_ck_bytes_ == checkpoint_live_bytes_)
             stage_bytes_ = lin;
     }
     if (stage_bytes_ > 0) fixed += align_up(stage_bytes_, RAD_ALIGN_UNIT);
@@ -2173,33 +2176,93 @@ int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
     return RAD_OK;
 }
 
-int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
+int KVManager::checkpoint_stage_out(int32_t ck, RadStream s, const std::vector<int32_t>* win) {
     if (!stage_) return RAD_E_STATE;
     if (!ck_store_ || !ck_store_->in_use(ck)) {
         RAD_ERR("checkpoint stage: the store does not hold slot %d", (int)ck);
         return RAD_E_INVAL;
     }
+    if (window_ck_bytes_ > 0 && !win) {
+        RAD_ERR("checkpoint stage slot %d: this model snapshots its window and no window rows "
+                "were named", (int)ck);
+        return RAD_E_INVAL;
+    }
     char* dst = (char*)checkpoint_ptr(ck);
     if (!dst) return RAD_E_INVAL;
-    if (!ck_narrow_) return rad_memcpy_async(dst, stage_, stage_bytes_, s);
-    /* Narrowed groups convert on the way out: the stage holds each group's layers packed at the
-     * declared dtype, the slot at the stored one, so a group is one row either way. */
-    int64_t from = 0, to = 0;
-    for (const KVGroupPlan& p : plans_) {
-        if (!p.stateful()) continue;
-        const int64_t live = p.layer_bytes_per_state() * p.n_layers;
-        const int64_t kept = p.ck_layer_bytes_per_state() * p.n_layers;
-        if (from + live > stage_bytes_ || to + kept > checkpoint_bytes_) return RAD_E_STATE;
-        if (p.ck_dtype == p.dtype) {
-            RAD_TRY(rad_memcpy_async(dst + to, (const char*)stage_ + from, live, s));
-        } else {
-            const int64_t n = live / rad_dtype_bytes(p.dtype, 1);
-            RAD_TRY(rad_memcpy_2d_cvt_async(dst + to, kept, (int)p.ck_dtype,
-                                            (const char*)stage_ + from, live, (int)p.dtype, n, 1,
-                                            s));
+    ck_segs_.clear();
+    /* Where the window section starts: after every group's kept linear bytes. */
+    int64_t to = stage_bytes_;
+    if (!ck_narrow_)
+        RAD_TRY(rad_memcpy_async(dst, stage_, stage_bytes_, s));
+    else {
+        /* Narrowed groups convert on the way out: the stage holds each group's layers packed at
+         * the declared dtype, the slot at the stored one, so a group is one row either way. */
+        int64_t from = 0;
+        to = 0;
+        for (const KVGroupPlan& p : plans_) {
+            if (!p.stateful()) continue;
+            const int64_t live = p.layer_bytes_per_state() * p.n_layers;
+            const int64_t kept = p.ck_layer_bytes_per_state() * p.n_layers;
+            if (from + live > stage_bytes_ || to + kept > checkpoint_bytes_) return RAD_E_STATE;
+            if (p.ck_dtype == p.dtype) {
+                RAD_TRY(rad_memcpy_async(dst + to, (const char*)stage_ + from, live, s));
+            } else {
+                const int64_t n = live / rad_dtype_bytes(p.dtype, 1);
+                RAD_TRY(rad_memcpy_2d_cvt_async(dst + to, kept, (int)p.ck_dtype,
+                                                (const char*)stage_ + from, live, (int)p.dtype, n,
+                                                1, s));
+            }
+            from += live;
+            to += kept;
         }
-        from += live;
-        to += kept;
+    }
+    /* Window section: the pages behind the checkpoint are the live group's, not the stage's (the
+     * stage holds linear state only), so they are copied here in checkpoint_copy's layout and at
+     * the offset after the linear section, which makes a snapshot taken inside a chunk and one
+     * taken at its end the same bytes. window_blocks pages per snapshot group, page j at slot
+     * position j, each n_layers rows of one layer's block; -1 is a page below position zero. */
+    if (window_ck_bytes_ > 0) {
+        size_t wi = 0;
+        for (size_t g = 0; g < plans_.size(); ++g) {
+            const KVGroupPlan& p = plans_[g];
+            if (!p.win_snap) continue;
+            const size_t row0 = wi;
+            wi += (size_t)p.window_blocks;
+            if (p.zero || p.n_layers <= 0) continue;
+            if (wi > win->size() || !p.base) {
+                RAD_ERR("checkpoint stage slot %d: window group %d has %zu row(s) named for %lld",
+                        (int)ck, (int)g, win->size(), (long long)wi);
+                return RAD_E_STATE;
+            }
+            if (to + p.window_blocks * p.bytes_per_block > checkpoint_bytes_) {
+                RAD_ERR("checkpoint stage slot %d: window group %d needs more than the slot's "
+                        "%lld bytes a rank", (int)ck, (int)g, (long long)checkpoint_bytes_);
+                return RAD_E_STATE;
+            }
+            const int64_t lb = p.layer_bytes_per_block();
+            const int64_t lstride = p.layer_stride();
+            for (int64_t j = 0; j < p.window_blocks; ++j) {
+                const int32_t b = (*win)[row0 + (size_t)j];
+                if (b < 0) continue;
+                if (b >= p.n_blocks) {
+                    RAD_ERR("checkpoint stage slot %d: window group %d names block %d of %lld",
+                            (int)ck, (int)g, (int)b, (long long)p.n_blocks);
+                    return RAD_E_STATE;
+                }
+                if (lb <= 0) continue;
+                char* dev = (char*)p.base + (int64_t)b * lb;
+                char* host = dst + to + j * p.bytes_per_block;
+                if (lstride == lb) {
+                    ck_segs_.push_back(RadCopySeg{dev, host, lb * p.n_layers});
+                } else {
+                    for (int64_t l = 0; l < p.n_layers; ++l)
+                        ck_segs_.push_back(RadCopySeg{dev + l * lstride, host + l * lb, lb});
+                }
+            }
+            to += p.window_blocks * p.bytes_per_block;
+        }
+        if (!ck_segs_.empty())
+            RAD_TRY(rad_memcpy_list_async(ck_segs_.data(), (int)ck_segs_.size(), 0, s));
     }
     return RAD_OK;
 }

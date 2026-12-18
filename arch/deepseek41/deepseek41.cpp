@@ -2666,13 +2666,32 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
                         praw(batch->ctx_lens, RAD_I32, Dn),
                         praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
-        if (P > 0)
-            RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
-                        praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
-                        RAD_W(L.e_vsz), RAD_W(L.e_off),
-                        praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
-                        praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                        RAD_NONE);
+        if (P > 0) {
+            /* A checkpoint inside the step (RadBatch::ckpt_cut): this token history is state the
+             * rows past the cut continue from, so it is written in two pieces with the layer's
+             * snapshot between them, each piece exactly what a chunk of those rows hashes
+             * (rad_block_ple.h's ids() splits the same way). ckpt_cu holds the pieces' absolute
+             * row offsets, so the token and ids operands stay at their base, and the piece after
+             * the cut reads the history the piece before it wrote. */
+            const int64_t ck = batch->ckpt_cut;
+            if (P == 1 && Dn == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
+                for (int64_t p = 0; p < 2; ++p) {
+                    const int64_t r0 = p == 0 ? 0 : ck, n = p == 0 ? ck : T - ck;
+                    RAD_ISSUE_N(x, L.e_ids, n, brows(m.ctok, T), kv_cache(m.tok, l),
+                                praw(batch->ckpt_cu + p, RAD_I32, 2), RAD_W(L.e_mult),
+                                RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, 1),
+                                praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
+                                RAD_NONE, brows(L.ids, T), RAD_NONE);
+                    if (p == 0) rad_ckpt_snap(x, m.tok, l);
+                }
+            } else
+                RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
+                            praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
+                            RAD_W(L.e_vsz), RAD_W(L.e_off),
+                            praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
+                            praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
+                            RAD_NONE);
+        }
     }
 
     for (auto& L : m.layers) {
@@ -2860,7 +2879,24 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.l_st, rows, brows(m.lat, rows), page, kv_cache(m.comp[r], l));
             };
             const auto c_tail = [&] {
-                if (ctail && L.c_tail)
+                if (!ctail || !L.c_tail) return;
+                /* A checkpoint inside the step (RadBatch::ckpt_cut): the compressor's tail ring is
+                 * the state the rows past the cut continue from, so the store is issued in two
+                 * pieces with the snapshot between them. Each piece writes its own last `ring`
+                 * rows, which is what a chunk of those rows writes: the piece after the cut
+                 * rewrites the ring rows the piece before it wrote whose slots its own rows reach
+                 * (they hold the same tokens, one ring further on), so the state after the whole
+                 * chunk is the state one unsplit store leaves. Only the last cold prefill chunk
+                 * is cut (batch.cpp), so the cut divides one sequence's rows. */
+                const int64_t ck = batch->ckpt_cut;
+                if (S == 1 && ck > 0 && ck < T && batch->ckpt_cu) {
+                    for (int64_t p = 0; p < 2; ++p) {
+                        const int64_t n = p == 0 ? ck : T - ck;
+                        RAD_ISSUE_N(x, L.c_tail, n, brows(m.kvs, T), pos, praw(batch->ckpt_cu + p, RAD_I32, 2),
+                                    kv_cache(m.tail[r], l), praw2(tb->state_index, RAD_I32, 1, tpitch));
+                        if (p == 0) rad_ckpt_snap(x, m.tail[r], l);
+                    }
+                } else
                     RAD_ISSUE_N(x, L.c_tail, T, brows(m.kvs, T), pos, cu, kv_cache(m.tail[r], l),
                                 praw2(tb->state_index, RAD_I32, S, tpitch));
             };
@@ -3049,6 +3085,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
      * (rad_kernel_chain). */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* A chat history snapshot lands inside the prompt's last cold prefill chunk rather than at a
+     * chunk's end (Scheduler::history_checkpoint), so the engine needs the linear state at a row
+     * inside a step: this plugin writes its two stateful groups -- the Engram token history
+     * (kv_engram_tokens, a conv group) and each compressor tail ring (kv_comp_tail_r*, linear) --
+     * in two pieces with rad_ckpt_snap between them when RadBatch::ckpt_cut is set, and leaves
+     * them unsplit otherwise. */
+    out->ckpt_snap_ok = 1;
     return RAD_OK;
 }
 

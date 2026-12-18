@@ -704,10 +704,12 @@ public:
      * and the stage to the host slot in one copy, a group's where checkpoint_dtype narrows it
      * (checkpoint_stage_out, Engine::save_checkpoints).
      *
-     * Planned (plan_groups) where the engine snapshots linear state into a prefix cache and the
-     * slot has no window section, under Config::ckpt_stage (the plugin cuts its step at a tail
-     * snapshot and --prefix-resume is nearest); 0 bytes and a null stage otherwise, which keeps
-     * every checkpoint at a chunk's end. */
+     * Planned (plan_groups) where the engine snapshots linear state into a prefix cache, under
+     * Config::ckpt_stage (the plugin cuts its step at a tail snapshot, or the scheduler takes a
+     * chat prompt's history snapshot inside its last chunk, and --prefix-resume is nearest); 0
+     * bytes and a null stage otherwise. The stage holds the linear section alone: a slot that also
+     * carries a window section (has_window_snapshot) gets it from the live group when the stage is
+     * written out, so the same snapshot exists either way. */
     int64_t ckpt_stage_bytes() const { return stage_bytes_; }
     void*   ckpt_stage() const { return stage_; }
     /* Per group (by index): the group's offset in the stage and its bytes a layer, -1 / 0 for a
@@ -717,8 +719,9 @@ public:
      * on `s`: the layers a step with a checkpoint inside it left alone. */
     int     checkpoint_stage_rest(const int32_t* state_slots, int n_slots, RadStream s,
                                   const std::function<bool(size_t, int64_t)>& skip);
-    /* The stage into checkpoint slot `ck`, as one copy on `s`. */
-    int     checkpoint_stage_out(int32_t ck, RadStream s);
+    /* The stage into checkpoint slot `ck`, as one copy on `s`, plus the slot's window section from
+     * `win` (window_rows, at checkpoint_copy's layout and offset) where the slot carries one. */
+    int     checkpoint_stage_out(int32_t ck, RadStream s, const std::vector<int32_t>* win = nullptr);
 
     /* ---------------- window snapshots (the sliding-window half of a prefix hit) ----------------
      * A WINDOW group keeps only the blocks its window can still read, so the prefix cache's block

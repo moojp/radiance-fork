@@ -7479,6 +7479,139 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
     }
 }
 
+/* A model with linear state beside a window (DeepSeek-V4.1's DS41) stages its linear section and
+ * copies the window section behind it, from the live pages, at the layout a save from the live
+ * slots writes: the stage carries the linear bytes and the slot's window pages both, so a snapshot
+ * taken inside a chunk and one taken at its end are the same bytes. The stage used to be refused
+ * for the window beside the state (window_ck_bytes_ == 0 was required), which left every inside
+ * snapshot at a chunk's end. */
+TEST(a_staged_checkpoint_carries_the_window_behind_the_linear_state) {
+    if (!host_backend_or_skip("the checkpoint stage with a window")) return;
+    for (const char* dtype : { "f32", "bf16" }) {
+        std::vector<KVGroupInfo> g = hybrid_conv_groups();
+        g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 64));   /* handle 4 */
+        Fixture f;
+        f.cfg.checkpoint_slots = 4;
+        f.cfg.checkpoint_dtype = dtype;
+        f.cfg.ckpt_stage = true;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefill_tail_snapshot = true;
+        if (f.build_groups(g) != RAD_OK) {
+            CHECK_EQ(f.build_groups(g), RAD_OK);
+            return;
+        }
+        /* The stage holds the linear section alone; the window section rides beside it in the
+         * slot, so the two together are the slot. */
+        REQUIRE(f.kv.ckpt_stage() != nullptr);
+        REQUIRE(f.kv.has_window_snapshot());
+        const KVGroupPlan* w = f.kv.plan(4);
+        REQUIRE(w && w->win_snap);
+        CHECK(f.kv.ckpt_stage_bytes() > 0);
+        CHECK(f.kv.ckpt_stage_bytes() < f.kv.checkpoint_live_bytes());
+        CHECK_EQ(f.kv.ckpt_stage_bytes() + w->window_blocks * w->bytes_per_block,
+                 f.kv.checkpoint_live_bytes());
+
+        f.add_ensure(1, 400);
+        const std::vector<int32_t> a = slots_of(f.kv, 1);
+        fill_states(f.kv, 0);
+        fill_f32_state(f.kv, G_GDN, 0);
+        /* A pattern in every live window block, so the copy has something to carry. */
+        for (int64_t l = 0; l < w->n_layers; ++l)
+            for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
+                for (int64_t i = 0; i < w->layer_bytes_per_block(); ++i)
+                    ((unsigned char*)w->base + l * w->layer_stride() +
+                     b * w->layer_bytes_per_block())[i] = pat(7, l, b, i);
+        std::vector<int32_t> rows;
+        REQUIRE(f.kv.window_rows(1, 400, &rows));
+        REQUIRE_EQ(rows.size(), (size_t)w->window_blocks);
+
+        int32_t direct = -1, staged = -1;
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&direct), RAD_OK);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&staged), RAD_OK);
+        const size_t nb = (size_t)f.kv.checkpoint_bytes();
+        /* Both slots start from the same fill: a straddling page the step does not hold (-1 in
+         * `rows`) is copied by neither save, so its bytes are the slot's own in both and the
+         * compare below reads only what the two saves copy. */
+        std::memset(f.kv.checkpoint_ptr(direct), 0x5A, nb);
+        std::memset(f.kv.checkpoint_ptr(staged), 0x5A, nb);
+        RadStream st = nullptr;
+        REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), direct, st, &rows));
+        CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                            [](size_t, int64_t) { return false; }));
+        /* A slot with a window section and no rows named is refused before anything is copied. */
+        CHECK_EQ(f.kv.checkpoint_stage_out(staged, st, nullptr), RAD_E_INVAL);
+        CHECK_OK(f.kv.checkpoint_stage_out(staged, st, &rows));
+        CHECK_OK(rad_stream_sync(st));
+        CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct), f.kv.checkpoint_ptr(staged), nb), 0);
+        rad_stream_destroy(st);
+    }
+}
+
+/* A checkpoint taken inside a chunk names the window rows of its own position, and the step that
+ * runs on past it leaves those pages alone: saving after the chunk moved on writes the same stage
+ * and the same window section as a save taken at that position. That equality is what lets the
+ * engine defer the save behind a block drafter's context pass, and it is the half of an inside
+ * checkpoint a host backend can check without a device. */
+TEST(an_inside_checkpoint_writes_the_same_slot_after_the_step_moves_on) {
+    if (!host_backend_or_skip("the inside checkpoint stage")) return;
+    std::vector<KVGroupInfo> g = hybrid_conv_groups();
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 512));   /* handle 4 */
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    f.cfg.checkpoint_dtype = "f32";
+    f.cfg.ckpt_stage = true;
+    f.cfg.prefill_span = 2;
+    f.cfg.prefill_tail_snapshot = true;
+    if (f.build_groups(g) != RAD_OK) {
+        CHECK_EQ(f.build_groups(g), RAD_OK);
+        return;
+    }
+    REQUIRE(f.kv.ckpt_stage() != nullptr);
+    const KVGroupPlan* w = f.kv.plan(4);
+    REQUIRE(w && w->win_snap);
+
+    f.add_ensure(1, 400);
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    fill_states(f.kv, 0);
+    fill_f32_state(f.kv, G_GDN, 0);
+    for (int64_t l = 0; l < w->n_layers; ++l)
+        for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
+            for (int64_t i = 0; i < w->layer_bytes_per_block(); ++i)
+                ((unsigned char*)w->base + l * w->layer_stride() +
+                 b * w->layer_bytes_per_block())[i] = pat(11, l, b, i);
+    std::vector<int32_t> rows;
+    REQUIRE(f.kv.window_rows(1, 400, &rows));
+
+    int32_t at_pos = -1, later = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&at_pos), RAD_OK);
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&later), RAD_OK);
+    const size_t nb = (size_t)f.kv.checkpoint_bytes();
+    std::memset(f.kv.checkpoint_ptr(at_pos), 0x5A, nb);
+    std::memset(f.kv.checkpoint_ptr(later), 0x5A, nb);
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    /* The slot a chunk ending at 400 writes. */
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), at_pos, st, &rows));
+    /* The state at the cut is the stage's: a step that snapped nothing leaves the rest to the
+     * engine's stage copy, so the stage here holds the state of position 400. */
+    CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                        [](size_t, int64_t) { return false; }));
+    /* The step continues into the rows after the position. */
+    CHECK_OK(f.kv.ensure(1, 424));
+    std::vector<int32_t> again;
+    REQUIRE(f.kv.window_rows(1, 400, &again));
+    CHECK(again == rows);
+    CHECK_OK(f.kv.checkpoint_stage_out(later, st, &again));
+    CHECK_OK(rad_stream_sync(st));
+    int64_t diff = 0;
+    for (size_t i = 0; i < nb; ++i)
+        diff += ((const unsigned char*)f.kv.checkpoint_ptr(at_pos))[i] !=
+                ((const unsigned char*)f.kv.checkpoint_ptr(later))[i];
+    CHECK_EQ(diff, 0ll);
+    rad_stream_destroy(st);
+}
+
 /* A model with a sliding window and no linear state snapshots the window behind a checkpoint:
  * window_blocks pages per group, page j at position j, each page every layer's row of one block.
  * A -1 row is a page below position zero: nothing is copied for it either way. A resumed sequence

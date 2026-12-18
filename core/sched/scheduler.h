@@ -635,6 +635,16 @@ public:
      * `in_step`: the snapshot is taken inside the last chunk (set_ckpt_inside), which it does not
      * split, so nearest's quarter-interval floor does not apply. */
     int64_t tail_checkpoint(int64_t target, bool in_step = false) const;
+    /* Where a chat prompt's snapshot goes, or -1: the quantum at or below its history's end
+     * (Request::history_end), history_end / quantum * quantum. plan_chunk takes it inside the
+     * prompt's final cold prefill chunk and never cuts a chunk for it, so a cold prefill keeps its
+     * chunks, its steps, its output and its CED skips; a plugin that cannot snapshot mid-step
+     * (no RadArchProbe::ckpt_snap_ok, so no checkpoint stage: ckpt_inside_) takes none, and one at
+     * the chunk's own end is an ordinary chunk-end snapshot. Past the first interval this is -1
+     * (tail_checkpoint's tail rule decides there), as under exact resume and a window snapshot. A
+     * history under kWindowSnapshotMin + max(quantum, 16) tokens names none, which keeps a title
+     * or summary request's prompt from taking a slot a long conversation's would use. */
+    int64_t history_checkpoint(int64_t history_end) const;
     /* The least recompute a snapshot at a shared head (CacheHit::branch_at) must save each later
      * request for the chunk split that takes it. */
     static constexpr int64_t kSharedHeadMin = 256;

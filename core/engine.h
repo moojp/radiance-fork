@@ -751,6 +751,11 @@ private:
     /* The release point. Width is tp + 1: the scheduler thread also takes part. */
     std::unique_ptr<RankBarrier>  barrier_;
     std::atomic<const RadBatch*>  step_batch_{nullptr};
+    /* The step's own batch, which step_batch_ is not once a drafter pass runs: a block drafter's
+     * context and query passes store theirs into step_batch_ (Engine::block_pass), and a card's
+     * driver saves the step's checkpoint behind that pass. save_checkpoints() reads this one, so an
+     * inside checkpoint is matched against the batch that wrote the state and the cut. */
+    std::atomic<const RadBatch*>  trunk_batch_{nullptr};
     /* What a release asks the ranks to issue: the forward pass and its sampler (kIssueAll), the
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
@@ -1202,6 +1207,7 @@ private:
     bool ckpt_save_skip_ = false;
     /* Rate-limit state for the skip warnings (per engine, not per process). */
     int  ckpt_win_missing_ = 0;
+    int  ckpt_uncut_ = 0;
     bool ckpt_stale_warned_ = false;
     int  save_checkpoints();
     /* Checkpoints through the stage (KVManager::ckpt_stage).

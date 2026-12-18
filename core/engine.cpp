@@ -1838,6 +1838,7 @@ int Engine::step_loop() {
             /* Idle: back off in small steps instead of spinning; the first wait is short so a new
              * request into an empty engine is not delayed. */
             step_batch_.store(nullptr, std::memory_order_release);
+            trunk_batch_.store(nullptr, std::memory_order_release);
             drain_completed();
             sched_.publish(/*idle=*/true);
             for (auto& rk : ranks_) rk->ctx.ct_idle();   /* the CPU tail's workers may sleep */
@@ -2060,6 +2061,7 @@ int Engine::step_loop() {
             if (const int ps = prepare_release(b); ps < 0) return fail_loop(ps);
             /* An embedding program has no sampler to issue behind its pass. */
             issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);
+            trunk_batch_.store(b, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();      /* release the ranks */
             {
@@ -2084,6 +2086,7 @@ int Engine::step_loop() {
                 build_status_ = bst;
             }
             issue_what_.store(kIssueSampler, std::memory_order_release);
+            trunk_batch_.store(b, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();
             barrier_->arrive_and_wait();
@@ -2625,13 +2628,19 @@ int Engine::save_checkpoints() {
                     !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
                                                &ckpt_win_, &bad_drafter)) {
                     /* Only the drafter's window missing: the drafter is an optimisation, so skip
-                     * this checkpoint (not committed, counted) instead of failing the engine. */
-                    if (bad_drafter) {
+                     * this checkpoint (not committed, counted) instead of failing the engine. A
+                     * position inside the chunk (e.ckpt_tok + 1 < e.n_tokens) is derived (the
+                     * scheduler's history rule), not the chunk's own end, and a group whose blocks
+                     * are not aligned on it misses here too: skip that one the same way, since a
+                     * checkpoint is worth less than the step it would fail. */
+                    if (bad_drafter || e.ckpt_tok + 1 < e.n_tokens) {
                         const int n_bad = ++ckpt_win_missing_;
                         if (n_bad <= 4 || n_bad % 64 == 0)
-                            RAD_WARN("sequence %llu: the drafter's window behind checkpoint %d is "
-                                     "not held; checkpoint not committed (occurrence %d; first 4, "
-                                     "then every 64th)", (unsigned long long)e.seq,
+                            RAD_WARN("sequence %llu: the %s behind checkpoint %d is not held; "
+                                     "checkpoint not committed (occurrence %d; first 4, then every "
+                                     "64th)",
+                                     (unsigned long long)e.seq,
+                                     bad_drafter ? "drafter's window" : "window",
                                      (int)(e.ctx_len + e.ckpt_tok + 1), n_bad);
                         sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
                         continue;
@@ -2649,6 +2658,30 @@ int Engine::save_checkpoints() {
                     return fs;
                 }
                 const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
+                /* An inside checkpoint is in the stage only where the step cut at that row
+                 * (RadBatch::ckpt_cut): batch.cpp cuts one prefill alone in its step and no other,
+                 * and a step that also carried another sequence ran the plugin's pieces unsplit,
+                 * so its stage holds the chunk's end and not the checkpoint's position. Commit
+                 * nothing then, as for a cancelled request, rather than record a hit nothing
+                 * wrote. */
+                if (inside) {
+                    /* The step's own batch: a block drafter's context pass has since stored its
+                     * batch into step_batch_, and this save is deferred behind that pass. */
+                    const RadBatch* sb = trunk_batch_.load(std::memory_order_acquire);
+                    if (!sb || sb->ckpt_cut != e.ckpt_tok + 1) {
+                        const int n_uncut = ++ckpt_uncut_;
+                        if (n_uncut <= 4 || n_uncut % 64 == 0)
+                            RAD_WARN("sequence %llu: checkpoint %d lies inside step %d, which ran "
+                                     "%s (that batch's cut is %d); not committed (occurrence "
+                                     "%d; first 4, then every 64th)",
+                                     (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1),
+                                     sb ? (int)sb->step : -1,
+                                     sb ? "without cutting at it" : "with no batch recorded",
+                                     sb ? (int)sb->ckpt_cut : 0, n_uncut);
+                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                        continue;
+                    }
+                }
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
                     if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
@@ -2664,7 +2697,7 @@ int Engine::save_checkpoints() {
                             ckpt_slots_.data(), (int)ckpt_slots_.size(), rk->ctx.stream(),
                             [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li); });
                         if (s >= 0)
-                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream());
+                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream(), &ckpt_win_);
                     }
                     if (s < 0) {
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "

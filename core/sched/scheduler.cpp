@@ -1712,10 +1712,17 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * (nothing else reads it) and --prefill-tail-snapshot on (an operator who turned the
          * tail's cut off turned this one off too). Not with a window snapshot, which keeps its own
          * margin inside its chunk, and not under exact (above), whose hits resume only on the cold
-         * run's grid. */
+         * run's grid. Under the first interval the tail rule takes nothing, and without a snapshot
+         * there a chat prompt would take none at all and every turn re-prefill the whole of it.
+         * history_checkpoint names the quantum below the history's end, and the prompt's last
+         * chunk takes it, inside itself (below): nothing is split to reach it, so a cold prefill
+         * of the same prompt keeps its chunks, its steps, its output and its CED skips, and a
+         * follow-up resumes from a position the next turn of the same conversation reaches
+         * again. */
         const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
                           cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
         const int64_t hist = chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
+        const int64_t hist_pos = chat ? history_checkpoint(r->history_end) : -1;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
         if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
             /* An explicit tail-only policy should not pay for intermediate window copies or chunk
@@ -1817,6 +1824,21 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (checkpoint_pos) *checkpoint_pos = at;
             }
         }
+        /* A chat prompt under the first interval takes its snapshot inside its last cold prefill
+         * chunk, at the quantum below the history's end (history_checkpoint): the chunk is not cut
+         * and no step is added, so a cold prefill of the same prompt keeps its chunks, its steps,
+         * its output and its CED skips. Only the last chunk takes it, since an earlier one can be
+         * skipped (ced_skip_after_layer) and a snapshot on a skipped chunk describes state the step
+         * never wrote; the rows past the position would otherwise be a step of their own, which on
+         * a routed model reads nearly every expert for a few dozen rows. It goes in only where the
+         * plugin snapshots state mid-step (ckpt_inside_, RadArchProbe::ckpt_snap_ok with a
+         * checkpoint stage open); the history's end exactly on this chunk's end is an ordinary
+         * chunk-end snapshot and needs no cut. */
+        if (chat && hist_pos > n_computed && n_computed + want == n_target) {
+            if (hist_pos <= n_computed + want && (hist_pos == n_computed + want || ckpt_inside_)) {
+                if (checkpoint_pos) *checkpoint_pos = hist_pos;
+            }
+        }
     }
 
     if (want < remaining) {
@@ -1915,6 +1937,41 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
     }
     if (in_step) return tail > I && tail % I != 0 ? tail : -1;
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
+}
+
+/* Where a chat prompt's history end takes its snapshot, or -1.
+ *
+ * Past the first interval this is -1: tail_checkpoint's answer decides there, quarter-interval
+ * floor and all, and a chat prompt's history end is no different from any other prompt's tail.
+ * Under the interval nearest takes no tail snapshot at all -- re-prefilling a prompt that short is
+ * cheaper than the copy -- and that stays right for the prompt's own tail: the next turn replaces
+ * the generation prompt with the reply, so a snapshot past the history is unreachable however deep
+ * it is. The history's end is not replaced: every later turn of the conversation shares it, and
+ * with no snapshot there the turn re-prefills the whole prompt (measured on a 65,536-token
+ * interval: no snapshot written at all, and a follow-up over 26,006 shared tokens cached none of
+ * them).
+ *
+ * The position is the quantum below the history's end. plan_chunk takes it inside the prompt's
+ * final cold prefill chunk and never cuts a chunk for it: the chunk runs on, the plugin snapshots
+ * the linear state it has written at that row (RadBatch::ckpt_cut, rad_ckpt_snap) and the step
+ * continues past it. Chunking is therefore unchanged, which is what keeps a cold prefill of the
+ * same prompt intact: marking an idle prefill chunk boundary instead (8192 with --max-num-batched-
+ * tokens 8192) made every mid-prompt chunk end take a snapshot and cost 17-35% of cold prefill,
+ * and cutting at the history's end left a few-token tail chunk that ran every layer without a full
+ * chunk's staging, added a cold step and repartitioned linear state (cold p32k 6.85 s against
+ * 5.53 s). Only the last chunk takes it, because an earlier chunk can be CED-skipped. The floor
+ * keeps a title or summary request's prompt from taking a snapshot slot a long conversation's
+ * would use: the history must reach kWindowSnapshotMin + max(quantum, 16) tokens (528 at a quantum
+ * of 16). --prefix-cache and --prefill-tail-snapshot gate it at the caller, as they gate the
+ * tail's. Not under exact, whose hits resume only where a cold prefill of the same prompt starts a
+ * chunk, nor with a window, which tail_checkpoint already snapshots at the tail (a block short of
+ * its end, so the re-rendered generation prompt cannot strand it). */
+int64_t Scheduler::history_checkpoint(int64_t history_end) const {
+    const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
+    if (geo_.exact || geo_.window_ckpt || I <= 0 || Q <= 0) return -1;
+    if (history_end <= 0 || history_end >= I) return -1;
+    const int64_t pos = history_end / Q * Q;
+    return pos >= kWindowSnapshotMin + std::max<int64_t>(Q, 16) ? pos : -1;
 }
 
 /* ------------------------------------------------------------------ a prefill sharing a step */

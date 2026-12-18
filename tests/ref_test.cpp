@@ -5116,6 +5116,52 @@ constexpr int64_t kNspec = 3;
 
 }  /* namespace */
 
+/* A checkpoint inside a step splits ngram_ids into two pieces at the cut, each hashing its own rows
+ * in place from the committed window: that is how arch/deepseek41's Engram token history snapshots
+ * mid-chunk (rad_ckpt_snap between the pieces). The rows past the cut and the window the second
+ * piece leaves are the one unsplit call's, which is what makes a snapshot taken there exact. */
+TEST(a_split_ngram_step_hashes_the_rows_one_call_would) {
+    const NgK K;
+    const std::vector<int64_t> tok = { 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    const int64_t M = (int64_t)tok.size(), cut = 6;
+    /* The rows are the step's own and their absolute offsets are in cu: a piece keeps the whole
+     * token vector and names only its rows, so its ids land where the unsplit call's do. */
+    auto call = [&](const std::vector<int64_t>& cu, T& state, T& ids) {
+        T tt(RAD_I32, {M}); tt.n(tok);
+        T tc(RAD_I32, {2}); tc.n(cu);
+        T ci(RAD_I32, {1}); ci.n({ 0 });
+        T hi(RAD_I32, {1}); hi.n({ 1 });         /* warm: read the window as given */
+        A a; a.t(tt).t(state).t(tc).t(K.tm).t(K.tv).t(K.to).t(ci).t(hi).tnull().t(ids)
+             .i("M", M).i("heads", NgK::kHeads).i("ngram", NgK::kNgram).i("eos", NgK::kEos);
+        return run("ngram_ids", a);
+    };
+    const std::vector<int64_t> warm = { 700, 701 };
+
+    T whole_st(RAD_I32, {1, NgK::kCtx}); whole_st.n(warm);
+    T whole_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ 0, M }, whole_st, whole_ids), RAD_OK);
+
+    T p0_st(RAD_I32, {1, NgK::kCtx}); p0_st.n(warm);
+    T p0_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ 0, cut }, p0_st, p0_ids), RAD_OK);
+    T p1_st(RAD_I32, {1, NgK::kCtx});
+    p1_st.n({ p0_st.iat(0), p0_st.iat(1) });     /* the window the first piece committed */
+    T p1_ids(RAD_I32, {M, NgK::kHeads});
+    REQUIRE_EQ(call({ cut, M }, p1_st, p1_ids), RAD_OK);
+
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < NgK::kHeads; ++h) {
+            const int64_t want = whole_ids.iat(r * NgK::kHeads + h);
+            if (r < cut) CHECK_EQ(p0_ids.iat(r * NgK::kHeads + h), want);
+            else         CHECK_EQ(p1_ids.iat(r * NgK::kHeads + h), want);
+        }
+    /* The window: the last two tokens of the step, from either call. */
+    for (int64_t i = 0; i < NgK::kCtx; ++i) CHECK_EQ(p1_st.iat(i), whole_st.iat(i));
+    CHECK_EQ(whole_st.iat(0), tok[(size_t)M - 2]);
+    CHECK_EQ(whole_st.iat(1), tok[(size_t)M - 1]);
+}
+
+
 TEST(ngram_window_follows_the_committed_history) {
     const NgK K;
     const int64_t W = NgK::kCtx + kNspec;       /* what RAD_KV_CONV sizes: ctx + n_spec */
@@ -13151,6 +13197,63 @@ TEST(qsa_tail_store_writes_the_last_ring_tokens_into_the_sequences_slot) {
         CHECK_EQ(at(0, row, 0), -100.0f);
         CHECK_EQ(at(2, row, 0), -100.0f);
     }
+}
+
+/* A checkpoint inside a chunk splits qsa_tail_store into two pieces at the cut, the second reading
+ * the ring the first left (arch/deepseek41's compressor tail, and rad_qsa.h's own split). The
+ * piece before the cut writes its own last `ring` rows, so the ring it leaves is the state at the
+ * cut; the piece after it writes the same slots for every residue the end needs -- its rows are
+ * one ring further on and hold the same tokens -- so the ring after both pieces is the unsplit
+ * call's. */
+TEST(a_split_qsa_tail_store_leaves_the_unsplit_call_s_ring) {
+    const int64_t n = 2, ratio = 4, ring = 6, slots = 3, rows_n = 14, cut = 9;
+    std::vector<float> kv;
+    for (int64_t t = 0; t < rows_n; ++t) {
+        kv.push_back((float)(t + 1));
+        kv.push_back(-(float)(t + 1));
+    }
+    std::vector<int64_t> posv;
+    for (int64_t t = 0; t < rows_n; ++t) posv.push_back(10 + t);   /* wraps the ring twice */
+    T k(RAD_BF16, {rows_n, n}); k.f(kv);
+    T pos(RAD_I32, {rows_n}); pos.n(posv);
+    T sx(RAD_I32, {1, 2}); sx.n({ 2, 0 });
+    const std::vector<float> init((size_t)(slots * ring * n), -100.0f);
+
+    /* The rows are the step's own and their positions are absolute, so a piece names its rows in
+     * cu and keeps the whole key and position tensors, as the plugin passes the full batch. */
+    auto call = [&](const std::vector<int64_t>& cu, T& st) {
+        T c(RAD_I32, {(int64_t)cu.size()}); c.n(cu);
+        A a; a.t(k).t(pos).t(c).t(st).t(sx).i("M", rows_n).i("n", n).i("ratio", ratio)
+             .i("ring", ring).i("seqs", 1).s("dtype", "bf16");
+        return run("qsa_tail_store", a);
+    };
+    auto at = [&](const T& st, int64_t row, int64_t d) { return st.at((2 * ring + row) * n + d); };
+
+    T whole(RAD_BF16, {slots, 1, ring, n}); whole.f(init);
+    REQUIRE_EQ(call({ 0, rows_n }, whole), RAD_OK);
+    T p0(RAD_BF16, {slots, 1, ring, n}); p0.f(init);
+    REQUIRE_EQ(call({ 0, cut }, p0), RAD_OK);
+
+    /* The ring at the cut: the piece's own last `ring` rows, which an unsplit store would not have
+     * reached yet, so the snapshot is not the step's end state. */
+    for (int64_t t = cut - ring; t < cut; ++t)
+        CHECK_EQ(at(p0, posv[(size_t)t] % ring, 0), (float)(t + 1));
+    int64_t differs = 0;
+    for (int64_t row = 0; row < ring; ++row) differs += at(p0, row, 0) != at(whole, row, 0);
+    CHECK(differs > 0);
+
+    /* The piece after the cut, from that ring: every slot is the unsplit store's. */
+    std::vector<float> mid;
+    for (int64_t i = 0; i < slots * ring * n; ++i) mid.push_back(p0.at(i));
+    T p1(RAD_BF16, {slots, 1, ring, n}); p1.f(mid);
+    REQUIRE_EQ(call({ cut, rows_n }, p1), RAD_OK);
+    for (int64_t row = 0; row < ring; ++row) {
+        CHECK_EQ(at(p1, row, 0), at(whole, row, 0));
+        CHECK_EQ(at(p1, row, 1), at(whole, row, 1));
+    }
+    /* And the last ring rows are the step's last tokens, on their own residues. */
+    for (int64_t t = rows_n - ring; t < rows_n; ++t)
+        CHECK_EQ(at(whole, posv[(size_t)t] % ring, 0), (float)(t + 1));
 }
 
 /* qsa_work over a batch whose first sequence starts mid-block: block 2 takes positions 8..10 from
