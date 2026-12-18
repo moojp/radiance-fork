@@ -42,7 +42,7 @@ namespace {
 
 /* An entry's flags (docs/OPS.md, flow_euler): RadGenBatch's RAD_GEN_F_* values, restated as
  * libref restates them, since a kernel library compiles against rad_abi.h only. */
-enum { kFirst = 1, kInpaint = 2, kPreview = 4 };
+enum { kFirst = 1, kInpaint = 2, kPreview = 4, kInit = 32 };
 
 /* Entry `i` of a cu_seqlens operand, and the entry owning row `r` (libref's linear scan). */
 inline int64_t cu_at(const RadTensor* cu, int64_t i) { return ldi(cu, offlin(cu, i)); }
@@ -503,11 +503,13 @@ AVX_KERNEL(lane_store) {
 
 /* ------------------------------------------------------------------ randn_lanes */
 /* An image's first step: its lane's rows [0, cu[e+1] - cu[e]) become the seed's normal stream,
- * element (k, c) the stream's k * n + c, bit for bit libref's. */
+ * element (k, c) the stream's k * n + c, bit for bit libref's; with kInit and `inp_lat`, the lane's
+ * rows noised to the entry's sigma, (1 - sigma) src + sigma z. */
 AVX_KERNEL(randn_lanes) {
     if (!rad_args_have(a, 5)) return RAD_E_INVAL;
     const RadTensor *fl = &a->t[0], *seed = &a->t[1], *lane = &a->t[2], *cu = &a->t[3];
     const RadTensor* dst = &a->t[4];
+    const RadTensor *sg = rad_arg_in(a, 5), *inp = rad_arg_in(a, 6);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, dst_rows = rows_of(dst, n);
@@ -515,18 +517,28 @@ AVX_KERNEL(randn_lanes) {
         return RAD_E_SHAPE;
     if (cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
-        if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
+        const int64_t f = ldi(fl, offlin(fl, e));
+        if (!(f & kFirst)) continue;
         const int64_t L = ldi(lane, offlin(lane, e)), len = cu_at(cu, e + 1) - cu_at(cu, e);
         if (L < 0 || len > stride || (L + 1) * stride > dst_rows) return RAD_E_SHAPE;
+        if ((f & kInit) && inp && (!sg || numel(sg) < n_seq || rows_of(inp, n) < dst_rows))
+            return RAD_E_SHAPE;
     }
     for (int64_t e = 0; e < n_seq; ++e) {
-        if (!(ldi(fl, offlin(fl, e)) & kFirst)) continue;
+        const int64_t f = ldi(fl, offlin(fl, e));
+        if (!(f & kFirst)) continue;
         const int64_t L = ldi(lane, offlin(lane, e)), len = cu_at(cu, e + 1) - cu_at(cu, e);
         const uint64_t sd = seed_of(seed, e);
+        const bool init = (f & kInit) && inp;
+        const float s = init ? ldt(sg, offlin(sg, e)) : 0.0f, one_s = 1.0f - s;
         AVX_PARALLEL_FOR_IF(len * n * 8 >= AVX_PAR_MIN)
         for (int64_t k = 0; k < len; ++k) {
-            float* row = scratch_f32((size_t)n + 16);
+            float* row = scratch_f32(2 * (size_t)n + 32);
             philox_normals(sd, (uint64_t)(k * n), n, row);
+            if (init) {
+                const float* src = in_row(inp, rowoff(inp, L * stride + k, n), n, row + n + 16);
+                for (int64_t c = 0; c < n; ++c) row[c] = keep(one_s * src[c]) + keep(s * row[c]);
+            }
             out_row(dst, rowoff(dst, L * stride + k, n), n, row);
         }
     }

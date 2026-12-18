@@ -24,7 +24,7 @@ namespace {
 
 /* An entry's flags (docs/OPS.md, flow_euler): RadGenBatch's RAD_GEN_F_* values, restated because a
  * kernel library compiles against rad_abi.h, not the run phase's header. */
-enum { kFirst = 1, kInpaint = 2, kPreview = 4 };
+enum { kFirst = 1, kInpaint = 2, kPreview = 4, kInit = 32 };
 
 inline float rbf(float v) { return round_dt(RAD_BF16, v); }
 
@@ -392,11 +392,13 @@ int ref_lane_store(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ randn_lanes */
 /* The first step of an image: its lane's rows [0, cu[e+1] - cu[e]) become the seed's normal
  * stream (abi/rad_philox.h), element (k, c) the stream's element k * n + c. Entries whose flags
- * lack RAD_GEN_F_FIRST are left alone. */
+ * lack RAD_GEN_F_FIRST are left alone. With kInit too and `inp_lat` given, the rows are the
+ * lane's `inp_lat` rows noised to the entry's `sigma`: (1 - sigma) src + sigma z, f32, stored at
+ * dst's dtype. */
 int ref_randn_lanes(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const RadTensor *fl = &a->t[0], *seed = &a->t[1], *lane = &a->t[2], *cu = &a->t[3];
-    const RadTensor *dst = &a->t[4];
+    const RadTensor *dst = &a->t[4], *sg = t_in(a, 5), *inp = t_in(a, 6);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, dst_rows = rows_of(dst, n);
@@ -404,18 +406,33 @@ int ref_randn_lanes(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
     for (int64_t e = 0; e < n_seq; ++e) {
-        if (!(ld_int(fl->dtype, fl->data, offlin(fl, e)) & kFirst)) continue;
+        const int64_t f = ld_int(fl->dtype, fl->data, offlin(fl, e));
+        if (!(f & kFirst)) continue;
         const int64_t L = ld_int(lane->dtype, lane->data, offlin(lane, e));
         const int64_t len = cu_at(cu, e + 1) - cu_at(cu, e);
         if (L < 0 || len > stride || (L + 1) * stride > dst_rows) return RAD_E_SHAPE;
+        if ((f & kInit) && inp && (!sg || numel(sg) < n_seq || rows_of(inp, n) < dst_rows))
+            return RAD_E_SHAPE;
+    }
+    for (int64_t e = 0; e < n_seq; ++e) {
+        const int64_t f = ld_int(fl->dtype, fl->data, offlin(fl, e));
+        if (!(f & kFirst)) continue;
+        const int64_t L = ld_int(lane->dtype, lane->data, offlin(lane, e));
+        const int64_t len = cu_at(cu, e + 1) - cu_at(cu, e);
+        const bool init = (f & kInit) && inp;
+        const float s = init ? ldt(sg, offlin(sg, e)) : 0.0f;
         const uint64_t sd = (uint64_t)(uint32_t)ld_int(seed->dtype, seed->data,
             offlin(seed, 2 * e)) |
                             ((uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 2 * e + 1)) << 32);
         REF_PAR_FOR(len * n * 8)
         for (int64_t k = 0; k < len; ++k) {
             const int64_t db = rowoff(dst, L * stride + k, n), ds = laststride(dst);
-            for (int64_t c = 0; c < n; ++c)
-                stt(dst, db + c * ds, rad_philox_normal(sd, (uint64_t)(k * n + c)));
+            const int64_t ib = init ? rowoff(inp, L * stride + k, n) : 0;
+            for (int64_t c = 0; c < n; ++c) {
+                const float z = rad_philox_normal(sd, (uint64_t)(k * n + c));
+                stt(dst, db + c * ds,
+                    init ? (1.0f - s) * ldt(inp, ib + c * laststride(inp)) + s * z : z);
+            }
         }
     }
     return RAD_OK;
