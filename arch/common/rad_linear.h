@@ -2368,14 +2368,12 @@ struct CalibTap {
     rad_buf h = 0;
     rad_op  op = 0;
     int64_t K = 0;
-    const char* name = nullptr;    /* the tap's name: its Gram's file stem and its rows' */
     mutable bool zeroed = false;   /* step() is const to the plugins' step functions */
     /* RADIANCE_CALIB_ROWS: the row sample of this input, beside the Gram (rad_calib_rows.h). */
     mutable CalibRows rows;
 
     int declare(RadBuilder* b, Names& nm, int64_t max_tok, const char* name, rad_buf a, int64_t k) {
         K = k;
-        this->name = name;
         zeroed = false;
         rows = CalibRows{};
         h = decl_b(b, nm.f("%s.gram", name), RAD_F32, { k, k }, RAD_BUF_PERSIST);
@@ -2410,10 +2408,17 @@ struct CalibTap {
         rows.offer_bf16(c, a, first, n, K, pitch);
         RAD_ISSUE_N(c, op, n, brow_slice(a, first, n, pitch), RAD_NONE, brows(h, K));
     }
-    /* The row sample's file, written where the plugin writes this tap's Gram (`dir`: its
-     * directory); a tap that kept no rows writes nothing. */
-    bool write_rows(RadCtx* c, const char* dir, uint32_t domain = 0) const {
-        return !name || rows.write(dir, name, rad_rank(c), domain);
+    /* The row sample's file, written where the plugin writes this tap's Gram and under the same
+     * stem (`rows.r<rank>.<stem>.bin` beside `gram.r<rank>.<stem>.bin`: the plugin calls this with
+     * the stem it just gave calib_write(), once per stem when one input has several Grams, and a
+     * column-split input's stem ends `.part`, so its file holds this rank's columns only). A tap
+     * that kept no rows writes nothing. `last` false keeps the sample for the next stem of the same
+     * input; the last write lets go of it. */
+    bool write_rows(RadCtx* c, const char* dir, const char* stem, bool last = true,
+                    uint32_t domain = 0) const {
+        const bool ok = rows.write(dir, stem, rad_rank(c), domain);
+        if (last) rows.release();
+        return ok;
     }
 };
 

@@ -1426,6 +1426,8 @@ size_t check_recordings_ignore_the_fill(
         const std::string a = tiny::read_text(ones + "/" + name);
         const GramFile g = read(a);
         ++files;
+        /* RADIANCE_CALIB_ROWS is unset in these recordings: no row sample may appear */
+        CHECK(name.rfind("rows.", 0) != 0);
         if (g.values == 0) {
             ++bad;
             fprintf(stderr, "    %s is not a recording file\n", name.c_str());
@@ -1732,45 +1734,42 @@ TEST(gemma4_calibration_rows_match_the_grams) {
                              "RADIANCE_CALIB_TOKENS=700", "RADIANCE_TRACE_ALLOC=0",
                              "RADIANCE_CALIB_ROWS=100000" });
     REQUIRE_RAN(r);
-    size_t checked = 0;
-    for (int l = 0; l < s.layers; ++l) {
-        const std::string L = "blk." + std::to_string(l);
-        /* {rows file stem, Gram file stem, rank} */
-        const struct { std::string rows, gram; int rank; } pairs[] = {
-            { L + ".ffn_gate_up", L + ".ffn_gate_up", 0 },
-            { L + ".ffn_down", L + ".ffn_down.part", 0 },
-            { L + ".ffn_down", L + ".ffn_down.part", 1 },
-            { L + ".attn_o", L + ".attn_o.part", 0 },
-            { L + ".attn_o", L + ".attn_o.part", 1 },
-        };
-        for (const auto& p : pairs) {
-            const RowsFile f = read_rows_file(dir + "/rows.r" + std::to_string(p.rank) + "." + p.rows + ".bin");
-            REQUIRE(f.ok);
-            const std::string gram = tiny::read_text(dir + "/gram.r" + std::to_string(p.rank) + "." + p.gram + ".bin");
-            REQUIRE(gram.size() > 32);
-            uint32_t k = 0;
-            uint64_t grows = 0;
-            std::memcpy(&k, gram.data() + 8, 4);
-            std::memcpy(&grows, gram.data() + 16, 8);
-            CHECK_EQ(f.k, k);
-            CHECK_EQ(f.seen, grows);
-            CHECK_EQ(f.stored, grows);
-            /* RADGRAM2 holds the full square (upper entries valid); compare the upper triangle */
-            const std::vector<double> g = rows_gram_upper(f);
-            double num = 0, den = 0;
-            size_t o = 0;
-            for (size_t i = 0; i < k; ++i)
-                for (size_t j = i; j < k; ++j, ++o) {
-                    float h;
-                    std::memcpy(&h, gram.data() + 32 + 4 * (i * k + j), 4);
-                    num += ((double)h - g[o]) * ((double)h - g[o]);
-                    den += (double)h * (double)h;
-                }
-            CHECK(std::sqrt(num / den) < 1e-4);
-            ++checked;
-        }
+    /* Every Gram file has a rows file under the same name (the stem, `.part` of a column-split input
+     * included), holding the rows whose Gram it is; and there is no other rows file. */
+    size_t checked = 0, rows_files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+        if (e.path().filename().string().rfind("rows.", 0) == 0) ++rows_files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("gram.", 0) != 0) continue;
+        const RowsFile f = read_rows_file(dir + "/rows." + name.substr(5));
+        REQUIRE(f.ok);
+        const std::string gram = tiny::read_text(e.path().string());
+        REQUIRE(gram.size() > 32);
+        uint32_t k = 0;
+        uint64_t grows = 0;
+        std::memcpy(&k, gram.data() + 8, 4);
+        std::memcpy(&grows, gram.data() + 16, 8);
+        CHECK_EQ(f.k, k);
+        CHECK_EQ(f.seen, grows);
+        CHECK_EQ(f.stored, grows);
+        /* RADGRAM2 holds the full square (upper entries valid); compare the upper triangle */
+        const std::vector<double> g = rows_gram_upper(f);
+        double num = 0, den = 0;
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j, ++o) {
+                float h;
+                std::memcpy(&h, gram.data() + 32 + 4 * (i * k + j), 4);
+                num += ((double)h - g[o]) * ((double)h - g[o]);
+                den += (double)h * (double)h;
+            }
+        CHECK(std::sqrt(num / den) < 1e-4);
+        ++checked;
     }
-    CHECK_EQ(checked, (size_t)(5 * s.layers));
+    /* per layer: attn_qkv, ffn_gate_up (rank 0) and attn_o.part, ffn_down.part (each rank) */
+    CHECK_EQ(checked, (size_t)(6 * s.layers));
+    CHECK_EQ(rows_files, checked);
 }
 
 /* A container rad-convert made block fp8 (llama_dense_fp8): the fp8 activation quantisers and
