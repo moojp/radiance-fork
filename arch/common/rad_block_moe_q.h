@@ -1978,9 +1978,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
+    Geom gq = g;
+    gq.w_bf16 = act_bf16();
     if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
     if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
-    RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
+    RAD_ARCH_TRY(gq_exp.declare(b, gq, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha));
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
