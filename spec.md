@@ -1217,6 +1217,16 @@ never) leaves whichever tier holds it. A hit or a publish stamps every block of 
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
 
+**An idle model can stop instead of discarding its last cached conversation** with
+`prefix-cache-ttl-stop` (default off), which needs `prefix-cache-save`. Expiry otherwise works as
+usual: conversations whose `prefix-cache-ttl` passes are discarded. When expiry would empty the
+cache, the engine keeps the last cached conversation, and the fleet drains and unloads the idle
+model; that graceful stop writes the cache to the save file as any other stop does. The next
+request loads the model again, and it starts from the saved cache. A one-model process exits after
+that unload, so a launcher starts it again on the next request; a multi-model process keeps
+serving the others and loads this model on demand. A pinned or held model, and a parked one, is
+not unloaded this way.
+
 **A graceful restart keeps the cache** with `prefix-cache-save FILE` (default off). After the step
 loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
 valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The

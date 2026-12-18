@@ -905,6 +905,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_bool("--prefix-cache-ttl-stop", "BOOL",
+                "true: when the last cached conversation would expire under\n"
+                "                                    --prefix-cache-ttl, unload the idle model gracefully\n"
+                "                                    (drain and write --prefix-cache-save); older expired\n"
+                "                                    conversations still discard as usual. The next request\n"
+                "                                    loads it again. Needs --prefix-cache-save and a\n"
+                "                                    --prefix-cache-ttl above 0",
+                &Config::prefix_cache_ttl_stop, "true", "false"),
         opt_str("--prefix-cache-save", "FILE",
                 "keep the prefix cache across a graceful restart: on SIGTERM\n"
                 "                                    or an unload, write the host tier and the checkpoint slots\n"
@@ -1899,6 +1907,16 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
+        RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
+                "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-ttl-stop needs --prefix-cache-save: without a file to save the "
+                "cache to, unloading would lose it as an expiry does");
         return RAD_E_INVAL;
     }
 

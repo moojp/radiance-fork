@@ -773,6 +773,17 @@ void IdleTiers::cut_session(uint64_t id, int64_t keep_blocks, int64_t keep_token
     s.n_tokens = keep_tokens;
 }
 
+int64_t IdleTiers::session_count() const {
+    std::lock_guard lk(mu_);
+    return (int64_t)sessions_.size();
+}
+
+int64_t IdleTiers::sessions_at_root(const BlockHash& root) const {
+    std::lock_guard lk(mu_);
+    const auto it = roots_.find(root);
+    return it == roots_.end() ? 0 : (int64_t)it->second.size();
+}
+
 std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
     /* One slice's hold on the lock (YieldingMutex). */
     struct Slice {

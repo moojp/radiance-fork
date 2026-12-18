@@ -205,6 +205,11 @@ public:
     int64_t flex_bytes() const;
     /* Jobs running with no open request (a video, an async shape): the model is at work. */
     int64_t background_jobs() const { return background_jobs_.load(std::memory_order_acquire); }
+    /* True while --prefix-cache-ttl-stop kept the last cached KV conversation from expiring. The
+     * fleet then unloads the idle model gracefully so its save file keeps that conversation. */
+    bool prefix_ttl_stop_pending() const {
+        return prefix_ttl_stop_pending_.load(std::memory_order_acquire);
+    }
     int64_t flex_release(int64_t bytes, bool preempt, int64_t wait_ms, bool kv = true);
     /* Expert flex (§6.7): the bytes on each card the expert slab holds past the claim, lent by the
      * fleet; they go first in flex_release, and with `kv` false they are all that goes. */
@@ -1248,9 +1253,13 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
-    /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
+    /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire).
+     * --prefix-cache-ttl-stop keeps the last cached conversation from expiring and arms the fleet's
+     * idle unload, which then saves that conversation rather than dropping it. Other expired
+     * conversations still go. */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
+    std::atomic<bool> prefix_ttl_stop_pending_{false};
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();

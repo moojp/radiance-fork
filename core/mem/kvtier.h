@@ -252,6 +252,9 @@ public:
      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
      * microseconds apart. */
     std::vector<SessionInfo> sessions(Occupancy* occ = nullptr) const;
+    /* Cheap counts for PrefixCache::expire(keep_last): rows stored, and rows at one root. */
+    int64_t session_count() const;
+    int64_t sessions_at_root(const BlockHash& root) const;
 
     /* ---------------- a release names a session ----------------
      *

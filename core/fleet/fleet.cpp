@@ -422,8 +422,9 @@ private:
 
     /* What a model is doing, at most one thing at a time, so no other work on it starts meanwhile.
      * kEvict: it leaves or gives room (its ttl ran out, an admin park, or another worker taking
-     * room from it). */
-    enum Op { kIdle = 0, kLoad, kRestore, kEvict, kUnload, kFill, kYield };
+     * room from it). kUnloadIdle: --prefix-cache-ttl-stop reached; a one-model process exits after
+     * the graceful unload rather than keeping an empty listener. */
+    enum Op { kIdle = 0, kLoad, kRestore, kEvict, kUnload, kUnloadIdle, kFill, kYield };
     /* Who asked a load or restore to stop: none, an admin load's client that left (it stops only
      * if still nothing demands the model at its next safe point), the same once that point has
      * stopped it (it stays stopped), or an unload (it stops). */
@@ -698,6 +699,9 @@ private:
     std::vector<Resident> residents(const Model* except);
     void   reap();
     void   ttl_tick();
+    /* --prefix-cache-ttl-stop: unload an idle model at its prefix-cache TTL instead of letting
+     * the engine expire the cached conversations. */
+    void   prefix_ttl_tick();
     /* Why reload would refuse `text` as the fleet's file, or empty with it parsed into *out;
      * `origin` names the text in messages. Changes nothing: reload acts on it and
      * POST /admin/reload/check answers with it. */
@@ -2692,6 +2696,21 @@ bool Fleet::start_op(Model& m, int op) {
         if (op == kLoad) load_op(m);
         else if (op == kRestore) restore_op(m);
         else if (op == kEvict) park_op(m, "idle for its ttl");
+        else if (op == kUnloadIdle) {
+            const bool gone = unload(m, fc_.drain_timeout_ms,
+                                     "its prefix cache went unused for its ttl");
+            /* A one-model process leaves entirely, so the idle server gives its cards back and
+             * the launcher starts a fresh one on the next request. A multi-model process keeps
+             * serving the others; this model comes back on demand. */
+            if (gone && models_.size() == 1 && !g_stop.load() && !m.kept()) {
+                const server::Front::Activity a = front_.activity(m.entry.name);
+                if (a.leases == 0 && a.waiting == 0) {
+                    RAD_INFO("model %s: prefix cache idle; stopping the server (the next request "
+                             "loads it again)", m.entry.name.c_str());
+                    g_stop.store(true);
+                }
+            }
+        }
         else if (op == kFill) fill_op(m);
         else if (op == kYield) yield_op(m);
         /* A cancel asked up to the moment the op goes idle is seen here, past the last safe point. */
@@ -3618,6 +3637,57 @@ void Fleet::reap() {
     }
 }
 
+/* --prefix-cache-ttl-stop: normal TTL expiry still discards older conversations, but the engine
+ * keeps the last cached conversation instead of expiring it and reports that here. The idle model is then
+ * unloaded gracefully: unload() drains it, serve() writes --prefix-cache-save, and the next request
+ * loads the model and its cache again. Every other expired entry still leaves as usual. A together
+ * group leaves as one, as for the model ttl below; a kept (pinned or held) model and a parked one
+ * stay. */
+void Fleet::prefix_ttl_tick() {
+    for (auto& mp : models_) {
+        std::unique_lock<std::recursive_mutex> room(room_mu_, std::try_to_lock);
+        if (!room.owns_lock()) return;
+        Model& m = *mp;
+        const Config& c = m.entry.cfg;
+        if (!c.prefix_cache_ttl_stop || c.prefix_cache_ttl <= 0 || c.prefix_cache_save.empty())
+            continue;
+        if (m.op.load() != kIdle || !m.engine || m.parked || m.kept()) continue;
+        if (!m.engine->prefix_ttl_stop_pending()) continue;
+        const server::Front::Activity a = front_.activity(m.entry.name);
+        if (a.leases > 0 || a.waiting > 0 || m.engine->background_jobs() > 0) continue;
+        /* A together group leaves as one: do not unload while a loaded partner is active, has no
+         * prefix-cache-ttl-stop of its own, or has not reached its own last-entry expiry. */
+        bool partner_kept = false;
+        for (const std::string& p : group_partners(m.entry.name, Group::Kind::Together)) {
+            Model* pm = find(p);
+            if (!pm || pm == &m) continue;
+            if (pm->op.load() != kIdle) { partner_kept = true; break; }
+            if (!pm->engine || pm->parked) continue;
+            if (pm->entry.pin) { partner_kept = true; break; }
+            const Config& pc = pm->entry.cfg;
+            if (!pc.prefix_cache_ttl_stop || pc.prefix_cache_ttl <= 0 ||
+                pc.prefix_cache_save.empty()) {
+                partner_kept = true;
+                break;
+            }
+            const server::Front::Activity pa = front_.activity(pm->entry.name);
+            if (pa.leases > 0 || pa.waiting > 0 ||
+                (pm->engine && pm->engine->background_jobs() > 0)) {
+                partner_kept = true;
+                break;
+            }
+            if (!pm->engine->prefix_ttl_stop_pending()) {
+                partner_kept = true;
+                break;
+            }
+        }
+        if (partner_kept) continue;
+        RAD_INFO("model %s: its last cached KV conversation would expire (prefix-cache-ttl): unloading it "
+                 "gracefully instead of discarding the last cache", m.entry.name.c_str());
+        (void)start_op(m, kUnloadIdle);
+    }
+}
+
 void Fleet::ttl_tick() {
     const uint64_t now = rad_mono_ns();
     for (auto& mp : models_) {
@@ -4523,6 +4593,7 @@ void Fleet::loop() {
                 m->spill.join();
         }
         reap();
+        prefix_ttl_tick();
         ttl_tick();
         /* A request for a warm model makes it an ordinary one. */
         for (auto& m : models_)

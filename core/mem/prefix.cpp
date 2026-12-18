@@ -1690,10 +1690,24 @@ void PrefixCache::release(uint64_t req) {
 
 /* ------------------------------------------------------------------ expiry */
 
-int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
+int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last, bool* stopped) {
+    if (stopped) *stopped = false;
     if (!enabled_ || ttl_ns == 0 || now_ns <= ttl_ns) return 0;
     const uint64_t cutoff = now_ns - ttl_ns;
     int64_t n = 0;
+    /* The last conversation is the unit to preserve: a lone surviving block is not a usable
+     * conversation and cannot be saved. Stop before this entry would leave no session row. */
+    auto keep_last_cache = [&](const BlockHash& h) {
+        if (!keep_last) return false;
+        if (tiers_) {
+            const int64_t sessions = tiers_->session_count();
+            if (sessions > 0) {
+                if (sessions <= 1) return true;
+                return sessions - tiers_->sessions_at_root(h) < 1;
+            }
+        }
+        return map_.size() == 1;
+    };
 
     /* ---- in VRAM: the LRU is in clock order, so stop at the first entry kept. A block a running
      * sequence also holds stays allocated; that sequence republishes it when it ends. */
@@ -1703,6 +1717,12 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         if (it == map_.end()) { lru_.pop_front(); continue; }
         Entry& e = it->second;
         if (e.used_ns >= cutoff) break;
+        if (keep_last_cache(h)) {
+            if (stopped) *stopped = true;
+            stats_.expired += n;
+            if (n > 0) dead_pending_ = true;
+            return n;
+        }
         lru_.pop_front();
         e.in_lru = false;
         release_blocks(e);
@@ -1718,9 +1738,15 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         std::vector<BlockHash> keys;
         tiers_->expired(cutoff, (size_t)-1, &keys);
         for (const BlockHash& h : keys) {
-            tiers_->forget(h);
             auto it = map_.find(h);
-            if (it == map_.end() || it->second.in_lru) continue;
+            if (it == map_.end() || it->second.in_lru) { tiers_->forget(h); continue; }
+            if (keep_last_cache(h)) {
+                if (stopped) *stopped = true;
+                stats_.expired += n;
+                if (n > 0) dead_pending_ = true;
+                return n;
+            }
+            tiers_->forget(h);
             map_.erase(it);
             ++stats_.drop[kDropHost][kDropTtl];
             ++n;

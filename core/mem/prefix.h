@@ -475,8 +475,13 @@ public:
      *
      * A hit or publish stamps every block of the chain with one clock, so a prefix is never older
      * than what follows it: conversations expire from the tip inwards and a shared system prompt
-     * outlives its readers. Returns how many entries went. */
-    int64_t expire(uint64_t now_ns, uint64_t ttl_ns);
+     * outlives its readers. Returns how many entries went. With `keep_last` (the
+     * --prefix-cache-ttl-stop form) the last cached conversation is kept rather than dropped and
+     * `*stopped` is set when it was already past the cutoff; every other expired conversation
+     * still goes. The engine then leaves that last conversation for the fleet's graceful unload
+     * to save. */
+    int64_t expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last = false,
+                   bool* stopped = nullptr);
 
     /* ---------------- release on request ----------------
      *
