@@ -561,6 +561,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
     const bool all = req.want.empty();
     std::map<int, int64_t> left = req.want;
     int64_t host_left = req.host_budget;
+    int64_t refill_left = std::min(req.refill_budget, req.host_budget);
     Streams st;
     const DeviceBackend* d = be();
 
@@ -577,6 +578,9 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
         bool host = false;    /* leaves through the shadow: buf is its host copy */
         bool fresh = false;   /* ...a copy made now, committed by flush */
         bool committed = false;   /* flush mapped its host memory at the shadow */
+        /* A chunk its owner refills, copied within req.refill_budget; when its host memory
+         * cannot be had it leaves with an unmap (`unmap`), as it would without the budget. */
+        bool refill = false, unmap = false;
         std::vector<std::pair<int64_t, int64_t>> runs;
     };
     std::vector<Job> batch;
@@ -610,6 +614,12 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             if (host_commit((char*)j.buf, n) >= 0) { remapped = j.committed = true; continue; }
             j.host = j.fresh = false;
             res.host -= n;
+            if (j.refill) {
+                /* The container is its copy: no disk tier needed, nothing to undo. */
+                j.unmap = true;
+                res.file += n;
+                continue;
+            }
             j.buf = req.dir.empty() ? nullptr : stage_take();
             if (!j.buf) return undo(RAD_E_NOMEM);
             j.staged = j.to_disk = true;
@@ -619,6 +629,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             if (const int rc = dev_settle_maps(); rc < 0) return undo(rc);
         /* Copies are issued once the batch's buffers all exist: none is allocated while one runs. */
         for (Job& j : batch) {
+            if (j.unmap) continue;                          /* the owner refills it */
             if (j.host && !j.fresh && !j.patch) continue;   /* a kept copy, exact: nothing to copy */
             RadStream s = st.on(j.p.pg->device);
             if (!s) return undo(RAD_E_DEVICE);
@@ -732,7 +743,10 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             std::lock_guard<std::mutex> lk(g_mu);
             Chunk& c = j.p.pg->ch[j.p.i];
             c.out = true;
-            if (j.patch) {
+            if (j.unmap) {
+                c.refill = true;
+                c.hloc = kNoHost;
+            } else if (j.patch) {
                 c.clear_dirty();
                 if (j.staged) { stage_give(j.buf); j.staged = false; }
             } else if (j.backed) {
@@ -774,7 +788,31 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             std::lock_guard<std::mutex> lk(g_mu);
             hloc = c.hloc;
         }
-        if (p.cls == 0 || p.cls == 4 || (p.cls == 1 && hloc != kAtShadow)) {
+        /* A chunk its owner refills, within the refill budget: copied to host memory like any
+         * other (or, its kept copy stale in a few blocks, patched), so its restore is a copy over
+         * the link rather than a read of the container and a layout. */
+        int64_t dirt = n;
+        if (p.cls == 4 && hloc == kAtShadow) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            dirt = std::min(c.dirty_bytes(), n);
+        }
+        if (p.cls == 4 && sh && dirt <= refill_left && dirt <= host_left) {
+            Job j{ p, sh, false, {} };
+            j.host = true;
+            if (hloc == kAtShadow) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                j.runs = dirty_runs(c, n);
+                c.on_disk = false;
+                j.patch = true;
+                res.reused += n - dirt;
+            } else {
+                j.fresh = j.refill = true;
+            }
+            refill_left -= dirt;
+            host_left -= dirt;
+            res.host += dirt;
+            if (const int rc = enqueue(std::move(j)); rc < 0) return rc;
+        } else if (p.cls == 0 || p.cls == 4 || (p.cls == 1 && hloc != kAtShadow)) {
             /* Nothing to copy: unmap at once. A chunk with nothing to keep, or one its owner
              * refills, lets its host copy go. */
             rad_dev_set(dev);

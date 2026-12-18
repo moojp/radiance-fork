@@ -393,6 +393,11 @@ TEST(fleet_keys_on_a_model) {
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {restore: full}\n", &fc), RAD_OK);
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Container);
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {ram: required, weights: ram}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Ram);
+    CHECK(fc.models[0].park.ram == fleet::ParkSpec::Ram::Required);
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {weights: disk}\n"));
 }
 
 /* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a

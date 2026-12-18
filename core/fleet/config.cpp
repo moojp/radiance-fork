@@ -798,7 +798,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             else if (v == "disk")   e->park.ram = ParkSpec::Ram::Allowed;
             else if (v == "unload") e->park.ram = ParkSpec::Ram::Never;
             else return fail(it.node, it.path + " takes ram, disk, unload or a mapping of "
-                                      "{vram, ram, restore}, not '" + v + "'");
+                                      "{vram, ram, restore, weights}, not '" + v + "'");
             return RAD_OK;
         }
         std::vector<Item> fields;
@@ -806,9 +806,9 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         for (const Item& f : fields) {
             const std::string& fk = f.key;
             std::string v;
-            if (fk != "vram" && fk != "ram" && fk != "restore")
-                return fail(f.node, f.path + ": park has vram:, ram: and restore:" +
-                                        suggest(fk, { "vram", "ram", "restore" }));
+            if (fk != "vram" && fk != "ram" && fk != "restore" && fk != "weights")
+                return fail(f.node, f.path + ": park has vram:, ram:, restore: and weights:" +
+                                        suggest(fk, { "vram", "ram", "restore", "weights" }));
             if (int s = scalar_text(f, &v); s < 0) return s;
             if (fk == "vram") {
                 if      (v == "none")    e->park.vram = ParkSpec::Vram::None;
@@ -825,6 +825,10 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
                 else if (v == "full") e->park.restore = ParkSpec::Restore::Full;
                 else if (v == "live") e->park.restore = ParkSpec::Restore::Live;
                 else return fail(f.node, f.path + " takes auto, full or live, not '" + v + "'");
+            } else if (fk == "weights") {
+                if      (v == "container") e->park.weights = ParkSpec::Weights::Container;
+                else if (v == "ram")       e->park.weights = ParkSpec::Weights::Ram;
+                else return fail(f.node, f.path + " takes container or ram, not '" + v + "'");
             } else {
                 if      (v == "required") e->park.ram = ParkSpec::Ram::Required;
                 else if (v == "allowed")  e->park.ram = ParkSpec::Ram::Allowed;

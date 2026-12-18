@@ -2670,6 +2670,89 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
     CHECK_EQ(a.first_bad(), -1);
 }
 
+/* With a refill budget (park: {weights: ram}), an allocation its owner refills takes host copies
+ * instead of leaving with an unmap: the page-in copies it back and hands nothing to the owner; the
+ * kept copy makes the next park a swap, and a write since is patched in. Past the budget, chunks
+ * leave with an unmap as without one, and come back to be filled. */
+TEST(a_refilled_allocation_with_a_refill_budget_parks_to_host_memory) {
+    if (!need_vmem_host()) return;
+    Paged a(9126, kParkBytes, 67u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = (int64_t)1 << 30;
+    rad::PageResult res = page_out_ok(a, req);
+    CHECK(res.host >= kParkBytes);
+    CHECK_EQ(res.file, 0);
+    CHECK_EQ(res.disk, 0);
+    CHECK_EQ(rad::dev_page_fillable(a.owner), 0);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Kept: the next park copies nothing. */
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_EQ(res.host, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* A write since: only its block moves into the kept copy. */
+    a.want[(size_t)(70 << 20)] ^= 0x33;
+    CHECK_OK(a.upload());
+    rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.host, (int64_t)64 << 10);
+    CHECK_EQ(res.file, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Without a budget the kept copy still serves an exact chunk (the swap), as before. */
+    res = page_out_ok(a);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK_EQ(a.first_bad(), -1);
+}
+
+TEST(a_refill_budget_short_of_the_allocation_copies_what_fits_and_unmaps_the_rest) {
+    if (!need_vmem_host()) return;
+    Paged a(9127, kParkBytes, 71u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = 2 * kParkChunk;
+    rad::PageResult res = page_out_ok(a, req);
+    /* From the top down: the short last chunk (its span rounded up to the mapping granularity)
+     * and one whole one fit, the next does not. */
+    CHECK(res.host > kParkChunk && res.host < 2 * kParkChunk);
+    CHECK(res.file > 0);
+    CHECK_EQ(res.host + res.file, res.freed[0]);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(!spans.empty());
+    int64_t handed = 0;
+    for (const auto& s : spans) handed += s.bytes;
+    CHECK_EQ(handed, res.file);
+    CHECK_OK(a.upload());   /* the owner fills what it was handed (here: all of it, as the test can) */
+    CHECK_EQ(a.first_bad(), -1);
+    /* The host budget bounds the refill budget too. */
+    Paged b(9128, kParkBytes, 73u);
+    CHECK_OK(b.upload());
+    rad::dev_page_seal(b.d);
+    rad::dev_page_refilled(b.d);
+    rad::PageOut tight;
+    tight.refill_budget = (int64_t)1 << 30;
+    tight.host_budget = kParkChunk;
+    res = page_out_ok(b, tight);
+    CHECK(res.host > 0 && res.host < kParkChunk);   /* the short chunk alone */
+    spans.clear();
+    CHECK_OK(rad::dev_page_in(b.owner, &spans));
+    CHECK_OK(b.upload());
+    CHECK_EQ(b.first_bad(), -1);
+}
+
 /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
  * weights. Refilling base weights must neither discard nor overwrite the occupied adapter. */
 TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {

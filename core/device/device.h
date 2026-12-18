@@ -728,6 +728,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */

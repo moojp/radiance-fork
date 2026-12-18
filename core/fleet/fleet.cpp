@@ -1826,6 +1826,11 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     req.want = want;
     req.host_budget = host_room();
     req.dir = fc_.disk_tier;
+    /* park: {weights: ram}: the weights its container rebuilds take host copies with what is left
+     * past the park's own copies (those have no other, so they come first), less a slack for the
+     * load this park makes room for. Nothing is evicted for them: they are copies of copies. */
+    if (m.entry.park.weights == ParkSpec::Weights::Ram)
+        req.refill_budget = std::max<int64_t>(req.host_budget - copy - kFillSlack, 0);
     PageResult got;
     std::string w;
     if (const int rc = m.engine->park(fc_.drain_timeout_ms, req, &got, &w); rc < 0) {
@@ -3994,7 +3999,8 @@ json Fleet::placement(const std::string& name) {
         { "restore", e.park.restore == ParkSpec::Restore::Full ? "full"
                      : e.park.restore == ParkSpec::Restore::Live ? "live" : "auto" },
         { "vram", e.park.vram == ParkSpec::Vram::Statics ? "statics"
-                  : e.park.vram == ParkSpec::Vram::Mib   ? "mib" : "none" }
+                  : e.park.vram == ParkSpec::Vram::Mib   ? "mib" : "none" },
+        { "weights", e.park.weights == ParkSpec::Weights::Ram ? "ram" : "container" }
     };
     return j;
 }

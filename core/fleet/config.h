@@ -71,10 +71,17 @@ struct ParkSpec {
      * Full, except that a one-step model (an embedding program) whose cards lack the room for all
      * of it serves at once with its weights read in place until free memory takes them (§7.5). */
     enum class Restore { Auto, Full, Live };
+    /* Its container-backed weights: left on the drive (Container, the default: the park unmaps
+     * them and the restore reads them again and lays them out), or copied to host memory while
+     * the host budget has room past the park's other copies (Ram: the park copies them over the
+     * link, the restore copies them back, and the copy is kept for the next park; copies that do
+     * not fit, or that host room is later wanted for, fall back to the container). */
+    enum class Weights { Container, Ram };
     Vram    vram     = Vram::None;
     int64_t vram_mib = 0;          /* with Vram::Mib: the head of the first-use order kept */
     Ram     ram      = Ram::Allowed;
     Restore restore  = Restore::Auto;
+    Weights weights  = Weights::Container;
 
     bool operator==(const ParkSpec&) const = default;
 };
