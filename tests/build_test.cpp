@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1359,6 +1360,68 @@ TEST(a_routing_table_is_a_persistent_i32_buffer) {
     CHECK_OK(rad_route_table(&b, tab));
     CHECK_EQ(b.program().route_table, tab);
     CHECK_EQ(rad_route_table(&b, tab2), RAD_E_STATE);
+}
+
+/* rad_weight_bf16_exact reads the stored plane: 1 for a plain f32 plane whose every value is a bf16
+ * value, 0 once one value is not -- low bits set, or a signalling NaN with them clear, which the
+ * narrowing would quieten -- and 0 for a plane of another dtype or a source that cannot show its
+ * bytes at declare (a checkpoint, a recipe). A weight the model lacks is RAD_E_NOTFOUND. */
+TEST(a_weight_is_bf16_exact_only_when_every_stored_value_survives_the_narrowing) {
+    std::vector<uint32_t> v(6 * 5);
+    for (size_t i = 0; i < v.size(); ++i)
+        v[i] = (uint32_t)((0x3f80u + 37u * (uint32_t)i) | (i % 2 ? 0x8000u : 0u)) << 16;
+    v[3] = 0;
+    v[4] = 0x80000000u;                     /* -0 */
+    v[5] = 0x7f800000u;                     /* inf */
+    v[6] = 0x7fc00000u;                     /* a quiet NaN: the narrowing keeps it */
+    std::vector<uint32_t> snan = v;
+    snan[7] = 0x7f810000u;                  /* a signalling NaN: quietened, so not exact */
+    auto plain = [](uint32_t dt) {
+        WeightSource ws;
+        std::strcpy(ws.enc.scheme, "plain");
+        ws.enc.n_planes = 1;
+        std::strcpy(ws.enc.plane[0].role, "codes");
+        ws.enc.plane[0].dtype = dt;
+        ws.rank = 2;
+        ws.shape[0] = 6;
+        ws.shape[1] = 5;
+        return ws;
+    };
+    std::map<std::string, WeightSource> src;
+    src["w"] = plain(RAD_F32);
+    src["w"].plane0 = (const uint8_t*)v.data();
+    src["w"].plane0_bytes = v.size() * 4;
+    src["snan"] = src["w"];
+    src["snan"].plane0 = (const uint8_t*)snan.data();
+    src["bf16"] = plain(RAD_BF16);
+    src["bf16"].plane0 = (const uint8_t*)v.data();
+    src["bf16"].plane0_bytes = v.size() * 4;
+    src["unread"] = plain(RAD_F32);          /* a checkpoint's answer: no bytes at declare */
+    src["short"] = src["w"];
+    src["short"].plane0_bytes = v.size() * 4 - 4;
+    Registry reg;
+    Builder b(reg, make_meta(), make_ctx());
+    b.set_sources([&](const std::string& name, const Program&, WeightSource* out) {
+        const auto it = src.find(name);
+        if (it == src.end()) return RAD_E_NOTFOUND;
+        *out = it->second;
+        return RAD_OK;
+    });
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 1);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "snan"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "bf16"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "unread"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "short"), 0);
+    CHECK_EQ(rad_weight_bf16_exact(&b, "missing"), RAD_E_NOTFOUND);
+    CHECK_EQ(rad_weight_bf16_exact(nullptr, "w"), RAD_E_INVAL);
+    CHECK_EQ(rad_weight_bf16_exact(&b, ""), RAD_E_INVAL);
+    v[17] |= 1;                             /* one value off the bf16 grid, read again */
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
+    v[17] &= ~0xffffu;
+    v[29] |= 0x8000u;                       /* the last value, its rounding bit alone */
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 0);
+    v[29] &= ~0xffffu;
+    CHECK_EQ(rad_weight_bf16_exact(&b, "w"), 1);
 }
 
 /* A block drafter's proposal pitch is its row pitch, which the engine reads row s at: left at 0 it

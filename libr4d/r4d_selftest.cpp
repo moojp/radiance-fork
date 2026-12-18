@@ -40124,6 +40124,13 @@ static void device_phase(const Plugin& pl) {
             for (int64_t cols : { 8, 32, 512, 1024 }) f32_forms(pl, rows, cols, 4096, 0, false, true);
         f32_forms(pl, 7, 31, 129, 0, false);
         f32_forms(pl, 70, 13, 130, 0, false);
+        /* DeepSeek V4.1's router widths (384 experts, a third, a half) at K 5120, each weight form
+         * against the host arithmetic both keep, so on bf16 values the two write the same bytes. */
+        for (int64_t rows : { 1, 8 })
+            for (int64_t cols : { 128, 192, 384 }) {
+                f32_forms(pl, rows, cols, 5120, 0, false);
+                f32_forms(pl, rows, cols, 5120, 0, false, true);
+            }
     }
     if (sel("dsa_score_fp8")) {
         dsa_score_check(pl, 1, 17);

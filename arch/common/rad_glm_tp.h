@@ -106,7 +106,8 @@ struct SplitF32Proj {
     int64_t cols = 0, k = 0, min_rows = 0, first_col = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t rows, int64_t n,
-                int64_t width, rad_weight weight, rad_buf input, rad_buf output) {
+                int64_t width, rad_weight weight, rad_buf input, rad_buf output,
+                bool w_bf16 = false) {
         min_rows = GlmTp::kSplitRows;
         if (g.world < 2 || n % g.world || (n / g.world * 4) % 16) {
             min_rows = 0;
@@ -117,10 +118,15 @@ struct SplitF32Proj {
         first_col = g.rank * cols;
         part = decl_b(b, nm.f("%s.part", name), RAD_F32, { rows, cols });
         op_part = rw(b,
-                     RAD_OP(b, "gemm_nt_f32",
-                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols), RAD_INT("K", k),
-                                       RAD_STR("dtype", "bf16")),
-                            RAD_WEIGHTS(weight)),
+                     w_bf16 ? RAD_OP(b, "gemm_nt_f32",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols),
+                                                RAD_INT("K", k), RAD_STR("dtype", "bf16"),
+                                                RAD_STR("w_dtype", "bf16")),
+                                     RAD_WEIGHTS(weight))
+                            : RAD_OP(b, "gemm_nt_f32",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols),
+                                                RAD_INT("K", k), RAD_STR("dtype", "bf16")),
+                                     RAD_WEIGHTS(weight)),
                      { input }, { part });
         op_gather = rw(
             b,

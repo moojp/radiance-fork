@@ -449,6 +449,10 @@ WeightSourceFn rad_container_sources(const RadFile& f) {
         out->enc = f.encoding(*e);
         out->rank = e->rank;
         for (int i = 0; i < RAD_MAX_RANK; ++i) out->shape[i] = e->shape[i];
+        if (out->enc.n_planes > 0) {
+            out->plane0 = f.data(f.plane(*e, 0));
+            out->plane0_bytes = f.plane(*e, 0).bytes;
+        }
         return RAD_OK;
     };
 }

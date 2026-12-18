@@ -2553,6 +2553,29 @@ TEST(gemm_nt_f32_supports_bf16_weights) {
     check_near(y, {2.5f, 2.0f, 1.25f, 2.0f, 0.0f, 1.0f}, 1e-5);
 }
 
+/* On weights that are all bf16 values, the bf16-weight form writes the f32 form's bytes: each weight
+ * narrowed (rad_f32_to_bf16, the loader's rounding) is the same value, widened back to the same
+ * f32 and summed in the same order. */
+TEST(gemm_nt_f32_bf16_weights_of_bf16_values_give_the_f32_weights_bytes) {
+    const int64_t m = 3, n = 7, k = 37;
+    T x(RAD_BF16, { m, k }), w32(RAD_F32, { n, k }), w16(RAD_BF16, { n, k });
+    T y32(RAD_F32, { m, n }), y16(RAD_F32, { m, n });
+    std::vector<float> xv((size_t)(m * k)), wv((size_t)(n * k));
+    for (size_t i = 0; i < xv.size(); ++i) xv[i] = (float)((int)(i * 7919 % 2001) - 1000) / 997;
+    for (size_t i = 0; i < wv.size(); ++i)
+        wv[i] = rad_bf16_to_f32(rad_f32_to_bf16((float)((int)(i * 104729 % 4001) - 2000) / 1531));
+    x.f(xv);
+    w32.f(wv);
+    for (size_t i = 0; i < wv.size(); ++i)
+        ((uint16_t*)w16.t.data)[i] = rad_f32_to_bf16(wv[i]);
+    A a32, a16;
+    a32.t(x).t(w32).t(y32).i("M", m).i("N", n).i("K", k).s("dtype", "bf16");
+    a16.t(x).t(w16).t(y16).i("M", m).i("N", n).i("K", k).s("dtype", "bf16").s("w_dtype", "bf16");
+    REQUIRE_EQ(run("gemm_nt_f32", a32), RAD_OK);
+    REQUIRE_EQ(run("gemm_nt_f32", a16), RAD_OK);
+    CHECK(std::memcmp(y32.t.data, y16.t.data, (size_t)(m * n * 4)) == 0);
+}
+
 TEST(grouped_mxfp4_preserves_e2m1_codes_and_e8m0_scales) {
     T input(RAD_F8E4M3, { 2, 64 });
     std::vector<float> values(128, 1.0f);

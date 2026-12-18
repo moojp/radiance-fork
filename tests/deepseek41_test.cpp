@@ -287,6 +287,52 @@ TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_route
     }
 }
 
+/* A router's f32 projection is held as bf16 and read by gemm_nt_f32's bf16-weight form only where
+ * the core says every stored value of it is a bf16 value (rad_weight_bf16_exact). Here layer 0's
+ * router is and layer 1's is not: layer 0 declares bf16 and passes w_dtype bf16 to each of its
+ * projections (the column share at three ranks too), layer 1 keeps stock's f32 weight and ops; with
+ * no router exact, nothing changes anywhere. The journal says how many routers were held. */
+TEST(ds41_a_router_goes_bf16_only_where_every_stored_value_is_a_bf16_value) {
+    for (int world : { 1, 3 })
+        for (bool any : { false, true }) {
+            Ds41Meta dm(2);
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            if (any) b.bf16_exact = { "blk.0.glm_router.weight" };
+            const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
+            int rc = RAD_OK;
+            const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+            if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+            REQUIRE_EQ(rc, RAD_OK);
+            int w0 = 0, w1 = 0, op0 = 0, op1 = 0, bad = 0;
+            for (const auto& w : b.weights) {
+                const bool l0 = w.name == "blk.0.glm_router.weight";
+                if (!l0 && w.name != "blk.1.glm_router.weight") continue;
+                (l0 ? w0 : w1) += 1;
+                if (w.d.dtype != (uint32_t)(l0 && any ? RAD_BF16 : RAD_F32)) ++bad;
+            }
+            for (const auto& o : b.ops) {
+                if (o.op != "gemm_nt_f32" || o.w.size() != 1) continue;
+                const std::string& n = b.weights[o.w[0] - 1].name;
+                const bool l0 = n == "blk.0.glm_router.weight";
+                if (!l0 && n != "blk.1.glm_router.weight") continue;
+                (l0 ? op0 : op1) += 1;
+                if (pstr(&o, "w_dtype") != (l0 && any ? "bf16" : "<absent>")) ++bad;
+            }
+            CHECK_EQ(w0, 1);
+            CHECK_EQ(w1, 1);
+            CHECK_EQ(op0, world == 1 ? 1 : 2);   /* the projection, and its column share at three ranks */
+            CHECK_EQ(op1, op0);
+            CHECK_EQ(bad, 0);
+            int said = 0;   /* Ds41Meta has three layers, each with its router */
+            for (const auto& note : b.notes)
+                said += note == (any ? "routers held as bf16 (every stored value a bf16 value): 1 of 3"
+                                     : "routers held as bf16 (every stored value a bf16 value): 0 of 3");
+            CHECK_EQ(said, 1);
+        }
+}
+
 /* Only bf16 and fp8 caches are served; the probe says fp8 is one. */
 TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     Ds41Meta dm(2);

@@ -93,6 +93,10 @@ struct WeightSource {
     RadEncoding enc{};
     uint32_t    rank = 0;
     int64_t     shape[RAD_MAX_RANK] = {0};
+    /* The first plane's stored bytes, where the source holds them at declare (a container's
+     * mapping); null elsewhere. Read only by rad_weight_bf16_exact. */
+    const uint8_t* plane0 = nullptr;
+    uint64_t       plane0_bytes = 0;
 };
 using WeightSourceFn = std::function<int(const std::string& name, const Program& prog,
                                          WeightSource* out)>;
@@ -113,6 +117,7 @@ public:
                               int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
+    int         weight_bf16_exact(const char* source);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
     rad_kvgroup decl_kv_group(const char* name, const RadKVGroupDecl* d);
     int64_t     kv_block_size(rad_kvgroup g);

@@ -12,6 +12,7 @@
 #include "kvstream/bringup.h"
 #include "lora/lora.h"
 #include "../device/device.h"
+#include "rad_plugin.h"
 
 #include <algorithm>
 #include <atomic>
@@ -377,6 +378,32 @@ int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shap
     if (shape)
         for (int i = 0; i < RAD_MAX_RANK; ++i) shape[i] = i < (int)ws.rank ? ws.shape[i] : 0;
     return RAD_OK;
+}
+
+/* rad_weight_bf16_exact (rad_builder.h). The test is the loader's own round trip, value by value,
+ * rather than "the low 16 bits are zero": that also turns away a NaN the narrowing would quieten. */
+int Builder::weight_bf16_exact(const char* source) {
+    if (!source || !*source) return RAD_E_INVAL;
+    WeightSource ws;
+    const int st = lookup_source(scoped(source), &ws);
+    if (st != RAD_OK) return st;
+    const RadEncPlane& p = ws.enc.plane[0];
+    if (ws.enc.n_planes != 1 || std::strcmp(ws.enc.scheme, "plain") || ws.enc.transform[0] ||
+        p.dtype != RAD_F32 || !ws.plane0 || ws.rank < 1)
+        return 0;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < ws.rank; ++i) n *= ws.shape[i];
+    if (n < 1 || (uint64_t)n * 4 > ws.plane0_bytes) return 0;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t u, r;
+        float v;
+        std::memcpy(&u, ws.plane0 + i * 4, 4);
+        std::memcpy(&v, &u, 4);
+        const float back = rad_bf16_to_f32(rad_f32_to_bf16(v));
+        std::memcpy(&r, &back, 4);
+        if (r != u) return 0;
+    }
+    return 1;
 }
 
 /* ================================================================== buffers */
@@ -3149,6 +3176,11 @@ int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int
                         uint32_t* rank) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_encoding(source, out, shape, rank);
+}
+
+int rad_weight_bf16_exact(RadBuilder* b, const char* source) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->weight_bf16_exact(source);
 }
 
 rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {

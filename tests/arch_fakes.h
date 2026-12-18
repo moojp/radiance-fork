@@ -167,6 +167,8 @@ struct RadBuilder {
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
+    /* What rad_weight_bf16_exact answers: 1 for a source name containing one of these, else 0. */
+    std::set<std::string> bf16_exact;
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
 };
@@ -235,6 +237,12 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
         return RAD_OK;
     }
     return RAD_E_NOTFOUND;
+}
+extern "C" int rad_weight_bf16_exact(RadBuilder* b, const char* source) {
+    if (!b || !source) return RAD_E_INVAL;
+    for (const auto& key : b->bf16_exact)
+        if (std::strstr(source, key.c_str())) return 1;
+    return 0;
 }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
     if (name && b->seen_bufs.count(name)) {

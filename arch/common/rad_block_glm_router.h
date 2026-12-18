@@ -21,6 +21,13 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
+        /* The projection held as bf16 where the stored f32 weight is all bf16 values
+         * (rad_weight_bf16_exact), and read by gemm_nt_f32's bf16-weight form: the loader's
+         * narrowing leaves each value as it was, and that form makes the same sums in the same
+         * order from each weight widened back to the same f32, so the logits keep their bits and
+         * the router reads half the bytes. A weight with any other value keeps the f32 form. After
+         * declare, the router's own copy says which it took. */
+        int w_bf16 = 0;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -50,19 +57,26 @@ struct GlmRouter {
         const char *pn = nm.f("%s.weight", name), *cn = nm.f("%s.correction", name);
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
-        projection = decl_w(b, pn, RAD_F32, { c.experts, g.n_embd }, RAD_ACCESS_PER_TOKEN,
-                            RAD_SHARD_NONE, grp_layer(layer));
+        const bool wb = c.w_bf16 && rad_weight_bf16_exact(b, pn) == 1;
+        c.w_bf16 = wb ? 1 : 0;
+        projection = decl_w(b, pn, wb ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
+                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
         op_project = rw(b,
-                        RAD_OP(b, "gemm_nt_f32",
-                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
-                                          RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(projection)),
+                        wb ? RAD_OP(b, "gemm_nt_f32",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16"),
+                                               RAD_STR("w_dtype", "bf16")),
+                                    RAD_WEIGHTS(projection))
+                           : RAD_OP(b, "gemm_nt_f32",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(projection)),
                         { w.input }, { w.logits });
         RAD_ARCH_TRY(split.declare(b, nm, g, name, c.rows, c.experts, g.n_embd, projection, w.input,
-                                   w.logits));
+                                   w.logits, wb));
         if (c.score)
             op_select =
                 rw(b,
