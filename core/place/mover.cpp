@@ -267,9 +267,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * retire), not the ~3 steps a D2H demotion does, so the turnover free slots are sized
          * 1x shadow instead of RAD_PLACE_TURNOVER_SLOTS/SHADOW (5x). The rest is filled with
          * residents, raising the hit rate. Classic model keeps the 3-step sizing. */
+        const int64_t shadow_ref = cfg.shadow_ref > 0 ? cfg.shadow_ref : RAD_PLACE_SHADOW_SLOTS;
         const int64_t turn_cap = cfg.copyless_residents
                                      ? shadow
-                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS;
+                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / shadow_ref;
         cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0), turn_cap);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
          * placement fills what it can at once, and the first burst of swaps lands in the shadow

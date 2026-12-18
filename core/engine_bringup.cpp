@@ -2438,6 +2438,7 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.expert_spare;
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&

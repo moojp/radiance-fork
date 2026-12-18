@@ -1061,6 +1061,20 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
+        opt_int_z("--place-shadow-slots", "N",
+                "slab slots a slab class holds back for in-flight promotions, out of\n"
+                "                                    the weights budget (32 when unset). Fewer leaves more of it to\n"
+                "                                    resident experts and gives the swaps less room to land in;\n"
+                "                                    placement only, output is unchanged",
+                &Config::place_shadow_slots, 0, 32, "0 (32)"),
+        opt_int("--place-turnover-floor", "N",
+                "lent slots a slab class keeps free while swaps are quiet (32 when unset;\n"
+                "                                    -1 keeps that). A starved promotion still takes the full count\n"
+                "                                    back, so fewer fills more of the loan with resident experts\n"
+                "                                    and costs the first burst of swaps a step. Placement only",
+                &Config::place_turnover_floor, -1, 1 << 20,
+                [](const Config& c) { return c.place_turnover_floor < 0 ? std::string("-1 (32)")
+                                                                          : num_s(c.place_turnover_floor); }),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",

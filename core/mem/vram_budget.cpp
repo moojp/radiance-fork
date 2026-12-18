@@ -360,8 +360,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     auto per_rank_refuses = [&]() {
         const int64_t w_mib = to_mib_up(b.statics + b.experts);
         int64_t room = cfg.host_pool_mib * (int64_t)per_rank.size();
+        /* Each rank's overflow as Engine::plan's overflow_mib counts it: the statics, every expert
+         * and the slab's spare slots (expert_vram_floor with no host room), less the weights pool.
+         * Without the spare (RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING slots a stride), a
+         * four-rank DeepSeek-V4.1-Flash was predicted a ring on every rank; the per-rank path then
+         * had 1,162 MiB of room, funded rank 0's ring and refused ranks 1-3, whose prefill read
+         * every pooled expert over the link in place. */
         for (const VramFacts& f : per_rank)
-            room -= to_mib_up(std::max<int64_t>(f.statics + f.experts - w_mib * kMiB, 0));
+            room -= to_mib_up(
+                std::max<int64_t>(f.statics + f.experts + f.expert_spare - w_mib * kMiB, 0));
         for (const VramFacts& f : per_rank) {
             const RankStage st = vram_budget_rank_stage(w_mib, f.statics, f.experts,
                                                         f.expert_layer_max,

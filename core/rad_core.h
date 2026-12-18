@@ -1180,6 +1180,19 @@ struct Config {
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
 
+    /* The expert slab's standing working reserve, per slab class, trimmed for a rank whose
+     * experts mostly sit in the host pool (every free slot there is a resident expert not held).
+     * Placement only: no kernel, scale or output byte changes. 0 and -1 keep today's counts.
+     *   --place-shadow-slots N: shadow slots a class holds back for in-flight promotions, out of
+     *     the weights budget (planner.h RAD_PLACE_SHADOW_SLOTS, 32; 0 keeps that). The most
+     *     turnover slots a class keeps free scale with it, so the ceiling stays three steps of
+     *     the move budget.
+     *   --place-turnover-floor N: lent slots a class keeps free while the swaps are quiet
+     *     (MoverConfig::turnover_floor, default RAD_PLACE_SHADOW_SLOTS; -1 keeps that). A
+     *     starved promotion still takes the full count back. */
+    int64_t place_shadow_slots = 0;
+    int64_t place_turnover_floor = -1;
+
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their
      * resolved values from Engine::plan before any rank plans (never Auto). The embedding defaults

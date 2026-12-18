@@ -857,13 +857,18 @@ int Planner::assign_expert_tiered(Plan* p) {
          * Bounded by the class's residents so the two-pass fill converges — a later pass
          * with fewer residents reserves fewer — and charged to the weights budget through
          * k.spare like any shadow slot. */
+        /* --place-shadow-slots trims the per-class count; 0 keeps RAD_PLACE_SHADOW_SLOTS. */
+        const int64_t shadow_cap =
+            in_.config && in_.config->place_shadow_slots > 0
+                ? std::min<int64_t>(in_.config->place_shadow_slots, RAD_PLACE_SHADOW_SLOTS)
+                : RAD_PLACE_SHADOW_SLOTS;
         for (size_t c = 0; c < p->classes.size(); ++c) {
             const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
             const int64_t shadow = (p->dynamic && resident[c] > 0)
-                ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
+                ? std::min<int64_t>(shadow_cap, std::max<int64_t>(1, resident[c] / 4))
                 : 0;
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
-                ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, resident[c]) : 0;
+                ? std::min<int64_t>(shadow_cap, resident[c]) : 0;
             p->classes[c].n_shadow = std::max(shadow, hot);
             if (p->classes[c].n_shadow + ring <= 0) continue;
             /* Plus the slab's tail pad: a kernel assembling a packed code window from a wide read

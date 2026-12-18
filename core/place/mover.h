@@ -322,6 +322,13 @@ struct MoverConfig {
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
 
+    /* The shadow count the plan was sized against (Config::place_shadow_slots), 0 for
+     * RAD_PLACE_SHADOW_SLOTS. A class's most turnover slots are its shadow slots in the ratio of
+     * RAD_PLACE_TURNOVER_SLOTS to this, so a trimmed shadow keeps the ceiling of three steps of
+     * the move budget and a class the quarter-of-the-slab cap reduced still gets proportionally
+     * fewer. */
+    int shadow_ref = 0;
+
     /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */

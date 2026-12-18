@@ -656,6 +656,35 @@ TEST(an_uneven_world_at_the_host_pool_floor_keeps_the_common_prefill_ring) {
     CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
 }
 
+/* The per-rank prediction counts the expert slab's spare slots, as Engine::plan's host-pool
+ * overflow does (expert_vram_floor with no host room). Here the pool has room for both ranks'
+ * rings only while the spare is left out (6144 MiB for two 2458 MiB rings); counted, 2048 MiB
+ * remain, the per-rank path would refuse a rank, and the cache pays for the common ring. A
+ * four-rank DeepSeek-V4.1-Flash hit this: rank 0 got its ring and ranks 1-3 none. */
+TEST(the_prefill_ring_prediction_counts_the_expert_slabs_spare_slots) {
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.kv_one = 64LL << 20;
+    f.expert_floor = 16LL << 30;
+    f.expert_layer_max = 2LL << 30;
+    VramFacts g = f;
+    g.arena -= 2LL << 20;
+    Config c = derive_config();
+    c.placement = "expert_tiered";
+    c.host_pool_mib = 27 * 1024;               /* 3 GiB a rank past the overflow, spare left out */
+    VramBudget free_spare = resolve_budget(c, { f, g });
+    CHECK(free_spare.stage_per_rank);
+    f.expert_spare = g.expert_spare = 2LL << 30;
+    Config cs = derive_config();
+    cs.placement = "expert_tiered";
+    cs.host_pool_mib = 27 * 1024;
+    VramBudget spare = resolve_budget(cs, { f, g });
+    CHECK(!spare.stage_per_rank);
+    CHECK(spare.stage > 0);
+    CHECK_EQ(spare.experts, spare.expert_floor);
+    CHECK(spare.report.find("out of the cache") != std::string::npos);
+}
+
 /* The same lending cache beside a rank that holds every expert on the card: that rank has no
  * overflow, so the pool has room for the other ranks' rings and they are sized per rank, out of
  * the experts, with the cache left whole. */

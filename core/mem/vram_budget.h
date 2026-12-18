@@ -75,6 +75,10 @@ struct VramFacts {
     int64_t statics    = 0;   /* non-expert weights -- the floor, not a share of anything */
     int64_t experts    = 0;   /* the expert plane: what trades against the KV cache */
     int64_t expert_layer_max = 0;   /* the most expert bytes one routed layer holds */
+    /* The expert slab's spare slots (WeightFootprint::expert_spare). Engine::plan's per-rank
+     * host-pool overflow counts them (expert_vram_floor with no host room), so the prediction of
+     * its per-rank prefill rings (vram_budget.cpp, per_rank_refuses) counts them too. */
+    int64_t expert_spare = 0;
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;

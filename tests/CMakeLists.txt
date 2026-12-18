@@ -72,6 +72,10 @@ set(RAD_SUITE_GBNF_TESTS
 set(RAD_SUITE_R4D_HOST_TESTS
     relayout_parity_test relayout_iqr_test)
 
+# The expert slab's standing reserve flags (--place-shadow-slots, --place-turnover-floor); its own
+# file so tests/place_test.cpp, which other open branches edit, stays untouched.
+list(APPEND RAD_SUITE_CORE_TESTS place_reserve_test)
+
 set(RAD_GROUPED_TESTS
     ${RAD_SUITE_CORE_TESTS} ${RAD_SUITE_TEXT_TESTS} ${RAD_SUITE_FORMAT_TESTS}
     ${RAD_SUITE_MISC_TESTS} ${RAD_SUITE_SERVER_TESTS} ${RAD_SUITE_SCHED_TESTS}

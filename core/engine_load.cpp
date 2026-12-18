@@ -1745,6 +1745,9 @@ int Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        /* --place-turnover-floor and --place-shadow-slots, when given (0 and -1 keep the defaults). */
+        if (cfg_.place_turnover_floor >= 0) mc.turnover_floor = (int)cfg_.place_turnover_floor;
+        mc.shadow_ref = (int)cfg_.place_shadow_slots;
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
