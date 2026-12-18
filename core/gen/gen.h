@@ -96,6 +96,10 @@ struct Request {
     bool                 inpaint = false;
     Pixels               inp_src;
     std::vector<float>   inp_mask;
+    /* Below 1, the image starts from the repainted picture (inpaint, mask all 1 without one)
+     * noised to the schedule's point at `strength`, as ComfyUI's denoise: `steps` steps over the
+     * end of a schedule of steps / strength; a fixed schedule's last strength part. */
+    double               strength = 1.0;
     /* The runtime LoRA slot every pass of the request runs with (Engine::gen_lora_acquire), -1
      * for none, and the hold that keeps the slot's adapters in it until the request is done. */
     int32_t              lora_slot = -1;

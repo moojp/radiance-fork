@@ -450,6 +450,8 @@ json Server::capabilities() const {
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+    caps["image_edit_strength"] = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                                  (deps_.images->info().cond_opts & RAD_GEN_COND_INIT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
         caps["image_max_batch"] = info.max_lanes;

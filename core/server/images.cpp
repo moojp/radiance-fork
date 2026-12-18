@@ -14,7 +14,8 @@
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
  * `num_inference_steps`, and `width` / `height` instead of `size`. A fixed-schedule (distilled)
  * model accepts only its own step count. A model whose card guides by default does so with its
- * own negative prompt unless the request names one or turns guidance off.
+ * own negative prompt unless the request names one or turns guidance off. `strength` below 1 on
+ * an edit starts the image from the first picture (masked or not), as ComfyUI's denoise.
  *
  * Refused: `response_format: url`, since no image is stored to serve later; only b64_json.
  *
@@ -74,6 +75,7 @@ struct ImgReq {
     std::vector<mm::FrameRGBA> images;
     bool        has_mask = false;
     mm::FrameRGBA mask;
+    double      strength = 1.0;   /* gen::Request::strength */
 };
 
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
@@ -81,7 +83,8 @@ json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
                                   "output_compression", "width", "height", "priority" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
-    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
+    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" ||
+        key == "strength")
         return form_to_double(v);
     if (key == "stream" || key == "rebalance") return form_to_bool(v);
     if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() &&
@@ -289,7 +292,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority" }, ep, &verr))
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority",
+            "strength" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -464,6 +468,19 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                                                "presets; use true"),
                                   req.peer);
     }
+    /* An edit's first picture as the start of the image, noised to `strength` of the way. */
+    if (body.contains("strength") && !body["strength"].is_null()) {
+        const json& st = body["strength"];
+        if (!st.is_number() || !(st.get<double>() > 0.0 && st.get<double>() <= 1.0))
+            return error_response(err_bad("strength", "expected a number in (0, 1]"), req.peer);
+        r.strength = st.get<double>();
+        if (r.strength < 1.0 && !edit)
+            return error_response(err_bad("strength", "a picture to start from goes to "
+                                                      "/v1/images/edits"), req.peer);
+        if (r.strength < 1.0 && !(info.cond_opts & RAD_GEN_COND_INIT))
+            return error_response(err_unsupported("strength", "this model does not start an "
+                                                              "image from a picture"), req.peer);
+    }
     if (str("negative_prompt", &r.negative) < 0)
         return error_response(err_bad("negative_prompt", "expected a string"), req.peer);
     const double cfg_off = info.cfg_off();
@@ -629,7 +646,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->seed = r.seed;
     g->priority = r.priority;
     g->previews = r.previews;
-    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
+    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0) |
+                   (r.strength < 1.0 ? RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT : 0);
+    g->strength = r.strength;
     if (body.contains("ref_boost")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("ref_boost", "this model has no reference boost"),
@@ -651,7 +670,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (body.contains("outfill")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("outfill", "this model has no registered outfill"), req.peer);
-        if (r.images.size() != 1 || r.has_mask || body.contains("ref_boost"))
+        if (r.images.size() != 1 || r.has_mask || r.strength < 1.0 ||
+            body.contains("ref_boost"))
             return error_response(err_bad("outfill", "expected one reference and no mask or ref_boost"),
                                   req.peer);
         if (r.w != 1024 || r.h != 1024 || (size == "auto" && !bw))
@@ -792,6 +812,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             }
         for (float& m : g->inp_mask) m /= (float)(ls * ls);
         src_px = std::move(src.rgba);
+    } else if (r.strength < 1.0) {
+        /* No mask: the whole picture is the start, nothing pasted back. */
+        mm::FrameRGBA src;
+        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
+        g->inpaint = true;
+        g->inp_src = to_pixels(src, pch);
+        g->inp_mask.assign((size_t)(r.w / ls) * (r.h / ls), 1.0f);
     }
 
     auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,

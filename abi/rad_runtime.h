@@ -556,6 +556,10 @@ enum {
                                   * repainted, and DENOISE carries RAD_GEN_F_INPAINT. A plugin
                                   * declares it in RadGeneratorDecl::cond_opts to take masks.
                                   * Additive; RAD_ABI_VERSION does not move. */
+    /* a picture starts the image (the request field `strength`): with RAD_GEN_COND_INPAINT's
+     * picture encoded, the first DENOISE carries RAD_GEN_F_INIT. A plugin declares it in
+     * RadGeneratorDecl::cond_opts when its randn_lanes takes that latent. Additive. */
+    RAD_GEN_COND_INIT = 4,
     /* which of the plugin's rebalance presets, beside RAD_GEN_COND_REBALANCE: 0 its default
      * gains, Krea 2: 1 balanced, 2 detail, 3 subtle (arch/krea2). A plugin declares these bits in
      * RadGeneratorDecl::cond_opts when it has presets. */
@@ -568,7 +572,9 @@ enum {
     RAD_GEN_F_FIRST   = 1,   /* the image's first step: its latent is the noise its seed draws */
     RAD_GEN_F_INPAINT = 2,   /* repaint: after the step, the kept region goes back to the picture,
                               * noised to sigma_next with the image's own noise */
-    RAD_GEN_F_PREVIEW = 4    /* write the step's clean-latent estimate to the lane's preview */
+    RAD_GEN_F_PREVIEW = 4,   /* write the step's clean-latent estimate to the lane's preview */
+    RAD_GEN_F_INIT    = 32   /* with FIRST: the latent is the repainted picture's, noised to
+                              * sigma with the image's own noise, not the noise alone */
 };
 
 /* What an audio generator's pass carries beside the step batch's own fields (rad_builder.h,

@@ -122,7 +122,7 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     kv_     = kv;
     table_  = DiscreteTable{};
     if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_INPAINT |
-                                      RAD_GEN_COND_REBALANCE_PRESET)) {
+                                      RAD_GEN_COND_INIT | RAD_GEN_COND_REBALANCE_PRESET)) {
         RAD_ERR("image generator: '%s' declares conditioning options 0x%x, and this engine knows "
                 "only RAD_GEN_COND_REBALANCE (0x%x), RAD_GEN_COND_INPAINT (0x%x) and the rebalance "
                 "preset (0x%x)",
@@ -303,6 +303,9 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         return no("the sampler or scheduler is not one this model serves");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
         return no("a conditioning option (rebalance or a mask) this model does not serve");
+    if (!(r->strength > 0.0 && r->strength <= 1.0) ||
+        (r->strength < 1.0 && (!r->inpaint || !(r->cond_opts & RAD_GEN_COND_INIT))))
+        return no("strength must be in (0, 1], below 1 with a picture to start from");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
     auto j = std::make_unique<Job>();
     j->n_branch = nb;
@@ -425,8 +428,14 @@ int Driver::admit_locked() {
                                         "that would free it; try a shorter prompt");
             continue;
         }
+        /* With strength below 1, a longer schedule whose end this image runs (gen.h). */
+        const bool fixed = !fixed_.empty() || decl_.n_sigmas > 0;
+        const int32_t steps = r.steps ? r.steps : (int32_t)decl_.default_steps;
+        const int32_t all = r.strength < 1.0 && !fixed && !r.outfill.w
+                                ? std::max(steps, (int32_t)((double)steps / r.strength))
+                                : r.steps;
         if (discrete()) {
-            j.sigmas = schedule_discrete(decl_, table_, r.scheduler, r.steps);
+            j.sigmas = schedule_discrete(decl_, table_, r.scheduler, all);
             j.tsteps.clear();
             for (float sg : j.sigmas) j.tsteps.push_back(sg > 0 ? (float)table_.timestep(sg) : 0.0f);
         } else if (r.outfill.w) {
@@ -442,7 +451,15 @@ int Driver::admit_locked() {
             sampling.shift_terminal = 0;
             j.sigmas = schedule(sampling, {}, r.steps ? r.steps : 8, j.tokens);
         } else {
-            j.sigmas = schedule(decl_, fixed_, r.steps, j.tokens);
+            j.sigmas = schedule(decl_, fixed_, all, j.tokens);
+        }
+        if (r.strength < 1.0) {
+            const size_t n = j.sigmas.size() - 1;
+            const size_t keep = fixed ? std::max<size_t>(1, (size_t)((double)n * r.strength))
+                                      : std::min<size_t>(n, (size_t)steps);
+            j.sigmas.erase(j.sigmas.begin(), j.sigmas.end() - (ptrdiff_t)(keep + 1));
+            if (discrete())
+                j.tsteps.erase(j.tsteps.begin(), j.tsteps.end() - (ptrdiff_t)(keep + 1));
         }
         const int32_t n_steps = (int32_t)j.sigmas.size() - 1;
         for (int b = 0; b < j.n_branch; ++b) {
@@ -958,6 +975,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
         bool mark = false;
         if (!neg) {
             if (ln.step == 0) f |= RAD_GEN_F_FIRST;
+            if (ln.step == 0 && j.req->strength < 1.0) f |= RAD_GEN_F_INIT;
             if (j.req->inpaint) f |= RAD_GEN_F_INPAINT;
             if (ln.previews_done < (int32_t)ln.preview_at.size() &&
                 ln.step + 1 == ln.preview_at[(size_t)ln.previews_done]) {

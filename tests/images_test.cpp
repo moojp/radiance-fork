@@ -463,6 +463,45 @@ TEST(mask_discovery_matches_image_edit_admission) {
     CHECK_EQ(s.post("/v1/images/edits", body).status, 501);
 }
 
+/* `strength` below 1 on an edit starts the image from the first picture: unmasked, its mask is
+ * all 1 and nothing is pasted back; masked, the mask stands. A generation, a model without
+ * RAD_GEN_COND_INIT and a strength outside (0, 1] are refused. */
+TEST(strength_starts_an_edit_from_its_first_picture) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    const json body = { { "prompt", "x" }, { "size", "64x64" }, { "strength", 0.4 },
+                        { "image", data_url(png(64, 64, 255, 255)) } };
+    auto caps = [&] {
+        return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    };
+    CHECK_EQ(caps()["image_edit_strength"], false);
+    auto r = s.post("/v1/images/edits", body);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("strength"));
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    CHECK_EQ(caps()["image_edit_strength"], true);
+    REQUIRE_EQ(s.post("/v1/images/edits", body).status, 200);
+    CHECK(s.last().inpaint);
+    CHECK_EQ(s.last().strength, 0.4);
+    CHECK_EQ(s.last().cond_opts, (int32_t)(RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT));
+    CHECK_EQ(s.last().inp_src.w, 64);
+    REQUIRE_EQ(s.last().inp_mask.size(), (size_t)16);
+    CHECK_EQ(s.last().inp_mask.back(), 1.0f);
+    json masked = body;
+    masked["mask"] = data_url(png(64, 64, 0, 255));
+    REQUIRE_EQ(s.post("/v1/images/edits", masked).status, 200);
+    CHECK_EQ(s.last().inp_mask.back(), 0.0f);
+    json full = body;
+    full["strength"] = 1.0;
+    REQUIRE_EQ(s.post("/v1/images/edits", full).status, 200);
+    CHECK(!s.last().inpaint);
+    json zero = body;
+    zero["strength"] = 0.0;
+    CHECK_EQ(s.post("/v1/images/edits", zero).status, 400);
+    const json g = s.gen({ { "prompt", "x" }, { "strength", 0.5 } }, 400);
+    CHECK_EQ(str_at(g["error"], "param"), std::string("strength"));
+}
+
 /* ================================================================== failures */
 
 /* The generator's refusal at submit is the client's 400 when it says the request can never run
