@@ -573,6 +573,7 @@ int  r4d_rad_ar_oneshot_2rank_wht6 (const RadArgs*, RadStream);
 int  r4d_rad_ar_oneshot_3rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_3rank       (const RadArgs*, RadStream);
 int  r4d_rad_ar_oneshot_4rank_exact(const RadArgs*, RadStream);
+int  r4d_rad_ar_oneshot2_4rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_oneshot_8rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_3rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_4rank_exact(const RadArgs*, RadStream);
@@ -1050,6 +1051,7 @@ int r4d_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, int oper
 int r4d_shape_rope_table        (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_all_reduce2          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);

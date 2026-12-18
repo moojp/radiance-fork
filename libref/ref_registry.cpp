@@ -806,6 +806,8 @@ SIMPLE("ref_rda_v_scale", "rda_v_scale", "rda",
 
 ROW("ref_all_reduce", "all_reduce", "ar", "sum across ranks, f32, ascending rank order", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_reduce, ref_all_reduce_scratch),
+ROW("ref_all_reduce2", "all_reduce2", "ar", "two messages, each summed across ranks as all_reduce sums it", DT_FLOAT,
+    nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_reduce2, ref_all_reduce_scratch),
 ROW("ref_all_gather", "all_gather", "ar", "gather every rank's shard", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_gather, nullptr),
 

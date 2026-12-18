@@ -609,6 +609,8 @@ SIMPLE("avx_rda_v_scale", "rda_v_scale", "rda",
  * world_size <= 1 so world_size > 1 host graphs select libref's cross-rank collectives instead. */
 ROW("avx_all_reduce", "all_reduce", "ar", "sum across ranks; world_size 1 only", DT_FLOAT,
     cWorld1, 1, L(all_reduce)),
+ROW("avx_all_reduce2", "all_reduce2", "ar", "two messages summed across ranks; world_size 1 only",
+    DT_FLOAT, cWorld1, 1, L(all_reduce2)),
 ROW("avx_all_gather", "all_gather", "ar", "gather every rank's shard; world_size 1 only",
     DT_FLOAT, cWorld1, 1, L(all_gather)),
 

@@ -556,6 +556,17 @@ AVX_KERNEL(all_reduce) {
     return RAD_OK;
 }
 
+/* Two messages reduced in place, x [rows, n1] and x2 [rows, n2]: at world 1 both already hold
+ * the sum, so this checks the pair and returns. */
+AVX_KERNEL(all_reduce2) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const int64_t n1 = p_int(a, "n1", 0), n2 = p_int(a, "n2", 0);
+    const int64_t na = numel(&a->t[0]), nb = numel(&a->t[1]);
+    if (n1 <= 0 || n2 <= 0 || na <= 0 || na % n1 || nb != na / n1 * n2) return RAD_E_SHAPE;
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    return world > 1 ? RAD_E_UNSUPPORTED : RAD_OK;
+}
+
 AVX_KERNEL(all_gather) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1];

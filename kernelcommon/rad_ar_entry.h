@@ -1750,6 +1750,47 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
     return RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+/* all_reduce2 (rad_op_schemas.h) at four ranks: x [rows, n1] and x2 [rows, n2], each reduced in
+ * place by one exact one-shot over both (r4d_ar_oneshot2_4rank_exact): one launch and one
+ * handshake where two all_reduce launches would take two. Every word is summed as the plain
+ * one-shot sums it, so the stored bits are all_reduce's on each message. The row is declared at
+ * decode and verify heights; a message past the instance's window is refused, not split. */
+extern "C" int RAD_AR_FN(rad_ar_oneshot2_4rank_exact)(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    const RadTensor* x  = RAD_AR_FN(opt)(a, 0);
+    const RadTensor* x2 = RAD_AR_FN(opt)(a, 1);
+    if (!x || !x2) return RAD_E_INVAL;
+    if (!RAD_AR_FN(contig)(x) || !RAD_AR_FN(contig)(x2)) return RAD_E_STRIDE;
+    const long n1 = (long)RAD_AR_FN(geti_or)(a, "n1", 0), n2 = (long)RAD_AR_FN(geti_or)(a, "n2", 0);
+    const long na = (long)RAD_AR_FN(numel)(x), nb2 = (long)RAD_AR_FN(numel)(x2), n = na + nb2;
+    if (n1 <= 0 || n2 <= 0 || na <= 0 || na % n1 || nb2 != na / n1 * n2) return RAD_E_SHAPE;
+    if (n > in->max_numel || n > ar_window_elems(in)) return RAD_E_SHAPE;
+    if ((na * in->esize) % 16 || (nb2 * in->esize) % 16) return RAD_E_ALIGN;
+    if (!RAD_AR_FN(aligned)(x->data, 16) || !RAD_AR_FN(aligned)(x2->data, 16)) return RAD_E_ALIGN;
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(n * in->esize / 16, in->nb_cap);
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_all(in, n, kTrOneShot);
+    const long xa = RAD_AR_FN(addr)(x), xb = RAD_AR_FN(addr)(x2);
+    RAD_AR_TRY_BEGIN
+        RAD_AR_FN(ar_oneshot2_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                           in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                           in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                           xa, xa, xb, xb, na, n, in->dtype, in->rank,
+                                           (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain,
+                                           cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L,
+                                           ar_chain(a, n));
+    RAD_AR_TRY_END("ar_oneshot2_4rank_exact")
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_oneshot_8rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 0);

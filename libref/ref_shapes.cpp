@@ -2840,6 +2840,16 @@ SHAPE_FN(all_reduce) {
     return o.t(D, { numel }).finish("all_reduce", operand, out);
 }
 
+SHAPE_FN(all_reduce2) {
+    const int64_t numel = G("numel"), n1 = G("n1"), n2 = G("n2");
+    if (numel <= 0 || n1 <= 0 || n2 <= 0 || numel % (n1 + n2)) return RAD_E_UNSUPPORTED;
+    const int64_t rows = numel / (n1 + n2);
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { rows, n1 });                            /* x, INOUT */
+    return o.t(D, { rows, n2 }).finish("all_reduce2", operand, out);
+}
+
 SHAPE_FN(all_gather) {
     const int64_t numel = G("numel"), W = GD("world_size", 1);
     if (numel <= 0 || W <= 0) return RAD_E_UNSUPPORTED;

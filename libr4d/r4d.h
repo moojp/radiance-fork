@@ -372,6 +372,15 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
                                 long pub, long gate, long gate_ctr, long chain = 0);
+// all_reduce2 at four ranks: one one-shot over two messages, n_elem_a elements at inp/out and
+// n_elem - n_elem_a at inp_b/out_b; the same slots, flags and sums as the one above.
+void r4d_ar_oneshot2_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                 long peer_flags0, long peer_flags1, long peer_flags2,
+                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                 long inp, long out, long inp_b, long out_b, long n_elem_a,
+                                 long n_elem, long dtype, long rank, long stream, long nblocks,
+                                 long nthreads, long drain, long acq, long pub, long gate,
+                                 long gate_ctr, long chain);
 // The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
 // launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
 // `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank

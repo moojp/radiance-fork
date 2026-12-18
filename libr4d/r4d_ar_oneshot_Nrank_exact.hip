@@ -43,13 +43,40 @@ __device__ __forceinline__ int4 ar_vsum(const int4* const* __restrict__ src, int
   return o;
 }
 
-template <typename T, int LANES, int WS, class CH = R4dUnchained>
+// ar_vsum with this rank's word passed in: the same sum in the same order, for a message whose
+// own words are not one array (the split form below).
+template <typename T, int LANES, int WS>
+__device__ __forceinline__ int4 ar_vsum_own(const int4* const* __restrict__ src, int k, int rank,
+                                            const int4 own) {
+  float acc[LANES];
+#pragma unroll
+  for (int j = 0; j < LANES; ++j) acc[j] = 0.0f;
+#pragma unroll
+  for (int r = 0; r < WS; ++r) {
+    const int4 v = r == rank ? own : src[r][k];
+    const T* pv = reinterpret_cast<const T*>(&v);
+#pragma unroll
+    for (int j = 0; j < LANES; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+  }
+  int4 o;
+  T* po = reinterpret_cast<T*>(&o);
+#pragma unroll
+  for (int j = 0; j < LANES; ++j) r4d_ar_from_f(acc[j], po[j]);
+  return o;
+}
+
+// SPLIT: the message is two arrays (all_reduce2): words [0, n16a) are in4/out4's and the rest
+// in4b/out4b's, from their word 0. The scratch slots, handshake and block partition take the
+// joined index, so the launch is the plain one-shot's step for step and each stored word is the
+// one all_reduce stores for that array.
+template <typename T, int LANES, int WS, class CH = R4dUnchained, bool SPLIT = false>
 __global__ void r4d_ar_oneshot_wide_exact_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16, int rank,
-    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr,
+    const int4* __restrict__ in4b = nullptr, int4* __restrict__ out4b = nullptr, int n16a = 0) {
   if (CH::on) r4d_chain_wait();
   constexpr int NPEERS = WS - 1;
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
@@ -72,18 +99,19 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   for (int p = 0; p < NPEERS; ++p)
     ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
 
+  const auto ld = [&](int k) { return SPLIT && k >= n16a ? in4b[k - n16a] : in4[k]; };
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once.
   {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
-      const int4 v0 = in4[k], v1 = in4[k + nt], v2 = in4[k + 2 * nt], v3 = in4[k + 3 * nt];
+      const int4 v0 = ld(k), v1 = ld(k + nt), v2 = ld(k + 2 * nt), v3 = ld(k + 3 * nt);
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) {
         ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
       }
     }
     for (; k < end; k += nt) {
-      const int4 v = in4[k];
+      const int4 v = ld(k);
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
@@ -104,7 +132,15 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   for (int r = 0; r < WS; ++r)
     src[r] = (r == rank) ? in4
                          : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
-  {
+  if (SPLIT) {
+    // A thread reads every source of word k before it stores it, as below, so in place holds.
+    for (int k = start + tid; k < end; k += nt) {
+      const bool hi = k >= n16a;
+      const int4 v = ar_vsum_own<T, LANES, WS>(src, k, rank, hi ? in4b[k - n16a] : in4[k]);
+      if (hi) out4b[k - n16a] = v;
+      else    out4[k] = v;
+    }
+  } else {
     int k = start + tid;
     if (RU == 2) {
       for (; k + nt < end; k += 2 * nt) {
@@ -531,7 +567,8 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
                            long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                            long n_elem, long dtype, long rank, long stream_i, long nblocks,
                            long nthreads, long drain, long acq, long pub, long gate,
-                           long gate_ctr, long chain = 0) {
+                           long gate_ctr, long chain = 0, long inp_b = 0, long out_b = 0,
+                           long n_elem_a = 0) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -549,6 +586,11 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
                              " 16B words) exceeds the per-source slot stride (" +
                              std::to_string(slot_stride16) + ")");
   const int n16 = (int)n16l;
+  // The split form (all_reduce2): the first n_elem_a elements at inp/out, the rest at inp_b/out_b.
+  const bool split = inp_b != 0;
+  if (split && (!out_b || n_elem_a <= 0 || n_elem_a >= n_elem || (n_elem_a * esize) % 16))
+    throw std::runtime_error("all_reduce2: the first message must be whole 16B words, inside n_elem");
+  const int n16a = split ? (int)(n_elem_a * esize / 16) : 0;
 
   int nb = (int)nblocks;
   if (nb < 1) nb = R4D_AR_NB_DESIGN;
@@ -584,7 +626,19 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   hipStream_t st = (hipStream_t)stream_i;
 #define R4D_AR_WIDE_LAUNCH(T, LN)                                                     \
   do {                                                                                 \
-    if (chain)                                                                         \
+    if (split && chain)                                                                \
+      r4d_ar_oneshot_wide_exact_kernel<T, LN, WS, r4dchain, true><<<nb, nt, 0, st>>>(  \
+          (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
+          (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
+          (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr,   \
+          (const int4*)inp_b, (int4*)out_b, n16a);                                     \
+    else if (split)                                                                    \
+      r4d_ar_oneshot_wide_exact_kernel<T, LN, WS, R4dUnchained, true><<<nb, nt, 0, st>>>( \
+          (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
+          (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
+          (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr,   \
+          (const int4*)inp_b, (int4*)out_b, n16a);                                     \
+    else if (chain)                                                                    \
       r4d_ar_oneshot_wide_exact_kernel<T, LN, WS, r4dchain><<<nb, nt, 0, st>>>(        \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
@@ -627,6 +681,22 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                     dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr, chain);
+}
+
+// all_reduce2 at four ranks: two messages, `n_elem_a` elements at inp/out and the rest of
+// n_elem at inp_b/out_b, through one one-shot (one handshake, one launch).
+void r4d_ar_oneshot2_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                 long peer_flags0, long peer_flags1, long peer_flags2,
+                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                 long inp, long out, long inp_b, long out_b, long n_elem_a,
+                                 long n_elem, long dtype, long rank, long stream, long nblocks,
+                                 long nthreads, long drain, long acq, long pub, long gate,
+                                 long gate_ctr, long chain) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  ar_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
+                    chain, inp_b, out_b, n_elem_a);
 }
 
 void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

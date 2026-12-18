@@ -151,21 +151,10 @@ int64_t ref_all_reduce_scratch(const RadArgs* a) {
     return nel * (int64_t)sizeof(float);
 }
 
-/* ------------------------------------------------------------------ all_reduce */
-/* `y` is optional; absent means in place (docs/OPS.md's form, all the one-shot kernels need).
- * libr4d's two-shot rows are not safe in place, since a rank gathers into the output while its
- * input is still read for the scatter, so a separate destination must be expressible. */
-int ref_all_reduce(const RadArgs* a, RadStream) {
-    if (!have(a, 1)) return RAD_E_INVAL;
-    const RadTensor* x = &a->t[0];
-    const RadTensor* y = t_in(a, 1);
-    /* The message is the operand; `numel` is the band. See band_rows in ref_common.h. */
-    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
-    if (nel <= 0) return RAD_E_SHAPE;
-    if (y && numel(y) < nel) return RAD_E_SHAPE;
-    const RadTensor* dst = y ? y : x;
-
+/* The first `nel` elements of x, summed over the ranks into dst (x itself, or a destination). */
+static int reduce_into(const RadArgs* a, const RadTensor* x, const RadTensor* dst, int64_t nel) {
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    const RadTensor* y = dst != x ? dst : nullptr;
     if (world <= 1) {
         /* x already holds the answer; copy it to a separate destination if one was given. */
         if (y) for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
@@ -185,6 +174,35 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
     if (!barrier(g)) return RAD_E_DEVICE;
     for (int64_t i = 0; i < nel; ++i) stt(dst, offlin(dst, i), acc[i]);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ all_reduce */
+/* `y` is optional; absent means in place (docs/OPS.md's form, all the one-shot kernels need).
+ * libr4d's two-shot rows are not safe in place, since a rank gathers into the output while its
+ * input is still read for the scatter, so a separate destination must be expressible. */
+int ref_all_reduce(const RadArgs* a, RadStream) {
+    if (!have(a, 1)) return RAD_E_INVAL;
+    const RadTensor* x = &a->t[0];
+    const RadTensor* y = t_in(a, 1);
+    /* The message is the operand; `numel` is the band. See band_rows in ref_common.h. */
+    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    if (nel <= 0) return RAD_E_SHAPE;
+    if (y && numel(y) < nel) return RAD_E_SHAPE;
+    return reduce_into(a, x, y ? y : x, nel);
+}
+
+/* ------------------------------------------------------------------ all_reduce2 */
+/* Two messages, each reduced in place as all_reduce reduces it: x [rows, n1], then x2 [rows, n2]. */
+int ref_all_reduce2(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor* x = &a->t[0];
+    const RadTensor* x2 = &a->t[1];
+    const int64_t n1 = p_int(a, "n1", 0), n2 = p_int(a, "n2", 0);
+    if (n1 <= 0 || n2 <= 0 || numel(x) % n1) return RAD_E_SHAPE;
+    const int64_t rows = numel(x) / n1;
+    if (rows <= 0 || numel(x2) != rows * n2) return RAD_E_SHAPE;
+    RAD_REF_TRY(reduce_into(a, x, x, rows * n1));
+    return reduce_into(a, x2, x2, rows * n2);
 }
 
 /* ------------------------------------------------------------------ all_gather */

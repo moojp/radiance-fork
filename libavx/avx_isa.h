@@ -160,7 +160,7 @@ int         avx_par_force(int threads);
     /* ---- gated DeltaProduct (NemoChonk's linear attention) */                                 \
     X(gdp_update)           X(gdp_chunk)                                                          \
     /* ---- collectives */                                                                        \
-    X(all_reduce)           X(all_gather)                                                         \
+    X(all_reduce)           X(all_reduce2)          X(all_gather)                                \
     /* ---- image generation */                                                                   \
     X(ln_mod)               X(gate_add)             X(timestep_embed)     \
     X(gather_rows2)         X(lane_gather)          X(lane_store)           X(randn_lanes)        \

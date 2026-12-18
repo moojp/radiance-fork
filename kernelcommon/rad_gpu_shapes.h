@@ -1597,6 +1597,18 @@ extern "C" int RAD_SHAPES_FN(shape_all_reduce)(const RadParam* p, int n_p, int o
     RAD_SHAPE_PICK(l);
 }
 
+/* all_reduce2: `numel` is the largest pair, rows * (n1 + n2); x is [rows, n1] and x2 [rows, n2]. */
+extern "C" int RAD_SHAPES_FN(shape_all_reduce2)(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+
+    const int64_t numel = pi(p, n_p, "numel"), n1 = pi(p, n_p, "n1"), n2 = pi(p, n_p, "n2");
+    if (n1 <= 0 || n2 <= 0 || numel % (n1 + n2)) return RAD_E_SHAPE;
+    const int64_t rows = numel / (n1 + n2);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, rows, n1), opd(D, rows, n2) };
+    RAD_SHAPE_PICK(l);
+}
+
 extern "C" int RAD_SHAPES_FN(shape_all_gather)(const RadParam* p, int n_p, int operand,
                                     RadOpdDesc* out) {
 

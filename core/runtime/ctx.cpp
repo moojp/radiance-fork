@@ -378,7 +378,7 @@ int Ctx::bind_ops() {
             if (p.n_opd_required < 0) p.n_opd_required = 0;
         }
         /* Matched by name once here, not on the issue path; see OpPlan::billed. */
-        p.billed     = (oi.op == "all_reduce");
+        p.billed     = (oi.op == "all_reduce" || oi.op == "all_reduce2");
         p.row_gather = row_gather_op(oi.op);
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
