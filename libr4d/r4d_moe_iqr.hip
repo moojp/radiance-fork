@@ -840,9 +840,10 @@ constexpr uint32_t kTwoTileMinRows = 24, kTwoTileMaxRows = 256;
  * 640 rows 642 -> 522. */
 constexpr uint32_t kOneWaveMinRows = 20;
 
-/* The forms built: the computed trellis under one f32 scale a row at two to six bits. */
+/* The forms built: the computed trellis under one f32 scale a row at one to six bits; the 1-bit
+ * form is last so every existing form keeps its word index. */
 #define R4D_MOEIQR_FORMS(X)                                                                       \
-    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
+    X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16) X(1, 15)
 
 /* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
  * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */
@@ -1023,9 +1024,11 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             Wsc[q]->stride[0] != 0 || Wc[q]->shape[0] < cnt || Wsc[q]->shape[0] < cnt ||
             (cnt > 0 && (!Wc[q]->data || !Wsc[q]->data)))
             return R4D_NO(RAD_E_SHAPE);
-        /* A part of a class is whole 16-row tiles and whole trellis runs; K whole 128s and whole
-         * activation scale groups. */
-        if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
+        /* A part of a class is whole 16-row tiles; K whole 128s and whole activation scale groups.
+         * The stored tiles stay in row order across parts, so a trellis run may cross a part
+         * boundary as long as the full class is whole runs (a gate_up with tcq_rows 512 on 4608
+         * rows at parts 2 has its fourth run over the gate/up seam). */
+        if (Kc[q] % a_group || Nc[q] % (16 * parts) || Nc[q] % run)
             return R4D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;

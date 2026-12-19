@@ -178,6 +178,16 @@ RAD_GPU_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) 
     X(kTrellisMad, 4, 0, 16, 0, kBf16) X(kTrellisMad, 5, 0, 16, 0, kBf16)                         \
     X(kTrellisMad, 6, 0, 16, 0, kBf16) X(kTrellisMad, 7, 0, 16, 0, kBf16)
 
+/* The 1-bit computed trellis under one f32 scale a row (DS41's 1-bit routed experts), built by
+ * libr4d's grouped MoE row alone (r4d_moe_iqr.hip's R4D_MOEIQR_FORMS). It is in no list the dense
+ * GEMM / GEMV rows or libhalo / libr3d / libgeneric instantiate, so every kernel they build is the
+ * one they built before (in iqr_m64_kernel the form's sixteen extra radisa rows had four that
+ * spilled, 108 to 180 B), and no dense weight in a DS41 file is 1-bit. The layout hooks accept it
+ * for the MoE row's tables only (rad_iqr_layout.h's RAD_IQR_MOE_BUILT); a dense weight of this
+ * form is refused at load with RAD_E_DTYPE, as before. */
+#define RAD_GPU_IQR_MOE_ONLY_FORMS(X)                                                             \
+    X(kTrellisMad, 1, 0, 15, 0, kRowF32)
+
 /* All IQR forms built by libr4d's kernels, as (kind, B, log2 V, L, log2 rb, scale). */
 #define RAD_GPU_IQR_ALL_FORMS(X)                                                                  \
     /* IQR-V1: scalar tables, vector grids, 6-bit codes under a zero */                           \
@@ -212,6 +222,12 @@ RAD_GPU_IQR_HD constexpr bool built_all(uint32_t w) {
 #define RAD_GPU_IQR_IS(k, b, lv, l, lrb, sc) \
     kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0 }) ||
     return RAD_GPU_IQR_ALL_FORMS(RAD_GPU_IQR_IS) false;
+#undef RAD_GPU_IQR_IS
+}
+RAD_GPU_IQR_HD constexpr bool built_moe_only(uint32_t w) {
+#define RAD_GPU_IQR_IS(k, b, lv, l, lrb, sc) \
+    kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0 }) ||
+    return RAD_GPU_IQR_MOE_ONLY_FORMS(RAD_GPU_IQR_IS) false;
 #undef RAD_GPU_IQR_IS
 }
 RAD_GPU_IQR_HD constexpr bool built_v4(uint32_t w) {

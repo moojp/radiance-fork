@@ -459,6 +459,9 @@ inline const std::vector<MoeIqrShape>& st_moe_iqr_base_shapes() {
         { "decode gate/up", 6, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
         { "prefill down", 6, 16, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
         { "prefill down", 2, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
+        /* the DS41 1-bit computed trellis at the file's expert shapes and run lengths */
+        { "u1 gate/up", 1, 15, 512, 4, 4, 2, 4608, 4608, 5120, 5120, 2, false, 0 },
+        { "u1 down", 1, 15, 1024, 4, 4, 2, 5120, 5120, 2304, 2304, 1, true, 0 },
     };
     return kBase;
 }
@@ -676,6 +679,265 @@ inline void st_moe_iqr_case(const MoeIqrShape& sh, const char* dense_row,
                                       " vs " + std::to_string(want[(size_t)first]) + ", rms " +
                                       std::to_string(rms)
                                 : "the dense row's to a rounding, rel_l2 " + std::to_string(rel));
+}
+
+/* The 1-bit computed trellis (u1, L=15, trellis.mad, f32 row and 128-column scales) decoded by
+ * the grouped MoE row and a scalar reference written out here from the raw codes. The form is
+ * built for that row alone (kernelcommon/rad_gpu_iqr.h's RAD_GPU_IQR_MOE_ONLY_FORMS), so the dense
+ * rows must refuse it at load: that refusal is checked here too. The activation is an identity
+ * probe so every output is one decoded weight value times scales that are powers of two, which
+ * bf16 holds exactly; the output must match the scalar reference bit-exactly at every probed row
+ * and column.
+ *
+ * Why the probe's activation scales are zero off the probed block. The tile path folds a 128-K
+ * block as fma(bias + sum, block factor x activation scale, acc), the bias 0x4B400000 (12582912.0f)
+ * in the int32 accumulator, and takes 12582912 x the factors back off every kRbFlush = 8 blocks
+ * and at the store (r4d_gemm_8a8_prefill.h). That is within f32 rounding of the product, not equal
+ * to it: with the other blocks' activation scales at 1 the partial sum grows to 8 x 12582912 x 2,
+ * where an f32 step is 16, and a probed value of a few units rounds. (The first run of this test
+ * did that and reported 85 % of the outputs as wrong with the decode right: a host model of the
+ * fold over a perfect decode gives 85.5 to 85.9 % at both shapes; the same model with the scales
+ * zeroed off the probed block gives none.) With them zero the other blocks add exactly nothing,
+ * the probed block adds (bias + s) x f and the flush takes bias x f back, all exact for a power of
+ * two f, so a correct decode gives bit-equal output and any difference is the decode, the layout
+ * or the scales.
+ *
+ * `bits` 1 is the u1 form under test; 2 is its CONTROL: the same harness, shapes, run and part
+ * layout through the existing 2-bit L=15 form (R4D_MOEIQR_FORMS X(2, 15)), which must pass. A
+ * control that passes and a u1 that fails put the fault in the u1 decode; both failing put it in
+ * this harness. */
+struct U1ExactShape {
+    const char* what;
+    int64_t N, K, run, parts;
+    bool sorted;
+    int bits = 1;
+};
+
+inline int64_t st_u1_pick_k(int64_t i, int64_t m, int64_t K) {
+    if (m <= 1) return (K / 128) > 1 ? 141 : 13;
+    const int64_t base = ((i * (K - 128)) / (m - 1)) & ~7LL;
+    return base + (i & 7);
+}
+
+template <class FindFn, class ReportFn>
+inline void st_u1_trellis_exact_case(const U1ExactShape& sp, const char* dense_row,
+                                     FindFn&& find_row, ReportFn&& report_ok) {
+    char nm[240];
+    const int B = sp.bits;
+    const bool u1 = B == 1;
+    static const uint32_t kUb[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
+    if (B < 1 || B > 7) { report_ok("u1_trellis_exact bad bits", false, "bits out of 1..7"); return; }
+    std::snprintf(nm, sizeof nm, "%s %s N=%lld K=%lld run=%lld parts=%lld %s",
+                  u1 ? "u1_trellis_exact" : "u1_trellis_control B=2", sp.what,
+                  (long long)sp.N, (long long)sp.K, (long long)sp.run, (long long)sp.parts,
+                  sp.sorted ? "sorted" : "token");
+    const RadKernelInfo* rm = find_row("moe_gemm_iqr");
+    const RadKernelInfo* rd = find_row(dense_row);
+    if (!rm || !rd || !rm->layout || !rm->relayout || !rd->layout) {
+        report_ok(nm, false, "rows or hooks absent");
+        return;
+    }
+    const int64_t N = sp.N, K = sp.K, run = sp.run, parts = sp.parts, nkb = K / 128;
+    const int64_t E = 2, top_k = 1, Mtok = 256, Tr = Mtok;
+    StSplitMix64 rnd(0x9E3779B97F4A7C15ull * (uint64_t)(N * 7 + K * 13 + run + parts));
+    Planes p[2];
+    std::vector<uint8_t> wq[2], wsc[2];
+    RadLayout lw[2], ls[2];
+    std::vector<float> rowv[2], colv[2];
+    const std::vector<RadParam> lp = { st_pi("N", N), st_pi("K", K), st_pi("N_odd", N),
+        st_pi("K_odd", K), st_pi("group", 128), st_ps("dtype", "i8a8h"),
+        st_pi("parts", parts) };
+    StDevScope dv;
+    void* d_w[2] = { nullptr, nullptr };
+    void* d_s[2] = { nullptr, nullptr };
+    for (int e = 0; e < 2; ++e) {
+        rad_enc_clear(&p[e].enc);
+        rad_enc_copy_str(p[e].enc.scheme, "trellis");
+        rad_enc_add_plane(&p[e].enc, "codes", kUb[B], 1, 1);
+        rad_enc_add_plane(&p[e].enc, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&p[e].enc, "trellis", RAD_I8, 32768, 1);
+        p[e].enc.plane[t].block[0] = run;
+        p[e].enc.plane[t].block[1] = u1 ? 1 : 0;
+        rad_enc_add_table(&p[e].enc, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&p[e].enc, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(p[e].enc.transform, "fwht128");
+        p[e].size(N, K);
+        const int ic = p[e].find("codes"), ia = p[e].find("trellis");
+        for (auto& b : p[e].data[(size_t)ic]) b = (uint8_t)rnd();
+        const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+        uint32_t* ab = (uint32_t*)p[e].data[(size_t)p[e].find("trellis.mad")].data();
+        ab[0] = A;
+        ab[1] = Bc;
+        for (uint32_t st = 0; st < 32768u; ++st) {
+            const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+            p[e].data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
+                                                                 ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+        }
+        rowv[e].resize((size_t)N);
+        colv[e].resize((size_t)nkb);
+        for (int64_t n = 0; n < N; ++n) rowv[e][(size_t)n] = std::ldexp(1.0f, (int)(n % 3) - 1);
+        for (int64_t g = 0; g < nkb; ++g) colv[e][(size_t)g] = std::ldexp(1.0f, (int)(g % 3) - 1);
+        for (int64_t n = 0; n < N; ++n)
+            ((float*)p[e].data[(size_t)p[e].find("scale")].data())[n] = rowv[e][(size_t)n];
+        float* cfp = (float*)p[e].data[(size_t)p[e].find("scale.col")].data();
+        for (int64_t g = 0; g < nkb; ++g) cfp[g] = colv[e][(size_t)g];
+        const int rw = stored(rm, lp, e ? 6 : 2, p[e], { "codes", "trellis", "trellis.mad" }, &wq[e], &lw[e]);
+        const int rs = stored(rm, lp, e ? 7 : 3, p[e], { "scale", "scale.col" }, &wsc[e], &ls[e]);
+        if (rw != RAD_OK || rs != RAD_OK) {
+            report_ok(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+            return;
+        }
+        std::string why;
+        const bool back = restores(rm, lp, e ? 6 : 2, p[e], { "codes", "trellis", "trellis.mad" }, wq[e], &why) &&
+                          restores(rm, lp, e ? 7 : 3, p[e], { "scale", "scale.col" }, wsc[e], &why);
+        report_ok((std::string(nm) + ": class " + std::to_string(e) + "'s stored planes invert").c_str(),
+                  back, why);
+        d_w[e] = dv.put_vec(wq[e]);
+        d_s[e] = dv.put_vec(wsc[e]);
+        if (!d_w[e] || !d_s[e]) { report_ok(nm, false, "hipMalloc failed"); return; }
+    }
+    /* The dense rows' hooks refuse the form, the weight and the scale alike (the control's 2-bit
+     * form is built for them: no refusal to check). */
+    if (u1) {
+        std::vector<uint8_t> unused;
+        const int dw = stored(rd, lp, 2, p[0], { "codes", "trellis", "trellis.mad" }, &unused);
+        const int ds = stored(rd, lp, 3, p[0], { "scale", "scale.col" }, &unused);
+        report_ok((std::string(nm) + ": " + dense_row + " refuses the weight and scale at load").c_str(),
+                  dw == RAD_E_DTYPE && ds == RAD_E_DTYPE,
+                  "layout rc " + std::to_string(dw) + "/" + std::to_string(ds) + ", want " +
+                      std::to_string(RAD_E_DTYPE));
+    }
+    auto state = [&](int e, int64_t n, int64_t k) -> uint32_t {
+        const Planes& pe = p[e];
+        const int ic = pe.find("codes");
+        const int64_t rb = pe.row_bytes(ic);
+        const uint8_t* base = pe.data[(size_t)ic].data();
+        const int64_t start = n / run * run;
+        const int64_t len = std::min(N - start, run);
+        /* L = 15 bits: row n's code lowest, then row n - 1's, ... (the run is tail-biting) */
+        uint32_t s = 0;
+        for (int j = 0; j * B < 15; ++j) {
+            int64_t rr = n - j;
+            if (rr < start) rr += len;
+            s |= (uint32_t)rad_load_bits(base + rr * rb, B, k) << (B * j);
+        }
+        return s & 0x7FFFu;
+    };
+    auto expect = [&](int e, int64_t n, int64_t k) -> uint16_t {
+        const int8_t v = (int8_t)p[e].data[(size_t)p[e].find("trellis")][state(e, n, k)];
+        const float f = (float)v * rowv[e][(size_t)n] * colv[e][(size_t)(k / 128)];
+        return rad_f32_to_bf16(f);
+    };
+
+    /* The grouped MoE row: tokens 0..127 go to expert 0, 128..255 to expert 1, top_k 1. */
+    {
+        std::vector<int32_t> sorted((size_t)Tr), off = { 0, 128, 256 };
+        for (int64_t i = 0; i < Tr; ++i) sorted[(size_t)i] = (int32_t)i;
+        std::vector<int8_t> ha((size_t)(Tr * K), 0);
+        std::vector<float> has((size_t)(Tr * nkb), 0.0f);   /* zero off the probed block, see above */
+        std::vector<int64_t> ktok((size_t)Tr);
+        for (int64_t i = 0; i < Tr; ++i) {
+            ktok[(size_t)i] = st_u1_pick_k(i, Tr, K);
+            ha[(size_t)(i * K + ktok[(size_t)i])] = 1;
+            has[(size_t)(i * nkb + ktok[(size_t)i] / 128)] = 1.0f;
+        }
+        void* wt[2];
+        void* stb[2];
+        for (int q = 0; q < 2; ++q) {
+            wt[q] = dv.put_vec(std::vector<const void*>{ d_w[q] });
+            stb[q] = dv.put_vec(std::vector<const void*>{ d_s[q] });
+            if (!wt[q] || !stb[q]) { report_ok(nm, false, "pointer table allocation failed"); return; }
+        }
+        std::vector<uint16_t> poison((size_t)(Tr * N), rad_f32_to_bf16(123.0f));
+        void* d_a = dv.put_vec(ha);
+        void* d_as = dv.put_vec(has);
+        void* d_so = dv.put_vec(sorted);
+        void* d_of = dv.put_vec(off);
+        void* d_y = dv.put_vec(poison);
+        if (!d_a || !d_as || !d_so || !d_of || !d_y) { report_ok(nm, false, "hipMalloc failed"); return; }
+        std::vector<RadTensor> ts = {
+            st_tensor(d_a, RAD_I8, { Tr, K }), st_tensor(d_as, RAD_F32, { Tr, nkb }),
+            st_tensor(wt[0], lw[0].dtype, { 1, N, K }),
+            st_tensor(stb[0], ls[0].dtype, { 1, N, nkb }),
+            st_tensor(d_so, RAD_I32, { Tr }), st_tensor(d_of, RAD_I32, { E + 1 }),
+            st_tensor(wt[1], lw[1].dtype, { 1, N, K }),
+            st_tensor(stb[1], ls[1].dtype, { 1, N, nkb }),
+            st_tensor(d_y, RAD_BF16, { Tr, N }) };
+        for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+        std::vector<RadParam> ps = { st_pi("M", Mtok), st_pi("N", N), st_pi("K", K),
+            st_pi("n_expert", E), st_pi("top_k", top_k), st_pi("group", 128),
+            st_ps("a_order", sp.sorted ? "sorted" : "token"), st_ps("dtype", "i8a8h"),
+            st_pi("N_odd", N), st_pi("K_odd", K), st_pi("parts", parts),
+            st_pi("a_group", 128) };
+        const int rq = st_launch(rm, ts, ps, &dv);
+        if (rq != RAD_OK) { report_ok(nm, false, "moe rc " + std::to_string(rq)); return; }
+        std::vector<uint16_t> y = StDevScope::get_vec<uint16_t>(d_y, (size_t)(Tr * N));
+        /* Where the outputs differ, for a failure to say what kind it is: the first eight (token,
+         * expert, row, column, kernel value, scalar value and each over the row and block scale,
+         * the integer the decode gave), the count by the row's place in its 16-row tile (the
+         * stream position: a continuation fault spoils the rows that read past the unit), by the
+         * column's place in its lane (k % 4) and lane (k % 128 / 4), by the block's place in the
+         * flush group, and how many outputs stayed at the poison or came back as zero. */
+        int64_t bad = 0;
+        int64_t by_row[16] = {}, by_e[4] = {}, by_lane[32] = {}, by_kb8[8] = {}, left_poison = 0, got_zero = 0;
+        std::vector<int32_t> row_bad((size_t)N * 2, 0);   /* per (expert, row): tokens that differ */
+        std::string firsts;
+        int nfirst = 0, fe = 0, frow = 0;
+        const uint16_t poison_bits = rad_f32_to_bf16(123.0f);
+        for (int64_t i = 0; i < Tr; ++i) {
+            const int e = (int)(i / 128);
+            const int64_t k = ktok[(size_t)i];
+            for (int64_t n = 0; n < N; ++n) {
+                const uint16_t want = expect(e, n, k);
+                const uint16_t got = y[(size_t)(i * N + n)];
+                if (got == want) continue;
+                if (nfirst == 0) { fe = e; frow = (int)n; }
+                ++bad;
+                ++row_bad[(size_t)(e * N + n)];
+                ++by_row[n % 16];
+                ++by_e[k % 4];
+                ++by_lane[(k % 128) / 4];
+                ++by_kb8[(k / 128) % 8];
+                left_poison += got == poison_bits;
+                got_zero += (got & 0x7FFFu) == 0;
+                if (nfirst < 8) {
+                    const float sc = rowv[e][(size_t)n] * colv[e][(size_t)(k / 128)];
+                    char b[220];
+                    std::snprintf(b, sizeof b, "%s[tok %lld e%d row %lld k %lld: kernel %g scalar %g, over the scales %g vs %g]",
+                                  nfirst ? " " : "", (long long)i, e, (long long)n, (long long)k,
+                                  (double)rad_bf16_to_f32(got), (double)rad_bf16_to_f32(want),
+                                  (double)(rad_bf16_to_f32(got) / sc), (double)(rad_bf16_to_f32(want) / sc));
+                    firsts += b;
+                    ++nfirst;
+                }
+            }
+        }
+        std::string why;
+        if (bad) {
+            auto hist = [](const int64_t* h, int n) {
+                std::string o;
+                for (int i = 0; i < n; ++i) o += (i ? "," : "") + std::to_string((long long)h[i]);
+                return o;
+            };
+            int64_t rows_any = 0, rmin = INT64_MAX, rmax = 0;
+            for (int64_t r = 0; r < 2 * N; ++r) {
+                rows_any += row_bad[(size_t)r] != 0;
+                rmin = std::min<int64_t>(rmin, row_bad[(size_t)r]);
+                rmax = std::max<int64_t>(rmax, row_bad[(size_t)r]);
+            }
+            why = std::to_string(bad) + " of " + std::to_string(Tr * N) +
+                  " outputs differ from the scalar decode, first expert " + std::to_string(fe) + " row " +
+                  std::to_string(frow) + "; rows (of " + std::to_string(2 * N) + " over both experts) with a difference: " +
+                  std::to_string(rows_any) + ", per row min " + std::to_string(rmin) + " max " + std::to_string(rmax) +
+                  " of 128 tokens; first " + std::to_string(nfirst) + ": " + firsts +
+                  "; by row in its 16-row tile: " + hist(by_row, 16) + "; by column k%4: " + hist(by_e, 4) +
+                  "; by lane k%128/4: " + hist(by_lane, 32) + "; by block%8: " + hist(by_kb8, 8) +
+                  "; still poison " + std::to_string(left_poison) + ", zero " + std::to_string(got_zero);
+        } else {
+            why = "all " + std::to_string(Tr * N) + " outputs equal the scalar decode";
+        }
+        report_ok((std::string(nm) + ": moe_gemm_iqr bit-exact").c_str(), bad == 0, why);
+    }
 }
 
 #endif  /* RAD_HAVE_HIP */

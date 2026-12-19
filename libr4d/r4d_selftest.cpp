@@ -8091,9 +8091,9 @@ static void i8a8_row_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) 
  * must give the same output bytes: the IQR rows run the int8 rows' arithmetic over the values they
  * decode, so any decode, order or fold difference shows as a differing byte. The IQR planes also go
  * back through the hooks' inverse. The forms are r4d_iqr.h's: kind 2 a u6 code under a u6 zero, 3 a
- * uB table, 4 a uB code a V-vector, 5 a trellis of 2^L states over runs of 256 rows (`rb` rows a
+ * uB table, 4 a uB code a V-vector, 5 a trellis of 2^L states over runs of `run` rows (`rb` rows a
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
-struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; };
+struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; int run = 256; };
 
 static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
@@ -8130,7 +8130,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         else rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
         if (f.two && !f.rowf) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
         const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
-        p.enc.plane[t].block[0] = 256;
+        p.enc.plane[t].block[0] = f.run;
         p.enc.plane[t].block[1] = f.rb > 1 ? f.rb : 0;
         if (f.kind == 6) rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
         if (f.rowf) rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
@@ -8234,12 +8234,12 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     const int8_t* aux = ia >= 0 && f.kind != 2 ? (const int8_t*)p.data[(size_t)ia].data() : nullptr;
     const int C = tr ? (f.L + f.B - 1) / f.B : 1;
     /* Rows decode independently, so they are spread over threads; a row's trellis window (the C
-     * rows its state reads, wrapping within its 256-row run) is found once, not per value. */
+     * rows its state reads, wrapping within its `run`-row run) is found once, not per value. */
     auto decode_rows = [&](int64_t n0, int64_t n1) {
         std::vector<const uint8_t*> win((size_t)C);
         for (int64_t n = n0; n < n1; ++n) {
             for (int q = 0; q < C && tr; ++q) {
-                const int64_t rr = n / 256 * 256 + (n % 256 - q + 256) % 256;
+                const int64_t rr = n / f.run * f.run + (n % f.run - q + f.run) % f.run;
                 win[(size_t)q] = p.data[(size_t)ic].data() + rr * p.row_bytes(ic);
             }
             for (int64_t k = 0; k < K; ++k) {
@@ -39083,6 +39083,20 @@ static void device_phase(const Plugin& pl) {
             for (const IqrCase& f : fs)
                 for (const auto& s : kIqrShapes) iqr_gemm_case(pl, f, s[0], s[1], s[2]);
             iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
+            /* The DS41 1-bit computed trellis at the file's two expert shapes, bit-exact against a
+             * scalar decode over the raw codes through the grouped MoE row (the one row built for
+             * the form; the dense rows' refusal of it is checked beside).
+             * `--case u1_trellis_exact` runs it alone (it loads no model); in an isolated full run
+             * the moe_gemm_iqr child owns it, so it runs once and not in every row's child. */
+            if (sel("u1_trellis_exact") || sel("moe_gemm_iqr"))
+                for (const U1ExactShape& sp : { U1ExactShape{ "gate/up", 4608, 5120, 512, 2, false },
+                                                U1ExactShape{ "down", 5120, 2304, 1024, 1, true },
+                                                /* the control: the same harness through the 2-bit L=15 form */
+                                                U1ExactShape{ "gate/up", 4608, 5120, 512, 2, false, 2 },
+                                                U1ExactShape{ "down", 5120, 2304, 1024, 1, true, 2 } })
+                    st_u1_trellis_exact_case(sp, "gemm_iqr_nt_m64",
+                        [&](const char* name) { return find(pl, name); },
+                        [](const char* what, bool cond, const std::string& why) { ok(what, cond, why); });
         }
         struct BiasSpec { int64_t M, N, K; int act; bool bias, pitch; bool f32 = false; };
         for (const BiasSpec& s : {

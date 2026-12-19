@@ -10,6 +10,9 @@
  *   RAD_IQR_USE_HSIMD_PAR     1 for r4d (r4d_par + r4d_hsimd), 0 for scalar fallback
  *   RAD_IQR_WITH_VOCAB        1 for r4d/halo/r3dh (embed/logits/vocab/moe hooks)
  *   RAD_IQR_HALO_EMBED_CHECK  1 for halo/r3dh's extra embed_form checks, 0 for r4d
+ * and, optionally,
+ *   RAD_IQR_MOE_BUILT(w)      a form the grouped MoE row's tables accept beyond built() (libr4d's
+ *                             1-bit trellis); the dense hooks refuse it. Default: none.
  */
 #ifndef RAD_IQR_LAYOUT_H
 #define RAD_IQR_LAYOUT_H
@@ -34,6 +37,12 @@ using namespace RAD_IQR_FN(iqr);
 
 /* Operand indices of `gemm_nt_q`. */
 enum { IL_B = 2, IL_BSCALE = 3 };
+
+#ifndef RAD_IQR_MOE_BUILT
+#define RAD_IQR_MOE_BUILT(w) false
+#endif
+/* The MoE hooks mark the parameters they pass the shared hooks with this key. */
+#define RAD_IQR_MOE_KEY "iqr_moe"
 
 namespace {
 
@@ -219,6 +228,12 @@ bool planes_of(const RadEncoding* enc, const int* sel, const RadTensor* pl, int 
     return true;
 }
 
+/* A form the hook answers: one the dense rows are built for, or (for the MoE row's tables only)
+ * one built for that row alone. */
+bool form_ok(const RadParam* p, int n_p, uint32_t w) {
+    return built(w) || (RAD_IQR_MOE_BUILT(w) && RAD_IQR_FN(pgeti_or)(p, n_p, RAD_IQR_MOE_KEY, 0) != 0);
+}
+
 /* The weight's form and planes, checked against its geometry. */
 int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
                 const RadTensor* pl, int n, Geom* g, Form* f, int64_t* entries, Planes* v) {
@@ -226,7 +241,7 @@ int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* s
     if (rc != RAD_OK) return rc;
     const char* d = RAD_IQR_FN(pgets)(p, n_p, "dtype");
     const bool rot = d && std::strcmp(d, "i8a8h") == 0;
-    if (!classify(enc, rot ? "fwht128" : "", f, entries) || !built(word(*f))) return RAD_E_DTYPE;
+    if (!classify(enc, rot ? "fwht128" : "", f, entries) || !form_ok(p, n_p, word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->codes) return RAD_E_SHAPE;
     const bool aux = f->kind != kSigned;
     if (aux != (v->aux != nullptr) || (f->kind == kTrellisMad) != (v->mad != nullptr))
@@ -546,7 +561,7 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
     const char* d = RAD_IQR_FN(pgets)(p, n_p, "dtype");
     const bool rot = d && std::strcmp(d, "i8a8h") == 0;
     int64_t entries = 0;
-    if (!classify(enc, rot ? "fwht128" : "", f, &entries) || !built(word(*f))) return RAD_E_DTYPE;
+    if (!classify(enc, rot ? "fwht128" : "", f, &entries) || !form_ok(p, n_p, word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->scale || v->codes || v->aux) return RAD_E_SHAPE;
     if (f->scale == kRowF32) {
         if (v->scale2 || !RAD_IQR_FN(enc)::dims(*v->scale, g->N, 1)) return RAD_E_SHAPE;
@@ -990,7 +1005,7 @@ extern "C" int RAD_IQR_FN(rad_unrelayout_iqr_vocab)(const RadParam* p, int n_p, 
 namespace {
 
 struct MoeParams {
-    RadParam p[32];
+    RadParam p[33];   /* the caller's (at most 32) and the MoE marker */
     int      n = 0;
     int      operand = 0;
 };
@@ -1000,6 +1015,8 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
     v->n = n_p;
     v->operand = operand;
     for (int i = 0; i < n_p; ++i) v->p[i] = p[i];
+    v->p[v->n] = RadParam{ RAD_IQR_MOE_KEY, RAD_P_INT, 1, 0, nullptr, 0.0 };
+    ++v->n;
     if (operand < 6 || operand > (mod4 ? 11 : 7)) return RAD_OK;
     static const char* const kN[4] = { "N", "N_1", "N_2", "N_3" };
     static const char* const kK[4] = { "K", "K_1", "K_2", "K_3" };

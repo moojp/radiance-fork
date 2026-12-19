@@ -387,6 +387,7 @@ struct Dsp {
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
+    rad_op head_qa = 0, head_cast = 0;   /* an IQ8R head's quantiser and cast (head_iq8r_declare) */
     rad_op contract = 0, fnorm = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
      * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
@@ -445,6 +446,10 @@ struct Model {
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
+    /* An IQ8R head (headq_declare): its own wide-group int8 pair, a bf16 GEMM output and the f32 cast. */
+    bool head_iq8r = false;
+    rad_buf head_q8 = 0, head_s8 = 0, head_bf = 0;
+    rad_op head_qa = 0, head_cast = 0;
     ActQ act{};
     MoeQ::Wire mw{};
     /* KV groups */
@@ -674,10 +679,12 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
         if (suffix) base.resize(base.size() - 6);
         const char* sn = m.nm.f("%s.scale", base.c_str());
         const bool rowf = form != W8hForm::None && linear_w8h_rowf(e);
-        const bool two = form != W8hForm::None && linear_w8h_scale2(e);
+        /* IQ8R (`i8 * u8[1x256] * bf16[1x*] / fwht128`, a head): scale and scale.1, the scale at u8 */
+        const bool iq8r = form != W8hForm::None && linear_is_iq8r(e);
+        const bool two = (form != W8hForm::None && linear_w8h_scale2(e)) || iq8r;
         const char* sv = wnh ? "scale,zero" : rowf ? "scale,scale.col" : two ? "scale,scale.1" : "scale";
         const uint32_t sdt = wnh ? (uint32_t)RAD_F16 : rowf ? (uint32_t)RAD_F32
-                           : two ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
+                           : two ? (uint32_t)(iq8r ? RAD_U8 : RAD_F8E4M3) : (uint32_t)RAD_BF16;
         const bool logical = wnh || rowf || two;
         const rad_weight w = decl_view(b, name, src, cv, e.plane[0].dtype, { n, k }, access,
                                        split ? shard : RAD_SHARD_NONE, grp);
@@ -764,6 +771,54 @@ static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a,
                     bcol(m.iqr_s8, 0, K / RAD_SCALE_GROUP, rows));
     }
     RAD_ISSUE_N(x, h, rows, a, RAD_W(w), y);
+}
+
+/* An IQ8R head (`i8 * u8[1x256] * bf16[1x*] / fwht128`, libquant's output.weight): logits_gemm has
+ * no row for it, so it is read the way ernie55's is -- a rotated int8 activation pair at the wide
+ * scale group, gemm_nt_q at i8a8h into a bf16 buffer, then a cast to the f32 logits. A head stored
+ * any other way declares exactly the ops it always did. */
+static bool head_is_iq8r(RadBuilder* b, Model& m) {
+    RadEncoding e{};
+    return weight_enc(b, m.nm.f("output.weight"), &e) && linear_is_iq8r(e);
+}
+/* The most rows one launch of an IQ8R head takes. libr4d serves the wide-group i8a8h GEMM at M <= 64
+ * (gemm_iq8r_nt_m16) or at any M but only for N % 128 (gemm_iq8r_tiled), and the head's N is the vocab
+ * shard (129,280 / 4 = 32,320 at TP4, 64 past a multiple of 128). A head declared over more rows has
+ * a band, M in (64, rows], with no device kernel, and the engine refuses to start (published16:
+ * 16 seqs x 6 = 96 trunk logit rows, 80 for the drafter). So the quantiser, GEMM and cast are declared
+ * at M <= 64 and issued in slices of at most that many rows, rows [first, first + n) of every buffer
+ * (brow_slice); a step of 64 or fewer rows issues exactly one of each, on the whole-buffer operands. */
+static constexpr int64_t kHeadSliceRows = 64;
+/* rows rows of `x` through the head into the f32 `y`; the pair and the bf16 output are m.head_*. */
+static int head_iq8r_declare(RadBuilder* b, Model& m, int64_t rows, rad_buf x, rad_buf y,
+                             rad_op* qa, rad_op* gemm, rad_op* cast) {
+    const int64_t D = m.c.n_embd, V = m.g.n_vocab, R = std::min(rows, kHeadSliceRows);
+    *qa = op(b, "had_quant_act_i8g",
+             { RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_INT("group", RAD_I8_GROUP_WIDE),
+               RAD_STR("dtype", "bf16") },
+             {}, { x }, { m.head_q8, m.head_s8 });
+    *gemm = op(b, "gemm_nt_q",
+               { RAD_RANGE("M", 1, R), RAD_INT("N", V), RAD_INT("K", D),
+                 RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h") },
+               { m.head, m.wsc.at(m.head) }, { m.head_q8, m.head_s8 }, { m.head_bf });
+    *cast = cast_op(b, R, V, "bf16", "f32", m.head_bf, y);
+    return *qa && *gemm && *cast ? RAD_OK : RAD_E_INVAL;
+}
+/* Issue it: the quantiser, the GEMM, the cast, once for each slice of at most kHeadSliceRows rows of
+ * `in` [N, n_embd] into `out` [N, n_vocab]. The first slice's operands are the whole-buffer ones
+ * (brow_slice at row 0 is brows), so a step of 64 rows or fewer is issued as it always was. */
+static void head_iq8r_issue(RadCtx* x, const Model& m, rad_op qa, rad_op gemm, rad_op cast, int64_t N,
+                            rad_buf in, rad_buf out) {
+    const int64_t D = m.c.n_embd, V = m.g.n_vocab;
+    for (int64_t first = 0; first < N; first += kHeadSliceRows) {
+        const int64_t n = std::min(kHeadSliceRows, N - first);
+        const RadOperand aq = brow_slice(m.head_q8, first, n, D),
+                         as = brow_slice(m.head_s8, first, n, D / RAD_I8_GROUP_WIDE),
+                         bf = brow_slice(m.head_bf, first, n, V);
+        RAD_ISSUE_N(x, qa, n, brow_slice(in, first, n, D), aq, as);
+        RAD_ISSUE_N(x, gemm, n, aq, as, RAD_W(m.head), RAD_W(m.wsc.at(m.head)), bf, RAD_NONE, RAD_NONE);
+        RAD_ISSUE_N(x, cast, n, bf, brow_slice(out, first, n, V));
+    }
 }
 
 static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
@@ -2067,7 +2122,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
                   { d.fin }, { d.rows });
     const auto ht = m.wty.find(m.head);
-    if (ht != m.wty.end())
+    if (m.head_iq8r) {
+        if (!m.wsc.count(m.head)) return RAD_E_INVAL;
+        DS_TRY(head_iq8r_declare(b, m, Q, d.rows, d.logits, &d.head_qa, &d.head, &d.head_cast));
+    } else if (ht != m.wty.end())
         d.head = op(b, "logits_gemm_ggml",
                     { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D),
                       RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
@@ -2271,6 +2329,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, false,
                 RAD_ACCESS_VOCAB);
     if (!m.token || !m.head) return RAD_E_INVAL;
+    if (head_is_iq8r(b, m)) {
+        /* shared by the trunk's head and the drafter's: one pair at the wide group, sized for either */
+        const int64_t HR = std::max<int64_t>(g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0);
+        m.head_iq8r = true;
+        m.head_q8 = decl_b(b, nm.f("head_q8"), RAD_I8, { HR, D });
+        m.head_s8 = decl_b(b, nm.f("head_s8"), RAD_F32, { HR, D / RAD_I8_GROUP_WIDE });
+        m.head_bf = decl_b(b, nm.f("head_bf16"), RAD_BF16, { HR, g.n_vocab });
+        if (!m.head_q8 || !m.head_s8 || !m.head_bf) return RAD_E_INVAL;
+    }
     m.final_gain = wt(b, nm.f("output_norm.weight"), RAD_F32, { D }, grp_model());
     /* A GGUF's table in llama.cpp's blocks is gathered from them (embed_lookup_ggml). */
     const auto tt = m.wty.find(m.token);
@@ -2409,7 +2476,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", D), RAD_STR("dtype", "bf16") },
                   {}, { m.final_hidden }, { m.logit_input });
     const auto ht = m.wty.find(m.head);
-    if (ht != m.wty.end())
+    if (m.head_iq8r) {
+        if (!m.wsc.count(m.head)) return RAD_E_INVAL;
+        DS_TRY(head_iq8r_declare(b, m, g.max_logit_rows, m.logit_input, m.logits, &m.head_qa,
+                                 &m.head_op, &m.head_cast));
+    } else if (ht != m.wty.end())
         m.head_op = op(b, "logits_gemm_ggml",
                        { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
                          RAD_INT("n_embd", D), RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
@@ -2540,7 +2611,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     const int64_t N = batch->n_out;
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
-    RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
+    if (m.head_iq8r)
+        head_iq8r_issue(x, m, d.head_qa, d.head, d.head_cast, N, d.rows, d.logits);
+    else
+        RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
     /* The full-vocabulary walk when declared (dspark-walk) and the pass is whole blocks
      * of at most wseqs sequences; otherwise the top-K walk below. */
     if ((!d.wstep.empty() || d.wmarkov) && N == S * d.block && S <= d.wseqs) {
@@ -3023,8 +3097,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
-        RAD_ISSUE_N(x, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                    brows(m.logits, batch->n_out));
+        if (m.head_iq8r)
+            head_iq8r_issue(x, m, m.head_qa, m.head_op, m.head_cast, batch->n_out, m.logit_input,
+                            m.logits);
+        else
+            RAD_ISSUE_N(x, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out),
+                        RAD_W(m.head), brows(m.logits, batch->n_out));
     }
 }
 

@@ -14,5 +14,7 @@
 #define RAD_IQR_USE_HSIMD_PAR    1
 #define RAD_IQR_WITH_VOCAB       1
 #define RAD_IQR_HALO_EMBED_CHECK 0
+/* the 1-bit trellis is built for the grouped MoE row alone (kernelcommon/rad_gpu_iqr.h) */
+#define RAD_IQR_MOE_BUILT(w)     rad_gpu_iqr::built_moe_only(w)
 
 #include "../kernelcommon/rad_iqr_layout.h"
