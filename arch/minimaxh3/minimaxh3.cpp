@@ -413,12 +413,13 @@ enum : int {
 };
 
 /* ---- the VAE encoders. A single tiled image tile is 256 x 256 (kEncTileSide), while a reference
- * video/image fits within a 512 x 512 area budget (kEncMaxSide = 512, e.g. 384 x 672 for 9:16), a
- * video at most 289 frames (17 clips), a soundtrack 500 000 samples (625 latents). The lane keeps
- * a slot a media: a video's 82 latent frames at 512 x 512 are 82 x 16 x 16 patch rows, a
+ * video/image fits within a 384 x 384 area budget (kEncMaxSide = 384, e.g. 288 x 512 for 9:16,
+ * 4x more pixels than 144 x 256 while staying 100% VRAM-resident on dual 32 GiB cards), a video
+ * at most 289 frames (17 clips), a soundtrack 500 000 samples (625 latents). The lane keeps a
+ * slot a media: a video's 82 latent frames at 384 x 384 are 82 x 12 x 12 patch rows, a
  * soundtrack's two channels 2 x 625 rows. */
 enum { kEncTileSide = kTile * kVaeRatio };
-enum { kEncMaxSide = 512, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
+enum { kEncMaxSide = 384, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
 /* A keyframe is encoded at the video's size, up to the whole canvas, as one frame, which the
  * temporal downsamplers do not shrink: every level holds at least this many frames at 256 x 256,
  * the canvas's area. */
@@ -4451,7 +4452,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     const int64_t area = video_area(out->gen_max_pixels);
     if (area < kMinSide * kMinSide) return RAD_E_INVAL;
     out->gen_rows = std::max<int64_t>(max_step_rows(area), max_tiles(area) * kPeriod);
-    if (VisionTower::present(meta)) out->gen_patches = 40960;
+    if (VisionTower::present(meta)) out->gen_patches = 20480;
     out->gen_video = 1;
     return RAD_OK;
 }
