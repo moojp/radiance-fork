@@ -214,8 +214,13 @@ public:
      * no shadow slots when it is false. */
     bool     dynamic = true;
 
-    /* Nonzero only for --expert-fast-adapt. Separates the trunk and drafter's profile priors. */
+    /* Nonzero only when --expert-fast-adapt is active on a dynamic routed MoE plan. All values
+     * derive from the program's metadata, speculative bound, and movable expert units rather than
+     * fixed model constants. */
     int32_t  adapt_trunk_layers = 0;
+    float    adapt_trunk_prior  = 0.0f; /* expected global trunk selections per decode step */
+    float    adapt_draft_prior  = 0.0f; /* expected global draft selections per decode step */
+    float    adapt_credit_cap   = 0.0f; /* per-layer rank credit cap and prefill-burst threshold */
 
     std::vector<Placement> weight;         /* by rad_weight; index 0 is the sentinel */
     std::vector<MoveUnit>  units;

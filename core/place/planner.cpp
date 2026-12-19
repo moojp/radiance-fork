@@ -724,14 +724,12 @@ int Planner::assign_layer_offload(Plan* p) {
     return rc;
 }
 
-/* --expert-fast-adapt is a decode policy: a short heat history on the trunk layers plus shadow
- * caps sized from the routed traffic this rank actually sees. What it needs from the plan is a
- * routed MoE model where this rank owns a contiguous window of whole experts, the same count in
- * every routed trunk layer. The rank count is not one of its parameters: a replicated router with
- * sharded experts gives every rank the same policy over a wider or narrower histogram, so the
- * window and the caps come from the units, not from a fixed world size or model geometry.
- * Anything else -- a sparse window, layers of different widths, static placement, file-backed
- * staging -- leaves the policy off. */
+/* --expert-fast-adapt is a decode policy: a short heat history on the trunk layers plus
+ * per-class loan weights and shadow caps derived from the model's routing geometry and
+ * (when present) its expert profile. It makes no assumptions about rank count, model family,
+ * number of rate classes, or uniform expert counts per layer (protected experts or custom
+ * splits stay out of the conditional set without disabling the policy). Static placement,
+ * non-MoE models, and file-backed staging leave the policy off. */
 static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
     const Config& cfg = *in.config;
     const auto& m = in.program->meta;
@@ -742,93 +740,123 @@ static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* ca
         return;
     }
 
+    const size_t nc = p->classes.size();
     std::vector<int> local((size_t)m.n_layers, 0);
-    std::set<int32_t> trunk, draft;
-    int32_t top_id = -1;
+    std::vector<int64_t> cls_units(nc, 0), cls_profiled(nc, 0), trunk_units(nc, 0);
+    std::vector<double> cls_share(nc, 0.0), trunk_share(nc, 0.0);
+    int64_t total_trunk = 0, total_experts = 0, total_profiled = 0;
+    double total_share = 0.0, total_trunk_share = 0.0;
+
     for (const MoveUnit& u : p->units) {
-        if (u.expert < 0 || u.preplaced()) continue;
-        if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) {
-            const char* why = u.access != RAD_ACCESS_CONDITIONAL ? "non-conditional expert unit"
-                              : u.layer < 0 ? "expert unit missing layer index"
-                                            : "expert unit has no slab class";
-            RAD_INFO("placement: --expert-fast-adapt left off (%s on layer %d expert %d)",
-                     why, (int)u.layer, (int)u.expert);
-            return;
+        if (u.expert < 0 || u.preplaced() || u.access != RAD_ACCESS_CONDITIONAL ||
+            u.layer < 0 || u.slab_class < 0)
+            continue;
+        const size_t c = (size_t)u.slab_class;
+        ++cls_units[c];
+        ++total_experts;
+        const bool has_share = u.profile_share > 0.0f && u.profile_share <= 1.0f;
+        if (has_share) {
+            ++cls_profiled[c];
+            ++total_profiled;
+            cls_share[c] += (double)u.profile_share;
+            total_share += (double)u.profile_share;
         }
         if (u.layer < m.n_layers) {
-            top_id = std::max(top_id, u.expert);
             ++local[(size_t)u.layer];
-            trunk.insert(u.slab_class);
-        } else {
-            draft.insert(u.slab_class);
+            ++trunk_units[c];
+            ++total_trunk;
+            if (has_share) {
+                trunk_share[c] += (double)u.profile_share;
+                total_trunk_share += (double)u.profile_share;
+            }
         }
     }
-    /* A unit is a whole expert and `u.expert` is this rank's own index for it (engine_bringup
-     * renumbers the profile into those), so the ids are distinct within a layer: a layer holding
-     * `top_id + 1` of them holds exactly the window [0, top_id]. A window that starts above zero
-     * -- a custom split -- is not a window this policy was priced on, and the equality leaves it. */
-    const int64_t per = top_id + 1;
-    if (per <= 0) {
-        RAD_INFO("placement: --expert-fast-adapt left off (no movable trunk experts)");
-        return;
-    }
-    int routed_layers = 0;
-    for (size_t li = 0; li < local.size(); ++li) {
-        const int n = local[li];
-        if (n == 0) continue;
-        if (n != per) {
-            RAD_INFO("placement: --expert-fast-adapt left off (layer %zu has %d experts, "
-                     "expected contiguous window [0, %lld))",
-                     li, n, (long long)per);
-            return;
-        }
-        ++routed_layers;
-    }
-    if (routed_layers == 0) {
-        RAD_INFO("placement: --expert-fast-adapt left off (no routed trunk layers)");
-        return;
-    }
-    p->adapt_trunk_layers = (int32_t)m.n_layers;
-    RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
-             "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
 
-    /* Extra space for the larger, more frequently used experts in a three-rate model. The pilot
-     * measured p95 counts of busy slots at 7/14/4/0 on a rank whose 40 layers held 896 narrow,
-     * 1408 medium and 256 wide experts and whose drafter held 60, with the caps set a slot or more
-     * above those. What transfers from that shape is not its proportions but its per-expert rate:
-     * a class needs spare slots in proportion to how many of its experts this rank holds, and the
-     * hotness per expert is what the pilot measured (7/896, 14/1408, 4/256, 3/60 -- the cheap
-     * cohort holds the colder experts, so a wide expert is worth about twice a narrow one). Each
-     * cap is therefore that class's own unit count over the count it was measured at, rounded to
-     * the nearest slot and never raised above the default. No dependency on the byte stride, the
-     * declaration order or the expert ids, and no assumption about how the ranks deal the rates:
-     * the published 1214 file is 144/204/36 a layer, not the 35/55/10 the pilot's container had. */
-    if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
-    std::vector<int32_t> cls(trunk.begin(), trunk.end());
-    std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
-        return p->classes[(size_t)a].stride < p->classes[(size_t)b].stride;
-    });
-    auto& narrow = p->classes[(size_t)cls[0]];
-    auto& medium = p->classes[(size_t)cls[1]];
-    auto& wide = p->classes[(size_t)cls[2]];
-    const auto& head = p->classes[(size_t)*draft.begin()];
-    auto cap = [](int64_t measured, int64_t units, int64_t measured_units) {
-        return std::min<int64_t>((2 * measured * units + measured_units) / (2 * measured_units),
-                                 RAD_PLACE_SHADOW_SLOTS);
-    };
-    narrow.loan_weight = 0.5;
-    wide.loan_weight = 1.5;
-    caps->assign(p->classes.size(), RAD_PLACE_SHADOW_SLOTS);
-    (*caps)[(size_t)cls[0]] = cap(9, narrow.n_units, 896);
-    (*caps)[(size_t)cls[1]] = cap(18, medium.n_units, 1408);
-    (*caps)[(size_t)cls[2]] = cap(8, wide.n_units, 256);
-    (*caps)[(size_t)*draft.begin()] = cap(3, head.n_units, 60);
-    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps %lld/%lld/%lld/%lld for "
-             "%lld/%lld/%lld trunk and %lld draft experts a rank",
-             (long long)(*caps)[(size_t)cls[0]], (long long)(*caps)[(size_t)cls[1]],
-             (long long)(*caps)[(size_t)cls[2]], (long long)(*caps)[(size_t)*draft.begin()],
-             (long long)narrow.n_units, (long long)medium.n_units, (long long)wide.n_units,
-             (long long)head.n_units);
+    int routed_layers = 0;
+    for (int n : local) if (n > 0) ++routed_layers;
+    if (routed_layers == 0 || total_trunk == 0) {
+        RAD_INFO("placement: --expert-fast-adapt left off (no movable routed trunk experts)");
+        return;
+    }
+
+    /* Derive per-step priors and the prefill-burst threshold from the model's routing geometry
+     * and speculative window rather than fixed model constants:
+     *   - decode_rows: expected verified rows per decode step (1 with speculation off)
+     *   - max_decode_sel: upper bound on one decode/verify step's selections on this rank
+     *     (scales naturally with both expert-sharded and width-sharded TP worlds)
+     *   - credit_cap: twice max_decode_sel (floor 12), so normal decode steps stay below the
+     *     burst threshold while prefill chunks trip the short-history discount. */
+    const double avg_local = (double)total_trunk / (double)routed_layers;
+    const double local_frac = std::min(1.0, avg_local / (double)m.n_expert);
+    const int spec = std::max(0, in.program->ctx.max_spec);
+    const float decode_rows = spec > 0 ? 1.0f + 0.6f * (float)spec : 1.0f;
+    const float max_decode_sel = (float)(1 + spec) * (float)m.n_expert_used * (float)local_frac;
+
+    long long draft_top_k = 0;
+    for (const OpInfo& op : in.program->ops) {
+        long long tk = 0;
+        if (!op.base.get_i("top_k", &tk) || tk <= 0) continue;
+        for (rad_weight w : op.weights) {
+            if (w == 0 || (size_t)w >= in.program->weights.size()) continue;
+            const auto& wi = in.program->weights[(size_t)w];
+            if (wi.decl.group.layer >= m.n_layers && wi.decl.group.expert >= 0) {
+                draft_top_k = tk;
+                break;
+            }
+        }
+        if (draft_top_k > 0) break;
+    }
+    const int draft_passes = std::max(1, std::min(spec, 3));
+
+    p->adapt_trunk_layers = (int32_t)m.n_layers;
+    p->adapt_trunk_prior = decode_rows * (float)m.n_expert_used;
+    p->adapt_draft_prior = draft_top_k > 0 ? (float)draft_passes * (float)draft_top_k
+                                           : 0.5f * p->adapt_trunk_prior;
+    p->adapt_credit_cap = std::max(12.0f, std::ceil(2.0f * max_decode_sel));
+
+    RAD_INFO("placement: --expert-fast-adapt, short history on %d routed trunk layer(s) "
+             "(%.1f movable experts/layer, credit cap %.0f)",
+             routed_layers, avg_local, (double)p->adapt_credit_cap);
+
+    /* Multi-class expert budget: when movable experts split across K >= 2 slab classes (mixed
+     * quantisation rates, uneven width parity, or separate draft classes), reserving a full
+     * RAD_PLACE_SHADOW_SLOTS in every class scales shadow overhead linearly with K even though
+     * Mover's per-step move budget is shared across classes. Split a bounded total shadow budget
+     * across classes by traffic/size share, and when a profile covers at least half the movable
+     * experts, bias loan_weight toward hotter classes within [0.5, 1.5]. */
+    std::vector<size_t> active_cls;
+    for (size_t c = 0; c < nc; ++c) if (cls_units[c] > 0) active_cls.push_back(c);
+    if (active_cls.size() < 2) return;
+
+    const bool use_profile = total_profiled * 2 >= total_experts && total_share > 0.0;
+    if (use_profile && total_trunk > 0 && total_trunk_share > 0.0) {
+        const double mean_density = total_trunk_share / (double)total_trunk;
+        for (size_t c : active_cls) {
+            if (trunk_units[c] <= 0) continue;
+            const double density = trunk_share[c] / (double)trunk_units[c];
+            p->classes[c].loan_weight = std::max(0.5, std::min(1.5, density / mean_density));
+        }
+    }
+
+    const int64_t K = (int64_t)active_cls.size();
+    const int64_t total_budget = std::min<int64_t>(
+        K * RAD_PLACE_SHADOW_SLOTS, (int64_t)RAD_PLACE_SHADOW_SLOTS + 8 * (K - 1));
+    caps->assign(nc, RAD_PLACE_SHADOW_SLOTS);
+    std::string summary;
+    for (size_t idx = 0; idx < active_cls.size(); ++idx) {
+        const size_t c = active_cls[idx];
+        const double u_frac = (double)cls_units[c] / (double)total_experts;
+        const double w = use_profile ? 0.5 * (cls_share[c] / total_share) + 0.5 * u_frac : u_frac;
+        const int64_t sc_cap = std::max<int64_t>(
+            2, std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS,
+                                 (int64_t)std::llround((double)total_budget * w)));
+        (*caps)[c] = sc_cap;
+        if (idx > 0) summary += ", ";
+        summary += fmt("%s cap=%lld w=%.2f (%lldu)", p->classes[c].name.c_str(),
+                       (long long)sc_cap, p->classes[c].loan_weight, (long long)cls_units[c]);
+    }
+    RAD_INFO("placement: --expert-fast-adapt class budgets (%s): %s",
+             use_profile ? "profile" : "unit-count", summary.c_str());
 }
 
 /* The initial expert residency. Non-conditional units go to VRAM first, since they are read

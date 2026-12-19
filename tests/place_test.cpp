@@ -855,152 +855,173 @@ TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
     f.prog.meta.n_expert = 384;
     f.prog.meta.n_expert_used = 6;
     f.prog.ctx.world_size = 6;
-    /* Real counts and proportions in small aligned units. Reverse the order of the
-     * classes to check that the loan weights follow size, not declaration order. */
+    f.prog.ctx.max_spec = 5;
+    /* Mixed-rate trunk (3 rate classes) + separate draft class, with a full profile whose
+     * hotter classes have higher per-expert share. Reverse declaration order to verify loan
+     * weights and shadow caps follow profile heat rather than stride or declaration order. */
+    std::vector<RadFileProfile> full_profile;
     for (int l = 0; l < 43; ++l) {
         std::vector<rad_weight> layer;
-        for (int e = 0; e < (l < 40 ? 64 : 22); ++e) {
+        const int n_e = l < 40 ? 64 : 20;
+        for (int e = 0; e < n_e; ++e) {
             const int q = (l * 64 + e) % 20;
             const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
             layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e),
                                      rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+            const float share = l >= 40 ? 1.0f / 20.0f
+                              : rate == 3 ? 0.04f : rate == 2 ? 0.014f : 0.002f;
+            full_profile.push_back({l, e, share, 0.0f});
         }
         f.op("moe_gemm", layer, false);
+        f.prog.ops.back().base.set_i("top_k", l < 40 ? 6 : 3);
     }
     Config cfg = make_config("expert_tiered", 12, 64);
     cfg.copyless_residents = true;
     Plan before, after;
-    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
-    REQUIRE_EQ(run_plan(f.prog, cfg, &before, profile, 2, 0, 6), RAD_OK);
+    REQUIRE_EQ(run_plan(f.prog, cfg, &before, full_profile.data(), (int64_t)full_profile.size(), 0, 6), RAD_OK);
     CHECK_EQ(before.adapt_trunk_layers, 0);
     cfg.expert_fast_adapt = true;
-    REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, 6), RAD_OK);
+    REQUIRE_EQ(run_plan(f.prog, cfg, &after, full_profile.data(), (int64_t)full_profile.size(), 0, 6), RAD_OK);
     CHECK_EQ(after.adapt_trunk_layers, 40);
+    CHECK_EQ(after.adapt_trunk_prior, 24.0f);
+    CHECK_EQ(after.adapt_draft_prior, 9.0f);
+    CHECK_EQ(after.adapt_credit_cap, 12.0f);
     CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
     CHECK(count_tier(f.prog, after, Tier::VRAM) > count_tier(f.prog, before, Tier::VRAM));
-    const double weight[] = {0.5, 1.0, 1.5, 1.0};
-    const int64_t cap[] = {9, 18, 8, 3};
     REQUIRE_EQ(after.classes.size(), (size_t)4);
+    double w_by_rate[4] = {};
+    int64_t cap_by_rate[4] = {};
+    int64_t sum_before = 0, sum_after = 0;
+    for (const SlabClass& sc : before.classes) sum_before += sc.n_shadow;
     for (const SlabClass& sc : after.classes) {
         const size_t i = (size_t)sc.stride / 4096 - 1;
         REQUIRE(i < 4);
-        CHECK_EQ(sc.loan_weight, weight[i]);
-        CHECK_EQ(sc.n_shadow, cap[i]);
+        w_by_rate[i] = sc.loan_weight;
+        cap_by_rate[i] = sc.n_shadow;
+        sum_after += sc.n_shadow;
     }
+    CHECK(sum_after < sum_before);
+    CHECK(w_by_rate[0] < w_by_rate[1]);
+    CHECK(w_by_rate[1] < w_by_rate[2]);
+    CHECK_EQ(w_by_rate[0], 0.5);
+    CHECK_EQ(w_by_rate[2], 1.5);
+    CHECK_EQ(w_by_rate[3], 1.0);
+    CHECK(cap_by_rate[3] <= 6);
     HeatEngine h;
     CHECK_OK(h.init(after, HeatParams{}));
-    CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
-    CHECK_EQ(h.heat(after.unit_of_weight[40*64 + 2]), 4.5f);
-    /* Four ranks over the same window and classic overflow-pool demotions (copyless_residents=false)
-     * opt in too -- the policy is priced on the window, not on a rank count or copyless copies --
-     * while static placement (--deterministic) still opts out. */
-    Plan fallback;
-    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 4));
-    CHECK_EQ(fallback.adapt_trunk_layers, 40);
+    CHECK(std::fabs(h.heat(after.unit_of_weight[1]) - 4.0f * 24.0f * 0.04f) < 1e-4f);
+    CHECK(std::fabs(h.heat(after.unit_of_weight[40 * 64 + 1]) - 4.0f * 9.0f * 0.05f) < 1e-4f);
+
+    /* Without a profile, loan_weight stays neutral (1.0) and shadow caps still split cleanly by
+     * unit count across any rank count or classic overflow-pool mode; static placement opts out. */
+    Plan noprof;
+    CHECK_OK(run_plan(f.prog, cfg, &noprof, nullptr, 0, 0, 4));
+    CHECK_EQ(noprof.adapt_trunk_layers, 40);
+    for (const SlabClass& sc : noprof.classes) CHECK_EQ(sc.loan_weight, 1.0);
     cfg.deterministic = true;
-    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
-    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+    Plan stat;
+    CHECK_OK(run_plan(f.prog, cfg, &stat, nullptr, 0, 0, 6));
+    CHECK_EQ(stat.adapt_trunk_layers, 0);
     cfg.deterministic = false;
     cfg.copyless_residents = false;
-    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
-    CHECK_EQ(fallback.adapt_trunk_layers, 40);
+    Plan classic;
+    CHECK_OK(run_plan(f.prog, cfg, &classic, nullptr, 0, 0, 6));
+    CHECK_EQ(classic.adapt_trunk_layers, 40);
 }
 
-/* The same policy at two, four and six ranks, and on a rank whose rates were not dealt evenly.
- * Each rate class is priced on its own unit count against the count the pilot measured it at
- * (9 slots per 896 narrow, 18 per 1408 medium, 8 per 256 wide, 3 per 60 draft), so the history is
- * identical everywhere and only the spare slots move with how many experts of a class this rank
- * holds. Two ranks is the shape a two-way 32 GiB box serves; six is where the pilot's numbers came
- * from. */
-TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
-    struct Shape {
-        int world, per, per_draft, mix;
-        int64_t units[4], cap[4];
-    };
-    const int64_t units6[4] = {896, 1408, 256, 60}, cap6[4] = {9, 18, 8, 3};
-    const int64_t units4[4] = {1344, 2112, 384, 96}, cap4[4] = {14, 27, 12, 5};
-    const int64_t units2[4] = {2688, 4224, 768, 192}, cap2[4] = {27, 32, 24, 10};
-    /* A rank whose window the rates did not deal evenly: 48 narrow, 32 medium and 16 wide of 96,
-     * interleaved by id so each rate still gets residents. The pilot's container was 35/55/10 and
-     * the published 1214 file is 144/204/36 a layer, which fails the even-deal rule at four ranks
-     * (204 is not a multiple of 8), so a real four-rank serve prices some other mix. Each class is
-     * priced on its own count, so the mix moves the numbers and nothing else. */
-    const int64_t unitssk[4] = {1920, 1280, 640, 96}, capsk[4] = {19, 16, 20, 5};
-    const Shape shapes[] = {
-        { 6, 64, 20, 0, { units6[0], units6[1], units6[2], units6[3] }, { cap6[0], cap6[1], cap6[2], cap6[3] } },
-        { 4, 96, 32, 0, { units4[0], units4[1], units4[2], units4[3] }, { cap4[0], cap4[1], cap4[2], cap4[3] } },
-        /* Two ranks hold 192 of the 384 experts a layer: the medium class's share would want 54
-         * spare slots, and the default RAD_PLACE_SHADOW_SLOTS is 32 -- a wide window may lower a
-         * cap, never raise it above what the placement reserves by default. */
-        { 2, 192, 64, 0, { units2[0], units2[1], units2[2], units2[3] }, { cap2[0], cap2[1], cap2[2], cap2[3] } },
-        { 4, 96, 32, 1, { unitssk[0], unitssk[1], unitssk[2], unitssk[3] }, { capsk[0], capsk[1], capsk[2], capsk[3] } },
-    };
-    const double weight[] = {0.5, 1.0, 1.5, 1.0};
-    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
-    for (const Shape& s : shapes) {
+/* Model-agnostic fast-adapt: works across width-sharded MoEs with protected non-conditional
+ * experts (like Qwen3.8-Flash-Next: 48 layers, 512 experts, 10 protected BF16 experts ->
+ * 24,566 movable experts in 2 width-parity classes, top_k=10), custom/shifted expert windows,
+ * and scales credit_cap with speculative depth so normal decode never trips the prefill-burst
+ * discount. */
+TEST(short_expert_history_handles_protected_experts_and_width_sharded_models) {
+    for (int spec : { 0, 7 }) {
         Fixture f;
-        f.prog.meta.n_layers = 40;
-        f.prog.meta.n_expert = 384;
-        f.prog.meta.n_expert_used = 6;
-        f.prog.ctx.world_size = s.world;
-        /* mix 0: (l * per + e) runs through the whole model's trunk rows once, so each residue of
-         * 20 lands on 40 * per / 20 of them -- the 35/55/10 deal in small aligned units. */
-        for (int l = 0; l < 43; ++l) {
+        f.prog.meta.n_layers = 48;
+        f.prog.meta.n_expert = 512;
+        f.prog.meta.n_expert_used = 10;
+        f.prog.ctx.world_size = 4;
+        f.prog.ctx.max_spec = spec;
+        int protected_left = 10;
+        for (int l = 0; l < 48; ++l) {
             std::vector<rad_weight> layer;
-            for (int e = 0; e < (l < 40 ? s.per : s.per_draft); ++e) {
-                const int q = (l * s.per + e) % 20;
-                const int rate = l >= 40 ? 4
-                               : s.mix ? (e % 6 == 5 ? 3 : e % 2 == 0 ? 1 : 2)
-                                       : (q < 2 ? 3 : q < 13 ? 2 : 1);
-                layer.push_back(f.weight(fmt("blk.%d.w%d.%d.ffn_gate_exps.%d.weight", l, s.per, s.mix, e),
-                                         rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+            const int skip = (l < 5 && protected_left >= 2) ? 2 : 0;
+            protected_left -= skip;
+            for (int e = 0; e < 512; ++e) {
+                if (e < skip) {
+                    /* Protected BF16 expert: per-token layer unit, not conditional. */
+                    f.weight(fmt("blk.%d.prot.%d.weight", l, e), 8192,
+                             RAD_ACCESS_PER_TOKEN, l, -1);
+                    continue;
+                }
+                const int64_t bytes = (e % 2 == 0) ? 4096 : 8192;
+                layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e),
+                                         bytes, RAD_ACCESS_CONDITIONAL, l, e));
             }
             f.op("moe_gemm", layer, false);
         }
-        /* The widest shape holds 58 MiB of expert units, so the pool has to be bigger than the
-         * 64 MiB the neighbouring fixtures use; keep it as small as that allows. */
-        Config cfg = make_config("expert_tiered", 12, 96);
-        cfg.copyless_residents = true;
+        Config cfg = make_config("expert_tiered", 32, 256);
         cfg.expert_fast_adapt = true;
-        Plan after;
-        REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, s.world), RAD_OK);
-        CHECK_EQ(after.adapt_trunk_layers, 40);
-        CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
-        REQUIRE_EQ(after.classes.size(), (size_t)4);
-        for (const SlabClass& sc : after.classes) {
-            const size_t i = (size_t)sc.stride / 4096 - 1;
-            REQUIRE(i < 4);
-            CHECK_EQ(sc.loan_weight, weight[i]);
-            CHECK_EQ(sc.n_units, s.units[i]);
-            CHECK_EQ(sc.n_shadow, s.cap[i]);
+        Plan p;
+        REQUIRE_EQ(run_plan(f.prog, cfg, &p, nullptr, 0, 0, 4), RAD_OK);
+        CHECK_EQ(p.adapt_trunk_layers, 48);
+        const float expected_cap = spec == 0 ? 20.0f : 160.0f;
+        CHECK_EQ(p.adapt_credit_cap, expected_cap);
+        REQUIRE_EQ(p.classes.size(), (size_t)3); /* 1 layer class + 2 parity expert classes */
+        for (const SlabClass& sc : p.classes) {
+            CHECK_EQ(sc.loan_weight, 1.0);
+            if (sc.n_shadow > 0) CHECK_EQ(sc.n_shadow, 20);
         }
+
+        /* Verify HeatEngine does NOT treat a normal decode step as a prefill burst, even with
+         * no profile loaded, while a prefill chunk >= credit_cap DOES discount stale history. */
         HeatEngine h;
-        CHECK_OK(h.init(after, HeatParams{}));
-        CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
-        CHECK_EQ(h.heat(after.unit_of_weight[40 * s.per + 2]), 4.5f);
+        CHECK_OK(h.init(p, HeatParams{}));
+        std::vector<int32_t> dec(512, 0);
+        const int dec_sel = (1 + spec) * 10;
+        dec[10] = dec_sel;
+        h.observe(10, dec.data(), 512, 1.0f);
+        const int32_t u10 = p.unit_of_weight[p.units.size() > 0 ? 1 : 0];
+        (void)u10;
+        /* Find movable unit for layer 10, expert 10 and layer 10, expert 11. */
+        int32_t unit_e10 = -1, unit_e11 = -1;
+        for (size_t ui = 0; ui < p.units.size(); ++ui) {
+            if (p.units[ui].layer == 10 && p.units[ui].expert == 10) unit_e10 = (int32_t)ui;
+            if (p.units[ui].layer == 10 && p.units[ui].expert == 11) unit_e11 = (int32_t)ui;
+        }
+        REQUIRE(unit_e10 >= 0 && unit_e11 >= 0);
+        CHECK(std::fabs(h.heat(unit_e10) - (float)dec_sel) < 1e-4f);
+        /* A second decode step decays by 0.95 (NOT 0.30 burst!). */
+        std::vector<int32_t> dec2(512, 0);
+        dec2[11] = dec_sel;
+        h.observe(10, dec2.data(), 512, 1.0f);
+        CHECK(std::fabs(h.heat(unit_e10) - (float)dec_sel * 0.95f) < 1e-3f);
+        /* A prefill burst (>= credit_cap) discounts old history by 0.30. */
+        std::vector<int32_t> prefill(512, 0);
+        prefill[11] = (int32_t)expected_cap * 4;
+        h.observe(10, prefill.data(), 512, 1.0f);
+        CHECK(std::fabs(h.heat(unit_e10) - (float)dec_sel * 0.95f * 0.30f) < 1e-3f);
     }
 
-    /* A window that does not start at the bottom of the numbering -- a custom split's slice of it
-     * -- is not the coverage the caps were priced on, and the same plan leaves the policy off. */
+    /* Custom/shifted expert ID windows also activate cleanly. */
     Fixture f;
-    const int per = 96, per_draft = 32;
     f.prog.meta.n_layers = 40;
     f.prog.meta.n_expert = 384;
     f.prog.meta.n_expert_used = 6;
     f.prog.ctx.world_size = 4;
-    for (int l = 0; l < 43; ++l) {
+    for (int l = 0; l < 40; ++l) {
         std::vector<rad_weight> layer;
-        for (int e = 64; e < 64 + (l < 40 ? per : per_draft); ++e)
-            layer.push_back(f.weight(fmt("blk.%d.sparse.ffn_gate_exps.%d.weight", l, e),
+        for (int e = 64; e < 160; ++e)
+            layer.push_back(f.weight(fmt("blk.%d.shifted.ffn_gate_exps.%d.weight", l, e),
                                      8192, RAD_ACCESS_CONDITIONAL, l, e));
         f.op("moe_gemm", layer, false);
     }
     Config cfg = make_config("expert_tiered", 12, 96);
-    cfg.copyless_residents = true;
     cfg.expert_fast_adapt = true;
-    Plan off;
-    REQUIRE_EQ(run_plan(f.prog, cfg, &off, profile, 2, 3, 4), RAD_OK);
-    CHECK_EQ(off.adapt_trunk_layers, 0);
+    Plan shifted;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &shifted, nullptr, 0, 3, 4), RAD_OK);
+    CHECK_EQ(shifted.adapt_trunk_layers, 40);
+    CHECK_EQ(shifted.adapt_credit_cap, 12.0f);
 }
 
 TEST(heat_respects_the_move_budget) {
