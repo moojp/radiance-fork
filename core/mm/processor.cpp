@@ -2909,7 +2909,8 @@ int Processor::video_hy(const Video& v, std::shared_ptr<Item>* out, std::string*
     return RAD_OK;
 }
 
-int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const {
+int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                          int64_t max_frame_pixels) const {
     const VisionConfig& c = cfg_;
     if (c.family == Family::Gemma4) return video_gemma4(v, out, why);
     if (c.family == Family::Radio) return video_radio(v, out, why);
@@ -2932,6 +2933,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         const int64_t per = std::max<int64_t>(std::min(cap, share),
                                               (int64_t)((double)c.video_min_pixels * 1.05));
         max_px = per * nf;
+    }
+    if (max_frame_pixels > 0) {
+        const int64_t floor_per = (int64_t)((double)c.video_min_pixels * 1.05);
+        const int64_t per = std::max<int64_t>(max_frame_pixels, floor_per);
+        max_px = std::min(max_px, per * nf);
     }
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_video(nf, v.frames[0].h, v.frames[0].w, c.temporal, c.factor(),
@@ -3010,18 +3016,31 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
 }
 
 namespace {
-/* A picture's sides for a video encoder: the longer one scaled to at most `max_side`, aspect
- * kept, then each floored to a multiple of `ratio`, at least one multiple. */
+/* A picture or video frame's sides for a video VAE encoder: scaled down (never upscaled) to fit
+ * within the `max_side * max_side` pixel-area budget with aspect kept, then each floored to a
+ * multiple of `ratio`, at least one multiple. Using area rather than max(w, h) lets 9:16/16:9
+ * reference videos keep ~7x more detail within the same VAE volume budget (e.g. 384x672 for
+ * max_side=512). */
 void encoder_sides(int32_t fw, int32_t fh, int32_t ratio, int32_t max_side, int32_t* w,
                    int32_t* h) {
+    const int64_t max_area = (int64_t)max_side * (int64_t)max_side;
+    const int64_t src_area = (int64_t)fw * (int64_t)fh;
+    double scale = src_area > max_area ? std::sqrt((double)max_area / (double)src_area) : 1.0;
+    const int32_t max_edge = std::max(max_side * 2, ratio);
     const int32_t longest = std::max(fw, fh);
-    const double  scale = longest > max_side ? (double)max_side / (double)longest : 1.0;
+    if (longest * scale > max_edge) scale = (double)max_edge / (double)longest;
     auto snap = [&](int32_t s) {
         const int64_t v = (int64_t)std::floor(s * scale) / ratio * ratio;
-        return (int32_t)std::min<int64_t>(std::max<int64_t>(v, ratio), max_side / ratio * ratio);
+        return (int32_t)std::max<int64_t>(v, ratio);
     };
-    *w = snap(fw);
-    *h = snap(fh);
+    int32_t rw = snap(fw), rh = snap(fh);
+    while ((int64_t)rw * (int64_t)rh > max_area && (rw > ratio || rh > ratio)) {
+        if (rw >= rh && rw > ratio) rw -= ratio;
+        else if (rh > ratio) rh -= ratio;
+        else break;
+    }
+    *w = rw;
+    *h = rh;
 }
 }  /* namespace */
 
@@ -3150,7 +3169,7 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 }  /* namespace */
 
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
-                     std::string* why) const {
+                     std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
         cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
         if (why) *why = "this model's processor takes pictures, not video";
@@ -3160,12 +3179,12 @@ int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
     if (cfg_.family == Family::MuseGlimmer) {
         const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames, false, cfg_.temporal };
         RAD_TRY(decode_video(bytes, n, muse_sample_cb, &a, cfg_.max_source_pixels, &v, why));
-        return video_from(v, out, why);
+        return video_from(v, out, why, max_frame_pixels);
     }
     const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames,
                         cfg_.family == Family::Gemma4, cfg_.temporal };
     RAD_TRY(decode_video(bytes, n, sample_cb, &a, cfg_.max_source_pixels, &v, why));
-    return video_from(v, out, why);
+    return video_from(v, out, why, max_frame_pixels);
 }
 
 /* ================================================================== audio */

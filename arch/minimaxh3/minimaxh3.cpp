@@ -143,8 +143,8 @@ using namespace rad::arch;
 /* The text encoder's layer the conditioning is read after. */
 enum { kTextLayers = 50 };
 /* The longest prompt, in tokens. A structured prompt in the model's own style is about 1500; one
- * that shows reference pictures carries their vision tokens too, about 3000 for a few. */
-enum { kMaxText = 8192 };
+ * that shows reference pictures and 2 fps reference video frames carries their vision tokens too. */
+enum { kMaxText = 12288 };
 /* Requests holding state at once: one denoising, one conditioned and waiting. */
 enum { kMaxLanes = 2 };
 /* Model evaluations a request may take (kMaxSteps), and the default sigma grid points (the
@@ -412,11 +412,13 @@ enum : int {
     kGrpAencH   = 3550,
 };
 
-/* ---- the VAE encoders. A reference frame is at most 256 x 256 (ComfyUI's tile), a video at
- * most 289 frames (17 clips), a soundtrack 500 000 samples (625 latents). The lane keeps a slot a
- * media: a video's 82 latent frames at 256 x 256 are 82 x 8 x 8 patch rows, a soundtrack's two
- * channels 2 x 625 rows. */
-enum { kEncMaxSide = 256, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
+/* ---- the VAE encoders. A single tiled image tile is 256 x 256 (kEncTileSide), while a reference
+ * video/image fits within a 512 x 512 area budget (kEncMaxSide = 512, e.g. 384 x 672 for 9:16), a
+ * video at most 289 frames (17 clips), a soundtrack 500 000 samples (625 latents). The lane keeps
+ * a slot a media: a video's 82 latent frames at 512 x 512 are 82 x 16 x 16 patch rows, a
+ * soundtrack's two channels 2 x 625 rows. */
+enum { kEncTileSide = kTile * kVaeRatio };
+enum { kEncMaxSide = 512, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
 /* A keyframe is encoded at the video's size, up to the whole canvas, as one frame, which the
  * temporal downsamplers do not shrink: every level holds at least this many frames at 256 x 256,
  * the canvas's area. */
@@ -2375,7 +2377,7 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_tplan = decl_b(b, nm.f("venc.tplan"), RAD_I32, { m.enc_tiles, 22 },
                        RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     m.b_vtile = decl_b(b, nm.f("venc.vtile"), RAD_F32,
-                       { m.enc_tiles * (int64_t)kEncMaxSide * kEncMaxSide, 3 });
+                       { m.enc_tiles * (int64_t)kEncTileSide * kEncTileSide, 3 });
     m.b_eq48 = decl_b(b, nm.f("venc.q48"), RAD_BF16, { R[5], 48 },
                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_eq2 = decl_b(b, nm.f("venc.q"), RAD_BF16, { R5, 48 },
@@ -2555,7 +2557,7 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                 RAD_NOWEIGHTS),
                      {}, { m.b_tplan });
     m.op_vt_crop = rw(b, RAD_OP(b, "vtile_crop",
-                                RAD_PARAMS(RAD_RANGE("M", 1, m.enc_tiles * (int64_t)kEncMaxSide * kEncMaxSide),
+                                RAD_PARAMS(RAD_RANGE("M", 1, m.enc_tiles * (int64_t)kEncTileSide * kEncTileSide),
                                            RAD_INT("tile", kTile), RAD_INT("overlap", kOverlap),
                                            RAD_INT("ratio", kVaeRatio), RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
@@ -4449,6 +4451,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     const int64_t area = video_area(out->gen_max_pixels);
     if (area < kMinSide * kMinSide) return RAD_E_INVAL;
     out->gen_rows = std::max<int64_t>(max_step_rows(area), max_tiles(area) * kPeriod);
+    if (VisionTower::present(meta)) out->gen_patches = 40960;
     out->gen_video = 1;
     return RAD_OK;
 }

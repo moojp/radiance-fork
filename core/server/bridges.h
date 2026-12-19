@@ -929,7 +929,8 @@ public:
                 std::shared_ptr<mm::Item>* out, std::string* why) override {
         if (!accepts(k)) { if (why) *why = "this kind of media is not served"; return RAD_E_UNSUPPORTED; }
         if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
-        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why);
+        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why,
+                                                    opts.max_pixels);
         mm::ImageMode mode;
         mode.kind = (int32_t)opts.image_mode;
         mode.base_size = opts.image_base_size;

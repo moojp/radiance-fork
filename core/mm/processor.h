@@ -474,13 +474,15 @@ public:
      * checkpoint's picture modes where it has more than one (Unlimited-OCR). */
     int image(const uint8_t* bytes, size_t n, int32_t image_tokens, std::shared_ptr<Item>* out,
               std::string* why, int64_t max_pixels = 0, const ImageMode& mode = ImageMode{}) const;
-    int video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out, std::string* why) const;
+    int video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out, std::string* why,
+              int64_t max_frame_pixels = 0) const;
 
     /* image() from a decoded frame: a keyframe's canvas frame (IMultimodal::prepare_frame), or a
      * test's synthetic one. */
     int image_from(const Frame& f, std::shared_ptr<Item>* out, std::string* why,
                    const ImageMode& mode = ImageMode{}) const;
-    int video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
+    int video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                   int64_t max_frame_pixels = 0) const;
 
     /* Media for a video generator's VAE encoders (RadVideoGenDecl), decoded under `image`'s guard.
      * A reference picture, scaled with its aspect kept to sides that are multiples of `ratio`, the

@@ -847,11 +847,17 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             put(out, t.substr(p + kSlot.size()), true);
         };
         if ((ref2va || has_keys) && deps_.mm && deps_.mm->accepts(MediaKind::Image)) {
-            /* Every picture is processed before any token is laid down. ComfyUI also shows the text
-             * encoder a video's frames at 2 fps, which this does not. */
+            /* Every picture (and every reference video when the tower accepts video, at 2 fps
+             * with `<T.T seconds>` timestamps as ComfyUI does) is processed before any token is
+             * laid down. */
             std::vector<std::shared_ptr<mm::Item>> pics;
+            std::vector<std::shared_ptr<mm::Item>> vids;
             MediaOpts mo;
             mo.max_pixels = (int64_t)W * (int64_t)H;   /* scaled to the video's area */
+            MediaOpts mo_vid;
+            mo_vid.max_pixels = info.max_enc_side > 0
+                                    ? (int64_t)info.max_enc_side * (int64_t)info.max_enc_side
+                                    : (int64_t)W * (int64_t)H;
             /* A keyframe is shown to the tower as well as pinned, as its canvas frame. */
             auto anchor = [](const gen::VideoRefMedia& m) {
                 return m.kind == gen::VideoRefMedia::IMAGE ||
@@ -862,21 +868,31 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 return m.kind == gen::VideoRefMedia::FIRST_FRAME ||
                        m.kind == gen::VideoRefMedia::LAST_FRAME;
             };
+            const bool want_vids = ref2va && deps_.mm->accepts(MediaKind::Video);
             for (size_t i = 0; i < r->refs.size(); ++i) {
                 const gen::VideoRefMedia& m = r->refs[i];
-                if (!anchor(m)) continue;
-                std::shared_ptr<mm::Item> it;
-                std::string why;
-                int rc;
-                if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
-                    rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
-                else {
+                if (anchor(m)) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
+                    int rc;
+                    if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
+                        rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
+                    else {
+                        const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
+                        rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    }
+                    if (rc < 0 || !it)
+                        return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
+                    pics.push_back(std::move(it));
+                } else if (want_vids && m.kind == gen::VideoRefMedia::VIDEO) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
                     const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
-                    rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    const int rc = deps_.mm->prepare(MediaKind::Video, bytes, mo_vid, &it, &why);
+                    if (rc < 0 || !it)
+                        return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
+                    vids.push_back(std::move(it));
                 }
-                if (rc < 0 || !it)
-                    return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
-                pics.push_back(std::move(it));
             }
             auto has_soundtrack = [&](int32_t idx) {
                 for (const gen::VideoRefMedia& m : r->refs)
@@ -885,7 +901,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             };
             put(&r->tokens, t.substr(0, p), true);
             std::shared_ptr<mm::PromptMedia> media;
-            if (!pics.empty()) media = std::make_shared<mm::PromptMedia>();
+            if (!pics.empty() || !vids.empty()) media = std::make_shared<mm::PromptMedia>();
             size_t i = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (!anchor(m)) continue;
@@ -898,11 +914,20 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 media->items.push_back(std::move(pl));
             }
             int audio_ord = 0;
+            size_t vi = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::VIDEO) continue;
                 if (has_soundtrack(m.index))
                     put(&r->tokens, "<Audio " + std::to_string(++audio_ord) + ">: ", false);
                 put(&r->tokens, "<Video " + std::to_string(m.index) + ">: ", false);
+                if (vi < vids.size()) {
+                    mm::Placed pl;
+                    pl.item = vids[vi++];
+                    pl.tok = (int32_t)r->tokens.size();
+                    r->tokens.insert(r->tokens.end(), pl.item->expand.begin(),
+                                     pl.item->expand.end());
+                    media->items.push_back(std::move(pl));
+                }
             }
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::AUDIO) continue;

@@ -693,12 +693,17 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
     CHECK_EQ((int)g.refs[3].kind, (int)gen::VideoRefMedia::AUDIO);
     CHECK_EQ(g.refs[3].enc_n, (int64_t)850);
 
-    /* The prompt speaks every reference before the words, in the reference's order. */
+    /* The prompt speaks every reference before the words, in the reference's order, with the
+     * picture's and video's vision token runs placed right after their labels. */
     std::vector<int32_t> want;
     append_chars(want, "<v><Picture 1>: ");
     want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
-    append_chars(want, "<Audio 1>: <Video 1>: <Audio 2>: fox");
+    append_chars(want, "<Audio 1>: <Video 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Audio 2>: fox");
     CHECK(g.tokens == want);
+    REQUIRE(g.media != nullptr);
+    CHECK_EQ(g.media->items.size(), (size_t)2);
 }
 
 /* Keyframes (task fl2va): a first and a last frame reach the generator as FIRST_FRAME and
