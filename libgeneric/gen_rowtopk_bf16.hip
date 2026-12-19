@@ -521,7 +521,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void r4dchain_rowtopk
 // ballot-filtered streaming bitonic merges (zero per-lane candidate array, coalesced output writes).
 __device__ __forceinline__ void gen_rowtopk_stage2_body(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
+    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ IDS) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -548,10 +548,10 @@ __device__ __forceinline__ void gen_rowtopk_stage2_body(
   if (lane < R) {
     const float v = a ? tk_val(a) : -INFINITY;
     OV[(size_t)m * R + lane] = v;
-    OI[(size_t)m * R + lane] = a ? tk_idx(a) + off : 0;
+    OI[(size_t)m * R + lane] = a ? (IDS ? IDS[tk_idx(a)] : tk_idx(a) + off) : 0;
     if (OP) {
       float* const q = OP + ((size_t)m * R + lane) * 2;
-      const int id = a ? tk_idx(a) + off : -1;
+      const int id = a ? (IDS ? IDS[tk_idx(a)] : tk_idx(a) + off) : -1;
       __builtin_memcpy(q, &id, sizeof(int));
       q[1] = v;
     }
@@ -559,14 +559,14 @@ __device__ __forceinline__ void gen_rowtopk_stage2_body(
 }
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_stage2_kernel(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
-    gen_rowtopk_stage2_body(P, OV, OI, OP, off, R, n);
+    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ IDS) {
+    gen_rowtopk_stage2_body(P, OV, OI, OP, off, R, n, IDS);
 }
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void r4dchain_rowtopk_stage2(
     const unsigned long long* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
-    float* __restrict__ OP, int off, int R, int n) {
+    float* __restrict__ OP, int off, int R, int n, const int* __restrict__ IDS) {
     gen_chain_wait_vec();
-    gen_rowtopk_stage2_body(P, OV, OI, OP, off, R, n);
+    gen_rowtopk_stage2_body(P, OV, OI, OP, off, R, n, IDS);
     gen_chain_done();
 }
 
@@ -598,6 +598,7 @@ static int rowtopk_stage1_wpb(int M, int nch) {
 // so ranks can agree on a global top-R without gathering the plane.
 static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi, long outp,
                                      int M, int N, int R, int RC, int NCH, int PT1, int off,
+                                     long ids_addr,
                                      RadStream stream, bool chain = false) {
   int emit_rc = RAD_OK;
   // R <= PT2 is what makes stage 2 exact for any candidates; a real limit, so checked, not
@@ -631,7 +632,7 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
   return GEN_EMIT(stream, (chain ? r4dchain_rowtopk_stage2 : gen_rowtopk_stage2_kernel),
                   dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,
                   (const unsigned long long*)partial, (float*)outv, (int*)outi,
-                  (float*)outp, off, R, nch * RC);
+                  (float*)outp, off, R, nch * RC, (const int*)(uintptr_t)ids_addr);
 }
 
 // ============================================================ the vocab-parallel merge
@@ -705,7 +706,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void r4dchain_rowtopk_merge(
 }
 
 
-enum { T_X = 0, T_IDX, T_VAL, T_PAIRS };
+enum { T_X = 0, T_IDX, T_VAL, T_PAIRS, T_IDS };
 
 static int topk_params(const RadArgs* a,
                        const RadTensor** x, const RadTensor** idx, const RadTensor** val,
@@ -792,6 +793,10 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
     const RadTensor* pairs = gen_opt(a, T_PAIRS);
     const long long off = gen_geti_or(a, "vocab_off", 0);
     if (off < 0) return GEN_NO(RAD_E_SHAPE);
+    /* Optional ids table: report ids[column] instead of column + vocab_off. */
+    const RadTensor* ids = gen_opt(a, T_IDS);
+    if (ids && (ids->dtype != RAD_I32 || !gen_contig(ids) || gen_numel(ids) < N))
+        return GEN_NO(RAD_E_SHAPE);
     if (pairs) {
         if (pairs->dtype != RAD_F32 || !gen_contig(pairs)) return GEN_NO(RAD_E_STRIDE);
         if (gen_numel(pairs) < M * R * 2) return GEN_NO(RAD_E_SHAPE);
@@ -801,7 +806,8 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rowtopk_bf16_sharded_emit(gen_addr(x), (long)(uintptr_t)a->scratch, gen_addr(val),
                                      gen_addr(idx), pairs ? gen_addr(pairs) : 0,
-                                     (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);
+                                     (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off,
+                                     ids ? (long)gen_addr(ids) : 0, stream, ch);
 }
 
 /* ------------------------------------------------------------------ row_topk_merge
@@ -924,7 +930,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void gen_rowtopk_f32_
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     const unsigned long long* __restrict__ P, const float* __restrict__ X, long long ld,
     float* __restrict__ OV, int* __restrict__ OI, float* __restrict__ OP, long long off, int R,
-    int n) {
+    int n, const int* __restrict__ IDS) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -952,7 +958,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     // A zero key is an empty slot (the row has fewer than R columns), libref's id -1.
     const int   col = a ? tk_idx(a) : -1;
     const float v   = a ? X[(size_t)m * (size_t)ld + col] : -INFINITY;
-    const int   id  = a ? (int)((long long)col + off) : -1;
+    const int   id  = a ? (IDS ? IDS[col] : (int)((long long)col + off)) : -1;
     OV[(size_t)m * R + lane] = v;
     OI[(size_t)m * R + lane] = id;
     if (OP) {
@@ -1011,6 +1017,10 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
     if (gen_numel(pairs) < M * R * 2) return GEN_NO(RAD_E_SHAPE);
   }
   const long long off = gen_geti_or(a, "vocab_off", 0);
+  /* `ids`: column c reports ids[c] (a shortlist head's token ids) in place of c + vocab_off. */
+  const RadTensor* ids = gen_opt(a, T_IDS);
+  if (ids && (ids->dtype != RAD_I32 || !gen_contig(ids) || gen_numel(ids) < N))
+    return GEN_NO(RAD_E_SHAPE);
 
   const int nch = (int)((N + GEN_TOPK_F32_CH - 1) / GEN_TOPK_F32_CH);
   const int64_t need = (int64_t)M * nch * R * (int64_t)sizeof(unsigned long long);
@@ -1033,7 +1043,7 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
   return GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,
                   (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,
                   (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R,
-                  nch * (int)R);
+                  nch * (int)R, ids ? (const int*)ids->data : (const int*)nullptr);
 }
 
 // ============================================================== logit_rerank

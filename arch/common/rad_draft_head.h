@@ -32,22 +32,26 @@ struct DraftTopK {
      * row_topk and all_gather/row_topk_merge use declare_topk + declare_gather_merge. */
     int declare_topk(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
                      const char* dtype, bool is_sharded,
-                     rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair) {
+                     rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair, rad_buf ids = 0) {
         sharded     = is_sharded;
         pair_always = false;
         merge_topk  = true;
+        /* Optional id table for a shortlist. */
+        rad_op h = sharded
+            ? RAD_OP(b, "row_topk",
+                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
+                                RAD_INT("R", R), RAD_INT("vocab_off", g.vocab_off),
+                                RAD_STR("dtype", dtype)),
+                     RAD_NOWEIGHTS)
+            : RAD_OP(b, "row_topk",
+                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
+                                RAD_INT("R", R), RAD_STR("dtype", dtype)),
+                     RAD_NOWEIGHTS);
         op_topk = sharded
-            ? rw(b, RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
-                               RAD_INT("R", R), RAD_INT("vocab_off", g.vocab_off),
-                               RAD_STR("dtype", dtype)),
-                    RAD_NOWEIGHTS),
-                 { dlog }, { idx, val, pair })
-            : rw(b, RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
-                               RAD_INT("R", R), RAD_STR("dtype", dtype)),
-                    RAD_NOWEIGHTS),
-                 { dlog }, { idx, val });
+            ? (ids ? rw(b, h, { dlog, ids }, { idx, val, pair })
+                   : rw(b, h, { dlog }, { idx, val, pair }))
+            : (ids ? rw(b, h, { dlog, ids }, { idx, val })
+                   : rw(b, h, { dlog }, { idx, val }));
         return op_topk ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -73,8 +77,10 @@ struct DraftTopK {
 
     int declare_merge(RadBuilder* b, const Geom& g, int64_t max_m, int64_t n_cols, int64_t R,
                       const char* dtype, const char* merge_dtype, bool is_sharded,
-                      rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair, rad_buf gath) {
-        RAD_ARCH_TRY(declare_topk(b, g, max_m, n_cols, R, dtype, is_sharded, dlog, idx, val, pair));
+                      rad_buf dlog, rad_buf idx, rad_buf val, rad_buf pair, rad_buf gath,
+                      rad_buf ids = 0) {
+        RAD_ARCH_TRY(declare_topk(b, g, max_m, n_cols, R, dtype, is_sharded, dlog, idx, val, pair,
+                                  ids));
         return declare_gather_merge(b, g, max_m, R, merge_dtype, pair, gath, idx, val);
     }
 
@@ -132,8 +138,11 @@ struct DraftTopK {
     }
 
     void step_topk(RadCtx* c, int64_t S, rad_buf dlog, rad_buf idx, rad_buf val,
-                   rad_buf pair) const {
-        if (sharded || pair_always)
+                   rad_buf pair, rad_buf ids = 0) const {
+        if (ids) {
+            RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
+                        (sharded || pair_always) ? brows(pair, S) : RAD_NONE, RAD_B(ids));
+        } else if (sharded || pair_always)
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         brows(pair, S));
         else
@@ -290,8 +299,8 @@ struct DraftHeadQ2 {
 
     void step_topk_rerank_merge(RadCtx* c, int64_t S, rad_buf x_in, rad_buf dlog,
                                 rad_buf idx, rad_buf val, rad_buf pair, rad_buf gath,
-                                rad_weight w_lm = 0) const {
-        topk.step_topk(c, S, dlog, idx, val, pair);
+                                rad_weight w_lm = 0, rad_buf ids = 0) const {
+        topk.step_topk(c, S, dlog, idx, val, pair, ids);
         if (op_drerank) {
             const RadOperand p_out = topk.sharded ? brows(pair, S) : RAD_NONE;
             RAD_ISSUE_N(c, op_drerank, S, brows(x_in, S), RAD_W(w_lm), brows(idx, S),

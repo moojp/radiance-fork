@@ -438,9 +438,36 @@ TEST(a_row_order_reads_the_rows_in_that_order) {
         }
     }
 
-    /* An order of another length than the entry's rows is refused. */
+    /* Whole weights require an order with exactly their row count. */
     w.row_order = { 1, 0 };
     std::string why;
     CHECK_EQ(share(w, 6, 8, 3, 0, s, &why), RAD_E_SHAPE);
+    w.row_order = { 0, 1, 2, 3, 4, 5, 0 };
+    CHECK_EQ(share(w, 6, 8, 3, 0, s, &why), RAD_E_SHAPE);
     CHECK(why.find("row order") != std::string::npos);
+}
+
+/* A shorter view reads only the rows named by its order. */
+TEST(a_row_selection_reads_only_the_rows_it_names) {
+    const RadEncoding e = rad_enc_plain(RAD_BF16);
+    WeightInfo w = decl(e, { 0 }, 3, 8, RAD_SHARD_NONE, 1);
+    w.select_of = 6;
+    w.row_order = { 1, 2, 4 };
+    PlaneShare s[RAD_ENC_MAX_PLANES];
+    REQUIRE_EQ(share(w, 6, 8, 1, 0, s), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+    CHECK_EQ(s[0].rects[0].row0, (int64_t)1);
+    CHECK_EQ(s[0].rects[0].rows, (int64_t)2);
+    CHECK_EQ(s[0].rects[1].row0, (int64_t)4);
+    CHECK_EQ(s[0].rects[1].rows, (int64_t)1);
+    CHECK_EQ(s[0].dense_bytes(), (int64_t)(3 * 8 * 2));
+
+    w.row_order = { 1, 2 };
+    std::string short_order;
+    CHECK_EQ(share(w, 6, 8, 1, 0, s, &short_order), RAD_E_SHAPE);
+
+    /* A row past the entry's is refused. */
+    w.row_order = { 1, 2, 6 };
+    std::string why;
+    CHECK_EQ(share(w, 6, 8, 1, 0, s, &why), RAD_E_SHAPE);
 }

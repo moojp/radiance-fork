@@ -13,7 +13,10 @@
 #include "plugin_loader.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <set>
+#include <unistd.h>
 
 /* ==================================================================== the plugin under test */
 #include "../arch/mistrallarge5/mistrallarge5.cpp"
@@ -844,6 +847,38 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
                                  rank, world);
             CHECK_PASSES(b, v6);
         }
+}
+
+TEST(mistrallarge5_draft_vocab_aligns_ranked_ids) {
+    char path[] = "/tmp/rad-draft-vocab-XXXXXX";
+    const int fd = mkstemp(path);
+    REQUIRE(fd >= 0);
+    close(fd);
+    {
+        std::ofstream f(path);
+        for (int i = 0; i < 17; ++i) f << 100 - i << '\n';
+        f << "100\n-1\n2000\n";
+    }
+    RadModelMeta meta = Chonk::base();
+    RadParam opts[2]{};
+    opts[0].key = "draft-vocab";
+    opts[0].kind = RAD_P_STR;
+    opts[0].sval = path;
+    opts[1].key = "draft-vocab-rows";
+    opts[1].kind = RAD_P_INT;
+    meta.options = opts;
+    meta.n_options = 2;
+    rad::arch::Geom g{};
+    g.n_vocab_all = 1024;
+    std::vector<int32_t> ids;
+    REQUIRE_EQ(mistrallarge5::read_draft_vocab(&meta, g, &ids), RAD_OK);
+    REQUIRE_EQ(ids.size(), (size_t)16);
+    CHECK_EQ(ids.front(), 85);
+    CHECK_EQ(ids.back(), 100);
+    opts[1].ival = 8;
+    REQUIRE_EQ(mistrallarge5::read_draft_vocab(&meta, g, &ids), RAD_OK);
+    CHECK(ids.empty());
+    std::remove(path);
 }
 
 RAD_TEST_MAIN()

@@ -43,6 +43,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace rad {
 namespace arch {
@@ -60,12 +61,24 @@ struct Ml5Mtp {
         rad_buf    dq = 0, ds = 0, dsum = 0, dlog = 0, didx = 0, dval = 0;
         rad_buf    dpair = 0, dgath = 0;
         rad_buf    couple_draws = 0, couple_state = 0;
+        /* Optional shortlist of head rows and their token ids. */
+        rad_buf             sl_ids = 0;
+        std::vector<int32_t> vocab;
     };
     static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
     static constexpr int64_t kDraftTopR = 8;
     static constexpr const char* kPre = "mtp_layers.0";
 
     static const char* head_name(Names& nm) { return nm.f("draft_head.weight"); }
+
+    void upload_vocab(RadCtx* c) const {
+        if (!w.sl_ids) return;
+        void* dst = rad_buf_ptr(c, w.sl_ids);
+        if (!dst || rad_memcpy_async(dst, w.vocab.data(),
+                                     (int64_t)(w.vocab.size() * sizeof(int32_t)),
+                                     rad_stream(c)) < 0)
+            rad_step_fail(c, "mistrallarge5: the draft vocabulary's table did not upload");
+    }
 
     Names   nm{ "mtp" };
     Geom    g{};
@@ -342,25 +355,36 @@ struct Ml5Mtp {
         q2 = w.dq && w.ds && w.dsum && w.dlog && w.didx && w.dval;
         for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i) op_couple[i] = 0;
         if (q2) {
-            const bool dh_shard = vocab_head_sharded(g) && w.dpair && w.dgath;
+            /* A shortlist is replicated, so its top-R is already global. */
+            const bool sl = !w.vocab.empty();
+            const bool dh_shard = !sl && vocab_head_sharded(g) && w.dpair && w.dgath;
             const int dh_split = dh_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-            const int64_t hrows = dh_shard ? g.n_vocab : g.n_vocab_all;
+            const int64_t hrows = sl ? (int64_t)w.vocab.size()
+                                     : (dh_shard ? g.n_vocab : g.n_vocab_all);
             RAD_ARCH_TRY(dhead.declare_weights(b, head_name(nm), nm.f("draft_head.scale"), hrows, E,
                                                dh_split, grp_layer(layer), false, true));
+            if (sl) {
+                /* Select the shortlist rows in both head planes. */
+                RAD_ARCH_TRY(rad_weight_row_order(b, dhead.w_dh, w.vocab.data(), hrows));
+                RAD_ARCH_TRY(rad_weight_row_order(b, dhead.w_dhs, w.vocab.data(), hrows));
+            }
             RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_logit_rows, hrows, hidden, w.dq, w.ds,
                                             w.dsum, w.dlog));
             RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_logit_rows, hrows, kDraftTopR, "bf16",
-                                                 dh_shard, w.dlog, w.didx, w.dval, w.dpair));
-            if (dh_shard || g.world <= 1)
+                                                 dh_shard, w.dlog, w.didx, w.dval, w.dpair,
+                                                 sl ? w.sl_ids : 0));
+            if (!sl && (dh_shard || g.world <= 1))
                 RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_logit_rows, kDraftTopR, g.n_vocab,
                                                   dh_shard, w.head, hidden, w.didx, w.dval,
                                                   w.dpair));
-            RAD_ARCH_TRY(dhead.topk.declare_gather_merge(b, g, g.max_logit_rows, kDraftTopR, "bf16",
-                                                         w.dpair, w.dgath, w.didx, w.dval));
+            if (!sl)
+                RAD_ARCH_TRY(dhead.topk.declare_gather_merge(b, g, g.max_logit_rows, kDraftTopR,
+                                                             "bf16", w.dpair, w.dgath, w.didx,
+                                                             w.dval));
             if (w.couple_draws || w.couple_state) {
                 if (!w.couple_draws || !w.couple_state || g.max_spec < 1 ||
-                    g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS || !dhead.op_drerank ||
-                    (g.world > 1 && !dhead.topk.op_merge))
+                    g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS || (!sl && !dhead.op_drerank) ||
+                    (g.world > 1 && !sl && !dhead.topk.op_merge))
                     return RAD_E_UNSUPPORTED;
                 if (!rad_op_declared(b, "mtp_couple_propose")) {
                     fprintf(stderr, "radiance: mistrallarge5: load spechub kernels for "
@@ -510,9 +534,10 @@ struct Ml5Mtp {
             RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
         }
         if (q2) {
+            upload_vocab(c);
             dhead.step_logits(c, L, hidden, w.dq, w.ds, w.dsum, w.dlog);
             dhead.step_topk_rerank_merge(c, L, hidden, w.dlog, w.didx, w.dval, w.dpair, w.dgath,
-                                         w.head);
+                                         w.head, w.sl_ids);
             if (op_couple[0]) {
                 const int rd = batch->draft_pass < 0 ? 1 : batch->draft_pass;
                 RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(w.didx, L), brows(w.dval, L),

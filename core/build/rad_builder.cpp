@@ -139,7 +139,9 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
     if (!name || !*name || !d) return err(RAD_E_INVAL, "decl_weight: null name or declaration");
 
     std::string n = scoped(name);
-    if (weight_by_name_.count(n))
+    const bool same_view = d->source && *d->source && std::strcmp(d->source, name) == 0 &&
+                           d->planes && *d->planes;
+    if (weight_by_name_.count(n) && !same_view)
         return err(RAD_E_DUPLICATE, "weight '%s' declared twice; the container has one entry "
                                     "for that name and two declarations cannot both own it",
                    n.c_str());
@@ -255,7 +257,23 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
                              rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
-        if (w.enc_known && !unsized && whole && !reshape && (k == 0 || w.n_sel == 1) &&
+        /* A shorter explicit-source view is a row selection. */
+        const bool view = d->source && *d->source;
+        bool row_planes = true;
+        for (int q = 0; q < w.n_sel; ++q) {
+            const RadEncPlane& pq = w.enc.plane[w.sel[q]];
+            /* Sub-byte rows must contain whole bytes. */
+            const bool whole_row = w.sel_cols[q] > 0 &&
+                                   w.sel_cols[q] * rad_dtype_bits(pq.dtype) % 8 == 0;
+            const bool rows = pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
+                              (w.n_sel > 1 || rad_dtype_bits(pq.dtype) >= 8 || whole_row);
+            row_planes = row_planes && (rows || (w.n_sel > 1 && pq.kind == RAD_PLANE_TABLE));
+        }
+        const int64_t lr = w.n_sel == 1 ? fr : sr, lc = w.n_sel == 1 ? fc : sc;
+        const bool select = view && w.enc_known && !unsized && whole && !reshape && row_planes &&
+                            lc == vc && vr < lr;
+        if (select) w.select_of = lr;
+        if (w.enc_known && !unsized && whole && !reshape && !select && (k == 0 || w.n_sel == 1) &&
             (w.n_sel == 1 ? (fr != vr || fc != vc) : (sr != vr || sc != vc)))
             return err(RAD_E_SHAPE, "weight '%s' is declared [%lld, %lld], and %s of '%s' is "
                                     "[%lld, %lld]", n.c_str(), (long long)vr, (long long)vc,
@@ -1105,23 +1123,30 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
                          "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
         return RAD_E_INVAL;
     }
-    if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {
+    /* Sub-byte rows are movable only when each row is whole bytes. */
+    int64_t row_elems = 1;
+    for (uint32_t i = 1; i < d.rank; ++i) row_elems *= d.shape[i];
+    const int bits = rad_dtype_bits(d.dtype);
+    const bool whole_bytes = bits >= 8 || (d.rank >= 2 && bits > 0 && row_elems * bits % 8 == 0);
+    if (d.rank < 1 || n != d.shape[0] || !whole_bytes) {
         err(RAD_E_SHAPE, "weight '%s': a row order of %lld rows over a declared dim 0 of %lld (%s); "
-                         "it names every row once, of whole-byte elements", w.name.c_str(),
+                         "it names every row once, of whole-byte rows", w.name.c_str(),
             (long long)n, d.rank >= 1 ? (long long)d.shape[0] : 0LL, rad_dtype_name(d.dtype));
         return RAD_E_SHAPE;
     }
-    std::vector<uint8_t> seen((size_t)n, 0);
+    /* Each selected source row is named at most once. */
+    const int64_t limit = w.select_of > 0 ? w.select_of : n;
+    std::vector<int32_t> sorted(order, order + n);
+    std::sort(sorted.begin(), sorted.end());
     for (int64_t i = 0; i < n; ++i) {
-        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) {
-            err(RAD_E_INVAL, "weight '%s': the row order is not a permutation of [0, %lld) "
-                             "(row %lld names %d)", w.name.c_str(), (long long)n, (long long)i,
-                (int)order[i]);
+        if (sorted[i] < 0 || sorted[i] >= limit || (i && sorted[i] == sorted[i - 1])) {
+            err(RAD_E_INVAL, "weight '%s': the row order names row %d %s", w.name.c_str(),
+                (int)sorted[i], sorted[i] < 0 || sorted[i] >= limit ? "outside the entry"
+                                                                     : "twice");
             return RAD_E_INVAL;
         }
-        seen[(size_t)order[i]] = 1;
     }
-    bool ident = true;
+    bool ident = w.select_of == 0;
     for (int64_t i = 0; ident && i < n; ++i) ident = order[i] == i;
     if (ident) w.row_order.clear();
     else       w.row_order.assign(order, order + n);
@@ -3164,6 +3189,14 @@ int Builder::finish() {
                                  "declare the map first (rad_weight_encoding)", w.name.c_str(),
                     w.source.c_str(), rad_dtype_name(w.decl.dtype));
         }
+
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.select_of > 0 && w.row_order.empty())
+            err(RAD_E_SHAPE, "weight '%s' is declared %lld of the %lld rows of '%s' and names no "
+                             "rows (rad_weight_row_order)", w.name.c_str(),
+                (long long)w.decl.shape[0], (long long)w.select_of, w.source.c_str());
+    }
 
     if (prog_.drafter.kind == RAD_DRAFT_BLOCK && !prog_.drafter_tree &&
         (prog_.drafter.block < prog_.drafter.depth ||

@@ -1069,6 +1069,8 @@ int ref_row_topk(const RadArgs* a, RadStream) {
      * [M, R, 2] plane an all_gather moves (int32 id bits in the first float slot, then the value).
      * Both absent is the single-rank top-R. */
     const RadTensor* pairs = t_in(a, 3);
+    /* `ids`: column c reports ids[c] (a shortlist head's token ids) in place of c + vocab_off. */
+    const RadTensor* ids = t_in(a, 4);
     const int64_t off = p_int(a, "vocab_off", 0);
     const int64_t N = p_int(a, "N", x->rank >= 2 ? x->shape[x->rank - 1] : 0);
     const int64_t R = p_int(a, "R", 1);
@@ -1076,6 +1078,9 @@ int ref_row_topk(const RadArgs* a, RadStream) {
     const int64_t M = numel(x) / N;
     if (M <= 0 || numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
     if (pairs && (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2)) return RAD_E_SHAPE;
+    if (ids && (ids->dtype != RAD_I32 || numel(ids) < N || laststride(ids) != 1))
+        return RAD_E_SHAPE;
+    const int32_t* const tab = ids ? (const int32_t*)ids->data : nullptr;
 
     REF_PAR_FOR(M * N * R)
     for (int64_t m = 0; m < M; ++m) {
@@ -1084,7 +1089,7 @@ int ref_row_topk(const RadArgs* a, RadStream) {
         int64_t pi = -1;
         for (int64_t r = 0; r < R; ++r) {
             const bool ok = topk_next(x, xb, xs, N, &pv, &pi);
-            const int64_t id = ok ? pi + off : -1;
+            const int64_t id = !ok ? -1 : tab ? (int64_t)tab[pi] : pi + off;
             st_int(idx->dtype, idx->data, rowoff(idx, m, R) + r * laststride(idx), id);
             stt(val, rowoff(val, m, R) + r * laststride(val), ok ? pv : -INFINITY);
             if (pairs) {
