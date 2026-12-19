@@ -1,7 +1,7 @@
 /* rad_op_schemas.h -- canonical op schema table shared by the core kernel libraries.
  *
  * Every kernel plugin loaded together must declare every shared op with identical parameters and
- * operands (core/plugin/loader.cpp, schema_same). Keeping the 447 op schemas once here in abi/
+ * operands (core/plugin/loader.cpp, schema_same). Keeping the 448 op schemas once here in abi/
  * (installed into radiance::abi for out-of-tree builds) eliminates 5x duplication across libref,
  * libavx, libr4d, libhalo and libr3d and makes cross-library schema drift impossible.
  *
@@ -353,6 +353,7 @@ static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_304[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_305[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_306[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("mult"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_307[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("scale"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -928,6 +929,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "hc_cast_tgate_add", RAD_SCH_ARR(kRadSp_295), RAD_SCH_ARR(kRadSo_331), "Fused CAST sequence-latched and per-token multi-gate steering in a single stream pass." },
     { "hc_enter", RAD_SCH_ARR(kRadSp_100), RAD_SCH_ARR(kRadSo_112), "h[s] = x for each of the hc streams -- the wide residual stream's first value. Shares `hc_write`'s parameter list." },
     { "hc_project", RAD_SCH_ARR(kRadSp_101), RAD_SCH_ARR(kRadSo_113), "Control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or h[s] += scale * v for negative `on`, over each of the hc streams. Optional `vsep` (default 0, or n for per-stream tables) offsets stream s by s * vsep. A row whose flag is 0 is not read and not written, so an unprojected request is byte-identical to a deployment with no vector loaded. Positive flag `sw` reads `v + (sw - 1) + s * vsep` (1 is `v` itself); negative `sw` reads `v + (-sw - 1) + s * vsep` (-1 is `v` itself), contiguous f32." },
+    { "hc_project_mean", RAD_SCH_ARR(kRadSp_307), RAD_SCH_ARR(kRadSo_113), "GLP's fold-site control vector: with m the mean of a row's hc streams, h[s] -= scale * (m . v) * v for every stream s of a row whose `on` flag is nonzero -- one term for all of the row's streams, which moves their mean by the projection of the mean. `v` is one contiguous f32 direction. The mean, dot and subtraction run in f32 and each stream is rounded once; a row whose flag is 0 is not read and not written." },
     { "hc_read", RAD_SCH_ARR(kRadSp_102), RAD_SCH_ARR(kRadSo_114), "The read half of a gated residual. N = grouped_rmsnorm(h) -- one rsqrt per `n`-wide stream, one gain of hc*n over all of them, `w + wadd`; g = sigmoid(mix_up @ silu(mix_down @ N / hc)); x = mean over the hc streams of g * N. With `inject_w`, inj[s] = 2*sigmoid(inject_w[s] . N / hc) -- the per-branch gains hc_write consumes. With `q`, x is also emitted block-scaled fp8, quantised from the NARROWED x and not from the accumulator. With `rotate` (and `group`), `rq` and `rscale` carry had_quant_act_fp8 of the same stored x: each scale group rotated by an unnormalised Hadamard before its absmax, for a consumer whose weight carries the rotation. An int8 `q` or `rq` takes int8 codes instead (scale absmax / 127), quant_act_i8g's and had_quant_act_i8g's. `mix` names the mixing matrices' STORED format, \\\"bf16\\\" or \\\"e4m3\\\"; the arithmetic is the same and an oracle reads either as the dense tensor its kernel's inverse returns." },
     { "hc_token_gate_add", RAD_SCH_ARR(kRadSp_294), RAD_SCH_ARR(kRadSo_330), "Per-token multi-gate steering: additive, norm_preserving, clamped_norm_preserving, or geodesic_cosine_clamp via optional gsteer and gate_mask, returning untouched when inactive." },
     { "hc_token_gate_eval", RAD_SCH_ARR(kRadSp_292), RAD_SCH_ARR(kRadSo_328), "Per-token multi-gate evaluator: computes centered-normalized cosine soft-ramp alphas (or raw exceedance when raw_mode!=0) into row_gates[M, n_gates] on active decode phases." },

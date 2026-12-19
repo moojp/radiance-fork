@@ -1,5 +1,5 @@
 // r4d_hc_bf16.hip -- the gated residual (hyper-connections): hc_enter, hc_read,
-// hc_write and hc_project.
+// hc_write, hc_project and hc_project_mean.
 //
 // Qwen4-Exp carries a residual stream `hc` times the model width, with no pre-norm and no residual
 // add: every block reads a data-dependent mix of the hc sub-streams and writes its output back into
@@ -591,6 +591,49 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
 
     const float g = s_g[0];
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+}
+
+/* ============================================================== hc_project_mean
+ *
+ * GLP's fold-site control vector (core/cvec.cpp, read_glp): with m the mean of a row's hc streams,
+ * h[s] -= scale * (m . v) * v for every stream s of a row whose `on` flag is nonzero. Subtracting
+ * the one term from every stream moves the mean by exactly that projection, which is the format's
+ * operation; hc_project's per-stream dot would remove each stream's own component instead. So the
+ * workgroup is the whole row, and the mean, the dot and the subtraction stay in f32 until each
+ * stream is rounded once. A zero flag is not read and not written. */
+__global__ __launch_bounds__(kThreads)
+void hc_project_mean_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
+                            const int32_t* __restrict__ on, long rows, long n, int hc, long hrow,
+                            float scale) {
+    const long r = blockIdx.x;
+    if (r >= rows || on[r] == 0) return;
+    unsigned short* hp = h + r * hrow;
+
+    float acc = 0.0f;
+    for (long i = threadIdx.x; i < n; i += kThreads) {
+        float m = 0.0f;
+        for (int c = 0; c < hc; ++c) m += bf2f(hp[(long)c * n + i]);
+        acc += (m / (float)hc) * v[i];
+    }
+    __shared__ float s_g[kWaves];
+    const float w = r4d_wave_sum(acc);
+    if ((threadIdx.x % kWave) == 0) s_g[threadIdx.x / kWave] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float g = 0.0f;
+        for (int k = 0; k < kWaves; ++k) g += s_g[k];
+        s_g[0] = g * scale;
+    }
+    __syncthreads();
+
+    const float g = s_g[0];
+    for (long i = threadIdx.x; i < n; i += kThreads) {
+        const float t = g * v[i];
+        for (int c = 0; c < hc; ++c) {
+            unsigned short* p = hp + (long)c * n + i;
+            *p = f2bf(bf2f(*p) - t);
+        }
+    }
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
@@ -7238,6 +7281,25 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
                     0, (unsigned short*)h->data, (const float*)v->data,
                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
                     (float)r4d_getf(a, "scale", 1.0));
+}
+
+/* The mean form takes hc_project's operands and one direction for every stream. */
+extern "C" int r4d_rad_hc_project_mean(const RadArgs* a, RadStream stream) {
+    const RadTensor* h  = r4d_opt(a, HCP_H);
+    const RadTensor* v  = r4d_opt(a, HCP_V);
+    const RadTensor* on = r4d_opt(a, HCP_ON);
+    if (!h || !v || !on) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(on, RAD_I32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    long long vrows = 0, onrows = 0;
+    if (r4d_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_project_mean_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
+                    (unsigned short*)h->data, (const float*)v->data, (const int32_t*)on->data,
+                    (long)rows, (long)n, (int)hc, (long)hrow, (float)r4d_getf(a, "scale", 1.0));
 }
 
 extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {

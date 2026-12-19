@@ -40,6 +40,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_write_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`:inout, `w`w, `mix_down`w, `mix_up`w, `inject_w`w?, `x`:inout, `inj`?, `q`?, `scale`?, `rq`?, `rscale`?, `inj_prev` (device-only: previous `hc_write` fused ahead of `hc_read`) |
 | `hc_project` | `M`(range) `n` `hc` `vsep`/opt `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
+| `hc_project_mean` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` (device-only: GLP's fold site, the streams' mean projected and the one term subtracted from every stream) |
 | `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `dtype` `ood_rank`/opt `ood_max_dist`:f64/opt `ood_norm`/opt | `h`, `rtbl`, `on` → `seq_route`, `ood_basis`?, `ood_inv_std`?, `trace_out`? |
 | `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `scale`:f64 `dtype` | `h`:inout, `v`, `on`, `seq_route`, `rmap`, `ecfg`? |
 | `hc_token_gate_eval` | `M`(range) `n` `hc` `n_gates` `dtype` `eval_mask`/opt `raw_mode`/opt | `h`, `gtbl`, `gcfg`, `on` → `row_gates` |

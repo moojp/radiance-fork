@@ -537,6 +537,7 @@ int     r4d_rad_attn_res_mix4   (const RadArgs*, RadStream);
 /* -- the gated residual (r4d_hc_bf16.hip) -- */
 int     r4d_rad_hc_enter       (const RadArgs*, RadStream);
 int     r4d_rad_hc_project     (const RadArgs*, RadStream);
+int     r4d_rad_hc_project_mean(const RadArgs*, RadStream);
 int     r4d_rad_hc_cast_route  (const RadArgs*, RadStream);
 int     r4d_rad_hc_cast_add    (const RadArgs*, RadStream);
 int     r4d_rad_hc_token_gate_eval(const RadArgs*, RadStream);

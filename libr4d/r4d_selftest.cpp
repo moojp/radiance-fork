@@ -9999,6 +9999,87 @@ static void hc_project_add_case(const Plugin& pl) {
          " off_rows_changed=" + std::to_string(touched));
 }
 
+/* hc_project_mean, against an f64 evaluation of h[s] -= scale * (m . v) * v with m the mean of
+ * the row's bf16 streams, at DeepSeek V4.1's width (n 5120, hc 4), an odd stream count and a
+ * narrow row. Each stream lies along v at its own amplitude, so a per-stream projection (which
+ * would leave every stream with no v component) or a missed one is far outside the tolerance.
+ * Rows whose switch is 0 must come back byte for byte. Tolerance as hc_project_case. */
+static void hc_project_mean_case(const Plugin& pl) {
+    const char* what = "hc_project_mean vs an f64 evaluation, and switched-off rows untouched";
+    const RadKernelInfo* r = require_row(pl, "hc_project_mean_bf16", what); if (!r) return;
+
+    struct Shape { int64_t M, n, hc; double scale; };
+    for (const Shape sh : { Shape{ 5, 5120, 4, 1.0 }, Shape{ 1, 5120, 4, 3.5 },
+                            Shape{ 4, 96, 3, 1.0 }, Shape{ 3, 128, 1, 0.5 } }) {
+        const int64_t M = sh.M, n = sh.n, hc = sh.hc, W = hc * n;
+        std::vector<float> v((size_t)n);
+        double nn = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            v[(size_t)i] = (float)std::sin(0.37 * (double)i + 0.1);
+            nn += (double)v[(size_t)i] * v[(size_t)i];
+        }
+        for (float& x : v) x = (float)((double)x / std::sqrt(nn));
+        std::vector<uint16_t> h((size_t)(M * W));
+        double hmax = 0.0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t c = 0; c < hc; ++c)
+                for (int64_t i = 0; i < n; ++i) {
+                    const double a = 2.0 + 3.0 * (double)c + 0.5 * (double)m;
+                    const double x = a * std::sqrt((double)n) * v[(size_t)i] +
+                                     0.5 * std::cos(0.11 * (double)(m * W + c * n + i));
+                    h[(size_t)(m * W + c * n + i)] = h_to_bf16((float)x);
+                    hmax = std::max(hmax, std::fabs(x));
+                }
+        std::vector<int32_t> on((size_t)M);
+        for (int64_t m = 0; m < M; ++m) on[(size_t)m] = (M == 1 || m % 2 == 0) ? 1 : 0;
+
+        std::vector<double> want((size_t)(M * W));
+        for (int64_t m = 0; m < M; ++m) {
+            double dot = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                double mean = 0.0;
+                for (int64_t c = 0; c < hc; ++c) mean += (double)h_bf16(h[(size_t)(m * W + c * n + i)]);
+                dot += mean / (double)hc * v[(size_t)i];
+            }
+            for (int64_t c = 0; c < hc; ++c)
+                for (int64_t i = 0; i < n; ++i) {
+                    const size_t k = (size_t)(m * W + c * n + i);
+                    want[k] = (double)h_bf16(h[k]) -
+                              (on[(size_t)m] ? sh.scale * dot * v[(size_t)i] : 0.0);
+                }
+        }
+
+        void* d_h = dput(h), *d_v = dput(v);
+        void* d_on = dput(on);
+        if (!d_h || !d_v || !d_on) { ok(what, false, "hipMalloc failed"); return; }
+
+        std::vector<RadTensor> ts = { T(d_h, RAD_BF16, { M, W }), T(d_v, RAD_F32, { n }),
+            T(d_on, RAD_I32, { M }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("scale", sh.scale),
+                                     PS("dtype", "bf16") };
+        RadArgs a = make_args(ts, ps);
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        const std::string at = fmt("M=%lld n=%lld hc=%lld scale=%g", (long long)M, (long long)n,
+                                   (long long)hc, sh.scale);
+        if (rc != RAD_OK) { ok(what, false, "launch rc=" + std::to_string(rc) + " " + at); return; }
+
+        auto got = dget<uint16_t>(d_h, h.size());
+        double worst = 0.0;
+        int64_t bad = 0, touched = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < W; ++j) {
+                const size_t k = (size_t)(m * W + j);
+                if (!on[(size_t)m]) { touched += got[k] != h[k]; continue; }
+                const double e = std::fabs((double)h_bf16(got[k]) - want[k]);
+                worst = std::max(worst, e);
+                if (e > 1e-2 * std::fabs(want[k]) + 2e-3 * hmax) ++bad;
+            }
+        ok(what, bad == 0 && touched == 0, at + " worst_abs=" + std::to_string(worst) +
+             " bad=" + std::to_string(bad) + " off_rows_changed=" + std::to_string(touched));
+    }
+}
+
 /* rmsnorm's rows against the same rows in a larger launch, byte for byte. The workgroup widens at
  * small M (r4d_act_threads: 1024 threads to 32 rows, 512 to the K crossover, 256 past it), and a
  * row's norm must not move with it: a token prefilled in a 64-token chunk and in a 2048-token one
@@ -41298,6 +41379,10 @@ static void device_phase(const Plugin& pl) {
         hc_project_case(pl);
         hc_project_slots_case(pl);
         hc_project_add_case(pl);
+    }
+    if (sel("hc_project_mean_bf16")) {
+        if (!g_case) std::printf("\nGLP's fold-site projection, against the formula it implements\n");
+        hc_project_mean_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {
