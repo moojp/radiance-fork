@@ -781,8 +781,10 @@ extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "theta").mirror(p, n_p, "eps")
          .mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "mode").mirror_opt(p, n_p, "rotary_dim")
-         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "v_from_k")
-         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm");
+         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "q_mult")
+         .mirror_opt(p, n_p, "v_from_k").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm")
+         .mirror_opt(p, n_p, "yarn_factor").mirror_opt(p, n_p, "yarn_low")
+         .mirror_opt(p, n_p, "yarn_high").mirror_opt(p, n_p, "yarn_magnitude");
         return s.wire({ 0, 1, 2, 3, 4, 5 });
     }
     case 1: {

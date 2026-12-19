@@ -357,7 +357,7 @@ static const RadConstraint cQkvNormRopeH128[] = {
     C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cQkvNormRopeKv[] = {
-    C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
+    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16"),
     C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3"),
 };
 static const RadConstraint cQkvNormRopeKvBf16[] = {
@@ -2225,8 +2225,8 @@ ROW_DEV_NOTUNE("qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store", "attn",
 
 ROW_DEV_NOTUNE("qkv_norm_rope_kv_store_h128_bf16", "qkv_norm_rope_kv_store", "attn",
     "per-head q/k RMS norms, NeoX rotary and BF16 paged KV store in one dispatch",
-    "head_dim 128; separate bf16 q/k/v, v_norm 0 or 1, one position component, no YaRN; cache [n_blocks, n_head_kv, block_size, 256]",
-    "bf16 activations and cache, bf16 or f32 gains, i32 positions and slots; byte-identical to qkv_norm_rope + kv_store_bf16, with each norm rounded before rotary",
+    "head_dim 128; separate bf16 q/k/v, v_norm 0 or 1, optional weightless gains, q_mult, YaRN; cache [n_blocks, n_head_kv, block_size, 256]",
+    "bf16 activations and cache, optional bf16 or f32 gains, i32 positions and slots; byte-identical to qkv_norm_rope + kv_store_bf16, with each norm rounded before rotary",
     GEN_PRIO_ONLY, cQkvNormRopeKvH128Bf16, gen_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr, gen_shape_qkv_norm_rope_kv_store, nullptr, gen_fuse_qkv_norm_rope_kv_store),
 
 ROW_DEV_NOTUNE("add_rmsnorm_bf16", "add_rmsnorm", "norm",
@@ -2541,6 +2541,8 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_bf16",
         "qkv_norm_rope_h128_bf16",
         "qkv_norm_rope_kv_store_bf16",
+        "qkv_norm_rope_kv_store_fp8",
+        "qkv_norm_rope_kv_store_h128_bf16",
         "qkv_norm_rope_kv_store_i8",
         "rmsnorm_bf16",
         "rmsnorm_p_bf16",

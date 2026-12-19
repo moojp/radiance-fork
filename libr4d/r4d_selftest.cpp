@@ -17430,14 +17430,16 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
      * in; nq 0 as well: that layer's keys alone (the drafter's context pass), the chain a k norm and
      * a k rope, q passed as k's buffer */
     struct Cls { int64_t hd, nq, nkv, rot; const char* ladder; double theta; bool vk, vn;
-                 bool w32 = false; };
+                 bool w32 = false; bool weightless = false; double q_mult = 1.0; double yarn_f = 0.0; };
     for (const Cls& cl : { Cls{ 256, 16, 8, 256, "rotary", 10000.0, false, true },
                            Cls{ 512, 16, 2, 128, "head", 1000000.0, true, true },
                            Cls{ 128, 16, 8, 128, "rotary", 10000.0, false, false },
                            Cls{ 128, 32, 4, 128, "rotary", 11158840.0, false, false, true },
                            Cls{ 256, 8, 4, 256, "rotary", 10000.0, false, false },
                            Cls{ 256, 0, 4, 256, "rotary", 10000.0, false, false },
-                           Cls{ 128, 32, 4, 0, "rotary", 10000.0, false, false, true } }) {
+                           Cls{ 128, 32, 4, 0, "rotary", 10000.0, false, false, true },
+                           Cls{ 128, 32, 8, 128, "rotary", 500000.0, false, false, false, true, 3.87, 8.0 },
+                           Cls{ 128, 32, 8, 0, "rotary", 500000.0, false, false, false, true, 3.87, 0.0 } }) {
         /* 8 rows of the head-256 class are 8 x 32 workgroups of 8 wavefronts, a full card: the
          * launch adds an idle row past the cliff (r4d_cliff_rows), which must not change a byte. */
         for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)8, (int64_t)40 }) {
@@ -17477,33 +17479,55 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
                       hipMemcpyHostToDevice);
             st_memcpy(dkw, cl.w32 ? (const void*)hkwf.data() : (const void*)hkw.data(), wb,
                       hipMemcpyHostToDevice);
-            const double eps = 1e-6, wadd = 0.0;
+            const double eps = cl.weightless ? 1e-5 : 1e-6, wadd = 0.0;
+            const double y_lo = 16.0, y_hi = 48.0;
+            const double y_mag = cl.yarn_f > 0.0 ? 1.0 + 0.1 * std::log(cl.yarn_f) : 1.0;
+            const RadTensor t_none = { nullptr, 0, 0, {}, {} };
+            const RadTensor t_qw = cl.weightless ? t_none : T(dqw, wdt, { cl.hd });
+            const RadTensor t_kw = cl.weightless ? t_none : T(dkw, wdt, { cl.hd });
+            const RadTensor t_pos = (cl.rot == 0 && cl.weightless) ? t_none : T(dp, RAD_I32, { M });
             /* --- the five, in the order the unfused block issues them --- */
             int rc = !cl.vn ? RAD_OK
                    : launch_row(np, { T(cl.vk ? dk[0] : dv[0], RAD_BF16, { M * cl.nkv, cl.hd }), T(dv[0], RAD_BF16, { M * cl.nkv, cl.hd }) },
                                 { PI("M", M * cl.nkv), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16") });
             if (rc == RAD_OK && cl.nq)
-                rc = launch_row(nrm, { T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }), T(dqw, wdt, { cl.hd }), T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }) },
-                                { PI("M", M * cl.nq), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) });
+                rc = launch_row(nrm, { T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }), t_qw, T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }) },
+                                { PI("M", M * cl.nq), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd), PF("mult", cl.q_mult) });
             if (rc == RAD_OK)
-                rc = launch_row(nrm, { T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }), T(dkw, wdt, { cl.hd }), T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }) },
+                rc = launch_row(nrm, { T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }), t_kw, T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }) },
                                 { PI("M", M * cl.nkv), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) });
-            for (int j = cl.nq ? 0 : 1; j < 2 && rc == RAD_OK && cl.rot; ++j)
-                rc = launch_row(rp, { T(j ? dk[0] : dq[0], RAD_BF16, { M, (j ? cl.nkv : cl.nq) * cl.hd }), T(dp, RAD_I32, { M }) },
-                                { PI("M", M), PI("head_dim", cl.hd), PI("n_head", j ? cl.nkv : cl.nq), PI("n_head_kv", 0),
-                                  PF("theta", cl.theta), PF("scale", 1.0), PS("mode", "neox"), PI("rotary_dim", cl.rot),
-                                  PS("ladder", cl.ladder) });
+            for (int j = cl.nq ? 0 : 1; j < 2 && rc == RAD_OK && cl.rot; ++j) {
+                std::vector<RadParam> rp_p = { PI("M", M), PI("head_dim", cl.hd), PI("n_head", j ? cl.nkv : cl.nq), PI("n_head_kv", 0),
+                                               PF("theta", cl.theta), PF("scale", 1.0), PS("mode", "neox"), PI("rotary_dim", cl.rot),
+                                               PS("ladder", cl.ladder) };
+                if (cl.yarn_f > 0.0) {
+                    rp_p.push_back(PF("yarn_factor", cl.yarn_f));
+                    rp_p.push_back(PF("yarn_low", y_lo));
+                    rp_p.push_back(PF("yarn_high", y_hi));
+                    rp_p.push_back(PF("yarn_magnitude", y_mag));
+                }
+                rc = launch_row(rp, { T(j ? dk[0] : dq[0], RAD_BF16, { M, (j ? cl.nkv : cl.nq) * cl.hd }), T(dp, RAD_I32, { M }) }, rp_p);
+            }
             /* --- the one --- */
+            std::vector<RadParam> fz_p = { PI("M", M), PI("head_dim", cl.hd), PI("n_head", cl.nq), PI("n_head_kv", cl.nkv),
+                                           PF("theta", cl.theta), PF("eps", eps), PF("scale", 1.0), PS("mode", "neox"),
+                                           PI("rotary_dim", cl.rot), PS("ladder", cl.ladder), PF("wadd", wadd),
+                                           PF("q_mult", cl.q_mult), PI("v_from_k", cl.vk ? 1 : 0),
+                                           PI("v_norm", cl.vn ? 1 : 0), PS("dtype", "bf16") };
+            if (cl.yarn_f > 0.0) {
+                fz_p.push_back(PF("yarn_factor", cl.yarn_f));
+                fz_p.push_back(PF("yarn_low", y_lo));
+                fz_p.push_back(PF("yarn_high", y_hi));
+                fz_p.push_back(PF("yarn_magnitude", y_mag));
+            }
             if (rc == RAD_OK)
                 rc = launch_row(fz, { T(dq[1], RAD_BF16, { M, QW }), T(dk[1], RAD_BF16, { M, KD }), T(dv[1], RAD_BF16, { M, KD }),
-                                      T(dp, RAD_I32, { M }), T(dqw, wdt, { cl.hd }), T(dkw, wdt, { cl.hd }) },
-                                { PI("M", M), PI("head_dim", cl.hd), PI("n_head", cl.nq), PI("n_head_kv", cl.nkv),
-                                  PF("theta", cl.theta), PF("eps", eps), PF("scale", 1.0), PS("mode", "neox"),
-                                  PI("rotary_dim", cl.rot), PS("ladder", cl.ladder), PF("wadd", wadd),
-                                  PI("v_from_k", cl.vk ? 1 : 0), PI("v_norm", cl.vn ? 1 : 0), PS("dtype", "bf16") });
+                                      t_pos, t_qw, t_kw }, fz_p);
             const std::string what = std::string("qkv_norm_rope hd=") + std::to_string(cl.hd) +
                                      (cl.nq ? "" : " n_head=0") + (cl.vn ? "" : " v_norm=0") +
                                      (cl.rot ? "" : " rotary_dim=0") +
+                                     (cl.weightless ? " weightless" : "") +
+                                     (cl.yarn_f > 0.0 ? " yarn" : "") +
                                      (cl.w32 ? " f32 gains" : "") + " M=" + std::to_string(M);
             if (rc != RAD_OK) { ok((what + " vs its five").c_str(), false, "rc=" + std::to_string(rc)); continue; }
             int nd = 0, moved = 0;
@@ -17557,19 +17581,15 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
                                           T(dc[0], kvdt, { nb, cl.nkv, bs, rowe }) },
                                     { PI("M", M), PI("head_dim", cl.hd), PI("n_head_kv", cl.nkv),
                                       PI("block_size", bs), PS("kv_dtype", kvn) });
-                if (r2 == RAD_OK)
+                if (r2 == RAD_OK) {
+                    std::vector<RadParam> fk_p = fz_p;
+                    fk_p.push_back(PI("block_size", bs));
+                    fk_p.push_back(PS("kv_dtype", kvn));
                     r2 = launch_row(fk, { T(d3[0], RAD_BF16, { M, QW }), T(d3[1], RAD_BF16, { M, KD }),
-                                          T(d3[2], RAD_BF16, { M, KD }), T(dp, RAD_I32, { M }),
-                                          T(dqw, wdt, { cl.hd }), T(dkw, wdt, { cl.hd }),
+                                          T(d3[2], RAD_BF16, { M, KD }), t_pos, t_qw, t_kw,
                                           T(dsl, RAD_I32, { M }),
-                                          T(dc[1], kvdt, { nb, cl.nkv, bs, rowe }) },
-                                    { PI("M", M), PI("head_dim", cl.hd), PI("n_head", cl.nq),
-                                      PI("n_head_kv", cl.nkv), PF("theta", cl.theta), PF("eps", eps),
-                                      PF("scale", 1.0), PS("mode", "neox"), PI("rotary_dim", cl.rot),
-                                      PS("ladder", cl.ladder), PF("wadd", wadd),
-                                      PI("v_from_k", cl.vk ? 1 : 0), PS("dtype", "bf16"),
-                                      PI("v_norm", cl.vn ? 1 : 0),
-                                      PI("block_size", bs), PS("kv_dtype", kvn) });
+                                          T(dc[1], kvdt, { nb, cl.nkv, bs, rowe }) }, fk_p);
+                }
                 if (r2 != RAD_OK) { ok(w2.c_str(), false, "rc=" + std::to_string(r2)); continue; }
                 std::vector<uint8_t> c0(cb), c1(cb);
                 st_memcpy(c0.data(), dc[0], cb, hipMemcpyDeviceToHost);
