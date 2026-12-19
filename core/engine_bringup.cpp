@@ -1791,9 +1791,17 @@ int Engine::declare() {
         }
         /* A block drafter (DFlash2): its pass and its buffers are declared for the block the
          * verify window names (num-speculative-tokens picks it), so the window stays the block's
-         * and a suffix chain is cut to it. Its context pass mirrors every row the trunk verified,
-         * so a suffix step leaves no hole in its cache. */
-        if (pb.draft_depth_fixed && cfg_.draft_suffix_max > cfg_.n_spec) {
+         * and a suffix chain is cut to it. DeepSeek-V4.1's DSpark sizes its query pass at
+         * dspark.block_size (5) and its verify/context rings at max_spec, so --draft-suffix-max
+         * may widen the verify window past DSpark's block while block_context mirrors every
+         * verified suffix row with zero window lockout. */
+        const bool ds41 = meta_.arch_id && std::strcmp(meta_.arch_id, "deepseek41") == 0;
+        if (ds41 && pb.draft_depth > 0 && cfg_.n_spec != pb.draft_depth) {
+            RAD_ERR("--draft-suffix on: deepseek41's DSpark head drafts %d tokens "
+                    "(--num-speculative-tokens %d or auto)", pb.draft_depth, pb.draft_depth);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (pb.draft_depth_fixed && !ds41 && cfg_.draft_suffix_max > cfg_.n_spec) {
             RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is its block, %d draft(s); "
                      "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
             cfg_.draft_suffix_max = cfg_.n_spec;

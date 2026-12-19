@@ -1142,3 +1142,49 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
     }
     (void)S;
 }
+
+/* Under --draft-suffix on --draft-suffix-max 16, max_spec widens to 16 while DSpark's trained
+ * block stays 5: declare() accepts max_spec >= block, declares RadDrafterDecl at depth=5/block=5,
+ * sizes trunk verify/context rings for 1 + 16 = 17 rows per sequence, and refuses max_spec < 5. */
+TEST(ds41_dspark_declares_and_steps_inside_a_16_token_suffix_verify_window) {
+    Ds41Meta dm(2, false, true, 3, false, /*block=*/5);
+    MetaKV mk(dm.meta);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.push_back({ "output.weight", ds41_head_iq8r() });
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 256;
+    c.max_seqs = 4;
+    c.max_spec = 4;   /* below dspark.block_size=5: still refused */
+    c.draft_coupling = 1;
+    {
+        RadBuilder bad;
+        bad.kv_block = 2;
+        ds41_encs(bad);
+        int rc = RAD_OK;
+        (void)stderr_of([&] { rc = deepseek41::declare(&bad, mk.meta(), &c); });
+        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    }
+
+    c.max_spec = 16;   /* --draft-suffix-max 16 verify window */
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &c); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+    CHECK_EQ(b.drafter.depth, 5);
+    CHECK_EQ(b.drafter.block, (int64_t)5);
+    const auto& m = *deepseek41::models[0];
+    CHECK_EQ(m.g.max_spec, (int64_t)16);
+    CHECK_EQ(m.g.max_logit_rows, (int64_t)68);   /* 4 seqs * (16 + 1) */
+    CHECK_EQ(m.dsp.Q, (int64_t)20);              /* 4 seqs * 5 query block */
+
+    /* A 17-row suffix verify step followed by its 17-row context pass and 5-row query pass. */
+    auto ver = kit(b, { 17 }, {}, 17);
+    auto dctx = context_pass(b, *ver);
+    auto dqry = query_pass(b, 1, 5, 5);
+    const auto steps = run_passes(b, deepseek41::step, { ver.get(), dctx.get(), dqry.get() }, 0, 1);
+    CHECK(steps_ok(steps));
+}
+

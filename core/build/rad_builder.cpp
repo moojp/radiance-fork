@@ -2399,7 +2399,12 @@ int Builder::declare_drafter(const RadDrafterDecl* d) {
                          "at least one token.", nm, d->depth);
         return RAD_E_INVAL;
     }
-    if (prog_.ctx.max_spec > 0 && d->depth != prog_.ctx.max_spec) {
+    /* A serial drafter runs max_spec rounds, so its depth equals max_spec; a fixed-block drafter
+     * (e.g. DSpark block 5 under --draft-suffix-max 16) may propose fewer tokens than the widened
+     * trunk verify window, never more. */
+    if (prog_.ctx.max_spec > 0 &&
+        (d->kind == RAD_DRAFT_BLOCK ? d->depth > prog_.ctx.max_spec
+                                    : d->depth != prog_.ctx.max_spec)) {
         err(RAD_E_INVAL, "declare_drafter '%s': depth %d, but this program was declared with "
                          "max_spec %d. The plugin sized its own buffers with max_spec and the "
                          "engine drives this depth; they cannot differ.",

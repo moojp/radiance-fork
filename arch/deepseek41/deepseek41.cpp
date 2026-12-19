@@ -1761,7 +1761,7 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
         return RAD_OK;
     }
     if (!rad_ctx_draft_head(ctx)) return RAD_OK;   /* no speculation, or prompt lookup alone */
-    if (ctx->max_spec != blk) {
+    if (ctx->max_spec < blk) {
         fprintf(stderr, "radiance: deepseek41: the DSpark drafter proposes a whole block of %lld tokens "
                         "(dspark.block_size, the length it was trained at) and this serve asks for %d; run "
                         "--num-speculative-tokens %lld (or auto)\n", (long long)blk, ctx->max_spec, (long long)blk);
@@ -2232,7 +2232,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     RadDrafterDecl drf{};
     drf.name = "dspark";
     drf.kind = RAD_DRAFT_BLOCK;
-    drf.depth = ctx->max_spec;
+    drf.depth = (int)d.block;
     drf.block = d.block;
     drf.proposal = d.tokens;
     drf.proposal_pitch = d.block;

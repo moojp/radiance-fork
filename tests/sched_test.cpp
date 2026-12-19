@@ -12217,3 +12217,69 @@ TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq)
     }
     CHECK_OK(f.sch.cancel(mm_req));
 }
+
+/* A 16-token suffix verify step alongside a 129-window block drafter (DSpark block 5, window 129)
+ * runs block_context over all 17 verified rows and resumes block drafting immediately on the next
+ * non-matching step with zero 128-step window lockout. */
+TEST(a_16_token_suffix_step_keeps_a_129_window_block_drafter_warm_with_zero_lockout) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 16;
+    f.cfg.n_spec_head = 5;
+    f.cfg.draft_suffix = true;
+    f.cfg.draft_suffix_min_match = 4;
+    f.cfg.draft_suffix_max = 16;
+    f.cfg.draft_suffix_min_score = 0.3f;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 5;
+    f.prog.drafter.block = 5;
+    f.prog.drafter.window = 129;
+    f.add_draft_window("kv_dspark", 129 + 5 + 16, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+
+    const uint64_t a = ngram_cycle_request(f);
+    /* Initial prefill + block_context fills the sequence's initial drafter window. */
+    const RadBatch* p0 = f.sch.step();
+    REQUIRE(p0 != nullptr);
+    Scheduler::BlockRow rows[4];
+    (void)f.sch.block_begin(5, 5, 129, 99, rows, 4, /*on_card=*/true);
+    CHECK(f.sch.block_context(1) != nullptr);
+    commit_one(f, 0, 100);
+    f.sch.block_end();
+
+    const int32_t head5[5] = { 21, 22, 23, 24, 25 };
+    CHECK_OK(f.sch.set_draft(a, head5, 5));
+
+    /* Next step: recurring history triggers a 16-token suffix verify (17 trunk tokens). */
+    const RadBatch* sb = f.step_req();
+    CHECK_EQ(sb->n_spec, 16);
+    CHECK_EQ(sb->n_tok, 17);
+    CHECK(f.sch.find(a)->draft_suffix);
+
+    /* Behind the 17-token suffix verify, block_context runs on all 17 rows (never skipped) and
+     * block_begin proposes immediately with zero 128-step lockout. */
+    const int nd0 = f.sch.block_begin(5, 5, 129, 99, rows, 4, /*on_card=*/true);
+    CHECK(!f.sch.block_context_skipped());
+    const RadBatch* cb = f.sch.block_context(2);
+    REQUIRE(cb != nullptr);
+    CHECK_EQ(cb->n_tok, 17);
+    CHECK_EQ(cb->n_spec, 16);
+    CHECK_EQ(nd0, 1);
+    commit_one(f, 12, 999);   /* 999 breaks recurrence so the next step falls back to DSpark */
+    f.sch.block_end();
+
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    CHECK(hi > lo);
+    CHECK_EQ(f.sch.metrics().draft_reach_declined_steps, (int64_t)0);
+
+    /* Next step: no suffix recurrence, DSpark drafts immediately on step + 1 (0 lockout). */
+    CHECK_OK(f.sch.set_draft(a, head5, 5));
+    const RadBatch* nb = f.step_req();
+    CHECK_EQ(nb->n_spec, 5);
+    CHECK(!f.sch.find(a)->draft_suffix);
+    const int nd1 = f.sch.block_begin(5, 5, 129, 99, rows, 4, /*on_card=*/true);
+    CHECK_EQ(nd1, 1);
+    CHECK_EQ(f.sch.metrics().draft_reach_declined_steps, (int64_t)0);
+    commit_one(f, 3, 998);
+    f.sch.block_end();
+}

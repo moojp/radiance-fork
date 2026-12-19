@@ -2916,4 +2916,34 @@ TEST(optional_op_declines_host_only_match_on_device_backend) {
     }
 }
 
+/* A fixed-block drafter (e.g. DSpark block 5) may declare depth <= max_spec when --draft-suffix
+ * widens the verify window (max_spec = 16), while depth > max_spec and serial depth != max_spec
+ * remain rejected. */
+TEST(a_block_drafter_fits_inside_a_wider_suffix_verify_window) {
+    Registry reg;
+    RadBuildCtx ctx = make_ctx();
+    ctx.max_spec = 16;
+    const RadBufDecl bd = buf_2d(RAD_I32, 256, 5);
+    {
+        Builder b(reg, make_meta(), ctx);
+        RadDrafterDecl d = block_drafter("dspark", 5, rad_decl_buffer(&b, "prop", &bd), 5);
+        d.block = 5;
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(b.program().drafter.depth, 5);
+        CHECK_EQ(b.program().drafter.block, 5);
+    }
+    {
+        Builder b(reg, make_meta(), ctx);
+        const RadBufDecl bd17 = buf_2d(RAD_I32, 256, 17);
+        RadDrafterDecl d = block_drafter("dspark", 17, rad_decl_buffer(&b, "prop", &bd17), 17);
+        d.block = 17;
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
+    }
+    {
+        Builder b(reg, make_meta(), ctx);
+        RadDrafterDecl d = serial_drafter("mtp", 5);
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
+    }
+}
+
 RAD_TEST_MAIN()
