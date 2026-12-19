@@ -365,6 +365,7 @@ int gen_rad_moe_bias_add(const RadArgs* a, RadStream s);
 int gen_rad_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream s);
 int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream s);
 int gen_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream s);
+int gen_rad_router_sigmoid_group_topk_scatter(const RadArgs* a, RadStream s);
 int gen_rad_router_ernie_topk(const RadArgs* a, RadStream s);
 int gen_rad_router_ernie_topk_scatter(const RadArgs* a, RadStream s);
 int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s);
@@ -456,6 +457,7 @@ int gen_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 int gen_shape_router_ernie_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_router_ernie_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_router_sigmoid_group_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_router_sigmoid_group_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_router_sigmoid_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_router_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -470,6 +472,7 @@ int gen_fuse_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, uint64_t pre
 int gen_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_qkv_norm_rope_kv_store(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_router_sigmoid_topk_scatter(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
+int gen_fuse_router_sigmoid_group_topk_scatter(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_router_ernie_topk_scatter(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 

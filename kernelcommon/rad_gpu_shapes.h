@@ -672,6 +672,16 @@ extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(const RadParam* 
                              opd((uint32_t)RAD_I32, M * k) };
     RAD_SHAPE_PICK(l);
 }
+extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
+                                                                      int operand,
+                                                                      RadOpdDesc* out) {
+    const int64_t ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    const int64_t ng = pi(p, n_p, "n_group"), kg = pi(p, n_p, "topk_group");
+    if (ne <= 0 || ne > 512 || k <= 0 || ng <= 0 || ng > 32 || ne % ng || ne / ng < 2 || kg <= 0 ||
+        kg > ng || k > kg * (ne / ng))
+        return RAD_E_UNSUPPORTED;
+    return RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(p, n_p, operand, out);
+}
 extern "C" int RAD_SHAPES_FN(shape_router_ernie_topk_scatter)(const RadParam* p, int n_p, int operand,
                                                               RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");

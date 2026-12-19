@@ -25110,6 +25110,111 @@ static void moefuse_router(const Plugin& pl, int64_t rows, int mode, int iters,
               same);
 }
 
+/* router_sigmoid_group_topk_scatter against router_sigmoid_group_topk, moe_scatter and the
+ * ungated shared arm's `fill`, at Ling-3.0's shape (256 or 512 experts, 8 groups, 4 kept, top 8).
+ * `mode` 0 random ranks, 1 tied ranks, 2 NaN rows, plus EP slice and inverse checks. */
+static void moefuse_group_router(const Plugin& pl, int64_t rows, int64_t ne, int mode, int iters,
+                                 bool slice = false, bool inverse = false) {
+    const bool check = iters < 0;
+    if (iters == 0) iters = 200;
+    const char* what = "router_sigmoid_group_topk_scatter_f32";
+    const RadKernelInfo* fr = find(pl, what);
+    const RadKernelInfo* sr = find(pl, "router_sigmoid_group_topk_f32");
+    const RadKernelInfo* sc = find(pl, inverse ? "moe_scatter_inv_i32" : "moe_scatter_i32");
+    const RadKernelInfo* fl = find(pl, "fill_bf16");
+    if (!fr || !sr || !sc || !fl) { ok(what, false, "a row is absent"); return; }
+    const int64_t k = 8, ng = 8, kg = 4, slots = rows * k;
+    const int64_t nl = slice ? ne / 2 : ne, base = slice ? ne / 2 : 0;
+    if (rows < 1 || slots > 1024) {
+        std::printf("  group router at M=%lld: past the sort's one workgroup (M <= 128); the "
+                    "separate launches serve\n", (long long)rows);
+        return;
+    }
+    std::vector<float> lg((size_t)(rows * ne)), bv((size_t)ne);
+    for (size_t i = 0; i < lg.size(); ++i) {
+        const int u = (int)(st_mix32((uint32_t)i * 7u + 13u + (uint32_t)rows) % 2001) - 1000;
+        lg[i] = mode == 1 ? (float)(u % 8) * 0.5f : (float)u / 200;
+    }
+    for (size_t i = 0; i < bv.size(); ++i) {
+        const int u = (int)(st_mix32((uint32_t)i * 3u + 101u) % 2001) - 1000;
+        bv[i] = mode == 1 ? (float)(u % 5) * 0.125f : (float)u / 2000;
+    }
+    if (mode == 2)
+        for (int64_t r = 0; r < rows; r += 2) {
+            for (int64_t e = 0; e < ne; ++e) lg[(size_t)(r * ne + e)] = NAN;
+            for (int64_t j = 0; j < r % 5; ++j)
+                lg[(size_t)(r * ne + (int64_t)(st_mix32((uint32_t)(r * 31 + j)) % (uint32_t)ne))] =
+                    0.25f * (float)j;
+        }
+    const int n_out = inverse ? 7 : 6;
+    const size_t sz[7] = { (size_t)slots * 4 + 64, (size_t)slots * 4 + 64, (size_t)slots * 4 + 64,
+                           (size_t)(nl + 1) * 4 + 64, (size_t)nl * 4 + 64, (size_t)rows * 2 + 64,
+                           (size_t)slots * 4 + 64 };
+    void* d_l = dput(lg), *d_b = dput(bv);
+    void* o[2][7];
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 7; ++j) o[f][j] = dalloc(sz[j]);
+    if (!d_l || !d_b) { ok(what, false, "allocation failed"); return; }
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 7; ++j)
+        if (!o[f][j]) { ok(what, false, "allocation failed"); return; }
+    auto opds = [&](int f) {
+        return std::vector<RadTensor>{
+            T(d_l, RAD_F32, { rows, ne }), T(d_b, RAD_F32, { ne }), T(o[f][0], RAD_I32, { rows, k }),
+            T(o[f][1], RAD_F32, { rows, k }), T(o[f][2], RAD_I32, { slots }),
+            T(o[f][3], RAD_I32, { nl + 1 }), T(o[f][4], RAD_I32, { nl }),
+            T(o[f][5], RAD_BF16, { rows, 1 }), T(o[f][6], RAD_I32, { slots }) };
+    };
+    std::vector<RadTensor> ch = opds(0), fu = opds(1);
+    if (!inverse) fu.pop_back();
+    std::vector<RadTensor> t_sel(ch.begin(), ch.begin() + 4);
+    std::vector<RadTensor> t_sort = { ch[2], ch[4], ch[5], ch[6] };
+    if (inverse) t_sort.push_back(ch[8]);
+    std::vector<RadTensor> t_fill = { ch[7] };
+    std::vector<RadParam> p_sel = { PI("M", rows), PI("n_expert", ne), PI("top_k", k),
+                                    PI("n_group", ng), PI("topk_group", kg), PI("norm", 1),
+                                    PF("route_scale", 2.5), PS("dtype", "f32") };
+    std::vector<RadParam> p_sort = { PI("M", rows), PI("n_expert", nl), PI("top_k", k),
+                                     PI("expert_base", base) };
+    std::vector<RadParam> p_fill = { PI("M", rows), PI("n", 1), PS("dtype", "bf16"), PF("value", 1.0) };
+    std::vector<RadParam> p_fu = { PI("M", rows), PI("n_expert", ne), PI("n_local", nl),
+                                   PI("top_k", k), PI("n_group", ng), PI("topk_group", kg),
+                                   PI("norm", 1), PF("route_scale", 2.5), PS("dtype", "f32"),
+                                   PI("expert_base", base) };
+    auto args = [](std::vector<RadTensor>& t, std::vector<RadParam>& p) {
+        return make_args(t, p);
+    };
+    RadArgs a_sel = args(t_sel, p_sel), a_sort = args(t_sort, p_sort), a_fill = args(t_fill, p_fill);
+    RadArgs a_fu = args(fu, p_fu);
+    auto chain = [&]() {
+        int rc = sr->launch(&a_sel, nullptr);
+        if (rc == RAD_OK) rc = sc->launch(&a_sort, nullptr);
+        if (rc == RAD_OK) rc = fl->launch(&a_fill, nullptr);
+        return rc;
+    };
+    auto fused = [&]() { return fr->launch(&a_fu, nullptr); };
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 7; ++j) st_memset(o[f][j], 0xa5, sz[j]);
+    const int orc = chain(), nrc = fused();
+    const bool ran = orc == RAD_OK && nrc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    bool same = ran;
+    int first = -1;
+    for (int j = 0; j < n_out && ran; ++j)
+        if (fetch_bytes(o[0][j], sz[j]) != fetch_bytes(o[1][j], sz[j])) { same = false; if (first < 0) first = j; }
+    static const char* const kOut[7] = { "ids", "weights", "sorted", "offsets", "counts", "gate",
+                                         "inverse" };
+    if (check) {
+        ok(fmt("router_sigmoid_group_topk_scatter at M=%lld ne=%lld%s%s%s: byte-identical to "
+               "selection, sort and gate fill", (long long)rows, (long long)ne,
+               mode == 1 ? ", tied ranks" : mode == 2 ? ", NaN rows" : "",
+               slice ? ", EP slice" : "", inverse ? ", with the inverse" : "").c_str(), same,
+           !ran ? fmt("rc %d / %d", orc, nrc) : same ? "" : fmt("%s differ", kOut[first]));
+        return;
+    }
+    if (!ran) { std::printf("--perfmoefuse: group router launch failed (rc %d / %d)\n", orc, nrc); return; }
+    const double us_old = st_time_us([&](int) { chain(); }, iters, nullptr);
+    const double us_new = st_time_us([&](int) { fused(); }, iters, nullptr);
+    fuse_line(inverse ? "group router + scatter_inv + gate" : "group router + scatter + gate",
+              us_old, us_new, same);
+}
+
 /* router_ernie_topk_scatter against router_ernie_topk and moe_scatter at ERNIE-5.5's shape
  * (512 experts, top 10, split-feature f32 logits, f32 bias and per-expert scale). `mode` 0
  * random ranks, 1 tied ranks, 2 NaN rows, plus EP slice and inverse checks. */
@@ -41699,6 +41804,14 @@ static void device_phase(const Plugin& pl) {
         for (int64_t rows : { 1, 6, 8, 24, 33, 48, 128 })
             for (int mode : { 0, 1, 2 }) moefuse_router(pl, rows, mode, -1);
         for (int64_t rows : { 1, 48, 128 }) moefuse_router(pl, rows, 2, -1, true);
+    }
+    if (sel("router_sigmoid_group_topk_scatter_f32")) {
+        for (int64_t ne : { 256, 512 }) {
+            for (int64_t rows : { 1, 6, 8, 24, 33, 48, 128 })
+                for (int mode : { 0, 1, 2 }) moefuse_group_router(pl, rows, ne, mode, -1, rows == 8);
+            for (int64_t rows : { 1, 48, 128 })
+                moefuse_group_router(pl, rows, ne, 2, -1, rows == 48, true);
+        }
     }
     if (sel("router_ernie_topk_scatter_f32")) {
         for (int64_t rows : { 1, 8, 14, 33, 102 })

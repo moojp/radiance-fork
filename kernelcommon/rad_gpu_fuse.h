@@ -368,6 +368,49 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
 }
 
 /* ==========================================================================================
+ * router_sigmoid_group_topk_scatter -- group-limited sigmoid routing, the sort over its ids
+ * and an ungated shared arm's gate fill in one launch.
+ * (kernel: libgeneric/gen_router.hip, router_sigmoid_group_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
+ *           [6] expert_count  [7] gate?  [8] inverse?
+ */
+extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
+                                                                   uint64_t present, int step,
+                                                                   RadFuseStep* out) {
+
+    if (!out) return RAD_E_INVAL;
+    const int64_t ne = pi(p, n_p, "n_expert"), nl = pi(p, n_p, "n_local", ne);
+    if (ne <= 0 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "router_sigmoid_group_topk");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "n_group").mirror(p, n_p, "topk_group")
+         .mirror(p, n_p, "norm").mirror(p, n_p, "route_scale").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3 });              /* logits, bias, ids, weights */
+    }
+    case 1: {
+        const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
+        s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
+         .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (inv) return s.wire({ 2, 4, 5, 6, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
+        return s.wire({ 2, 4, 5, 6 });              /* expert_ids, sorted_tok, offset, count */
+    }
+    case 2: {
+        if (!RAD_FUSE_HAS(present, 7)) return RAD_E_NOTFOUND;
+        Step s(out, "fill");
+        s.mirror(p, n_p, "M").pint("n", 1).pstr("dtype", "bf16").pf64("value", 1.0);
+        return s.wire({ 7 });                       /* y */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+/* ==========================================================================================
  * router_ernie_topk_scatter -- ERNIE-5.5's selection and the sort over its ids in one launch.
  * (kernel: libgeneric/gen_router.hip, router_ernie_scatter_kernel)
  *
