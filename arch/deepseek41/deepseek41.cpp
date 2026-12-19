@@ -418,6 +418,7 @@ enum { kTrimRouteTable = 2, kTrimOnes = 4 };
 static int step_trims = kTrimRouteTable | kTrimOnes;
 
 struct Model {
+    bool ar_pcn6 = false;
     Names nm{};
     Geom g{};
     Cfg c{};
@@ -870,7 +871,7 @@ static constexpr int64_t kArPcnMaxRows = 32;
  * separate all-reduce at three ranks. */
 static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
-    return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
+    return m.ar_pcn6 || m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
 }
 
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
@@ -996,6 +997,7 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
      * from --tp-wire-min-kb up, which here are the prefill chunks'). A world or a message libr4d has
      * no lossy row for stops the start by name. */
     g.wire_exact = ctx->tp_wire_lossy ? 0 : 1;
+    m.ar_pcn6 = g.world == 6 && g.wire_exact;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 ? RAD_E_INVAL : RAD_OK;
 }
@@ -1446,9 +1448,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
-        /* The fused form is a collective: every rank launches that kernel or none does. So three
-         * ranks' attention-zero rank declares it too, with the attention norm's gain it otherwise
+    } else if (l > 0 && !L.e_ids && (m.ar_pcn6 || m.g.world == 3) && ar_pcn_world(m)) {
+        /* The fused form is a collective: every rank launches that kernel or none does. Every
+         * attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
          * for col_a on the steps that take it (col_a stays for the wider ones). */
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
@@ -1730,7 +1732,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
      * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
      * Not at four ranks, whose program stays the stock one. */
-    if (L.pcn_f && L.ar_attn && g.world == 3)
+    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn6))
         L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
                                            m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);

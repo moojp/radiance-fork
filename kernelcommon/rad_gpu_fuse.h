@@ -1126,7 +1126,7 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t world = pi(p, n_p, "world_size");
     if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
-        (world != 3 && world != 4))
+        (world != 3 && world != 4 && world != 6))
         return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {

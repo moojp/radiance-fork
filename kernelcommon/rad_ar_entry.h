@@ -1031,7 +1031,7 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    if (world != 3 && world != 4 && world != 6) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
@@ -2662,7 +2662,7 @@ static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst
 extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
+    if (in->world != 3 && in->world != 4 && in->world != 6) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
 
@@ -2750,7 +2750,9 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
         (float)RAD_AR_FN(getf)(a, "wadd", 0.0), (float)RAD_AR_FN(getf)(a, "mult", 1.0),            \
         (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
         early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
-    const int e = in->world == 3
+    const int e = in->world == 6
+        ? RAD_AR_FN(ar_mhc_pcn_6rank)(in->peer_scratch, in->peer_flags, RAD_AMP_REST)
+        : in->world == 3
         ? RAD_AR_FN(ar_mhc_pcn_3rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                       in->peer_flags[1], RAD_AMP_REST)
         : RAD_AR_FN(ar_mhc_pcn_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],

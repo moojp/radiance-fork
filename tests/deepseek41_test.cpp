@@ -869,6 +869,28 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
     }
 }
 
+TEST(ds41_exact_tp6_fuses_both_reductions_on_every_rank_only_for_short_steps) {
+    for (int rank = 0; rank < 6; ++rank) {
+        for (bool exact : {false, true}) {
+            Ds41Meta dm(2, false, false, 4);
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            auto ctx = ds41_ctx(RAD_BF16, rank, 6);
+            ctx.tp_wire_lossy = !exact;
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &ctx), RAD_OK);
+            for (int rows : {1, 32, 33}) {
+                auto batch = kit(b, {}, {rows}, 0);
+                auto passes = run_passes(b, deepseek41::step, {batch.get()}, rank, 6);
+                REQUIRE(steps_ok(passes));
+                auto ops = issued_ops(b, *passes[0]);
+                CHECK_EQ(count_issued(ops, "ar_mhc_post_collapse_rmsnorm"),
+                         exact && rows <= 32 ? 7 : 0);
+            }
+        }
+    }
+}
+
 /* Over several ranks a one-token step row-shards each Engram projection (Model::e_cols): a rank
  * keeps the replicated weight and also declares its block of the (hc + 1) * D = 1280 output rows,
  * the blocks tile the width in rank order, and at one token the rank's GEMM writes its block before
