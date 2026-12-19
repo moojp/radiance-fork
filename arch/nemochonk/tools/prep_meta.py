@@ -48,6 +48,13 @@ for b in blocks:
 assert len(blocks) == 40
 # sanity vs params
 gdp = p["gdp"]; moe = p["moe"]; wide = p["residual"]["wide_residual"]; dsa = p["dsa"]
+# A bounded GDP decay (NemoChonk-Flash's gdp.decay.lower_bound) is not wired through the plugin:
+# NemoChonk-Nano's is null. Refused by name rather than dropped, since dropping it would serve the
+# model with an unclamped decay. (gdp_prep / gdp_recurrent_update take a `lower_bound` already.)
+lb = (gdp.get("decay") or {}).get("lower_bound")
+if lb is not None:
+    raise SystemExit(f"prep_meta: gdp.decay.lower_bound is {lb}; the nemochonk plugin serves an "
+                     "unbounded decay (NemoChonk-Nano), a bounded one is not wired yet")
 cfg = {
     "model_type": "nemochonk",
     "architectures": ["NemoChonkForCausalLM"],
