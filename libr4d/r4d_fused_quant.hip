@@ -4518,7 +4518,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_post_had_quant_i8g_2rank_kerne
         if (drain == 2) __threadfence_system();
         arq_store_rel(&peer_flags[b], sq);
         unsigned long long z = 0;
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
+        while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_ACQUIRE,
+                                                   __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
         }
     }
