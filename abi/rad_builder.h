@@ -2322,6 +2322,15 @@ typedef struct RadArchProbe {
      * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
      * not refused for a step sized for chunked prompts; an operator-given value is kept. */
     int64_t step_rows;
+
+    /* ---- appended after ABI 52 (GLP fold-site control vectors) */
+    /* The name GLP vector files give this architecture ("dsv41"), set by a plugin that applies a
+     * control vector at GLP's `hc_fold_pre_engram` site: the mean over the residual copies
+     * projected where a layer's write folds in, and the attention output projected with the same
+     * direction stack. Such a plugin takes only GLP files for that site, and the loader holds them
+     * to the format's reader rules (core/cvec.h). Null: the llama.cpp `controlvector` format,
+     * projected after each layer's write. */
+    const char* control_vector_glp;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

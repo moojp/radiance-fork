@@ -241,7 +241,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
+    CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)200);   /* after ABI 52 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);

@@ -1926,6 +1926,13 @@ int Engine::declare() {
             }
         }
         std::string why;
+        if (pb.control_vector_glp && cfg_.control_vector_slots > 0) {
+            /* Slots fold a strength into the rows and take additive and llama.cpp files, none of
+             * which a GLP fold site applies. */
+            RAD_ERR("--control-vector-slots: the '%s' plugin applies GLP fold-site files, which "
+                    "load only through --control-vector", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
             RAD_TRY(cvec_slots_bringup(proj_path, tried));
@@ -1934,7 +1941,7 @@ int Engine::declare() {
                     cfg_.control_vector.c_str(), tried.c_str());
             return RAD_E_NOTFOUND;
         } else if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_,
-                                       &why) != RAD_OK) {
+                                       &why, {}, pb.control_vector_glp, meta_.name) != RAD_OK) {
             RAD_ERR("--control-vector %s: %s", cfg_.control_vector.c_str(), why.c_str());
             cvec_ = ControlVector{};
             return RAD_E_INVAL;
