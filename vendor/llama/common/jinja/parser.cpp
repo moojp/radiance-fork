@@ -459,8 +459,31 @@ private:
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else {
+                // RADIANCE: Jinja2 allows a single unparenthesized argument on tests (e.g.
+                // `d is not sameas false`, `x is eq 3`, used by Muse Glimmer 1.5's chat template).
+                // Like Jinja2's own parse_test, unary `-` is excluded so `x is odd - 1` stays
+                // subtraction; negative literals require parens (`x is eq(-1)`).
+                const auto & next_tok = peek();
+                const bool is_kw = next_tok.t == token::identifier && (
+                    next_tok.value == "if" || next_tok.value == "else" ||
+                    next_tok.value == "and" || next_tok.value == "or" ||
+                    next_tok.value == "in" || next_tok.value == "not" ||
+                    next_tok.value == "is");
+                const bool can_start_arg =
+                    (next_tok.t == token::identifier && !is_kw) ||
+                    next_tok.t == token::numeric_literal ||
+                    next_tok.t == token::string_literal ||
+                    next_tok.t == token::open_square_bracket ||
+                    next_tok.t == token::open_curly_bracket;
+                if (can_start_arg) {
+                    statements args;
+                    args.push_back(parse_call_member_expression());
+                    test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+                }
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;

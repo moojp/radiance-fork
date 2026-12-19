@@ -480,14 +480,30 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         tok_video_start = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
         tok_video_end   = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
         tok_video_sep   = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
+        const int64_t vcr = meta_geti_any(m, {
+            "vision_config.video_compression_ratio",
+            "processor.video_processor.video_compression_ratio" }, 1);
+        if (vcr < 1)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        int64_t vp = (int64_t)std::sqrt((double)vcr);
+        while (vp > 0 && vp > vcr / vp) --vp;
+        while (vp + 1 <= vcr / (vp + 1)) ++vp;
+        if (vp < 1 || vcr % vp != 0 || vcr / vp != vp)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        if (vcr != 1 && vcr != 4)
+            return fail(RAD_E_UNSUPPORTED, "museglimmer serves video_compression_ratio 1 or 4");
+        video_compression_ratio = (int32_t)vcr;
         max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
         max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens", 144);
         max_frames       = (int32_t)rad_meta_geti(&m, "processor.video_processor.num_frames", 96);
         fps              = rad_meta_getf(&m, "processor.video_processor.fps", 2.0);
         min_frames       = temporal;
         const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t vf2 = (int64_t)video_factor() * video_factor();
         set_bands(f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2),
-                  f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2));
+                  vf2, std::max<int64_t>(vf2, (int64_t)std::max(1, max_frame_rows) * vf2));
         return finish(spec->check_label,
                       (max_image_tokens < 1 || max_frame_rows < 1)
                       ? "max_image_tokens and max_video_frame_tokens must be positive" : "");
@@ -598,6 +614,15 @@ int VisionConfig::check(std::string* why) const {
                       ") is not a range of whole merged patches");
         if (!(max_pixels_tolerance > 0.0) || max_segment_patches <= 0)
             return no("max_pixels_tolerance and max_num_patches must be positive");
+    }
+    if (family == Family::MuseGlimmer) {
+        const int32_t vp = video_pool_factor();
+        if (video_compression_ratio < 1 || (int64_t)vp * vp != video_compression_ratio)
+            return no("vision_config.video_compression_ratio must be a positive perfect square");
+        if (video_compression_ratio != 1 && video_compression_ratio != 4)
+            return no("museglimmer serves video_compression_ratio 1 or 4");
+        if (max_image_tokens < 1 || max_frame_rows < 1)
+            return no("max_image_tokens and max_video_frame_tokens must be positive");
     }
     if (family == Family::UnlimitedOcr) {
         if (patch <= 0 || downsample <= 0 || merge != downsample)
@@ -1867,14 +1892,25 @@ int Processor::init(const VisionConfig& cfg,
                 cfg_.tok_video_end < 0 || cfg_.tok_video_sep < 0)
                 return RAD_E_NOTFOUND;
         }
+        const int32_t vp = cfg_.video_pool_factor();
+        if (cfg_.video_compression_ratio < 1 ||
+            (int64_t)vp * vp != cfg_.video_compression_ratio)
+            return RAD_E_INVAL;
+        if (cfg_.video_compression_ratio != 1 && cfg_.video_compression_ratio != 4)
+            return RAD_E_UNSUPPORTED;
         const int64_t pass_tok = cfg.max_patches / ((int64_t)cfg.merge * cfg.merge);
-        if (pass_tok < 1 || (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge > cfg.max_patches)
+        const int64_t v_per_row =
+            (int64_t)cfg.merge * cfg.merge * cfg_.video_compression_ratio;
+        const int64_t pass_vtok = cfg.max_patches / v_per_row;
+        if (pass_tok < 1 || pass_vtok < 1 || cfg_.max_image_tokens < 1 ||
+            cfg_.max_frame_rows < 1 ||
+            (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
             return RAD_E_INVAL;
         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
         if (cfg_.max_video_patches <= 0)
             cfg_.max_video_patches =
                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
-                (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge;
+                (int64_t)cfg_.max_frame_rows * v_per_row;
         encode_text_ = std::move(encode_text);
         return RAD_OK;
     }
@@ -2928,9 +2964,15 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
     std::vector<int64_t> idx;
     RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
     int64_t h = 0, w = 0;
-    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.factor(), c.max_frame_rows, &h, &w, why));
+    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.video_factor(), c.max_frame_rows, &h, &w, why));
     auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
                              (int32_t)(h / c.patch), (int32_t)(w / c.patch));
+    if (c.video_compression_ratio > 1) {
+        const int32_t vm = c.merge * c.video_pool_factor();
+        it->rows_h   = it->grid_h / vm;
+        it->rows_w   = it->grid_w / vm;
+        it->seg_rows = it->rows_h * it->rows_w;
+    }
     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
         st != RAD_OK)
         return st;

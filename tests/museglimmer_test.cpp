@@ -706,6 +706,151 @@ TEST(a_museglimmer_encoder_pass_issues_the_tower_and_nothing_else) {
     CHECK(c2.issues.empty());
 }
 
+/* Muse Glimmer 1.5 (`video_compression_ratio: 4`, `use_ij_pos_encoding: true`): images keep the
+ * exact 1.0 2x2 merge path (`Rn = Pn / 4`), while video passes insert 2x2 spatial average pooling
+ * (`pixtral_merge` -> `pool_cols(k=4)` -> `pixtral_merge` on pooled coordinates) before the
+ * adapter (`Rn = Pn / 16`). Mixed image+video passes and unsupported ratios are refused. */
+TEST(museglimmer_15_video_compression_pools_video_only_and_keeps_images_unchanged) {
+    MetaKV mk = with_vision(muse_meta());
+    mk.set("vision_config.use_ij_pos_encoding", "true")
+      .set("vision_config.video_compression_ratio", "4");
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1, 64);
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(b_h(b, "v.vcrd") != 0);
+
+    static uint16_t pix[64 * 1176];
+    static int32_t coord[4 * 64];
+    static const int32_t cu[] = { 0, 32, 64 };
+    static const int32_t sh[] = { 8, 8 }, sw[] = { 4, 4 };
+    RadBatch img{};
+    img.enc         = RAD_MM_IMAGE;
+    img.enc_n_patch = 64;
+    img.enc_pixels  = pix;
+    img.enc_coord   = coord;
+    img.enc_n_seg   = 2;
+    img.enc_cu      = cu;
+    img.enc_seg_h   = sh;
+    img.enc_seg_w   = sw;
+    img.enc_max_seg = 32;
+    RadCtx ci{ .b = &b, .batch = &img };
+    ci.rank = 0; ci.world = 1;
+    museglimmer::step(&ci, &img);
+    CHECK_LINT(b, &ci);
+    CHECK(ci.step_fail.empty());
+    /* Image passes stay identical to Muse Glimmer 1.0: no pool_cols, 16 output rows. */
+    CHECK_EQ(join(issued_ops(b, ci)), join(vision_ops()));
+    CHECK_EQ(ci.issues.back().n, 16);
+
+    /* Video pass: two 8x4 segments -> pooled to two 4x2 segments (16 pooled patches) -> 4 rows. */
+    RadBatch vid = img;
+    vid.enc = RAD_MM_VIDEO;
+    RadCtx cv{ .b = &b, .batch = &vid };
+    cv.rank = 0; cv.world = 1; cv.capture_copies = true;
+    museglimmer::step(&cv, &vid);
+    CHECK_LINT(b, &cv);
+    CHECK(cv.step_fail.empty());
+    std::vector<std::string> want_vid = vision_ops();
+    auto mg_it = std::find(want_vid.begin(), want_vid.end(), "pixtral_merge");
+    REQUIRE(mg_it != want_vid.end());
+    want_vid.insert(mg_it + 1, { "pool_cols", "pixtral_merge" });
+    CHECK_EQ(join(issued_ops(b, cv)), join(want_vid));
+    const RecIssue* mg1 = issue_of(b, cv, "pixtral_merge", 0);
+    const RecIssue* vp  = issue_of(b, cv, "pool_cols", 0);
+    const RecIssue* mg2 = issue_of(b, cv, "pixtral_merge", 1);
+    REQUIRE(mg1 && vp && mg2);
+    CHECK_EQ(mg1->n, 64);
+    CHECK_EQ(mg1->opd[2].rows, 16);
+    CHECK_EQ(vp->n, 16);
+    CHECK_EQ(vp->opd[0].rows, 16);
+    CHECK_EQ(vp->opd[1].rows, 16);
+    CHECK_EQ(mg2->n, 16);
+    CHECK_EQ(mg2->opd[1].handle, b_h(b, "v.vcrd"));
+    CHECK_EQ(mg2->opd[1].rows, 4);
+    CHECK_EQ(mg2->opd[1].cols, 16);
+    CHECK_EQ(mg2->opd[2].rows, 4);
+    CHECK_EQ(cv.issues.back().n, 4);
+    /* Verify the staged pooled coordinates: two 4x2 segments laid out across 4 planes of R=16. */
+    REQUIRE_EQ(cv.copy_data.size(), (size_t)1);
+    CHECK_EQ(cv.copy_data[0].buf, b_h(b, "v.vcrd"));
+    REQUIRE_EQ(cv.copy_data[0].data.size(), (size_t)(4 * 16 * sizeof(int32_t)));
+    const int32_t* vcrd = reinterpret_cast<const int32_t*>(cv.copy_data[0].data.data());
+    for (int s = 0; s < 2; ++s)
+        for (int r = 0; r < 4; ++r)
+            for (int col = 0; col < 2; ++col) {
+                const int at = s * 8 + r * 2 + col;
+                CHECK_EQ(vcrd[0 * 16 + at], r);
+                CHECK_EQ(vcrd[1 * 16 + at], col);
+                CHECK_EQ(vcrd[2 * 16 + at], 4);
+                CHECK_EQ(vcrd[3 * 16 + at], 2);
+            }
+
+    /* Mixed image+video passes are refused when video compression is active. */
+    RadBatch mix = img;
+    mix.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    RadCtx cm{ .b = &b, .batch = &mix };
+    museglimmer::step(&cm, &mix);
+    CHECK(!cm.step_fail.empty());
+    CHECK(cm.issues.empty());
+
+    /* Invalid compressed-video segment grid fails upfront with zero GPU ops issued. */
+    static const int32_t bad_h[] = { 6, 10 }, bad_w[] = { 4, 4 };
+    RadBatch bad_vid = vid;
+    bad_vid.enc_seg_h = bad_h;
+    bad_vid.enc_seg_w = bad_w;
+    RadCtx cbv{ .b = &b, .batch = &bad_vid };
+    museglimmer::step(&cbv, &bad_vid);
+    CHECK(!cbv.step_fail.empty());
+    CHECK(cbv.issues.empty());
+
+    /* Fallback metadata key (`processor.video_processor.video_compression_ratio`) and
+     * shape_probe with max_tok < 16 both declare cleanly. */
+    {
+        MetaKV fmk = with_vision(muse_meta());
+        fmk.set("processor.video_processor.video_compression_ratio", "4");
+        RadBuilder fb;
+        RadBuildCtx pctx = muse_ctx(0, 1, 64);
+        pctx.shape_probe = 1;
+        pctx.max_tok = 4;
+        REQUIRE_EQ(museglimmer::declare(&fb, fmk.meta(), &pctx), RAD_OK);
+        CHECK(b_h(fb, "v.vcrd") != 0);
+    }
+
+    /* Int8 vision linears with video_compression_ratio = 4 pass arena lint on video passes. */
+    {
+        const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        MetaKV qmk = with_vision(muse_meta());
+        qmk.set("vision_config.hidden_size", "128").set("out_hidden_size", "512")
+           .set("vision_config.num_attention_heads", "8")
+           .set("vision_config.video_compression_ratio", "4");
+        RadBuilder qb;
+        for (int l = 0; l < 4; ++l)
+            for (const char* name : { "qkv", "proj", "fc1", "fc2" })
+                qb.encs.push_back({ "v.blk." + std::to_string(l) + "." + name + ".weight", i8 });
+        for (const char* name : { "v.mlp.fc1.weight", "v.mlp.fc2.weight", "v.proj.weight" })
+            qb.encs.push_back({ name, i8 });
+        RadBuildCtx qctx = muse_ctx(0, 1, 64);
+        REQUIRE_EQ(museglimmer::declare(&qb, qmk.meta(), &qctx), RAD_OK);
+        RadCtx qv{ .b = &qb, .batch = &vid };
+        qv.rank = 0; qv.world = 1;
+        museglimmer::step(&qv, &vid);
+        CHECK_LINT(qb, &qv);
+        CHECK(qv.step_fail.empty());
+        CHECK_EQ(qv.issues.back().n, 4);
+    }
+
+    /* Unsupported / non-square video_compression_ratio values are refused consistently with
+     * VisionConfig::from_meta (`RAD_E_INVAL` for non-squares, `RAD_E_UNSUPPORTED` for >4). */
+    for (const auto& bad : std::vector<std::pair<const char*, int>>{
+             { "0", RAD_E_INVAL }, { "2", RAD_E_INVAL }, { "9", RAD_E_UNSUPPORTED },
+             { "4294967300", RAD_E_INVAL }, { "9223372036854775807", RAD_E_INVAL } }) {
+        MetaKV bmk = with_vision(muse_meta());
+        bmk.set("vision_config.video_compression_ratio", bad.first);
+        RadBuilder bb;
+        CHECK_EQ(museglimmer::declare(&bb, bmk.meta(), &ctx), bad.second);
+    }
+}
+
 /* A prefill chunk whose tokens 1..4 are a picture's rows: the trunk scatters them over the lookup
  * before the embedding's reduction, so the reduction counts each row once. */
 TEST(a_museglimmer_step_with_a_picture_scatters_its_rows_before_the_reduction) {

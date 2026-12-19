@@ -1854,6 +1854,18 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             return nullptr;
         }
     }
+    uint32_t pass_mod = 0;
+    for (const EncoderPart& p : parts) {
+        if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
+        else if (p.item->kind == mm::Kind::Video) pass_mod |= RAD_MM_VIDEO;
+        else if (p.item->kind == mm::Kind::Audio) pass_mod |= RAD_MM_AUDIO;
+    }
+    if (pass_mod & ~enc.modalities) {
+        RAD_ERR("encoder pass: item modality 0x%x is not served by encoder (0x%x)",
+                pass_mod, enc.modalities);
+        return nullptr;
+    }
+    const uint32_t enc_mod = pass_mod ? pass_mod : enc.modalities;
     Out& o = out_[out_next_];
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
@@ -1865,7 +1877,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.step = step;
         B.n_kv_groups = (int)o.kv[r].size();
         B.kv = o.kv[r].data();
-        B.enc = (int32_t)enc.modalities;
+        B.enc = (int32_t)enc_mod;
         B.enc_n_patch = n_patch;
         B.enc_pixels = enc_pix_dev_[r];
         B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);

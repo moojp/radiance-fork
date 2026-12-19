@@ -1434,7 +1434,10 @@ struct ReplyStream::Impl {
     explicit Impl(const ReplyParser::Impl& p) : P(p), F(p.fmt->impl()) {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
-        think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        muse_channels = !P.pure && P.opt.extract_reasoning &&
+                        F.f.reasoning_open == "to=self<|message|>" &&
+                        F.f.content_open == "to=user<|message|>";
+        think_hold_on = (P.calls && !F.f.reasoning_breaks.empty()) || muse_channels;
         harmony_init();
         frame_init();
         if (P.anywhere) {
@@ -1526,6 +1529,9 @@ struct ReplyStream::Impl {
     bool        think_hold_on = false;
     std::string think_hold;
     bool        think_handoff = false;
+    bool        muse_channels = false, muse_commentary_close = false, muse_reenter_think = false;
+    bool        muse_channel_ws = false, muse_expect_bare_to = false;
+    std::string text_hold, muse_commentary_rest, muse_think_rest;
 
     /* The argument object being read: its open brackets; whether a key (not a value) is being
      * read; a separator read but not yet written (written only once the next member shows the
@@ -1610,6 +1616,7 @@ struct ReplyStream::Impl {
 
     void think_out(const char* p, size_t n) {
         if (n == 0) return;
+        if (muse_commentary_close) { muse_commentary_rest.append(p, n); return; }
         if (think_handoff) return;   /* past the tool-channel header: call framing, dropped */
         touch(0);
         if (!think_hold_on) {
@@ -1636,15 +1643,86 @@ struct ReplyStream::Impl {
         }
     }
 
+    /* Match a Muse Glimmer channel header starting at `s[pos]`:
+     *   with_prefix=true:  `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
+     *                      or `<|start|>assistant[ws]to=<NAME><|message|>`
+     *   with_prefix=false: `to=<NAME><|message|>`
+     * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
+     * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
+    static int match_muse_header(std::string_view s, size_t pos, bool with_prefix,
+                                 size_t* end, std::string_view* recip) {
+        static constexpr std::string_view kEom   = "<|eom|>";
+        static constexpr std::string_view kStart = "<|start|>assistant";
+        static constexpr std::string_view kTo    = "to=";
+        static constexpr std::string_view kMsg   = "<|message|>";
+        constexpr size_t kMaxRecip = 128;
+        constexpr size_t kMaxHeaderWs = 8;
+
+        auto lit = [&](size_t& k, std::string_view w) -> int {
+            const size_t rem = s.size() - k;
+            if (rem < w.size()) return s.compare(k, rem, w, 0, rem) == 0 ? 0 : -1;
+            if (s.compare(k, w.size(), w) != 0) return -1;
+            k += w.size();
+            return 1;
+        };
+
+        size_t k = pos;
+        if (with_prefix) {
+            const int e = lit(k, kEom);
+            if (e == 0) return 0;
+            const bool had_eom = (e == 1);
+            const int st = lit(k, kStart);
+            if (st == 0) return 0;
+            if (!had_eom && st < 0) return -1;
+            size_t ws_n = 0;
+            while (k < s.size() && is_ws((unsigned char)s[k])) {
+                if (++ws_n > kMaxHeaderWs) return -1;
+                ++k;
+            }
+            if (k == s.size()) return 0;
+        }
+        const int t = lit(k, kTo);
+        if (t <= 0) return t;
+        const size_t name_start = k;
+        while (k < s.size() && is_name_byte((unsigned char)s[k])) {
+            if (k - name_start >= kMaxRecip) return -1;
+            ++k;
+        }
+        if (k == s.size()) return 0;
+        if (k == name_start) return -1;
+        const std::string_view name = s.substr(name_start, k - name_start);
+        const int m = lit(k, kMsg);
+        if (m <= 0) return m;
+        if (end) *end = k;
+        if (recip) *recip = name;
+        return 1;
+    }
+
     /* The handoff position from the last `<|eom|>`: the tail reads as the tool-channel
      * header -- optional `<|start|>assistant`, ws, `to=`, recipient name bytes (never
-     * `user`: that transition matches the reply close above and is consumed by it), then
+     * `user`: that transition matches the reply close above and is consumed by it; never
+     * `commentary` when muse_channels is on: that opens content instead), then
      * `<|message|>` or a prefix of it while the header streams. npos: no handoff. */
-    size_t tool_handoff_at() const {
+    size_t tool_handoff_at(bool allow_partial = false) const {
+        if (!P.calls) return std::string::npos;
         static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
         /* The framing is bounded (terminator + assistant + `to=` + a recipient + the message
          * marker); scanning only the tail keeps a byte-at-a-time stream linear. */
         const size_t wstart = think_hold.size() - std::min(kHoldWindow, think_hold.size());
+        if (muse_channels) {
+            /* Match both `<|eom|>[<|start|>assistant][ws]to=<TOOL><|message|>` and the documented
+             * model defect `<|start|>assistant[ws]to=<TOOL><|message|>` without `<|eom|>`. */
+            for (size_t q = think_hold.find('<', wstart); q != std::string::npos;
+                 q = think_hold.find('<', q + 1)) {
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(think_hold, q, true, &end, &recip);
+                if (r == 1 && recip != "commentary" && recip != "user" && recip != "self")
+                    return q;
+                if (allow_partial && r == 0) return q;
+            }
+            return std::string::npos;
+        }
         size_t p = std::string::npos;
         for (size_t q = think_hold.find(eom, wstart); q != std::string::npos;
              q = think_hold.find(eom, q + 1))
@@ -1663,61 +1741,101 @@ struct ReplyStream::Impl {
      * (`<|start|>assistant to=read<|message|>`) -- a documented model-side defect. So the
      * reasoning's tail is held while it could still grow into that framing, and once the
      * handoff is detected everything from the header on is dropped: the call machinery
-     * (the section + invoke tags) has already produced the tool_calls events. */
+     * (the section + invoke tags) has already produced the tool_calls events.
+     * In Muse Glimmer 1.5, `<|eom|><|start|>assistant to=commentary<|message|>` closes
+     * reasoning and opens user-visible commentary text (which may precede tool calls). */
     void flush_think_hold(bool final_feed) {
-        if (think_handoff) return;   /* past the handoff: framing, dropped */
+        if (think_handoff || muse_commentary_close) return;
+        if (muse_channels) {
+            /* Single left-to-right pass over think_hold so the earliest complete header always
+             * wins regardless of chunk size (both `to=commentary` and `to=<tool>` handoffs). */
+            size_t scan_from = 0;
+            while (scan_from < think_hold.size()) {
+                const size_t q = think_hold.find('<', scan_from);
+                if (q == std::string::npos) break;
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(think_hold, q, true, &end, &recip);
+                if (r == 1 && recip == "commentary") {
+                    emit_reasoning_upto(q);
+                    muse_commentary_rest.append(think_hold.data() + end, think_hold.size() - end);
+                    think_hold.clear();
+                    muse_commentary_close = true;
+                    return;
+                }
+                if (r == 1 && P.calls && recip != "user" && recip != "self") {
+                    emit_reasoning_upto(q);
+                    think_hold.clear();
+                    think_handoff = true;
+                    return;
+                }
+                scan_from = q + 1;
+            }
+        }
         size_t emit = think_hold.size();
-        const size_t handoff = tool_handoff_at();
+        const size_t handoff = P.calls && (!muse_channels || final_feed)
+                                   ? tool_handoff_at(final_feed)
+                                   : std::string::npos;
         if (handoff != std::string::npos) {
             emit = handoff;
             think_handoff = true;
         } else if (!final_feed) {
-            /* Hold a tail that could still grow into the handoff framing: a partial
-             * `<|eom|>` / `<|start|>` / `<|message|>` marker, an `<|eom|>` followed by a valid
-             * prefix of `[<|start|>assistant][ws][to=...]`, or a trailing ` to=NAME`. */
-            static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
-            for (const std::string& mk : markers)
-                for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
-                    if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
-                        emit = std::min(emit, think_hold.size() - k);
             const size_t wstart_t = think_hold.size() - std::min(kHoldWindow, think_hold.size());
-            {
-                static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
-                for (size_t q = think_hold.find(eom, wstart_t); q != std::string::npos;
-                     q = think_hold.find(eom, q + 1)) {
-                    size_t k = q + eom.size();
-                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
-                    /* Optional `<|start|>assistant` (complete or partial prefix at end of tail). */
-                    if (think_hold.compare(k, start.size(), start) == 0) {
-                        k += start.size();
-                    } else if (think_hold.size() - k < start.size() &&
-                               start.compare(0, think_hold.size() - k, think_hold, k,
-                                             think_hold.size() - k) == 0) {
-                        emit = std::min(emit, q);
-                        break;
-                    }
-                    while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
-                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
-                    if (think_hold.size() - k < to.size() &&
-                        to.compare(0, think_hold.size() - k, think_hold, k,
-                                   think_hold.size() - k) == 0) {
+            if (muse_channels) {
+                for (size_t q = think_hold.find('<', wstart_t); q != std::string::npos;
+                     q = think_hold.find('<', q + 1)) {
+                    if (match_muse_header(think_hold, q, true, nullptr, nullptr) == 0) {
                         emit = std::min(emit, q);
                         break;
                     }
                 }
             }
-            size_t at = std::string::npos;
-            for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
-                 q = think_hold.find("to=", q + 1))
-                at = q;
-            if (at != std::string::npos) {
-                bool tail = true;
-                for (size_t k = at + 3; k < think_hold.size(); ++k)
-                    if (!is_name_byte((unsigned char)think_hold[k])) { tail = false; break; }
-                if (tail) {
-                    size_t a = at;
-                    while (a > 0 && is_ws((unsigned char)think_hold[a - 1])) --a;
-                    emit = std::min(emit, a);
+            if (P.calls) {
+                /* Hold a tail that could still grow into the handoff framing: a partial
+                 * `<|eom|>` / `<|start|>` / `<|message|>` marker, an `<|eom|>` followed by a valid
+                 * prefix of `[<|start|>assistant][ws][to=...]`, or a trailing ` to=NAME`. */
+                static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
+                for (const std::string& mk : markers)
+                    for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
+                        if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
+                            emit = std::min(emit, think_hold.size() - k);
+                if (!muse_channels) {
+                    static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
+                    for (size_t q = think_hold.find(eom, wstart_t); q != std::string::npos;
+                         q = think_hold.find(eom, q + 1)) {
+                        size_t k = q + eom.size();
+                        if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                        if (think_hold.compare(k, start.size(), start) == 0) {
+                            k += start.size();
+                        } else if (think_hold.size() - k < start.size() &&
+                                   start.compare(0, think_hold.size() - k, think_hold, k,
+                                                 think_hold.size() - k) == 0) {
+                            emit = std::min(emit, q);
+                            break;
+                        }
+                        while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
+                        if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                        if (think_hold.size() - k < to.size() &&
+                            to.compare(0, think_hold.size() - k, think_hold, k,
+                                       think_hold.size() - k) == 0) {
+                            emit = std::min(emit, q);
+                            break;
+                        }
+                    }
+                }
+                size_t at = std::string::npos;
+                for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
+                     q = think_hold.find("to=", q + 1))
+                    at = q;
+                if (at != std::string::npos) {
+                    bool tail = true;
+                    for (size_t k = at + 3; k < think_hold.size(); ++k)
+                        if (!is_name_byte((unsigned char)think_hold[k])) { tail = false; break; }
+                    if (tail) {
+                        size_t a = at;
+                        while (a > 0 && is_ws((unsigned char)think_hold[a - 1])) --a;
+                        emit = std::min(emit, a);
+                    }
                 }
             }
             if (emit >= think_hold.size()) {
@@ -1731,19 +1849,107 @@ struct ReplyStream::Impl {
         if (final_feed) think_hold.clear();
     }
 
-    /* The tail the framing scans read; a longer tail is real reasoning, never framing. */
-    static constexpr size_t kHoldWindow = 160;
+    /* The tail the framing scans read; exceeds the maximum valid Muse header length
+     * (7 + 18 + 8 + 3 + 128 + 11 = 175 bytes), so a longer tail is never framing. */
+    static constexpr size_t kHoldWindow = 192;
 
     static bool is_name_byte(unsigned char c) {
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-               c == '_' || c == '.' || c == '-';
+               c == '_' || c == '.' || c == '-' || c == ':' || c == '/';
     }
 
-    void text_out(const char* p, size_t n) {
+    void emit_text_raw(const char* p, size_t n) {
         if (n == 0) return;
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
+    }
+
+    /* Strip Muse channel transitions (`<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>` or
+     * `<|start|>assistant[ws]to=<NAME><|message|>`, plus repeated bare `to=<TOOL><|message|>`
+     * immediately after a tool header or call) from St::Text so parallel tool calls and
+     * commentary-to-tool handoffs never leak framing headers into message.content, and a
+     * mid-reply `to=self<|message|>` re-enters St::Think instead of leaking reasoning into
+     * content. Every decision depends only on (muse_channel_ws, muse_expect_bare_to, text_hold),
+     * preserving exact one-shot vs byte-by-byte streaming parity in O(N) time and O(1) memory. */
+    void flush_muse_text(bool final_feed) {
+        while (!text_hold.empty()) {
+            if (muse_channel_ws) {
+                size_t ws = 0;
+                while (ws < text_hold.size() && is_ws((unsigned char)text_hold[ws])) ++ws;
+                if (ws > 0) text_hold.erase(0, ws);
+                if (text_hold.empty()) return;
+            }
+            if (muse_expect_bare_to) {
+                size_t end = 0;
+                std::string_view recip;
+                const int rb = match_muse_header(text_hold, 0, false, &end, &recip);
+                if (rb == 1 && recip != "user" && recip != "commentary" && recip != "self") {
+                    text_hold.erase(0, end);
+                    continue;
+                }
+                if (rb == 0 && !final_feed) return;
+                muse_expect_bare_to = false;
+            }
+            size_t scan_from = 0;
+            bool need_more = false;
+            bool restarted = false;
+            while (scan_from < text_hold.size()) {
+                const size_t pos = text_hold.find('<', scan_from);
+                if (pos == std::string::npos) break;
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(text_hold, pos, true, &end, &recip);
+                if (r == 1 && (recip == "self" || recip == "user" || recip == "commentary" ||
+                               P.calls)) {
+                    if (pos > 0) {
+                        muse_channel_ws = false;
+                        muse_expect_bare_to = false;
+                        emit_text_raw(text_hold.data(), pos);
+                    }
+                    if (recip == "self") {
+                        muse_think_rest.append(text_hold.data() + end, text_hold.size() - end);
+                        text_hold.clear();
+                        muse_channel_ws = false;
+                        muse_expect_bare_to = false;
+                        muse_reenter_think = true;
+                        return;
+                    }
+                    const bool is_tool = P.calls && recip != "user" && recip != "commentary";
+                    muse_channel_ws = is_tool;
+                    muse_expect_bare_to = is_tool;
+                    text_hold.erase(0, end);
+                    restarted = true;
+                    break;
+                }
+                if (r == 0 && !final_feed) {
+                    if (pos > 0) {
+                        muse_channel_ws = false;
+                        muse_expect_bare_to = false;
+                        emit_text_raw(text_hold.data(), pos);
+                        text_hold.erase(0, pos);
+                    }
+                    need_more = true;
+                    break;
+                }
+                scan_from = pos + 1;
+            }
+            if (restarted) continue;
+            if (need_more) return;
+            muse_channel_ws = false;
+            muse_expect_bare_to = false;
+            emit_text_raw(text_hold.data(), text_hold.size());
+            text_hold.clear();
+            return;
+        }
+    }
+
+    void text_out(const char* p, size_t n) {
+        if (n == 0) return;
+        if (!muse_channels) { emit_text_raw(p, n); return; }
+        if (muse_reenter_think) { muse_think_rest.append(p, n); return; }
+        text_hold.append(p, n);
+        flush_muse_text(false);
     }
 
     void args_out(std::string_view s) {
@@ -1766,15 +1972,21 @@ struct ReplyStream::Impl {
     /* ------------------------------------------------------------ scanning */
 
     /* Scan text under `d` from the current state, handing plain text to `sink`. Returns the
-     * position after a matched delimiter with *hit its index, or `e` with *hit = -1. */
+     * position after a matched delimiter with *hit its index, or `e` with *hit = -1. When `stop`
+     * becomes true inside `sink`, returns immediately so the caller can switch states without
+     * scanning and copying the rest of the chunk. */
     template <class Sink>
-    const char* scan(const Dfa& d, const char* p, const char* e, int* hit, Sink&& sink) {
+    const char* scan(const Dfa& d, const char* p, const char* e, int* hit, Sink&& sink,
+                     const bool* stop = nullptr) {
         *hit = -1;
         while (p < e) {
             if (ds == 0) {
                 const char* q = d.skip(p, e);
-                if (q > p) sink(p, (size_t)(q - p));
-                p = q;
+                if (q > p) {
+                    sink(p, (size_t)(q - p));
+                    p = q;
+                    if (stop && *stop) return p;
+                }
                 if (p == e) break;
             }
             const unsigned char c = (unsigned char)*p++;
@@ -1787,16 +1999,23 @@ struct ReplyStream::Impl {
                     sink(hold.data(), rel);
                     hold.erase(0, rel);
                     hold.push_back((char)c);
+                    ds = ns;
+                    if (stop && *stop) return p;
                 } else {
-                    if (!hold.empty()) sink(hold.data(), hold.size());
-                    hold.clear();
+                    if (!hold.empty()) {
+                        sink(hold.data(), hold.size());
+                        hold.clear();
+                        if (stop && *stop) { hold.push_back((char)c); ds = 0; return p; }
+                    }
                     const char cc = (char)c;
                     sink(&cc, 1);
+                    ds = ns;
+                    if (stop && *stop) return p;
                 }
             } else {
                 hold.push_back((char)c);
+                ds = ns;
             }
-            ds = ns;
             if (d.word(ds) >= 0) {
                 *hit = d.word(ds);
                 ds = 0;
@@ -1900,12 +2119,22 @@ struct ReplyStream::Impl {
 
     void open_section() {
         if (section_active) { lenient(); return; }
+        if (muse_channels) {
+            flush_muse_text(true);
+            muse_channel_ws = true;
+            muse_expect_bare_to = false;
+        }
         section_active = true;
         section_calls_at_open = calls;
     }
 
     void close_section() {
         if (!section_active) { lenient(); return; }
+        if (muse_channels) {
+            flush_muse_text(true);
+            muse_channel_ws = true;
+            muse_expect_bare_to = P.calls;
+        }
         if (calls == section_calls_at_open) lenient();
         complete_section_call();
         section_active = false;
@@ -1995,6 +2224,11 @@ struct ReplyStream::Impl {
     }
 
     void begin_call(bool exact) {
+        if (muse_channels) {
+            flush_muse_text(true);
+            muse_channel_ws = false;
+            muse_expect_bare_to = false;
+        }
         complete_section_call();
         if (!exact || tool < 0) lenient();
         if (!P.opt.parallel_tool_calls && calls > 0) lenient();
@@ -2662,6 +2896,27 @@ struct ReplyStream::Impl {
 
         case St::ContentOpen: {
             const unsigned char c = (unsigned char)*p;
+            if (muse_channels) {
+                lhold.push_back((char)c);
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(lhold, 0, false, &end, &recip);
+                if (r == 0) return p + 1;
+                if (r == 1 && (recip == "user" || recip == "commentary" ||
+                               (P.calls && recip != "self"))) {
+                    const bool is_answer = (recip == "user" || recip == "commentary");
+                    muse_channel_ws = !is_answer;
+                    muse_expect_bare_to = !is_answer;
+                    lhold.clear();
+                    if (is_answer) answer_opened();
+                    st = after_think();
+                    return p + 1;
+                }
+                st = after_think();
+                read_again(lhold);
+                lhold.clear();
+                return p + 1;
+            }
             if (lpos < F.f.content_open.size() && (unsigned char)F.f.content_open[lpos] == c) {
                 lhold.push_back((char)c);
                 if (++lpos == F.f.content_open.size()) {
@@ -2688,7 +2943,25 @@ struct ReplyStream::Impl {
 
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
-            p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
+            p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); },
+                     muse_channels ? &muse_commentary_close : nullptr);
+            if (muse_commentary_close) {
+                if (hit >= 0) muse_commentary_rest.append(d.pattern(hit));
+                else if (!hold.empty()) muse_commentary_rest.append(hold);
+                muse_commentary_close = false;
+                think_handoff = false;
+                muse_channel_ws = false;
+                muse_expect_bare_to = false;
+                ds = 0;
+                hold.clear();
+                answer_opened();
+                st = after_think();
+                if (!muse_commentary_rest.empty()) {
+                    read_again(muse_commentary_rest);
+                    muse_commentary_rest.clear();
+                }
+                return p;
+            }
             if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
             else if (hit > 0 && P.defer && !held_off &&
                      (F.section_open_core.empty() || section_active ||
@@ -2801,9 +3074,35 @@ struct ReplyStream::Impl {
         case St::Text:
             if (!text_dfa) {
                 text_out(p, (size_t)(e - p));
+                if (muse_reenter_think) {
+                    muse_reenter_think = false;
+                    think_handoff = false;
+                    ds = 0;
+                    hold.clear();
+                    st = St::Think;
+                    if (!muse_think_rest.empty()) {
+                        read_again(muse_think_rest);
+                        muse_think_rest.clear();
+                    }
+                }
                 return e;
             }
-            p = scan(*text_dfa, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); });
+            p = scan(*text_dfa, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); },
+                     muse_channels ? &muse_reenter_think : nullptr);
+            if (muse_reenter_think) {
+                if (hit >= 0) muse_think_rest.append(text_dfa->pattern(hit));
+                else if (!hold.empty()) muse_think_rest.append(hold);
+                muse_reenter_think = false;
+                think_handoff = false;
+                ds = 0;
+                hold.clear();
+                st = St::Think;
+                if (!muse_think_rest.empty()) {
+                    read_again(muse_think_rest);
+                    muse_think_rest.clear();
+                }
+                return p;
+            }
             if (hit < 0) return p;
             if (P.anywhere && !P.calls) {
                 if (hit == 0) { trail = 0; st = St::ThinkOpenWs; }
@@ -3186,7 +3485,11 @@ struct ReplyStream::Impl {
 
         case St::AfterCall:
             while (p < e && is_ws((unsigned char)*p)) ++p;
-            if (p < e) { post_call = true; ds = 0; hold.clear(); st = St::Text; }
+            if (p < e) {
+                post_call = true;
+                if (muse_channels) { muse_channel_ws = true; muse_expect_bare_to = P.calls; }
+                ds = 0; hold.clear(); st = St::Text;
+            }
             return p;
 
         case St::ObjStart:
@@ -4136,6 +4439,27 @@ struct ReplyStream::Impl {
         hold.clear();
         ds = 0;
         if (think_hold_on) flush_think_hold(true);
+        if (muse_commentary_close) {
+            muse_commentary_close = false;
+            st = after_think();
+            if (!muse_commentary_rest.empty()) {
+                read_again(muse_commentary_rest);
+                muse_commentary_rest.clear();
+                rerun();
+            }
+        }
+        if (muse_channels) flush_muse_text(true);
+        if (muse_reenter_think) {
+            muse_reenter_think = false;
+            think_handoff = false;
+            st = St::Think;
+            if (!muse_think_rest.empty()) {
+                read_again(muse_think_rest);
+                muse_think_rest.clear();
+                rerun();
+            }
+            if (think_hold_on) flush_think_hold(true);
+        }
         if (!think_text) think_pend.clear();
         content.finish(msg.content);
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
@@ -4524,6 +4848,8 @@ ReplyHeld ReplyStream::held() const {
                        ? 0
                        : m.msg.calls.back().arguments.size() - m.sent_a) +
                   m.srun.size() + m.qtail.size() + m.hhold.size() +
+                  m.text_hold.size() + m.think_hold.size() +
+                  m.muse_commentary_rest.size() + m.muse_think_rest.size() +
                   (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);

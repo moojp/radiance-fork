@@ -220,6 +220,35 @@ TEST(a_concatenated_string_equals_its_text) {
     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
 }
 
+/* Jinja2 tests may take an unparenthesized single argument (`d is not sameas false`, `x is eq 3`),
+ * and `sameas` follows Python `is` identity (booleans and None match by singleton identity, never
+ * equal-valued integers such as `0 is sameas false`). */
+TEST(sameas_and_unparenthesized_tests_follow_jinja2_semantics) {
+    ChatTemplate t;
+    REQUIRE(t.load(
+        "{% set f = false %}{% set t0 = true %}{% set z = 0 %}{% set n = none %}{% set o = {'defer_loading': false} %}"
+        "{{ '1' if f is sameas false else '0' }}"
+        "{{ '1' if f is not sameas false else '0' }}"
+        "{{ '1' if z is sameas false else '0' }}"
+        "{{ '1' if z is not sameas false else '0' }}"
+        "{{ '1' if n is sameas false else '0' }}"
+        "{{ '1' if n is sameas none else '0' }}"
+        "{{ '1' if t0 is sameas true else '0' }}"
+        "{{ '1' if undef_var is sameas false else '0' }}"
+        "{{ '1' if o.defer_loading is sameas false else '0' }}"
+        "{{ '1' if o.missing is sameas false else '0' }}"
+        "{{ '1' if 3 is eq 3 and 2 is not eq 3 else '0' }}"
+        "{{ '1' if f is defined and n is none else '0' }}"
+        "{{ '1' if f is sameas(false) and f is not sameas(true) else '0' }}"
+        "{{ '1' if f is sameas o.defer_loading and 2 is in [1, 2] and (0 - 1) is eq(0 - 1) else '0' }}"
+        "{% for m in messages %}{% endfor %}",
+        "", "") >= 0);
+    ChatPrompt p;
+    json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
+    CHECK_EQ(p.prompt, std::string("10010110101111"));
+}
+
 /* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
  * joins a message's parts around the media marker, so the marker lands inside a text block. The
  * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
