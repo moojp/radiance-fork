@@ -1667,6 +1667,26 @@ extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_had_quant_i8g)(const RadParam* p, 
     RAD_SHAPE_PICK(l);
 }
 
+#if RAD_SHAPES_IS_R4D
+extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p, int n_p,
+                                                                   int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP_WIDE));
+    if (g != RAD_SHAPES_SYM(I8_GROUP_WIDE)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),              /* 0: x inout */
+        opd((uint32_t)RAD_BF16, M, n),              /* 1: residual inout */
+        opd((uint32_t)RAD_F32,  n),                 /* 2: w */
+        opd((uint32_t)RAD_I8,   M, n),              /* 3: q */
+        opd((uint32_t)RAD_F32,  M, (n + g - 1) / g),/* 4: scale */
+        opd((uint32_t)RAD_BF16, M, n),              /* 5: out_bf16? */
+        opd((uint32_t)RAD_F32,  n),                 /* 6: w_post */
+    };
+    RAD_SHAPE_PICK(l);
+}
+#endif
+
 /* ==========================================================================================
  * GEMM (shims in the r4d_gemm_*.hip units).
  * ========================================================================================= */

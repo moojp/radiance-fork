@@ -1599,18 +1599,97 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK_EQ((int64_t)lg->w[0], w_h(b, "output.weight"));
             CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
 
-            /* Decode and a 200-row prefill issue every producer and GEMM once a layer. */
+            /* Decode and a 200-row prefill issue every producer and GEMM once a layer.
+             * At world 2, the 15 internal sandwich junctions fuse into
+             * ar_rmsnorm_post_had_quant_i8g (leaving layer 0's pre-norm and the embed/last ARs). */
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
+                const int fused = world == 2 ? 15 : 0;
+                CHECK_EQ(count_issued(is, "ar_rmsnorm_post_had_quant_i8g"), fused);
+                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
                 CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
-                CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 : 0);
+                CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
         }
+}
+
+TEST(museglimmer_ct_iq8r_fuses_sandwich_junctions) {
+    /* World 2 with distinct eps (1e-5) and post_eps (1e-8), wadd 1.0, group 256, exact wire,
+     * and out_bf16 omitted (4 writes: x, res, q8, s8). */
+    RadBuilder b;
+    b.encs = muse_iq8r_encs();
+    RadBuildCtx ctx = muse_ctx(0, 2);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(m.fuse_junc);
+    CHECK_EQ(count_op(b, "ar_rmsnorm_post_had_quant_i8g"), 15);
+    for (const RecOp& o : b.ops) {
+        if (o.op != "ar_rmsnorm_post_had_quant_i8g") continue;
+        CHECK_EQ(pint(&o, "n"), 256);
+        CHECK_EQ(pint(&o, "group"), 256);
+        CHECK_EQ(pint(&o, "world_size"), 2);
+        CHECK_EQ(pint(&o, "wire"), 0);
+        CHECK(near(pflt(&o, "wadd"), 1.0, 1e-12));
+        CHECK(near(pflt(&o, "eps"), 1e-5, 1e-9));
+        CHECK(near(pflt(&o, "post_eps"), 1e-8, 1e-12));
+        CHECK_EQ(o.reads.size(), (size_t)2);
+        CHECK_EQ(o.writes.size(), (size_t)4);
+        CHECK_EQ(o.w.size(), (size_t)2);
+    }
+
+    /* Undeclared ar_rmsnorm_post_had_quant_i8g falls back cleanly to unfused ops. */
+    RadBuilder bf;
+    bf.undeclared = { "ar_rmsnorm_post_had_quant_i8g" };
+    bf.encs = muse_iq8r_encs();
+    RadBuildCtx ctxf = muse_ctx(0, 2);
+    REQUIRE_EQ(museglimmer_ct::declare(&bf, muse_meta_iq8r().meta(), &ctxf), RAD_OK);
+    CHECK(!museglimmer_ct::g_model[rad_build_slot(&ctxf)].fuse_junc);
+    CHECK_EQ(count_op(bf, "ar_rmsnorm_post_had_quant_i8g"), 0);
+    auto kf = kit(bf, { 1, 1, 1, 1 }, {});
+    auto vf = step_checked(bf, kf.get(), 0, 2);
+    const std::vector<std::string> isf = issued_ops(bf, *vf[0]);
+    CHECK_EQ(count_issued(isf, "rmsnorm_had_quant_i8g"), 16);
+    CHECK_EQ(count_issued(isf, "all_reduce"), 17);
+
+    /* World 4 fuses decode/verify heights (<= 32) and falls back to unfused above 32. */
+    MetaKV mk4 = muse_meta_iq8r();
+    RadModelMeta mm4 = *mk4.meta();
+    mm4.n_head = 128; mm4.n_head_kv = 8; mm4.n_ff = 19968;
+    mk4 = MetaKV(mm4);
+    set_layer_sched(mk4);
+    RadBuilder b4;
+    b4.encs = muse_iq8r_encs();
+    RadBuildCtx ctx4 = muse_ctx(0, 4);
+    REQUIRE_EQ(museglimmer_ct::declare(&b4, mk4.meta(), &ctx4), RAD_OK);
+    CHECK(museglimmer_ct::g_model[rad_build_slot(&ctx4)].fuse_junc);
+    auto k4_dec = kit(b4, {}, { 16 });
+    auto v4_dec = step_checked(b4, k4_dec.get(), 0, 4);
+    const std::vector<std::string> is4d = issued_ops(b4, *v4_dec[0]);
+    CHECK_EQ(count_issued(is4d, "ar_rmsnorm_post_had_quant_i8g"), 15);
+    CHECK_EQ(count_issued(is4d, "all_reduce"), 2);
+    /* Verify last layer's j_am uses sp=2 (full residual for unfused op_fadd/final_norm) while
+     * earlier untappable layers use sp=1. */
+    const museglimmer_ct::Model& m4 = museglimmer_ct::g_model[rad_build_slot(&ctx4)];
+    REQUIRE(m4.layers.back().j_am.op_sp != 0);
+    REQUIRE(m4.layers.front().j_am.op_sp != 0);
+    auto op_by_h = [](const RadBuilder& rb, rad_op h) -> const RecOp* {
+        return (h >= 1 && (size_t)h <= rb.ops.size()) ? &rb.ops[(size_t)h - 1] : nullptr;
+    };
+    const RecOp* last_sp = op_by_h(b4, m4.layers.back().j_am.op_sp);
+    const RecOp* first_sp = op_by_h(b4, m4.layers.front().j_am.op_sp);
+    REQUIRE(last_sp != nullptr && first_sp != nullptr);
+    CHECK_EQ(pint(last_sp, "sp"), 2);
+    CHECK_EQ(pint(first_sp, "sp"), 1);
+    auto k4_pre = kit(b4, {}, { 200 });
+    auto v4_pre = step_checked(b4, k4_pre.get(), 0, 4);
+    const std::vector<std::string> is4p = issued_ops(b4, *v4_pre[0]);
+    CHECK_EQ(count_issued(is4p, "ar_rmsnorm_post_had_quant_i8g"), 0);
+    CHECK_EQ(count_issued(is4p, "rmsnorm_had_quant_i8g"), 16);
+    CHECK_EQ(count_issued(is4p, "all_reduce"), 17);
 }
 
 /* Where no loaded library declares the rotating norm or the rotating gated product (the CPU

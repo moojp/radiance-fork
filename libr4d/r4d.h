@@ -845,6 +845,25 @@ int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, 
                                         int rank, long stream, int nblocks, int drain, int acq,
                                         int pub, long gate, long gate_ctr, int group = 256,
                                         int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_2rank(long peer_scratch, long my_scratch, long peer_flags,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, long stream, int nblocks, int nthreads,
+                                             int drain, int acq, long stage = 0, int group = 256,
+                                             int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1,
+                                             long peer_scratch2, long peer_flags0,
+                                             long peer_flags1, long peer_flags2, long my_scratch,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, int rank, long stream, int nblocks,
+                                             int drain, int acq, int pub, long gate, long gate_ctr,
+                                             long tail_ctr, int tail_nbt, int group = 256,
+                                             int chain = 0, int sp = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
 // width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.

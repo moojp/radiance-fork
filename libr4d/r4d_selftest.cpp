@@ -33262,6 +33262,335 @@ static void ar_junction_quant_case(const Plugin& pl, const std::vector<int>& dev
     }
 }
 
+/* Byte-identity test for ar_rmsnorm_post_had_quant_i8g (2-rank and 4-rank) against the unfused
+ * chain: exact all_reduce (ascending global rank order into f32, round once to bf16) ->
+ * rmsnorm(w_post, post_eps=1e-8, wadd=1.0) -> add(res, pv) -> rmsnorm_had_quant_iq8r(w, eps=1e-5,
+ * wadd=1.0). Uses distinct eps/post_eps and distinct w/w_post so a single-eps or swapped-gain bug
+ * fails immediately. */
+struct ArPostIq8r {
+    const RadKernelInfo* row = nullptr;
+    int world = 2, rank = 0, dev = 0;
+    int64_t M = 0, K = 0;
+    int out_mode = 0;  /* 0: omitted, 1: separate, 2: alias x */
+    bool w_f32 = true;
+    int repeats = 1;
+    int sp = 0;
+    const std::vector<uint16_t>* r_in = nullptr;
+    const std::vector<float>* wf = nullptr;
+    const std::vector<float>* wpf = nullptr;
+    const std::vector<uint16_t>* wb = nullptr;
+    const std::vector<uint16_t>* wpb = nullptr;
+    std::vector<uint16_t> x_in, x_out, r_out, y_out;
+    std::vector<uint8_t> q_out;
+    std::vector<float> s_out;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+};
+
+static void ar_post_iq8r_worker(ArPostIq8r* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const int64_t M = t->M, K = t->K, nkb = K / 256;
+    std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", M), PI("n", K),
+                                 PF("eps", 1e-5), PF("post_eps", 1e-8), PF("wadd", 1.0),
+                                 PI("group", 256), PS("dtype", "bf16"), PI("wire", 0) };
+    if (t->sp > 0) ps.push_back(PI("sp", t->sp));
+    ask_ar_windows(ps);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    const size_t xb = (size_t)(M * K * 2);
+    const size_t wb_sz = (size_t)K * (t->w_f32 ? 4 : 2);
+    void *x = nullptr, *r = nullptr, *w = nullptr, *wp = nullptr;
+    void *q = nullptr, *s = nullptr, *y = nullptr;
+    if (hipMalloc(&x, xb) != hipSuccess || hipMalloc(&r, xb) != hipSuccess ||
+        hipMalloc(&w, wb_sz) != hipSuccess || hipMalloc(&wp, wb_sz) != hipSuccess ||
+        hipMalloc(&q, (size_t)(M * K)) != hipSuccess ||
+        hipMalloc(&s, (size_t)(M * nkb) * 4) != hipSuccess || hipMalloc(&y, xb) != hipSuccess) {
+        t->rc_launch = RAD_E_NOMEM;
+    } else {
+        for (int rep = 0; rep < t->repeats; ++rep) {
+            st_memcpy(x, t->x_in.data(), xb, hipMemcpyHostToDevice);
+            st_memcpy(r, t->r_in->data(), xb, hipMemcpyHostToDevice);
+            if (t->w_f32) {
+                st_memcpy(w, t->wf->data(), wb_sz, hipMemcpyHostToDevice);
+                st_memcpy(wp, t->wpf->data(), wb_sz, hipMemcpyHostToDevice);
+            } else {
+                st_memcpy(w, t->wb->data(), wb_sz, hipMemcpyHostToDevice);
+                st_memcpy(wp, t->wpb->data(), wb_sz, hipMemcpyHostToDevice);
+            }
+            const uint32_t wdt = t->w_f32 ? RAD_F32 : RAD_BF16;
+            void* y_ptr = t->out_mode == 2 ? x : y;
+            std::vector<RadTensor> ts = { T(x, RAD_BF16, { M, K }), T(r, RAD_BF16, { M, K }),
+                                          T(w, wdt, { K }), T(q, RAD_I8, { M, K }),
+                                          T(s, RAD_F32, { M, nkb }), T(y_ptr, RAD_BF16, { M, K }),
+                                          T(wp, wdt, { K }) };
+            if (t->out_mode == 0) absent(ts[5]);
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.instance = t->inst;
+            a.rank = t->rank;
+            a.world_size = t->world;
+            t->rc_launch = t->row->launch(&a, nullptr);
+            if (t->rc_launch != RAD_OK && t->rc_launch != RAD_LINK_ENDED) break;
+        }
+        st_stream_sync(nullptr);
+        t->x_out.resize((size_t)(M * K));
+        t->r_out.resize((size_t)(M * K));
+        t->y_out.resize((size_t)(M * K));
+        t->q_out.resize((size_t)(M * K));
+        t->s_out.resize((size_t)(M * nkb));
+        st_memcpy(t->x_out.data(), x, xb, hipMemcpyDeviceToHost);
+        st_memcpy(t->r_out.data(), r, xb, hipMemcpyDeviceToHost);
+        st_memcpy(t->y_out.data(), t->out_mode == 2 ? x : y, xb, hipMemcpyDeviceToHost);
+        st_memcpy(t->q_out.data(), q, (size_t)(M * K), hipMemcpyDeviceToHost);
+        st_memcpy(t->s_out.data(), s, (size_t)(M * nkb) * 4, hipMemcpyDeviceToHost);
+    }
+    for (void* p : { x, r, w, wp, q, s, y }) if (p) st_free(p);
+}
+
+static void ar_post_iq8r_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                              int world) {
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* rn = find(pl, "rmsnorm_bf16");
+    const RadKernelInfo* rq = find(pl, "rmsnorm_had_quant_iq8r");
+    if (!row || !rn || !rq) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, ("needs " + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
+    if (!ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
+    const std::string nm(name);
+    const std::vector<int64_t> Ms = world == 2
+        ? std::vector<int64_t>{ 1, 4, 5, 16, 32, 600 }
+        : std::vector<int64_t>{ 1, 2, 4, 5, 8, 16, 32 };
+    for (const int64_t K : { (int64_t)4096, (int64_t)6656 }) {
+        for (const int64_t M : Ms) {
+            if (world == 2 && K == 6656 && M == 600) continue;
+            const int64_t nkb = K / 256;
+            std::vector<uint16_t> hr((size_t)(M * K)), hwb((size_t)K), hwpb((size_t)K);
+            std::vector<float> hwf((size_t)K), hwpf((size_t)K);
+            for (int64_t i = 0; i < M; ++i)
+                for (int64_t c = 0; c < K; ++c)
+                    hr[(size_t)(i * K + c)] =
+                        h_to_bf16(0.019f * (float)((i * 13 + c * 29) % 67) - 0.6f);
+            for (int64_t c = 0; c < K; ++c) {
+                hwf[(size_t)c] = 0.004f * (float)((c * 19) % 51) - 0.1f;
+                hwpf[(size_t)c] = 0.006f * (float)((c * 23 + 7) % 47) - 0.12f;
+                hwb[(size_t)c] = h_to_bf16(hwf[(size_t)c]);
+                hwpb[(size_t)c] = h_to_bf16(hwpf[(size_t)c]);
+            }
+            std::vector<std::vector<uint16_t>> hx((size_t)world,
+                                                  std::vector<uint16_t>((size_t)(M * K)));
+            for (int r = 0; r < world; ++r)
+                for (int64_t i = 0; i < M; ++i)
+                    for (int64_t c = 0; c < K; ++c) {
+                        const float m = std::ldexp(1.0f, (int)((c / 384) % 6) - 3);
+                        const float v =
+                            m * (0.037f * (float)((i * 29 + c * 13 + r * 17) % 71) - 1.3f);
+                        hx[(size_t)r][(size_t)(i * K + c)] =
+                            h_to_bf16(c == (i * 37 + r * 11) % K ? v * 19.0f : v);
+                    }
+            std::vector<uint16_t> xsum((size_t)(M * K));
+            for (int64_t i = 0; i < M * K; ++i) {
+                float acc = 0.0f;
+                for (int r = 0; r < world; ++r) acc += h_bf16(hx[(size_t)r][(size_t)i]);
+                xsum[(size_t)i] = h_to_bf16(acc);
+            }
+
+            const std::vector<int> modes = (M == 16 && K == 6656)
+                ? std::vector<int>{ 0, 1, 2 }
+                : std::vector<int>{ 0 };
+            for (const int out_mode : modes) {
+                const bool w_f32 = (out_mode != 1);
+                const std::string at = " M=" + std::to_string(M) + " n=" + std::to_string(K) +
+                                       " out=" + std::to_string(out_mode) +
+                                       (w_f32 ? " f32" : " bf16");
+                st_set_device(devs[0]);
+                const size_t xb = (size_t)(M * K * 2);
+                const size_t wbs = (size_t)K * (w_f32 ? 4 : 2);
+                void* d_x = dalloc(xb); void* d_pv = dalloc(xb); void* d_r = dalloc(xb);
+                void* d_w = dalloc(wbs); void* d_wp = dalloc(wbs);
+                void* d_q = dalloc((size_t)(M * K)); void* d_s = dalloc((size_t)(M * nkb) * 4);
+                void* d_y = dalloc(xb);
+                if (!d_x || !d_pv || !d_r || !d_w || !d_wp || !d_q || !d_s || !d_y) {
+                    ok((nm + at + " alloc").c_str(), false, "hipMalloc failed");
+                    return;
+                }
+                st_memcpy(d_x, xsum.data(), xb, hipMemcpyHostToDevice);
+                st_memcpy(d_w, w_f32 ? (const void*)hwf.data() : (const void*)hwb.data(), wbs,
+                          hipMemcpyHostToDevice);
+                st_memcpy(d_wp, w_f32 ? (const void*)hwpf.data() : (const void*)hwpb.data(), wbs,
+                          hipMemcpyHostToDevice);
+                const uint32_t wdt = w_f32 ? RAD_F32 : RAD_BF16;
+                const std::vector<RadParam> ppost = { PI("M", M), PI("n", K), PF("eps", 1e-8),
+                                                      PF("wadd", 1.0), PS("dtype", "bf16") };
+                int rc = launch_row(rn, { T(d_x, RAD_BF16, { M, K }), T(d_wp, wdt, { K }),
+                                          T(d_pv, RAD_BF16, { M, K }) }, ppost);
+                if (rc != RAD_OK) {
+                    ok((nm + at + " oracle post").c_str(), false, "rc=" + std::to_string(rc));
+                    continue;
+                }
+                std::vector<uint16_t> hpv((size_t)(M * K)), hres((size_t)(M * K));
+                st_memcpy(hpv.data(), d_pv, xb, hipMemcpyDeviceToHost);
+                for (int64_t i = 0; i < M * K; ++i)
+                    hres[(size_t)i] = h_to_bf16(h_bf16(hr[(size_t)i]) + h_bf16(hpv[(size_t)i]));
+                st_memcpy(d_r, hres.data(), xb, hipMemcpyHostToDevice);
+                const std::vector<RadParam> pnq = { PI("M", M), PI("n", K), PF("eps", 1e-5),
+                                                    PF("wadd", 1.0), PS("dtype", "bf16"),
+                                                    PI("group", 256) };
+                rc = launch_row(rq, { T(d_r, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}),
+                                      T(d_w, wdt, { K }), T(d_q, RAD_I8, { M, K }),
+                                      T(d_s, RAD_F32, { M, nkb }),
+                                      out_mode ? T(d_y, RAD_BF16, { M, K })
+                                               : T(nullptr, RAD_BF16, {}) }, pnq);
+                if (rc != RAD_OK) {
+                    ok((nm + at + " oracle nq").c_str(), false, "rc=" + std::to_string(rc));
+                    continue;
+                }
+                std::vector<uint16_t> want_y((size_t)(M * K));
+                std::vector<uint8_t> want_q((size_t)(M * K));
+                std::vector<float> want_s((size_t)(M * nkb));
+                st_memcpy(want_y.data(), d_y, xb, hipMemcpyDeviceToHost);
+                st_memcpy(want_q.data(), d_q, (size_t)(M * K), hipMemcpyDeviceToHost);
+                st_memcpy(want_s.data(), d_s, (size_t)(M * nkb) * 4, hipMemcpyDeviceToHost);
+
+                std::vector<ArPostIq8r> t((size_t)world);
+                std::vector<std::thread> th;
+                for (int r = 0; r < world; ++r) {
+                    ArPostIq8r& x = t[(size_t)r];
+                    x.row = row; x.world = world; x.rank = r; x.dev = devs[(size_t)r];
+                    x.M = M; x.K = K; x.out_mode = out_mode; x.w_f32 = w_f32;
+                    x.repeats = (M == 16 && K == 6656 && out_mode == 0) ? 4 : 1;
+                    x.r_in = &hr; x.wf = &hwf; x.wpf = &hwpf; x.wb = &hwb; x.wpb = &hwpb;
+                    x.x_in = hx[(size_t)r];
+                    th.emplace_back(ar_post_iq8r_worker, &x);
+                }
+                for (std::thread& x : th) x.join();
+                st_set_device(devs[0]);
+                bool up = true;
+                std::string rcs;
+                for (const ArPostIq8r& x : t) {
+                    const bool l_ok = x.rc_launch == RAD_OK || x.rc_launch == RAD_LINK_ENDED;
+                    up = up && x.rc_init == RAD_OK && l_ok;
+                    rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+                }
+                ok((nm + at + " init and launch").c_str(), up, "init/launch rc " + rcs);
+                if (!up) {
+                    if (row->fini) for (ArPostIq8r& x : t) if (x.inst) row->fini(x.inst);
+                    continue;
+                }
+                int64_t bx = 0, br = 0, by = 0, bq = 0, bs = 0;
+                for (const ArPostIq8r& x : t) {
+                    const int base_r = (int)(M / world), rem_r = (int)(M % world);
+                    const int r0 = x.rank * base_r + (x.rank < rem_r ? x.rank : rem_r);
+                    const int r1 = r0 + base_r + (x.rank < rem_r ? 1 : 0);
+                    for (int64_t row = 0; row < M; ++row) {
+                        const bool owned = (row >= r0 && row < r1);
+                        const bool check_res = (x.sp != 1) || owned;
+                        for (int64_t c = 0; c < K; ++c) {
+                            const int64_t i = row * K + c;
+                            if (out_mode != 2 && x.sp == 0)
+                                bx += x.x_out[(size_t)i] != xsum[(size_t)i];
+                            if (check_res)
+                                br += x.r_out[(size_t)i] != hres[(size_t)i];
+                            if (out_mode != 0) by += x.y_out[(size_t)i] != want_y[(size_t)i];
+                            bq += x.q_out[(size_t)i] != want_q[(size_t)i];
+                        }
+                        for (int64_t g = 0; g < nkb; ++g) {
+                            const int64_t si = row * nkb + g;
+                            bs += std::memcmp(&x.s_out[(size_t)si], &want_s[(size_t)si], 4) != 0;
+                        }
+                    }
+                }
+                ok((nm + at + " byte-identical").c_str(),
+                   bx == 0 && br == 0 && by == 0 && bq == 0 && bs == 0,
+                   "x " + std::to_string(bx) + ", res " + std::to_string(br) + ", y " +
+                       std::to_string(by) + ", q " + std::to_string(bq) + ", s " +
+                       std::to_string(bs));
+                if (row->fini) for (ArPostIq8r& x : t) if (x.inst) row->fini(x.inst);
+            }
+            /* Also test 4-rank split forms sp=1 (owned res) and sp=2 (full res) at M=4,8,16. */
+            if (world == 4 && (M == 4 || M == 8 || M == 16)) {
+                st_set_device(devs[0]);
+                const size_t xb = (size_t)(M * K * 2);
+                void* d_x = dalloc(xb); void* d_pv = dalloc(xb); void* d_r = dalloc(xb);
+                void* d_w = dalloc((size_t)K * 4); void* d_wp = dalloc((size_t)K * 4);
+                void* d_q = dalloc((size_t)(M * K)); void* d_s = dalloc((size_t)(M * nkb) * 4);
+                st_memcpy(d_x, xsum.data(), xb, hipMemcpyHostToDevice);
+                st_memcpy(d_w, hwf.data(), (size_t)K * 4, hipMemcpyHostToDevice);
+                st_memcpy(d_wp, hwpf.data(), (size_t)K * 4, hipMemcpyHostToDevice);
+                launch_row(rn, { T(d_x, RAD_BF16, { M, K }), T(d_wp, RAD_F32, { K }),
+                                 T(d_pv, RAD_BF16, { M, K }) },
+                           { PI("M", M), PI("n", K), PF("eps", 1e-8), PF("wadd", 1.0),
+                             PS("dtype", "bf16") });
+                std::vector<uint16_t> hpv((size_t)(M * K)), hres((size_t)(M * K));
+                st_memcpy(hpv.data(), d_pv, xb, hipMemcpyDeviceToHost);
+                for (int64_t i = 0; i < M * K; ++i)
+                    hres[(size_t)i] = h_to_bf16(h_bf16(hr[(size_t)i]) + h_bf16(hpv[(size_t)i]));
+                st_memcpy(d_r, hres.data(), xb, hipMemcpyHostToDevice);
+                launch_row(rq, { T(d_r, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}),
+                                 T(d_w, RAD_F32, { K }), T(d_q, RAD_I8, { M, K }),
+                                 T(d_s, RAD_F32, { M, nkb }), T(nullptr, RAD_BF16, {}) },
+                           { PI("M", M), PI("n", K), PF("eps", 1e-5), PF("wadd", 1.0),
+                             PS("dtype", "bf16"), PI("group", 256) });
+                std::vector<uint8_t> want_q((size_t)(M * K));
+                std::vector<float> want_s((size_t)(M * nkb));
+                st_memcpy(want_q.data(), d_q, (size_t)(M * K), hipMemcpyDeviceToHost);
+                st_memcpy(want_s.data(), d_s, (size_t)(M * nkb) * 4, hipMemcpyDeviceToHost);
+                for (const int sp : { 1, 2 }) {
+                    std::vector<ArPostIq8r> t((size_t)world);
+                    std::vector<std::thread> th;
+                    for (int r = 0; r < world; ++r) {
+                        ArPostIq8r& x = t[(size_t)r];
+                        x.row = row; x.world = world; x.rank = r; x.dev = devs[(size_t)r];
+                        x.M = M; x.K = K; x.out_mode = 0; x.w_f32 = true; x.sp = sp;
+                        x.repeats = 3;
+                        x.r_in = &hr; x.wf = &hwf; x.wpf = &hwpf; x.wb = &hwb; x.wpb = &hwpb;
+                        x.x_in = hx[(size_t)r];
+                        th.emplace_back(ar_post_iq8r_worker, &x);
+                    }
+                    for (std::thread& x : th) x.join();
+                    st_set_device(devs[0]);
+                    bool up = true;
+                    for (const ArPostIq8r& x : t)
+                        up = up && x.rc_init == RAD_OK &&
+                             (x.rc_launch == RAD_OK || x.rc_launch == RAD_LINK_ENDED);
+                    const std::string tag = nm + " M=" + std::to_string(M) +
+                                            " n=" + std::to_string(K) + " sp=" + std::to_string(sp);
+                    ok((tag + " init and launch").c_str(), up, "launch failed");
+                    if (up) {
+                        int64_t br = 0, bq = 0, bs = 0;
+                        for (const ArPostIq8r& x : t) {
+                            const int base_r = (int)(M / world), rem_r = (int)(M % world);
+                            const int r0 = x.rank * base_r + (x.rank < rem_r ? x.rank : rem_r);
+                            const int r1 = r0 + base_r + (x.rank < rem_r ? 1 : 0);
+                            for (int64_t rw = 0; rw < M; ++rw) {
+                                const bool check_res = (sp == 2) || (rw >= r0 && rw < r1);
+                                for (int64_t c = 0; c < K; ++c) {
+                                    const int64_t i = rw * K + c;
+                                    if (check_res) br += x.r_out[(size_t)i] != hres[(size_t)i];
+                                    bq += x.q_out[(size_t)i] != want_q[(size_t)i];
+                                }
+                                for (int64_t g = 0; g < nkb; ++g)
+                                    bs += std::memcmp(&x.s_out[(size_t)(rw * nkb + g)],
+                                                      &want_s[(size_t)(rw * nkb + g)], 4) != 0;
+                            }
+                        }
+                        ok((tag + " byte-identical").c_str(), br == 0 && bq == 0 && bs == 0,
+                           "res " + std::to_string(br) + ", q " + std::to_string(bq) + ", s " +
+                               std::to_string(bs));
+                    }
+                    if (row->fini) for (ArPostIq8r& x : t) if (x.inst) row->fini(x.inst);
+                }
+            }
+        }
+    }
+}
+
 /* Two engines in one process, each its own tensor-parallel group, declaring the same mhc_post
  * tuple: each group's ranks must rendezvous with their own and get their own instance. The mHC
  * init reuses any cached instance at least as wide (acquire_at_least), so this is the case that
@@ -42448,6 +42777,16 @@ static void device_phase(const Plugin& pl) {
             std::printf("  %s\n", n.c_str());
             ar_junction_quant_case(pl, devs, n.c_str());
         }
+    }
+    if (sel("ar_rmsnorm_post_had_quant_iq8r")) {
+        if (!g_case) std::printf("\ncross-rank, fused IQ8R sandwich junction\n");
+        std::printf("  ar_rmsnorm_post_had_quant_iq8r\n");
+        ar_post_iq8r_case(pl, devs, "ar_rmsnorm_post_had_quant_iq8r", 2);
+    }
+    if (sel("ar_rmsnorm_post_had_quant_iq8r_4rank")) {
+        if (!g_case) std::printf("\ncross-rank, fused IQ8R sandwich junction (4-rank)\n");
+        std::printf("  ar_rmsnorm_post_had_quant_iq8r_4rank\n");
+        ar_post_iq8r_case(pl, devs, "ar_rmsnorm_post_had_quant_iq8r_4rank", 4);
     }
     /* And its bf16 form (ar_rmsnorm), whose norm half is the same device function unquantised. */
     skip_pair("ar_rmsnorm_bf16", "two-rank fusion: needs a peer rank");
