@@ -10,7 +10,8 @@
  *
  * Both plugins are dlopen'd and each row is found by name, so the device answer is the one the
  * engine would reach. `--perf` also times the rows at decode (M = 1, 4) and prefill (M = 512,
- * 2048) shapes. Pass libr4d.so and libref.so; exits 77 when no gfx12 card is visible. */
+ * 2048) shapes. Pass libr4d.so (or libr3d.so, on gfx110x) and
+ * libref.so; exits 77 when the card is not the library's. */
 #include "rad_abi.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
@@ -422,14 +423,231 @@ void mqa_identity_case(const KernelPlugin& r4d) {
            fmt("rel_l2 %.2e", rl));
 }
 
+/* relu2_clamped_quant_fp8 (the experts' activation into MXFP8 codes) against libref: the device's
+ * tanhf may put a rare value one bf16 ulp, so one code, away. `active` < 0: no active_rows. */
+void relu2_quant_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t M, int64_t n, int ue8m0,
+                      int active, bool want_x) {
+    const RadKernelInfo* g = r4d.row("relu2_clamped_quant_fp8_g32");
+    const RadKernelInfo* o = ref.row("ref_relu2_clamped_quant_fp8");
+    const std::string tag = fmt("relu2_clamped_quant_fp8 M=%lld n=%lld ue8m0=%d active=%d bf16 out=%d",
+                                (long long)M, (long long)n, ue8m0, active, (int)want_x);
+    if (!g || !o) { report(tag, false, "row missing"); return; }
+    std::vector<uint16_t> x((size_t)(M * n));
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = rad_f32_to_bf16((i / 32) % 11 == 4 ? -std::fabs(nrm()) : nrm() * 6.0f);   /* dead groups too */
+    const std::vector<uint8_t> q0((size_t)(M * n), 0x5a), s0((size_t)(M * n / 32 * 4), 0xff),
+        y0((size_t)(M * n * 2), 0xa5);
+    std::vector<uint8_t> hx = bytes(x), rq = q0, rs = s0, ry = y0, ha = bytes(std::vector<int32_t>{ active });
+    Dbuf dx(hx), dq(q0), ds(s0), dy(y0), da(ha);
+    auto tens = [&](uint8_t* xp, uint8_t* qp, uint8_t* sp, uint8_t* yp, uint8_t* ap) {
+        std::vector<RadTensor> t = { tensor(xp, RAD_BF16, { M, n }), tensor(qp, RAD_F8E4M3, { M, n }),
+                                     tensor(sp, RAD_F32, { M, n / 32 }), tensor(yp, RAD_BF16, { M, n }),
+                                     tensor(ap, RAD_I32, { 1 }) };
+        if (!want_x) t[3] = RadTensor{};
+        if (active < 0) t[4] = RadTensor{};
+        return t;
+    };
+    const std::vector<RadParam> ps = { pint("M", M), pint("n", n), pf64("limit", 16.0), pint("round", 1),
+                                       pint("group", 32), pint("ue8m0", ue8m0), pstr("dtype", "bf16") };
+    const int orc = run(o, tens(hx.data(), rq.data(), rs.data(), ry.data(), ha.data()), ps);
+    const int grc = run(g, tens(dx.p, dq.p, ds.p, dy.p, da.p), ps);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto q = dq.get(), sc = ds.get(), y = dy.get();
+    size_t off = 0, soff = 0, yoff = 0;
+    int worst = 0, yworst = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        const int d = std::abs((int)q[i] - (int)rq[i]);
+        off += d != 0; worst = std::max(worst, d);
+        const int e = std::abs((int)((const uint16_t*)y.data())[i] - (int)((const uint16_t*)ry.data())[i]);
+        yoff += e != 0; yworst = std::max(yworst, e);
+    }
+    for (size_t i = 0; i < sc.size(); i += 4) soff += std::memcmp(&sc[i], &rs[i], 4) != 0;
+    report(tag, orc == RAD_OK && grc == RAD_OK && worst <= 1 && off <= q.size() / 500 + 1 &&
+                    yworst <= 2 && yoff <= q.size() / 100 + 1 && soff <= sc.size() / 4 / 100 + 1,
+           fmt("orc=%d grc=%d codes off %zu (worst %d) scales off %zu bf16 off %zu (worst %d)", orc, grc,
+               off, worst, soff, yoff, yworst));
+}
+
+/* The int8 trunk's two fused producers, relu2_clamped_had_quant_i8g (streams 0) and
+ * wres_read_had_quant_i8g, against libref. A device tanhf / expf may move a rare bf16 value one ulp;
+ * the rotation spreads it over its group's codes, one code at most. */
+void had_producer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t M, int64_t n, int streams,
+                       bool want_x) {
+    const char* op = streams ? "wres_read_had_quant_i8g" : "relu2_clamped_had_quant_i8g";
+    const RadKernelInfo* g = r4d.row(op);
+    const RadKernelInfo* o = ref.row((std::string("ref_") + op).c_str());
+    const std::string tag = fmt("%s M=%lld n=%lld streams=%d bf16 out=%d", op, (long long)M, (long long)n,
+                                streams, (int)want_x);
+    if (!g || !o) { report(tag, false, "row missing"); return; }
+    const int64_t wide = streams ? streams * n : n;
+    std::vector<uint16_t> x((size_t)(M * wide));
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = rad_f32_to_bf16((i % (size_t)n) / 128 == 3 ? (streams ? 0.0f : -1.0f) : nrm() * 3.0f);
+    std::vector<float> lg((size_t)std::max(streams, 1)), w((size_t)n);
+    for (auto& v : lg) v = nrm();
+    for (auto& v : w) v = 1.0f + 0.2f * nrm();
+    const std::vector<uint8_t> q0((size_t)(M * n), 0x5a), s0((size_t)(M * n / 128 * 4), 0xff),
+        y0((size_t)(M * n * 2), 0xa5);
+    std::vector<uint8_t> hx = bytes(x), hl = bytes(lg), hw = bytes(w), rq = q0, rs = s0, ry = y0;
+    Dbuf dx(hx), dl(hl), dw(hw), dq(q0), ds(s0), dy(y0);
+    auto tens = [&](uint8_t* xp, uint8_t* lp, uint8_t* wp, uint8_t* qp, uint8_t* sp, uint8_t* yp) {
+        std::vector<RadTensor> t = { tensor(xp, RAD_BF16, { M, wide }) };
+        if (streams) {
+            t.push_back(tensor(lp, RAD_F32, { streams }));
+            t.push_back(tensor(wp, RAD_F32, { n }));
+        }
+        t.push_back(tensor(qp, RAD_I8, { M, n }));
+        t.push_back(tensor(sp, RAD_F32, { M, n / 128 }));
+        t.push_back(want_x ? tensor(yp, RAD_BF16, { M, n }) : RadTensor{});
+        return t;
+    };
+    std::vector<RadParam> ps = { pint("M", M), pint("n", n), pint("group", 128), pstr("dtype", "bf16") };
+    if (streams) { ps.push_back(pint("streams", streams)); ps.push_back(pf64("eps", 1e-5)); ps.push_back(pf64("wadd", 0.0)); }
+    else { ps.push_back(pf64("limit", 16.0)); ps.push_back(pint("round", 0)); }
+    const int orc = run(o, tens(hx.data(), hl.data(), hw.data(), rq.data(), rs.data(), ry.data()), ps);
+    const int grc = run(g, tens(dx.p, dl.p, dw.p, dq.p, ds.p, dy.p), ps);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto q = dq.get(), sc = ds.get(), y = dy.get();
+    size_t off = 0, yoff = 0;
+    int worst = 0, yworst = 0;
+    double srel = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        const int d = std::abs((int)(int8_t)q[i] - (int)(int8_t)rq[i]);
+        off += d != 0; worst = std::max(worst, d);
+        const int e = std::abs((int)((const uint16_t*)y.data())[i] - (int)((const uint16_t*)ry.data())[i]);
+        yoff += e != 0; yworst = std::max(yworst, e);
+    }
+    for (size_t i = 0; i < sc.size() / 4; ++i) {
+        const double a = ((const float*)sc.data())[i], b = ((const float*)rs.data())[i];
+        const double e = std::fabs(a - b) / std::max(std::fabs(b), 1e-30);
+        srel = e <= 1e30 ? std::max(srel, e) : 1e30;
+    }
+    report(tag, orc == RAD_OK && grc == RAD_OK && worst <= 1 && off <= q.size() / 100 + 1 && yworst <= 1 &&
+                    yoff <= q.size() / 100 + 1 && srel < 5e-3,
+           fmt("orc=%d grc=%d codes off %zu/%zu (worst %d) scale rel %.1e bf16 off %zu (worst %d)", orc, grc,
+               off, q.size(), worst, srel, yoff, yworst));
+}
+
+/* embed_attn, the Pixtral tower's whole-image attention: two segments, against libref. */
+void embed_attn_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t hd, int64_t H, int64_t s0,
+                     int64_t s1) {
+    const RadKernelInfo* g = r4d.row(hd == 64 ? "embed_attn_h64_bf16" : "embed_attn_h128_bf16");
+    const RadKernelInfo* o = ref.row("ref_embed_attn");
+    const std::string tag = fmt("embed_attn head_dim=%lld heads=%lld segments %lld + %lld", (long long)hd,
+                                (long long)H, (long long)s0, (long long)s1);
+    if (!g || !o) { report(tag, false, "row missing"); return; }
+    const int64_t M = s0 + s1, W = H * hd;
+    std::vector<uint16_t> in[3];
+    for (auto& v : in) { v.resize((size_t)(M * W)); for (auto& e : v) e = rad_f32_to_bf16(nrm()); }
+    std::vector<uint8_t> hq = bytes(in[0]), hk = bytes(in[1]), hv = bytes(in[2]),
+                         hc = bytes(std::vector<int32_t>{ 0, (int32_t)s0, (int32_t)M }),
+                         ho((size_t)(M * W * 2), 0xa5), ro = ho;
+    Dbuf dq(hq), dk(hk), dv(hv), dc(hc), dout(ho);
+    auto tens = [&](uint8_t* a, uint8_t* b, uint8_t* c, uint8_t* d, uint8_t* e) {
+        return std::vector<RadTensor>{ tensor(a, RAD_BF16, { M, W }), tensor(b, RAD_BF16, { M, W }),
+                                       tensor(c, RAD_BF16, { M, W }), tensor(d, RAD_I32, { 3 }),
+                                       tensor(e, RAD_BF16, { M, W }) };
+    };
+    const std::vector<RadParam> ps = { pint("M", M), pint("head_dim", hd), pint("gqa", 1), pint("causal", 0),
+                                       pint("max_seqlen", M), pf64("scale", 1.0 / std::sqrt((double)hd)),
+                                       pstr("dtype", "bf16") };
+    const int orc = run(o, tens(hq.data(), hk.data(), hv.data(), hc.data(), ro.data()), ps);
+    const auto gt = tens(dq.p, dk.p, dv.p, dc.p, dout.p);
+    const int64_t sb = scratch_of(g, gt, ps);
+    void* scratch = nullptr;
+    if (sb > 0) hipcheck(hipMalloc(&scratch, (size_t)sb), "scratch");
+    const int grc = run(g, gt, ps, scratch, sb);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    if (scratch) (void)hipFree(scratch);
+    const auto got = dout.get();
+    double se = 0, sr = 0;
+    for (int64_t i = 0; i < M * W; ++i) {
+        const double a = rad_bf16_to_f32(((const uint16_t*)got.data())[i]),
+                     b = rad_bf16_to_f32(((const uint16_t*)ro.data())[i]);
+        se += (a - b) * (a - b); sr += b * b;
+    }
+    const double rl = std::sqrt(se / std::max(sr, 1e-30));
+    report(tag, orc == RAD_OK && grc == RAD_OK && sr > 0 && rl < 1e-2,
+           fmt("orc=%d grc=%d rel_l2 %.2e", orc, grc, rl));
+}
+
+/* The optional o_q / o_scale: `out` unchanged by them, and the codes and scales those of
+ * had_quant_act_i8g over `out`, at one scale per 128 and per 256 columns. libref's
+ * mqa_attn_sparse has no such output, so its quantiser runs over the card's own `out`. */
+void mqa_quant_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, int64_t H, int64_t group) {
+    const RadKernelInfo* g = r4d.row("mqa_attn_sparse_h256_bf16");
+    const RadKernelInfo* o = ref.row("ref_had_quant_act_i8g");
+    const std::string tag = fmt("mqa_attn_sparse o_q/o_scale T=%lld heads=%lld group=%lld", (long long)T,
+                                (long long)H, (long long)group);
+    if (!g || !o) { report(tag, false, "row missing"); return; }
+    const int64_t n = H * D, ng = n / group, ctx = 3000, pages = (ctx + BS - 1) / BS, slots_n = pages * BS;
+    std::vector<uint16_t> kv((size_t)(slots_n * 2 * D)), q((size_t)(T * n));
+    for (auto& v : kv) v = rad_f32_to_bf16(nrm());
+    for (auto& v : q) v = rad_f32_to_bf16(nrm() * 2.0f);
+    std::vector<int32_t> len((size_t)T), slots((size_t)(T * TOPK), -1);
+    for (int64_t r = 0; r < T; ++r) {
+        len[(size_t)r] = r % 5 == 3 ? 0 : (int32_t)(TOPK - 37 * (r % 7));    /* a row of no slots too */
+        for (int64_t k = 0; k < len[(size_t)r]; ++k)
+            slots[(size_t)(r * TOPK + k)] = (int32_t)((r * 131 + k) % slots_n);
+    }
+    const std::vector<uint8_t> ho((size_t)(T * n * 2), 0xa5), hc((size_t)(T * n), 0x5a),
+        hs((size_t)(T * ng * 4), 0xff);
+    Dbuf dq(bytes(q)), dkv(bytes(kv)), dsl(bytes(slots)), dln(bytes(len)), dplain(ho), dout(ho),
+        dcode(hc), dsc(hs);
+    auto tens = [&](uint8_t* op) {
+        return std::vector<RadTensor>{ tensor(dq.p, RAD_BF16, { T, H, D }),
+                                       tensor(dkv.p, RAD_BF16, { pages, 1, BS, 2 * D }),
+                                       tensor(dsl.p, RAD_I32, { T, TOPK }), tensor(dln.p, RAD_I32, { T }),
+                                       tensor(op, RAD_BF16, { T, n }) };
+    };
+    const std::vector<RadParam> ps = { pint("M", T), pint("heads", H), pint("head_dim", D),
+                                       pint("block_size", BS), pf64("scale", 0.0625),
+                                       pstr("dtype", "bf16"), pstr("kv_dtype", "bf16") };
+    auto fused = tens(dout.p);
+    fused.push_back(tensor(dcode.p, RAD_I8, { T, n }));
+    fused.push_back(tensor(dsc.p, RAD_F32, { T, ng }));
+    const int64_t sb = scratch_of(g, tens(dplain.p), ps);
+    void* scratch = nullptr;
+    if (sb > 0) hipcheck(hipMalloc(&scratch, (size_t)sb), "scratch");
+    const int rc1 = run(g, tens(dplain.p), ps, scratch, sb), rc2 = run(g, fused, ps, scratch, sb);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    if (scratch) (void)hipFree(scratch);
+    auto plain = dplain.get();
+    const auto out = dout.get(), code = dcode.get(), sc = dsc.get();
+    std::vector<uint8_t> rcode = hc, rs = hs;
+    const int orc = run(o, { tensor(plain.data(), RAD_BF16, { T, n }), tensor(rcode.data(), RAD_I8, { T, n }),
+                             tensor(rs.data(), RAD_F32, { T, ng }) },
+                        { pint("M", T), pint("n", n), pint("group", group), pstr("dtype", "bf16") });
+    size_t off = 0, bits = 0;
+    int worst = 0;
+    double srel = 0;
+    for (size_t i = 0; i < out.size(); ++i) bits += out[i] != plain[i];
+    for (size_t i = 0; i < code.size(); ++i) {
+        const int d = std::abs((int)(int8_t)code[i] - (int)(int8_t)rcode[i]);
+        off += d != 0;
+        worst = std::max(worst, d);
+    }
+    for (int64_t i = 0; i < T * ng; ++i) {
+        const double a = ((const float*)sc.data())[i], b = ((const float*)rs.data())[i];
+        const double e = std::fabs(a - b) / std::max(std::fabs(b), 1e-30);
+        srel = e <= 1e30 ? std::max(srel, e) : 1e30;
+    }
+    report(tag, rc1 == RAD_OK && rc2 == RAD_OK && orc == RAD_OK && bits == 0 && worst <= 1 &&
+                    off <= code.size() / 1000 && srel < 1e-5,
+           fmt("rc=%d/%d orc=%d out byte diffs %zu codes off %zu (worst %d) scale rel %.1e", rc1, rc2,
+               orc, bits, off, worst, srel));
+}
+
 /* ====================================================================== the indexer */
 
 /* dsa_token_score at 4 heads x 128, window 0, against libref; then dsa_token_select (top 2048,
  * window 0) on libref's scores, slot-identical. One sequence of `ctx` tokens; the T rows are its
  * last T positions (a prefill chunk or decode). */
+/* `flat`: the score plane as the block passes it, one axis of rows packed at the live columns. */
 void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, int64_t ctx,
-                  bool perf) {
-    const RadKernelInfo* gs = r4d.row("dsa_token_score_fp8");
+                  bool perf, bool flat = false) {
+    const RadKernelInfo* gs = r4d.row("dsa_token_score_lanes_fp8");   /* libr3d below 16 heads */
+    if (!gs) gs = r4d.row("dsa_token_score_fp8");
     const RadKernelInfo* os = ref.row("ref_dsa_token_score");
     const RadKernelInfo* gl = r4d.row("dsa_token_select_i32");
     const RadKernelInfo* ol = ref.row("ref_dsa_token_select");
@@ -466,7 +684,8 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
             tensor(q_, RAD_F8E4M3, { T * IDX_H, IDX_D }), tensor(qs_, RAD_F32, { T * IDX_H, 1 }),
             tensor(g_, RAD_F32, { T, IDX_H }), tensor(c_, RAD_U8, { pages, 1, BS, crow }),
             tensor(bt_, RAD_I32, { 1, blocks }), tensor(p_, RAD_I32, { T }),
-            tensor(cu_, RAD_I32, { 2 }), tensor(o_, RAD_F32, { T, cols }), none };
+            tensor(cu_, RAD_I32, { 2 }),
+            flat ? tensor(o_, RAD_F32, { T * cols }) : tensor(o_, RAD_F32, { T, cols }), none };
     };
     const std::vector<RadParam> sps = { pint("M", T), pint("n", IDX_D), pint("heads", IDX_H),
                                         pint("window", 0), pint("block_size", BS), pint("seqs", 1),
@@ -495,7 +714,7 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
         Timer tm;
         extra = fmt("  %.1f us", tm.us([&] { run(gs, gt, sps); }, T >= 256 ? 5 : 50));
     }
-    report(fmt("dsa_token_score heads=4 window=0 T=%lld ctx=%lld", (long long)T, (long long)ctx),
+    report(fmt("dsa_token_score heads=4 window=0 T=%lld ctx=%lld%s", (long long)T, (long long)ctx, flat ? " flat" : ""),
            orc == RAD_OK && grc == RAD_OK && bad == 0 && infs == 0,
            fmt("orc=%d grc=%d bad %zu inf mismatches %zu max rel %.2e%s", orc, grc, bad, infs, worst,
                extra.c_str()));
@@ -507,7 +726,8 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
     Dbuf dsl(hsl), dln(hln);
     auto ltens = [&](uint8_t* sc_, uint8_t* bt_, uint8_t* p_, uint8_t* cu_, uint8_t* sl_, uint8_t* ln_) {
         return std::vector<RadTensor>{
-            tensor(sc_, RAD_F32, { T, cols }), tensor(bt_, RAD_I32, { 1, blocks }),
+            flat ? tensor(sc_, RAD_F32, { T * cols }) : tensor(sc_, RAD_F32, { T, cols }),
+            tensor(bt_, RAD_I32, { 1, blocks }),
             tensor(p_, RAD_I32, { T }), tensor(cu_, RAD_I32, { 2 }),
             tensor(sl_, RAD_I32, { T, TOPK }), tensor(ln_, RAD_I32, { T }) };
     };
@@ -582,7 +802,8 @@ int main(int argc, char** argv) {
                        { { "dtype", "bf16" } });
         selection_case(r4d, "dsa_index_store", "dsa_index_store_fp8",
                        { { "M", M }, { "n", 128 }, { "block_size", 16 } }, {});
-        selection_case(r4d, "dsa_token_score", "dsa_token_score_fp8",
+        selection_case(r4d, "dsa_token_score",
+                       r4d.row("dsa_token_score_lanes_fp8") ? "dsa_token_score_lanes_fp8" : "dsa_token_score_fp8",
                        { { "M", M }, { "n", 128 }, { "heads", 4 }, { "window", 0 },
                          { "block_size", 16 }, { "seqs", 8 } },
                        { { "dtype", "fp8_e4m3" } });
@@ -623,12 +844,30 @@ int main(int argc, char** argv) {
     };
     for (const auto& c : cases) mqa_case(r4d, ref, c, perf);
     mqa_identity_case(r4d);
+    mqa_quant_case(r4d, ref, 1, 16, 128);
+    mqa_quant_case(r4d, ref, 6, 8, 256);
+    mqa_quant_case(r4d, ref, 65, 16, 256);
+    relu2_quant_case(r4d, ref, 1, 4096, 1, -1, false);
+    relu2_quant_case(r4d, ref, 37, 4096, 1, 20, true);
+    relu2_quant_case(r4d, ref, 300, 96, 0, -1, true);
+    relu2_quant_case(r4d, ref, 9000, 4096, 1, -1, false);
+    had_producer_case(r4d, ref, 1, 12288, 0, false);
+    had_producer_case(r4d, ref, 70, 2048, 0, true);
+    had_producer_case(r4d, ref, 2048, 4096, 0, false);
+    had_producer_case(r4d, ref, 1, 3072, 3, true);
+    had_producer_case(r4d, ref, 33, 4096, 8, true);
+    had_producer_case(r4d, ref, 2048, 3072, 3, false);
+    embed_attn_case(r4d, ref, 128, 16, 1, 37);
+    embed_attn_case(r4d, ref, 128, 16, 400, 112);
+    embed_attn_case(r4d, ref, 64, 4, 61, 200);
 
     std::printf("indexer (ERNIE's rows at NemoChonk's geometry)\n");
     indexer_case(r4d, ref, 1, 5000, perf);
     indexer_case(r4d, ref, 4, 3000, false);
     indexer_case(r4d, ref, 64, 2100, false);
     indexer_case(r4d, ref, 512, 6000, perf);
+    indexer_case(r4d, ref, 1, 2300, false, true);
+    indexer_case(r4d, ref, 300, 2600, false, true);
 
     std::printf("sdsa on the card: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;

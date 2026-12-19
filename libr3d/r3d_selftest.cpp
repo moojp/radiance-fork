@@ -2389,7 +2389,7 @@ static int build_mla_expand_paged(Case& c, const RadOpSchema* s) {
 
 /* ------------------------------------------------------------------ the DSA token score
  *
- * dsa_token_score_fp8's paged cache is a U8 plane whose last four columns of every row are an
+ * The token scorers' paged cache is a U8 plane whose last four columns of every row are an
  * f32 key scale (the kernel reads it at column 128), and a column past pos - window + 1 is a
  * dead column the row answers with its contract's -INFINITY. A byte-wise fill draws neither:
  * random bytes in the scale columns are random f32 scales, and a random pos leaves dead
@@ -2397,12 +2397,12 @@ static int build_mla_expand_paged(Case& c, const RadOpSchema* s) {
  * the last column -- with the value check's own fills (check_dsa_numerics' dsa_token_score
  * case): E4M3 codes, positive powers of two as the scales, a valid ragged cu. The score output
  * is NaN-poisoned, so a shim that returns RAD_OK without launching leaves NaN behind. */
-static int build_dsa_token_score(Case& c, const RadOpSchema* s) {
+static int build_dsa_token_score(Case& c, const RadOpSchema* s, long long H) {
     if (s->n_operands != 9) {
         fail("dsa_token_score: the schema has %d operands, not 9", s->n_operands);
         return 1;
     }
-    const long long M = 4, H = 16, n = 128, win = 0, bs = 16, seqs = 2;
+    const long long M = 4, n = 128, win = 0, bs = 16, seqs = 2;
     const long long ctx = std::max<long long>(M, win + bs + 16);
     const long long blocks = (ctx + bs - 1) / bs, cols = blocks * bs;
     const long long pages = std::max<long long>(1, seqs * blocks);
@@ -3466,6 +3466,7 @@ static int run_row(int i) {
     const int hand = k->opd_shape && 0 != std::strcmp(k->name, "dflash_conv_t2_g16_bf16")
                   && 0 != std::strcmp(k->name, "mla_expand_paged_bf16")
                   && 0 != std::strcmp(k->name, "dsa_token_score_fp8")
+                  && 0 != std::strcmp(k->name, "dsa_token_score_lanes_fp8")
                   && 0 != std::strcmp(k->name, "mla_attn_sparse_i8") ? 0
         : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_m16")) ? 1
         : (0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")) ? 3
@@ -3501,7 +3502,7 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "dflash_conv_t2_g16_bf16")) ? 29
         : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo")) ? 30
         : (0 == std::strcmp(k->name, "mla_expand_paged_bf16")) ? 31
-        : (0 == std::strcmp(k->name, "dsa_token_score_fp8")) ? 32
+        : (0 == std::strncmp(k->name, "dsa_token_score_", 16)) ? 32
         : (0 == std::strcmp(k->name, "mla_attn_sparse_i8")) ? 33
         : (0 == std::strcmp(k->name, "moe_scatter_inv_i32")) ? 34
         : (0 == std::strcmp(k->name, "moe_gather_inv_bf16")) ? 35
@@ -3546,7 +3547,7 @@ static int run_row(int i) {
                         : hand == 29 ? build_dflash_conv(c, s)
                         : hand == 30 ? build_w2a8_halo(c, s)
                         : hand == 31 ? build_mla_expand_paged(c, s)
-                        : hand == 32 ? build_dsa_token_score(c, s)
+                        : hand == 32 ? build_dsa_token_score(c, s, std::strcmp(k->name, "dsa_token_score_lanes_fp8") ? 16 : 4)
                         : hand == 33 ? build_mla_attn_sparse_i8(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
@@ -4466,8 +4467,12 @@ static void check_moe_numerics() {
         return;
     }
 
-    const long long M = 12, TK = 2, NE = 6, N = 192;
-    for (int sorted_a = 0; sorted_a < 2; ++sorted_a) {
+    const long long TK = 2, NE = 6, N = 192;
+    /* 24 routed rows, then 160: a decode step's row count and a prefill's, which some rows serve
+     * with different kernels (moe_gemm_q at mxfp4a8 turns at 48). */
+    for (int leg = 0; leg < 4; ++leg) {
+        const int sorted_a = leg & 1;
+        const long long M = leg < 2 ? 12 : 80;
         const char* order = sorted_a ? "sorted" : "token";
         uint32_t st = 0x5EED0000u + (uint32_t)sorted_a;
         const Route r = route(M, TK, NE, st);
@@ -4518,7 +4523,7 @@ static void check_moe_numerics() {
                     ref[i * N + n] = acc;
                 }
             }
-            std::string what = std::string("moe_gemm bf16, a_order ") + order;
+            std::string what = std::string("moe_gemm bf16, a_order ") + order + (leg < 2 ? "" : ", 160 rows");
             if (rc != 0) fail("%s: the launch returned %d", what.c_str(), rc);
             else compare(what.c_str(), ref, y, 1e-2);
         }
@@ -4603,12 +4608,12 @@ static void check_moe_numerics() {
                 hipDeviceSynchronize();
                 StDevScope::get_into(t[8].data, y);
                 char what[96];
-                std::snprintf(what, sizeof what, "moe_gemm_q %s%s, a_order %s",
+                std::snprintf(what, sizeof what, "moe_gemm_q %s%s, a_order %s%s",
                               mx ? (ag == 128 ? "mxfp4a8" : ag == 64 ? "mxfp4a8 a_group 64"
                                                                      : "mxfp4a8 a_group 32")
                                  : "fp8a8f32",
                               mx ? "" : (impl == 0 ? " impl 0" : impl == 1 ? " impl 1" : " impl 2"),
-                              order);
+                              order, leg < 2 ? "" : ", 160 rows");
                 if (rc != 0) fail("%s: the launch returned %d", what, rc);
                 else compare(what, ref, y, 1e-2);
             }

@@ -10,7 +10,8 @@
  * decay logits past softplus's threshold and saturated betas. Both plugins are dlopen'd and rows
  * found by name, so the device answer is the one the engine would reach.
  *
- * Usage: gdp_device_test libr4d.so libref.so [--perf]. Exits 77 when no gfx12 card is visible.
+ * Usage: gdp_device_test libr4d.so libref.so [--perf]. Exits 77 when no gfx12 card is visible;
+ * libr3d.so in libr4d.so's place runs its rows of the same names on gfx110x.
  * --perf adds the timing table at NemoChonk's shapes (24 heads, TP1; 12, TP2; 40, Flash) and
  * libr4d's gdn_chunk_scan at the equivalent expanded-step count for comparison. */
 #include "rad_abi.h"
@@ -484,7 +485,13 @@ void check_fused_gate_norm_quant(const KernelPlugin& r4d, const KernelPlugin& re
             if (with_gate) P.f("norm_eps", norm_eps);
             RadArgs a{};
             a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
-            return fn(&a, nullptr);
+            /* A row that asks for scratch gets it, as the engine would give it (libr3d's does). */
+            const int64_t sb = fn == dk->launch && dk->scratch ? dk->scratch(&a) : 0;
+            const Scratch scr(sb);
+            a.scratch = scr.p; a.scratch_bytes = sb;
+            const int rc = fn(&a, nullptr);
+            if (sb > 0) hipcheck(hipDeviceSynchronize(), "scratch sync");
+            return rc;
         };
 
         /* 1. Unfused device baseline: gdp_update(conv+ab) -> gdp_gate_norm_had_quant_i8g. */
@@ -600,7 +607,8 @@ void check_fused_gate_norm_quant(const KernelPlugin& r4d, const KernelPlugin& re
         }
         const double ey_ref = rel_l2_bf(r_y, fy1, nullptr);
         const double es_ref = rel_l2_f(r_st, fst1, nullptr);
-        const bool ok = u_rc1 == RAD_OK && u_rc2 == RAD_OK && f_rc1 == RAD_OK && f_rc2 == RAD_OK &&
+        const double ecs_ref = rel_l2_bf(r_cs, fcs1, nullptr);   /* raw inputs: bits move */
+        const bool ok = ecs_ref == 0.0 && u_rc1 == RAD_OK && u_rc2 == RAD_OK && f_rc1 == RAD_OK && f_rc2 == RAD_OK &&
                         r_rc == RAD_OK && es_dev == 0.0 && ecs_dev == 0.0 && max_bf_ulp <= 1 &&
                         max_q_diff <= 1 && max_s_rel < 1e-3 && repeat_exact && dead_ok &&
                         guards_ok && ey_ref < kOutTol && es_ref < kStateTol &&

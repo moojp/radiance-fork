@@ -271,6 +271,24 @@ int r3d_shape_softmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return unary_shape(p, n_p, operand, out);
 }
 
+/* NemoChonk's wide residual (r3d_nemochonk_elem_bf16.hip), as libref describes it (ref_shapes.cpp):
+ * the streams [M, streams n] and one logit a stream for each of the port's weights. */
+int r3d_shape_wres_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd(D, M, n) };
+    R3D_PICK(list);
+}
+int r3d_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, s),
+                                opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
+    R3D_PICK(list);
+}
+
 /* y = x * s with `s` a single broadcast element. */
 int r3d_shape_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
@@ -2042,5 +2060,47 @@ int r3d_shape_attn_res_mix4(const RadParam* p, int n_p, int operand, RadOpdDesc*
         opd(dt, M, n),                   /* y2 */
         opd(dt, M, n),                   /* y3 */
     };
+    R3D_PICK(l);
+}
+
+/* z o gain | q scale out_bf16 (r3d_gdp.hip). */
+extern "C" int r3d_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_BF16, M, n),
+                             opd((uint32_t)RAD_F32, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
+}
+
+/* x | q scale out_bf16 active_rows (r3d_nemochonk_elem_bf16.hip). */
+extern "C" int r3d_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 32);
+    if (M < 1 || n < 1 || g < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
+                             opd((uint32_t)RAD_F32, M, (n + g - 1) / g), opd((uint32_t)RAD_BF16, M, n),
+                             opd((uint32_t)RAD_I32, 1) };
+    R3D_PICK(l);
+}
+
+/* x | q scale out_bf16, and s r w | q scale out_bf16 (r3d_nemochonk_elem_bf16.hip). */
+extern "C" int r3d_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 0),
+                  g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || s < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, s * n), opd((uint32_t)RAD_F32, s),
+                             opd((uint32_t)RAD_F32, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
     R3D_PICK(l);
 }

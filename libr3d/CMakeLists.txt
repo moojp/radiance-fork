@@ -48,6 +48,18 @@ endif()
 set(R3D_UNITS
   # RDNA3-specific rmsnorm_quant_fp8 (wave32 e4m3x2_pack).
   "r3d_model_bf16|"
+  # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
+  # and the wide residual's read and write ports (the gfx11 copy of libr4d's).
+  "r3d_nemochonk_elem_bf16|"
+  # NemoChonk's sparse attention quantisers: the indexer's power-of-two E4M3 rows and the
+  # 528-byte FP8 KV row, through the software E4M3 encoder.
+  "r3d_quant_pow2_e4m3|"
+  # NemoChonk's sparse MQA core at head_dim 256 (libr4d's kernel in the gfx11 WMMA layout).
+  "r3d_attn_mqa_sparse_h256|"
+  # NemoChonk's gated DeltaProduct: gdp_update and gdp_chunk (libr4d's kernels, gfx11 layout).
+  "r3d_gdp|"
+  # dsa_token_score below 16 heads (NemoChonk's indexer has 4).
+  "r3d_dsa_token_score_lanes|"
   # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
   "r3d_qk_norm_rope|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.

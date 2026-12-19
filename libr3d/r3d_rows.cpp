@@ -800,6 +800,44 @@ extern "C" int r3dh_rad_scale_rows(const RadArgs*, RadStream);
 static const RadConstraint cScaleRows[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* NemoChonk's power-of-two E4M3 quantisers (r3d_quant_pow2_e4m3.hip, the gfx11 copy of libr4d's). */
+static const RadConstraint cDsaQuantPow2[] = { C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096),
+                                               C_IN("dtype", "bf16") };
+/* NemoChonk's gated DeltaProduct (r3d_gdp.hip, the gfx11 port of libr4d's): head_k compiled in,
+ * head_v whole 32-row slices; the chunk kernel holds a block's query rows in 32 LDS rows, which
+ * 64 steps fill only at householder >= 2. */
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRelu2HadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpGateNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_EQ("head_dim", 64), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
+/* NemoChonk's sparse attention core (r3d_attn_mqa_sparse_h256.hip, the gfx11 port of libr4d's). */
+static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                C_IN("kv_dtype", "bf16") };
+static const RadConstraint cMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                 C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 128),
+                                               C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+                                               C_GE("block_size", 1) };
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
@@ -925,6 +963,15 @@ static const RadConstraint cMoeGemmW4A4[] = { C_IN("dtype", "w4a4"), C_GE("n_exp
                                                 C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
                                              C_IN("dtype", "bf16") };
+/* NemoChonk's (mistrallarge5) elementwise ops, bf16 rows (r3d_nemochonk_elem_bf16.hip, the gfx11
+ * copy of libr4d's). The entry points take any n and row pitch (eight columns a thread where
+ * pitches and bases allow) and at most 8 streams, ref_wres.cpp's bound. */
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
 /* No constraint on `n_local`: it is optional, and a band that leaves it out (every expert local)
  * would not resolve to a row that constrains it; the kernel reads it absent as `n_expert`. */
 static const RadConstraint cRouterTopkScatter[] = { C_GE("M", 1), C_GE("n_expert", 1),
@@ -2003,6 +2050,9 @@ static const RadConstraint cMlaExpandRows[] = {
 };
 /* The Lightning Indexer's rows and the sparse MLA rows, as libr4d states them. */
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
+static const RadConstraint cDsaTokenScoreLanes[] = {
+    C_GE("M", 1),      C_LE("M", 65535),     C_EQ("n", 128),  C_GE("heads", 1), C_LE("heads", 15),
+    C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1), C_IN("dtype", "fp8_e4m3") };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
                                                 C_EQ("n", 128),
@@ -2489,7 +2539,7 @@ ROW_DEV_NOTUNE("quant_act_fp8_bf16", "quant_act_fp8", "quant",
 
 ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
-    "n a multiple of 32, group 32; the same kernel as quant_act_fp8_bf16 at its group, ue8m0 0 only, as that row",
+    "n a multiple of 32, group 32; the same kernel as quant_act_fp8_bf16 at its group, its scale the power-of-two ceil with ue8m0 (libref's ue8m0_ceil)",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
     R3D_PRIO_ONLY, cQuantActFp8G32, r3d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_quant_act_fp8),
 
@@ -2498,6 +2548,43 @@ ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
     "any M and n; the scalar stream is [M] or [M, 1]",
     "bf16 in and out, fp32 arithmetic",
     R3D_PRIO_ONLY, cScaleRows, r3dh_rad_scale_rows, nullptr, nullptr, nullptr, r3d_shape_scale_rows),
+
+ROW_DEV_NOTUNE("dsa_quant_pow2_e4m3", "dsa_quant", "attn",
+    "rows to E4M3 at one power-of-two f32 scale a row, no transform: a wave a row (the software E4M3 encoder: gfx11 has no v_cvt_pk_fp8_f32)",
+    "n 1..4096; x [R, n] or [rows, k n] read as k rows",
+    "bf16 x, fp8_e4m3 codes, f32 scale; libref's bytes",
+    R3D_PRIO_ONLY, cDsaQuantPow2, r3d_rad_dsa_quant_pow2, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("gdp_update_k128_bf16", "gdp_update", "gdn",
+    "gated DeltaProduct a token at a time: decay once, householder delta steps, one read; one wave a 32-row state slice in registers (libr4d's kernel, plain VALU)",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 1..4, prefill and verify (one state a candidate, or the anchor form)",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state, f32 arithmetic",
+    R3D_PRIO_ONLY, cGdpUpdate, r3d_rad_gdp_update, r3d_rad_gdp_update_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
+    "the GDP output tail: silu(z) * o, an RMS norm a 64-wide head, the per-channel gain, one bf16 round, FWHT128 and int8 per 128 columns; a wave a (row, two heads)",
+    "n a multiple of 128, head_dim 64, group 128",
+    "bf16 z and o, f32 or bf16 gain, int8 codes, f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    R3D_PRIO_ONLY, cGdpGateNormHadQuantI8g, r3d_rad_gdp_gate_norm_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_gdp_gate_norm_had_quant_i8g),
+ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
+    "gated DeltaProduct prefill in the chunked WY form: a parallel preamble (Gram on WMMA, (I + A)^-1 and the block's weights in f32, into scratch), then the sequential scan on WMMA; without scratch, one fused kernel (libr4d's kernels in the gfx11 result layout)",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs, the split form's weights too",
+    R3D_PRIO_ONLY, cGdpChunk, r3d_rad_gdp_chunk, r3d_rad_gdp_chunk_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
+    "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup on gfx11 WMMA over 16-key LDS tiles (libr4d's kernel in the gfx11 fragment layout); split over the slot list at <= 64 rows",
+    "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",
+    "bf16 q, cache & out, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+    R3D_PRIO_ONLY, cMqaSparseBf16, r3d_rad_mqa_attn_sparse_h256, r3d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
+    "the same over kv_store_fp8ds's 528-byte rows, the codes decoded in software into the bf16 tile as staged",
+    "head_dim=256, kv_dtype=fp8_ds [K e4m3 | V e4m3 | 4 f32 scales], heads 1..64, block_size>=1",
+    "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+    R3D_PRIO_ONLY, cMqaSparseFp8ds, r3d_rad_mqa_attn_sparse_h256, r3d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("kv_store_fp8ds", "kv_store_fp8ds", "attn",
+    "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a workgroup a token, a wave a group",
+    "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
+    "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+    R3D_PRIO_ONLY, cKvStoreFp8ds, r3d_rad_kv_store_fp8ds, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
     "symmetric per-(row, group) int8: scale = amax / 127, 1 for an all-zero group, ties to even",
@@ -2794,6 +2881,41 @@ ROW_DEV_NOTUNE("moe_gather_halo", "moe_gather", "moe",
     "any M and n; the inverse permutation is built in scratch rather than searched",
     "bf16 in and out",
     R3D_PRIO_ONLY + 10, cMoeGather, halo_rad_moe_gather, halo_rad_moe_gather_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
+    "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
+    "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch",
+    "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
+    R3D_PRIO_ONLY, cRelu2Clamped, r3d_rad_relu2_clamped, nullptr, nullptr, nullptr, r3d_shape_sigmoid),
+
+ROW_DEV_NOTUNE("relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+    "relu2_clamped and quant_act_fp8 at a scale per 32 columns in one launch, for MXFP4 routed experts: no bf16 plane between them",
+    "n a multiple of 32, group 32; eight lanes a group, a flat grid-stride launch over (row, group)",
+    "bf16 in, E4M3 codes and an f32 scale per (row, 32 columns), power-of-two with ue8m0; optional bf16 out",
+    R3D_PRIO_ONLY, cQuantActFp8G32, r3d_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr, r3d_shape_relu2_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "quant",
+    "relu2_clamped, FWHT128 and int8 per 128 columns in one launch, for an int8 trunk's shared and dense FFNs; a wave a (row, group)",
+    "n a multiple of 128, group 128",
+    "bf16 in, int8 codes and an f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    R3D_PRIO_ONLY, cRelu2HadQuantI8g, r3d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_relu2_clamped_had_quant_i8g),
+ROW_DEV_NOTUNE("wres_read_had_quant_i8g", "wres_read_had_quant_i8g", "quant",
+    "the wide-residual read, its RMS norm, FWHT128 and int8 per 128 columns in one launch; a workgroup a row, the read held in LDS",
+    "n a multiple of 128 to 8192, streams 1..8, group 128",
+    "bf16 streams, f32 or bf16 logits and gain, int8 codes and an f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    R3D_PRIO_ONLY, cWresHadQuantI8g, r3d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_wres_read_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
+    "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
+    "any M and n, streams 1..8; the logits f32 or bf16, read by every thread; eight columns a thread at 16-byte pitches",
+    "bf16 streams and output, f32 or bf16 logits, f32 arithmetic",
+    R3D_PRIO_ONLY, cWres, r3d_rad_wres_read, nullptr, nullptr, nullptr, r3d_shape_wres_read),
+
+ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
+    "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2), the coefficients from the write and retention logits rounded to bf16",
+    "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
+    "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
+    R3D_PRIO_ONLY, cWres, r3d_rad_wres_write, nullptr, nullptr, nullptr, r3d_shape_wres_write),
 
  /* ------------------------------------------------------------------ r3d_moe_gemm_q.hip
   *
@@ -4051,6 +4173,12 @@ ROW_DEV_NOTUNE("dsa_token_score_fp8", "dsa_token_score", "attn",
     "heads in {16,32,48,64}, n=128; causal remote range before window",
     "fp8_e4m3 q & paged u8 cache, f32/bf16 scales & gates, f32 score",
     R3D_PRIO_ONLY, cDsaTokenScore, r3d_rad_dsa_token_score, nullptr, nullptr, nullptr, r3d_shape_dsa_token_score),
+
+ROW_DEV_NOTUNE("dsa_token_score_lanes_fp8", "dsa_token_score", "attn",
+    "causal token scoring below 16 heads: a thread a key, codes through an E4M3 -> f16 table, v_dot2_f32_f16 against every head (a matrix tile would be mostly padding)",
+    "n 128, heads 1..15, any window and block_size",
+    "E4M3 q and cached keys, f32 scales and gates, f32 scores; libref's up to summation order",
+    R3D_PRIO_ONLY, cDsaTokenScoreLanes, r3d_rad_dsa_token_score_lanes, nullptr, nullptr, nullptr, r3d_shape_dsa_token_score),
 
 ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
     "deterministic top-topk token selection",

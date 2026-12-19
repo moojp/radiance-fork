@@ -2603,8 +2603,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             };
             const int n_sgp = (int)(sizeof(sgp) / sizeof(sgp[0])) - (prot_list ? 0 : 1);
             const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
-            op_sigmoid_gemm_scatter = rad_decl_op(b, "router_sigmoid_gemm_topk_scatter", sgp, n_sgp,
-                                                  sgw, 2);
+            /* Optional: rad_op_declared also says yes for libref's row, and a card without the
+             * fused kernel (gfx11) runs the pair. */
+            op_sigmoid_gemm_scatter = rad_decl_op_optional(b, "router_sigmoid_gemm_topk_scatter", sgp,
+                                                           n_sgp, sgw, 2);
             if (op_sigmoid_gemm_scatter) {
                 const rad_buf rd[1] = { glm_router.w.input };
                 rad_buf wr[7] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
@@ -2612,6 +2614,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (scatter_inv) wr[n_wr++] = w.inv;
                 rad_op_reads (b, op_sigmoid_gemm_scatter, rd, 1);
                 rad_op_writes(b, op_sigmoid_gemm_scatter, wr, n_wr);
+            } else {
+                sigmoid_gemm_scatter_rows = 0;
             }
         }
     }

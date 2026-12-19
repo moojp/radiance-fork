@@ -850,9 +850,9 @@ extern "C" int r3d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
 
 extern "C" int r3d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
     if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
-    RadTensor q = a->t[0], qs = a->t[1], gate = a->t[2];
+    RadTensor q = a->t[0], qs = a->t[1], gate = a->t[2], out = a->t[7];
     const RadTensor &cache = a->t[3], &bt = a->t[4], &pos = a->t[5],
-                    &cu = a->t[6], &out = a->t[7];
+                    &cu = a->t[6];
     const RadTensor* cu_part = r3d_opt(a, 8);
     for (int i = 0; i < 8; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
@@ -863,6 +863,17 @@ extern "C" int r3d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
     const long bs     = (long)r3d_geti_or(a, "block_size", 0);
     const long seqs_p = (long)r3d_geti_or(a, "seqs", 0);
     const long part   = (long)r3d_geti_or(a, "row_part", -1);
+    /* A flat plane holds rows packed at the table's live columns: read it as [rows, live]. */
+    if (out.rank == 1 && bt.rank == 2 && gate.rank >= 1) {
+        const long live = (long)bt.shape[1] * bs, r = std::min<long>((long)gate.shape[0],
+                                                                     (long)r3d_geti_or(a, "M", gate.shape[0]));
+        if (bs < 1 || live < 1 || live > INT_MAX - 31 || r < 1 || out.stride[0] != 1 ||
+            (long)out.shape[0] < r * live)
+            return RAD_E_SHAPE;
+        out.rank = 2;
+        out.shape[0] = r; out.shape[1] = live;
+        out.stride[0] = live; out.stride[1] = 1;
+    }
     const long M_t    = out.rank >= 2 ? (long)out.shape[0] : 0;
     const long M_b    = (long)r3d_geti_or(a, "M", M_t);
     const long M_p    = std::min(M_t, M_b);
@@ -1014,6 +1025,18 @@ extern "C" int r3d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
     if (length->rank != 1 || length->shape[0] < M || length->stride[0] < 1)
         return RAD_E_SHAPE;
+    /* A flat plane holds rows packed at the table's live columns, as dsa_token_score wrote it. */
+    RadTensor flat;
+    if (scores && scores->rank == 1) {
+        const long live = (long)bt->shape[1] * bs;
+        if (bt->shape[1] > INT_MAX / bs || scores->stride[0] != 1 || (long)scores->shape[0] < M * live)
+            return RAD_E_SHAPE;
+        flat = *scores;
+        flat.rank = 2;
+        flat.shape[0] = M; flat.shape[1] = live;
+        flat.stride[0] = live; flat.stride[1] = 1;
+        scores = &flat;
+    }
     if (scores && (scores->rank != 2 || scores->shape[0] < M || scores->shape[1] < 1 ||
                    scores->stride[1] != 1 || scores->stride[0] < scores->shape[1]))
         return RAD_E_SHAPE;

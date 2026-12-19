@@ -612,6 +612,17 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+    # The same test over libr3d's rows of these ops, on gfx110x.
+    if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref AND TARGET libgeneric)
+      add_dependencies(${n} libr3d libref libgeneric)
+      add_test(NAME ${n}_r3d COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr3d.so
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so)
+      set_tests_properties(${n}_r3d PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
   elseif(n STREQUAL "sdsa_device_test")
     # NemoChonk's sparse attention rows (mqa_attn_sparse, kv_store_fp8ds, dsa_quant and the indexer
     # at 4 heads, top 2048) against libref on the card (tests/sdsa_device_test.cpp); `--perf`
@@ -621,6 +632,17 @@ foreach(t ${RAD_TESTS})
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so
                                  ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+    # The same test over libr3d's rows of these ops, on gfx110x.
+    if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref)
+      add_dependencies(${n} libr3d libref)
+      add_test(NAME ${n}_r3d COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr3d.so
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so)
+      set_tests_properties(${n}_r3d PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}

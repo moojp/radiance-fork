@@ -385,6 +385,33 @@ int r3d_shape_add             (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_mul             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_cast            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_sigmoid         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* NemoChonk's elementwise ops (r3d_nemochonk_elem_bf16.hip). relu2_clamped's operands are
+ * sigmoid's (x, y at one extent), so its row reuses r3d_shape_sigmoid. */
+int r3d_rad_relu2_clamped     (const RadArgs*, RadStream);
+int r3d_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int r3d_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
+int r3d_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_rad_wres_read_had_quant_i8g(const RadArgs*, RadStream);
+int r3d_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_rad_wres_read         (const RadArgs*, RadStream);
+int r3d_rad_wres_write        (const RadArgs*, RadStream);
+/* NemoChonk's power-of-two E4M3 quantisers (r3d_quant_pow2_e4m3.hip). */
+int r3d_rad_dsa_quant_pow2    (const RadArgs*, RadStream);
+int r3d_rad_kv_store_fp8ds    (const RadArgs*, RadStream);
+/* NemoChonk's gated DeltaProduct (r3d_gdp.hip): the recurrent and chunked forms. */
+int r3d_rad_gdp_update(const RadArgs*, RadStream);
+int64_t r3d_rad_gdp_update_scratch(const RadArgs*);
+int r3d_rad_gdp_chunk(const RadArgs*, RadStream);
+int r3d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs*, RadStream);
+int r3d_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_rad_dsa_token_score_lanes(const RadArgs*, RadStream);
+int64_t r3d_rad_gdp_chunk_scratch(const RadArgs*);
+/* NemoChonk's sparse attention core (r3d_attn_mqa_sparse_h256.hip). */
+int r3d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
+int64_t r3d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
+int r3d_shape_wres_read       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_wres_write      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul_weight      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
