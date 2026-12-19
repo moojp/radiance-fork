@@ -8594,18 +8594,21 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
 
 /* moe_gemm_iqr's prefill maps at a large pass: the packed map's bytes at eight token tiles a block
  * (r4d_moe_iqr.hip, moe_iqr_packmap_kernel) against the run map's at four, over one routing of
- * `Mtok` tokens at 512 experts and top 10. The run lengths are a measured routing's shape (lognormal,
- * a few experts with a tenth of the rows and many with one or two) with every length around the
+ * `Mtok` tokens at 512 experts and top 10 or 64 experts and top 6. The routing is lognormal
+ * (a few experts with a tenth of the rows and many with one or two) with every length around the
  * maps' bounds planted: 64 and 128 rows and their remainders of one and two (the dot path's rows at
  * 64, which the packed map must leave to it). Some slots inside runs are dropped ones and the last
  * rows are the dropped tail. moe_iqr_case holds the run map's grid against the dense row; here the
  * packed map and the rule must give its bytes. */
-static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
+static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int bits = 4, int L = 16) {
     if (!sel("moe_gemm_iqr")) return;
-    const int64_t E = 512, top_k = 10, Tr = Mtok * top_k, drop = 23;
+    const bool low = bits <= 2;
+    const int64_t E = low ? 64 : 512, top_k = low ? 6 : 10, Tr = Mtok * top_k, drop = 23;
     char nm[200];
-    std::snprintf(nm, sizeof nm, "moe_gemm_iqr prefill maps, %s, %lld tokens (%lld rows)",
-                  down ? "down 2560 x 384:256" : "gate_up 768:512 x 2560", (long long)Mtok, (long long)Tr);
+    std::snprintf(nm, sizeof nm, "moe_gemm_iqr prefill maps B=%d L=%d, %s, %lld tokens (%lld rows)",
+                  bits, L, low ? (down ? "down 5120 x 2304" : "gate_up 4608 x 5120")
+                               : (down ? "down 2560 x 384:256" : "gate_up 768:512 x 2560"),
+                  (long long)Mtok, (long long)Tr);
     const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
     typedef void (*PinFn)(int);
     const PinFn pin = (PinFn)dlsym_plugin(pl.h, "r4d_moe_iqr_pin_map_tiles");
@@ -8656,8 +8659,11 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
         }
         off[(size_t)E] = (int32_t)o;
     }
-    const int64_t Nc[2] = { down ? 2560 : 768, down ? 2560 : 512 }, Kc[2] = { down ? 384 : 2560, down ? 256 : 2560 };
-    const int64_t parts = down ? 1 : 2, run = down ? 256 : 128;
+    const int64_t Nc[2] = { low ? (down ? 5120 : 4608) : (down ? 2560 : 768),
+                            low ? (down ? 5120 : 4608) : (down ? 2560 : 512) };
+    const int64_t Kc[2] = { low ? (down ? 2304 : 5120) : (down ? 384 : 2560),
+                            low ? (down ? 2304 : 5120) : (down ? 256 : 2560) };
+    const int64_t parts = down ? 1 : 2, run = low ? (down ? 1024 : 512) : (down ? 256 : 128);
     const int64_t N = std::max(Nc[0], Nc[1]), K = std::max(Kc[0], Kc[1]), nkb = K / 128;
     std::vector<RadParam> lp = { PI("N", Nc[0]), PI("K", Kc[0]), PI("N_odd", Nc[1]),
         PI("K_odd", Kc[1]), PI("group", 128), PS("dtype", "i8a8h"), PI("parts", parts) };
@@ -8674,9 +8680,9 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
             Planes pp;
             rad_enc_clear(&pp.enc);
             rad_enc_copy_str(pp.enc.scheme, "trellis");
-            rad_enc_add_plane(&pp.enc, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&pp.enc, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U4, 1, 1);
             rad_enc_add_plane(&pp.enc, "scale", RAD_F32, 1, 0);
-            const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+            const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
             pp.enc.plane[t].block[0] = run;
             pp.enc.plane[t].block[1] = 0;
             rad_enc_add_table(&pp.enc, "trellis.mad", RAD_U32, 2, 1);
@@ -8689,7 +8695,7 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
             ab[0] = A;
             ab[1] = Bc;
             const int ia = pp.find("trellis");
-            for (uint32_t st = 0; st < (1u << 16); ++st) {
+            for (uint32_t st = 0; st < (1u << L); ++st) {
                 const uint32_t hh = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
                 pp.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((hh & 0xFFu) + ((hh >> 8) & 0xFFu) +
                                                                   ((hh >> 16) & 0xFFu) + (hh >> 24)) - 126);
@@ -8759,6 +8765,14 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
     for (const int v : { 0, 8 }) {
         const std::string what = std::string(nm) + (v == 0 ? ": the rule's map" : ": the packed map at eight tiles");
         if (!run_pin(v, y)) { ok(what.c_str(), false, "launch failed"); continue; }
+        if (low && v == 8) {
+            /* The run map carries a bare expert id here. Check we actually exercised the
+             * packed grid and its high 16 bits carrying the entry's row count. */
+            uint32_t first_entry = 0;
+            st_memcpy(&first_entry, (const uint32_t*)a.scratch + 1, sizeof first_entry, hipMemcpyDeviceToHost);
+            const uint32_t rows = first_entry >> 16;
+            ok((what + ": packed entries").c_str(), rows > 0 && rows <= 128, "expected a packed row count");
+        }
         int64_t diff = 0, first = -1;
         for (size_t i = 0; i < y.size(); ++i)
             if (y[i] != y0[i]) { if (first < 0) first = (int64_t)i; ++diff; }
@@ -8807,7 +8821,9 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
             if (sp) t2.push_back(T(d_cut, RAD_I32, { 1 }));
             RadArgs a2 = a;
             a2.t = t2.data(); a2.n_t = (int)t2.size();
+            if (low && sp) pin(8);
             const int rc = r->launch(&a2, (RadStream) nullptr);
+            if (low && sp) pin(0);
             const bool fine = rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
             if (fine) dget_into(d_y, out);
             return fine;
@@ -41531,11 +41547,22 @@ static void device_phase(const Plugin& pl) {
         if (sel("moe_gemm_iqr")) {
             if (!g_case) std::printf("\nthe grouped MoE GEMM over IQR experts, against the dense IQR GEMM\n");
             for (const MoeIqrShape& sh : st_moe_iqr_base_shapes()) moe_iqr_case(pl, sh);
+            /* One-bit computed trellis on r4d. The row scales and run span the gate and up parts. */
+            moe_iqr_case(pl, { "decode gate/up", 1, 15, 512, 6, 6, 3, 4608, 4608, 5120, 5120, 2, false, 2 });
+            moe_iqr_case(pl, { "prefill down", 1, 15, 512, 8, 6, 97, 1024, 1024, 512, 512, 1, true, 7 });
+            /* The compact decode grid can loop past four runs and spans a dropped final tile. */
+            moe_iqr_case(pl, { "verify down", 2, 15, 1024, 16, 6, 6, 5120, 5120, 2304, 2304, 1, true, 4 });
+            /* DSpark shares the continuous gate/up and has five 1024-row runs down. */
+            moe_iqr_case(pl, { "draft gate/up", 2, 15, 512, 4, 3, 2, 4608, 4608, 5120, 5120, 2, false, 1 });
+            moe_iqr_case(pl, { "draft down", 3, 16, 1024, 4, 3, 2, 5120, 5120, 2304, 2304, 1, true, 1 });
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
             moe_iqr_pack_case(pl, 4096, false);
             moe_iqr_pack_case(pl, 8192, false);
             moe_iqr_pack_case(pl, 3277, true);
+            moe_iqr_pack_case(pl, 4096, false, 1, 15);
+            moe_iqr_pack_case(pl, 4096, true, 2, 15);
+            moe_iqr_pack_case(pl, 4096, true, 2, 16);
         }
         if (sel("moe_gemm_w4a8i8_sparse6")) {
             for (int skip = 0; skip < 6; ++skip)

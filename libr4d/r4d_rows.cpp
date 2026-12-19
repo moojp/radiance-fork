@@ -5013,8 +5013,8 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
   "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
   "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
   "band, the run map in the op's scratch above it",
-  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
-  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
   "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
   "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
   "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
@@ -5488,7 +5488,7 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode band, the run map in the op's scratch above it",
-    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+    "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R4D_PRIO_ONLY, cMoeGemmIqr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch, r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr),
 
