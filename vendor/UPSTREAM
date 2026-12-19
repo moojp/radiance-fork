@@ -109,7 +109,9 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    exception, at any step of the chain.
                    Added 2026-12: positional `str.format` (`{}`, `{0}`, `{{`/`}}`) in value.cpp and
                    `None in [...]` / `None not in [...]` membership over arrays in runtime.cpp
-                   (required by Hy4-Flash's chat_template.jinja).
+                   (required by Hy4-Flash's chat_template.jinja); unparenthesized single test
+                   arguments in parser.cpp and Python identity semantics for `sameas` in value.cpp
+                   (required by Muse Glimmer 1.5's chat_template.jinja).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h

@@ -159,8 +159,11 @@ struct VisionConfig {
     /* MuseGlimmer: the video run's own markers, <vid_start>, <vid_end> and the groups'
      * <|vid_frame_separator|> (a picture shares tok_start and tok_end). A container that numbers
      * them (`video_start_token_id`, `video_end_token_id`, `video_frame_separator_token_id`)
-     * wins; otherwise the vocabulary resolves the spellings at Processor::init. */
+     * wins; otherwise the vocabulary resolves the spellings at Processor::init.
+     * `video_compression_ratio` is 1 on Muse Glimmer 1.0 and 4 on 1.5 (2x2 spatial average
+     * pooling before pixel shuffle on video frames only). */
     int32_t tok_video_start = -1, tok_video_end = -1, tok_video_sep = -1;
+    int32_t video_compression_ratio = 1;
     /* Lfm2: the tiling (see Family). `max_segment_patches` is the tower's longest segment. */
     int32_t min_tiles = 0, max_tiles = 0, tile = 0;
     bool    use_thumbnail = false;
@@ -216,6 +219,14 @@ struct VisionConfig {
         return d;
     }
     int32_t factor() const { return patch * merge; }
+    int32_t video_pool_factor() const {
+        if (video_compression_ratio <= 1) return 1;
+        if (video_compression_ratio == 4) return 2;
+        int64_t r = 1;
+        while ((r + 1) * (r + 1) <= (int64_t)video_compression_ratio) ++r;
+        return (int32_t)r;
+    }
+    int32_t video_factor() const { return patch * merge * video_pool_factor(); }
 
     /* Read from the container; refuses one with no vision tower. Processor-only keys the
      * container omits take the family's defaults. */

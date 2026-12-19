@@ -686,9 +686,22 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            // RADIANCE: implement Jinja2's `sameas` (Python `is`) for templates such as
+            // Muse Glimmer 1.5 (`d is not sameas false`). Match shared_ptr identity plus
+            // Python singleton identity for None and booleans (never `0 is sameas false`).
+            args.ensure_count(2);
+            const value & a = args.get_pos(0);
+            const value & b = args.get_pos(1);
+            if (a.get() == b.get()) {
+                return mk_val<value_bool>(true);
+            }
+            if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                return mk_val<value_bool>(true);
+            }
+            if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                return mk_val<value_bool>(a->as_bool() == b->as_bool());
+            }
+            return mk_val<value_bool>(false);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;

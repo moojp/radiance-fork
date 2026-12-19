@@ -1504,6 +1504,96 @@ TEST(a_muse_clip_patchifies_and_is_stamped_as_the_reference_does) {
     CHECK_EQ(at, it->expand.size());
 }
 
+TEST(muse_15_video_compression_ratio_sizes_and_counts_tokens) {
+    const char* keys[] = { "vision_config.model_type", "vision_config.patch_size",
+                           "vision_config.patch_temporal", "vision_config.merge_size",
+                           "vision_config.video_compression_ratio",
+                           "image_token_id", "video_token_id",
+                           "processor.image_processor.max_image_tokens",
+                           "processor.video_processor.max_video_frame_tokens",
+                           "processor.video_processor.num_frames",
+                           "processor.video_processor.fps" };
+    const char* vals[] = { "muse_glimmer_vision", "14", "2", "2", "4", "200092", "200091",
+                           "4096", "256", "600", "2" };
+    RadModelMeta m = meta_kv(keys, vals);
+    VisionConfig c;
+    std::string why;
+    CHECK_OK(c.from_meta(m, &why));
+    CHECK(c.family == Family::MuseGlimmer);
+    CHECK_EQ(c.video_compression_ratio, 4);
+    CHECK_EQ(c.video_pool_factor(), 2);
+    CHECK_EQ(c.factor(), 28);
+    CHECK_EQ(c.video_factor(), 56);
+    CHECK_EQ(c.max_frame_rows, 256);
+    CHECK_EQ(c.max_frames, 600);
+
+    /* Invalid ratios are refused cleanly (including 64-bit values that wrap mod 2^32 to 4). */
+    vals[4] = "2";
+    VisionConfig bad_ns;
+    CHECK_EQ(bad_ns.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "4294967300";
+    VisionConfig bad_wrap;
+    CHECK_EQ(bad_wrap.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9223372036854775807";
+    VisionConfig bad_max;
+    CHECK_EQ(bad_max.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9";
+    VisionConfig bad_us;
+    CHECK_EQ(bad_us.from_meta(m, &why), RAD_E_UNSUPPORTED);
+    vals[4] = "4";
+
+    /* Processor: images stay factor=28 (4 patches/row); video uses factor=56 (16 patches/row). */
+    c.tok_start = kGoldMuseTokStart;
+    c.tok_end = kGoldMuseTokEnd;
+    c.tok_video_start = kGoldMuseVidStart;
+    c.tok_video_end = kGoldMuseVidEnd;
+    c.tok_video_sep = kGoldMuseVidSep;
+    c.max_patches = 16384;
+    Processor p;
+    REQUIRE(p.init(c, [](const std::string& s) {
+                return std::vector<int32_t>((size_t)s.size(), 7);
+            }) >= 0);
+
+    std::shared_ptr<Item> img;
+    CHECK_OK(p.image_from(frame(0, 112, 168), &img, &why));
+    REQUIRE(img != nullptr);
+    CHECK_EQ(img->grid_h, 8);
+    CHECK_EQ(img->grid_w, 12);
+    CHECK_EQ(img->rows_h, 4);
+    CHECK_EQ(img->rows_w, 6);
+    CHECK_EQ(img->seg_rows, 24);
+    CHECK_EQ(img->n_rows(), (int64_t)24);
+
+    Video v;
+    v.info.n_frames = 4;
+    v.info.fps = 2.0;
+    v.info.h = 112;
+    v.info.w = 168;
+    v.index = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; ++i) v.frames.push_back(frame(i, 112, 168));
+    std::shared_ptr<Item> vid;
+    CHECK_OK(p.video_from(v, &vid, &why));
+    REQUIRE(vid != nullptr);
+    CHECK_EQ(vid->grid_t, 2);
+    CHECK_EQ(vid->grid_h, 8);
+    CHECK_EQ(vid->grid_w, 12);
+    CHECK_EQ(vid->rows_h, 2);
+    CHECK_EQ(vid->rows_w, 3);
+    CHECK_EQ(vid->seg_rows, 6);
+    CHECK_EQ(vid->n_rows(), (int64_t)12);
+    int64_t vid_toks = 0;
+    for (int32_t t : vid->expand) if (t == 200091) ++vid_toks;
+    CHECK_EQ(vid_toks, (int64_t)12);
+
+    /* VisionConfig::check refuses zero max_frame_rows or unsupported ratio after CLI overrides. */
+    VisionConfig bad_rows = c;
+    bad_rows.max_frame_rows = 0;
+    CHECK_EQ(bad_rows.check(&why), RAD_E_INVAL);
+    VisionConfig bad_ratio = c;
+    bad_ratio.video_compression_ratio = 2;
+    CHECK_EQ(bad_ratio.check(&why), RAD_E_INVAL);
+}
+
 /* ================================================================== Pillow's arithmetic
  *
  * imaging_golden.h: Image.resize(LANCZOS) of an RGBA splitmix picture at sizes that shrink, grow,
