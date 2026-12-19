@@ -760,6 +760,38 @@ TEST(heat_caps_what_one_histogram_credits) {
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
 }
 
+TEST(copyless_copies_do_not_displace_expert_placement) {
+    /* VRAM + host pool hold every expert exactly, with a single spare slot left for one
+     * copy-on-demotion. Funding residents' host copies while the fill is still running used to
+     * spend that room on copies before the cold tail was placed, spilling experts the plan had
+     * room for (or refusing DID NOT FIT with the file tier off). Copies now come out of the
+     * room left after placement: the plan fits and funds what fits. */
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    for (int l = 0; l < 4; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 0; e < 8; ++e)
+            layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e), 1 * MiB,
+                                     RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 9, 28);
+    cfg.copyless_residents = true;
+    Plan p;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &p), RAD_OK);
+    CHECK(p.fits());
+    CHECK_EQ(count_tier(f.prog, p, Tier::SSD), 0);
+    int funded = 0, residents = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.access != RAD_ACCESS_CONDITIONAL) continue;
+        if (mu.tier == Tier::VRAM) ++residents;
+        if (mu.copy) ++funded;
+    }
+    CHECK_EQ(residents, 5);
+    CHECK_EQ(funded, 1);
+}
+
 TEST(heat_respects_the_move_budget) {
     HeatFixture hf;
     HeatEngine h;
