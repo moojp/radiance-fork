@@ -29,6 +29,7 @@
 #include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
+#include <rad_spechub.h>
 
 #include "ds41_walk_geom.h"
 #include "ds41_vision.h"
@@ -390,6 +391,11 @@ struct Dsp {
     rad_op ffn_q = 0;   /* quant_act_fp8: d.act.x -> d.act.q/s for MXFP4 DSpark experts */
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op contract = 0, fnorm = 0, cn_fin = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
+    /* The coupled block walk uses the engine's existing per-sequence draw and per-round
+     * verification state. A greedy request keeps the tokens written by select. */
+    rad_buf draws = 0, state = 0;
+    rad_op propose = 0;
+    double q_temp = 0.6;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
      * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
      * keys a step [block * wseqs, 4] f32 (a u64 in a 16-byte slot, ds41_walk_geom.h) zeroed by wfill and
@@ -1800,6 +1806,31 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
     d.rank = gi(meta, "dspark.markov_rank", 0);
     d.noise = gi(meta, "dspark.noise_token_id", -1);
     d.cand = gi(meta, "dspark.markov_top_k", 16);
+    if (const char* value = std::getenv("RADIANCE_DS41_DSPARK_CAND")) {
+        char* end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        /* Each candidate occupies eight bytes in a gather of 16-byte units. */
+        if (end == value || *end || n < 1 || n > 32 || (g.world > 1 && n % 2)) {
+            rad_note(b, "RADIANCE_DS41_DSPARK_CAND must be 1..32, even on multiple ranks");
+            return RAD_E_INVAL;
+        }
+        d.cand = n;
+    }
+    if (ctx->draft_coupling) {
+        if (ctx->dspark_walk) {
+            rad_note(b, "DSpark coupling requires the candidate walk. Disable dspark-walk.");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (const char* value = std::getenv("RADIANCE_DS41_COUPLE_QTEMP")) {
+            char* end = nullptr;
+            const double temp = std::strtod(value, &end);
+            if (end == value || *end || !(temp >= 1e-6 && temp <= 1e6)) {
+                rad_note(b, "RADIANCE_DS41_COUPLE_QTEMP must be a finite value in [1e-6, 1e6]");
+                return RAD_E_INVAL;
+            }
+            d.q_temp = temp;
+        }
+    }
     d.taps = gl(meta, "dspark.target_layers");
     std::sort(d.taps.begin(), d.taps.end());
     bool ok = !d.taps.empty() && d.noise >= 0 && d.noise < c.n_vocab && d.rank > 0 && d.rank % 32 == 0 &&
@@ -1959,10 +1990,16 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
                        { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, Q * D), RAD_STR("dtype", "bf16"),
                          RAD_INT("exact", g.wire_exact), RAD_INT("min_bytes", g.wire_min_bytes) },
                        {}, { d.attn_out }, { d.attn_out });
-    L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
+    /* DSpark has its own streams and gates, including on attention-zero ranks. The post
+     * consumes the attention gates before mix_f can overwrite them. */
+    L.pcn_f = fused(b, "mhc_post_collapse_rmsnorm",
+                    { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
+                      RAD_F64("eps", c.eps), RAD_STR("dtype", "bf16") },
+                    { L.ffn_norm }, { d.attn_out, d.h0, d.post, d.comb, d.pre_a }, { d.h1, d.x, d.act.x });
+    if (!L.pcn_f) L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
     L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
-    L.cn_f = collapse_norm(b, m, Q, L.ffn_norm, d.h1, d.pre_a, d.x, d.act.x);
-    if (!L.cn_f) {
+    if (!L.pcn_f) L.cn_f = collapse_norm(b, m, Q, L.ffn_norm, d.h1, d.pre_a, d.x, d.act.x);
+    if (!L.pcn_f && !L.cn_f) {
         L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
         L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
     }
@@ -2014,8 +2051,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
         DS_TRY(moe_iqr_pairs(b, m, d.mw, "dspark_", d.Q, d.top_k));
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
-    if (!L.mix_a || (!L.cn_a && !L.col_a) || !L.post_a || !L.mix_f ||
-        (!L.cn_f && (!L.col_f || !L.norm_f)) || !L.post_f)
+    if (!L.mix_a || (!L.cn_a && !L.col_a) || !L.mix_f || !L.post_f ||
+        (!L.pcn_f && (!L.post_a || (!L.cn_f && (!L.col_f || !L.norm_f)))))
         return RAD_E_INVAL;
     return RAD_OK;
 }
@@ -2234,6 +2271,27 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                   { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
     if ((!d.cn_fin && (!d.contract || !d.fnorm)) || !d.gather || !d.head || !d.topk || !d.select)
         return RAD_E_INVAL;
+    if (ctx->draft_coupling) {
+        /* One state per predicted token, including the anchor's prediction. DSpark
+         * predicts block tokens, whereas a conventional masked block predicts block - 1. */
+        if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS || R > RAD_DFLASH_COUPLE_MAX_K ||
+            d.rank > RAD_DFLASH_COUPLE_MAX_R || d.rank % RAD_DFLASH_EDGE_PARTS ||
+            !rad_op_declared(b, "dflash_couple_propose")) return RAD_E_UNSUPPORTED;
+        d.draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                         { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+        d.state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                         { d.block, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
+        if (!d.draws || !d.state) return RAD_E_INVAL;
+        d.propose = op(b, "dflash_couple_propose",
+                       { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", d.block), RAD_INT("top_k", R),
+                         RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
+                         RAD_INT("max_rounds", d.block), RAD_F64("q_temp", d.q_temp) },
+                       { d.mk1, d.mk2 }, { d.cand_, d.unary, d.draws, d.tokens }, { d.tokens, d.state });
+        if (!d.propose || !rad_op_resolved(b, d.propose)) return RAD_E_UNSUPPORTED;
+        rad_note(b, "DSpark coupled walk over %lld candidates, draft temperature %g. "
+                    "Sampling preserves the target distribution but can change fixed-seed tokens.",
+                 (long long)R, d.q_temp);
+    }
     /* The full-vocabulary walk beside it, under dspark-walk (dsp_walk_form). Every
      * rank scores its own vocabulary shard (the head's logits are vocab-sharded) and the ranks agree on each
      * step's token through one all_gather of a u64 key (in a 16-byte slot) a sequence: the score's ordered bits
@@ -2613,6 +2671,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: a DSpark query pass staged at a block this drafter has no ops for");
         return;
     }
+    if (d.propose && (batch->n_out != T || !batch->seq_ids)) {
+        rad_step_fail(x, "deepseek41: coupled DSpark needs a whole block and a sequence ID per drafting row");
+        return;
+    }
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
     const auto* kb = kv_batch(batch, d.kv);
@@ -2674,19 +2736,39 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             lin_issue(x, m, L.o_b, T, brows(d.oa, T), L.wo_b, brows(d.attn_out, T));
         }
         if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
-        RAD_ISSUE_N(x, L.post_a, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T), brows(d.comb, T),
-                    brows(d.h1, T));
-        RAD_ISSUE_N(x, L.mix_f, T, brows(d.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
-                    brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
-        if (L.cn_f)
-            RAD_ISSUE_N(x, L.cn_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+        if (L.pcn_f) {
+            RAD_ISSUE_N(x, L.pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
                         RAD_W(L.ffn_norm), brows(d.act.x, T));
-        else {
-            RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
-            RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
+            if (d.ffn_q) RAD_ISSUE_N(x, d.ffn_q, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
+            /* As in the trunk, mix_f reads only the residual stream and can overlap the
+             * routed gate/up. Its gates must be ready for post_f. */
+            struct Mix { const Dsp& d; const Layer& layer; int64_t rows; } args{d, L, T};
+            MoeQ::Beside beside{};
+            beside.arg = &args;
+            beside.fn = [](RadCtx* ctx, void* arg) {
+                const auto& p = *static_cast<const Mix*>(arg);
+                const auto& l = p.layer;
+                RAD_ISSUE_N(ctx, l.mix_f, p.rows, brows(p.d.h1, p.rows), RAD_W(l.hc_f_fn),
+                            RAD_W(l.hc_f_scale), RAD_W(l.hc_f_base), brows(p.d.pre_f, p.rows),
+                            brows(p.d.post, p.rows), brows(p.d.comb, p.rows));
+            };
+            L.moe.step(x, batch, beside);
+        } else {
+            RAD_ISSUE_N(x, L.post_a, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T), brows(d.comb, T),
+                        brows(d.h1, T));
+            RAD_ISSUE_N(x, L.mix_f, T, brows(d.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
+                        brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
+            if (L.cn_f)
+                RAD_ISSUE_N(x, L.cn_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                            RAD_W(L.ffn_norm), brows(d.act.x, T));
+            else {
+                RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
+                RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
+            }
+            if (d.ffn_q) RAD_ISSUE_N(x, d.ffn_q, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
+            L.moe.step(x, batch);
         }
-        if (d.ffn_q) RAD_ISSUE_N(x, d.ffn_q, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
-        L.moe.step(x, batch);
         RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T),
                     brows(d.h0, T));
     }
@@ -2735,6 +2817,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
     RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
                 RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
+    if (d.propose)
+        RAD_ISSUE_N(x, d.propose, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
+                    praw(batch->seq_ids, RAD_I32, S), brows(d.draws, S), brows(d.tokens, S), RAD_B(d.state));
 }
 
 /* The ffn connection's mix, issued by the MoE block behind its routed gate_up (MoeQ::Beside). */

@@ -579,6 +579,8 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
                 RadBuilder b;
                 b.kv_block = 2;
                 ds41_encs(b);
+                /* Exercise the mhc_collapse_rmsnorm fallback when mhc_post_collapse_rmsnorm is absent. */
+                b.undeclared.insert("mhc_post_collapse_rmsnorm");
                 for (int i = 0; i < 3; ++i) {
                     if (mask == 8) b.refuse.insert(names[i]);
                     else if (!(mask & (1 << i))) b.undeclared.insert(names[i]);
@@ -641,6 +643,147 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
                 }
             }
         }
+    }
+}
+
+namespace {
+struct Ds41Option {
+    const char* name;
+    bool set = std::getenv(name) != nullptr;
+    std::string old = set ? std::getenv(name) : "";
+    Ds41Option(const char* key, const char* value) : name(key) { setenv(name, value, 1); }
+    ~Ds41Option() { if (set) setenv(name, old.c_str(), 1); else unsetenv(name); }
+};
+}  /* namespace */
+
+TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
+    Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
+    Ds41Option temp("RADIANCE_DS41_COUPLE_QTEMP", "0.7");
+    for (int world : { 1, 6 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true, 3, false, 3, 5);
+        auto c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 5;
+        c.draft_coupling = 1;
+        c.max_tok = 1024;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& d = deepseek41::models[rank]->dsp;
+        REQUIRE(d.propose && d.draws && d.state);
+        const auto& draw = b.bufs[d.draws - 1];
+        const auto& state = b.bufs[d.state - 1];
+        CHECK_EQ(draw.name, "mtp_couple_draws");
+        CHECK_EQ(state.name, "mtp_couple_state");
+        CHECK_EQ(draw.d.kind, RAD_BUF_PERSIST);
+        CHECK_EQ(state.d.kind, RAD_BUF_PERSIST);
+        CHECK_EQ(draw.d.dtype, (uint32_t)RAD_U32);
+        CHECK_EQ(state.d.dtype, (uint32_t)RAD_U32);
+        CHECK_EQ(draw.d.shape[0], c.max_seqs);
+        CHECK_EQ(draw.d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+        CHECK_EQ(state.d.shape[0], 5);
+        CHECK_EQ(state.d.shape[1], c.max_seqs);
+        CHECK_EQ(state.d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+        CHECK_EQ(b.drafter.proposal_pitch, 5);
+        const auto* op = b.op_of(d.propose);
+        REQUIRE(op && op->op == "dflash_couple_propose");
+        CHECK_EQ(pint(op, "steps"), 5);
+        CHECK_EQ(pint(op, "anchor_stride"), 5);
+        CHECK_EQ(pint(op, "max_rounds"), 5);
+        CHECK_EQ(pint(op, "top_k"), 32);
+        CHECK_EQ(pint(op, "n_vocab"), dm.meta.n_vocab);
+        REQUIRE(param(op, "q_temp"));
+        CHECK_EQ(param(op, "q_temp")->dval, 0.7);
+
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        c.max_tok = 64;
+        c.shape_probe = 1;
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &c), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 64), 0);
+        for (int rows : { 1, 2 }) {
+            auto query = query_pass(b, rows, 5, 5);
+            query->b.seq_ids = query->sidx.data();
+            const auto pass = run_passes(b, deepseek41::step, { query.get() }, rank, world);
+            REQUIRE(steps_ok(pass));
+            const auto& issued = pass[0]->issues;
+            REQUIRE(issued.size() >= 2);
+            CHECK_EQ(issued[issued.size() - 2].op, d.select);
+            const auto& proposal = issued.back();
+            CHECK_EQ(proposal.op, d.propose);
+            CHECK_EQ(proposal.n, rows);
+            REQUIRE_EQ(proposal.opd.size(), 10u);
+            const auto& args = proposal.opd;
+            CHECK_EQ(args[0].handle, d.cand_);
+            CHECK_EQ(args[0].rows, rows * 5);
+            CHECK_EQ(args[1].handle, d.unary);
+            CHECK_EQ(args[2].handle, 0u);
+            CHECK(args[3].raw == query->b.token_ids);
+            CHECK_EQ(args[4].handle, d.mk1);
+            CHECK_EQ(args[5].handle, d.mk2);
+            CHECK(args[6].raw == query->b.seq_ids);
+            CHECK_EQ(args[7].handle, d.draws);
+            CHECK_EQ(args[7].rows, rows);
+            CHECK_EQ(args[8].handle, d.tokens);
+            CHECK_EQ(args[8].rows, rows);
+            CHECK_EQ(args[9].handle, d.state);
+            for (const auto& layer : d.st) {
+                REQUIRE(layer.pcn_f && !layer.post_a && !layer.cn_f);
+                auto index = [&](rad_op h) {
+                    size_t n = 0;
+                    while (n < issued.size() && issued[n].op != h) ++n;
+                    return n;
+                };
+                const size_t post = index(layer.pcn_f), mix = index(layer.mix_f);
+                REQUIRE(post < mix && mix < index(layer.post_f));
+                CHECK_EQ(issued[post].n, 5 * rows);
+                CHECK_EQ(issued[mix].n, 5 * rows);
+                REQUIRE_EQ(issued[post].opd.size(), 9u);
+                CHECK_EQ(issued[post].opd[2].handle, d.post);
+                CHECK_EQ(issued[post].opd[3].handle, d.comb);
+                CHECK_EQ(issued[post].opd[4].handle, d.h1);
+                CHECK_EQ(issued[post].opd[5].handle, d.pre_a);
+                CHECK_EQ(issued[post].opd[8].handle, d.act.x);
+            }
+        }
+        auto short_query = query_pass(b, 1, 5, 3);
+        short_query->b.seq_ids = short_query->sidx.data();
+        const auto bad = run_passes(b, deepseek41::step, { short_query.get() }, rank, world);
+        CHECK(!bad[0]->step_fail.empty());
+        CHECK(bad[0]->issues.empty());
+    }
+}
+
+TEST(ds41_dspark_coupling_fails_closed_but_missing_post_fusion_is_optional) {
+    Ds41Meta dm(2, false, true);
+    auto c = ds41_ctx(RAD_BF16, 0, 3);
+    c.max_spec = 3;
+    c.draft_coupling = 1;
+    for (int mode = 0; mode < 4; ++mode) {
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        if (mode == 0) b.undeclared.insert("dflash_couple_propose");
+        if (mode == 1) b.refuse.insert("dflash_couple_propose");
+        if (mode == 2) b.refuse.insert("mhc_post_collapse_rmsnorm");
+        c.dspark_walk = mode == 3;
+        if (mode == 2) {
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+            const auto& layer = deepseek41::models[0]->dsp.st.front();
+            CHECK(layer.post_a && (layer.cn_f || (layer.col_f && layer.norm_f)) && !layer.pcn_f);
+        } else CHECK_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_E_UNSUPPORTED);
+    }
+    c.dspark_walk = 0;
+    for (const auto& p : { std::make_pair("RADIANCE_DS41_COUPLE_QTEMP", "nan"),
+                           std::make_pair("RADIANCE_DS41_COUPLE_QTEMP", "0"),
+                           std::make_pair("RADIANCE_DS41_DSPARK_CAND", "17"),
+                           std::make_pair("RADIANCE_DS41_DSPARK_CAND", "34") }) {
+        Ds41Option bad(p.first, p.second);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        CHECK_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_E_INVAL);
     }
 }
 
