@@ -11797,6 +11797,160 @@ static void check_logits_i8_numerics() {
 #endif
 }
 
+/* ---- logits_gemm bench (M 1..16) --------------------------------------------------------------
+ * Timed bandwidth bench for the vocab head rows at the verify shapes, enabled only by
+ * R3D_LOGITS_BENCH (unset or "0" returns immediately). The weight is a plain bf16 N x K head
+ * built from a 16M-entry LCG block copied over the buffer; it is far larger than cache, so no
+ * flush is needed between launches. Prints us and GB/s per row, then relative L2 vs libhalo's
+ * row for the native and verify rows. Exits the selftest after the bench so normal checks do
+ * not run in bench mode. */
+static void check_logits_bench() {
+    const char* e = std::getenv("R3D_LOGITS_BENCH");
+    if (!e || !*e || !std::strcmp(e, "0")) return;
+    std::printf("== logits_gemm, bench\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto halo = (Launch)dlsym(g_h, "r3dh_rad_logits_gemm");
+    auto nat  = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_bf16");
+    auto ver  = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_verify_bf16");
+    bool ready = true;
+    if (!halo) { fail("r3dh_rad_logits_gemm is missing"); ready = false; }
+    if (!nat)  { fail("r3d_rad_logits_gemm_bf16 is missing"); ready = false; }
+    if (!ver) std::printf("   verify row not built\n");
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); ready = false; }
+    struct Row { const char* name; Launch fn; };
+    const Row rows[3] = { { "halo", halo }, { "nat", nat }, { "ver", ver } };
+    struct G { long long N, K; };
+    const size_t kHost = 16u * 1024u * 1024u;
+    std::vector<uint16_t> wh(kHost);
+    uint32_t stw = 0x263u;
+    for (auto& v : wh) {
+        stw = stw * 1664525u + 1013904223u;
+        v = f32_to_bf16((float)((stw >> 8) & 0xffffu) / 65536.0f - 0.5f);
+    }
+    for (const G& g : { G{ 202048, 6656 }, G{ 262144, 2816 } }) {
+        if (!ready) break;
+        const size_t wbytes = (size_t)g.N * (size_t)g.K * 2;
+        void* wd = nullptr;
+        if (hipMalloc(&wd, wbytes) != hipSuccess) {
+            fail("logits bench: hipMalloc weight %zu failed", wbytes);
+            continue;
+        }
+        bool wok = true;
+        const size_t hbytes = wh.size() * sizeof(uint16_t);
+        for (size_t done = 0; done < wbytes; ) {
+            const size_t chunk = wbytes - done < hbytes ? wbytes - done : hbytes;
+            if (hipMemcpy((uint8_t*)wd + done, wh.data(), chunk, hipMemcpyHostToDevice) != hipSuccess) {
+                wok = false;
+                break;
+            }
+            done += chunk;
+        }
+        if (!wok) { fail("logits bench: weight fill copy failed"); (void)hipFree(wd); continue; }
+        for (long long M : { 1LL, 4LL, 8LL, 16LL }) {
+            std::vector<uint16_t> xh((size_t)(M * g.K));
+            uint32_t st = 0x263u + (uint32_t)g.N + (uint32_t)M;
+            for (auto& v : xh) {
+                st = st * 1664525u + 1013904223u;
+                v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f);
+            }
+            void* xd = nullptr;
+            if (hipMalloc(&xd, xh.size() * sizeof(uint16_t)) != hipSuccess) {
+                fail("logits bench: hipMalloc x M=%lld N=%lld K=%lld failed", M, g.N, g.K);
+                continue;
+            }
+            if (hipMemcpy(xd, xh.data(), xh.size() * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) {
+                fail("logits bench: x copy M=%lld N=%lld K=%lld failed", M, g.N, g.K);
+                (void)hipFree(xd);
+                continue;
+            }
+            void* yd[3] = { nullptr, nullptr, nullptr };
+            bool yok = true;
+            for (int r = 0; r < 3; ++r) {
+                if (!rows[r].fn) continue;
+                if (hipMalloc(&yd[r], (size_t)(M * g.N) * sizeof(float)) != hipSuccess) { yok = false; break; }
+            }
+            if (!yok) {
+                fail("logits bench: hipMalloc y M=%lld N=%lld K=%lld failed", M, g.N, g.K);
+                (void)hipFree(xd);
+                for (int r = 0; r < 3; ++r) if (yd[r]) (void)hipFree(yd[r]);
+                continue;
+            }
+            bool ran[3] = { false, false, false };
+            for (int r = 0; r < 3; ++r) {
+                if (!rows[r].fn) continue;
+                RadTensor t[3] = { dense(xd, RAD_BF16, M, g.K),
+                                   dense(wd, RAD_BF16, g.N, g.K),
+                                   dense(yd[r], RAD_F32, M, g.N) };
+                const std::vector<RadParam> p = { pi("M", M), pi("n_vocab", g.N),
+                                                  pi("n_embd", g.K), ps("dtype", "bf16") };
+                const int rc = launch_sync(rows[r].fn, t, 3, p);
+                if (rc != 0) {
+                    fail("logits bench: %s M=%lld N=%lld K=%lld launcher returned %d",
+                         rows[r].name, M, g.N, g.K, rc);
+                    continue;
+                }
+                hipEvent_t e0 = nullptr, e1 = nullptr;
+                if (hipEventCreate(&e0) != hipSuccess || hipEventCreate(&e1) != hipSuccess) {
+                    fail("logits bench: hipEventCreate failed");
+                    if (e0) (void)hipEventDestroy(e0);
+                    if (e1) (void)hipEventDestroy(e1);
+                    continue;
+                }
+                for (int i = 0; i < 3; ++i) (void)launch_nosync(rows[r].fn, t, 3, p);
+                (void)hipEventRecord(e0, nullptr);
+                for (int i = 0; i < 20; ++i) (void)launch_nosync(rows[r].fn, t, 3, p);
+                (void)hipEventRecord(e1, nullptr);
+                (void)hipEventSynchronize(e1);
+                float ms = 0.f;
+                const hipError_t herr = hipEventElapsedTime(&ms, e0, e1);
+                (void)hipEventDestroy(e0);
+                (void)hipEventDestroy(e1);
+                if (herr != hipSuccess) { fail("logits bench: hipEventElapsedTime failed"); continue; }
+                const double us = 1000.0 * (double)ms / 20.0;
+                const double gbs = (double)g.N * (double)g.K * 2.0 / us / 1000.0;
+                std::printf("bench logits_gemm %s M=%lld N=%lld K=%lld: %.1f us, %.0f GB/s\n",
+                            rows[r].name, M, g.N, g.K, us, gbs);
+                ran[r] = true;
+            }
+            std::vector<float> ref;
+            for (int r = 0; r < 3; ++r) {
+                if (!rows[r].fn || !ran[r]) continue;
+                std::vector<float> got((size_t)(M * g.N));
+                if (hipMemcpy(got.data(), yd[r], got.size() * sizeof(float),
+                              hipMemcpyDeviceToHost) != hipSuccess) {
+                    fail("logits bench: readback %s failed", rows[r].name);
+                    continue;
+                }
+                if (r == 0) { ref = std::move(got); continue; }
+                if (ref.empty()) continue;
+                double num = 0.0, den = 0.0;
+                long long nonfinite = 0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nonfinite; continue; }
+                    const double d = (double)got[i] - (double)ref[i];
+                    num += d * d;
+                    den += (double)ref[i] * (double)ref[i];
+                }
+                const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                std::printf("   rel_l2 vs halo: %s %.2e\n", rows[r].name, rel);
+                if (r == 2 && (nonfinite != 0 || rel > 1e-5))
+                    fail("logits_gemm verify M=%lld N=%lld K=%lld: rel_l2 %.2e (tolerance 1e-5), %lld non-finite",
+                         M, g.N, g.K, rel, nonfinite);
+            }
+            (void)hipFree(xd);
+            for (int r = 0; r < 3; ++r) if (yd[r]) (void)hipFree(yd[r]);
+        }
+        (void)hipFree(wd);
+    }
+#endif
+    std::printf("== logits bench done\n");
+    std::exit(0);
+}
+
 
 /* logits_gemm_bf16_wmma, by value: the f32-logits WMMA form of the lm_head projection. The contract
  * is "product within f32 rounding", NOT byte-identity -- the WMMA summation order differs from the
@@ -16504,6 +16658,7 @@ int main(int argc, char** argv) {
         check_gdn_conv_recurrent_had_numerics();
         check_gdn_conv_recurrent_tree_numerics();
         check_gdn_conv_recurrent_had_tree_numerics();
+        check_logits_bench();
         check_logits_i8_numerics();
         check_stream_gate_add_numerics();
         check_quant_roundtrip_numerics();
