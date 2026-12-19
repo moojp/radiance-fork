@@ -7004,27 +7004,23 @@ extern "C" void r4d_cfg_mxfp4_tiled(const RadArgs* a, R4dMxTileCfg* out) {
 extern "C" void r4d_cfg_split(const RadArgs* a, R4dSplitCfg* out) {
     out->splits = TUNE(a, tAttnSplit, "splits");
 }
-/* Four-rank collectives of at least kArFenceFromElems elements take drain 1, every thread's full
- * system fence before the flag, instead of the per-wave store wait. Without it a peer has been seen
- * to read stale scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first
- * reuse of a double-buffered slot, on a freshly started server. The publisher's single writeback
- * and Relaxed Ordering off do not prevent it; the fence does, and the mechanism below it is not
- * known. The threshold, 24 rows of a 5376-wide trunk, lies above every decode and verify height
- * and below every prefill chunk, so decode pays nothing (the fence would cost it about 0.7%) and a
- * four-rank prefill about 0.5-0.8%. Two ranks have their own handshake and never take it. The
- * bytes are the same either way; only when the flag goes out moves. */
-static constexpr long long kArFenceFromElems = 131072;
-
+/* Four-rank collectives take drain 1, every thread's full system fence before the flag, at every
+ * message size instead of the per-wave store wait. Without it a peer has been seen to read stale
+ * scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first reuse of a
+ * double-buffered slot, and the smaller decode all-reduce and all-gather messages, on a freshly
+ * started server. The publisher's single writeback and Relaxed Ordering off do not prevent it;
+ * the fence does, and the mechanism below it is not known. The old rule applied the fence only to
+ * 131072 elements and up (24 rows of a 5376-wide trunk), leaving decode's smaller handshakes on
+ * the store wait; every four-rank message takes the same transport, so every one takes the fence.
+ * Two ranks have their own handshake and never take it. The bytes are the same either way; only
+ * when the flag goes out moves. */
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->nblocks  = TUNE(a, tAr, "nblocks");
     out->nthreads = TUNE(a, tAr, "nthreads");
     out->drain    = TUNE(a, tAr, "drain");
     out->acq      = TUNE(a, tAr, "acq");
     out->pub      = 1;                 /* not an axis; see the note at tAr */
-    /* Operand 0 is the message on every collective that reads this (all_reduce's x, a junction's
-     * [M, n] input, all_gather's source). */
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        r4d_geti_or(a, "world_size", a->world_size) == 4)
+    if (r4d_geti_or(a, "world_size", a ? a->world_size : 0) == 4)
         out->drain = 1;
 }
 extern "C" int r4d_cfg_ar_tail(const RadArgs* a) {
