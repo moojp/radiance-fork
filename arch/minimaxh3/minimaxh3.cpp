@@ -143,8 +143,9 @@ using namespace rad::arch;
 /* The text encoder's layer the conditioning is read after. */
 enum { kTextLayers = 50 };
 /* The longest prompt, in tokens. A structured prompt in the model's own style is about 1500; one
- * that shows reference pictures and 2 fps reference video frames carries their vision tokens too. */
-enum { kMaxText = 12288 };
+ * that shows reference pictures and 2 fps reference video frames carries ~4800 tokens, well under
+ * 8192 while keeping text-encoder/refiner VRAM tight enough for rank-128 LoRA slots. */
+enum { kMaxText = 8192 };
 /* Requests holding state at once: one denoising, one conditioned and waiting. */
 enum { kMaxLanes = 2 };
 /* Model evaluations a request may take (kMaxSteps), and the default sigma grid points (the
