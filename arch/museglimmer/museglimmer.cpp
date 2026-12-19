@@ -74,7 +74,7 @@ struct Layer {
     GateQuant gq_ffn;
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
-    rad_op op_kv = 0, op_attn = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -512,26 +512,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               kv_dim, g.n_embd, RAD_SHARD_ROW, grp_layer((int)l), m.b_h, m.b_v,
                               {}, &lay.lq));
         }
-        /* the q/k norms are weightless (no gain operand), the query carrying qk_scale_factor on
-         * `mult`. Both run in place: a row's scale is computed before the row is written. */
-        lay.op_qn = rw(b, RAD_OP(b, "rmsnorm",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                     RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
-                                     RAD_F64("mult", (double)m.qk_mult), RAD_STR("dtype", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {m.b_q}, {m.b_q});
-        lay.op_kn = rw(b, RAD_OP(b, "rmsnorm",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
-                                     RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
-                                     RAD_STR("dtype", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {m.b_k}, {m.b_k});
+        /* Fuse weightless Q/K RMSNorm, optional sliding NeoX RoPE (with YaRN), and paged KV store
+         * into one chained launch when supported (head_dim 128/256/512, bf16); otherwise declare
+         * the separate ops. */
+        const int64_t kv_bs = rad_kv_block_size(b, kg);
+        if ((g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
+            !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
+            const RadParam qp[] = {
+                RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
+                RAD_F64("theta", gr.theta), RAD_F64("eps", g.eps),
+                RAD_F64("scale", gr.rope_scale), RAD_STR("mode", "neox"),
+                RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
+                RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
+                RAD_STR("dtype", g.dtype), RAD_INT("block_size", kv_bs),
+                RAD_STR("kv_dtype", g.kv_dtype),
+            };
+            const Geom& qg = lay.rope ? gr : g;
+            lay.op_qkv_store = decl_rotary(b, qg, "qkv_norm_rope_kv_store", qp,
+                                           (int)(sizeof(qp) / sizeof(qp[0])), nullptr, 0, true);
+            if (lay.op_qkv_store)
+                rw(b, lay.op_qkv_store, {m.b_q, m.b_k, m.b_v}, {m.b_q, m.b_k});
+        }
+        if (!lay.op_qkv_store) {
+            /* the q/k norms are weightless (no gain operand), the query carrying qk_scale_factor on
+             * `mult`. Both run in place: a row's scale is computed before the row is written. */
+            lay.op_qn = rw(b, RAD_OP(b, "rmsnorm",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                         RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                         RAD_F64("mult", (double)m.qk_mult), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                          {m.b_q}, {m.b_q});
+            lay.op_kn = rw(b, RAD_OP(b, "rmsnorm",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
+                                         RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                          {m.b_k}, {m.b_k});
 
-        if (lay.rope) {
-            lay.op_rq = rw(b, decl_rope(b, gr, g.max_tok, g.head_dim, g.n_head, 0, n_rot, "neox"),
-                           {m.b_q}, {m.b_q});
-            lay.op_rk = rw(b, decl_rope(b, gr, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, "neox"),
-                           {m.b_k}, {m.b_k});
+            if (lay.rope) {
+                lay.op_rq = rw(b, decl_rope(b, gr, g.max_tok, g.head_dim, g.n_head, 0, n_rot, "neox"),
+                               {m.b_q}, {m.b_q});
+                lay.op_rk = rw(b, decl_rope(b, gr, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, "neox"),
+                               {m.b_k}, {m.b_k});
+            }
         }
 
         lay.op_attn = rw(b, rad_decl_op(b, "attn_paged",
@@ -547,25 +571,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              RAD_NOWEIGHTS),
                          {m.b_q}, {m.b_attn});
 
-        lay.op_kv = rw(b, RAD_OP(b, "kv_store",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
-                                      RAD_INT("n_head_kv", g.n_head_kv),
-                                      RAD_INT("block_size", rad_kv_block_size(b, kg)),
-                                      RAD_STR("kv_dtype", g.kv_dtype)),
-                           RAD_NOWEIGHTS),
-                       {m.b_k, m.b_v}, {});
+        if (!lay.op_qkv_store)
+            lay.op_kv = rw(b, RAD_OP(b, "kv_store",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                                          RAD_INT("n_head_kv", g.n_head_kv),
+                                          RAD_INT("block_size", kv_bs),
+                                          RAD_STR("kv_dtype", g.kv_dtype)),
+                               RAD_NOWEIGHTS),
+                           {m.b_k, m.b_v}, {});
 
-        /* out = attn * sigmoid(gate): two ops, as in the gated-attention block. */
-        lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                       RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
-                            RAD_NOWEIGHTS),
-                        {m.b_gate}, {m.b_gate});
-        lay.op_mul = rw(b, RAD_OP(b, "mul",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
-                                       RAD_STR("dtype", g.dtype)),
-                            RAD_NOWEIGHTS),
-                        {m.b_attn, m.b_gate}, {m.b_attn});
+        /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
+        if (rad_op_declared(b, "act_mul")) {
+            lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                             RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                                 {m.b_gate, m.b_attn}, {m.b_attn});
+        }
+        if (!lay.op_gate_mul) {
+            lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                           RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS),
+                            {m.b_gate}, {m.b_gate});
+            lay.op_mul = rw(b, RAD_OP(b, "mul",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                           RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS),
+                            {m.b_attn, m.b_gate}, {m.b_attn});
+        }
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
         /* The rotated path quantises o_proj's gated product into its int8 pair. */
         if (m.rotated_i8)
@@ -875,15 +909,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.lk.step(c, m.b_h, m.b_k, T);
             l.lv.step(c, m.b_h, m.b_v, T);
         }
-        RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,      brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
-        RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv,   brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
-        if (l.rope) {
-            RAD_ISSUE(c, l.op_rq, brows(m.b_q, T), rope_posmc(m.g, batch, T));
-            RAD_ISSUE(c, l.op_rk, brows(m.b_k, T), rope_posmc(m.g, batch, T));
+        if (l.op_qkv_store) {
+            RAD_ISSUE(c, l.op_qkv_store,
+                      brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
+                      l.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
+                      RAD_NONE, RAD_NONE,
+                      praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
+        } else {
+            RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,      brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
+            RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv,   brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
+            if (l.rope) {
+                RAD_ISSUE(c, l.op_rq, brows(m.b_q, T), rope_posmc(m.g, batch, T));
+                RAD_ISSUE(c, l.op_rk, brows(m.b_k, T), rope_posmc(m.g, batch, T));
+            }
+            RAD_ISSUE(c, l.op_kv,
+                      brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
+                      kv_cache(kg, (int)li));
         }
-        RAD_ISSUE(c, l.op_kv,
-                  brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
-                  kv_cache(kg, (int)li));
         /* The longest query length, not the token count, selects the attention band. */
         RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
                     brows(m.b_q, T), kv_cache(kg, (int)li),
@@ -892,8 +934,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
-        RAD_ISSUE(c, l.op_mul, brows(m.b_attn, T), brows(m.b_gate, T), brows(m.b_attn, T));
+        if (l.op_gate_mul) {
+            RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
+        } else {
+            RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
+            RAD_ISSUE(c, l.op_mul, brows(m.b_attn, T), brows(m.b_gate, T), brows(m.b_attn, T));
+        }
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (m.rotated_i8) l.ro.step(c, m.a_attn, m.b_h, T);
         else        l.lo.step(c, m.b_attn, m.b_h, T);

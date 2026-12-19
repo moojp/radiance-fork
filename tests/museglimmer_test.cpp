@@ -107,7 +107,7 @@ std::vector<std::string> layer_ops(bool rope, bool ar) {
     std::vector<std::string> v = { "rmsnorm", "gemm_nt", "gemm_nt", "gemm_nt", "gemm_nt",
                                    "rmsnorm", "rmsnorm" };
     if (rope) { v.push_back("rope"); v.push_back("rope"); }
-    for (const char* s : { "attn_paged", "kv_store", "sigmoid", "mul", "gemm_nt" })
+    for (const char* s : { "attn_paged", "kv_store", "act_mul", "gemm_nt" })
         v.push_back(s);
     if (ar) v.push_back("all_reduce");
     for (const char* s : { "rmsnorm", "add", "rmsnorm", "gemm_nt", "silu_mul", "gemm_nt" })
@@ -1936,6 +1936,68 @@ TEST(the_muse_dflash_drafter_reads_its_own_yarn_keys) {
         REQUIRE(tr != nullptr);
         CHECK_EQ(pflt(tr, "yarn_factor"), -12345.0);   /* absent: the trunk is unscaled */
     }
+}
+
+/* At head_dim 128, sliding (with YaRN) and global (NoPE) layers fuse weightless Q/K RMSNorm +
+ * optional RoPE + paged KV store into one qkv_norm_rope_kv_store launch and gate*sigmoid into
+ * act_mul; when undeclared, both fall back cleanly to the separate ops. */
+TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
+    MetaKV mk = muse_meta();
+    mk.m.head_dim = 128;
+    mk.m.n_embd = 512;
+    mk.m.n_ff = 1024;
+    mk.set("text_config.head_dim", "128")
+      .set("text_config.hidden_size", "512")
+      .set("text_config.intermediate_size", "1024")
+      .set("text_config.rope_parameters.rope_type", "yarn")
+      .set("text_config.rope_parameters.factor", "8")
+      .set("text_config.rope_parameters.original_max_position_embeddings", "131072");
+
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "qkv_norm_rope_kv_store"), 8);
+    CHECK_EQ(count_op(b, "kv_store"), 0);
+    CHECK_EQ(count_op(b, "rope"), 0);
+    CHECK_EQ(count_op(b, "act_mul"), 8);
+    CHECK_EQ(count_op(b, "sigmoid"), 0);
+
+    /* Layer 0 (sliding): rotary_dim 128 + YaRN + q_mult 3.87 + v_norm 0.
+     * Layer 3 (global): rotary_dim 0 + no YaRN + q_mult 3.87 + v_norm 0. */
+    const RecOp* sl = find_op(b, "qkv_norm_rope_kv_store", 0);
+    const RecOp* gl = find_op(b, "qkv_norm_rope_kv_store", 3);
+    REQUIRE(sl != nullptr);
+    REQUIRE(gl != nullptr);
+    CHECK_EQ(pint(sl, "rotary_dim"), 128);
+    CHECK(near(pflt(sl, "q_mult"), 3.87, 1e-6));
+    CHECK_EQ(pint(sl, "v_norm"), 0);
+    CHECK(near(pflt(sl, "yarn_factor"), 8.0, 1e-9));
+    CHECK_EQ(pint(gl, "rotary_dim"), 0);
+    CHECK(near(pflt(gl, "q_mult"), 3.87, 1e-6));
+    CHECK_EQ(pint(gl, "v_norm"), 0);
+    CHECK(param(gl, "yarn_factor") == nullptr);
+
+    auto dec = kit(b, { 1 }, {});
+    auto v = run_passes(b, museglimmer::step, { dec.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "qkv_norm_rope_kv_store"), 8);
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "act_mul"), 8);
+
+    /* Without the fused ops declared, declaration and step fall back to the separate ops. */
+    RadBuilder fb;
+    fb.undeclared.insert("qkv_norm_rope_kv_store");
+    fb.undeclared.insert("act_mul");
+    REQUIRE_EQ(museglimmer::declare(&fb, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(fb, "qkv_norm_rope_kv_store"), 0);
+    CHECK_EQ(count_op(fb, "kv_store"), 8);
+    CHECK_EQ(count_op(fb, "rope"), 12);
+    CHECK_EQ(count_op(fb, "act_mul"), 0);
+    CHECK_EQ(count_op(fb, "sigmoid"), 8);
+    auto dec_fb = kit(fb, { 1 }, {});
+    auto v_fb = run_passes(fb, museglimmer::step, { dec_fb.get() }, 0, 1);
+    CHECK_PASSES(fb, v_fb);
+    CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "kv_store"), 8);
+    CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
 }
 
 RAD_TEST_MAIN()
