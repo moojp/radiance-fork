@@ -7325,6 +7325,21 @@ static void check_attn_decode_h256_i8() {
         { "attn_qrow_h256_gqa2_i8kv", 2, 1, 1, nullptr, false, 1024, 256 },
         { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 1024, 256 },
         { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 0, 256 },
+        /* Muse Glimmer 1.5: head_dim 128, gqa 16 (32 heads over 2 KV heads), window 2048 on the sliding layers, 0 on the full ones; q_len 1 and 16 (decode and the DFlash2 verify block), 1373 (a prefill chunk; runs at context 2500 only). */
+        { "attn_window_h128_gqa16_bf16kv", 16, 1, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 1, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa16_bf16kv", 16, 16, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 16, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa16_bf16kv", 16, 1373, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 1373, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa16_bf16kv", 16, 16, 1, nullptr, true, 0, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 16, 1, nullptr, false, 0, 128 },
+        { "attn_window_h128_gqa16_bf16kv", 16, 16, 0, nullptr, true, 0, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 16, 0, nullptr, false, 0, 128 },
+        { "attn_qrow_h128_gqa16_bf16kv", 16, 1, 1, nullptr, true, 2048, 128 },
+        { "attn_qrow_h128_gqa16_i8kv", 16, 1, 1, nullptr, false, 2048, 128 },
+        { "attn_qrow_h128_gqa16_bf16kv", 16, 40, 1, nullptr, true, 2048, 128 },
+        { "attn_qrow_h128_gqa16_i8kv", 16, 40, 1, nullptr, false, 2048, 128 },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {

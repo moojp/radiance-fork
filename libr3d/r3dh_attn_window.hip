@@ -1387,7 +1387,7 @@ int r3dh_rad_attn_prefill_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
     int r3dh_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r3dh_win::launch_attn<HD, G, 2>(a, s);                                              \
     }
-R3DH_WIN_DEF(128, 8) R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
+R3DH_WIN_DEF(128, 8) R3DH_WIN_DEF(128, 16) R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
 #undef R3DH_WIN_DEF
 
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks

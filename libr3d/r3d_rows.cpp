@@ -1208,6 +1208,8 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
     };
 R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 1)
 R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
+R3D_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0)
+R3D_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
 R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
@@ -1335,19 +1337,19 @@ static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                  C_EQ("head_dim", 128), C_LE("gqa", 8), C_LE("q_len", 16) };
 static const RadConstraint cAttnPrefillH128G8Wmma[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_EQ("head_dim", 128),
     C_EQ("gqa", 8), C_EQ("block_size", 16), C_EQ("window", 0), C_EQ("causal", 1), C_GE("q_len", 64),
 };
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                  C_EQ("head_dim", 128), C_LE("gqa", 8), C_GE("q_len", 17) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                  C_EQ("head_dim", 128), C_LE("gqa", 8), C_LE("q_len", 16) };
 static const RadConstraint cAttnFp8Prefill[]  = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                  C_EQ("head_dim", 128), C_LE("gqa", 8), C_GE("q_len", 17) };
 
 /* `row_topk` is banded on dtype, so it has two rows. The candidate stages are banded on `n_cand`,
  * capped at the kernel's ceiling: five f32 arrays of n_cand in LDS is 20 KiB of the 64 KiB, and the
@@ -2902,6 +2904,8 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
   nullptr, nullptr, SH },
 R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
