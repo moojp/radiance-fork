@@ -468,6 +468,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
                 if (const int rc = r->mover.reclaim(lender, 0, &r->heat); rc < 0)
                     return refuse(rc, "recalling expert slots failed");
         }
+        /* A prompt chunk cut here left the next chunk's first layers staged in the arena's top,
+         * which is discarded below. */
+        r->stager.forget_ring();
         if (r->heat.enabled())
             if (const int rc = r->mover.drop_slab(&r->heat, &spare); rc < 0)
                 return refuse(rc, "emptying the expert slab failed");

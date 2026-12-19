@@ -151,6 +151,10 @@ void PrefillStager::withdraw_early() {
     n_early_ = 0;
 }
 
+/* Between steps only the early layers are published in the ring (end_pass retired the rest), and
+ * the next armed pass with the ring in the same place would adopt them as they are. */
+void PrefillStager::forget_ring() { withdraw_early(); }
+
 /* The host half of giving a place back: its units are published at their pool slots again, for
  * the next residency sync. The device half is `free`, which the copy that laps the place waits
  * on. */

@@ -3337,6 +3337,82 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
+/* A park between two chunks of a prompt. Engine::park discards the arena, the ring with it, so the
+ * layers staged early for the next chunk must not be read from it after the restore: they go home
+ * at the park, and the next armed pass stages them again and reads the pool's bytes. */
+TEST(a_park_between_prompt_chunks_returns_the_layers_staged_early) {
+    constexpr int kL = 6, kE = 8;
+    PrefillRig r;
+    r.init(kL, kE, 16, 128);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    const int64_t ring = r.most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    const int lead = (int)PrefillStager::lead();
+    REQUIRE(lead >= 1 && lead < kL);
+    for (int l = 0; l < kL; ++l) {
+        REQUIRE(!r.pw[(size_t)l].empty());
+        for (rad_weight w : r.pw[(size_t)l])
+            std::memset(r.home[w], 1 + (int)(w % 100), (size_t)r.f.prog.weights[w].logical_bytes);
+    }
+
+    auto in_ring = [&](int l) { return r.in_span(r.pw[(size_t)l], region.data(), ring); };
+    auto at_home = [&](int l) { return r.at_home(r.pw[(size_t)l]); };
+    auto reads_the_pools_bytes = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : r.pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, r.home[w],
+                            (size_t)r.f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    auto run_pass = [&]() {
+        for (int h = 0; h < 1 + 2 * kL; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h >= 2 && h % 2 == 0) CHECK(reads_the_pools_bytes((h - 2) / 2));
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+
+    /* The park: the copies land, then the memory goes and comes back holding something else. */
+    std::vector<std::pair<const void*, int64_t>> spare;
+    st.forget_ring();
+    CHECK_OK(m.drop_slab(nullptr, &spare));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    std::memset(region.data(), 0xEE, region.size());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* The retried prompt's first chunk, armed with the ring where it was. */
+    const uint64_t layers_before = m.stats().stage_layers;
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_EQ(m.stats().stage_layers, layers_before + (uint64_t)kL);
+    CHECK_OK(st.end_pass(compute));
+
+    /* Nothing staged early: nothing to forget. */
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    st.forget_ring();
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
 TEST(mover_reserves_from_the_weight_pool_rather_than_beside_it) {
     /* The production path. Pools has already allocated the weights pool as one block; allocating
      * beside it would spend the budget twice and surface later as an unrelated out-of-memory.
