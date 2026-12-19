@@ -755,6 +755,76 @@ TEST(prefill_chunks_split_where_the_request_asks_for_a_checkpoint) {
     CHECK_EQ(ck, 128);
 }
 
+/* When the prefill staging ring is active and a cold prompt's final remainder falls below
+ * stage_rows_, shifting rows from the first chunk brings both ends onto the staging ring
+ * with the same chunk count, intact read-ahead, and no moved checkpoints. */
+TEST(cold_prefill_balances_first_and_final_chunks_for_staging_ring) {
+    for (int n : { 12107, 19004 }) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = 65536;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(4097);
+        REQUIRE(f.submit(n, 1) != 0);
+        int done = 0;
+        const int chunks = (n + 8191) / 8192;
+        for (int i = 0; i < chunks; ++i) {
+            const RadBatch* b = f.step_req();
+            REQUIRE(b != nullptr);
+            const int first = 5120;
+            const int rows = i == 0 ? first : std::min(n - done, 8192);
+            CHECK_EQ(b->n_tok, rows);
+            CHECK(b->n_tok >= 4097);
+            CHECK_EQ(b->max_ctx_len, done);
+            CHECK_EQ(b->n_checkpoints, 0);
+            CHECK_EQ(b->ckpt_cut, 0);
+            CHECK_EQ(b->n_ahead, std::min(n - done - rows, 2 * 8192));
+            if (b->n_ahead) CHECK_EQ(b->token_ids[rows], 1000 + done + rows);
+            done += rows;
+            f.commit_plain();
+        }
+        CHECK_EQ(done, n);
+    }
+    /* When stage_rows_ is 0, or the remainder already arms the ring, or the two ends cannot
+     * both meet stage_rows_, the first chunk stays at the full budget. */
+    for (int tc = 0; tc < 3; ++tc) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = 65536;
+        CHECK_OK(f.start());
+        if (tc == 1) f.sch.set_stage_rows(4097);  /* n=23067 -> rem=6683 >= 4097 */
+        if (tc == 2) f.sch.set_stage_rows(4097);  /* n=8193  -> cannot give both >= 4097 */
+        const int n = tc == 0 ? 12107 : tc == 1 ? 23067 : 8193;
+        REQUIRE(f.submit(n, 1) != 0);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_tok, 8192);
+        f.commit_plain();
+    }
+}
+
+TEST(cold_chunk_balance_preserves_exact_shared_history_and_checkpoint_boundaries) {
+    for (int i = 0; i < 6; ++i) {
+        Fixture f(4096, 64, 8192, 32768);
+        f.cfg.checkpoint_interval = i == 3 ? 8192 : 65536;
+        f.cfg.prefix_exact = i == 0;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(4097);
+        auto r = f.request(12107, 1);
+        if (i == 1) r->history_end = 12000;
+        if (i == 2) r->checkpoint_at = 6144;
+        if (i == 4) r->checkpoint_at = 10240;
+        REQUIRE(f.add(std::move(r)) != 0);
+        if (i == 5) REQUIRE(f.submit(16, 1) != 0);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        const int64_t q = f.sch.geometry().quantum;
+        const int64_t shared = (8192 - 16) / q * q + 16;
+        CHECK_EQ(b->n_tok, i == 2 ? 6144 : i == 5 ? shared : 8192);
+        CHECK_EQ(b->n_seq, i == 5 ? 2 : 1);
+        CHECK_EQ(b->n_checkpoints, i == 2 || i == 3 ? 1 : 0);
+        f.commit_plain();
+    }
+}
+
 /* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the point
  * the next turn parts from this prompt. It takes the tail snapshot's place, which lies past it in
  * the generation prompt, and stands beside a request's own checkpoint rather than in its place. */

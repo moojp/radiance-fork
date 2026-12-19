@@ -1857,6 +1857,29 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (checkpoint_pos) *checkpoint_pos = n_computed + want;
             }
         }
+        /* When a prefill staging ring is active (stage_rows_ > 0) and a lone cold prompt's
+         * final remainder would fall below stage_rows_, shift just enough rows from the first
+         * chunk to the final chunk so both ends arm the staging ring without adding a step or
+         * moving any checkpoint. Zero-op when no stager is active or the tail already qualifies. */
+        if (stage_rows_ > 0 && !cfg_.prefix_exact && cfg_.prefix_cache &&
+            cfg_.prefill_tail_snapshot && cfg_.prefill_span == 1 && geo_.span == 1 &&
+            !geo_.window_ckpt && !chat && keep_at <= 0 && checkpoint_pos && *checkpoint_pos < 0 &&
+            n_computed == 0 && want == budget && budget == cfg_.max_tok &&
+            n_target > budget && n_target < I && budget >= 8192 && budget % (8 * geo_.quantum) == 0 &&
+            r && !r->media && !r->score && !r->embed &&
+            r->output.empty() && n_target == (int64_t)r->prompt.size() &&
+            running_.empty() && waiting_.size() == 1 && plan_.e.empty() && took_.empty() &&
+            reqs_[(size_t)waiting_.front()]->req.get() == r) {
+            const int64_t rem = (n_target - 1) % budget + 1;
+            if (rem < stage_rows_) {
+                const int64_t tile = budget / 8;
+                const int64_t floor_tile = (stage_rows_ + tile - 1) / tile * tile;
+                const int64_t first = std::max(std::max(budget / 2, floor_tile),
+                                               (rem + tile - 1) / tile * tile);
+                if (first < budget && first >= stage_rows_ && budget - first + rem >= stage_rows_)
+                    want = first;
+            }
+        }
         /* And one where the request asked (Request::checkpoint_at), on its quantum: the end of a
          * prefix other requests are about to start from. The history's end is kept beside it,
          * not in its place: the shared-head rule (admit_one) and the server's fan-out trunk set
