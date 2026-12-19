@@ -5131,6 +5131,29 @@ TEST(prefill_continues_reads_no_committed_plan) {
     CHECK(!f.sch.prefill_continues());
 }
 
+TEST(early_arena_lending_checks_the_live_decode_queue_after_commit) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    CHECK(!f.sch.lone_decode());
+    const uint64_t first = f.submit(4, 16);
+    CHECK(!f.sch.lone_decode());
+    f.step_commit(10);
+    CHECK(f.sch.lone_decode());
+    const uint64_t second = f.submit(2000, 4);
+    CHECK(!f.sch.lone_decode());    /* a queued prompt */
+    f.step_commit(11);
+    CHECK(!f.sch.lone_decode());    /* its first chunk */
+    f.step_commit(12);
+    CHECK(!f.sch.lone_decode());    /* decode interleaved with a partial prompt */
+    CHECK_OK(f.sch.cancel(second));
+    CHECK_OK(f.sch.reap(second));
+    CHECK(f.sch.lone_decode());
+    CHECK_OK(f.sch.cancel(first));
+    CHECK_OK(f.sch.reap(first));
+    CHECK(!f.sch.lone_decode());
+}
+
 TEST(interleave_off_puts_a_chunk_in_every_step) {
     const Interleaved r = interleave_run(0, /*decoder=*/true, 8);
     CHECK_EQ(r.shape, std::string("CCCCCCCC"));

@@ -15,6 +15,7 @@ constexpr int32_t kBlock = 64;
 }  /* namespace */
 
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
+    profile_bonus_.clear();
     params_ = params;
     stats_ = HeatCounters{};
 
@@ -176,6 +177,29 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         return RAD_OK;
     }
     enabled_ = true;
+    if (plan.adapt_trunk_layers > 0) {
+        params_.decay = 0.95f;
+        params_.hysteresis = 1.20f;
+        params_.min_gain = 1.00f;
+        params_.credit_cap = 12.0f;
+
+        /* Four verification rows at top six, or three draft passes at top three. Seed
+         * four steps of history in the same local numbering used by the planner. Only
+         * observed histograms contribute to the counters or move a unit. */
+        int seeded = 0;
+        for (size_t u = 0; u < n; ++u) {
+            const MoveUnit& mu = plan.units[u];
+            if (!mu.movable || mu.expert < 0 || mu.layer < 0 ||
+                !(mu.profile_share > 0.0f && mu.profile_share <= 1.0f)) continue;
+            if (profile_bonus_.empty()) profile_bonus_.assign(np, 1.0f);
+            const size_t q = (size_t)pos_[u];
+            const float prior = (mu.layer < plan.adapt_trunk_layers ? 24.0f : 9.0f) * mu.profile_share;
+            heat_[q] = 4.0f * prior;
+            profile_bonus_[q] = 1.0f + std::min(0.5f, prior);
+            ++seeded;
+        }
+        RAD_INFO("heat engine: seeded %d local experts from the placement profile", seeded);
+    }
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
              "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,
@@ -235,7 +259,7 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
      * earlier still. */
     prefetch(counts, n);
 
-    if (prefill) {
+    if (prefill && profile_bonus_.empty()) {
         int32_t routed = 0, resident = 0;
         int64_t miss = 0;
         for (int32_t j = 0; j < n; ++j) {
@@ -251,13 +275,16 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         return;
     }
 
-    const float d = params_.decay;
-
     /* The credit cap (HeatParams::credit_cap) scales the whole histogram, preserving order.
      * Pricing ignores the cap. */
     int64_t total = 0;
     for (int32_t j = 0; j < n; ++j) total += counts[j] > 0 ? counts[j] : 0;
     const float cap = params_.credit_cap;
+    /* A rank sees about four selections per verification step. A large histogram is
+     * stronger evidence of a new prompt. Retain its ranking and discount the old history.
+     * On small histograms prefer repeat routes to experts the profile also found hot. */
+    const bool burst = !profile_bonus_.empty() && (float)total >= cap;
+    const float d = burst ? 0.30f : params_.decay;
     const float w = cap > 0.0f && (float)total > cap ? weight * cap / (float)total : weight;
 
     float* __restrict h = heat_.data() + lo;
@@ -273,7 +300,8 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         const int32_t c = counts[j];
         const size_t q = (size_t)(lo + j);
         const float was = h[j];
-        const float x = was + (float)c * w;
+        const float scale = !burst && !profile_bonus_.empty() ? profile_bonus_[q] : 1.0f;
+        const float x = was + (float)c * w * scale;
         h[j] = x;
         routed += routed_as_[q] != 0;
         resident += routed_as_[q] == 2;

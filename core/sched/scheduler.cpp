@@ -3733,6 +3733,11 @@ bool Scheduler::has_running() const {
     return !running_.empty();
 }
 
+bool Scheduler::lone_decode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return running_.size() == 1 && waiting_.empty() && enc_want_.empty() && has_decoding_locked();
+}
+
 bool Scheduler::encodes_pending() const {
     std::lock_guard<std::mutex> lk(mu_);
     return !enc_want_.empty();

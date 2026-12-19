@@ -137,6 +137,7 @@ struct SlabClass {
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */
     int64_t     n_shadow = 0;    /* spare slots for in-flight promotions; see mover.h */
     int64_t     n_stage = 0;     /* the staging ring; see RAD_PLACE_STAGE_RING */
+    double      loan_weight = 1.0; /* relative share of lendable bytes, after weighting by demand */
     bool        movable = false;
 };
 
@@ -212,6 +213,9 @@ public:
      * breaks bitwise reproducibility (spec §17). The heat engine stays off and the mover allocates
      * no shadow slots when it is false. */
     bool     dynamic = true;
+
+    /* Nonzero only for --expert-fast-adapt. Separates the trunk and drafter's profile priors. */
+    int32_t  adapt_trunk_layers = 0;
 
     std::vector<Placement> weight;         /* by rad_weight; index 0 is the sentinel */
     std::vector<MoveUnit>  units;

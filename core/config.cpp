@@ -1061,6 +1061,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
                 "                                    to-host traffic. The host pool must hold the whole expert\n"
                 "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
+        opt_flag("--expert-fast-adapt",
+                 "use short routing history and scaled shadow caps for expert placement\n"
+                 "                                    (no disk tier). Use a decode profile to seed the history.\n"
+                 "                                    Off by default", &Config::expert_fast_adapt),
+        opt_flag("--expert-early-promote",
+                 "run the placement tick before the next pipelined decode\n"
+                 "                                    on one sequence. Adds a host wait. Off by default",
+                 &Config::expert_early_promote),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",

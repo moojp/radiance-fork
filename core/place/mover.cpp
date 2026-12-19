@@ -481,6 +481,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         cp.turn_now = cfg.turnover_adaptive
                           ? std::min<int64_t>(cp.n_turn, std::max(cfg.turnover_floor, 0))
                           : cp.n_turn;
+        if (plan.adapt_trunk_layers > 0 && cfg.turnover_adaptive)
+            cp.turn_now = std::min<int64_t>(cp.turn_now, 4);
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
@@ -1943,12 +1945,15 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
         if (cp.arena) {
             if (cp.arena_side != 0) continue;
             const int c1 = cp.arena->klass[1];
-            const int64_t btot = want_bytes[c] +
-                                 ((c1 >= 0 && (size_t)c1 < nc) ? want_bytes[(size_t)c1] : 0);
-            want_bytes[c] = btot;
-            weight[c] = (double)btot;
+            const int64_t b0 = want_bytes[c];
+            const int64_t b1 = (c1 >= 0 && (size_t)c1 < nc) ? want_bytes[(size_t)c1] : 0;
+            want_bytes[c] = b0 + b1;
+            weight[c] = (double)b0 * plan_->classes[c].loan_weight +
+                        ((c1 >= 0 && (size_t)c1 < nc)
+                             ? (double)b1 * plan_->classes[(size_t)c1].loan_weight
+                             : 0.0);
         } else if (cp.stride > 0) {
-            weight[c] = (double)want_bytes[c];
+            weight[c] = (double)want_bytes[c] * plan_->classes[c].loan_weight;
         }
     }
 
@@ -3042,9 +3047,14 @@ int Mover::balance(HeatEngine* heat) {
              * RAD_PLACE_TURNOVER_SLOTS), between the floor and the configured count; all of
              * them while a starved promotion is recent. The mean is over every class, so a
              * class keeps a little more than its own share asks for. */
-            const int64_t floor_ = std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0));
-            const int64_t want = turn_boost_ > 0 ? cp.n_turn : std::min<int64_t>(
-                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
+            /* Keep more loans working in short-history mode. The donor cap (n_turn),
+             * free-list accounting and recall thresholds remain unchanged. */
+            const bool fast = plan_->adapt_trunk_layers > 0;
+            const int64_t cap = fast ? std::min<int64_t>(cp.n_turn, 8) : cp.n_turn;
+            const int floor_slots = fast ? std::min(cfg_.turnover_floor, 4) : cfg_.turnover_floor;
+            const int64_t floor_ = std::min<int64_t>(cap, std::max(floor_slots, 0));
+            const int64_t want = turn_boost_ > 0 ? cap : std::min<int64_t>(
+                cap, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
             cp.turn_now = want >= cp.turn_now ? want : std::max(want, cp.turn_now - kTurnShrink);
         } else {
             cp.turn_now = cp.n_turn;

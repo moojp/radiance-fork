@@ -724,6 +724,91 @@ int Planner::assign_layer_offload(Plan* p) {
     return rc;
 }
 
+/* --expert-fast-adapt is a decode policy: a short heat history on the trunk layers plus shadow
+ * caps sized from the routed traffic this rank actually sees. What it needs from the plan is a
+ * routed MoE model where this rank owns a contiguous window of whole experts, the same count in
+ * every routed trunk layer. The rank count is not one of its parameters: a replicated router with
+ * sharded experts gives every rank the same policy over a wider or narrower histogram, so the
+ * window and the caps come from the units, not from a fixed world size or model geometry.
+ * Anything else -- a sparse window, layers of different widths, static placement, file-backed
+ * staging -- leaves the policy off. */
+static void fast_adapt(const PlannerInput& in, Plan* p, std::vector<int64_t>* caps) {
+    const Config& cfg = *in.config;
+    const auto& m = in.program->meta;
+    if (!cfg.expert_fast_adapt || !p->dynamic ||
+        m.n_layers <= 0 || m.n_expert <= 0 || m.n_expert_used <= 0)
+        return;
+
+    std::vector<int> local((size_t)m.n_layers, 0);
+    std::set<int32_t> trunk, draft;
+    int32_t top_id = -1;
+    for (const MoveUnit& u : p->units) {
+        if (u.expert < 0 || u.preplaced()) continue;
+        if (u.access != RAD_ACCESS_CONDITIONAL || u.layer < 0 || u.slab_class < 0) return;
+        if (u.layer < m.n_layers) {
+            top_id = std::max(top_id, u.expert);
+            ++local[(size_t)u.layer];
+            trunk.insert(u.slab_class);
+        } else {
+            draft.insert(u.slab_class);
+        }
+    }
+    /* A unit is a whole expert and `u.expert` is this rank's own index for it (engine_bringup
+     * renumbers the profile into those), so the ids are distinct within a layer: a layer holding
+     * `top_id + 1` of them holds exactly the window [0, top_id]. A window that starts above zero
+     * -- a custom split -- is not a window this policy was priced on, and the equality leaves it. */
+    const int64_t per = top_id + 1;
+    if (per <= 0) return;
+    int routed_layers = 0;
+    for (int n : local) {
+        if (n == 0) continue;
+        if (n != per) return;
+        ++routed_layers;
+    }
+    if (routed_layers == 0) return;
+    p->adapt_trunk_layers = (int32_t)m.n_layers;
+    RAD_INFO("placement: --expert-fast-adapt, short history on %d trunk layers, "
+             "%lld experts a rank", p->adapt_trunk_layers, (long long)per);
+
+    /* Extra space for the larger, more frequently used experts in a three-rate model. The pilot
+     * measured p95 counts of busy slots at 7/14/4/0 on a rank whose 40 layers held 896 narrow,
+     * 1408 medium and 256 wide experts and whose drafter held 60, with the caps set a slot or more
+     * above those. What transfers from that shape is not its proportions but its per-expert rate:
+     * a class needs spare slots in proportion to how many of its experts this rank holds, and the
+     * hotness per expert is what the pilot measured (7/896, 14/1408, 4/256, 3/60 -- the cheap
+     * cohort holds the colder experts, so a wide expert is worth about twice a narrow one). Each
+     * cap is therefore that class's own unit count over the count it was measured at, rounded to
+     * the nearest slot and never raised above the default. No dependency on the byte stride, the
+     * declaration order or the expert ids, and no assumption about how the ranks deal the rates:
+     * the published 1214 file is 144/204/36 a layer, not the 35/55/10 the pilot's container had. */
+    if (trunk.size() != 3 || draft.size() != 1 || trunk.count(*draft.begin())) return;
+    std::vector<int32_t> cls(trunk.begin(), trunk.end());
+    std::sort(cls.begin(), cls.end(), [p](int32_t a, int32_t b) {
+        return p->classes[(size_t)a].stride < p->classes[(size_t)b].stride;
+    });
+    auto& narrow = p->classes[(size_t)cls[0]];
+    auto& medium = p->classes[(size_t)cls[1]];
+    auto& wide = p->classes[(size_t)cls[2]];
+    const auto& head = p->classes[(size_t)*draft.begin()];
+    auto cap = [](int64_t measured, int64_t units, int64_t measured_units) {
+        return std::min<int64_t>((2 * measured * units + measured_units) / (2 * measured_units),
+                                 RAD_PLACE_SHADOW_SLOTS);
+    };
+    narrow.loan_weight = 0.5;
+    wide.loan_weight = 1.5;
+    caps->assign(p->classes.size(), RAD_PLACE_SHADOW_SLOTS);
+    (*caps)[(size_t)cls[0]] = cap(9, narrow.n_units, 896);
+    (*caps)[(size_t)cls[1]] = cap(18, medium.n_units, 1408);
+    (*caps)[(size_t)cls[2]] = cap(8, wide.n_units, 256);
+    (*caps)[(size_t)*draft.begin()] = cap(3, head.n_units, 60);
+    RAD_INFO("placement: three-rate expert loan weights 1/2/3, shadow caps %lld/%lld/%lld/%lld for "
+             "%lld/%lld/%lld trunk and %lld draft experts a rank",
+             (long long)(*caps)[(size_t)cls[0]], (long long)(*caps)[(size_t)cls[1]],
+             (long long)(*caps)[(size_t)cls[2]], (long long)(*caps)[(size_t)*draft.begin()],
+             (long long)narrow.n_units, (long long)medium.n_units, (long long)wide.n_units,
+             (long long)head.n_units);
+}
+
 /* The initial expert residency. Non-conditional units go to VRAM first, since they are read
  * every pass; conditional units take the rest in rank_units order, and heat re-ranks from real
  * routing from the first dispatch.
@@ -767,6 +852,10 @@ int Planner::assign_expert_tiered(Plan* p) {
     /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
      * dense layer_offload fallback); each fill pass resets only its own entries. */
     const std::vector<Plan::Unfit> unfit_before = p->unfit;
+
+    /* Compute caps once for both sizing passes. Ring and file-tier reserves stay intact. */
+    std::vector<int64_t> shadow_caps;
+    if (!ssd_) fast_adapt(in_, p, &shadow_caps);
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging
@@ -866,6 +955,8 @@ int Planner::assign_expert_tiered(Plan* p) {
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
                 ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, resident[c]) : 0;
             p->classes[c].n_shadow = std::max(shadow, hot);
+            if (!shadow_caps.empty() && !ring && !hot)
+                p->classes[c].n_shadow = std::min(shadow, shadow_caps[c]);
             if (p->classes[c].n_shadow + ring <= 0) continue;
             /* Plus the slab's tail pad: a kernel assembling a packed code window from a wide read
              * reads a few bytes past the last slot, which would fault at the allocation's end. */

@@ -755,7 +755,9 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    /* kIssueEarlyModel is model-only, with the matching sampler's tiering tick moved
+     * ahead of the residency snapshot. Only issue_ahead can arm that release. */
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueEarlyModel = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};

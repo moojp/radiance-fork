@@ -308,6 +308,7 @@ private:
      * A position with no unit is a hole: never a candidate, never priced. `pos_` and `unit_at_`
      * translate (-1 for a hole); everything outside the position arrays is indexed by MoveUnit
      * index, as in the plan. */
+    std::vector<float>   profile_bonus_;      /* optional, same layout as heat_, never decayed */
     std::vector<float>   heat_;               /* by position */
     std::vector<int32_t> pos_;                /* unit -> position */
     std::vector<int32_t> unit_at_;            /* position -> unit, -1 for a hole */

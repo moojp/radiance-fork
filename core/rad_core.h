@@ -1187,6 +1187,11 @@ struct Config {
      * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
      * Off by default (the classic overflow pool). --copyless-residents. */
     bool    copyless_residents = false;
+    /* --expert-fast-adapt: short-history placement and scaled shadow caps for MoE expert tiering. */
+    bool    expert_fast_adapt = false;
+    /* --expert-early-promote: wait for previous decode work before taking the
+     * next pipelined trunk's residency snapshot. */
+    bool    expert_early_promote = false;
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their

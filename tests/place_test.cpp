@@ -11,6 +11,7 @@
 #include "device/directio.h"
 #include "mem/pools.h"
 #include "mem/vram_budget.h"
+#include "place/early_tiering.h"
 #include "place/heat.h"
 #include "place/mover.h"
 #include "place/stager.h"
@@ -758,6 +759,248 @@ TEST(heat_caps_what_one_histogram_credits) {
     h.observe_ids(0, small_ids, small, 1);
     CHECK_EQ(h.heat(c), 12.0f);
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
+}
+
+TEST(early_tiering_accepts_only_a_single_text_decode_on_ready_ranks) {
+    RadBatch b{};
+    b.phase = RAD_PHASE_DECODE;
+    b.n_seq = b.n_out = 1;
+    b.n_tok = 3;
+    /* The pacing is a property of the barriers, so every world a lone decode runs at is eligible;
+     * a world of zero is not a configuration the engine builds. */
+    for (const int tp : { 1, 2, 3, 4, 5, 6, 8 }) CHECK(EarlyTiering::eligible(b, tp));
+    CHECK(!EarlyTiering::eligible(b, 0));
+    b.n_tok = 16;
+    CHECK(EarlyTiering::eligible(b, 6));
+    b.n_tok = 17;
+    CHECK(!EarlyTiering::eligible(b, 6));
+    b.n_tok = 0;
+    CHECK(!EarlyTiering::eligible(b, 6));
+    b.n_tok = 1;
+    auto rejected = [](RadBatch batch) {
+        for (const int tp : { 1, 4, 6 }) CHECK(!EarlyTiering::eligible(batch, tp));
+    };
+    RadBatch x = b;
+    x.n_seq = 2; rejected(x);
+    x = b; x.n_out = 0; rejected(x);
+    x = b; x.phase = RAD_PHASE_PREFILL; rejected(x);
+    x = b; x.draft_pass = 1; rejected(x);
+    x = b; x.enc = 1; rejected(x);
+    x = b; x.n_mm_rows = 1; rejected(x);
+    x = b; x.n_bidi = 1; rejected(x);
+    x = b; x.score_only = 1; rejected(x);
+    CHECK(EarlyTiering::ready(40, 43, true, true));
+    CHECK(EarlyTiering::ready(32, 30, true, true));
+    CHECK(!EarlyTiering::ready(0, 43, true, true));
+    CHECK(!EarlyTiering::ready(40, 0, true, true));
+    CHECK(!EarlyTiering::ready(40, 43, false, true));
+    CHECK(!EarlyTiering::ready(40, 43, true, false));
+}
+
+TEST(early_tiering_pairs_the_sampler_tick_once_and_discards_stale_releases) {
+    EarlyTiering ticket;
+    CHECK(!ticket.take(0, true));
+    ticket.arm(0);
+    CHECK(ticket.take(0, true));
+    CHECK(!ticket.take(0, true));
+    ticket.arm(1);
+    CHECK(!ticket.take(2, true));
+    CHECK(!ticket.take(1, true));
+    ticket.arm(3);
+    CHECK(!ticket.take(3, false));
+    CHECK(!ticket.take(3, true));
+    for (int i = 4; i < 32; ++i) {
+        CHECK(!ticket.take(i, false));
+        if (i % 2) ticket.arm(i);
+        CHECK_EQ(ticket.take(i, true), i % 2 != 0);
+    }
+}
+
+TEST(short_expert_history_keeps_profile_separate_from_traffic) {
+    HeatFixture f;
+    const int32_t hot = f.unit_of_expert(7), other = f.unit_of_expert(6);
+    f.plan.adapt_trunk_layers = 1;
+    f.plan.units[(size_t)hot].profile_share = 0.125f;
+    f.plan.units[(size_t)other].profile_share = 2.0f;  /* invalid prior */
+    HeatEngine h;
+    CHECK_OK(h.init(f.plan, HeatParams{}));
+    CHECK_EQ(h.heat(hot), 12.0f);
+    CHECK_EQ(h.heat(other), 0.0f);
+    CHECK_EQ(h.stats().routed, (uint64_t)0);
+    const int32_t ids[] = {7, 6};
+    h.observe_ids(0, ids, nullptr, 2);
+    CHECK(std::fabs(h.heat(hot) - (12.0f * 0.95f + 1.5f)) < 1e-5f);
+    CHECK_EQ(h.heat(other), 1.0f);
+    CHECK_EQ(h.stats().routed, (uint64_t)2);
+    CHECK_EQ(h.stats().stream_bytes, (uint64_t)(2 * MiB));
+    const int32_t burst[] = {400, 800};
+    h.observe_ids(0, ids, burst, 2);
+    CHECK(std::fabs(h.heat(hot) - (12.9f * 0.30f + 4.0f)) < 1e-5f);
+    CHECK(std::fabs(h.heat(other) - 8.3f) < 1e-5f);
+    CHECK_EQ(h.stats().routed, (uint64_t)4);
+    CHECK_EQ(h.stats().stream_bytes, (uint64_t)(4 * MiB));
+    /* Reinit must discard the bonus, seed and short-history parameters. */
+    f.plan.adapt_trunk_layers = 0;
+    CHECK_OK(h.init(f.plan, HeatParams{}));
+    CHECK_EQ(h.heat(hot), 0.0f);
+    h.observe_ids(0, ids, nullptr, 2);
+    CHECK_EQ(h.heat(hot), 1.0f);
+    h.observe_ids(0, ids, burst, 2);
+    CHECK(h.heat(hot) > 100.0f);
+}
+
+TEST(short_expert_history_sizes_a_mixed_rank_in_both_planner_passes) {
+    Fixture f;
+    f.prog.meta.n_layers = 40;
+    f.prog.meta.n_expert = 384;
+    f.prog.meta.n_expert_used = 6;
+    f.prog.ctx.world_size = 6;
+    /* Real counts and proportions in small aligned units. Reverse the order of the
+     * classes to check that the loan weights follow size, not declaration order. */
+    for (int l = 0; l < 43; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 0; e < (l < 40 ? 64 : 22); ++e) {
+            const int q = (l * 64 + e) % 20;
+            const int rate = l >= 40 ? 4 : q < 2 ? 3 : q < 13 ? 2 : 1;
+            layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e),
+                                     rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+        }
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 12, 64);
+    cfg.copyless_residents = true;
+    Plan before, after;
+    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
+    REQUIRE_EQ(run_plan(f.prog, cfg, &before, profile, 2, 0, 6), RAD_OK);
+    CHECK_EQ(before.adapt_trunk_layers, 0);
+    cfg.expert_fast_adapt = true;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, 6), RAD_OK);
+    CHECK_EQ(after.adapt_trunk_layers, 40);
+    CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
+    CHECK(count_tier(f.prog, after, Tier::VRAM) > count_tier(f.prog, before, Tier::VRAM));
+    const double weight[] = {0.5, 1.0, 1.5, 1.0};
+    const int64_t cap[] = {9, 18, 8, 3};
+    REQUIRE_EQ(after.classes.size(), (size_t)4);
+    for (const SlabClass& sc : after.classes) {
+        const size_t i = (size_t)sc.stride / 4096 - 1;
+        REQUIRE(i < 4);
+        CHECK_EQ(sc.loan_weight, weight[i]);
+        CHECK_EQ(sc.n_shadow, cap[i]);
+    }
+    HeatEngine h;
+    CHECK_OK(h.init(after, HeatParams{}));
+    CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
+    CHECK_EQ(h.heat(after.unit_of_weight[40*64 + 2]), 4.5f);
+    /* Four ranks over the same window and classic overflow-pool demotions (copyless_residents=false)
+     * opt in too -- the policy is priced on the window, not on a rank count or copyless copies --
+     * while static placement (--deterministic) still opts out. */
+    Plan fallback;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 4));
+    CHECK_EQ(fallback.adapt_trunk_layers, 40);
+    cfg.deterministic = true;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
+    CHECK_EQ(fallback.adapt_trunk_layers, 0);
+    cfg.deterministic = false;
+    cfg.copyless_residents = false;
+    CHECK_OK(run_plan(f.prog, cfg, &fallback, nullptr, 0, 0, 6));
+    CHECK_EQ(fallback.adapt_trunk_layers, 40);
+}
+
+/* The same policy at two, four and six ranks, and on a rank whose rates were not dealt evenly.
+ * Each rate class is priced on its own unit count against the count the pilot measured it at
+ * (9 slots per 896 narrow, 18 per 1408 medium, 8 per 256 wide, 3 per 60 draft), so the history is
+ * identical everywhere and only the spare slots move with how many experts of a class this rank
+ * holds. Two ranks is the shape a two-way 32 GiB box serves; six is where the pilot's numbers came
+ * from. */
+TEST(short_expert_history_scales_the_caps_to_a_wider_window) {
+    struct Shape {
+        int world, per, per_draft, mix;
+        int64_t units[4], cap[4];
+    };
+    const int64_t units6[4] = {896, 1408, 256, 60}, cap6[4] = {9, 18, 8, 3};
+    const int64_t units4[4] = {1344, 2112, 384, 96}, cap4[4] = {14, 27, 12, 5};
+    const int64_t units2[4] = {2688, 4224, 768, 192}, cap2[4] = {27, 32, 24, 10};
+    /* A rank whose window the rates did not deal evenly: 48 narrow, 32 medium and 16 wide of 96,
+     * interleaved by id so each rate still gets residents. The pilot's container was 35/55/10 and
+     * the published 1214 file is 144/204/36 a layer, which fails the even-deal rule at four ranks
+     * (204 is not a multiple of 8), so a real four-rank serve prices some other mix. Each class is
+     * priced on its own count, so the mix moves the numbers and nothing else. */
+    const int64_t unitssk[4] = {1920, 1280, 640, 96}, capsk[4] = {19, 16, 20, 5};
+    const Shape shapes[] = {
+        { 6, 64, 20, 0, { units6[0], units6[1], units6[2], units6[3] }, { cap6[0], cap6[1], cap6[2], cap6[3] } },
+        { 4, 96, 32, 0, { units4[0], units4[1], units4[2], units4[3] }, { cap4[0], cap4[1], cap4[2], cap4[3] } },
+        /* Two ranks hold 192 of the 384 experts a layer: the medium class's share would want 54
+         * spare slots, and the default RAD_PLACE_SHADOW_SLOTS is 32 -- a wide window may lower a
+         * cap, never raise it above what the placement reserves by default. */
+        { 2, 192, 64, 0, { units2[0], units2[1], units2[2], units2[3] }, { cap2[0], cap2[1], cap2[2], cap2[3] } },
+        { 4, 96, 32, 1, { unitssk[0], unitssk[1], unitssk[2], unitssk[3] }, { capsk[0], capsk[1], capsk[2], capsk[3] } },
+    };
+    const double weight[] = {0.5, 1.0, 1.5, 1.0};
+    const RadFileProfile profile[] = {{0, 1, 0.125f, 0.0f}, {40, 1, 0.125f, 0.0f}};
+    for (const Shape& s : shapes) {
+        Fixture f;
+        f.prog.meta.n_layers = 40;
+        f.prog.meta.n_expert = 384;
+        f.prog.meta.n_expert_used = 6;
+        f.prog.ctx.world_size = s.world;
+        /* mix 0: (l * per + e) runs through the whole model's trunk rows once, so each residue of
+         * 20 lands on 40 * per / 20 of them -- the 35/55/10 deal in small aligned units. */
+        for (int l = 0; l < 43; ++l) {
+            std::vector<rad_weight> layer;
+            for (int e = 0; e < (l < 40 ? s.per : s.per_draft); ++e) {
+                const int q = (l * s.per + e) % 20;
+                const int rate = l >= 40 ? 4
+                               : s.mix ? (e % 6 == 5 ? 3 : e % 2 == 0 ? 1 : 2)
+                                       : (q < 2 ? 3 : q < 13 ? 2 : 1);
+                layer.push_back(f.weight(fmt("blk.%d.w%d.%d.ffn_gate_exps.%d.weight", l, s.per, s.mix, e),
+                                         rate * 4096, RAD_ACCESS_CONDITIONAL, l, e));
+            }
+            f.op("moe_gemm", layer, false);
+        }
+        /* The widest shape holds 58 MiB of expert units, so the pool has to be bigger than the
+         * 64 MiB the neighbouring fixtures use; keep it as small as that allows. */
+        Config cfg = make_config("expert_tiered", 12, 96);
+        cfg.copyless_residents = true;
+        cfg.expert_fast_adapt = true;
+        Plan after;
+        REQUIRE_EQ(run_plan(f.prog, cfg, &after, profile, 2, 0, s.world), RAD_OK);
+        CHECK_EQ(after.adapt_trunk_layers, 40);
+        CHECK_EQ(plan_check_weights_pool(after, 12 * MiB), RAD_OK);
+        REQUIRE_EQ(after.classes.size(), (size_t)4);
+        for (const SlabClass& sc : after.classes) {
+            const size_t i = (size_t)sc.stride / 4096 - 1;
+            REQUIRE(i < 4);
+            CHECK_EQ(sc.loan_weight, weight[i]);
+            CHECK_EQ(sc.n_units, s.units[i]);
+            CHECK_EQ(sc.n_shadow, s.cap[i]);
+        }
+        HeatEngine h;
+        CHECK_OK(h.init(after, HeatParams{}));
+        CHECK_EQ(h.heat(after.unit_of_weight[2]), 12.0f);
+        CHECK_EQ(h.heat(after.unit_of_weight[40 * s.per + 2]), 4.5f);
+    }
+
+    /* A window that does not start at the bottom of the numbering -- a custom split's slice of it
+     * -- is not the coverage the caps were priced on, and the same plan leaves the policy off. */
+    Fixture f;
+    const int per = 96, per_draft = 32;
+    f.prog.meta.n_layers = 40;
+    f.prog.meta.n_expert = 384;
+    f.prog.meta.n_expert_used = 6;
+    f.prog.ctx.world_size = 4;
+    for (int l = 0; l < 43; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 64; e < 64 + (l < 40 ? per : per_draft); ++e)
+            layer.push_back(f.weight(fmt("blk.%d.sparse.ffn_gate_exps.%d.weight", l, e),
+                                     8192, RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 12, 96);
+    cfg.copyless_residents = true;
+    cfg.expert_fast_adapt = true;
+    Plan off;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &off, profile, 2, 3, 4), RAD_OK);
+    CHECK_EQ(off.adapt_trunk_layers, 0);
 }
 
 TEST(heat_respects_the_move_budget) {

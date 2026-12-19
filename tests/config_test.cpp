@@ -492,6 +492,21 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+TEST(expert_fast_adapt_is_opt_in) {
+    Config c;
+    CHECK(!c.expert_fast_adapt);
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(c.expert_fast_adapt);
+}
+
+TEST(early_promotion_is_a_separate_opt_in) {
+    Config c;
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(!c.expert_early_promote);
+    CHECK_EQ(parse({ "--expert-early-promote" }, &c), RAD_OK);
+    CHECK(c.expert_early_promote);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;
