@@ -1764,7 +1764,24 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * run's grid. */
         const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
                           cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
-        const int64_t hist = chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
+        /* On the 16-token nearest-resume grid, keep a checkpoint before a
+         * rewritten suffix. Use the history end for chat, where the generation
+         * prompt can change. Cut at a real step boundary just as for hist_cut:
+         * this also handles a suffix that straddles the last two chunks. */
+        int64_t editable = -1;
+        const int64_t edit_end = chat ? r->history_end : n_target;
+        if (cfg_.prefill_tail_64 && cfg_.prefix_cache && cfg_.prefill_tail_snapshot &&
+            !geo_.window_ckpt && geo_.quantum == 16 && I >= 8192 && geo_.span == 1 &&
+            cfg_.prefill_span == 1 && keep_at <= 0 && r && !r->media &&
+            !r->score && !r->embed && r->output.empty() && edit_end <= n_target &&
+            n_target == (int64_t)r->prompt.size() && edit_end >= 2112) {
+            // Keep the original minimum prompt size. On shorter intervals a
+            // fixed 2048-token gap would suppress one in four 8K tails.
+            const int64_t cut = (edit_end - 64) / geo_.quantum * geo_.quantum;
+            if (cut % I >= std::min<int64_t>(2048, I / 32)) editable = cut;
+        }
+        const int64_t hist = editable > 0 ? editable :
+                             chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
         if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
             /* An explicit tail-only policy should not pay for intermediate window copies or chunk
@@ -1833,7 +1850,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                     tail = h;
                     hist_cut = 0;
                 }
-            } else if (!geo_.window_ckpt) {
+            } else if (!geo_.window_ckpt && editable < 0) {
                 tail = tail_checkpoint(n_target, inside);
             }
             if (inside && tail > n_computed) {

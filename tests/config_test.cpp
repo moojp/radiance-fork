@@ -526,6 +526,10 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
+    CHECK(!d.prefill_tail_64);
+    Config margin;
+    CHECK_EQ(parse({ "--prefill-tail-64" }, &margin), RAD_OK);
+    CHECK(margin.prefill_tail_64);
     CHECK(d.prefill_tail_snapshot);
     Config t;
     CHECK_EQ(parse({ "--prefill-tail-snapshot", "off" }, &t), RAD_OK);

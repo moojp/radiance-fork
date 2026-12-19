@@ -755,6 +755,120 @@ TEST(prefill_chunks_split_where_the_request_asks_for_a_checkpoint) {
     CHECK_EQ(ck, 128);
 }
 
+namespace {
+/* FULL, WINDOW and LINEAR, with no GDN chunk constraint. Only the FULL group
+ * is prefix-indexed. The checkpoint slot must restore the other groups. */
+struct TailFixture : Fixture {
+    TailFixture() : Fixture(8192, 64, 8192, 81920, true, true) {
+        prog.ops.resize(1);
+        prog.buffers.resize(1);
+        prog.meta.n_vocab = 131072;
+        prog.meta.n_ctx_train = cfg.max_ctx;
+        kv.snap = { 3 };
+        pc.groups = { 0 };
+        cfg.checkpoint_interval = pc.interval = 65536;
+        cfg.prefill_tail_64 = true;
+    }
+};
+}
+
+TEST(linear_tail_margin_checkpoints_before_the_edited_suffix) {
+    for (int target : { 19005, 68001 }) {
+        TailFixture f;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        REQUIRE_EQ(f.sch.geometry().quantum, 16);
+        REQUIRE(!f.sch.geometry().window_ckpt);
+        auto r = f.request(target, 1);
+        r->history_end = target - 8;
+        REQUIRE(f.add(std::move(r)) != 0);
+        std::vector<int> actual;
+        int pos = 0;
+        for (int i = 0; i < 16 && pos < target; ++i) {
+            const auto* b = f.step_req();
+            REQUIRE(b);
+            CHECK_EQ(b->ctx_lens[0], pos);
+            REQUIRE(b->n_tok > 0);
+            if (b->n_checkpoints) {
+                CHECK_EQ(b->n_checkpoints, 1);
+                CHECK_EQ(b->checkpoint_tok[0], b->n_tok - 1);
+                actual.push_back(pos + b->n_tok);
+            }
+            pos += b->n_tok;
+            f.commit_plain();
+        }
+        CHECK_EQ(pos, target);
+        const std::vector<int> expected = target == 19005 ? std::vector<int>{18928}
+                                                          : std::vector<int>{65536, 67920};
+        CHECK(actual == expected);
+        for (int n : { target - 6, target - 3 }) {
+            TailFixture hit;
+            REQUIRE_EQ(hit.start(), RAD_OK);
+            hit.pc.seed(expected.back() + 16);
+            hit.pc.lin = expected.back();
+            hit.pc.src = 3;
+            REQUIRE(hit.submit(n, 1));
+            auto* b = hit.step_req();
+            REQUIRE(b);
+            CHECK_EQ(b->ctx_lens[0], expected.back());
+            CHECK_EQ(hit.sch.plan().e[0].ckpt_restore, 3);
+            CHECK_EQ(b->n_tok, n - expected.back());
+            CHECK_EQ(b->n_checkpoints, 0);
+        }
+    }
+}
+
+TEST(linear_tail_margin_tracks_short_intervals_and_keeps_periodic_snapshots) {
+    TailFixture f;
+    f.cfg.checkpoint_interval = f.pc.interval = 8192;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    auto r = f.request(17789, 1);
+    int64_t ck = -1;
+    for (int start : {0, 8192}) {
+        CHECK_EQ(f.sch.plan_chunk(start, 17789, 8192, &ck, 0, r.get()), 8192);
+        CHECK_EQ(ck, start + 8192);
+    }
+    CHECK_EQ(f.sch.plan_chunk(16384, 17789, 8192, &ck, 0, r.get()), 1328);
+    CHECK_EQ(ck, 17712);
+    for (int end : {8192 + 319, 8192 + 320, 8192 + 335}) {
+        auto chat = f.request(end + 8, 1);
+        chat->history_end = end;
+        f.sch.plan_chunk(8192, end + 8, 8192, &ck, 0, chat.get());
+        CHECK_EQ(ck, end < 8512 ? -1 : 8448);
+    }
+}
+
+TEST(linear_tail_margin_is_opt_in_and_respects_the_resume_policy) {
+    for (int mode = 0; mode < 6; ++mode) {
+        TailFixture f;
+        f.cfg.prefill_tail_64 = mode != 0;
+        f.cfg.prefix_exact = mode == 1;
+        f.cfg.prefill_tail_snapshot = mode != 2;
+        f.cfg.prefix_cache = mode != 3;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        auto r = f.request(19005, 1);
+        if (mode == 4) r->score = true;
+        int64_t ck = -1;
+        const int64_t n = f.sch.plan_chunk(16384, 19005, 8192, &ck, 0, r.get());
+        CHECK_EQ(n, mode == 5 ? 2544 : 2621);
+        CHECK_EQ(ck, mode == 5 ? 18928 : -1);
+    }
+    TailFixture f;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    for (int target : { 2111, 2112, 8193, 65537, 67647, 67648 }) {
+        auto r = f.request(target, 1);
+        int64_t ck = -1;
+        const int start = target > 65536 ? 65536 : 0;
+        const int64_t n = f.sch.plan_chunk(start, target, 8192, &ck, 0, r.get());
+        const int64_t expected = target - start < 2112 ? -1 : (target - 64) / 16 * 16;
+        CHECK_EQ(ck, expected);
+        CHECK_EQ(n + start, expected < 0 ? target : expected);
+    }
+    auto r = f.request(8193, 1);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 8193, 8192, &ck, 4096, r.get()), 4096);
+    CHECK_EQ(ck, 4096);
+}
+
 /* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the point
  * the next turn parts from this prompt. It takes the tail snapshot's place, which lies past it in
  * the generation prompt, and stands beside a request's own checkpoint rather than in its place. */
