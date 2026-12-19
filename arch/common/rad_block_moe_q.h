@@ -2658,7 +2658,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The layer as the prefetch sees it, indexed by what the router ranks: the router's label. That
      * is the model's expert number, unless the layer relabels its experts by rate (declare()), in
      * which case the router's rows are read in that order and label == place + expert_base. */
-    if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    /* A plain sigmoid router (no named score, no groups, GlmRouter's f32 projection and
+     * correction) is ranked by the prefetch as it selects: sigmoid + correction. */
+    const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 && glm_router.projection &&
+                        !glm_router.correction_vl_w;
+    if ((!c.sigmoid_router || xp_sig) && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
@@ -2675,6 +2679,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         xp.layer = layer;
         xp.router = w_router;
+        xp.sigmoid = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -2735,7 +2742,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
     if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
+        (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
+                                  c.router_k ? c.router_k : g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported

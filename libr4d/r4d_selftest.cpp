@@ -220,8 +220,12 @@ static void* dlsym_plugin(void* h, const char* n) {
 }
 
 static bool g_halo = false;
+/* libcdna (gfx908) runs the row checks it shares names with: r4d_-private hooks absent, as for
+ * halo, and its own card. */
+static bool g_cdna = false;
 
 static bool arch_matches_selftest(const char* arch) {
+    if (g_cdna) return std::strncmp(arch, "gfx908", 6) == 0;
     if (g_halo) return std::strncmp(arch, "gfx115", 6) == 0;
     return std::strncmp(arch, "gfx1201", 7) == 0 || std::strncmp(arch, "gfx1200", 7) == 0;
 }
@@ -231,7 +235,7 @@ static bool sym(void* h, const char* n, T* out) {
     dlerror();
     void* p = dlsym_plugin(h, n);
     if (!p) {
-        if (g_halo && std::strncmp(n, "r4d_", 4) == 0) { *out = nullptr; return true; }
+        if ((g_halo || g_cdna) && std::strncmp(n, "r4d_", 4) == 0) { *out = nullptr; return true; }
         const char* e = dlerror();
         std::printf("  FAIL  dlsym(%s): %s\n", n, e ? e : "null"); ++g_fail; return false;
     }
@@ -43224,6 +43228,7 @@ int main(int argc, char** argv) {
     }
     if (!g_halo && argc > 0 && argv[0] && std::strstr(argv[0], "halo_selftest")) g_halo = true;
     if (!g_halo && path && std::strstr(path, "libhalo")) g_halo = true;
+    if (path && std::strstr(path, "libcdna")) g_cdna = true;
     if (!path) path = g_halo ? "libhalo.so" : "libr4d.so";
 
     Plugin pl;

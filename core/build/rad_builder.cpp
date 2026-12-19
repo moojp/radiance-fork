@@ -956,6 +956,18 @@ int Builder::op_declared(const char* op) const {
     if (reg_.no_device_code() || reg_.code_device() >= 0) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
+        /* On a card, an optional fusion also needs a device row that runs there: a host-only row
+         * (libavx's) leaves the device bands unresolved, and those ops read or write the card's
+         * buffers, which a host kernel cannot reach. The unfused sequence serves instead. */
+        if (!reg_.no_device_code() && reg_.code_device() >= 0) {
+            bool dev = false;
+            for (const KernelRow* r : *rows)
+                if (r && r->info && r->info->domain == RAD_DOMAIN_DEVICE && reg_.row_runs_on_device(*r)) {
+                    dev = true;
+                    break;
+                }
+            if (!dev) return 0;
+        }
     }
     return 1;
 }

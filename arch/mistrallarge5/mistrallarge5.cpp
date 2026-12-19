@@ -842,6 +842,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.tail_write = pending;
     }
 
+    /* The next-layer expert prefetch: each routed layer predicts the next one's experts from its
+     * own router input (MoeQ::xp_next; the core runs it only where experts sit in a pinned pool). */
+    {
+        MoeQ* prev = nullptr;
+        for (Layer& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            if (prev) prev->xp_next = &lay.moe.moe;
+            prev = &lay.moe.moe;
+        }
+    }
+
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
      * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),

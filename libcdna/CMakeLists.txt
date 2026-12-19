@@ -26,6 +26,8 @@ set(CDNA_UNITS
   "cdna_gdn_chunk|"
   "cdna_gdn_recurrent|"
   "cdna_gdn_fused|"
+  "cdna_gdp|"
+  "cdna_gdp_mixer|-ffp-contract=off"
   "cdna_gemm_iqr|"
   "cdna_vae2d|"
   "cdna_attn_cross|"
@@ -35,6 +37,13 @@ set(CDNA_UNITS
   "cdna_hc_moe|"
   "cdna_hc_read|"
   "cdna_moe_w4nl|"
+  "cdna_nemochonk_elem|"
+  "cdna_embed_attn|"
+  "cdna_gemm_f32|"
+  "cdna_router_sig|"
+  "cdna_sdsa|"
+  "cdna_dsa_index|"
+  "cdna_moe_mxfp4|"
 )
 
 set(CDNA_SRC "")

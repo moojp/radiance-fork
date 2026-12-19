@@ -680,7 +680,11 @@ public:
             if (ar->widest > 0) n += ar->turn_now / ar->widest;
         return n;
     }
-    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`.
+    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`,
+     * the classes with VRAM slab slots first: those are the movable units (the routed experts) the
+     * callers (the expert prefetch, the CPU tail) look for, and a model with many static pooled
+     * classes (an embedding, an encoder tower, a draft head) would otherwise fill `max` before the
+     * expert class is reached.
      * For a two-frontier HostArena, each side reports only its live frontier stretch:
      *   - side 0: [dev, dev + used[0])
      *   - side 1: [dev + own_bytes - used[1], dev + own_bytes)
@@ -689,23 +693,26 @@ public:
      * emits an empty range [x, x) with its stride so xprefetch sizes its ring for the widest side. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
         int n = 0;
-        for (const ClassPools& cp : pools_)
-            if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0 && n < max) {
-                const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
-                if (cp.arena_side == 0) {
-                    lo[n] = base;
-                    hi[n] = base + (uint64_t)cp.host_arena->used[0];
-                } else {
-                    hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
-                    lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
+        for (int pass = 0; pass < 2; ++pass)
+            for (const ClassPools& cp : pools_) {
+                if ((cp.slab_base != nullptr) != (pass == 0) || n >= max) continue;
+                if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
+                    const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
+                    if (cp.arena_side == 0) {
+                        lo[n] = base;
+                        hi[n] = base + (uint64_t)cp.host_arena->used[0];
+                    } else {
+                        hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
+                        lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
+                    }
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
+                } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                    lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
+                    hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
                 }
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
-            } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
             }
         return n;
     }

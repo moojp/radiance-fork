@@ -18,7 +18,10 @@ extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, float*, ui
 }
 extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, void** const*, const int32_t*,
                                   const int32_t*, rad::XpPools, uint64_t, uint64_t, rad::XpRec*, int32_t*,
-                                  rad::XpBox*, uint32_t, rad::XpStats*, void*) {
+                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, void*) {
+    return -1;
+}
+extern "C" int rad_xp_logits_f32_launch(const uint16_t*, const float*, float*, uint32_t, uint32_t, uint32_t, void*) {
     return -1;
 }
 extern "C" int rad_xp_step_launch(const rad::XpRec*, const int32_t*, const rad::XpRec*, const int32_t*,
@@ -464,11 +467,14 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const int32_t* cnt = route_n_expert_ > 0 && nx.n_expert <= route_n_expert_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
     const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
-    if (rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd, (uint32_t)nx.n_expert,
-                             (void*)x.stream) ||
+    const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
+    if ((nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
+                                                  (uint32_t)nx.n_expert, (void*)x.stream)
+                       : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
+                                              (uint32_t)nx.n_expert, (void*)x.stream)) ||
         rad_xp_plan_launch(lg, (uint32_t)rows, (uint32_t)nx.n_expert, (uint32_t)nx.top_k, (void** const*)L.map,
                            L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * kXpSlots, x.nrec + g,
-                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, (void*)x.stream))
+                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, nx.sigmoid, bias, (void*)x.stream))
         return RAD_E_DEVICE;
     x.tail_live = true;
     if (++x.calls % kXpWindow == 0) xp_judge(x);

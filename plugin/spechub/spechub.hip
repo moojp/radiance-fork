@@ -20,6 +20,23 @@
 
 namespace {
 
+/* The kernels here are written for 32-lane waves. On gfx9 a wave is 64 lanes, and each half of it
+ * runs as one 32-lane wave: a ballot is the caller's half, a lane read is that half's lane. */
+__device__ __forceinline__ uint64_t sh_ballot(bool p) {
+    uint64_t b = __ballot(p);
+#if defined(__GFX9__)
+    b = (b >> (threadIdx.x & 32u)) & 0xffffffffull;
+#endif
+    return b;
+}
+__device__ __forceinline__ int sh_readlane(int v, int l) {
+#if defined(__GFX9__)
+    return __shfl(v, (int)(threadIdx.x & 32u) + l, 64);
+#else
+    return __builtin_amdgcn_readlane(v, l);
+#endif
+}
+
 inline bool spechub_chain(const RadArgs* a) {
     return a && rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
 }
@@ -215,7 +232,7 @@ __device__ void couple_live(const int32_t* ids, const float* val, int64_t n, int
                 live = v != -INFINITY;
             }
         }
-        const uint64_t ball = __ballot(live);
+        const uint64_t ball = sh_ballot(live);
         const int below = __popcll(ball & ((1ull << lane) - 1ull));
         if (lane == 0) wcnt[wave] = __popcll(ball);
         __syncthreads();
@@ -815,11 +832,17 @@ namespace {
 
 template <int N>
 __device__ __forceinline__ uint32_t tv_xor_lane(uint32_t v) {
-    /* lane ^ N's value on DPP (row_xmask; 16 crosses the wave's two rows): every lane must be active */
+    /* lane ^ N's value on DPP (row_xmask; 16 crosses the wave's two rows): every lane must be active.
+     * gfx9 has no row_xmask or permlanex16: a 32-lane-wide shuffle, the same lanes in each half of
+     * its 64-lane wave. */
+#if defined(__GFX9__)
+    return (uint32_t)__shfl_xor((int)v, N, 32);
+#else
     if constexpr (N < 16)
         return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x160 | N, 0xf, 0xf, true);
     else
         return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u, false, false);
+#endif
 }
 template <int N>
 __device__ __forceinline__ uint64_t tv_xor_add(uint64_t v) {
@@ -847,9 +870,9 @@ __device__ __forceinline__ float tv_wave_max(float v) {
 }
 /* Lane 0's value in every lane of the wave (v_readlane): how one lane hands the wave a scalar
  * without LDS. Every lane must be active. */
-__device__ __forceinline__ int32_t tv_lane0(int32_t v) { return __builtin_amdgcn_readlane(v, 0); }
+__device__ __forceinline__ int32_t tv_lane0(int32_t v) { return sh_readlane(v, 0); }
 __device__ __forceinline__ float tv_lane0f(float v) {
-    return __uint_as_float((uint32_t)__builtin_amdgcn_readlane((int)__float_as_uint(v), 0));
+    return __uint_as_float((uint32_t)sh_readlane((int)__float_as_uint(v), 0));
 }
 /* A wave's inclusive prefix sum over its lanes (row_shr 1, 2, 4, 8 inside each row of sixteen, then
  * the first row's total into the second). Every lane must be active; sums below 2^32. */
@@ -858,7 +881,7 @@ __device__ __forceinline__ uint32_t tv_wave_prefix(uint32_t x, int lane) {
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x112, 0xF, 0xF, true);
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x114, 0xF, 0xF, true);
     x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x118, 0xF, 0xF, true);
-    const uint32_t lo = (uint32_t)__builtin_amdgcn_readlane((int)x, 15);
+    const uint32_t lo = (uint32_t)sh_readlane((int)x, 15);
     return lane >= 16 ? x + lo : x;
 }
 
@@ -907,7 +930,7 @@ __device__ __forceinline__ bool tv_load(const int32_t* ids, const float* val, in
     }
 #pragma unroll
     for (int i = 0; i < kTravPer; ++i) c->v[i] = -INFINITY;
-    if (!__ballot(on)) return false;
+    if (!sh_ballot(on)) return false;
     if (full) {
 #pragma unroll
         for (int i = 0; i < kTravPer; ++i) c->v[i] = val[j + 32u * i];
@@ -936,7 +959,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
         const uint32_t u = u0 + (uint32_t)lane;
         bool in = false;
         if (u >= 1 && u < avail) in = c.topo[(uint64_t)(row + u) * c.ld_topo] >= 0;
-        has |= (uint64_t)(uint32_t)__ballot(in) << u0;
+        has |= (uint64_t)(uint32_t)sh_ballot(in) << u0;
     }
     const int n = ~has ? (int)__builtin_ctzll(~has) : 64;
 
@@ -987,7 +1010,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                 const bool under = u < n && upar == (int32_t)(row + (uint32_t)v);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const uint32_t mk = (uint32_t)__ballot(under && utok == sid[k]);
+                    const uint32_t mk = (uint32_t)sh_ballot(under && utok == sid[k]);
                     if (mk && chrow[k] < 0 && k < nkv) chrow[k] = u0 + (int)__builtin_ctz(mk);
                 }
             }
@@ -1024,7 +1047,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
 #pragma unroll
                     for (int i = 0; i < kTravPer; ++i) {
                         const bool live = x.id[i] >= 0 && x.v[i] != -INFINITY;
-                        if (!__ballot(live)) continue;   /* nor does a pass with none (top_k 20: all but one) */
+                        if (!sh_ballot(live)) continue;   /* nor does a pass with none (top_k 20: all but one) */
                         const uint64_t m = live ? rad_mtp_trav_mass(x.v[i], top, qb) : 0;
                         sum += m;
                         /* the support's ids sit in a few slots of the plane: a pass none of them is in
@@ -1032,7 +1055,7 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                         bool eq[8], anyeq = false;
 #pragma unroll
                         for (int k = 0; k < 8; ++k) { eq[k] = x.id[i] == sid[k]; anyeq = anyeq || eq[k]; }
-                        if (__ballot(anyeq)) {
+                        if (sh_ballot(anyeq)) {
 #pragma unroll
                             for (int k = 0; k < 8; ++k) pk[k] += eq[k] ? m : 0;
                         }
@@ -1117,19 +1140,19 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
                 bool off = x.id[i] >= 0 && x.v[i] != -INFINITY;
 #pragma unroll
                 for (int k = 0; k < 8; ++k) off = off && x.id[i] != sid[k];
-                if (done || !__ballot(off)) continue;
+                if (done || !sh_ballot(off)) continue;
                 const uint64_t m = off ? rad_mtp_trav_mass(x.v[i], top, qb) : 0;
                 /* a mass is at most 2^41: limbs of 24 and 17 bits, whose prefixes over 32 lanes stay
                  * below 2^32 */
                 const uint32_t plo = tv_wave_prefix((uint32_t)m & 0xffffffu, lane);
                 const uint32_t phi = tv_wave_prefix((uint32_t)(m >> 24), lane);
                 const uint64_t incl = ((uint64_t)phi << 24) + plo;
-                const uint64_t all = ((uint64_t)(uint32_t)__builtin_amdgcn_readlane((int)phi, 31) << 24) +
-                                     (uint32_t)__builtin_amdgcn_readlane((int)plo, 31);
+                const uint64_t all = ((uint64_t)(uint32_t)sh_readlane((int)phi, 31) << 24) +
+                                     (uint32_t)sh_readlane((int)plo, 31);
                 const uint64_t base = before + incl - m;
                 const bool mine = m > 0 && want >= base && want - base < m;
                 if (mine) c.token[rr * c.ld4] = x.id[i];
-                done = __ballot(mine) != 0;
+                done = sh_ballot(mine) != 0;
                 before += all;
             }
         }

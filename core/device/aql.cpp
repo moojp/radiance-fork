@@ -262,6 +262,7 @@ struct Global {
     bool ok = false;
     std::string why;
     hsa_agent_t cpu{};
+    std::vector<hsa_agent_t> cpus;            /* every CPU agent, one a NUMA node */
     hsa_amd_memory_pool_t host_fine{};
     bool has_host_fine = false;
     std::deque<Dev> dev;                      /* by HIP ordinal */
@@ -356,7 +357,10 @@ hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
     auto* v = static_cast<std::vector<hsa_agent_t>*>(data);
     if (t == HSA_DEVICE_TYPE_GPU) v->push_back(a);
-    else if (t == HSA_DEVICE_TYPE_CPU && !G().cpu.handle) G().cpu = a;
+    else if (t == HSA_DEVICE_TYPE_CPU) {
+        if (!G().cpu.handle) G().cpu = a;
+        G().cpus.push_back(a);
+    }
     return HSA_STATUS_SUCCESS;
 }
 
@@ -5583,6 +5587,33 @@ bool svm_in_place() {
     return on;
 }
 
+/* The fine-grained pool of the CPU agent on NUMA node `node` (its KFD node, which is the NUMA
+ * node's number for a CPU), or the first CPU agent's pool when no agent there has one with memory.
+ * ROCr places a pool's allocations on its agent's node, and the first agent is node 0: on a
+ * multi-node host whose card hangs off another node, every transfer from the pinned range then
+ * crossed the fabric. */
+hsa_amd_memory_pool_t host_fine_near(int node) {
+    if (node < 0) return G().host_fine;
+    for (hsa_agent_t a : G().cpus) {
+        uint32_t id = UINT32_MAX;
+        if (hsa_agent_get_info(a, HSA_AGENT_INFO_NODE, &id) != HSA_STATUS_SUCCESS || id != (uint32_t)node)
+            continue;
+        struct Find { hsa_amd_memory_pool_t p{}; bool ok = false; } f;
+        hsa_amd_agent_iterate_memory_pools(a, [](hsa_amd_memory_pool_t p, void* d) {
+            auto* f = static_cast<Find*>(d);
+            size_t size = 0;
+            hsa_amd_memory_pool_get_info(p, HSA_AMD_MEMORY_POOL_INFO_SIZE, &size);
+            if (!f->ok && size > 0 && allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED)) {
+                f->p = p;
+                f->ok = true;
+            }
+            return HSA_STATUS_SUCCESS;
+        }, &f);
+        if (f.ok) return f.p;
+    }
+    return G().host_fine;
+}
+
 /* The range as one host-pool allocation, for a driver without the SVM API. The pool aligns only
  * a buffer's end to 2 MiB, so one extra alignment is requested and the base rounded up within it. */
 void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
@@ -5590,7 +5621,7 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     const int64_t len = align_up(bytes, 4096);
     const int64_t ask = align_up(len, align) + align;
     void* q = nullptr;
-    hsa_status_t st = hsa_amd_memory_pool_allocate(G().host_fine, (size_t)ask, 0, &q);
+    hsa_status_t st = hsa_amd_memory_pool_allocate(host_fine_near(pinned_host_numa_node()), (size_t)ask, 0, &q);
     if (st != HSA_STATUS_SUCCESS) {
         device_set_error("rad_dev_alloc(%s): the kernel driver offers no SVM API, so a pinned "
                          "range has to be one allocation of the host pool (locked pieces would "
