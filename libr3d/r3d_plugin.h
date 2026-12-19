@@ -909,6 +909,7 @@ extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadE
  * the band the engine declares is the band kbench fills. */
 int r3d_rad_logits_gemm_bf16     (const RadArgs* a, RadStream s);
 int r3d_rad_logits_gemm_i8       (const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_verify_bf16(const RadArgs* a, RadStream s);
 extern "C" int r3d_layout_i8_logits(const RadParam*, int, int, const RadEncoding*,
                                     const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3d_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*,

@@ -77,6 +77,8 @@ set(R3D_UNITS
   "r3d_vocab_bf16|"
   # The vocabulary projection over an int8 head whose rows carry their own bf16 scales.
   "r3d_logits_gemm_i8|"
+  # The vocabulary projection at M <= 16 (the verify step): a wave a weight row, activations in LDS.
+  "r3d_logits_verify_bf16|"
   # The tiled GEMM on the wave-matrix: the compute-dual of the ALU fdot2 tile above.
   "r3d_vocab_bf16_wmma|"
   # The quantised GEMM at prefill heights.
