@@ -315,6 +315,13 @@ std::vector<Case> build_cases() {
             EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
                             HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        /* arch/nemochonk's own forms (avx_nemochonk.cpp): the clamped relu^2 at the model's scale
+         * and unclamped (scale 0), and its wide residual's ports at three streams. */
+        add("clamped_relu2", { HI("M", 6), HI("n", 645), HF("scale", 16.0), HS("dtype", dt) });
+        add("clamped_relu2", { HI("M", 5), HI("n", 259), HF("scale", 0.0), HS("dtype", dt) });
+        add("wide_read",  { HI("M", 5), HI("n", 645), HI("hc", 3), HS("dtype", dt) });
+        add("wide_write", { HI("M", 5), HI("n", 645), HI("hc", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) });
         /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
         add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
                                 HF("eps", 1e-5), HF("post_factor", 2.0) },
@@ -341,6 +348,23 @@ std::vector<Case> build_cases() {
                            HS("dtype", dt) });
     }
     add("ngram_ids", { HI("M", 9), HI("heads", 3), HI("ngram", 4), HI("eos", 2) });
+    /* arch/nemochonk's Gated DeltaProduct (avx_nemochonk.cpp): three Householder steps a token,
+     * head_v != head_k; the prefill preamble over two sequences with a chunk edge inside one and
+     * with a decay bound, the decode recurrence per candidate and in the anchor form, the gated
+     * norm; and the expanded offsets. */
+    add("cu_mul", { HI("M", 5), HI("mult", 3) });
+    add("gdp_prep", { HI("M", 9), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                      HI("num_householder", 3), HI("chunk", 8), HI("n_seq", 2) });
+    add("gdp_prep", { HI("M", 9), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                      HI("num_householder", 3), HI("chunk", 8), HF("lower_bound", -5) });
+    add("gdp_recurrent_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                                  HI("num_householder", 3), HF("scale", 0.1767766952966369),
+                                  HI("n_seq", 3) });
+    add("gdp_recurrent_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                                  HI("num_householder", 3), HF("scale", 0.1767766952966369),
+                                  HS("state_form", "anchor") });
+    add("gdp_gated_norm", { HI("M", 5), HI("heads", 2), HI("head_v", 16), HI("num_householder", 3),
+                            HF("eps", 1e-6) });
 
     for (const char* order : { "token", "sorted" })
         add("moe_gemm_q",

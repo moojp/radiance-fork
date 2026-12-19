@@ -76,6 +76,8 @@ int         avx_par_force(int threads);
     X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
     X(wres_read)            X(wres_write)                                                         \
+    X(clamped_relu2)        X(wide_read)            X(wide_write)                                 \
+    X(cu_mul)               X(gdp_prep)             X(gdp_recurrent_update) X(gdp_gated_norm)     \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
