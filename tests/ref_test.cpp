@@ -850,17 +850,19 @@ uint32_t bits(float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; }
 
 TEST(fp8_cache_entries_give_the_bf16_caches_bits) {
     /* the packing: every quant_roundtrip block back bit for bit, the padding zero */
-    for (int f : { (int)RAD_KVF_E4M3_E4M3_16, (int)RAD_KVF_E4M3_UE8M0_32 }) {
-        const int64_t n = 512, ne = rad_kvf_bytes(f, n), rows = 64;
-        CHECK_EQ(ne, f == RAD_KVF_E4M3_E4M3_16 ? 544 : 528);
+    for (int f : { (int)RAD_KVF_E4M3_E4M3_16, (int)RAD_KVF_E4M3_UE8M0_32,
+                   (int)RAD_KVF_E2M1_E4M3_16, (int)RAD_KVF_E2M1_UE8M0_32 }) {
+        const bool packed = rad_kvf_packed(f), small = rad_kvf_block(f) == 16;
+        const int64_t n = f == RAD_KVF_E2M1_UE8M0_32 ? 128 : 512, ne = rad_kvf_bytes(f, n), rows = 64;
+        CHECK_EQ(ne, packed ? (small ? 288 : 80) : (small ? 544 : 528));
         T x(RAD_BF16, {rows, n});
         kvf::draw(x, rows, n, rad_kvf_block(f), 7u + (uint32_t)f);
         for (const char* fmt : { "fp4_e2m1", "fp8_e4m3" }) {
-            if (f == RAD_KVF_E4M3_E4M3_16 && !std::strcmp(fmt, "fp8_e4m3")) continue;
+            if ((packed || small) && !std::strcmp(fmt, "fp8_e4m3")) continue;
             T y(RAD_BF16, {rows, n});
             for (int64_t i = 0; i < rows * n; ++i) y.set(i, x.at(i));
             A q; q.t(y).i("M", rows).i("n", n).i("block", rad_kvf_block(f)).s("format", fmt)
-                .s("scale", f == RAD_KVF_E4M3_E4M3_16 ? "e4m3" : "ue8m0").s("dtype", "bf16");
+                .s("scale", small ? "e4m3" : "ue8m0").s("dtype", "bf16");
             REQUIRE_EQ(run("quant_roundtrip", q), RAD_OK);
             std::vector<float> row((size_t)n);
             std::vector<uint8_t> e((size_t)ne, 0xee);
@@ -870,7 +872,7 @@ TEST(fp8_cache_entries_give_the_bf16_caches_bits) {
                 rad_kvf_pack(f, row.data(), n, e.data());
                 for (int64_t i = 0; i < n; ++i)
                     bad += kvf::bits(rad_kvf_value(f, e.data(), n, i)) != kvf::bits(row[(size_t)i]);
-                for (int64_t i = n + n / rad_kvf_block(f); i < ne; ++i) bad += e[(size_t)i] != 0;
+                for (int64_t i = (packed ? n / 2 : n) + n / rad_kvf_block(f); i < ne; ++i) bad += e[(size_t)i] != 0;
             }
             CHECK_EQ(bad, 0);
         }

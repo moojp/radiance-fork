@@ -1371,10 +1371,12 @@ __device__ __forceinline__ void entry_store_fp8_run(DS_ENTRY_STORE_FP8_PARAMS) {
         for (int i = 0; i < nb; ++i) v[i] = ds_bf(xr[i]);
         uint8_t c[32];
         uint8_t* e = cache + pg * ne;
-        e[n + b] = rad_kvf_pack_block(f, v, c);
-        for (int i = 0; i < nb; ++i) e[(long)b * nb + i] = c[i];
+        const int stride = rad_kvf_packed(f) ? nb/2 : nb;
+        const long base = (long)nblk * stride;
+        e[base + b] = rad_kvf_pack_block(f, v, c);
+        for (int i = 0; i < stride; ++i) e[(long)b * stride + i] = c[i];
         if (b == nblk - 1)
-            for (long i = n + nblk; i < ne; ++i) e[i] = 0;
+            for (long i = base + nblk; i < ne; ++i) e[i] = 0;
     }
 }
 template <class CH>

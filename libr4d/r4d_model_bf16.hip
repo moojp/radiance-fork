@@ -9,6 +9,7 @@
 #include "r4d_chain.h"
 #include "r4d_kv_i4r.h"
 #include "rad_kv_i4r.h"
+#include "rad_kv_fp8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,43 @@ namespace {
 constexpr uint32_t kWave    = 32;
 constexpr uint32_t kThreads = 256;
 constexpr uint32_t kWaves   = kThreads / kWave;
+
+/* The architecture already ran the FP8/UE8M0 round trip. One group of eight
+ * lanes recovers the least exponent fitting a 32-value block. Existing FP8
+ * values times powers of two remain exactly representable. */
+template<class CH>
+__global__ __launch_bounds__(128) void ds1214_window_store(
+        const uint16_t* k,const uint16_t* v,const int32_t* slot,uint8_t* cache,
+        long kld,long vld,long slots) {
+    if(CH::on) r4d_chain_wait();
+    const unsigned t=blockIdx.x, lane=threadIdx.x;
+    const long dst=slot[t];
+    if(dst>=0 && dst<slots) {
+        const uint16_t* p=(lane<64u?k+t*kld:v+t*vld)+(lane%64u)*4u;
+        float vals[4],am=0.0f;
+#pragma unroll
+        for(unsigned i=0;i<4;++i) {
+            vals[i]=bf16_to_f32(p[i]);
+            am=fmaxf(am,fabsf(vals[i]));
+        }
+#pragma unroll
+        for(unsigned s=4;s;s>>=1) am=fmaxf(am,__shfl_xor(am,s,8));
+        int e=(int)((rad_kvf_bits(am)>>23)&255u)-8;
+        if(e<1)e=1;
+        if(am>448.0f*rad_kvf_float((uint32_t)e<<23))++e;
+        const float inv=rad_kvf_float((uint32_t)(254-e)<<23);
+        uint8_t* row=cache+dst*528;
+        uint32_t codes=0;
+#pragma unroll
+        for(unsigned i=0;i<4;++i) {
+            const uint32_t c=rad_kvf_to_e4m3(vals[i]*inv);
+            codes|=c<<(8*i);
+        }
+        *(uint32_t*)(row+4*lane)=codes;
+        if(!(lane&7u))row[512+lane/8]=(uint8_t)(am>0?e:0);
+    }
+    if(CH::on)r4d_chain_done();
+}
 
 __global__ __launch_bounds__(kThreads) void kv_store_fp8_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
@@ -772,6 +810,26 @@ static int kv_store_geom(const RadArgs* a, KvStoreGeom* g, long long row_per_hd1
  * head there, a constant here); 1.0 is vLLM's default and the fp8kv kernels' assumption when the
  * descale operands are absent. */
 extern "C" int r4d_rad_kv_store_fp8(const RadArgs* a, RadStream stream) {
+    const char* fmt=a?r4d_gets(a,"kv_dtype"):nullptr;
+    if(fmt && !std::strcmp(fmt,"e4m3_ue8m0_32")) {
+        if(!a->t || a->n_t!=4 || r4d_geti_or(a,"head_dim",0)!=256 ||
+           r4d_geti_or(a,"n_head_kv",0)!=1) return R4D_NO(RAD_E_SHAPE);
+        KvStoreGeom sw{};
+        const int rc=kv_store_geom(a,&sw,32,16);
+        if(rc!=RAD_OK) return rc;
+        if(sw.kv->dtype!=RAD_F8E4M3) return R4D_NO(RAD_E_DTYPE);
+        if(!sw.k->data || !sw.v->data || !sw.sm->data || !sw.kv->data ||
+           sw.n_blocks<1 || !r4d_i32_ok(sw.n_blocks) || !r4d_i32_ok(sw.block_size) ||
+           !r4d_i32_ok(sw.T) || ((uintptr_t)sw.kv->data&3u) ||
+           r4d_getf(a,"k_scale",1.0)!=1.0 || r4d_getf(a,"v_scale",1.0)!=1.0)
+            return R4D_NO(RAD_E_INVAL);
+        const bool chained=r4d_geti_or(a,"chain",0)!=0 && r4d_chain_rows_ok(sw.T);
+        auto kernel=chained ? ds1214_window_store<r4dchain> : ds1214_window_store<R4dUnchained>;
+        return R4D_EMIT(stream,kernel,dim3((uint32_t)sw.T),dim3(128),0,
+            (const uint16_t*)sw.k->data,(const uint16_t*)sw.v->data,
+            (const int32_t*)sw.sm->data,(uint8_t*)sw.kv->data,sw.k_ld,sw.v_ld,
+            sw.n_blocks*sw.block_size);
+    }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;

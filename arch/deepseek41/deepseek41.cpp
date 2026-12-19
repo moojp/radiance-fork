@@ -456,6 +456,8 @@ struct Model {
     /* --kv-cache-dtype fp8: the compressed latent and index-key entries as block-scaled E4M3
      * (rad_kv_fp8.h; kv_fmt()), the very values the bf16 cache holds. 0 keeps them bf16. */
     int lat_kvf = 0, idx_kvf = 0;
+    bool packed_window = false;
+    const char* window_type() const { return packed_window ? "e4m3_ue8m0_32" : "bf16"; }
     /* The GGUF type of each linear weight the model ships in llama.cpp's blocks (lw()). */
     std::map<rad_weight, const char*> wty;
     /* IQR dense weights: lw()'s code view is `w`, its scale view `wsc`; `wdt` is the GEMM's dtype
@@ -1227,10 +1229,11 @@ static int buffers(RadBuilder* b, Model& m) {
 static rad_kvgroup win_group(RadBuilder* b, Model& m) {
     RadKVGroupDecl d{};
     d.kind = RAD_KV_WINDOW;
-    d.dtype = RAD_BF16;
+    d.dtype = m.packed_window ? RAD_F8E4M3 : RAD_BF16;
     d.window = m.c.window + m.g.max_spec;
     d.n_head_kv = 1;
-    d.head_dim = m.c.head_dim / 2;
+    d.head_dim = m.packed_window ? rad_kvf_bytes(RAD_KVF_E4M3_UE8M0_32, m.c.head_dim) / 2
+                                 : m.c.head_dim / 2;
     return rad_decl_kv_group(b, m.nm.f("kv_window"), &d);
 }
 static rad_kvgroup tail_group(RadBuilder* b, Model& m, int64_t r) {
@@ -1250,6 +1253,8 @@ static int kv_fmt(int kvf, int64_t n, int64_t r) {
     return e % (2 * r) == 0 ? kvf : 0;
 }
 static const char* kv_fmt_name(int kvf) {
+    if (kvf == RAD_KVF_E2M1_E4M3_16) return "e2m1_e4m3_16";
+    if (kvf == RAD_KVF_E2M1_UE8M0_32) return "e2m1_ue8m0_32";
     return kvf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : (kvf == RAD_KVF_E4M3_UE8M0_32 ? "e4m3_ue8m0_32" : nullptr);
 }
 /* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes. */
@@ -1480,7 +1485,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (!m.win && !(m.win = win_group(b, m))) return RAD_E_INVAL;
         L.kv_st = op(b, "kv_store",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
-                       RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16") },
+                       RAD_INT("block_size", 16), RAD_STR("kv_dtype", m.window_type()) },
                      {}, { m.kvn }, {});
         if (!m.win_bs && (m.win_bs = rad_kv_block_size(b, m.win)) < 1) return RAD_E_INVAL;
         DS_TRY(rad_bind_layer_kv(b, l, m.win));
@@ -1535,7 +1540,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (!m.win && !(m.win = win_group(b, m))) return RAD_E_INVAL;
         L.kv_st = op(b, "kv_store",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
-                       RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16") },
+                       RAD_INT("block_size", 16), RAD_STR("kv_dtype", m.window_type()) },
                      {}, { m.kvn }, {});
         if (!m.win_bs) {
             m.win_bs = rad_kv_block_size(b, m.win);
@@ -1683,7 +1688,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                       RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
         if (const char* lkf = r > 0 ? kv_fmt_name(kv_fmt(m.lat_kvf, hd, r)) : nullptr)
             aps.push_back(RAD_STR("latent_format", lkf));
-        L.attn = op(b, "attn_sparse_sink", aps,
+        if (m.packed_window) aps.push_back(RAD_STR("window_format", m.window_type()));
+        L.attn = op(b, m.packed_window ? "attn_sparse_sink_packed" : "attn_sparse_sink", aps,
                     { L.sinks },
                     r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel }
                           : std::initializer_list<rad_buf>{ m.q },
@@ -1933,14 +1939,15 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
         }
         L.kv_st = op(b, "kv_store",
                      { RAD_RANGE("M", 1, Q), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
-                       RAD_INT("block_size", d.kv_bs), RAD_STR("kv_dtype", "bf16") },
+                       RAD_INT("block_size", d.kv_bs), RAD_STR("kv_dtype", m.window_type()) },
                      {}, { d.kvn }, {});
         /* The window of `c.window` context keys before the anchor plus the block's own `block` keys,
          * for every row: each row is placed at its block's last position (apos). */
-        L.attn = op(b, "attn_sparse_sink",
-                    { RAD_RANGE("M", 1, Q), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
+        std::vector<RadParam> dsp_attn = { RAD_RANGE("M", 1, Q), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
                       RAD_INT("window", c.window + d.block), RAD_INT("ratio", 0), RAD_INT("topk", 0),
-                      RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") },
+                      RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
+        if (m.packed_window) dsp_attn.push_back(RAD_STR("window_format", m.window_type()));
+        L.attn = op(b, m.packed_window ? "attn_sparse_sink_packed" : "attn_sparse_sink", dsp_attn,
                     { L.sinks }, { d.q, d.apos }, { d.o });
         L.o_f = rope_rt(b, m, Q, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", d.o, m.cs_a);
         if (!L.o_f) {
@@ -2114,12 +2121,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * them). Declared right before the first store, whose block_size fixes the group's. */
     RadKVGroupDecl kd{};
     kd.kind = RAD_KV_WINDOW;
-    kd.dtype = RAD_BF16;
+    kd.dtype = m.packed_window ? RAD_F8E4M3 : RAD_BF16;
     kd.window = c.window + d.block + g.max_spec;
     kd.n_head_kv = 1;
-    kd.head_dim = hd / 2;
+    kd.head_dim = m.packed_window ? rad_kvf_bytes(RAD_KVF_E4M3_UE8M0_32, hd) / 2 : hd / 2;
     const std::vector<RadParam> stp = { RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
-                                        RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16") };
+                                        RAD_INT("block_size", 16), RAD_STR("kv_dtype", m.window_type()) };
     if (m.zero) {
         if (!(d.kv = rad_decl_kv_group(b, nm.f("kv_dspark"), &kd))) return RAD_E_INVAL;
         d.sizing = op(b, "kv_store", stp, {}, { d.ckvn }, {});   /* fixes the block size; never issued */
@@ -2353,6 +2360,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
+    // Cache row formats depend on the head dimensions, independent of sharding.
+    const bool packed_layout = ctx->kv_dtype == RAD_F8E4M3 && m.c.head_dim == 512 &&
+                               m.c.idim == 128 && m.c.n_layer == 40;
+    const char* pack = std::getenv("RADIANCE_DS41_PACK_KV");
+    if (!pack && packed_layout) pack = "1";
+    if (pack && std::strcmp(pack, "0")) {
+        if (!packed_layout) return RAD_E_UNSUPPORTED;
+        const bool both = !std::strcmp(pack, "1");
+        m.packed_window = both || !std::strcmp(pack, "window");
+        if (both || !std::strcmp(pack, "global")) {
+            m.lat_kvf = RAD_KVF_E2M1_E4M3_16;
+            m.idx_kvf = RAD_KVF_E2M1_UE8M0_32;
+        } else if (!m.packed_window) return RAD_E_INVAL;
+        rad_note(b, "DS41 packed KV v1, row bytes latent=%lld index=%lld window=%lld",
+                 (long long)rad_kvf_bytes(m.lat_kvf,512), (long long)rad_kvf_bytes(m.idx_kvf,128),
+                 (long long)(m.packed_window ? 528 : 1024));
+    }
     m.trim = step_trims;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
@@ -2560,7 +2584,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
-    if (m.lat_kvf)
+    if (m.lat_kvf == RAD_KVF_E4M3_E4M3_16 && !m.packed_window)
         rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
                     "(E4M3, a power-of-two scale a 32) as exact entries; the window and the compressor's "
                     "tail stay bf16 / f32");

@@ -11,6 +11,11 @@
  *   e4m3_ue8m0_32   a power-of-two scale a block of 32: byte e is 2^(e - 127), 0 is zero
  *                   (quant_roundtrip fp4_e2m1 or fp8_e4m3 / ue8m0 / 32 output)
  *
+ * Packed variants store E2M1 codes, even columns in the low nibble of a byte, followed
+ * by the same scale and padding layout at n/2. Only for quant_roundtrip fp4_e2m1 output.
+ *   e2m1_e4m3_16    positive E4M3 scale per block of 16
+ *   e2m1_ue8m0_32   positive power of two per block of 32
+ *
  * entry_store packs (rad_kvf_pack_block); attn_sparse_sink (latent_format) and index_score
  * (key_format) widen (rad_kvf_value). The packing is exact for every block the named
  * quant_roundtrip produced:
@@ -37,7 +42,9 @@
 enum {
     RAD_KVF_BF16 = 0,          /* bf16 values, 2 bytes each (the default) */
     RAD_KVF_E4M3_E4M3_16 = 1,
-    RAD_KVF_E4M3_UE8M0_32 = 2
+    RAD_KVF_E4M3_UE8M0_32 = 2,
+    RAD_KVF_E2M1_E4M3_16 = 3,
+    RAD_KVF_E2M1_UE8M0_32 = 4
 };
 
 /* A format name to its RAD_KVF_*; null or "bf16" is RAD_KVF_BF16, anything unknown -1. Host. */
@@ -45,12 +52,20 @@ static inline int rad_kvf_parse(const char* s) {
     if (!s || !strcmp(s, "bf16")) return RAD_KVF_BF16;
     if (!strcmp(s, "e4m3_e4m3_16")) return RAD_KVF_E4M3_E4M3_16;
     if (!strcmp(s, "e4m3_ue8m0_32")) return RAD_KVF_E4M3_UE8M0_32;
+    if (!strcmp(s, "e2m1_e4m3_16")) return RAD_KVF_E2M1_E4M3_16;
+    if (!strcmp(s, "e2m1_ue8m0_32")) return RAD_KVF_E2M1_UE8M0_32;
     return -1;
 }
 
 /* Values a scale covers; 0 for bf16. */
 static inline RAD_KVF_HD int64_t rad_kvf_block(int f) {
-    return f == RAD_KVF_E4M3_E4M3_16 ? 16 : f == RAD_KVF_E4M3_UE8M0_32 ? 32 : 0;
+    if (f == RAD_KVF_E4M3_E4M3_16 || f == RAD_KVF_E2M1_E4M3_16) return 16;
+    if (f == RAD_KVF_E4M3_UE8M0_32 || f == RAD_KVF_E2M1_UE8M0_32) return 32;
+    return 0;
+}
+
+static inline RAD_KVF_HD int rad_kvf_packed(int f) {
+    return f == RAD_KVF_E2M1_E4M3_16 || f == RAD_KVF_E2M1_UE8M0_32;
 }
 
 /* Bytes of one entry of n values (n a multiple of the block); 0 when n does not fit the format. */
@@ -58,7 +73,7 @@ static inline RAD_KVF_HD int64_t rad_kvf_bytes(int f, int64_t n) {
     const int64_t blk = rad_kvf_block(f);
     if (f == RAD_KVF_BF16) return 2 * n;
     if (blk < 1 || n < 1 || n % blk) return 0;
-    return (n + n / blk + 15) / 16 * 16;
+    return ((rad_kvf_packed(f) ? n / 2 : n) + n / blk + 15) / 16 * 16;
 }
 
 typedef union { float f; uint32_t u; } RadKvfBits;
@@ -117,11 +132,24 @@ static inline RAD_KVF_HD uint8_t rad_kvf_to_e4m3(float f) {
 
 /* A scale byte's f32. */
 static inline RAD_KVF_HD float rad_kvf_scale(int f, uint8_t b) {
-    return f == RAD_KVF_E4M3_E4M3_16 ? rad_kvf_e4m3(b) : rad_kvf_float((uint32_t)b << 23);
+    return (f == RAD_KVF_E4M3_E4M3_16 || f == RAD_KVF_E2M1_E4M3_16) ? rad_kvf_e4m3(b) : rad_kvf_float((uint32_t)b << 23);
+}
+
+/* E2M1 can be embedded exactly into OCP E4M3, including both signed zeros. */
+static inline RAD_KVF_HD uint8_t rad_kvf_expand4(uint8_t v) {
+    return (uint8_t)((0x4c4844403c383000ULL >> ((v & 7) * 8)) | ((v & 8) << 4));
+}
+
+static inline RAD_KVF_HD float rad_kvf_e2m1(uint8_t v) {
+    return rad_kvf_e4m3(rad_kvf_expand4(v));
 }
 
 /* Value d of an entry `e` of n values. */
 static inline RAD_KVF_HD float rad_kvf_value(int f, const uint8_t* e, int64_t n, int64_t d) {
+    if (rad_kvf_packed(f)) {
+        const uint8_t c = (uint8_t)(e[d / 2] >> ((d & 1) * 4));
+        return rad_kvf_e2m1(c) * rad_kvf_scale(f, e[n / 2 + d / rad_kvf_block(f)]);
+    }
     return rad_kvf_e4m3(e[d]) * rad_kvf_scale(f, e[n + d / rad_kvf_block(f)]);
 }
 
@@ -137,6 +165,62 @@ static inline RAD_KVF_HD int rad_kvf_codes(const float* x, int nb, float sc, uin
     return exact;
 }
 
+/* Positive scale, round ties to the nearest even code. Comparing scaled thresholds
+ * avoids division, in particular for powers of two near the normal range limits. */
+static inline RAD_KVF_HD uint8_t rad_kvf_code4(float x, float sc) {
+    const uint32_t u = rad_kvf_bits(x);
+    const float a = rad_kvf_float(u & 0x7fffffffu);
+    const int c = (a > 0.25f * sc) + (a >= 0.75f * sc) + (a > 1.25f * sc) +
+                  (a >= 1.75f * sc) + (a > 2.5f * sc) + (a >= 3.5f * sc) + (a > 5.0f * sc);
+    return (uint8_t)(((u >> 28) & 8) | c);
+}
+
+static inline RAD_KVF_HD int rad_kvf_codes4(const float* x, int nb, float sc, uint8_t* codes) {
+    int exact = 1, i;
+    for (i = 0; i < nb; i += 2) {
+        const uint8_t lo = rad_kvf_code4(x[i], sc), hi = rad_kvf_code4(x[i+1], sc);
+        codes[i/2] = (uint8_t)(lo | (hi << 4));
+        if (rad_kvf_bits(rad_kvf_e2m1(lo) * sc) != rad_kvf_bits(x[i]) ||
+            rad_kvf_bits(rad_kvf_e2m1(hi) * sc) != rad_kvf_bits(x[i+1])) exact = 0;
+    }
+    return exact;
+}
+
+static inline RAD_KVF_HD uint8_t rad_kvf_pack4(int f, const float* x, uint8_t* codes,
+                                             int nb, float am) {
+    int i;
+    if (!(am > 0.0f)) {
+        for (i = 0; i < nb; i += 2)
+            codes[i/2] = (uint8_t)(((rad_kvf_bits(x[i]) >> 28) & 8) |
+                                  ((rad_kvf_bits(x[i+1]) >> 24) & 128));
+        return 0;
+    }
+    if (f == RAD_KVF_E2M1_E4M3_16) {
+        uint8_t sb;
+        /* Recover an exact scale using the largest possible present magnitude first.
+         * The original scale can be subnormal and cannot always be inferred from am/6. */
+        for (i = 7; i > 0; --i) {
+            const float cand = rad_kvf_e2m1((uint8_t)i);
+            float sc;
+            sb = rad_kvf_to_e4m3(am / cand);
+            sc = rad_kvf_e4m3(sb);
+            if (!sb || sc * cand != am) continue;
+            if (rad_kvf_codes4(x, nb, sc, codes)) return sb;
+        }
+        /* Arbitrary inputs outside the quant_roundtrip contract round to nearest. */
+        sb = rad_kvf_to_e4m3((am > 6.0f * 0.001953125f ? am : 6.0f * 0.001953125f) / 6.0f);
+        (void)rad_kvf_codes4(x, nb, rad_kvf_e4m3(sb), codes);
+        return sb;
+    } else {
+        /* Smallest scale with am <= 6 * scale. Doubling an E2M1 value up to six is exact. */
+        int e = (int)((rad_kvf_bits(am) >> 23) & 0xffu) - 127 - 2;
+        if (e < -126) e = -126;
+        if (am > 6.0f * rad_kvf_float((uint32_t)(e + 127) << 23)) ++e;
+        (void)rad_kvf_codes4(x, nb, rad_kvf_float((uint32_t)(e + 127) << 23), codes);
+        return (uint8_t)(e + 127);
+    }
+}
+
 /* One block of rad_kvf_block(f) values `x` (bf16 values as f32) packed: its codes into `codes`,
  * its scale byte returned. */
 static inline RAD_KVF_HD uint8_t rad_kvf_pack_block(int f, const float* x, uint8_t* codes) {
@@ -147,6 +231,7 @@ static inline RAD_KVF_HD uint8_t rad_kvf_pack_block(int f, const float* x, uint8
         const float a = x[i] < 0.0f ? -x[i] : x[i];
         if (a > am) am = a;
     }
+    if (rad_kvf_packed(f)) return rad_kvf_pack4(f, x, codes, nb, am);
     if (!(am > 0.0f)) {                  /* zeros (and NaN, which no cache value is): signs only */
         for (i = 0; i < nb; ++i) codes[i] = (uint8_t)((rad_kvf_bits(x[i]) >> 24) & 0x80u);
         return 0;
@@ -181,9 +266,11 @@ static inline RAD_KVF_HD uint8_t rad_kvf_pack_block(int f, const float* x, uint8
 /* An entry of n values `x` packed into `e` (rad_kvf_bytes(f, n) bytes, the padding zeroed). */
 static inline RAD_KVF_HD void rad_kvf_pack(int f, const float* x, int64_t n, uint8_t* e) {
     const int64_t nb = rad_kvf_block(f), bytes = rad_kvf_bytes(f, n);
+    const int64_t stride = rad_kvf_packed(f) ? nb / 2 : nb;
+    const int64_t base = (n / nb) * stride;
     int64_t b;
-    for (b = 0; b < n / nb; ++b) e[n + b] = rad_kvf_pack_block(f, x + b * nb, e + b * nb);
-    for (b = n + n / nb; b < bytes; ++b) e[b] = 0;
+    for (b = 0; b < n / nb; ++b) e[base + b] = rad_kvf_pack_block(f, x + b * nb, e + b * stride);
+    for (b = base + n / nb; b < bytes; ++b) e[b] = 0;
 }
 
 #endif /* RAD_KV_FP8_H */

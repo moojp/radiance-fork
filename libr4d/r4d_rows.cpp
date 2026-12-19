@@ -2769,6 +2769,21 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* l2_clip: bf16 activations and scale, i32 positions, groups of at least one column. */
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 /* The E4M3 store, which GLM-5.3's latent attention cache takes (four columns a thread). */
+/* The scaled window is a distinct kv_store row. Retain the BF16 input halves. */
+static const RadConstraint cKvWindowUE32[] = {
+    C_GE("block_size", 1), C_EQ("head_dim", 256), C_EQ("n_head_kv", 1),
+    C_IN("kv_dtype", "e4m3_ue8m0_32")
+};
+static int ds1214_window_store_shape(const RadParam* p,int np,int i,RadOpdDesc* out) {
+    if(!p || !out || i<0 || i>3 || rad_param_geti(p,np,"head_dim",0)!=256 ||
+       rad_param_geti(p,np,"n_head_kv",0)!=1) return RAD_E_UNSUPPORTED;
+    int rc=r4d_shape_kv_store(p,np,i,out);
+    if(rc==RAD_OK && i==3) {
+        out->dtype=RAD_F8E4M3;
+        out->shape[3]=528;
+    }
+    return rc;
+}
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
 static const RadConstraint cKvStoreStreamedFp8[] = { C_GE("block_size", 1),
                                                      C_IN("kv_dtype", "fp8_e4m3"),
@@ -3326,6 +3341,12 @@ ROW_DEV_NOTUNE("attn_combine_h256_f32", "attn_combine", "attn",
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row
  * counts: the angle does not depend on the head, so a thread owns one pair of one token. */
+
+ROW_DEV_NOTUNE("kv_store_ds41_ue8m0_32", "kv_store", "attn",
+    "store a DeepSeek 512-value rotated window row as 512 E4M3 codes and 16 UE8M0 scales",
+    "one head, head_dim=256, 528 bytes per token and mapped slots only",
+    "BF16 input halves, E4M3 bytes, I32 slot mapping",
+    R4D_PRIO_ONLY, cKvWindowUE32, r4d_rad_kv_store_fp8, nullptr, nullptr, nullptr, ds1214_window_store_shape),
 
 ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
     "scatter k and v into a paged E4M3 cache (GLM-5.3's latent attention), one workgroup a token",
@@ -6862,6 +6883,7 @@ extern "C" int rad_kernel_chain(int i) {
         return s && !std::strcmp(s, "1");
     }();
     static const char* const kChainedDs41Own[] = {
+        "kv_store_ds41_ue8m0_32",
         /* the GGML-coded embedding, the elementwise rows of a layer and of the pass's ends */
         "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32", "token_map_i32", "stream_gate_add_bf16",
         "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16", "mhc_mix_bf16",
@@ -6870,7 +6892,7 @@ extern "C" int rad_kernel_chain(int i) {
         "rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
         "mhc_post_collapse_rmsnorm_bf16",
         /* the sparse attention and the indexer's candidates (ar_oneshot_3rank_exact is in kChained) */
-        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_candidates",
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_attn_sparse_sink_d512_packed", "ds41_index_candidates",
     };
     static const char* const kChainedDs41Shared[] = {
         /* the GGML-coded linears, lm_head and routed experts (the launcher keeps routed experts
