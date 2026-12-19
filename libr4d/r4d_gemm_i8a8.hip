@@ -536,19 +536,6 @@ void r4dchain_gemm_i8a8_narrow(R4D_NARROW_PARAMS) {
     const int8_t* __restrict__ Bp, const float* __restrict__ Sb, uint16_t* __restrict__ C,     \
     uint32_t rows, uint32_t cols, uint32_t M, uint32_t b_ld, uint32_t sb_ld
 
-/* AQL unbarred occupancy budget on a 64-CU gfx1201 (core/device/aql.cpp chain_room): a launch
- * whose own wave or block count already fills or exceeds the budget can never drop an AQL barrier
- * before or after itself, and chaining it would only add prologue/epilogue atomic contention and
- * prevent subsequent data-independent dispatches from overlapping. */
-constexpr uint32_t kI8ChainMaxWaves  = 384u;
-constexpr uint32_t kI8ChainMaxBlocks = 128u;
-inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t nblk, uint32_t wpb,
-                             uint32_t lds_bytes = 0u) {
-    const uint32_t max_b = (lds_bytes > 32768u) ? (kI8ChainMaxBlocks / 2u) : kI8ChainMaxBlocks;
-    return asked && r4d_chain_rows_ok(M) && nblk < max_b &&
-           (uint64_t)nblk * wpb < kI8ChainMaxWaves;
-}
-
 typedef uint32_t r4d_u32x4_a8 __attribute__((ext_vector_type(4), aligned(8)));
 
 /* Unpack four 16-byte activation loads (h=0 owns even 16-K steps, h=1 owns odd 16-K steps) into
@@ -2405,8 +2392,7 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
                            (const int8_t*)a, (const float*)ascale, (uint16_t*)c, (uint32_t)N,  \
                            (uint32_t)K, (uint32_t)M, (uint32_t)a_ld, (uint32_t)sa_ld)
 #define R4D_I8K(kw_, sb_, nt_, sg_) do {                                                       \
-        const uint32_t lds_b_ = (kw_) > 1u ? ((kw_) - 1u) * (nt_) * 1024u : 0u;                \
-        if (i8_kpar_chain_ok(chain, M, nblk, kw_, lds_b_))                                     \
+        if (chain && r4d_chain_rows_ok(M))                                                     \
             R4D_I8K_E(kw_, sb_, nt_, sg_, r4dchain, dim3(nblk));                               \
         else                                                                                   \
             R4D_I8K_E(kw_, sb_, nt_, sg_, R4dUnchained,                                        \
@@ -2470,7 +2456,7 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
     unsigned int* const ctr =
         (ksplit > 1 && gx <= kMaxCtr) ? split_ctr(stream, (const void*)c) : nullptr;
 
-    const bool narrow_chain = i8_kpar_chain_ok(chain, M, gx * ksplit, mw);
+    const bool narrow_chain = chain && r4d_chain_rows_ok(M);
 #define R4D_NARROW(f, mw_, nt_, fk_, sb_)                                                      \
     emit_rc = R4D_EMIT(stream,                                                                 \
                        (narrow_chain ? r4dchain_gemm_i8a8_narrow<f, nt_, mw_, fk_, sb_>        \
@@ -2655,9 +2641,7 @@ extern "C" int r4d_rad_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
     uint32_t kw = 1u;
     if (ff <= 1024 && ngrp >= 8u) kw = (nt <= 2u && (ngrp % 8u) == 0u) ? 8u : 4u;
     else if (ngrp >= 4u) kw = 2u;
-    const uint32_t lds_bytes = 2u * kw * nt * 1024u;
-    const bool use_chain = i8_kpar_chain_ok(r4d_geti_or(a, "chain", 0) != 0, M, nblk, 2u * kw,
-                                            lds_bytes);
+    const bool use_chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const dim3 gr(use_chain ? nblk : r4d_cliff_rows(nblk, 1u, 2u * kw));
     int rc = RAD_OK;
 #define R4D_I8G_EMIT(KW_, NT_, CH_)                                                              \
@@ -2735,8 +2719,7 @@ extern "C" int r4d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream stream) {
     const bool asked_chain = r4d_geti_or(a, "chain", 0) != 0;
     int rc = RAD_OK;
     if ((ngrp == 24u && nblk <= 32u) || (ngrp == 16u && nblk <= 64u)) {
-        const uint32_t lds_bytes = (ngrp - 8u) * 2048u;
-        const bool use_chain = i8_kpar_chain_ok(asked_chain, M, nblk, ngrp, lds_bytes);
+        const bool use_chain = asked_chain && r4d_chain_rows_ok(M);
         const dim3 gr(use_chain ? nblk : r4d_cliff_rows(nblk, 1u, ngrp));
 #define R4D_I8Q2_EMIT(KW_, NT_, CH_)                                                             \
         rc = R4D_EMIT(stream, (gemm_i8_kpar2_quant_fp8_single_kernel<KW_, NT_, CH_>), gr,        \
@@ -2771,8 +2754,7 @@ extern "C" int r4d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream stream) {
     else if (ngrp >= 4u) kw = 4u;
     else if (ngrp >= 2u) kw = 2u;
     const uint32_t kRedT = (kw <= 4u) ? nt : (nt < 2u ? nt : 2u);
-    const uint32_t lds_bytes = 2u * kw * kRedT * 1024u;
-    const bool use_chain = i8_kpar_chain_ok(asked_chain, M, nblk, 2u * kw, lds_bytes);
+    const bool use_chain = asked_chain && r4d_chain_rows_ok(M);
     const dim3 gr(use_chain ? nblk : r4d_cliff_rows(nblk, 1u, 2u * kw));
 #define R4D_I8Q_EMIT(KW_, NT_, CH_)                                                              \
     rc = R4D_EMIT(stream, (gemm_i8_kpar_quant_fp8_kernel<KW_, NT_, CH_>), gr,                    \
@@ -2889,9 +2871,7 @@ extern "C" int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream strea
     else if (ngrp >= 4u) kw = 4u;
     else if (ngrp >= 2u) kw = 2u;
     const uint32_t nblk = (uint32_t)(N / 16);
-    const uint32_t lds_bytes = kw > 1u ? (kw - 1u) * nt * 1024u : 0u;
-    const bool use_chain = i8_kpar_chain_ok(r4d_geti_or(a, "chain", 0) != 0, M, nblk, kw,
-                                            lds_bytes);
+    const bool use_chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const dim3 gr(use_chain ? nblk : r4d_cliff_rows(nblk, 1u, kw));
 #define R4D_I8R_EMIT(KW_, NT_, SG_, CH_)                                                         \
     rc = R4D_EMIT(stream, (gemm_i8_kpar_relu2_had_i8g_kernel<KW_, NT_, SG_, CH_>), gr,           \
@@ -2999,8 +2979,7 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, kBlock, 1u, sg_, ch_>),              \
                   gr_, dim3((kw_) * kWave), 0, S, (uint32_t)K, (uint32_t)M)
 #define R4D_I8M(kw_, sg_) do {                                                                 \
-    const uint32_t lds_b_ = (kw_) > 1u ? ((kw_) - 1u) * 1024u : 0u;                            \
-    if (i8_kpar_chain_ok(chain, M, blocks, kw_, lds_b_))                                       \
+    if (chain && r4d_chain_rows_ok(M))                                                         \
         R4D_I8M_E(kw_, sg_, r4dchain, dim3(blocks));                                           \
     else                                                                                       \
         R4D_I8M_E(kw_, sg_, R4dUnchained, dim3(r4d_cliff_rows(blocks, 1u, kw_)));              \

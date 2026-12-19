@@ -695,13 +695,8 @@ struct Stream {
     bool            frontier_open = false;
     bool            prev_chained = false;
     /* Consecutive packets published without the HSA barrier bit (chained or overlap): capped at
-     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds, and
-     * bounded by cumulative waves/blocks so spinning chained blocks cannot starve an upstream
-     * chained kernel of CU slots. */
+     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds. */
     uint32_t        unbarred = 0;
-    uint64_t        unbarred_waves = 0;
-    uint64_t        unbarred_blocks = 0;
-    bool            large_lds_inflight = false;
     /* Whether a packet that adds nothing to the counter (a plain kernel) may still be running: one
      * launched since the last packet whose barrier bit held it behind everything before. A chained
      * kernel's wait covers only chained blocks, so while this is set the next one keeps its bit. */
@@ -1499,10 +1494,11 @@ inline bool chain_bare(const Stream* s) {
  * once. Nothing advances from there: Qwen3.8-27B prefilling beside Gemma 4 12B decoding, both on
  * the same two R9700, stopped within 12 s.
  *
- * So on a card that more than one engine has claimed (a_cards_claim), a chained packet
- * keeps its barrier bit while a collective's packet may be running on its queue. Only the
- * collectives' own blocks then wait on the card for another card; everything else waiting there
- * waits for kernels that finish by themselves. An engine alone on its cards pays nothing. */
+ * So a chained packet keeps its barrier bit while a collective's packet may be running on its
+ * queue. Only the collectives' own blocks then wait on the card for another card; everything else
+ * waiting there waits for kernels that finish by themselves. Those need no bound on how many slots
+ * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
+ * a chained block holds a slot, every block it waits for already holds one or has finished. */
 std::atomic<int> g_card_claims[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
@@ -1522,22 +1518,6 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
     auto n = [](uint32_t g, uint16_t b) { return b ? (uint64_t)((g + b - 1u) / b) : 1u; };
     return n(p->grid_size_x, p->workgroup_size_x) * n(p->grid_size_y, p->workgroup_size_y) *
            n(p->grid_size_z, p->workgroup_size_z);
-}
-inline uint64_t waves_of(const hsa_kernel_dispatch_packet_t* p) {
-    const uint64_t t = (uint64_t)std::max<uint16_t>(p->workgroup_size_x, 1u) *
-                       (uint64_t)std::max<uint16_t>(p->workgroup_size_y, 1u) *
-                       (uint64_t)std::max<uint16_t>(p->workgroup_size_z, 1u);
-    return blocks_of(p) * ((t + 31u) / 32u);
-}
-inline bool chain_room(const Stream* s, const hsa_kernel_dispatch_packet_t* p,
-                       uint64_t pkt_blocks, uint64_t pkt_waves) {
-    const uint64_t ncu = (s->ord < (int)G().dev.size() && G().dev[(size_t)s->ord].n_cu >= 16u)
-                             ? (uint64_t)G().dev[(size_t)s->ord].n_cu
-                             : 16u;
-    const uint64_t max_w = ncu * 6u;
-    const uint64_t max_b = (s->large_lds_inflight || p->group_segment_size > 32768u)
-                               ? ncu : ncu * 2u;
-    return s->unbarred_waves + pkt_waves <= max_w && s->unbarred_blocks + pkt_blocks <= max_b;
 }
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
@@ -1580,9 +1560,6 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     if (rc < 0) { s->unlock(); return rc; }
     s->prev_chained = false;
     s->unbarred = 0;
-    s->unbarred_waves = 0;
-    s->unbarred_blocks = 0;
-    s->large_lds_inflight = false;
     s->plain_inflight = false;
     s->peer_inflight = false;
     s->chain_frontier = s->chain_issued;
@@ -1674,13 +1651,10 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. Also keep the bit behind a
      * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
-     * when cumulative unbarred occupancy would exceed guaranteed CU residency, or once `unbarred`
-     * reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
-    const uint64_t pkt_blocks = blocks_of(p);
-    const uint64_t pkt_waves  = waves_of(p);
+     * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
+     * slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax &&
-                        chain_room(s, p, pkt_blocks, pkt_waves));
+                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1689,13 +1663,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
             setup);
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
-    if (chain) s->chain_issued += pkt_blocks;
+    if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
     s->unbarred = keep ? 0u : s->unbarred + 1u;
-    const bool large_lds = p->group_segment_size > 32768u;
-    s->unbarred_waves = keep ? (chain ? pkt_waves : 0u) : s->unbarred_waves + pkt_waves;
-    s->unbarred_blocks = keep ? (chain ? pkt_blocks : 0u) : s->unbarred_blocks + pkt_blocks;
-    s->large_lds_inflight = keep ? (chain && large_lds) : (s->large_lds_inflight || large_lds);
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
     s->unlock();
@@ -1831,14 +1801,10 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        const uint64_t pkt_blocks = blocks_of(p);
-        const uint64_t pkt_waves  = waves_of(p);
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind any peer collective (single- or multi-engine) and whenever
-         * cumulative unbarred work would exceed guaranteed CU residency so downstream spinning
-         * blocks cannot starve an upstream chained kernel or collective. */
+        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
+         * spinning blocks cannot starve it. */
         if (chain && s->peer_inflight) ordered = true;
-        if (chain && !ordered && !chain_room(s, p, pkt_blocks, pkt_waves)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -1857,13 +1823,9 @@ struct PlayRun {
             s->chain_frontier = s->chain_issued;
             s->frontier_open = !ordered;
         }
-        if (chain) s->chain_issued += pkt_blocks;
+        if (chain) s->chain_issued += blocks_of(p);
         s->prev_chained = chain;
         s->unbarred = ordered ? 0u : s->unbarred + 1u;
-        const bool large_lds = p->group_segment_size > 32768u;
-        s->unbarred_waves = ordered ? (chain ? pkt_waves : 0u) : s->unbarred_waves + pkt_waves;
-        s->unbarred_blocks = ordered ? (chain ? pkt_blocks : 0u) : s->unbarred_blocks + pkt_blocks;
-        s->large_lds_inflight = ordered ? (chain && large_lds) : (s->large_lds_inflight || large_lds);
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
         s->wr = idx + 1;
@@ -2213,9 +2175,6 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->frontier_open = false;
                 r->prev_chained = false;
                 r->unbarred = 0;
-                r->unbarred_waves = 0;
-                r->unbarred_blocks = 0;
-                r->large_lds_inflight = false;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
                 r->ride.handle = 0;
