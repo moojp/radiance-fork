@@ -2560,25 +2560,29 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
     return n_ok;
 }
 
-/* Compute available Tier::PeerVRAM weight budget on `tail_device` from current free VRAM,
- * reserving GpuTail's working buffers (sized to max_embd/max_ff) plus headroom. */
+/* Compute available Tier::PeerVRAM weight budget per rank on `tail_device` from current free
+ * VRAM, reserving per-sharer GpuTail working buffers plus card headroom and splitting across
+ * `sharers` TP ranks that share `tail_device`. */
 static int64_t tail_vram_budget_for(int tail_device, const Config& cfg,
-                                    int64_t max_embd = 0, int64_t max_ff = 0) {
+                                    int64_t max_embd = 0, int64_t max_ff = 0, int sharers = 1) {
     if (tail_device < 0) return 0;
     RadDeviceProps tp{};
     if (rad_dev_props(tail_device, &tp) < 0 || tp.vram_bytes <= 0) return 0;
     const int64_t MiB = (int64_t)1 << 20;
+    const int64_t n = std::max(1, sharers);
     const int64_t free_b = tp.vram_free > 0 ? tp.vram_free : tp.vram_bytes;
-    /* Working buffers on tail card: d_act + d_egu (ungated worst case) + d_qq + d_qs + d_yout
-     * plus 256 MiB for kernel scratch / AQL queue / driver drift, at least 512 MiB. */
+    /* Working buffers on tail card per sharing rank: d_act + d_egu (ungated worst case) + d_qq +
+     * d_qs + d_yout plus 256 MiB for kernel scratch / AQL queue / driver drift, at least 512 MiB. */
     const int64_t work_b =
         (int64_t)kGpuTailTileSlots * (max_embd + (max_embd / 32) * 4 + 2 * max_ff * 2 +
                                       max_ff + (max_ff / 128) * 4 + max_embd * 2) +
         256LL * MiB;
-    const int64_t reserve = cfg.gpu_tail_headroom_mib * MiB + std::max<int64_t>(512LL * MiB, work_b);
-    int64_t avail = std::max<int64_t>(0, free_b - reserve);
-    if (cfg.gpu_tail_memory_mib > 0) avail = std::min(avail, cfg.gpu_tail_memory_mib * MiB);
-    return avail;
+    const int64_t per_rank_work = std::max<int64_t>(512LL * MiB, work_b);
+    const int64_t reserve = cfg.gpu_tail_headroom_mib * MiB + n * per_rank_work;
+    int64_t total_avail = std::max<int64_t>(0, free_b - reserve);
+    if (cfg.gpu_tail_memory_mib > 0)
+        total_avail = std::min(total_avail, cfg.gpu_tail_memory_mib * MiB);
+    return total_avail / n;
 }
 
 int Engine::plan() {
@@ -2785,34 +2789,44 @@ int Engine::plan() {
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
         }
-        /* Tier::PeerVRAM (--gpu-tail): probe which routed trunk layers the peer card can execute
-         * with compatible weight layouts, and compute the current peer VRAM weight budget. */
+        /* Tier::PeerVRAM (--gpu-tail): probe which routed trunk layers each peer card can execute
+         * with compatible weight layouts, count ranks sharing each peer card, and split the peer
+         * VRAM weight budget cleanly across sharers. */
         const char* p2p_env = getenv("RADIANCE_GPU_TAIL_P2P");
         const char* chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
         const bool want_gt_p2p = !(chk_env && atoi(chk_env) > 0) &&
                                  (!p2p_env || atoi(p2p_env) != 0);
+        std::vector<int> peer_n_ok(ranks_.size(), 0);
+        std::map<int, int> tail_sharers;
         for (size_t i = 0; i < ranks_.size(); ++i) {
             if (ranks_[i]->tail_device < 0) continue;
-            const int n_ok = peer_layer_eligibility(ranks_[i]->program, *reg_, plugin_options_,
-                                                    ranks_[i]->tail_device, &peer_layers[i],
-                                                    &peer_embd[i], &peer_ff[i]);
-            if (n_ok > 0) {
+            peer_n_ok[i] = peer_layer_eligibility(ranks_[i]->program, *reg_, plugin_options_,
+                                                  ranks_[i]->tail_device, &peer_layers[i],
+                                                  &peer_embd[i], &peer_ff[i]);
+            if (peer_n_ok[i] > 0) tail_sharers[ranks_[i]->tail_device]++;
+        }
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (ranks_[i]->tail_device < 0) continue;
+            const int td = ranks_[i]->tail_device;
+            if (peer_n_ok[i] > 0) {
+                const int sh = std::max(1, tail_sharers[td]);
                 ranks_[i]->tail_vram_budget =
-                    tail_vram_budget_for(ranks_[i]->tail_device, cfg_, peer_embd[i], peer_ff[i]);
+                    tail_vram_budget_for(td, cfg_, peer_embd[i], peer_ff[i], sh);
                 peer_budget[i] = ranks_[i]->tail_vram_budget;
                 if (peer_budget[i] > 0 && want_gt_p2p && peer_embd[i] > 0 &&
-                    rad_dev_peer_access(ranks_[i]->tail_device, ranks_[i]->device) == 1) {
+                    rad_dev_peer_access(td, ranks_[i]->device) == 1) {
                     /* Budget rank-side P2P output plane + control word ahead of VRAM split. */
                     facts[i].staging += (int64_t)kGpuTailTileSlots * peer_embd[i] * 2 + (1LL << 20);
                 }
-                RAD_INFO("gpu tail: rank %d -> card %d: %d routed layer(s) eligible, peer VRAM "
-                         "weight budget %s", ranks_[i]->index, ranks_[i]->tail_device, n_ok,
-                         humanb(peer_budget[i]).c_str());
+                RAD_INFO("gpu tail: rank %d -> card %d%s: %d routed layer(s) eligible, peer VRAM "
+                         "weight budget %s", ranks_[i]->index, td,
+                         sh > 1 ? fmt(" (shared by %d ranks)", sh).c_str() : "",
+                         peer_n_ok[i], humanb(peer_budget[i]).c_str());
             } else {
                 ranks_[i]->tail_vram_budget = 0;
                 RAD_WARN("gpu tail: rank %d -> card %d: no routed trunk layer has layout-compatible "
                          "device kernels on the peer card; Tier::PeerVRAM is off for this rank",
-                         ranks_[i]->index, ranks_[i]->tail_device);
+                         ranks_[i]->index, td);
             }
         }
         /* The pinned host pool and peer VRAM (--gpu-tail) are the experts' other homes, less the
@@ -2927,8 +2941,10 @@ int Engine::plan() {
                 RadDeviceProps props{};
                 if (rad_dev_props(ranks_[i]->device, &props) >= 0) facts[i].free = props.vram_free;
                 if (peer_budget[i] > 0) {
+                    const int td = ranks_[i]->tail_device;
+                    const int sh = std::max(1, tail_sharers[td]);
                     ranks_[i]->tail_vram_budget =
-                        tail_vram_budget_for(ranks_[i]->tail_device, cfg_, peer_embd[i], peer_ff[i]);
+                        tail_vram_budget_for(td, cfg_, peer_embd[i], peer_ff[i], sh);
                     peer_budget[i] = ranks_[i]->tail_vram_budget;
                 }
             }
@@ -3641,11 +3657,12 @@ int Engine::start() {
         }
         const int n_dev = rad_dev_count();
         if (n_dev < 0) return n_dev;
+        std::map<int, int> tail_sharers;
         for (int i = 0; i < cfg_.tp; ++i) {
             const int td = tail_device_of(cfg_.gpu_tail, i);
             if (td < 0) {
                 RAD_ERR("gpu tail: --gpu-tail '%s' has no valid device ordinal for rank %d "
-                        "(pass one ordinal for --tp 1 or a comma list of %d ordinals)",
+                        "(pass one ordinal shared by every rank or a comma list of %d ordinals)",
                         cfg_.gpu_tail.c_str(), i, cfg_.tp);
                 return RAD_E_INVAL;
             }
@@ -3661,20 +3678,18 @@ int Engine::start() {
                     return RAD_E_INVAL;
                 }
             }
-            for (int j = 0; j < i; ++j) {
-                if (ranks_[(size_t)j]->tail_device == td) {
-                    RAD_ERR("gpu tail: card %d is assigned as tail for both rank %d and rank %d",
-                            td, j, i);
-                    return RAD_E_INVAL;
-                }
-            }
             RadDeviceProps tp{};
             if (const int st = rad_dev_props(td, &tp); st < 0 || tp.vram_bytes <= 0) {
                 RAD_ERR("gpu tail: card %d is unusable: %s", td, rad_dev_last_error());
                 return st < 0 ? st : RAD_E_UNSUPPORTED;
             }
             ranks_[(size_t)i]->tail_device = td;
-            ranks_[(size_t)i]->tail_vram_budget = tail_vram_budget_for(td, cfg_);
+            tail_sharers[td]++;
+        }
+        for (int i = 0; i < cfg_.tp; ++i) {
+            const int td = ranks_[(size_t)i]->tail_device;
+            ranks_[(size_t)i]->tail_vram_budget =
+                tail_vram_budget_for(td, cfg_, 0, 0, std::max(1, tail_sharers[td]));
         }
     }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.

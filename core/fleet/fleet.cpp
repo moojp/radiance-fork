@@ -3287,18 +3287,19 @@ void Fleet::load_op(Model& m) {
             for (int c : chosen) need[c] = guess;
             std::vector<int> all_cards = chosen;
             if (!cfg.gpu_tail.empty()) {
+                std::map<int, int> tail_cnt;
                 for (int ri = 0; ri < (int)chosen.size(); ++ri) {
                     const int tc = tail_device_of(cfg.gpu_tail, ri);
-                    if (tc < 0) continue;
-                    if (need.find(tc) == need.end()) {
-                        int64_t tguess = guess;
-                        if (const int64_t tcap = smallest_card({ tc }); tcap != INT64_MAX)
-                            tguess = std::min(tguess, tcap / 10 * 9);
-                        if (cfg.gpu_tail_memory_mib > 0)
-                            tguess = std::min(tguess, cfg.gpu_tail_memory_mib * ((int64_t)1 << 20));
-                        need[tc] = tguess;
-                        all_cards.push_back(tc);
-                    }
+                    if (tc >= 0 && need.find(tc) == need.end()) tail_cnt[tc]++;
+                }
+                for (const auto& [tc, cnt] : tail_cnt) {
+                    int64_t tguess = guess <= INT64_MAX / cnt ? guess * cnt : INT64_MAX;
+                    if (const int64_t tcap = smallest_card({ tc }); tcap != INT64_MAX)
+                        tguess = std::min(tguess, tcap / 10 * 9);
+                    if (cfg.gpu_tail_memory_mib > 0)
+                        tguess = std::min(tguess, cfg.gpu_tail_memory_mib * ((int64_t)1 << 20));
+                    need[tc] = tguess;
+                    all_cards.push_back(tc);
                 }
             }
             std::string w;

@@ -838,6 +838,10 @@ GtBucketKernels* GpuTail::get_bucket(const GtLayer& L, int64_t ne_eff) {
     auto it = bucket_cache_.find(key);
     if (it != bucket_cache_.end()) return it->second.ready ? &it->second : nullptr;
 
+    /* Serialize cold-path plugin kernel selection/init when multiple TP ranks share one tail GPU. */
+    static std::mutex g_init_mu;
+    std::lock_guard<std::mutex> init_lk(g_init_mu);
+
     GtBucketKernels& bk = bucket_cache_[key];
     const Program& P = *cfg_.program;
     const Registry::RowFilter gu_filt = gt_layout_filter(P, *L.gu_op);
@@ -880,6 +884,8 @@ GtKernelInst* GpuTail::get_quant(const GtLayer& L, int64_t T) {
     auto& bands = q_bands_[key];
     auto& insts = q_inst_[key];
     if (bands.empty()) {
+        static std::mutex g_qinit_mu;
+        std::lock_guard<std::mutex> init_lk(g_qinit_mu);
         Geometry qg = L.q_op->base;
         bands = tail_reg_->build_bands("gated_had_quant_i8g", "M", 1, kGpuTailTileSlots, qg);
         insts.resize(bands.size());

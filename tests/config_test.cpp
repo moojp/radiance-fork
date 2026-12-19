@@ -14,6 +14,7 @@
 
 #include "rad_core.h"
 #include "diag/diag.h"
+#include "runtime/tail.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -2233,16 +2234,22 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
 TEST(gpu_tail_flags_parse_and_refuse_invalid_lists) {
     CHECK_EQ(parse_fresh({ "--gpu-tail", "0" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1" }), RAD_OK);
-    CHECK_EQ(parse_fresh({ "--gpu-tail", "1,0,1,0" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "1,0,1,0" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "-1" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "1," }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "64" }), RAD_E_INVAL);
-    const std::string dup = stderr_of([] { parse_fresh({ "--gpu-tail", "0,0" }); });
-    CHECK(dup.find("card of its own") != std::string::npos);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--gpu-tail-headroom-mib", "1048576" }), RAD_OK);
     CHECK_EQ(parse_fresh({ "--gpu-tail-headroom-mib", "1048577" }), RAD_E_INVAL);
+    /* Single ordinal broadcasts to every TP rank; comma list indexes per rank. */
+    CHECK_EQ(tail_device_of("0", 0), 0);
+    CHECK_EQ(tail_device_of("0", 1), 0);
+    CHECK_EQ(tail_device_of("2,3", 0), 2);
+    CHECK_EQ(tail_device_of("2,3", 1), 3);
+    CHECK_EQ(tail_device_of("2,3", 2), -1);
+    CHECK_EQ(tail_device_of("0,0", 1), 0);
 }
 
 RAD_TEST_MAIN()
