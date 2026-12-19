@@ -104,6 +104,71 @@ int gemm_f32_tile(RadStream stream, const RadTensor& x, const RadTensor& w, cons
                     w.stride[0], y.stride[0], (int)m, (int)n, (int)k);
 }
 
+// V adjacent original lanes per physical lane. Preserve per-column,
+// per-token 160-step FP32 FMA order, then use exactly the XOR tree in
+// gen_wave_sum32. The final log2(V) steps use local registers.
+template <int V, int R, int C, int U, class CH>
+__global__ __launch_bounds__(128) void router_pair_kernel(const uint16_t* __restrict__ x,
+                                                          const uint16_t* __restrict__ w,
+                                                          float* __restrict__ y, int xp, int wp, int yp) {
+    static_assert((V == 2 || V == 4) && 6 % R == 0 && 384 % (4 * V * C) == 0 && 160 % U == 0);
+    using Vec = uint32_t __attribute__((ext_vector_type(V / 2)));
+    constexpr int W = 32 / V;
+    const uint32_t lane = threadIdx.x % W;
+    const uint32_t c0 = (blockIdx.x * (4 * V) + threadIdx.x / W) * C;
+    const uint32_t r0 = blockIdx.y * R;
+    if (CH::on) gen_chain_wait();
+    float out[R][C][V] = {};
+#pragma unroll 1
+    for (unsigned i = 0; i < 160; i += U) {
+        Vec b[U][C], a[U][R];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+#pragma unroll
+            for (int c = 0; c < C; c++)
+                b[u][c] = *(const Vec*)(w + (c0 + c) * wp + V * lane + 32u * (i + u));
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                a[u][r] = *(const Vec*)(x + (r0 + r) * xp + V * lane + 32u * (i + u));
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++)
+#pragma unroll
+            for (int j = 0; j < V; j++)
+#pragma unroll
+                for (int r = 0; r < R; r++)
+#pragma unroll
+                    for (int c = 0; c < C; c++)
+                        out[r][c][j] =
+                            fmaf(bf16_to_f32(uint16_t(a[u][r][j / 2] >> (16 * (j & 1)))),
+                                 bf16_to_f32(uint16_t(b[u][c][j / 2] >> (16 * (j & 1)))), out[r][c][j]);
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+#pragma unroll
+            for (int mask = W / 2; mask; mask /= 2)
+#pragma unroll
+                for (int j = 0; j < V; j++)
+                    out[r][c][j] += __shfl_xor(out[r][c][j], mask, 32);
+#pragma unroll
+            for (int mask = V / 2; mask; mask /= 2)
+#pragma unroll
+                for (int j = 0; j < mask; j++)
+                    out[r][c][j] += out[r][c][j + mask];
+            if (!lane) y[(r0 + r) * yp + c0 + c] = out[r][c][0];
+        }
+    }
+    if (CH::on) gen_chain_done();
+}
+template <int V, int R, int C, int U, class CH>
+int router_pair(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y) {
+    return GEN_EMIT(stream, (router_pair_kernel<V, R, C, U, CH>), dim3(384u / (4 * V * C), 6u / R),
+                    dim3(128), 0, (const uint16_t*)x.data, (const uint16_t*)w.data, (float*)y.data,
+                    (int)x.stride[0], (int)w.stride[0], (int)y.stride[0]);
+}
+
 int gemm_f32_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const auto &x = a->t[0], &w = a->t[1], &y = a->t[2];
@@ -125,6 +190,12 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     const long rows = x.shape[0];
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
+    if (w_bf16 && rows == 6 && n == 384 && k == 5120 && x.stride[0] <= 65536 && y.stride[0] <= 65536 &&
+        w.stride[0] <= 65536 && !(x.stride[0] % 4) && !(w.stride[0] % 4) && !(uintptr_t(x.data) & 7) &&
+        !(uintptr_t(w.data) & 7)) {
+        return chain ? router_pair<2, 2, 2, 16, r4dchain>(stream, x, w, y)
+                     : router_pair<2, 2, 2, 16, GenUnchained>(stream, x, w, y);
+    }
     if (w_bf16) {
         if (n <= 8) return gemm_f32_tile<4, 1, 1, true>(stream, x, w, y, n, k, chain);
         if (rows <= 16 || (rows < 64 && n < 128))

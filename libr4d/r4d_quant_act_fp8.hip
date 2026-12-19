@@ -307,6 +307,55 @@ __global__ __launch_bounds__(THR) void r4dchain_quant_act_fp8_g32_v8(R4D_QAF32_V
 #undef R4D_QAF32_V8_PARAMS
 #undef R4D_QAF_PARAMS
 
+// Hadamard-128 INT8: one 32-lane wave per independent block. Whole groups only.
+// No cross-wave reduction and no changed normalization or integer rounding.
+template <class Chain, int Waves>
+__global__ __launch_bounds__(32 * Waves) void verify_had_rows(const uint16_t* __restrict__ x,
+                                                              uint8_t* __restrict__ q,
+                                                              float* __restrict__ s, uint32_t nkb,
+                                                              uint32_t x_ld, uint32_t q_ld,
+                                                              uint32_t s_ld) {
+    if (Chain::on) r4d_chain_wait_vec();
+    const uint32_t row = blockIdx.x, lane = threadIdx.x & 31u;
+    const uint32_t kb = blockIdx.y * Waves + (threadIdx.x >> 5u);
+    if (kb < nkb) {
+        const uint32_t c0 = kb * 128u + lane * 4u;
+        const uint2 p = *(const uint2*)(x + row * x_ld + c0);
+        float v[4] = {__uint_as_float(p.x << 16), __uint_as_float(p.x & 0xffff0000u),
+                      __uint_as_float(p.y << 16), __uint_as_float(p.y & 0xffff0000u)};
+        r4d_fwht_wave<128>(v, int(lane));
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            m = fmaxf(m, fabsf(v[j]));
+        m = r4d_wave_max(m);
+        float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        if (lane == 0) s[row * s_ld + kb] = sc;
+        float inv = 1.0f / sc;
+        uint32_t out = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int code = (int)rintf(fminf(fmaxf(v[j] * inv, -127.0f), 127.0f));
+            out |= (uint32_t(code) & 0xffu) << (8 * j);
+        }
+        *(uint32_t*)(q + row * q_ld + c0) = out;
+    }
+    if (Chain::on) r4d_chain_done();
+}
+template <class Chain, int Waves>
+int verify_had_emit(const RadTensor* x, const RadTensor* q, const RadTensor* sc, uint32_t nkb,
+                    uint32_t xp, uint32_t qp, uint32_t sp, RadStream stream) {
+    return R4D_EMIT(stream, (verify_had_rows<Chain, Waves>),
+                    dim3(uint32_t(q->shape[0]), (nkb + Waves - 1u) / Waves), dim3(32u * Waves), 0,
+                    (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, nkb, xp, qp, sp);
+}
+template <int Waves>
+int verify_had_send(bool ch, const RadTensor* x, const RadTensor* q, const RadTensor* sc, uint32_t nkb,
+                    uint32_t xp, uint32_t qp, uint32_t sp, RadStream stream) {
+    if (ch) return verify_had_emit<r4dchain, Waves>(x, q, sc, nkb, xp, qp, sp, stream);
+    return verify_had_emit<R4dUnchained, Waves>(x, q, sc, nkb, xp, qp, sp, stream);
+}
+
 }  // namespace
 
 extern "C" int r4d_quant_act_fp8_group(void) { return (int)kGroup; }
@@ -435,6 +484,21 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     if (xp < 0 || qp < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
     const bool ue8m0 = !i8 && r4d_geti_or(a, "ue8m0", 0) != 0;
+    if (rot && i8 && !wide && !g32 && grp == 128 &&
+        ((M >= 3 && M <= 6 && (K == 1280 || K == 2048 || K == 4096 || K == 5120 || K == 8192)) ||
+         (M == 36 && K == 2304)) &&
+        xp >= K && xp <= 65536 && !(xp % 4) && qp >= K && qp <= 65536 && !(qp % 4) && sp >= nkb &&
+        sp <= 65536 && x->data && q->data && sc->data && r4d_aligned(x->data, 8) &&
+        r4d_aligned(q->data, 4) && r4d_aligned(sc->data, 4)) {
+        const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+        const int route = (M == 36 && K == 2304)                                                 ? 3
+                          : (M == 6 && K == 4096)                                                ? 1
+                          : ((M == 5 || M == 6) && K == 8192) || (K == 5120 && M >= 3 && M <= 6) ? 2
+                                                                                                 : 0;
+        if (route == 1) return verify_had_send<8>(ch, x, q, sc, nkb, xp, qp, sp, stream);
+        if (route == 2) return verify_had_send<4>(ch, x, q, sc, nkb, xp, qp, sp, stream);
+        if (route == 3) return verify_had_send<2>(ch, x, q, sc, nkb, xp, qp, sp, stream);
+    }
     const int e = quant_act_fp8_launch(r4d_addr(x), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
                                        r4d_geti_or(a, "chain", 0) != 0, wide, g32, ue8m0);
