@@ -11797,6 +11797,79 @@ static void check_logits_i8_numerics() {
 #endif
 }
 
+static void check_logits_verify_numerics() {
+    std::printf("== logits_gemm_bf16_verify, gemm by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_verify_bf16");
+    if (!fn) { fail("r3d_rad_logits_gemm_verify_bf16 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct G { long long M, N, K; };
+    for (const G& g : { G{ 1, 1000, 640 }, G{ 2, 1000, 640 }, G{ 3, 130, 264 }, G{ 4, 257, 512 },
+                        G{ 7, 100, 520 }, G{ 8, 1000, 1024 }, G{ 9, 257, 640 },
+                        G{ 15, 130, 264 }, G{ 16, 1000, 6656 }, G{ 16, 33, 16 } }) {
+        char what[96];
+        std::snprintf(what, sizeof what, "logits_gemm_bf16_verify, M %lld N %lld K %lld", g.M, g.N, g.K);
+        uint32_t st = 0x2B7u + (uint32_t)g.N;
+        std::vector<uint16_t> x((size_t)(g.M * g.K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<uint16_t> wv((size_t)(g.N * g.K));
+        for (auto& v : wv) { st = st * 1664525u + 1013904223u;
+                             v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<double> ref((size_t)(g.M * g.N), 0.0);
+        for (long long m = 0; m < g.M; ++m)
+            for (long long n = 0; n < g.N; ++n) {
+                double acc = 0.0;
+                for (long long k = 0; k < g.K; ++k)
+                    acc += (double)bf16_to_f32(x[(size_t)(m * g.K + k)]) *
+                           (double)bf16_to_f32(wv[(size_t)(n * g.K + k)]);
+                ref[(size_t)(m * g.N + n)] = acc;
+            }
+        std::vector<float> ynan((size_t)(g.M * g.N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, g.M, g.K),
+                           dense(dv.put_vec(wv), RAD_BF16, g.N, g.K),
+                           dense(dv.put_vec(ynan), RAD_F32, g.M, g.N) };
+        std::vector<RadParam> p = { pi("M", g.M), pi("n_vocab", g.N), pi("n_embd", g.K), ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, t, 3, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        auto y = StDevScope::get_vec<float>(t[2].data, ynan.size());
+        double num = 0.0, den = 0.0;
+        long long nonfinite = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (!std::isfinite(y[i])) { ++nonfinite; continue; }
+            num += ((double)y[i] - ref[i]) * ((double)y[i] - ref[i]);
+            den += ref[i] * ref[i];
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        if (nonfinite == 0 && rel <= 1e-5) ok("%s: rel_l2 %.2e", what, rel);
+        else fail("%s: rel_l2 %.2e (tolerance 1e-5), %lld non-finite of %zu", what, rel, nonfinite, y.size());
+    }
+    {
+        const long long M = 17, N = 1000, K = 640;
+        uint32_t st = 0x2B7u + (uint32_t)N;
+        std::vector<uint16_t> x((size_t)(M * K)), wv((size_t)(N * K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        for (auto& v : wv) { st = st * 1664525u + 1013904223u;
+                             v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<float> ynan((size_t)(M * N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, M, K),
+                           dense(dv.put_vec(wv), RAD_BF16, N, K),
+                           dense(dv.put_vec(ynan), RAD_F32, M, N) };
+        std::vector<RadParam> p = { pi("M", M), pi("n_vocab", N), pi("n_embd", K), ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, t, 3, p);
+        if (rc != 0) ok("verify row refused M=17 (rc %d)", rc);
+        else fail("verify row took M=17");
+    }
+#endif
+}
+
 /* ---- logits_gemm bench (M 1..16) --------------------------------------------------------------
  * Timed bandwidth bench for the vocab head rows at the verify shapes, enabled only by
  * R3D_LOGITS_BENCH (unset or "0" returns immediately). The weight is a plain bf16 N x K head
@@ -16665,6 +16738,7 @@ int main(int argc, char** argv) {
         check_rope_rows_roundtrip_numerics();
         check_router_scored_topk_numerics();
         check_logits_gemm_wmma_numerics();
+        check_logits_verify_numerics();
         check_gemm_device_weight();
         check_gemm_bf16_ragged_numerics();
 

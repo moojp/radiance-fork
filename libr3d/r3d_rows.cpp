@@ -2309,6 +2309,9 @@ static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1
  * band the way the halo pair does. */
 extern "C" int r3dh_rad_logits_gemm_cols(const RadArgs*, RadStream);
 static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dtype", "bf16") };
+/* r3d_logits_verify_bf16.hip: the head streamed once for up to 16 activation rows, activations in LDS. */
+static const RadConstraint cLogitsVerify[] = { C_GE("M", 2), C_LE("M", 16), C_GE("n_vocab", 65536),
+                                               C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t halo_rad_moe_scatter_scratch(const RadArgs*);
@@ -4881,6 +4884,11 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
     "17 <= M <= 64, dense rows, n_embd a multiple of 16",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
     R3D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, halo_rad_logits_gemm_bf16_wmma, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+ROW_DEV_NOTUNE("logits_gemm_bf16_verify", "logits_gemm", "vocab",
+    "the lm_head projection at the verify step: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
+    "M from 2 to 16, n_vocab >= 65536, n_embd a multiple of 8. A wave a vocabulary column, 4 columns at once, the activation staged to LDS in 512-k chunks and read as 16 B vectors, each weight byte read once for every row",
+    "bf16 x and lm_head, v_dot2_f32_bf16 (two products a rounding), fp32 accumulate k ascending a lane then a 32-lane butterfly, F32 LOGITS OUT; against the halo row about 1e-6 relative",
+    R3D_PRIO_VOCAB_M1 + 12, cLogitsVerify, r3d_rad_logits_gemm_verify_bf16, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
