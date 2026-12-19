@@ -79,6 +79,9 @@ set(R3D_UNITS
   # The w8a8 wave-matrix arm at prefill heights (17 <= M <= 127): two 16-row tiles a wave, the
   # weight column reused over the tiles, the group term the reference.
   "r3d_gemm_w8a8_nt_m64|"
+  # libhalo's wa8 tiled family: the w4a8 prefill and w8a8 large-M forms over one templated
+  # kernel, the rows' tile axis naming the compiled arms.
+  "r3dh_gemm_wa8_tiled|"
   # The int8 trunk GEMM (i8a8, i8a8h): the same wave-matrix walk over row-major codes, the
   # activation's scale per (row, group) and a bf16 weight scale, at every M.
   "r3d_gemm_i8a8|"

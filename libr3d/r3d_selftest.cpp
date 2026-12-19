@@ -9175,6 +9175,165 @@ static void check_w2a8_halo_numerics() {
 #endif
 }
 
+/* ---- gemm_nt_q w8a8 / w4a8 at decode heights, by value against libref -------------------------
+ * Gemma-4's MTP drafter issues gemm_nt_q {N=1024 K=5632 group=128 dtype=w8a8} at M=1: K = 44*128
+ * satisfies the row's K % 128 band, but the dispatcher's chunk 2048 / mt_for(M) does not divide it
+ * (2048 at M=1, 1024 at M=2), and the kernel refused at issue -- the band-coverage gap the
+ * dispatchers' MT=16 fallback closes: the finest tile's chunk is the 128 group, which divides every
+ * K the band admits, and staging zero-fills rows r >= M while the store masks m < M, so MT = 16
+ * serves any M <= 16 as-is. The exact failing geometry runs here at M=1 and M=2 over both grids,
+ * against libref's gemm_nt_q on the same operands; M=4 at the same K is the control, where mt_for's
+ * chunk (512) divides and the fallback must not fire. The device's output is bf16 and the oracle's
+ * f32, so the sums differ only by the store's rounding: 3e-3 relative L2 leaves room for it and
+ * still separates a misplaced scale, group or row. */
+#ifdef RAD_HAVE_HIP
+/* One gemm_nt_q w8a8/w4a8 case by value against libref: the operands drawn from `seed` in the
+ * container's stored forms, `fn` and the reference run on the same bytes, rel_l2 <= 3e-3. */
+struct Inta8Case { long long M, N, K; uint32_t seed; bool w4; const char* what; };
+static void run_inta8_case(moenum::Launch fn, const RefOpGuard& ref, const Inta8Case& cs) {
+    using namespace moenum;
+    const long long M = cs.M, N = cs.N, K = cs.K;
+    const long long kb = K / 128;
+    const char* what = cs.what;
+
+    /* The operands in the container's stored forms: a in the step order (any draw -- libref
+     * and the kernel un-permute the same map), one f32 activation scale a row, the codes
+     * (two an I4 byte, the first in the low nibble), one f16 scale a (row, 128 of K). */
+    StLcg32 rng(cs.seed);
+    std::vector<int8_t> ha((size_t)(M * K));
+    for (auto& x : ha) x = (int8_t)((int)rng.next_u32() % 255 - 127);
+    std::vector<float> has((size_t)M);
+    for (auto& x : has) x = 0.05f + 0.9f * ((float)(rng.next_u32() >> 8) / 16777216.0f);
+    std::vector<uint8_t> hb;
+    if (cs.w4) {
+        hb.resize((size_t)(N * K / 2));
+        for (size_t j = 0; j < hb.size(); ++j) {
+            const int c0 = (int)(rng.next_hi24() % 15u) - 7;
+            const int c1 = (int)(rng.next_hi24() % 15u) - 7;
+            hb[j] = (uint8_t)(((uint32_t)c0 & 0xFu) | (((uint32_t)c1 & 0xFu) << 4));
+        }
+    } else {
+        hb.resize((size_t)(N * K));
+        for (auto& x : hb) x = (uint8_t)((int)rng.next_u32() % 255 - 127);
+    }
+    std::vector<uint16_t> hbs((size_t)(N * kb));
+    for (auto& x : hbs) x = f32_to_f16(rng.next_sym(1.0f));
+
+    std::vector<float> yref((size_t)(M * N), -1.0f);
+    const RadTensor rt[7] = {
+        dense(ha.data(), RAD_I8, M, K), dense(has.data(), RAD_F32, M, 1),
+        dense(hb.data(), cs.w4 ? RAD_I4 : RAD_I8, N, K), dense(hbs.data(), RAD_F16, N, kb),
+        dense(yref.data(), RAD_F32, M, N), RadTensor{}, RadTensor{}
+    };
+    const std::vector<RadParam> rp = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128),
+                                       ps("dtype", cs.w4 ? "w4a8" : "w8a8") };
+    const int rrc = launch_nosync(ref.rk->launch, rt, 7, rp);
+    if (rrc != RAD_OK) { fail("%s: the reference returned %d", what, rrc); return; }
+
+    Dev dv;
+    std::vector<uint8_t> nanf((size_t)(M * N) * 2, 0xff);
+    void* da  = dv.put_vec(ha);
+    void* das = dv.put_vec(has);
+    void* db  = dv.put_vec(hb);
+    void* dbs = dv.put_vec(hbs);
+    void* dy  = dv.put_vec(nanf);
+    if (!da || !das || !db || !dbs || !dy) { fail("%s: hipMalloc failed", what); return; }
+    const RadTensor yt[7] = {
+        dense(da, RAD_I8, M, K), dense(das, RAD_F32, M, 1),
+        dense(db, cs.w4 ? RAD_I4 : RAD_I8, N, K), dense(dbs, RAD_F16, N, kb),
+        dense(dy, RAD_BF16, M, N), RadTensor{}, RadTensor{}
+    };
+    const int rc = launch_nosync(fn, yt, 7, rp);
+    const hipError_t le = hipGetLastError();
+    const int sync = (int)hipDeviceSynchronize();
+    if (rc != RAD_OK || le != hipSuccess || sync != hipSuccess) {
+        fail("%s: the launch returned %d (last error %d, sync %d)", what, rc, (int)le, sync);
+        return;
+    }
+    std::vector<uint16_t> y((size_t)(M * N));
+    if (hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost) != hipSuccess) {
+        fail("%s: copying y back failed", what); return;
+    }
+    double num = 0, den = 0, worst = 0;
+    long long nan = 0;
+    for (size_t i = 0; i < y.size(); ++i) {
+        const double v = bf16_to_f32(y[i]), r = (double)yref[i];
+        if (v != v || r != r) { ++nan; continue; }
+        const double d = v - r;
+        num += d * d; den += r * r; worst = std::max(worst, std::fabs(d));
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    if (!nan && rel <= 3e-3)
+        ok("%s: rel_l2 %.2e over %lld outputs (worst |d| %.3g)", what, rel,
+           (long long)y.size(), worst);
+    else
+        fail("%s: rel_l2 %.2e, %lld NaN (of %lld), worst |d| %.3g", what, rel, nan,
+             (long long)y.size(), worst);
+}
+#endif
+
+static void check_inta8_m16_numerics() {
+    std::printf("== gemm_nt_q w8a8/w4a8 m16, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the inta8 m16 rows are not run");
+#else
+    using namespace moenum;
+    auto fn8 = (Launch)dlsym(g_h, "r3d_rad_gemm_nt_q_w8a8_m16");
+    auto fn4 = (Launch)dlsym(g_h, "r3d_rad_gemm_nt_q_w4a8_m16");
+    if (!fn8 || !fn4) { fail("the w8a8/w4a8 m16 launches are missing (%p, %p)", (void*)fn8, (void*)fn4); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("gemm_nt_q")) return;
+
+    const Inta8Case cases[] = {
+        { 1, 1024, 5632, 0x1A8001u, false, "w8a8, the MTP drafter's geometry, M 1 N 1024 K 5632" },
+        { 2, 1024, 5632, 0x1A8002u, false, "w8a8, the MTP drafter's geometry, M 2 N 1024 K 5632" },
+        { 4, 1024, 5632, 0x1A8004u, false, "w8a8 control, M 4 N 1024 K 5632 (mt_for's chunk divides)" },
+        { 1, 1024, 5632, 0x2A8001u, true,  "w4a8 twin, M 1 N 1024 K 5632" },
+        { 2, 1024, 5632, 0x2A8002u, true,  "w4a8 twin, M 2 N 1024 K 5632" },
+        { 4, 1024, 5632, 0x2A8004u, true,  "w4a8 twin control, M 4 N 1024 K 5632" },
+    };
+    for (const auto& cs : cases) run_inta8_case(cs.w4 ? fn4 : fn8, ref, cs);
+#endif
+}
+
+/* ---- gemm_w4a8_prefill / gemm_w8a8_tiled (libhalo's wa8 tiled kernel), by value against libref --
+ * The kernel reads libr3d's stored form -- row-major codes and the plain f16 scale plane, the m16
+ * rows' -- and builds libhalo's fragment order in LDS; the activation's step order is undone on the
+ * way in. Gemma 4 31B's K = 5376 = 42*128 is not a multiple of the 2048-wide chunks other rows
+ * use; M 17 is the band's first height and ragged against every BM, 129 and 300 are ragged at
+ * larger tiles; N 1024 is a multiple of every variant's BN (256 at most). Both launches run at
+ * every M, though the table gives w8a8 to the m16/m64 rows below 128. */
+static void check_wa8_tiled_numerics() {
+    std::printf("== gemm_w4a8_prefill / gemm_w8a8_tiled, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the wa8 tiled rows are not run");
+#else
+    using namespace moenum;
+    auto fn4 = (Launch)dlsym(g_h, "r3dh_rad_gemm_w4a8_prefill");
+    auto fn8 = (Launch)dlsym(g_h, "r3dh_rad_gemm_w8a8_tiled");
+    if (!fn8 || !fn4) { fail("the wa8 tiled launches are missing (%p, %p)", (void*)fn4, (void*)fn8); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("gemm_nt_q")) return;
+    const Inta8Case cases[] = {
+        {  17, 1024, 5376, 0x3A8011u, true,  "w4a8 prefill, M 17 N 1024 K 5376" },
+        {  64, 1024, 5376, 0x3A8040u, true,  "w4a8 prefill, M 64 N 1024 K 5376" },
+        { 129, 1024, 5376, 0x3A8081u, true,  "w4a8 prefill, M 129 N 1024 K 5376" },
+        { 256, 1024, 5376, 0x3A8100u, true,  "w4a8 prefill, M 256 N 1024 K 5376" },
+        { 300, 1024, 5376, 0x3A812Cu, true,  "w4a8 prefill, M 300 N 1024 K 5376" },
+        {  17, 1024, 5376, 0x4A8011u, false, "w8a8 tiled, M 17 N 1024 K 5376" },
+        {  64, 1024, 5376, 0x4A8040u, false, "w8a8 tiled, M 64 N 1024 K 5376" },
+        { 129, 1024, 5376, 0x4A8081u, false, "w8a8 tiled, M 129 N 1024 K 5376" },
+        { 256, 1024, 5376, 0x4A8100u, false, "w8a8 tiled, M 256 N 1024 K 5376" },
+        { 300, 1024, 5376, 0x4A812Cu, false, "w8a8 tiled, M 300 N 1024 K 5376" },
+    };
+    for (const auto& cs : cases) run_inta8_case(cs.w4 ? fn4 : fn8, ref, cs);
+#endif
+}
+
 /* moe_gemm_iqr against gemm_nt_q_iqr_m64 over the same expert buffers, by value (cases from
  * libhalo's selftest plus Gemma 4 26B-A4B's two geometries at 16 experts). */
 static void check_moe_iqr_numerics() {
@@ -9733,6 +9892,8 @@ int main(int argc, char** argv) {
         check_dflash_markov_numerics();
         check_dflash_tree_numerics();
         check_w2a8_halo_numerics();
+        check_inta8_m16_numerics();
+        check_wa8_tiled_numerics();
         check_gelu_softcap_numerics();
         check_norm_join_numerics();
         check_gate_had_numerics();

@@ -411,6 +411,19 @@ static int gemm_tune_valid_m64(const RadParam* p, int n_p, const RadParam* c, in
     return K % (sk * 128) == 0;
 }
 
+/* libhalo's wa8 tile-arm tables, verbatim: the "tile" axis names the compiled arms a tuner may
+ * pick; 0 is the BM 128 x BN 256 default both kernels share. */
+static const int64_t kTileArms[] = { 0, 6, 10, 12, 57, 59, 114, 124, 125, 126, 128, 129, 138, 139, 146 };
+static const RadTunable tGemmTiled[] = {
+  { "tile", kTileArms, NELEM(kTileArms), 0,
+    "compiled tile arm; 0 is BM 128 x BN 256, libhalo's own default" },
+};
+static const int64_t kPrefillArms[] = { 0, 2, 3, 5, 6, 8, 9, 10, 13, 14, 27, 28, 29, 30 };
+static const RadTunable tGemmPrefill[] = {
+  { "tile", kPrefillArms, NELEM(kPrefillArms), 0,
+    "compiled tile arm; 0 is BM 128 x BN 256, libhalo's own default" },
+};
+
 /* The chosen point, read back. `TUNE` falls back to the axis's default when the core appended
  * nothing, so a caller with no tuned key runs what an untuned install runs. */
 static long long tune_i(const RadArgs* a, const RadTunable* t, int n, const char* key) {
@@ -496,6 +509,42 @@ extern "C" void r3dh_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) {
     out->nt  = TUNE(a, tHaloGemmSkinny, "nt");
 }
 extern "C" void halo_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) { r3dh_cfg_gemm(a, out); }
+
+/* The tuned point of libhalo's wa8 tiled family (r3dh_gemm_wa8_tiled.hip reads it; r3dh_args.h
+ * declares it; the struct is HaloTileCfg's layout, as R3dhGemmCfg above is HaloGemmCfg's). Maps a
+ * compiled tile arm to its (BM, BN) -- the only copy of this map; a call checks `N % BN`, so a
+ * wrong BN here would silently compute a wrong answer. */
+struct R3dhTileCfg { int variant; int bm; int bn; };
+static void tile_bmbn(int arm, int prefill, R3dhTileCfg* out) {
+    struct Arm { int v, bm, bn; };
+    static const Arm tiled[] = {
+        { 0, 128, 256 }, { 6,  64, 256 }, { 10,  96, 256 }, { 12,  96, 128 }, { 57, 160, 128 },
+        { 59, 128, 128 }, { 114, 80, 128 }, { 124, 64, 128 }, { 125, 112, 128 },
+        { 126, 160, 128 }, { 128, 32, 128 }, { 129, 48, 128 }, { 138, 48, 256 },
+        { 139, 112, 256 }, { 146, 144, 128 },
+    };
+    /* Every prefill arm listed is a shape ablation of BM 128 x BN 256 except the four that say
+     * otherwise in their own name. */
+    static const Arm pf[] = {
+        { 0, 128, 256 }, { 2, 128, 256 }, { 3, 128, 256 }, { 5, 128, 256 }, { 6, 128, 256 },
+        { 8,  64, 256 }, { 9,  96, 256 }, { 10, 128, 128 }, { 13, 64, 256 }, { 14, 256, 128 },
+        { 27, 128, 256 }, { 28, 128, 256 }, { 29, 128, 256 }, { 30, 128, 256 },
+    };
+    const Arm* t = prefill ? pf : tiled;
+    const int  n = prefill ? NELEM(pf) : NELEM(tiled);
+    for (int i = 0; i < n; ++i)
+        if (t[i].v == arm) { out->variant = arm; out->bm = t[i].bm; out->bn = t[i].bn; return; }
+    /* An unknown arm falls back to the default rather than guessing a tile width. The loader
+     * refuses a default outside its value list, so arm 0 is always reachable. */
+    out->variant = 0; out->bm = 128; out->bn = 256;
+}
+
+extern "C" void r3dh_cfg_tiled(const RadArgs* a, R3dhTileCfg* out) {
+    tile_bmbn(TUNE(a, tGemmTiled, "tile"), 0, out);
+}
+extern "C" void r3dh_cfg_prefill(const RadArgs* a, R3dhTileCfg* out) {
+    tile_bmbn(TUNE(a, tGemmPrefill, "tile"), 1, out);
+}
 
 /* ------------------------------------------------------------------- all-reduce launch geometry
  *
@@ -973,6 +1022,29 @@ static const RadConstraint cGemmQW8A8M16[]  = { C_IN("dtype", "w8a8"),
 static const RadConstraint cGemmQW8A8M64[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 17), C_LE("M", 127),
                                                 C_DIV("K", 128), C_GE("N", 1) };
+/* libhalo's wa8 tiled family (r3dh_gemm_wa8_tiled.hip): the prefill and large-M forms of the
+ * w4a8/w8a8 GEMMs. libhalo's kernels read the weight in the fragment order its halo_rad_layout_w4
+ * / _w8a8 hooks repack it into; here the kernel reads libr3d's stored form instead (row-major
+ * codes and the plain f16 scale plane, as the m16/m64 rows do) and builds the fragment order in
+ * LDS, because a weight is stored once and a packed form would move the decode rows with it. So
+ * the rows carry no layout hook and take the m16 rows' shape hook (the same operands). libhalo's
+ * bands -- the group is the kernel's 128-K scale group -- and priorities (prefill 40 above tiled
+ * 30), which sit below the m16/m64 rows (R3D_PRIO_GEMM_FP8): w4a8 is m16 to M 16 and the prefill
+ * row above; w8a8 is m16 to 16, m64 to 127 and the tiled row above. libhalo's gemm_w4a8_tiled
+ * is not registered: on w4a8 the prefill row outranks it, and its w4a8_asym arm reads a zero
+ * packed beside the scale that libr3d's planes do not carry (gemm_nt_q_w2a8_tiled serves that
+ * dtype, in its own stored form). */
+extern "C" int r3dh_rad_gemm_w4a8_prefill(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_w8a8_tiled(const RadArgs*, RadStream);
+static const RadConstraint cGemmW4A8Prefill[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
+    C_EQ("group", 128), C_IN("dtype", "w4a8"),
+};
+static const RadConstraint cGemmW8A8Tiled[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
+    C_EQ("group", 128), C_IN("dtype", "w8a8"),
+};
+
 
 /* The tiled bf16 GEMM at prefill heights. M >= 17 complements cGemmM16's M <= 16, so the two rows
  * never compete for a band: the skinny shape (a wave a run of columns, the weight streamed through
@@ -2518,6 +2590,21 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from four 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
     "I8 a in the step order with an f32 scale per row, I8 codes b with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum; M > 16 is declared out. The tune's impl axis picks the arm: 0 = the dot2 pair path, 1 = the 16x16x16 wave matrix",
     R3D_PRIO_GEMM_FP8, cGemmQW8A8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_w8a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8),
+
+/* libhalo's wa8 tiled family above (constraints and tables): below the m16/m64 rows, which keep
+ * the decode and mid bands. Weight in libr3d's stored form, so no layout hook and the m16 rows'
+ * shape hook. */
+ROW_DEV("gemm_w4a8_prefill", "gemm_nt_q", "gemm",
+    "the 4-bit GEMM for PREFILL row counts, where the matrix pipe rather than the weight stream is the constraint: the activation is stored half-major in LDS so one ds_load_b128 fetches two k steps, and the group fold is plain v_fmac_f32 so the VOPD packer can pair it; the plain weight rows are put into fragment order on their way to LDS",
+    "any M; N a multiple of the variant's BN (256 at the default); K a multiple of the scale group; the weight as stored (row-major codes, plain f16 scale plane) and the activation in the step order, as gemm_nt_q_w4a8_m16 reads them",
+    "int8 A with an f32 per-row scale, signed 4-bit W with an f16 scale per 128 K, bf16 C",
+    40, cGemmW4A8Prefill, ROW(tGemmPrefill), nullptr, nullptr, nullptr, r3dh_rad_gemm_w4a8_prefill, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8, nullptr),
+
+ROW_DEV("gemm_w8a8_tiled", "gemm_nt_q", "gemm",
+    "the 8-bit GEMM tiled for large M; inherits the 4-bit kernel's unpack-at-staging path, whose LDS buffer already holds bytes",
+    "any M; N a multiple of 256; K a multiple of the scale group; the weight as stored (row-major codes, plain f16 scale plane), as gemm_nt_q_w8a8_m16 reads it",
+    "int8 A with an f32 per-row scale, int8 W with an f16 scale per 128 K, bf16 C",
+    30, cGemmW8A8Tiled, ROW(tGemmTiled), nullptr, nullptr, nullptr, r3dh_rad_gemm_w8a8_tiled, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8),
 
  ROW_DEV_NOTUNE("gemm_nt_q_w8a8_m64", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at prefill heights: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
