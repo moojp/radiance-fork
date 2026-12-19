@@ -2961,4 +2961,39 @@ TEST(optional_op_declines_host_only_match_on_device_backend) {
     }
 }
 
+TEST(a_same_name_u2_plane_view_is_a_row_selection) {
+    Registry reg;
+    reg.set_no_device_code(true);
+    auto sources = [](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name != "w") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&out->enc, "zero", RAD_U8, 1, 128);
+        out->rank = 2;
+        out->shape[0] = 32;
+        out->shape[1] = 256;
+        return RAD_OK;
+    };
+    Builder b(reg, make_meta(), make_ctx());
+    b.set_sources(sources);
+    RadWeightDecl d{};
+    d.dtype = RAD_U2;
+    d.rank = 2;
+    d.shape[0] = 32;
+    d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN;
+    d.shard = RAD_SHARD_NONE;
+    d.group = rad_group_layer(0);
+    d.planes = "codes";
+    REQUIRE(b.decl_weight("w", &d) != RAD_NULL_HANDLE);
+    d.shape[0] = 16;
+    d.source = "w";
+    const rad_weight view = b.decl_weight("w", &d);
+    REQUIRE(view != RAD_NULL_HANDLE);
+    CHECK_EQ(b.program().weight(view)->select_of, (int64_t)32);
+    int32_t order[16];
+    for (int i = 0; i < 16; ++i) order[i] = 31 - i;
+    CHECK_OK(b.weight_row_order(view, order, 16));
+    CHECK_OK(b.finish());
+}
+
 RAD_TEST_MAIN()

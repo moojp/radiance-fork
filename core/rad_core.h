@@ -186,6 +186,8 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* Source row count for a shorter view; 0 means no selection. */
+    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;

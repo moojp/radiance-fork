@@ -1125,8 +1125,8 @@ int r3d_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const uint32_t D = act_dt(p, n_p);
     const RadOpdDesc list[] = {
         opd(D, M, N), opd((uint32_t)RAD_I32, M, R), opd((uint32_t)RAD_F32, M, R),
-        opd((uint32_t)RAD_F32, M, R, 2)
-    };                                                          /* x, idx, val, pairs */
+        opd((uint32_t)RAD_F32, M, R, 2), opd((uint32_t)RAD_I32, N)
+    };                                                          /* x, idx, val, pairs, ids */
     R3D_PICK(list);
 }
 /* Group-limited sigmoid routing: the group form of router_sigmoid_topk. The geometry's bounds are

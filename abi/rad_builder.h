@@ -735,15 +735,8 @@ int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, 
 rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
                             const RadWeightDecl* d, int64_t row_off);
 
-/* A whole weight read with its rows in another order: declared row i is the container's row
- * `order[i]` (element `order[i]` of a vector). `order` is a permutation of [0, n), n the declared
- * dim 0 (a vector's length). The loader copies the rows, so such a weight is never served from the
- * container in place (the file and mapped tiers). For a weight of whole-byte elements declared
- * RAD_SHARD_NONE with no stacked parts: a one-plane weight (a bf16 router, an f32 per-expert
- * vector) or a view of a block-quantised matrix (IQ8R codes, and its scale planes) whose declared
- * rows are the entry's. A plugin that relabels its routed experts (rad_expert_profile) permutes
- * its router so: a GEMM row and a vector element are computed independently, so the logits come
- * out permuted exactly. Additive export; RAD_ABI_VERSION does not move. */
+/* Declare row i as container row `order[i]`: a permutation or a shorter view's selection.
+ * The loader copies rows; whole-byte, unsharded, unstacked weights only. */
 int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n);
 
 /* The decode-hot expert ranking the engine was given (--expert-profile): layer `layer`'s share of

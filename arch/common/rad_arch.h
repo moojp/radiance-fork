@@ -479,18 +479,14 @@ inline rad_weight decl_w_alias(RadBuilder* b, rad_weight base, const char* name,
     return rad_weight_alias(b, base, name, &d, row_off);
 }
 
-/* A view: `planes` of the logical weight `source` (null: the weight named `name`), declared at
- * what they select: one plane's own dtype and extents, or for several planes the codes dtype and
- * the logical extents (RadWeightDecl::source, spec §4.3). A block-fp8 linear is one stored weight
- * that gemm_nt_q takes as two operands, so it is declared twice over `<base>.weight`: codes as
- * `<base>.weight`, scales as `<base>.scale`. Every view takes the weight's movement group. */
+/* A view of `source` (null: the same entry), at the selected planes and extents. */
 inline rad_weight decl_view(RadBuilder* b, const char* name, const char* source,
                             const char* planes, uint32_t dtype,
                             std::initializer_list<int64_t> shape, int access, int shard,
                             RadWeightGroup group, const int64_t* row_parts = nullptr,
                             int n_row_parts = 0) {
     RadWeightDecl d = weight_decl(dtype, shape, access, shard, group, row_parts, n_row_parts);
-    d.source = source;
+    d.source = source ? source : name;
     d.planes = planes;
     return rad_decl_weight(b, name, &d);
 }

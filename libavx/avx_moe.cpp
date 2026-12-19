@@ -1460,6 +1460,8 @@ AVX_KERNEL(row_topk) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *idx = &a->t[1], *val = &a->t[2];
     const RadTensor* pairs = rad_arg_in(a, 3);
+    /* `ids`: column c reports ids[c] (a shortlist head's token ids) in place of c + vocab_off. */
+    const RadTensor* ids = rad_arg_in(a, 4);
     const int64_t off = p_int(a, "vocab_off", 0);
     const int64_t N = p_int(a, "N", x->rank >= 2 ? x->shape[x->rank - 1] : 0);
     const int64_t R = p_int(a, "R", 1);
@@ -1467,6 +1469,9 @@ AVX_KERNEL(row_topk) {
     const int64_t M = numel(x) / N;
     if (M <= 0 || numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
     if (pairs && (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2)) return RAD_E_SHAPE;
+    if (ids && (ids->dtype != RAD_I32 || numel(ids) < N || laststride(ids) != 1))
+        return RAD_E_SHAPE;
+    const int32_t* const tab = ids ? (const int32_t*)ids->data : nullptr;
 
     AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
@@ -1476,7 +1481,7 @@ AVX_KERNEL(row_topk) {
         int64_t pi = -1;
         for (int64_t r = 0; r < R; ++r) {
             const bool ok = topk_next_f32(v, N, &pv, &pi);
-            const int64_t id = ok ? pi + off : -1;
+            const int64_t id = !ok ? -1 : tab ? (int64_t)tab[pi] : pi + off;
             st_int_dt(idx->dtype, idx->data, rowoff(idx, m, R) + r * laststride(idx), id);
             stt(val, rowoff(val, m, R) + r * laststride(val), ok ? pv : -INFINITY);
             if (pairs) {

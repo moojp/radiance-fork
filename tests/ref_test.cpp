@@ -9669,6 +9669,19 @@ TEST(op_row_topk) {
     CHECK_EQ(val.at(1), 3.0f);
 }
 
+/* An ascending id table maps columns to token ids. */
+TEST(op_row_topk_reports_an_ids_table) {
+    T x(RAD_F32, {1, 4}); x.f({3, 1, 3, 2});
+    T ids(RAD_I32, {4}); ids.n({42, 50, 77, 100});
+    T idx(RAD_I32, {1, 2}), val(RAD_F32, {1, 2});
+    CHECK_OK(run("row_topk", A().t(x).t(idx).t(val).tnull().t(ids)
+                            .i("M", 1).i("N", 4).i("R", 2).i("vocab_off", 500).s("dtype", "f32")));
+    CHECK_EQ(idx.iat(0), 42LL);
+    CHECK_EQ(idx.iat(1), 77LL);
+    CHECK_EQ(val.at(0), 3.0f);
+    CHECK_EQ(val.at(1), 3.0f);
+}
+
 /* ================================================================== gated delta net */
 TEST(op_gdn_conv_prep) {
     /* One sequence, two tokens, one head each of k and v, all width 1, conv width 2 with the

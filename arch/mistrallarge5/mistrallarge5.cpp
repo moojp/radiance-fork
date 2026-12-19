@@ -71,8 +71,10 @@
 #include "rad_block_vision.h"
 #include "rad_block_ml5_mtp.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -394,6 +396,8 @@ struct Model {
     WideReadout      readout{};
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
     bool         want_mtp = false, have_mtp = false;
+    /* Optional MTP shortlist; empty means the whole vocabulary. */
+    std::vector<int32_t> draft_vocab;
     Ml5Mtp       mtp{};
     Sdsa         mtp_sdsa{};
     Sdsa::Config mtp_sdsa_cfg{};
@@ -529,6 +533,37 @@ static WideWrite::Src write_src(Names& nm, int i, const char* conn) {
  * same blocks as the trunk's, over the same scratch, binding the same core and index cache groups
  * at its own layer, its weights under `mtp_layers.0` and its declared names under the `mtp` scope.
  * Declared after the trunk's head, in the order draft_pass issues it. */
+/* Read ranked token ids; zero rows means all usable ids. */
+static int read_draft_vocab(const RadModelMeta* meta, const Geom& g, std::vector<int32_t>* out) {
+    out->clear();
+    const char* path = rad_param_gets(meta->options, meta->n_options, "draft-vocab", "");
+    if (!path || !*path) return RAD_OK;
+    const int64_t want = rad_param_geti(meta->options, meta->n_options, "draft-vocab-rows", 0);
+    std::ifstream f(path);
+    if (!f) {
+        fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' cannot be read\n", path);
+        return RAD_E_INVAL;
+    }
+    std::vector<uint8_t> seen((size_t)g.n_vocab_all, 0);
+    for (long long id; (want <= 0 || (int64_t)out->size() < want) && (f >> id);)
+        if (id >= 0 && id < (long long)g.n_vocab_all && !seen[(size_t)id]) {
+            seen[(size_t)id] = 1;
+            out->push_back((int32_t)id);
+        }
+    if ((int64_t)out->size() < Ml5Mtp::kDraftTopR) {
+        fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' has too few usable ids\n", path);
+        return RAD_E_INVAL;
+    }
+    const size_t n = out->size() / 16 * 16;
+    if (n < (size_t)Ml5Mtp::kDraftTopR) {
+        out->clear();
+        return RAD_OK;
+    }
+    out->resize(n);
+    std::sort(out->begin(), out->end());
+    return RAD_OK;
+}
+
 static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& g = m.g;
     const int l = (int)m.s.n_sub;
@@ -541,6 +576,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.head = m.head;
     w.act = m.act;
     w.route = m.route;
+    RAD_ARCH_TRY(read_draft_vocab(meta, g, &m.draft_vocab));
 
     const char* q2_opt = rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
     const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
@@ -552,8 +588,12 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     }
     if (!q2_off && mtp_draft_head_q2(b, Ml5Mtp::head_name(m.mtp.nm), m.nm.ckpt("output.weight"))) {
         const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
+        const bool sl = !m.draft_vocab.empty() && !vocab_head_sharded(g);
+        if (!m.draft_vocab.empty() && !sl)
+            rad_note(b, "mistrallarge5: draft-vocab needs an unsharded draft head; using the full vocabulary");
+        const int64_t sl_n = (int64_t)m.draft_vocab.size();
         const bool sh = vocab_head_sharded(g);
-        const int64_t hrows = sh ? g.n_vocab : g.n_vocab_all;
+        const int64_t hrows = sl ? sl_n : (sh ? g.n_vocab : g.n_vocab_all);
         w.dq   = decl_b(b, m.nm.f("mtp_dq"),   RAD_I8,   { g.max_logit_rows, g.n_embd });
         w.ds   = decl_b(b, m.nm.f("mtp_ds"),   RAD_F32,  { g.max_logit_rows, 1 });
         w.dsum = decl_b(b, m.nm.f("mtp_dsum"), RAD_F32,  { g.n_embd / DraftHeadQ2::W2_GROUP, dmpad });
@@ -561,6 +601,13 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         w.didx = decl_b(b, m.nm.f("mtp_didx"), RAD_I32,  { g.max_logit_rows, Ml5Mtp::kDraftTopR });
         w.dval = decl_b(b, m.nm.f("mtp_dval"), RAD_F32,  { g.max_logit_rows, Ml5Mtp::kDraftTopR });
         if (!w.dq || !w.ds || !w.dsum || !w.dlog || !w.didx || !w.dval) return RAD_E_INVAL;
+        if (sl) {
+            /* Replicate the shortlist and report its token ids. */
+            w.vocab = m.draft_vocab;
+            w.sl_ids =
+                decl_b(b, m.nm.f("mtp_draft_vocab"), RAD_I32, { sl_n }, RAD_BUF_PERSIST);
+            if (!w.sl_ids) return RAD_E_INVAL;
+        }
         if (sh) {
             w.dpair = decl_b(b, m.nm.f("mtp_dpair"), RAD_F32,
                              { g.max_logit_rows, Ml5Mtp::kDraftTopR, 2 });
@@ -577,10 +624,15 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                     RAD_BUF_PERSIST);
             if (!w.couple_draws || !w.couple_state) return RAD_E_INVAL;
         }
-    } else if (ctx->draft_coupling) {
-        fprintf(stderr, "radiance: mistrallarge5: --draft-coupling on requires mtp.draft_head.weight "
-                        "(U2) in the container\n");
-        return RAD_E_UNSUPPORTED;
+    } else {
+        if (ctx->draft_coupling) {
+            fprintf(stderr, "radiance: mistrallarge5: --draft-coupling on requires mtp.draft_head.weight "
+                            "(U2) in the container\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!m.draft_vocab.empty())
+            rad_note(b, "mistrallarge5: draft-vocab is set but the model holds no 2-bit draft "
+                        "head; the MTP head drafts over the whole vocabulary");
     }
 
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
@@ -1000,10 +1052,14 @@ static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
       "(world > 1 without vocab sharding), off always uses lm_head" },
+    { "draft-vocab", RAD_OPT_STRING, "", nullptr, 0,
+      "file of ranked token ids for the 2-bit MTP head" },
+    { "draft-vocab-rows", RAD_OPT_INT, "0", nullptr, 0,
+      "ids to select; 0 uses all (rounded down to a multiple of 16)" },
 };
-extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" int rad_plugin_option_count(void) { return 3; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &kOptions[0] : nullptr;
+    return i >= 0 && i < 3 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

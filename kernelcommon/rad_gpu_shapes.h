@@ -2081,6 +2081,7 @@ extern "C" int RAD_SHAPES_FN(shape_row_topk)(const RadParam* p, int n_p, int ope
          * int32 id memcpy'd into the first float slot beside its value, id -1 for an unfilled
          * slot. f32 because the id travels as a bit pattern while the value must be a float. */
         opd((uint32_t)RAD_F32, M, R, 2),
+        opd((uint32_t)RAD_I32, N),  /* ids */
     };
     RAD_SHAPE_PICK(l);
 }
