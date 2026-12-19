@@ -1700,6 +1700,66 @@ TEST(museglimmer_ct_refuses_a_mixed_or_malformed_iq8r_trunk) {
     CHECK_EQ(declare_rc(muse_iq8r_encs(), muse_meta_quant().meta()), RAD_E_UNSUPPORTED);
 }
 
+/* When the even TP share of n_ff cuts IQ8R's 256-column group (e.g. Muse Glimmer 1.5's 19968 =
+ * 78 * 256 at TP4 gives 4992 = 19.5 * 256), the FFN splits by whole 256-column blocks instead:
+ * ranks 0,1 take 20 blocks (5120) and ranks 2,3 take 19 blocks (4864), partitioning n_ff_all
+ * without overlap or gap. If n_ff_all itself is not a multiple of 256, declare still refuses. */
+TEST(museglimmer_ct_iq8r_splits_uneven_ffn_on_block_boundaries) {
+    MetaKV mk = muse_meta_iq8r();
+    RadModelMeta mm = *mk.meta();
+    mm.n_head = 128;      /* 128 * 8 = 1024; 256 per rank at TP4 */
+    mm.n_head_kv = 8;     /* 2 KV heads * 8 = 16 rows per rank at TP4 */
+    mm.n_ff = 19968;      /* 78 * 256: even TP4 is 4992 (not divisible by 256) */
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+
+    const int world = 4;
+    const int64_t want_lo[4] = { 0, 5120, 10240, 15104 };
+    const int64_t want_hi[4] = { 5120, 10240, 15104, 19968 };
+    int64_t covered = 0;
+
+    for (int rank = 0; rank < world; ++rank) {
+        RadBuilder b;
+        b.encs = muse_iq8r_encs();
+        RadBuildCtx ctx = muse_ctx(rank, world);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const int64_t width = want_hi[rank] - want_lo[rank];
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, width);
+        CHECK_EQ(m.g.n_ff % 256, 0);
+        CHECK_EQ(find_b(b, "gate_up")->d.shape[1], 2 * width);
+        CHECK_EQ(find_b(b, "ffn")->d.shape[1], width);
+        CHECK_EQ(find_b(b, "ffn.s8")->d.shape[1], width / 256);
+
+        const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
+        const RecWeight* dnw = find_w(b, "blk.0.ffn_down.weight");
+        REQUIRE(guw != nullptr);
+        REQUIRE(dnw != nullptr);
+        CHECK_EQ(guw->d.shape[0], 2 * width);
+        CHECK_EQ(guw->d.row_parts[0], width);
+        CHECK_EQ(guw->d.row_parts[1], width);
+        CHECK_EQ(guw->span_lo, want_lo[rank]);
+        CHECK_EQ(guw->span_hi, want_hi[rank]);
+        CHECK_EQ(dnw->d.shape[1], width);
+        CHECK_EQ(dnw->span_lo, want_lo[rank]);
+        CHECK_EQ(dnw->span_hi, want_hi[rank]);
+
+        CHECK_EQ(want_lo[rank], covered);
+        covered = want_hi[rank];
+    }
+    CHECK_EQ(covered, 19968);
+
+    /* When n_ff_all itself is not divisible by rot_group (256), declare still refuses. */
+    MetaKV bad = mk;
+    bad.m.n_ff = 19968 - 128; /* 19840: divisible by 4 (4960), not by 256 */
+    RadBuilder b_bad;
+    b_bad.encs = muse_iq8r_encs();
+    RadBuildCtx ctx_bad = muse_ctx(0, world);
+    CHECK_EQ(stderr_of_rc([&] { return museglimmer_ct::declare(&b_bad, bad.meta(), &ctx_bad); }),
+             RAD_E_UNSUPPORTED);
+}
+
 /* ==================================================================== 6. the DFlash drafter */
 
 /* The container's `draft.` config for the assistant (`muse-glimmer-assistant`): two plain
