@@ -213,8 +213,8 @@ struct MoeQ {
         int     expert_f32_scale = 0;
         double  route_scale = 1.0;
         /* With `sigmoid_router`: group-limited selection over `n_group` groups, `topk_group` kept
-         * (router_sigmoid_group_topk; Ling-3.0). 1 is GLM's single group. The fused selection and
-         * sort is single-group, so a grouped router runs the separate pair. */
+         * (router_sigmoid_group_topk; Ling-3.0). 1 is GLM's single group. With `router_fuse`,
+         * `n_group > 1` uses `router_sigmoid_group_topk_scatter` when declared. */
         int64_t n_group = 1, topk_group = 1;
         /* Clamp of the SwiGLU product (swiglu_clamped); 0 is none. */
         double  swiglu_limit = 0.0;
@@ -510,8 +510,8 @@ struct MoeQ {
     rad_op  op_router_fused = 0;
     int64_t router_fused_rows = 0;
     bool    router_fused_gate = false;
-    /* `router_sigmoid_topk_scatter` (Config::router_fuse), up to `sigmoid_scatter_rows` tokens,
-     * writing the shared gate's fill too when `sigmoid_scatter_gate`. */
+    /* `router_sigmoid[_group]_topk_scatter` (Config::router_fuse), up to `sigmoid_scatter_rows`
+     * tokens, writing the shared gate's fill too when `sigmoid_scatter_gate`. */
     rad_op  op_sigmoid_scatter = 0;
     int64_t sigmoid_scatter_rows = 0;
     bool    sigmoid_scatter_gate = false;
@@ -1006,7 +1006,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
     if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
-    if (c.n_group > 1) c.router_fuse = 0;
+    if (c.router_score) c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
     if (c.n_expert_all <= 0) c.n_expert_all = c.n_expert;
@@ -2542,11 +2542,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
     if (c.sigmoid_router && c.router_fuse) {
-        if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
-            static bool told = false;
-            if (!told) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
-                                   "selection and the sort stay separate launches");
-            told = true;
+        const bool grouped = c.n_group > 1;
+        const char* const op_name = grouped ? "router_sigmoid_group_topk_scatter"
+                                            : "router_sigmoid_topk_scatter";
+        if (!rad_op_declared(b, op_name)) {
+            static bool told[2] = { false, false };
+            if (!told[grouped ? 1 : 0])
+                rad_note(b, "no loaded library declares %s; the selection and the sort stay "
+                            "separate launches", op_name);
+            told[grouped ? 1 : 0] = true;
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows
                                        ? c.rows : kMoeSortRows / c.top_k;
@@ -2557,16 +2561,22 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            const RadParam sp[] = {
-                RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
-                RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
-                RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
-                RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
-            };
-            const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
-            op_sigmoid_scatter = rad_decl_op(b, "router_sigmoid_topk_scatter", sp, n_sp,
-                                             &glm_router.correction, 1);
+            RadParam sp[11];
+            int n_sp = 0;
+            sp[n_sp++] = RAD_RANGE("M", 1, sigmoid_scatter_rows);
+            sp[n_sp++] = RAD_INT("n_expert", c.n_expert_all);
+            sp[n_sp++] = RAD_INT("n_local", c.n_expert);
+            sp[n_sp++] = RAD_INT("top_k", c.top_k);
+            if (grouped) {
+                sp[n_sp++] = RAD_INT("n_group", c.n_group);
+                sp[n_sp++] = RAD_INT("topk_group", c.topk_group);
+            }
+            sp[n_sp++] = RAD_INT("norm", c.norm_topk);
+            sp[n_sp++] = RAD_F64("route_scale", c.route_scale);
+            sp[n_sp++] = RAD_STR("dtype", "f32");
+            sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
+            if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
+            op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
                 rad_buf wr[7] = { w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
