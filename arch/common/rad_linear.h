@@ -2207,6 +2207,7 @@ struct DenseQ {
      * the same rotation (had_quant_act_i8g at that group); the block declares that pair where it
      * would the E4M3 one. `w_rb`: a trellis on a grid of several rows a scale says how many. */
     bool       w8h = false;
+    bool       w8h_two = false;
     int64_t    g8 = RAD_SCALE_GROUP;
     int64_t    w_rb = 0;
     /* Set before declare by a block that declares the int8 activation pair such a weight reads;
@@ -2268,6 +2269,19 @@ struct DenseQ {
             return RAD_E_INVAL;
         }
         return rad_weight_shard_span(b, s, lo / RAD_SCALE_GROUP, hi / RAD_SCALE_GROUP);
+    }
+    /* This rank's columns [lo, hi) of a RAD_SHARD_COL rotated int8 weight where the even shard
+     * cuts a scale group. The (scale, scale.1) IQ8R view is at logical extents, sliced as codes
+     * are; single-scale views are sliced in scale groups. */
+    int col_span(RadBuilder* b, int64_t lo, int64_t hi) const {
+        if (!w8h) return RAD_E_UNSUPPORTED;
+        if (lo % g8 || hi % g8) {
+            fprintf(stderr, "radiance: a column span [%lld, %lld) cuts a %lld-column scale group\n",
+                    (long long)lo, (long long)hi, (long long)g8);
+            return RAD_E_INVAL;
+        }
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        return rad_weight_shard_span(b, s, w8h_two ? lo : lo / g8, w8h_two ? hi : hi / g8);
     }
     /* `gemm_nt_q` over this weight, `fp8a8`, `i8a8h` or `mxfp4a8` as it was declared, ranged
      * M 1..hi. `split_n`, when set, is the stored width a row slice takes its K split from
@@ -2360,7 +2374,7 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     RowParts rp;
     RAD_ARCH_TRY(rp.set(row_parts, 16, 1, wn, "int8 tiles"));
     return decl_w8h_views(b, wn, sn, enc, N, K, g8, false, access, shard, grp, rp,
-                          &w, &s, nullptr, &w_rb);
+                          &w, &s, &w8h_two, &w_rb);
 }
 
 /* gate_up, silu_mul and the E4M3 quantiser in one GEMM epilogue (`gemm_nt_q_gated`, an fp8a8

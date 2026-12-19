@@ -293,6 +293,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.rotated_i8 = m.iq8r || m.iqr_v4;
         if (m.rotated_i8) m.rot_group = linear_w8h_group(e0);
     }
+    /* A rotated trunk's down projection splits along K, which must land on a `rot_group`-column
+     * boundary. When the even TP share cuts a group (e.g. n_ff = 19968 = 78 * 256 at TP4 gives
+     * 4992 = 19.5 * 256) but the whole width is whole groups and at least one group a rank, split
+     * by whole groups instead: the first nb % world ranks take one group more, and the FFN
+     * all-reduce sums the partials as usual. */
+    int64_t ff_lo = 0, ff_hi = 0;
+    if (m.rotated_i8 && g.world > 1 && g.n_ff_all % m.rot_group == 0 &&
+        g.n_ff % m.rot_group != 0 && g.n_ff_all >= (int64_t)g.world * m.rot_group) {
+        const int64_t nb = g.n_ff_all / m.rot_group;
+        const int64_t base = nb / g.world, extra = nb % g.world;
+        const int64_t b0 = (int64_t)g.rank * base + std::min<int64_t>(g.rank, extra);
+        ff_lo = b0 * m.rot_group;
+        ff_hi = (b0 + base + (g.rank < extra ? 1 : 0)) * m.rot_group;
+        g.n_ff = ff_hi - ff_lo;
+    }
     if (m.rotated_i8 && (g.n_embd % m.rot_group || q_dim % m.rot_group ||
                          g.n_ff % m.rot_group)) {
         fprintf(stderr, "radiance: museglimmer: the rotated trunk's %lld-column activation group "
@@ -392,8 +407,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- calibration: the widest split input bounds the Hessian's width. */
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer,
-                               std::max({g.n_embd, q_dim * g.world, g.n_ff * g.world}),
-                               std::max({g.n_embd, q_dim * g.world, g.n_ff * g.world})));
+                               std::max({g.n_embd, q_dim * g.world, g.n_ff_all}),
+                               std::max({g.n_embd, q_dim * g.world, g.n_ff_all})));
 
     /* ---- the layers. */
     /* The attention scale stays 1/sqrt(head_dim): the query's qk_scale_factor rides the q norm's
@@ -404,7 +419,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto rot_linear = [&](int64_t l, LinearQ& L, const char* base,
                           std::initializer_list<const char*> src, int64_t n_out, int64_t n_in,
                           int shard, const ActQ& a, rad_buf y,
-                          std::initializer_list<int64_t> parts) -> int {
+                          std::initializer_list<int64_t> parts,
+                          int64_t span_lo = 0, int64_t span_hi = 0) -> int {
         if (!L.mapped) RAD_ARCH_TRY(L.probe(b, nm, g, base, src));
         const char* wn = nm.f("%s.weight", base);
         RadEncoding e{};
@@ -422,7 +438,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_DTYPE;
         }
         return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, 0,
-                         parts);
+                         parts, span_lo, span_hi);
     };
     /* The pre-norms' geometry for NormQuant, which reads `wadd` from it: this family's input
      * and pre-feed-forward norms are centered, x_hat * (1 + w), at rms_norm_eps. */
@@ -478,7 +494,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const char* const src_v = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
         if (m.rotated_i8) {
             /* q, gate, k and v read one int8 pair of the norm output: the norm's, or q's own
-             * quantiser's where the norm writes none. The three after q read it as fed. */
+             * quantiser's where the norm writes none. The three after q read it as fed. When
+             * world > n_head_kv_all, geom_from replicates KV heads and sets g.kv_off to this
+             * rank's head slice [kv_off, kv_off + kv_dim). */
+            const bool kv_repl = g.world > g.n_head_kv_all;
+            const int64_t kv_lo = kv_repl ? g.kv_off : 0;
+            const int64_t kv_hi = kv_repl ? g.kv_off + kv_dim : 0;
             ActQ h_shared = m.a_h;
             h_shared.q8_fed = h_shared.q8_rot = true;
             RAD_ARCH_TRY(rot_linear(l, lay.rq, nm.f("blk.%d.attn_q", (int)l), {src_q}, q_dim,
@@ -486,9 +507,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rot_linear(l, lay.rgate, nm.f("blk.%d.attn_gate", (int)l), {src_gate},
                                     q_dim, g.n_embd, RAD_SHARD_ROW, h_shared, m.b_gate, {}));
             RAD_ARCH_TRY(rot_linear(l, lay.rk, nm.f("blk.%d.attn_k", (int)l), {src_k}, kv_dim,
-                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_k, {}));
+                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_k, {}, kv_lo, kv_hi));
             RAD_ARCH_TRY(rot_linear(l, lay.rv, nm.f("blk.%d.attn_v", (int)l), {src_v}, kv_dim,
-                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_v, {}));
+                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_v, {}, kv_lo, kv_hi));
         } else {
             /* The linears, declared in run order after the norm that feeds them: q first, so
              * gate, k and v quantise its same norm output and, on the grouped grids, read its
@@ -610,7 +631,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * Where it is not, silu_mul writes the product and down_proj quantises it. */
             RAD_ARCH_TRY(rot_linear(l, lay.rgu, nm.f("blk.%d.ffn_gate_up", (int)l),
                                     {src_gate_ff, src_up}, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW,
-                                    m.a_h, m.b_gu, {g.n_ff, g.n_ff}));
+                                    m.a_h, m.b_gu, {g.n_ff, g.n_ff}, ff_lo, ff_hi));
             if (m.a_ffn.q8_fed)
                 RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
                                                 m.calib.records(l)));
@@ -621,7 +642,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_NOWEIGHTS),
                               {m.b_gu}, {m.b_ffn});
             RAD_ARCH_TRY(rot_linear(l, lay.rdown, nm.f("blk.%d.ffn_down", (int)l), {src_down},
-                                    g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}));
+                                    g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}, ff_lo,
+                                    ff_hi));
         } else {
             RAD_ARCH_TRY(lay.lgu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
                               {src_gate_ff, src_up},
@@ -668,7 +690,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       m.b_h, g.n_embd, g.n_embd));
             lay.cs_down = (int)m.calib.sites.size();
             RAD_ARCH_TRY(m.calib.site(b, g, l, L + ".mlp.down_proj.input", L + ".mlp.down_proj",
-                                      m.b_ffn, g.n_ff, g.n_ff * g.world));
+                                      m.b_ffn, g.n_ff, g.n_ff_all));
         }
     }
 
