@@ -1126,3 +1126,158 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }
+
+/* ==================================================================== GLP control vectors */
+namespace {
+
+/* The 4-layer model with a GLP control vector whose alpha is `scales[l]` at layer l (0: not
+ * steered), and its decode, 8-row and 40-row prefill and one-token steps, steered or not. `refuse`: an op the
+ * fake kernels refuse; `engram`: an Engram block at layer 1; `dspark`: the DSpark drafter declared
+ * (declare only, no steps). */
+struct CvRun {
+    RadBuilder b;
+    int rc = RAD_OK;
+    std::vector<float> dir, scales;
+    RadControlVector cv{};
+    std::vector<std::unique_ptr<Kit>> kits;
+    std::vector<std::unique_ptr<RadCtx>> steps;
+    CvRun(int rank, int world, std::vector<float> sc, bool steer, const char* refuse = nullptr,
+          bool engram = false, bool dspark = false)
+        : scales(std::move(sc)) {
+        Ds41Meta dm(2, false, dspark, 4, engram);
+        b.kv_block = 2;
+        if (refuse) b.refuse.insert(refuse);
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        dir.assign(4 * 256, 0.0f);
+        cv.dir = dir.data();
+        cv.scales = scales.data();
+        cv.n_embd = 256;
+        cv.n_layers = 4;
+        cv.rank = 1;
+        if (!scales.empty()) build.cvec = &cv;
+        if (dspark) build.max_spec = 3;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return; }
+        if (dspark) return;
+        kits.push_back(kit(b, { 1, 1 }, {}));
+        kits.push_back(kit(b, {}, { 8 }, 0));
+        kits.push_back(kit(b, {}, { 40 }, 0));
+        kits.push_back(kit(b, { 1 }, {}));
+        for (auto& k : kits) k->b.control_vector = steer ? 1 : 0;
+        steps = run_passes(b, deepseek41::step, { kits[0].get(), kits[1].get(), kits[2].get(), kits[3].get() },
+                           rank, world);
+    }
+};
+
+}  // namespace
+
+/* GLP's hc_fold_pre_engram site (core/cvec.cpp, read_glp), on one rank and on each of three. A
+ * vector that is loaded but not asked for changes no issued op: every step issues the stock
+ * program, op for op. A steered step issues one hc_project_mean after each steered layer's post
+ * (direction l), one single-stream hc_project on the summed attention output of each layer whose
+ * row l + 1 is steered (right behind its all-reduce on three ranks, the fused
+ * all-reduce + post given up for it), and a collapse + norm again behind each fold whose fused post
+ * collapsed the streams first; nothing else changes, and the step lint finds no new kind of
+ * hazard. The last layer steered also redoes the final collapse. Alpha 0 declares no op. With and
+ * without an Engram layer (row-sharded and gathered at three ranks), with the step trims on and the
+ * three-rank fused all-reduce + post taken where the rows fit it: the defaults, checked here. */
+TEST(ds41_glp_vector_folds_after_each_steered_layer_and_projects_the_writer_one_layer_on) {
+    CHECK_EQ(deepseek41::step_trims, 6);
+    CHECK(deepseek41::ar_pcn3);
+    CHECK(deepseek41::engram_split);
+    int redo_seen = 0, fin_seen = 0, fused_seen = 0, gath_seen = 0;
+    for (bool engram : { false, true })
+    for (const std::vector<float>& sc : { std::vector<float>{ 0, 1.5f, 1.5f, 0 },
+                                          std::vector<float>{ 0, 1, 1, 1 },
+                                          std::vector<float>{ 0, 0, 0, 0 } }) {
+        int folds = 0, writers = 0;
+        for (int l = 1; l < 4; ++l) folds += sc[(size_t)l] != 0.0f;
+        for (int l = 0; l + 1 < 4; ++l) writers += sc[(size_t)l + 1] != 0.0f;
+        for (int world : { 1, 3 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                CvRun stock(rank, world, {}, false, nullptr, engram);
+                REQUIRE_EQ(stock.rc, RAD_OK);
+                std::set<std::string> stock_lint;
+                for (std::string f : lint_step(stock.b, view(stock.steps))) {
+                    f.erase(std::remove_if(f.begin(), f.end(), [](char ch) { return ch >= '0' && ch <= '9'; }), f.end());
+                    stock_lint.insert(f);
+                }
+                CvRun off(rank, world, sc, false, nullptr, engram), on(rank, world, sc, true, nullptr, engram);
+                REQUIRE_EQ(off.rc, RAD_OK);
+                REQUIRE_EQ(on.rc, RAD_OK);
+                CHECK(steps_ok(off.steps));
+                CHECK(steps_ok(on.steps));
+                CHECK_EQ(count_op(on.b, "hc_project_mean"), folds);
+                CHECK_EQ(count_op(on.b, "hc_project"), writers);
+                if (folds == 0) CHECK_EQ(on.b.ops.size(), stock.b.ops.size());
+                const auto& m = *deepseek41::models[rank];
+                for (size_t i = 0; i < stock.steps.size(); ++i) {
+                    const auto base = issued_ops(stock.b, *stock.steps[i]);
+                    fused_seen += count_issued(base, "ar_mhc_post_collapse_rmsnorm") > 0;
+                    gath_seen += engram && world == 3 && count_issued(base, "all_gather") > 0;
+                    CHECK(issued_ops(off.b, *off.steps[i]) == base);
+                    const auto got = issued_ops(on.b, *on.steps[i]);
+                    CHECK_EQ(count_issued(got, "hc_project_mean"), folds);
+                    CHECK_EQ(count_issued(got, "hc_project"), writers);
+                    const bool fused_rows = i != 2;   /* inside kArPcnMaxRows: all but the 40-row step */
+                    int ar_f = 0, redo = 0;
+                    for (int l = 0; l < 4; ++l) {
+                        const auto& L = m.layers[(size_t)l];
+                        if (sc[(size_t)l] != 0.0f) {
+                            const bool fin = l == 3 && m.pcn_fin;
+                            fin_seen += fin;
+                            redo += fin || (l + 1 < 4 && m.layers[(size_t)l + 1].cv_cn) ||
+                                    (l + 1 < 4 && m.zero && fused_rows && m.layers[(size_t)l + 1].ar_pcn_a);
+                        }
+                        ar_f += fused_rows && L.ar_pcn_f && l + 1 < 4 && sc[(size_t)l + 1] != 0.0f;
+                    }
+                    /* the writer's layers trade the fused all-reduce + post for the pair */
+                    CHECK_EQ(count_issued(got, "ar_mhc_post_collapse_rmsnorm"),
+                             count_issued(base, "ar_mhc_post_collapse_rmsnorm") - ar_f);
+                    CHECK_EQ(got.size(), base.size() + (size_t)(folds + writers + redo + ar_f));
+                    redo_seen += redo;
+                    for (size_t k = 0; world == 3 && k < got.size(); ++k)
+                        if (got[k] == "hc_project") CHECK(k > 0 && got[k - 1] == "all_reduce");
+                }
+                std::set<std::string> got_lint;
+                for (std::string f : lint_step(on.b, view(on.steps))) {
+                    f.erase(std::remove_if(f.begin(), f.end(), [](char ch) { return ch >= '0' && ch <= '9'; }), f.end());
+                    got_lint.insert(f);
+                }
+                CHECK_EQ(new_lint(got_lint, stock_lint), (size_t)0);
+            }
+        }
+    }
+    CHECK(redo_seen > 0);   /* the fused posts are declared here, so the redo paths ran */
+    CHECK(fused_seen > 0);  /* the three-rank fused all-reduce + post ran */
+    CHECK(gath_seen > 0);   /* the row-sharded Engram projection ran */
+    CHECK(fin_seen > 0);
+}
+
+/* GLP applies a file in full or not at all (GLP.md, reader rule 8). Where either half -- the fold's
+ * hc_project_mean or the companion writer's hc_project -- resolves to no kernel, declare refuses
+ * the model rather than serve it with one half steered. */
+TEST(ds41_glp_vector_is_refused_where_the_fold_or_the_writer_has_no_kernel) {
+    for (const char* op : { "hc_project_mean", "hc_project" })
+        for (int world : { 1, 3 })
+            for (int rank = 0; rank < world; ++rank) {
+                CvRun r(rank, world, { 0, 1, 1, 1 }, true, op);
+                CHECK(r.rc < 0);
+            }
+    CvRun ok(0, 1, { 0, 1, 1, 1 }, true);
+    CHECK_OK(ok.rc);
+}
+
+/* The fold sits in the trunk only, so a GLP vector is not served beside the DSpark drafter: declare
+ * refuses the pair on every rank, and the same deployment declares with the drafter and no vector. */
+TEST(ds41_glp_vector_is_refused_beside_the_dspark_drafter) {
+    for (int world : { 1, 3 })
+        for (int rank = 0; rank < world; ++rank) {
+            CvRun both(rank, world, { 0, 1, 1, 1 }, true, nullptr, false, true);
+            CHECK_EQ(both.rc, RAD_E_UNSUPPORTED);
+            CvRun drafter(rank, world, {}, false, nullptr, false, true);
+            CHECK_OK(drafter.rc);
+            CHECK(deepseek41::models[(size_t)rank]->dsp.on);
+        }
+}
