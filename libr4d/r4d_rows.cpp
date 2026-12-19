@@ -2672,7 +2672,7 @@ static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C",
 /* The two lists are kernel arguments, 64 floats each at most (r4d_gen.hip). */
 /* No parity on `n`, which a curve table's need not have: the shim checks the sinusoid's. */
 /* The paged prefix at libr4d's block of 16, both caches bf16, up to eight query heads a KV head
- * (the shim takes 1, 2, 4 and 8). */
+ * (the shim takes 1..8). */
 static const RadConstraint cAttnPrefixSelf[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
     C_IN("kv_dtype", "bf16"),
@@ -2918,7 +2918,7 @@ ROW_DEV_NOTUNE("attn_dense_h1024_bf16", "attn_dense", "attn",
     R4D_PRIO_ONLY, cAttnDenseH1024, r4d_rad_attn_dense_wide),
 ROW_DEV_NOTUNE("attn_dense_ref_h128_bf16", "attn_dense_ref", "attn",
     "dense attention with a logit bias on target queries to reference keys",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head",
+    "head_dim 128, 1..8 query heads a KV head",
     "bf16 operands, fp32 accumulate",
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_dense_ref_h128),
 
@@ -5656,19 +5656,19 @@ ROW_DEV_NOTUNE("lora_expand_mm_wmma", "lora_expand_mm", "gemm",
     R4D_PRIO_LORA_TILED, cLoraExpand, r4d_rad_lora_expand_mm),
 ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
     "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
+    "head_dim 128, 1..8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
     "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
     R4D_PRIO_ONLY, cAttnPrefixSelf, r4d_rad_attn_prefix_self),
 
 ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "dense varlen attention over cu_seqlens, causal or bidirectional",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head",
+    "head_dim 128, 1..8 query heads a KV head",
     D_8,
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_dense_h128),
 
 ROW_DEV_NOTUNE("attn_cross_h128_bf16", "attn_cross", "attn",
     "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel",
+    "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
     D_8,
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_cross),
 

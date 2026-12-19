@@ -1842,19 +1842,19 @@ static const RadKernelInfo kKernels[] = {
 
 ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
     "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
+    "head_dim 128, 1..8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
     "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
     R3D_PRIO_ONLY, cAttnPrefixSelf, halo_rad_attn_prefix_self),
 
 ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "Dense attention over cu_seqlens, causal or bidirectional",
-    "head_dim 128, 1/2/4/8 query heads per KV head",
+    "head_dim 128, 1..8 query heads per KV head",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_dense_h128),
 
 ROW_DEV_NOTUNE("attn_cross_h128_bf16", "attn_cross", "attn",
     "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel",
+    "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_cross),
 

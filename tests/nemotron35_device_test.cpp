@@ -148,7 +148,10 @@ void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> param
     REQUIRE_OK(rad_memcpy_async(before.data(), alloc[output], before.size(), stream));
     REQUIRE_OK(rad_stream_sync(stream));
     auto invalid = dt;
-    invalid[0].shape[0] = 0;
+    if (!std::strcmp(op, "attn_dense"))
+        invalid[0].shape[1] = 1;
+    else
+        invalid[0].shape[0] = 0;
     a.t = invalid.data();
     CHECK(kg->launch(&a, stream) < 0);
     invalid = dt;
@@ -328,6 +331,37 @@ TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
         auto cu = Buffer::ids(lengths);
         compare("seg_mean_bf16_sum", {&x, cu.get(), &y},
                 {RAD_INT("M", M), RAD_INT("n", N), RAD_STR("dtype", "bf16")}, 2, 0, true);
+    }
+}
+
+TEST(nemotron35_device_attn_dense_h128_all_gqa_and_long_seq_tiles) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    for (int G : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const int M = 73, D = 128, H = G * 2;
+        Buffer q(RAD_BF16, M, H * D, H * D + 16), k(RAD_BF16, M, 2 * D, 2 * D + 8),
+            v(RAD_BF16, M, 2 * D, 2 * D + 16), o(RAD_BF16, M, H * D, H * D + 8);
+        q.fill(100 + G);
+        k.fill(200 + G);
+        v.fill(300 + G);
+        auto c = Buffer::ids({0, 1, 17, M});
+        compare("attn_dense", {&q, &k, &v, c.get(), &o},
+                {RAD_INT("M", M + 128), RAD_INT("head_dim", D), RAD_INT("gqa", G),
+                 RAD_INT("causal", 0), RAD_INT("max_seqlen", M), RAD_STR("dtype", "bf16")},
+                4, D, false);
+    }
+    // Exercise the NQB=4 long-sequence launch (max_q >= 2048 * num_seqs) for 1B (gqa 3) and 8B (gqa 4).
+    for (int G : {3, 4}) {
+        const int M = 2065, D = 128, H = G * 2;
+        Buffer q(RAD_BF16, M, H * D), k(RAD_BF16, M, 2 * D), v(RAD_BF16, M, 2 * D),
+            o(RAD_BF16, M, H * D);
+        q.fill(400 + G);
+        k.fill(500 + G);
+        v.fill(600 + G);
+        auto c = Buffer::ids({0, M});
+        compare("attn_dense", {&q, &k, &v, c.get(), &o},
+                {RAD_INT("M", M), RAD_INT("head_dim", D), RAD_INT("gqa", G), RAD_INT("causal", 0),
+                 RAD_INT("max_seqlen", M), RAD_STR("dtype", "bf16")},
+                4, D, false);
     }
 }
 
