@@ -1700,13 +1700,18 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
 #if RAD_AR_EXTENDED
         traffic_all(in, n, kTrOneShot);
 #endif
-        RAD_AR_TRY("ar_oneshot_4rank_exact",
+        RAD_AR_TRY_BEGIN
             RAD_AR_FN(ar_oneshot_4rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                        in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                        inp, out, n, in->dtype, in->rank,
                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.pub, early, early ? in->gate_ctr : 0L));
+#if RAD_AR_EXTENDED
+                                       c.pub, early, early ? in->gate_ctr : 0L, ar_chain(a, n));
+#else
+                                       c.pub, early, early ? in->gate_ctr : 0L);
+#endif
+        RAD_AR_TRY_END("ar_oneshot_4rank_exact")
         if (early) return RAD_LINK_ENDED;
     }
     return RAD_OK;
