@@ -23,7 +23,7 @@
  *
  * The checkpoint's DSpark drafter (mtp.0 .. mtp.{n-1}, when the container carries its stages as
  * blk.{n_layer}.. with `nextn_predict_layers`) runs on the block-drafter protocol: see struct Dsp.
- * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
+ * Retired dense formats are refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
 #include <arch/rad_block_moe_q.h>
 #include "rad_deepseek41_chat.h"
@@ -287,6 +287,7 @@ static int read_cfg(Cfg& c, const RadModelMeta* m) {
 
 /* ------------------------------------------------------------------ the model */
 struct Layer {
+    std::vector<int32_t> expert_order;
     int l = 0;
     int64_t r = 0;            /* compress ratio, 0 for window only */
     bool src = false, idx = false;
@@ -418,6 +419,8 @@ enum { kTrimRouteTable = 2, kTrimOnes = 4 };
 static int step_trims = kTrimRouteTable | kTrimOnes;
 
 struct Model {
+    bool custom_split = false;
+    std::vector<int32_t> trunk_order;
     Names nm{};
     Geom g{};
     Cfg c{};
@@ -972,6 +975,30 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
                 (long long)c.n_ff, world);
         return RAD_E_UNSUPPORTED;
     }
+    m.custom_split = split_given;
+    const char* rates = std::getenv("RADIANCE_DS41_EXPERT_RATES");
+    const char* order = std::getenv("RADIANCE_DS41_EXPERT_ORDER");
+    if ((!rates || !std::strcmp(rates, "1")) && order && *order) {
+        // The 1214 cook emits a little-endian int32 matrix, one permutation
+        // per trunk layer. Validate it in full before declaring any experts.
+        if (c.n_layer != 40 || c.n_expert != 384 || split_given)
+            return RAD_E_UNSUPPORTED;
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(order, "rb"), std::fclose);
+        if (!file) return RAD_E_IO;
+        uint8_t row[384 * 4];
+        for (int l = 0; l < 40; ++l) {
+            if (std::fread(row, 1, sizeof row, file.get()) != sizeof row) return RAD_E_IO;
+            bool seen[384]{};
+            for (int i = 0; i < 384; ++i) {
+                const uint8_t* q = row + 4 * i;
+                const int id = q[0] + 256 * q[1];
+                if (q[2] || q[3] || id >= 384 || seen[id]) return RAD_E_FORMAT;
+                seen[id] = true;
+                m.trunk_order.push_back(id);
+            }
+        }
+        if (std::fgetc(file.get()) != EOF || std::ferror(file.get())) return RAD_E_FORMAT;
+    }
     g.n_ff_all = c.n_ff;
     /* This rank's width of the shared expert (its buffers and the MoE block's n_ff_shared). */
     g.n_ff = sh_hi ? sh_hi - sh_lo : c.n_ff / world;
@@ -1290,6 +1317,159 @@ static void moe_names(Model& m, int l, MoeQ::Src* s) {
 }
 
 /* ------------------------------------------------------------------ one layer */
+// The router is replicated. Build the same label permutation on every rank,
+// then hand just the local interval to the expert loader. Equal splits can
+// deal each rate evenly. With uneven splits, preserve rank ownership.
+static int expert_labels(RadBuilder* b, Names& nm, int l, Layer& L, MoeQ::Config& cfg,
+                         int world, bool draft) {
+    std::vector<int> rate;
+    const int64_t n = cfg.n_expert_all;
+    DS_TRY(MoeQ::rate_groups(b, nm, l, n, &rate));
+    if (*std::max_element(rate.begin(), rate.end()) == 0) return RAD_OK;
+    auto& ids = L.expert_order;
+    ids.resize(n);
+    for (int64_t i = 0; i < n; ++i) ids[i] = (int32_t)i;
+    std::map<int, std::vector<int32_t>> groups;
+    for (auto id : ids) groups[rate[id]].push_back(id);
+    bool deal = !draft && n % world == 0;
+    for (const auto& group : groups)
+        if (group.second.size() % (2 * world)) deal = false;
+    if (deal) {
+        auto dst = ids.begin();
+        for (int rank = 0; rank < world; ++rank)
+            for (const auto& group : groups) {
+                const auto len = group.second.size() / world;
+                const auto first = group.second.begin() + rank * len;
+                dst = std::copy_n(first, len, dst);
+            }
+    } else {
+        const int64_t per = (n / world) & ~int64_t(1);
+        int64_t start = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            const int64_t len = draft ? per + (rank * 2 < n - per * world ? 2 : 0)
+                                      : n / world;
+            std::stable_sort(ids.begin() + start, ids.begin() + start + len,
+                             [&](int32_t i, int32_t j) { return rate[i] < rate[j]; });
+            start += len;
+        }
+    }
+    cfg.expert_ids = ids.data() + cfg.expert_base;
+    cfg.probed_expert = cfg.expert_ids[0];
+    return RAD_OK;
+}
+
+// DeepSeek's residual stream is BF16. A quantised expert needs its
+// own activation pair, even when all the surrounding linears use BF16.
+static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& src,
+                           MoeQ::Wire& w, bool draft) {
+    auto& cfg = src.cfg;
+    auto& nm = m.nm;
+    const auto& g = m.g;
+    const char* opt = std::getenv("RADIANCE_DS41_EXPERT_RATES");
+    // Inspect checkpoint metadata before choosing a producer. Trunk and draft
+    // may have different encodings. Probe the same checkpoint ID on every rank.
+    bool enabled = opt && !std::strcmp(opt, "1");
+    if (!opt && !cfg.calib && (draft || !m.custom_split)) {
+        RadEncoding enc{};
+        if (weight_enc(b, nm.f("blk.%d.ffn_gate_up_exps.0.weight", l), &enc)) {
+            const auto* codes = rad_enc_plane(&enc, "codes");
+            enabled = rad_enc_is(&enc, "trellis") ||
+                      (rad_enc_is(&enc, "affine") && codes &&
+                       (codes->dtype == RAD_FP4E2M1 || codes->dtype == RAD_I8));
+        }
+        if (!draft && !m.trunk_order.empty()) enabled = true;
+    }
+    cfg.allow_mxfp4 = 1;
+    if (enabled) {
+        if (!draft && m.custom_split) return RAD_E_UNSUPPORTED;
+        if (cfg.calib) return RAD_E_UNSUPPORTED;
+        if (!draft && !m.trunk_order.empty()) {
+            const auto first = m.trunk_order.begin() + l * cfg.n_expert_all;
+            L.expert_order.assign(first, first + cfg.n_expert_all);
+            cfg.expert_ids = L.expert_order.data() + cfg.expert_base;
+            cfg.probed_expert = cfg.expert_ids[0];
+        } else {
+            DS_TRY(expert_labels(b, nm, l, L, cfg, g.world, draft));
+        }
+    }
+    DS_TRY(MoeQ::probe(b, nm, l, src, &cfg));
+    if (enabled) {
+        Geom gx = g;
+        gx.w_bf16 = false;
+        const char* tag = draft ? "dspark_moe" : "moe";
+        const int64_t rows = cfg.rows;
+        const bool i8 = cfg.expert_iqr || cfg.expert_i8;
+        if (i8 || cfg.expert_mx) {
+            ActQ& input = i8 ? w.hr : w.h;
+            if (cfg.expert_mx) {
+                input.group = w.eff.group = RAD_MX_GROUP;
+                input.ue8m0 = w.eff.ue8m0 = true;
+            }
+            cfg.quantize_expert_input = 1;
+            if (!(i8 ? input.q8 : input.q)) {
+                DS_TRY(input.declare_qs(b, nm, gx, nm.f("%s_input", tag), g.n_embd,
+                                        rows, i8, !i8));
+                DS_TRY(w.eff.declare_qs(b, nm, gx, nm.f("%s_ff", tag), cfg.n_ff_exp,
+                                        rows * cfg.top_k, i8, !i8));
+            }
+            input.q8_fed = input.q8_rot = w.eff.q8_fed = w.eff.q8_rot = i8;
+        }
+        if (g.n_ff > 0) {
+            DS_TRY(L.moe.sh_gate_up.probe(b, nm, g, nm.f("blk.%d.ffn_gate_up_shexp", l),
+                                          {src.shared_mlp_gate, src.shared_mlp_up}));
+            DS_TRY(L.moe.sh_down.probe(b, nm, g, nm.f("blk.%d.ffn_down_shexp", l),
+                                       {src.shared_mlp_down}));
+            auto shared = [&](ActQ& input, int64_t width, const char* part, const LinearQ& linear) {
+                if (!linear.probed_i8) return int(RAD_OK);
+                const auto block = linear.probed_g8;
+                if (!block || width % block) return int(RAD_E_DTYPE);
+                if (input.q8) return int(input.g8 == block ? RAD_OK : RAD_E_DTYPE);
+                return input.declare_qs(b, nm, gx, nm.f("%s_%s", tag, part), width,
+                                        rows, true, false, block);
+            };
+            DS_TRY(shared(w.h, g.n_embd, "shared_in", L.moe.sh_gate_up));
+            DS_TRY(shared(w.sff, g.n_ff, "shared_ff", L.moe.sh_down));
+        }
+        DS_TRY(shared_iqr_pair(b, m, w, draft ? "dspark_" : "", rows));
+    } else {
+        DS_TRY(shared_iqr_pair(b, m, w, draft ? "dspark_" : "", cfg.rows));
+        if (draft && cfg.expert_mx && !m.dsp.ffn_q) {
+            auto& d = m.dsp;
+            const int64_t Q = d.Q, D = m.c.n_embd;
+            d.act.group = RAD_SCALE_GROUP;
+            d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
+            d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
+                             { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT);
+            if (!d.act.q || !d.act.s) return RAD_E_INVAL;
+            w.h.group = d.act.group;
+            w.h.q = d.act.q;
+            w.h.s = d.act.s;
+            w.eff.group = RAD_SCALE_GROUP;
+            w.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, m.c.n_ff },
+                             RAD_BUF_TRANSIENT);
+            w.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
+                             { Q * d.top_k, (m.c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
+                             RAD_BUF_TRANSIENT);
+            if (!w.eff.q || !w.eff.s) return RAD_E_INVAL;
+            d.ffn_q = op(b, "quant_act_fp8",
+                         { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("group", RAD_SCALE_GROUP),
+                           RAD_STR("dtype", g.dtype) },
+                         {}, { d.act.x }, { d.act.q, d.act.s });
+            if (!d.ffn_q) return RAD_E_UNSUPPORTED;
+        }
+        if ((cfg.expert_iqr || cfg.expert_i8) && !w.eff.q8)
+            DS_TRY(moe_iqr_pairs(b, m, w, draft ? "dspark_" : "", cfg.rows, cfg.top_k));
+    }
+    DS_TRY(L.moe.declare(b, nm, g, l, w, src, false, false));
+    if (!L.expert_order.empty()) {
+        const auto& r = L.moe.glm_router;
+        for (rad_weight weight : {r.projection, r.correction, r.correction_vl_w})
+            if (weight)
+                DS_TRY(rad_weight_row_order(b, weight, L.expert_order.data(), cfg.n_expert_all));
+    }
+    return RAD_OK;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1759,11 +1939,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.shared_ungated = 1;
     s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
-    DS_TRY(shared_iqr_pair(b, m, m.mw, "", g.max_tok));
-    DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
-    if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !m.mw.eff.q8)
-        DS_TRY(moe_iqr_pairs(b, m, m.mw, "", g.max_tok, c.top_k));
-    DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
+    DS_TRY(declare_experts(b, m, L, l, s, m.mw, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
 }
@@ -1774,8 +1950,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * blk.{n_layer}.. ) beside DeepSeek-V4.1-Flash-1017's `dspark.*` keys; the published UD GGUFs carry the
  * keys but no stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a
  * GGUF trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0
- * experts) by an external tool, so they arrive here as any GGUF weight does. Stages still stored as
- * MXFP4 or block fp8 are refused by name when the drafter is declared (lw(), MoeQ::probe), with
+ * experts) by an external tool, so they arrive here as any GGUF weight does. MXFP4 routed experts are detected
+ * from the checkpoint. Unsupported dense formats are refused by name, with
  * `num-speculative-tokens: 0` as the way to serve the model without them. */
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
@@ -1985,34 +2161,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
-    s.cfg.allow_mxfp4 = 1;
-    DS_TRY(shared_iqr_pair(b, m, d.mw, "dspark_", d.Q));
-    DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
-    if (s.cfg.expert_mx && !d.ffn_q) {
-        d.act.group = RAD_SCALE_GROUP;
-        d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
-        d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
-                         { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT);
-        if (!d.act.q || !d.act.s) return RAD_E_INVAL;
-        d.mw.h.group = d.act.group;
-        d.mw.h.q = d.act.q;
-        d.mw.h.s = d.act.s;
-        d.mw.eff.group = RAD_SCALE_GROUP;
-        d.mw.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, c.n_ff },
-                            RAD_BUF_TRANSIENT);
-        d.mw.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
-                            { Q * d.top_k, (c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
-                            RAD_BUF_TRANSIENT);
-        if (!d.mw.eff.q || !d.mw.eff.s) return RAD_E_INVAL;
-        d.ffn_q = op(b, "quant_act_fp8",
-                     { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("group", RAD_SCALE_GROUP),
-                       RAD_STR("dtype", g.dtype) },
-                     {}, { d.act.x }, { d.act.q, d.act.s });
-        if (!d.ffn_q) return RAD_E_UNSUPPORTED;
-    }
-    if ((s.cfg.expert_iqr || s.cfg.expert_i8) && !d.mw.eff.q8)
-        DS_TRY(moe_iqr_pairs(b, m, d.mw, "dspark_", d.Q, d.top_k));
-    DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
+    DS_TRY(declare_experts(b, m, L, l, s, d.mw, true));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     if (!L.mix_a || (!L.cn_a && !L.col_a) || !L.post_a || !L.mix_f ||
         (!L.cn_f && (!L.col_f || !L.norm_f)) || !L.post_f)
