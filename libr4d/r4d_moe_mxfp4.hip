@@ -2955,9 +2955,10 @@ int body(const RadArgs* a, RadStream stream) {
         return m.ag32 ? MX_EXPERTS(256, 1, true) : MX_EXPERTS(256, 1, false);
 #undef MX_EXPERTS
     }
-    /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's
-     * slices or ERNIE's ag32=1 shapes; elsewhere the 16-row group form. */
-    const bool pipe = (glm_prefill || ag32_fast) && m.T >= 512;
+    /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at every
+     * 128-wide activation scale and at ERNIE's uniform ag32=1 shapes; elsewhere the 16-row group
+     * form. */
+    const bool pipe = (!m.ag32 || ag32_fast) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (pipe && jobs <= 65535) {
         const long gx = ((long)m.N + 63) / 64;
