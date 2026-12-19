@@ -23,7 +23,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
-| `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
+| `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R, DFlash2 drafter |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
 | `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
@@ -152,6 +152,8 @@ Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/r
 
 ### Recursive Flint (`flint`)
 Convert with `data/recipes/flint-iq8r.recipe`, adding `data/flint-zero-bias.safetensors` (`--add`) and `deploy/chat-templates/flint-chat-template.jinja` (`--chat-template`). Uses sink attention with a 513-token sliding window; serve via `radiance.yaml` (`tp: 2`, `kv-cache-dtype: i8`).
+
+The DFlash2 drafter ([incoai/Flint-DFlash2](https://huggingface.co/incoai/Flint-DFlash2)) is bundled with `--draft-model /path/to/Flint-DFlash2` and `data/recipes/flint-iq8r-df2.recipe` in place of `flint-iq8r.recipe`. It is trained at block 8, so a container that carries it speculates at depth 7 by default (one drafter forward proposes 7 tokens, which the trunk verifies); `num-speculative-tokens: 0` serves without it. On two R9700s at `tp: 2` set `num-speculative-tokens: 3`: an 8-row verify fans out over the 256 experts and costs about three plain steps, so depth 7 does not pay (126 tok/s against 139 without the drafter), while depth 3 measured 239 tok/s (Flint 1.1, IQ8R, i8 KV, greedy, one sequence). The same drafter serves Flint 1.0 and 1.1; on 1.1 it accepted 2.1 of 7 drafts a step and 1.5 of 3.
 
 ### TranslateGemma 27B (`gemma3`)
 Its upstream chat template expects structured language-pair turns and rejects plain health-check turns at startup; set `override-chat-template: deploy/chat-templates/gemma3.jinja` and send formatted prompts to `/v1/completions` if needed.
