@@ -39409,6 +39409,8 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 4, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
+            { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
+            { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
@@ -39515,6 +39517,8 @@ static void device_phase(const Plugin& pl) {
         for (int64_t keys : { 120, 700, 2048 }) {
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 8, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 8, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 16, keys);
+            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 16, keys);
             attn_verify_bits_case(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16", 8, keys);
         }
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16");

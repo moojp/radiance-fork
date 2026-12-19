@@ -329,6 +329,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
+#if G8_MAX_DECODE_ROWS > 128
+    /* Nine to sixteen waves take sixteen (e.g. DFlash2 block_size=16 at gqa=16); a wave past
+     * the last query row computes a copy of it and stores nothing. */
+    else if (nw > 8)  G8_LAUNCH(16, 0);
+#endif
 #if G8_MAX_DECODE_ROWS > 64
     /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
      * stores nothing. */
