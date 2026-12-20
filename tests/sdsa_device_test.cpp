@@ -3,6 +3,7 @@
  *
  *   dsa_quant         (dsa_quant_pow2_e4m3)       byte-identical codes and scales
  *   kv_store_fp8ds    (kv_store_fp8ds)            byte-identical 528-byte rows, nothing else written
+ *   kv_store_streamed_fp8ds (same)                both planes byte-identical, residency map too
  *   mqa_attn_sparse   (mqa_attn_sparse_h256_*)    bf16 and fp8_ds caches, 16 and 8 heads, decode
  *                                                 (split) and prefill, against libref's f32 softmax
  *   dsa_token_score   (dsa_token_score_fp8)       the indexer at 4 heads, window 0
@@ -233,6 +234,57 @@ void kv_store_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, 
     report(fmt("kv_store_fp8ds T=%lld", (long long)T), orc == RAD_OK && grc == RAD_OK && diffs == 0,
            fmt("orc=%d grc=%d byte diffs %zu (cache incl. untouched rows)%s", orc, grc, diffs,
                extra.c_str()));
+}
+
+/* ================================================================== kv_store_streamed_fp8ds */
+
+/* The streamed FP8-DS store at the block's geometry (one-token pages): the same quantised row in
+ * the host mirror and the ring. The map covers every arm the residency claim takes: claimed blocks
+ * written, an unclaimed block claimed by its first token, a claimed slot whose block differs (not
+ * written to the ring), and a negative slot (mirror only). The map itself must match too. */
+void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& ref) {
+    const RadKernelInfo* g = r4d.row("kv_store_streamed_fp8ds");
+    const RadKernelInfo* o = ref.row("ref_kv_store_streamed");
+    if (!g || !o) { report("kv_store_streamed_fp8ds", false, "row missing"); return; }
+    const int64_t T = 17, slots = 8, row = 528;
+    std::vector<uint16_t> qkv((size_t)(T * 2 * D));
+    for (auto& v : qkv) v = rad_f32_to_bf16(nrm() * 2.0f);
+    for (int64_t d = 0; d < D && T > 2; ++d) {
+        qkv[(size_t)(1 * 2 * D + d)] = 0;                             /* a zero K */
+        qkv[(size_t)(2 * 2 * D + D + d)] = rad_f32_to_bf16(d == 5 ? 896.0f : 1.0f);
+    }
+    std::vector<int32_t> sm((size_t)T, -1), res((size_t)slots, -1), sblk((size_t)slots, -1);
+    for (int64_t t = 0; t < 6; ++t) { sm[(size_t)t] = (int32_t)t; res[(size_t)t] = (int32_t)t; sblk[(size_t)t] = (int32_t)t; }
+    for (int64_t t = 7; t < T; ++t) sm[(size_t)t] = (int32_t)t;       /* token 6 keeps -1 */
+    sm[10] = 10; sm[12] = 12;                                          /* free slots 6, 7 to claim */
+    std::vector<uint8_t> hqkv = bytes(qkv);
+    std::vector<uint8_t> hsm = bytes(sm), hres = bytes(res), hsblk = bytes(sblk);
+    std::vector<uint8_t> hkv((size_t)(slots * row), 0xa5), hhost((size_t)(T * row), 0xa5);
+    Dbuf dqkv(hqkv), dsm(hsm), dres(hres), dsblk(hsblk), dkv(hkv), dhost(hhost);
+    auto tens = [&](uint8_t* qp, uint8_t* sp, uint8_t* rp, uint8_t* bp, uint8_t* kp, uint8_t* hp) {
+        return std::vector<RadTensor>{
+            tensor(qp, RAD_BF16, { T, D }, { 2 * D, 1 }),
+            tensor(qp + D * 2, RAD_BF16, { T, D }, { 2 * D, 1 }),
+            tensor(sp, RAD_I32, { T }), tensor(kp, RAD_U8, { slots, 1, 1, row }),
+            tensor(rp, RAD_I32, { slots }),
+            tensor(hp, RAD_U8, { T, row }), tensor(bp, RAD_I32, { slots }) };
+    };
+    std::vector<RadParam> ps = { pint("M", T), pint("head_dim", D), pint("n_head_kv", 1),
+                                 pint("block_size", 1), pstr("kv_dtype", "fp8_ds") };
+    const int orc = run(o, tens(hqkv.data(), hsm.data(), res.data(), sblk.data(), hkv.data(),
+                                hhost.data()), ps);
+    const int grc = run(g, tens(dqkv.p, dsm.p, dres.p, dsblk.p, dkv.p, dhost.p), ps);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto gkv = dkv.get(), ghost = dhost.get(), gres = dres.get(), gsblk = dsblk.get();
+    size_t kvd = 0, hostd = 0, resd = 0, sbd = 0;
+    for (size_t i = 0; i < hkv.size(); ++i) kvd += gkv[i] != hkv[i];
+    for (size_t i = 0; i < hhost.size(); ++i) hostd += ghost[i] != hhost[i];
+    for (size_t i = 0; i < hres.size(); ++i) resd += (as<int32_t>(gres)[i] != as<int32_t>(res)[i]);
+    for (size_t i = 0; i < hsblk.size(); ++i) sbd += (as<int32_t>(gsblk)[i] != as<int32_t>(sblk)[i]);
+    report(fmt("kv_store_streamed_fp8ds T=%lld slots=%lld", (long long)T, (long long)slots),
+           orc == RAD_OK && grc == RAD_OK && kvd == 0 && hostd == 0 && resd == 0 && sbd == 0,
+           fmt("orc=%d grc=%d ring %zu mirror %zu res %zu slot_block %zu", orc, grc, kvd, hostd,
+               resd, sbd));
 }
 
 /* ====================================================================== mqa_attn_sparse */
@@ -578,6 +630,9 @@ int main(int argc, char** argv) {
         }
         selection_case(r4d, "kv_store_fp8ds", "kv_store_fp8ds",
                        { { "M", M }, { "head_dim", 256 }, { "block_size", 16 } }, {});
+        selection_case(r4d, "kv_store_streamed", "kv_store_streamed_fp8ds",
+                       { { "M", M }, { "head_dim", 256 }, { "n_head_kv", 1 }, { "block_size", 1 } },
+                       { { "kv_dtype", "fp8_ds" } });
         selection_case(r4d, "dsa_quant", "dsa_quant_pow2_e4m3", { { "M", M * 4 }, { "n", 128 } },
                        { { "dtype", "bf16" } });
         selection_case(r4d, "dsa_index_store", "dsa_index_store_fp8",
@@ -601,6 +656,9 @@ int main(int argc, char** argv) {
     std::printf("kv_store_fp8ds\n");
     for (int64_t T : { 1, 5, 512 }) kv_store_case(r4d, ref, T, 16 * D, false);
     kv_store_case(r4d, ref, 2048, 16 * D, perf);
+
+    std::printf("kv_store_streamed_fp8ds\n");
+    kv_store_streamed_fp8ds_case(r4d, ref);
 
     std::printf("mqa_attn_sparse\n");
     const std::vector<MqaCase> cases = {
