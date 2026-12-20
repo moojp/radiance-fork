@@ -147,6 +147,11 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         }
         auto pit = g_tp_pause.find(c);
         if (pit != g_tp_pause.end() && pit->second > 0) return true;
+        auto git = g_tp_card_gate.find(c);
+        if (git != g_tp_card_gate.end() && git->second) {
+            std::lock_guard<std::mutex> gl(git->second->mu);
+            if (git->second->writers_waiting > 0) return true;
+        }
     }
     return false;
 }
