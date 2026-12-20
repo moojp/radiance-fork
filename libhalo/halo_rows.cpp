@@ -1238,6 +1238,20 @@ static const RadConstraint cGdnChunkScan[] = {
 static const RadConstraint cGdnKktSolve[] = {
     C_EQ("head_k", 128), C_EQ("chunk", 64),
 };
+/* halo_gdp.hip: head_k is compiled in, head_v is whole 32-row slices (a wave's lanes, or the
+ * chunk kernel's two 16-row value tiles). The chunk kernel holds a block's query rows in 32 LDS
+ * rows, which 64 steps fill only at householder >= 2; `chunk` is not constrained because the
+ * kernel always blocks at 64 steps, which equals any other block to summation order. */
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
@@ -3809,6 +3823,18 @@ ROW_DEV_NOTUNE("gdn_chunk_scan_k128_v128_c64_bf16", "gdn_chunk_scan", "gdn",
     "bf16 q/k/v/A, fp32 gate/beta, bf16 out; the state cache is f32 or f16",
     HALO_PRIO_ONLY, cGdnChunkScan, halo_rad_gdn_chunk_scan),
 
+ROW_DEV_NOTUNE("gdp_update_k128_bf16", "gdp_update", "gdn",
+    "gated DeltaProduct a token at a time: decay once, householder delta steps, one read; one wave a 32-row state slice in registers",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 1..4, prefill and verify (one state a candidate)",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state, f32 arithmetic",
+    HALO_PRIO_ONLY, cGdpUpdate, halo_rad_gdp_update),
+
+ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
+    "gated DeltaProduct prefill in the chunked WY form: a parallel preamble (Gram on WMMA, (I + A)^-1 and the block's output and state weights in f32, into scratch), then the sequential scan (state products on WMMA, the weights applied in f32); without scratch, one fused kernel",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs, the split form's weights too (three products a k step); scratch about 1 KB a (token, head) at householder 3, 52 MB at 24 heads and 2048 tokens",
+    HALO_PRIO_ONLY, cGdpChunk, halo_rad_gdp_chunk, halo_rad_gdp_chunk_scratch),
+
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
     "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
@@ -5207,6 +5233,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
                 "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
                 "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+                "gdp_update_k128_bf16",
                 "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
                 "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

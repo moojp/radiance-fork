@@ -74,6 +74,7 @@ set(HALO_UNITS
   "halo_gdn_chunk_scan|"
   "halo_gdn_kkt_solve|"
   "halo_gdn_recurrent_update_k128_v128_bf16_fp32state|"
+  "halo_gdp|"
   "halo_gemm_bf16_nt_m16|"
   "halo_gemm_bf16_nt_m64|"
   "halo_gemm_bf16_nt_tiled|"

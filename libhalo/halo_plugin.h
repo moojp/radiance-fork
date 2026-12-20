@@ -1315,6 +1315,10 @@ int64_t halo_rad_mqa_attn_sparse_h256_scratch  (const RadArgs*);
 int     halo_shape_dsa_index_store             (const RadParam*, int, int operand, RadOpdDesc*);
 int     halo_shape_dsa_token_score             (const RadParam*, int, int operand, RadOpdDesc*);
 int     halo_shape_dsa_token_select            (const RadParam*, int, int operand, RadOpdDesc*);
+/* Gated DeltaProduct (halo_gdp.hip). */
+int     halo_rad_gdp_update                    (const RadArgs*, RadStream);
+int     halo_rad_gdp_chunk                     (const RadArgs*, RadStream);
+int64_t halo_rad_gdp_chunk_scratch             (const RadArgs*);
 
 }  /* extern "C" */
 
