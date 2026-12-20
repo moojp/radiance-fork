@@ -118,6 +118,9 @@ int Engine::configure_kv() {
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
             still += slot * cfg_.checkpoint_slots;
         }
+        /* The handoff pool is pinned in the next block; reserve its configured room here so a
+         * mirror gate cannot hand that memory to the mirror only for the pool to fail later. */
+        if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
     }
     for (auto& r : ranks_) {

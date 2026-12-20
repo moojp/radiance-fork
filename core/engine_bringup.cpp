@@ -3130,6 +3130,14 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
 
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    {
+        /* KV-stream mirrors and a prefill end's handoff pool are pinned after this store; count
+         * them now so choosing auto checkpoint slots cannot reserve away their headroom. */
+        KVStreamHostUse stream_host;
+        for (const auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
+        still += stream_host.sum.host_bytes;
+        if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
+    }
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since
