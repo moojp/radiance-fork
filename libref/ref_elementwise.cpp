@@ -461,6 +461,15 @@ int ref_window_order(const RadArgs* a, RadStream) {
         numel(cuw) < M + 1)
         return RAD_E_SHAPE;
     const int64_t P = crd->shape[1];
+    // A [2, patches] view retains the encoder arena's full plane pitch.
+    // RoPE reads the second component at that pitch, including on short passes.
+    const int64_t pitch = pos->rank == 2 ? pos->stride[0] : P;
+    if (pos->rank == 2) {
+        if (pos->shape[0] < 2 || pos->shape[1] < P || pos->stride[1] != 1 || pitch < P)
+            return RAD_E_SHAPE;
+    } else if (pos->rank != 1 || pos->stride[0] != 1 || numel(pos) < 2 * P) {
+        return RAD_E_SHAPE;
+    }
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     auto gx = [&](int c, int64_t p) {
         return ld_int(crd->dtype, crd->data, (int64_t)c * cs + p * ms);
@@ -473,10 +482,10 @@ int ref_window_order(const RadArgs* a, RadStream) {
             st_int(inv->dtype, inv->data, p, p);
             if (p < M) {
                 st_int(pos->dtype, pos->data, p, gx(1, p) + 1);
-                st_int(pos->dtype, pos->data, P + p, gx(0, p) + 1);
+                st_int(pos->dtype, pos->data, pitch + p, gx(0, p) + 1);
             } else {
                 st_int(pos->dtype, pos->data, p, 1);
-                st_int(pos->dtype, pos->data, P + p, 1);
+                st_int(pos->dtype, pos->data, pitch + p, 1);
             }
         }
         int64_t last = 0;
@@ -528,7 +537,7 @@ int ref_window_order(const RadArgs* a, RadStream) {
             st_int(idx->dtype, idx->data, p, p);
             st_int(inv->dtype, inv->data, p, p);
             st_int(pos->dtype, pos->data, p, 1);
-            st_int(pos->dtype, pos->data, P + p, 1);
+            st_int(pos->dtype, pos->data, pitch + p, 1);
             continue;
         }
         const int64_t r = gx(0, p), c = gx(1, p);
@@ -542,7 +551,7 @@ int ref_window_order(const RadArgs* a, RadStream) {
         st_int(idx->dtype, idx->data, at, p);
         st_int(inv->dtype, inv->data, p, at);
         st_int(pos->dtype, pos->data, at, c + 1);
-        st_int(pos->dtype, pos->data, P + at, r + 1);
+        st_int(pos->dtype, pos->data, pitch + at, r + 1);
     }
     return RAD_OK;
 }

@@ -318,6 +318,15 @@ AVX_KERNEL(window_order) {
     const int64_t win = p_int(a, "window", 0);
     if (M <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M) return RAD_E_SHAPE;
     const int64_t P = crd->shape[1];
+    // A [2, patches] view retains the encoder arena's full plane pitch.
+    // RoPE reads the second component at that pitch, including on short passes.
+    const int64_t pitch = pos->rank == 2 ? pos->stride[0] : P;
+    if (pos->rank == 2) {
+        if (pos->shape[0] < 2 || pos->shape[1] < P || pos->stride[1] != 1 || pitch < P)
+            return RAD_E_SHAPE;
+    } else if (pos->rank != 1 || pos->stride[0] != 1 || numel(pos) < 2 * P) {
+        return RAD_E_SHAPE;
+    }
     if (numel(cu) < 2 || numel(idx) < P || numel(inv) < P || numel(pos) < 2 * P ||
         numel(cuw) < M + 1)
         return RAD_E_SHAPE;
@@ -334,10 +343,10 @@ AVX_KERNEL(window_order) {
             sti(inv, p, p);
             if (p < M) {
                 sti(pos, p, gx(1, p) + 1);
-                sti(pos, P + p, gx(0, p) + 1);
+                sti(pos, pitch + p, gx(0, p) + 1);
             } else {
                 sti(pos, p, 1);
-                sti(pos, P + p, 1);
+                sti(pos, pitch + p, 1);
             }
         }
         int64_t last = 0;
@@ -390,7 +399,7 @@ AVX_KERNEL(window_order) {
             sti(idx, p, p);
             sti(inv, p, p);
             sti(pos, p, 1);
-            sti(pos, P + p, 1);
+            sti(pos, pitch + p, 1);
             continue;
         }
         const int64_t sid = seg[(size_t)p];
@@ -407,7 +416,7 @@ AVX_KERNEL(window_order) {
         sti(idx, at, p);
         sti(inv, p, at);
         sti(pos, at, c + 1);
-        sti(pos, P + at, r + 1);
+        sti(pos, pitch + at, r + 1);
     }
     return RAD_OK;
 }

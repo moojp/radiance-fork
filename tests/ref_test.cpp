@@ -9098,6 +9098,15 @@ int64_t run_window_case(const char* name, const WinCase& c, const std::vector<in
                     (long long)cuw.iat((int64_t)i), (long long)cuw_want[i]);
         }
     if (idx_out) for (int64_t i = 0; i < P; ++i) idx_out->push_back(idx.iat(i));
+    // Narrow a larger arena exactly as the encoder does. Padding must stay untouched.
+    const int64_t pitch = P + 17;
+    T view(RAD_I32, { 2, pitch });
+    view.t.shape[1] = P;
+    CHECK_OK(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(cuw)
+                                     .i("M", P).i("window", c.window)));
+    for (int64_t k = 0; k < 2; ++k)
+        for (int64_t p = 0; p < pitch; ++p)
+            if (view.iat(k * pitch + p) != (p < P ? pos.iat(k * P + p) : 0)) ++bad;
     return bad;
 }
 
