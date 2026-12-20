@@ -298,7 +298,7 @@ constexpr int64_t kLoraTransformWidth = 128;
  * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
  * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
 bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
-    if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
+    if ((!gen_scope(prog) && prog.ctx.solospec_block <= 0) || op.op != "gemm_nt_q" || !w.enc_known ||
         w.enc.n_planes == 0 ||
         std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) != 0)
         return false;
@@ -1136,27 +1136,68 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         else if (!same_layout(*r, s))
             return fail(err, RAD_E_STATE, "pool of '" + s.weight + "' holds sites of two layouts");
     }
+    auto parse_row_piece = [](const std::string& mod, std::string* base, int64_t* first, int64_t* rows) {
+        const size_t at = mod.rfind('@'), pl = at != std::string::npos ? mod.find('+', at + 1) : std::string::npos;
+        if (pl == std::string::npos) return false;
+        char *e1 = nullptr, *e2 = nullptr;
+        const long long f = std::strtoll(mod.c_str() + at + 1, &e1, 10), r = std::strtoll(mod.c_str() + pl + 1, &e2, 10);
+        if (e1 != mod.c_str() + pl || !e2 || *e2 != '\0' || f < 0 || r <= 0) return false;
+        if (base) *base = mod.substr(0, at);
+        if (first) *first = (int64_t)f;
+        if (rows) *rows = (int64_t)r;
+        return true;
+    };
+
     std::unordered_map<std::string, std::vector<Slot>> where;
+    std::unordered_map<std::string, std::vector<Slot>> where_pieces;
     for (int32_t p = 0; p < n_pools; ++p) {
         /* A pool whose only GEMM could carry no adapter ops (lora_declare drops it) holds
          * nothing. */
         if (!rep[(size_t)p]) continue;
         const Site& s = *rep[(size_t)p];
-        for (size_t i = 0; i < s.sources.size(); ++i)
-            if (s.sources[i].targeted) where[s.sources[i].module].push_back({ p, (int32_t)i });
+        for (size_t i = 0; i < s.sources.size(); ++i) {
+            if (!s.sources[i].targeted) continue;
+            where[s.sources[i].module].push_back({ p, (int32_t)i });
+            std::string base;
+            if (parse_row_piece(s.sources[i].module, &base, nullptr, nullptr))
+                where_pieces[base].push_back({ p, (int32_t)i });
+        }
     }
 
-    /* ---- module -> base spelling (VLM bases keep the text model under model.language_model.) */
-    std::map<std::pair<int32_t, int32_t>, const AdModule*> placed;   /* (pool, source) -> module */
+    /* ---- module -> base spelling (normalise across language_model.backbone., model.language_model.,
+     * model.decoder., backbone. and model. so VLM, DiffusionGemma and Nemotron-H adapters match). */
+    static const char* const kPrefixes[] = {
+        "language_model.backbone.", "model.language_model.", "model.decoder.", "backbone.", "model.", ""
+    };
+    auto build_candidates = [](const std::string& name) {
+        std::vector<std::string> cand{ name };
+        for (size_t i = 0; i < 5; ++i) {
+            if (name.starts_with(kPrefixes[i])) {
+                const std::string tail = name.substr(std::strlen(kPrefixes[i]));
+                if (!tail.empty())
+                    for (const char* pre : kPrefixes)
+                        if (std::string alt = std::string(pre) + tail; alt != name) cand.push_back(std::move(alt));
+                break;
+            }
+        }
+        return cand;
+    };
+
+    struct PlacedMod {
+        const AdModule* am = nullptr;
+        bool sliced = false;  /* true when a full unsplit adapter matched a @first+rows piece */
+    };
+    std::map<std::pair<int32_t, int32_t>, PlacedMod> placed;   /* (pool, source) -> module */
     for (auto& kv : mods) {
         const AdModule& am = kv.second;
-        std::vector<std::string> cand{ am.name };
-        if (am.name.starts_with("model.") && !am.name.starts_with("model.language_model."))
-            cand.push_back("model.language_model." + am.name.substr(6));
-        if (am.name.starts_with("model.language_model."))
-            cand.push_back("model." + am.name.substr(21));
+        const std::vector<std::string> cand = build_candidates(am.name);
         std::vector<std::string> hit;
+        bool hit_piece = false;
         for (const std::string& c : cand) if (where.count(c)) hit.push_back(c);
+        if (hit.empty()) {
+            for (const std::string& c : cand) if (where_pieces.count(c)) hit.push_back(c);
+            hit_piece = !hit.empty();
+        }
         AdapterInfo::Module mi;
         mi.name = am.name;
         mi.rank = am.rank;
@@ -1170,13 +1211,15 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             info->absent.push_back(am.name);
         } else {
             mi.base = hit[0];
-            for (const Slot& sl : where[hit[0]]) {
-                const AdModule*& to = placed[{ sl.pool, sl.source }];
-                if (to)
+            const auto& slot_list = hit_piece ? where_pieces[hit[0]] : where[hit[0]];
+            for (const Slot& sl : slot_list) {
+                PlacedMod& to = placed[{ sl.pool, sl.source }];
+                if (to.am)
                     return fail(err, RAD_E_INVAL, fmt("modules %s and %s both name the base's %s",
-                                                      to->name.c_str(), am.name.c_str(),
+                                                      to.am->name.c_str(), am.name.c_str(),
                                                       hit[0].c_str()));
-                to = &am;
+                to.am = &am;
+                to.sliced = hit_piece;
                 if (mi.pool < 0) mi.pool = sl.pool;
             }
         }
@@ -1196,10 +1239,15 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         out.r_scale.assign((size_t)s.R, 0.0f);
         const size_t n = s.sources.size();
         std::vector<const AdModule*> am(n, nullptr);
+        std::vector<bool> sliced(n, false);
         bool any = false;
         for (size_t i = 0; i < n; ++i) {
             auto it = placed.find({ p, (int32_t)i });
-            if (it != placed.end()) { am[i] = it->second; any = true; }
+            if (it != placed.end()) {
+                am[i] = it->second.am;
+                sliced[i] = it->second.sliced;
+                any = true;
+            }
         }
         if (!any) return RAD_OK;
         out.empty = false;
@@ -1220,6 +1268,16 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                                 (long long)am[i]->rank, exact ? "" : ">= ", (long long)need));
         }
 
+        std::vector<int64_t> piece_first(n, 0);
+        std::vector<int64_t> piece_rows(n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            int64_t pf = 0, pr = -1;
+            if (parse_row_piece(s.sources[i].module, nullptr, &pf, &pr)) {
+                piece_rows[i] = pr;
+                if (sliced[i]) piece_first[i] = pf;
+            }
+        }
+
         /* The parts: fixed at build, or decided now by the B rows. */
         std::vector<SitePart> parts;
         std::vector<int64_t> T = s.part_total;
@@ -1228,13 +1286,14 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         if (s.parts_resolved) {
             parts = s.parts;
         } else if (P == 1) {
-            /* several sources inside one part: each one's rows from its B, the one unknown (if
-             * any) from the part's total. */
+            /* several sources inside one part: each one's rows from its piece or B, the one unknown
+             * (if any) from the part's total. */
             std::vector<int64_t> rows(n, -1);
             int unknown = 0;
             int64_t known = 0;
             for (size_t i = 0; i < n; ++i) {
-                if (am[i]) { rows[i] = am[i]->B->shape[0]; known += rows[i]; }
+                if (piece_rows[i] > 0) { rows[i] = piece_rows[i]; known += rows[i]; }
+                else if (am[i]) { rows[i] = am[i]->B->shape[0]; known += rows[i]; }
                 else ++unknown;
             }
             if (T[0] > 0) {
@@ -1268,7 +1327,8 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                     int64_t tc = 0;
                     for (size_t i = 0; i < n && good; ++i) {
                         if (!am[i]) continue;
-                        const int64_t m = c[i].second - c[i].first, b = am[i]->B->shape[0];
+                        const int64_t m = c[i].second - c[i].first;
+                        const int64_t b = piece_rows[i] > 0 ? piece_rows[i] : am[i]->B->shape[0];
                         if (b % m) { good = false; break; }
                         if (!tc) tc = b / m;
                         else if (tc != b / m) good = false;
@@ -1279,7 +1339,8 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                         if (!am[i]) continue;
                         int64_t sum = 0;
                         for (int g = c[i].first; g < c[i].second; ++g) sum += t[(size_t)g];
-                        good = sum == am[i]->B->shape[0];
+                        const int64_t b = piece_rows[i] > 0 ? piece_rows[i] : am[i]->B->shape[0];
+                        good = sum == b;
                     }
                 }
                 if (good) ok.push_back({ c, t });
@@ -1310,22 +1371,40 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 sum += T[(size_t)g];
             }
             const int64_t b = am[i]->B->shape[0];
-            if (all_known ? b != sum : false)
+            if (sliced[i] && piece_rows[i] > 0) {
+                if (piece_first[i] + piece_rows[i] > b)
+                    return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; row piece "
+                                                      "[%lld, %lld) exceeds it",
+                                                      am[i]->name.c_str(),
+                                                      shape_str(am[i]->B->shape).c_str(),
+                                                      (long long)piece_first[i],
+                                                      (long long)(piece_first[i] + piece_rows[i])));
+                if (all_known ? piece_rows[i] != sum : piece_rows[i] < sum)
+                    return fail(perr, RAD_E_SHAPE, fmt("module %s: row piece [%lld, %lld) has %lld rows; "
+                                                      "site '%s' expects %lld",
+                                                      am[i]->name.c_str(),
+                                                      (long long)piece_first[i],
+                                                      (long long)(piece_first[i] + piece_rows[i]),
+                                                      (long long)piece_rows[i],
+                                                      s.weight.c_str(), (long long)sum));
+            } else if (all_known ? b != sum : false) {
                 return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; site '%s' expects "
                                                   "[%lld, %lld]", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
                                                   s.weight.c_str(), (long long)sum,
                                                   (long long)am[i]->rank));
+            }
         }
         for (const SitePart& sp : parts) {
             size_t i = 0;
             while (i < n && s.sources[i].module != sp.module) ++i;
             if (i == n || !am[i]) continue;
-            if (sp.src_hi > am[i]->B->shape[0])
+            if (piece_first[i] + sp.src_hi > am[i]->B->shape[0])
                 return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
                                                   "[%lld, %lld)", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
-                                                  (long long)sp.src_lo, (long long)sp.src_hi));
+                                                  (long long)(piece_first[i] + sp.src_lo),
+                                                  (long long)(piece_first[i] + sp.src_hi)));
         }
 
         /* Pack. A: rows t_off.. of the module's block; B: rows y_col.., columns t_off..; scale on
@@ -1374,8 +1453,9 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 const int64_t yr = sp.y_col + (row - sp.src_lo);
                 if (yr < 0 || yr >= s.N_r)
                     return fail(perr, RAD_E_STATE, fmt("weight '%s': a part lands outside y", s.weight.c_str()));
+                const int64_t brow = piece_first[i] + row;
                 for (int64_t j = 0; j < r; ++j)
-                    out.b[(size_t)(yr * s.R + off[i] + j)] = elem_bf16(B, row * r + j);
+                    out.b[(size_t)(yr * s.R + off[i] + j)] = elem_bf16(B, brow * r + j);
                 out.scale[(size_t)yr] = am[i]->scale;
             }
         }

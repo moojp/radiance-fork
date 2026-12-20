@@ -520,6 +520,19 @@ REF_OP_DECL(ref_cfg_zero_euler);
 REF_OP_DECL(ref_wres_read);
 REF_OP_DECL(ref_wres_write);
 
+/* SoloSpec ops (ABI 53) */
+REF_OP_DECL(ref_solospec_carry_reduce);
+REF_OP_DECL(ref_solospec_topk);
+REF_OP_DECL(ref_moe_shared_route);
+REF_OP_DECL(ref_gdn_conv_draft);
+REF_OP_DECL(ref_gdn_recurrent_draft);
+REF_OP_DECL(ref_ssd_draft);
+REF_OP_DECL(ref_ssd_update_tree);
+REF_OP_DECL(ref_ple_conv_bias_draft);
+REF_OP_DECL(ref_ple_conv_bias_tree);
+REF_OP_DECL(ref_ngram_ids_draft);
+REF_OP_DECL(ref_ngram_ids_tree);
+
 #undef REF_OP_DECL
 
 }  /* extern "C" */

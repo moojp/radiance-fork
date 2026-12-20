@@ -582,6 +582,24 @@ Independent hyper-connections, absorbed and dense sink attention, compressed gat
 | `rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `dtype` `group`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
 | `ar_rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `world_size` `dtype` `group`/opt `overlap`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
 
+## SoloSpec self-speculative execution
+
+Read-only draft variants, verifier-carry reduction, full-vocab top-k + logsumexp extraction, block-shared MoE routing, and tree-verify ops for Mamba-2 SSD and PLE (ABI 53).
+
+| op | params | operands |
+|---|---|---|
+| `solospec_carry_reduce` | `M`(range) `n_embd` `carry_k` `dtype` | `emb`, `weights` → `out` |
+| `solospec_topk` | `M`(range) `n_vocab` `k` `vocab_off`/opt `mask_id`/opt | `logits` → `ids`, `vals`, `lse` |
+| `moe_shared_route` | `M`(range) `n_expert` `top_k` `draft_block` `mode` `renorm` `weight_power`:f64/opt `routed_scale`:f64/opt `n_reserved`/opt `dtype` | `logits`, `bias`w?, `row_weights`, `reserved`? → `expert_ids`, `expert_w` |
+| `gdn_conv_draft` | `q_len`(range) `head_k` `head_v` `conv_width` `max_query_len`/opt | `x`, `w`w, `b`w?, `conv_state`, `state_idx`, `num_accepted`, `cu` → `q`, `k`, `v` |
+| `gdn_recurrent_draft` | `q_len`(range) `head_k` `head_v` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`/opt `state_fp16`/opt `state_form`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`, `state_idx`, `num_accepted`, `cu`, `z`?, `norm_w`w? → `o`, `o_q`?, `o_scale`? |
+| `ssd_draft` | `M`(range) `heads` `head_dim` `d_state` `groups` `mode` `dtype` `state_form`/opt | `x`, `B`, `C`, `dt`, `A_log`w, `dt_bias`w, `D`w, `state`, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` |
+| `ssd_update_tree` | `M`(range) `heads` `head_dim` `d_state` `groups` `mode` `dtype` `state_form`/opt | `x`, `B`, `C`, `dt`, `A_log`w, `dt_bias`w, `D`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`?, `spec_parent` → `o` |
+| `ple_conv_bias_draft` | `M`(range) `n` `width` `dilation` `dtype` | `x`, `w`w, `conv_state`, `cu`, `resid`?, `cache_idx`?, `has_init`?, `num_accepted`?, `b`w? → `y` |
+| `ple_conv_bias_tree` | `M`(range) `n` `width` `dilation` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `resid`?, `cache_idx`?, `has_init`?, `num_accepted`?, `b`w?, `spec_parent` → `y` |
+| `ngram_ids_draft` | `M`(range) `heads` `ngram` `eos` | `tok`, `state`, `cu`, `mult`w, `vocab_sizes`w, `offsets`w, `cache_idx`?, `has_init`?, `num_accepted`? → `ids` |
+| `ngram_ids_tree` | `M`(range) `heads` `ngram` `eos` | `tok`, `state`:inout, `cu`, `mult`w, `vocab_sizes`w, `offsets`w, `cache_idx`?, `has_init`?, `num_accepted`?, `spec_parent` → `ids` |
+
 ## Adding an Op
 
 1. Declare the op schema in `libref` (or the owning kernel plugin) via `RadOpSchema`.

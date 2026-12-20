@@ -361,6 +361,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Gemma 4 12B (`gemma4_unified`): its text model is Gemma 4's, served by the gemma4
          * plugins; `model_type` tells them apart. */
         if (out->arch == "gemma4unified") out->arch = "gemma4";
+        /* DiffusionGemma (`diffusion_gemma`): Gemma 4 26B-A4B weights repackaged for SoloSpec
+         * block diffusion (model.decoder.* prefix, per-expert weights); served by gemma4. */
+        if (out->arch == "diffusiongemma") out->arch = "gemma4";
         /* Nemotron-H Omni wraps a Nemotron-H Puzzle text model (`llm_config`) the same way. */
         if (out->arch == "nemotronhomni") out->arch = "nemotronh";
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is

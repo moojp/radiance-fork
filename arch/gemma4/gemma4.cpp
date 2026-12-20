@@ -201,7 +201,8 @@ struct Layer {
     rad_weight w_anorm = 0, w_qkv = 0, w_q = 0, w_k = 0, w_qn = 0, w_kn = 0, w_o = 0, w_apost = 0;
     rad_op op_anorm = 0, op_qkv = 0, op_qknr = 0, op_lift = 0;
     rad_op op_q = 0, op_k = 0, op_vnorm = 0, op_qn = 0, op_kn = 0, op_qrope = 0, op_krope = 0;
-    rad_op op_store = 0, op_attn = 0, op_o = 0, op_ar_o = 0, op_apost = 0, op_add_a = 0;
+    rad_op op_store = 0, op_attn = 0, op_attn_draft = 0, op_attn_tree = 0, op_lift_ss = 0;
+    rad_op op_o = 0, op_ar_o = 0, op_apost = 0, op_add_a = 0;
     rad_op op_bidi = 0, op_ahead = 0;
     /* dense arm */
     rad_weight w_fnorm = 0, w_gu = 0, w_dn = 0, w_fpost1 = 0;
@@ -222,7 +223,8 @@ struct Layer {
      * cover two to six bits). */
     int fgu = EXP_BF16, fdn = EXP_BF16;
     uint32_t gu_cdt = 0, dn_cdt = 0;
-    rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_enorm = 0;
+    rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_shared_route = 0, op_escale = 0, op_emul = 0, op_enorm = 0;
+    int64_t solo_topk = 0, solo_block = 0;
     rad_op op_scatter = 0, op_egu = 0, op_eact = 0, op_eq = 0, op_edn = 0, op_gather = 0;
     /* libr4d's fused forms of the router, its top-k and the sort, where they resolve: the pair
      * (`router_topk_scatter`) up to `topk_scatter_rows`, and the router GEMM in front of it
@@ -371,6 +373,7 @@ struct Model {
     rad_weight w_tok = 0, w_onorm = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_onorm = 0, op_gather = 0, op_logits = 0, op_cap = 0;
     rad_op op_mm = 0;
+    SoloSpecCarry solospec_carry{};
     Gemma4Vision vis{};
 
     enum { MAX_TAPS = Dflash1::MAX_TAPS };
@@ -626,6 +629,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- the geometry, read rather than derived: head_dim is not hidden / heads here. */
+    const char* mtype = rad_meta_gets(meta, "model_type", "");
+    const char* archs = rad_meta_gets(meta, "architectures", "");
+    const bool is_diff_gemma = (mtype && !std::strcmp(mtype, "diffusion_gemma")) ||
+                               (archs && std::strstr(archs, "DiffusionGemma"));
     m.n_layer = meta->n_layers > 0 ? meta->n_layers : meta_text_geti(meta, "num_hidden_layers", 0);
     m.E       = meta_text_geti(meta, "hidden_size", meta->n_embd);
     const int64_t nh_all  = meta_text_geti(meta, "num_attention_heads", meta->n_head);
@@ -636,9 +643,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.ks.nkv_all = meta_text_geti(meta, "num_key_value_heads", meta->n_head_kv);
     m.kf.hd      = meta_text_geti(meta, "global_head_dim", m.ks.hd);
     m.kf.nkv_all = meta_text_geti(meta, "num_global_key_value_heads", m.ks.nkv_all);
-    m.kf.k_eq_v  = meta_text_getb(meta, "attention_k_eq_v", false);
-    m.ks.theta   = meta_text_getf(meta, "rope_parameters.sliding_attention.rope_theta", 0.0);
-    m.kf.theta   = meta_text_getf(meta, "rope_parameters.full_attention.rope_theta", 0.0);
+    m.kf.k_eq_v  = meta_text_getb(meta, "attention_k_eq_v", is_diff_gemma);
+    m.ks.theta   = meta_text_getf(meta, "rope_parameters.sliding_attention.rope_theta",
+                                  is_diff_gemma ? 10000.0 : 0.0);
+    m.kf.theta   = meta_text_getf(meta, "rope_parameters.full_attention.rope_theta",
+                                  is_diff_gemma ? 1000000.0 : 0.0);
     m.ks.window  = meta_text_geti(meta, "sliding_window", 0);   /* HF: q - k < window, attn_paged's rule */
     m.softcap    = meta_text_getf(meta, "final_logit_softcapping", 0.0);
     if (m.n_layer <= 0 || m.E <= 0 || nh_all <= 0 || vocab <= 0 || ff_all <= 0 || !(eps > 0) ||
@@ -699,6 +708,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.max_logit_rows = ctx->max_seqs * (ctx->max_spec > 0 ? ctx->max_spec + 1 : 1);
     if (g.max_logit_rows > ctx->max_tok) g.max_logit_rows = ctx->max_tok;
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
+    geom_solospec(g, ctx);
     g.rank  = ctx->rank;
     g.world = ctx->world_size > 0 ? ctx->world_size : 1;
     g.wire_exact = ctx->tp_wire_lossy ? 0 : 1;
@@ -722,7 +732,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t E = m.E, T = g.max_tok;
 
     /* ---- the routed arm's geometry. */
-    m.moe = meta_text_getb(meta, "enable_moe_block", false);
+    m.moe = meta_text_getb(meta, "enable_moe_block",
+                           is_diff_gemma && meta_text_geti(meta, "num_experts", meta->n_expert) > 0);
     if (m.moe) {
         m.n_expert = meta_text_geti(meta, "num_experts", meta->n_expert);
         m.top_k    = meta_text_geti(meta, "top_k_experts", meta->n_expert_used);
@@ -789,10 +800,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         g.kv_dtype = rad_dtype_name(kvdt);
     }
 
-    /* Gemma4ForConditionalGeneration keeps the text model under model.language_model;
-     * Gemma4ForCausalLM (a text-only export) under model. */
-    const char* archs = rad_meta_gets(meta, "architectures", "");
-    const char* L = (archs && std::strstr(archs, "Gemma4ForCausalLM")) ? "model"
+    /* DiffusionGemmaForBlockDiffusion keeps the text model under model.decoder (with per-expert
+     * weights); Gemma4ForConditionalGeneration under model.language_model; Gemma4ForCausalLM
+     * (a text-only export) under model. */
+    const char* L = is_diff_gemma ? "model.decoder"
+                  : (archs && std::strstr(archs, "Gemma4ForCausalLM")) ? "model"
                                                                        : "model.language_model";
 
     /* ---- the experts' name maps, and from them each layer's expert format, before any buffer:
@@ -806,12 +818,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (int64_t l = 0; l < m.n_layer; ++l) {
             Layer& y = m.layers[(size_t)l];
             const long long ll = (long long)l;
-            const char* sgu = nm.ckpt("%s.layers.%lld.experts.gate_up_proj", L, ll);
-            const char* sdn = nm.ckpt("%s.layers.%lld.experts.down_proj", L, ll);
-            for (int64_t e = 0; e < NL; ++e) {
-                const long long ge = (long long)(m.expert_base + e);
-                RAD_ARCH_TRY(map_slice(b, nm.f("blk.%lld.ffn_gate_up_exps.%lld.weight", ll, ge), sgu, (int)ge));
-                RAD_ARCH_TRY(map_slice(b, nm.f("blk.%lld.ffn_down_exps.%lld.weight", ll, ge), sdn, (int)ge));
+            if (is_diff_gemma) {
+                for (int64_t e = 0; e < NL; ++e) {
+                    const long long ge = (long long)(m.expert_base + e);
+                    RAD_ARCH_TRY(map_concat(
+                        b, nm.f("blk.%lld.ffn_gate_up_exps.%lld.weight", ll, ge),
+                        { nm.ckpt("%s.layers.%lld.experts.%lld.gate_proj.weight", L, ll, ge),
+                          nm.ckpt("%s.layers.%lld.experts.%lld.up_proj.weight", L, ll, ge) }));
+                    RAD_ARCH_TRY(map_copy(
+                        b, nm.f("blk.%lld.ffn_down_exps.%lld.weight", ll, ge),
+                        nm.ckpt("%s.layers.%lld.experts.%lld.down_proj.weight", L, ll, ge)));
+                }
+            } else {
+                const char* sgu = nm.ckpt("%s.layers.%lld.experts.gate_up_proj", L, ll);
+                const char* sdn = nm.ckpt("%s.layers.%lld.experts.down_proj", L, ll);
+                for (int64_t e = 0; e < NL; ++e) {
+                    const long long ge = (long long)(m.expert_base + e);
+                    RAD_ARCH_TRY(map_slice(b, nm.f("blk.%lld.ffn_gate_up_exps.%lld.weight", ll, ge), sgu, (int)ge));
+                    RAD_ARCH_TRY(map_slice(b, nm.f("blk.%lld.ffn_down_exps.%lld.weight", ll, ge), sdn, (int)ge));
+                }
             }
             int fgu = EXP_BF16, fdn = EXP_BF16;
             RAD_ARCH_TRY(layer_expert_format(b, nm, l, m.expert_base, NL, "gate_up", &fgu,
@@ -1072,6 +1097,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off), RAD_F64("mult", m.escale)),
                         RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.op_embed, m.w_tok, m.b_h, m.b_x));
     const bool vision = ctx->max_enc_patches > 0 && Gemma4Vision::present(meta);
     const char* bidi = meta_text_gets(meta, "use_bidirectional_attention", "");
     m.vis.bidirectional = vision && bidi && !std::strcmp(bidi, "vision");
@@ -1361,6 +1387,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 y.op_lift = cast_op(b, T, k.q(), "bf16", "bf16", m.b_qkv, m.b_qs);
                 y.op_attn = attn(k, m.b_qs, m.b_atts);
             }
+            if (g.solospec_block > 0 || g.solospec_tree != 0) {
+                if (!m.b_qs) m.b_qs = decl_b(b, nm.f("q_s"), RAD_BF16, {T, k.q()});
+                if (!y.op_lift) y.op_lift_ss = cast_op(b, T, k.q(), "bf16", "bf16", m.b_qkv, m.b_qs);
+                solospec_attn_declare(b, g, rad_kv_block_size(b, k.kv), k.hd, k.nh, k.nh / k.nkv,
+                                      k.window, 1.0, m.b_qs, m.b_atts, g.solospec_block > 0,
+                                      g.solospec_tree != 0, &y.op_attn_draft, &y.op_attn_tree);
+                if ((g.solospec_block > 0 && !y.op_attn_draft) ||
+                    (g.solospec_tree != 0 && !y.op_attn_tree))
+                    return RAD_E_UNSUPPORTED;
+            }
             if (m.vis.bidirectional) {
                 const bool dense_q = y.op_lift != 0;
                 const rad_buf q = dense_q ? m.b_qs : m.b_qkv;
@@ -1396,6 +1432,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             y.op_qrope = rw(b, decl_full_rope(b, k, T, k.nh), {m.b_qf}, {m.b_qf});
             y.op_krope = rw(b, decl_full_rope(b, k, T, k.nkv), {m.b_kf}, {m.b_kf});
             y.op_attn  = attn(k, m.b_qf, m.b_attf);
+            solospec_attn_declare(b, g, rad_kv_block_size(b, k.kv), k.hd, k.nh, k.nh / k.nkv,
+                                  k.window, 1.0, m.b_qf, m.b_attf, g.solospec_block > 0,
+                                  g.solospec_tree != 0, &y.op_attn_draft, &y.op_attn_tree);
+            if ((g.solospec_block > 0 && !y.op_attn_draft) ||
+                (g.solospec_tree != 0 && !y.op_attn_tree))
+                return RAD_E_UNSUPPORTED;
             y.op_store = kv_store(k, m.b_kf, m.b_vf);
             if (y.f_o)
                 y.op_att8 = had_q8(T, k.q(), m.trk_g8_af, m.b_attf, m.b_af8, m.b_af8s);
@@ -1585,6 +1627,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_STR("dtype", "bf16")),
                                   RAD_NOWEIGHTS),
                               {m.b_logit}, {m.b_ids, m.b_ew});
+            y.op_shared_route = solospec_moe_declare(b, g, P, m.n_expert, K, false, 1, 1.0,
+                                                     "bf16", 0, m.b_logit, m.b_ids, m.b_ew,
+                                                     &y.solo_topk, &y.solo_block);
+            if (g.solospec_block > 0 &&
+                (g.solospec_moe_mode == RAD_SOLOSPEC_MOE_TOPK || g.solospec_moe_mode == RAD_SOLOSPEC_MOE_SHARED) &&
+                !y.op_shared_route) return RAD_E_UNSUPPORTED;
             /* per_expert_scale[expert] times the routing weight: one launch where `expert_scale` is
              * served, otherwise the [n_expert, 1] table gathered by id and a `mul`; the same bf16
              * product either way (docs/OPS.md). */
@@ -1890,6 +1938,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "the logits skip %g * tanh(x / %g): greedy output is unchanged, sampled "
                         "output draws from a sharper distribution", m.softcap, m.softcap);
     }
+    if (g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.b_hout, m.w_tok));
 
     /* ---- the assistant MTP head, when the container carries one (rad-convert --draft-model) and the
      * deployment speculates; otherwise its weights stay off the card. It reads the trunk's own cache
@@ -2026,10 +2076,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 /* The routed arm over rows [first, first + rows) of a T-token step, in passes of m.moe_rows,
  * writing its partial into rows [dst, dst + rows) of the join: [T, 2T) for a whole step, or right
  * after the slice's dense rows for a slice (trunk_overlap). */
-static void routed(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t first,
-                   int64_t rows, int64_t dst) {
+static void routed(RadCtx* c, const Model& m, const Layer& y, const RadBatch* batch,
+                   int64_t T, int64_t first, int64_t rows, int64_t dst) {
     const int64_t E = m.E, K = m.top_k, NL = m.n_local, NE = m.n_expert;
     const int64_t end = first + rows;
+    const bool solo_route = batch && batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC &&
+                            y.op_shared_route && batch->solospec_row_weights;
     for (int64_t r0 = first; r0 < end; r0 += m.moe_rows) {
         const int64_t n = (end - r0 < m.moe_rows) ? (end - r0) : m.moe_rows;
         int32_t* const counts = rad_route_counts(c, (int)(&y - m.layers.data()), NL);
@@ -2038,8 +2090,8 @@ static void routed(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t
             RAD_ISSUE_N(c, y.op_rnorm, n, brow_slice(m.b_x, r0, n, E), RAD_W(y.w_rscale),
                         brow_slice(m.b_rn, r0, n, E));
         /* The router, its top-k and the sort in one, two or three launches (see declare). */
-        const bool rfused = y.op_router_fused && n <= y.router_fused_rows;
-        const bool pair = !rfused && y.op_topk_scatter && n <= y.topk_scatter_rows;
+        const bool rfused = !solo_route && y.op_router_fused && n <= y.router_fused_rows;
+        const bool pair = !solo_route && !rfused && y.op_topk_scatter && n <= y.topk_scatter_rows;
         if (rfused) {
             RAD_ISSUE_N(c, y.op_router_fused, n, brow_slice(m.b_rn, r0, n, E), RAD_W(y.w_router),
                         RAD_NONE, brow_slice(m.b_logit, r0, n, NE),
@@ -2048,7 +2100,10 @@ static void routed(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t
         } else {
             RAD_ISSUE_N(c, y.op_router, n, brow_slice(m.b_rn, r0, n, E), RAD_W(y.w_router),
                         brow_slice(m.b_logit, r0, n, NE));
-            if (pair)
+            if (solo_route)
+                solospec_moe_issue(c, batch, y.op_shared_route, y.solo_block, 0,
+                                   m.b_logit, m.b_ids, m.b_ew, r0, n, NE, K);
+            else if (pair)
                 RAD_ISSUE_N(c, y.op_topk_scatter, n, brow_slice(m.b_logit, r0, n, NE),
                             brow_slice(m.b_ids, r0, n, K), brow_slice(m.b_ew, r0, n, K),
                             brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1), ecnt);
@@ -2143,15 +2198,26 @@ static void attend(RadCtx* c, const Model& m, const Layer& y, size_t li, const R
     const RadOperand bt  = praw2(table, RAD_I32, batch->n_seq, pitch);
     const RadOperand su  = praw(used, RAD_I32, batch->n_seq);
 
+    const bool solo_draft = batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && y.op_attn_draft != 0;
+    const bool tree_step  = !solo_draft && y.op_attn_tree && batch->spec_parent && batch->draft_pass == 0;
     if (!y.full) {
         const int64_t qd = k.q(), kvd = k.kv_dim();
         RAD_ISSUE(c, y.op_qknr, brows(m.b_qkv, T), pos, RAD_W(y.w_qn), RAD_W(y.w_kn));
         RAD_ISSUE(c, y.op_store, bcol(m.b_qkv, qd, kvd, T), bcol(m.b_qkv, qd + kvd, kvd, T),
                   praw(slot, RAD_I32, T), kv_cache(k.kv, (int)li));
-        if (y.op_lift) RAD_ISSUE(c, y.op_lift, bcol(m.b_qkv, 0, qd, T), brows(m.b_qs, T));
-        RAD_ISSUE_N(c, y.op_attn, batch->max_q_len,
-                    y.op_lift ? brows(m.b_qs, T) : bcol(m.b_qkv, 0, qd, T),
-                    kv_cache(k.kv, (int)li), bt, su, RAD_NONE, RAD_NONE, cu, brows(m.b_atts, T));
+        if (solo_draft || tree_step) {
+            const rad_op lift_op = y.op_lift ? y.op_lift : y.op_lift_ss;
+            if (lift_op) RAD_ISSUE(c, lift_op, bcol(m.b_qkv, 0, qd, T), brows(m.b_qs, T));
+            solospec_attn_issue(c, batch, k.kv, (int)li, table, pitch, used, m.b_qs, m.b_atts,
+                                y.op_attn, y.op_attn_draft, y.op_attn_tree,
+                                y.op_lift ? brows(m.b_qs, T) : bcol(m.b_qkv, 0, qd, T));
+            if (solo_draft) return;
+        } else {
+            if (y.op_lift) RAD_ISSUE(c, y.op_lift, bcol(m.b_qkv, 0, qd, T), brows(m.b_qs, T));
+            RAD_ISSUE_N(c, y.op_attn, batch->max_q_len,
+                        y.op_lift ? brows(m.b_qs, T) : bcol(m.b_qkv, 0, qd, T),
+                        kv_cache(k.kv, (int)li), bt, su, RAD_NONE, RAD_NONE, cu, brows(m.b_atts, T));
+        }
         /* Recompute only the image rows, with the cache ending at the span's last row.
          * The window still limits lookback; for a long span it must not limit lookahead. */
         for (int64_t i = 0; y.op_bidi && i < batch->n_bidi; ++i) {
@@ -2178,8 +2244,8 @@ static void attend(RadCtx* c, const Model& m, const Layer& y, size_t li, const R
         RAD_ISSUE(c, y.op_krope, brows(m.b_kf, T), pos);
         RAD_ISSUE(c, y.op_store, brows(m.b_kf, T), brows(m.b_vf, T), praw(slot, RAD_I32, T),
                   kv_cache(k.kv, (int)li));
-        RAD_ISSUE_N(c, y.op_attn, batch->max_q_len, brows(m.b_qf, T), kv_cache(k.kv, (int)li),
-                    bt, su, RAD_NONE, RAD_NONE, cu, brows(m.b_attf, T));
+        solospec_attn_issue(c, batch, k.kv, (int)li, table, pitch, used, m.b_qf, m.b_attf,
+                            y.op_attn, y.op_attn_draft, y.op_attn_tree);
     }
 }
 
@@ -2277,7 +2343,7 @@ static void trunk(RadCtx* c, const Model& m, const RadBatch* batch) {
         y.tap_dn.step(c, m.b_act, T, m.tap_live);
         if (m.arms) lanes_ok = rad_lane(c, 0) == RAD_OK && lanes_ok;
         if (m.moe) {
-            routed(c, m, y, T, 0, T, T);
+            routed(c, m, y, batch, T, 0, T, T);
             if (m.arms) lanes_ok = rad_lane_join(c, 1, 0) == RAD_OK && lanes_ok;
             if (y.op_ar_f) RAD_ISSUE_N(c, y.op_ar_f, 2 * T * E, brows(m.b_ff2, 2 * T), RAD_NONE);
             if (y.op_join_f) {
@@ -2388,7 +2454,7 @@ static void arms(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t r
                 bcol_at(m.b_gu, r0, 2 * F, F, F, n), brow_slice(m.b_act, r0, n, F));
     RAD_ISSUE_N(c, y.op_dn, n, brow_slice(m.b_act, r0, n, F), RAD_W(y.w_dn),
                 brow_slice(m.b_ff2, 2 * r0, n, E));
-    routed(c, m, y, T, r0, n, 2 * r0 + n);
+    routed(c, m, y, nullptr, T, r0, n, 2 * r0 + n);
 }
 
 /* Rows [r0, r0 + n) of layer li's feed-forward join (with the next norm it writes), once their
@@ -2517,7 +2583,7 @@ static void calib_count(RadCtx* c, Model& m, int64_t T) {
 
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
-    if (batch->draft_pass != 0) {
+    if (batch->draft_pass != 0 && batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC) {
         if (m.have_head) {
             m.head.step(c, batch);
             return;
@@ -2545,19 +2611,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok, E = m.E;
     if (T <= 0) return;
 
-    RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
-    /* The batch supplies image rows on rank 0 and zeros on the other ranks. */
-    if (m.op_mm && batch->n_mm_rows > 0)
-        RAD_ISSUE_N(c, m.op_mm, batch->n_mm_rows,
-                    praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, E),
-                    praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_x, T));
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
+    if (!m.solospec_carry.step(c, batch, m.b_x, m.op_embed_ar)) {
+        RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
+        /* The batch supplies image rows on rank 0 and zeros on the other ranks. */
+        if (m.op_mm && batch->n_mm_rows > 0)
+            RAD_ISSUE_N(c, m.op_mm, batch->n_mm_rows,
+                        praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, E),
+                        praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_x, T));
+        if (m.op_embed_ar)
+            RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
+    }
 
-    const int64_t cut = split_at(m, T);
+    const int64_t cut = batch->draft_pass == 0 ? split_at(m, T) : 0;
     if (cut > 0) trunk_overlap(c, m, batch, cut);
     else         trunk(c, m, batch);
-    if (m.calib && m.tap_live) calib_count(c, g_model[rad_slot(c)], T);
+    if (batch->draft_pass == 0 && m.calib && m.tap_live) calib_count(c, g_model[rad_slot(c)], T);
 
     if (m.op_onorm) RAD_ISSUE(c, m.op_onorm, brows(m.b_x, T), RAD_W(m.w_onorm), brows(m.b_h, T));
     if (batch->n_out > 0) {
@@ -2578,6 +2646,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
     out->control_vector_ok = 1;
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = 1;
     /* the assistant head: a serial drafter, depth an operating point (not a trained block). */
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;

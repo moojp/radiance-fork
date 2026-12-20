@@ -1416,6 +1416,29 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
     return RAD_OK;
 }
 
+int Builder::declare_solospec(rad_buf hidden, rad_weight tok_embd) {
+    if (finished_) { err(RAD_E_STATE, "declare_solospec after declare finished"); return RAD_E_STATE; }
+    if (hidden == RAD_NULL_HANDLE || (size_t)hidden >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "declare_solospec: %u is not a declared buffer", (unsigned)hidden);
+        return RAD_E_INVAL;
+    }
+    if (tok_embd == RAD_NULL_HANDLE || (size_t)tok_embd >= prog_.weights.size()) {
+        err(RAD_E_INVAL, "declare_solospec: %u is not a declared weight", (unsigned)tok_embd);
+        return RAD_E_INVAL;
+    }
+    const RadBufDecl& h = prog_.buffers[hidden].decl;
+    const auto& w = prog_.weights[tok_embd];
+    if (h.rank != 2 || w.decl.rank != 2 || w.decl.shape[0] <= 0 || w.decl.shape[1] != h.shape[1] ||
+        (prog_.meta.n_embd > 0 && h.shape[1] != prog_.meta.n_embd)) {
+        err(RAD_E_INVAL, "declare_solospec: hidden ('%s') must be [rows, n_embd] and tok_embd "
+            "('%s') [vocab_shard, n_embd]", prog_.buffers[hidden].name.c_str(), w.name.c_str());
+        return RAD_E_INVAL;
+    }
+    prog_.solospec_hidden = hidden;
+    prog_.solospec_embed  = tok_embd;
+    return RAD_OK;
+}
+
 namespace {
 enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
        kProgFilter = 6, kProgRestoration = 7 };
@@ -3134,7 +3157,8 @@ void Builder::finish_buffer_liveness() {
          * life to the last op. The lm_head is at the end of the graph, so this costs almost no
          * sharing; the undeclared-use guard in core/runtime/issue.cpp enforces it. The pooled
          * output likewise: the engine reads it after the last op. */
-        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) b.last_use = last_op;
+        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf ||
+            (rad_buf)i == prog_.solospec_hidden) b.last_use = last_op;
         /* The engine reads an encoder's auxiliary outputs (DeepStack taps, written by early
          * blocks) after the complete pass, so they cannot share later encoder scratch. The main
          * output is not extended: its last declared use is the encoder's final op and it is read
@@ -3408,6 +3432,11 @@ int rad_declare_logits(RadBuilder* b, rad_buf logits) {
 int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_scores(hidden, table);
+}
+
+int rad_declare_solospec(RadBuilder* b, rad_buf hidden, rad_weight tok_embd) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_solospec(hidden, tok_embd);
 }
 
 int rad_declare_pooled(RadBuilder* b, rad_buf pooled) {

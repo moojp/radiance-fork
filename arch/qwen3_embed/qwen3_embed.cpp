@@ -2,6 +2,7 @@
  * two-row vocabulary head. Whole sequences share one prefill, without KV.
  * The endpoint normalises embeddings; rerank scores are already probabilities. */
 #include <arch/rad_linear.h>
+#include "qwen3_gen.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -36,10 +37,19 @@ struct Model {
     std::vector<Layer> layers;
 };
 static Model models[RAD_MAX_SLOTS];
+static bool  is_generative[RAD_MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS ||
         ctx->max_seqs <= 0 || ctx->max_ctx <= 0) return RAD_E_INVAL;
+    // Generative Qwen3ForCausalLM checkpoints carry no retrieval.type; dispatch them to the
+    // generative decoder (supporting paged KV, TP, BF16/FP8/IQ8R/IQR, and SoloSpec).
+    const char* role = rad_meta_gets(meta, "retrieval.type", "");
+    if (!role || !*role) {
+        is_generative[rad_build_slot(ctx)] = true;
+        return qwen3_gen::declare(b, meta, ctx);
+    }
+    is_generative[rad_build_slot(ctx)] = false;
     // rad-convert declares with a nonzero speculative capacity to include optional heads.
     // A pooled graph has no sampler or draft head; that capacity does not alter its weights.
     const char* mq = meta->quant ? meta->quant : "";
@@ -50,8 +60,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         std::strcmp(rad_meta_gets(meta, "hidden_act", "silu"), "silu") ||
         rad_meta_geti(meta, "attention_bias", 0) || rad_meta_geti(meta, "use_sliding_window", 0))
         return RAD_E_UNSUPPORTED;
-    // Do not mistake a generative Qwen3 checkpoint for a retrieval model.
-    const char* role = rad_meta_gets(meta, "retrieval.type", "");
     const bool rerank = !std::strcmp(role, "rerank");
     if (!rerank && std::strcmp(role, "embedding")) {
         std::fprintf(stderr, "radiance: qwen3 retrieval requires pooling/LogitScore metadata or "
@@ -240,6 +248,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
+    if (is_generative[rad_slot(c)]) {
+        qwen3_gen::step(c, batch);
+        return;
+    }
     const Model& m = models[rad_slot(c)];
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, S = batch->n_seq, Q = g.q_dim(), K = g.kv_dim(), E = g.n_embd;
@@ -281,10 +293,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.cast, S, brows(m.last, S), brows(m.pooled, S));
     }
 }
+
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+    if (!meta || !out) return RAD_E_INVAL;
+    const char* role = rad_meta_gets(meta, "retrieval.type", "");
+    if (!role || !*role) {
+        out->solospec_ok = 1;
+        out->solospec_tree_ok = 1;
+    }
+    return RAD_OK;
+}
 } // namespace qwen3_embed
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_MULTI_INSTANCE()
+RAD_ARCH_PROBE(qwen3_embed)
 static const RadOptionSpec kOptions[] = {
     { "ffn-chunk", RAD_OPT_INT, "8192", nullptr, 0,
       "tokens the FFN runs at a time within a step; its buffers are sized by it, 0 = the whole step" },
@@ -294,7 +317,9 @@ extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
     return i == 0 ? &kOptions[0] : nullptr;
 }
 RAD_ARCH_PLUGIN_CLAIMS(qwen3_embed, "0.1.0",
-                       "Qwen3 BF16 and FFN IQ8R text embeddings and reranking, TP1",
+                       "Qwen3 dense generative (BF16/FP8/IQ8R/IQR + SoloSpec) and retrieval/rerank",
                        { "qwen3", "",                       0, 0 },
-                       { "qwen3", qwen3_embed::kQuantIq8r,  0, 0 })
+                       { "qwen3", "fp8_e4m3",               0, 0 },
+                       { "qwen3", "w8a8_fwht128",           RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "qwen3", qwen3_embed::kQuantIq8r,  RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif

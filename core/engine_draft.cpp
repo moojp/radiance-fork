@@ -377,6 +377,7 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
 int Engine::tree_compact(int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
+        if (ranks_.size() > 1) RAD_TRY(rad_dev_set(rk.device));
         AdvanceArgs a = sched_.advance_args((int)i);
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode = 0;
@@ -442,11 +443,18 @@ int Engine::tree_compact(int rows) {
                     return RAD_E_UNSUPPORTED;
                 }
                 const int64_t H = b->shape[1], V = b->shape[2], K = b->shape[3];
-                q.kind       = ADV_POOL_ANCHOR;
+                bool is_ssd = false;
+                for (size_t oi = 1; oi < p.ops.size(); ++oi) {
+                    if (p.ops[oi].op == "ssd_update" || p.ops[oi].op == "ssd_update_tree") {
+                        is_ssd = true;
+                        break;
+                    }
+                }
+                q.kind       = is_ssd ? ADV_POOL_SSD_ANCHOR : ADV_POOL_ANCHOR;
                 q.row_bytes  = bits / 8;
                 q.n_head     = (int32_t)H;
                 q.copy_off   = (int32_t)pl->n_seq_states();
-                q.rec_elems  = (int32_t)rad_gdn_anchor_fstr(K, V);
+                q.rec_elems  = is_ssd ? (int32_t)(1 + V + K) : (int32_t)rad_gdn_anchor_fstr(K, V);
                 q.head_elems = V * K;
                 q.slot_elems = H * V * K;
             }
@@ -454,6 +462,7 @@ int Engine::tree_compact(int rows) {
         }
         RAD_TRY(step_compact(a, rk.ctx.stream()));
     }
+    if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
     return RAD_OK;
 }
 

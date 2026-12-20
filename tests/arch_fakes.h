@@ -95,6 +95,8 @@ using namespace rad_fake;
 struct RadBuilder {
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
+    rad_buf    solospec_hidden = 0; /* rad_declare_solospec */
+    rad_weight solospec_embed = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
     std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
@@ -390,6 +392,14 @@ extern "C" int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight tabl
     if (!b || !hidden || !table) return RAD_E_INVAL;
     b->score_hidden = hidden;
     b->score_table = table;
+    return RAD_OK;
+}
+
+/* SoloSpec gathered hidden rows and token embedding weight, recorded for the tests. */
+extern "C" int rad_declare_solospec(RadBuilder* b, rad_buf hidden, rad_weight tok_embd) {
+    if (!b || !hidden || !tok_embd) return RAD_E_INVAL;
+    b->solospec_hidden = hidden;
+    b->solospec_embed = tok_embd;
     return RAD_OK;
 }
 

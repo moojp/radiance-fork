@@ -1220,7 +1220,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_seqs   = cfg_.max_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
-    bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
+    bc.draft_head_off = (cfg_.spec_ngram > 0 || solospec_cfg_.enabled) ? 1 : 0;
     bc.expert_split = cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str();
     bc.dspark_walk = cfg_.dspark_walk ? 1 : 0;
     bc.draft_tree = draft_tree_ ? 1 : 0;
@@ -1249,8 +1249,22 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
     bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;
     /* A row at every token of the step plus the sampler's one row per sequence before them
-     * (core/kld.h); KL mode has no speculation. */
+     * (core/kld.h); KL mode has no speculation. Under SoloSpec, draft passes output
+     * (block_size - 1) rows per sequence even when tree_nodes < block_size. */
     bc.max_out_rows = cfg_.kld() ? max_tok + cfg_.max_seqs : 0;
+    if (solospec_cfg_.enabled) {
+        const int64_t ss_out = std::min<int64_t>(cfg_.max_seqs * (int64_t)solospec_cfg_.block_size,
+                                                 std::max<int64_t>(max_tok, cfg_.max_seqs));
+        bc.max_out_rows = std::max<int64_t>(bc.max_out_rows, ss_out);
+        bc.solospec_block     = solospec_cfg_.block_size;
+        bc.solospec_carry_k   = solospec_cfg_.carry_k;
+        bc.solospec_moe_mode  = solospec_cfg_.moe_mode;
+        bc.solospec_moe_topk  = solospec_cfg_.moe_topk;
+        bc.solospec_moe_power = solospec_cfg_.moe_power;
+        bc.solospec_tree      = solospec_cfg_.use_tree ? 1 : 0;
+        bc.solospec_skip_layers = solospec_cfg_.skip_layers_str.empty()
+                                      ? nullptr : solospec_cfg_.skip_layers_str.c_str();
+    }
     /* Under --prefill-span every step but a lone prefill is planned at the shared budget
      * (Scheduler::step), so a wider step is one sequence; 0 without a span. */
     bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
@@ -1436,6 +1450,7 @@ int Engine::declare() {
                std::string("architecture '") + (meta_.arch_id ? meta_.arch_id : "?") +
                    "' has no streamed KV path");
     }
+    RAD_TRY(solospec_prepare());
     RAD_TRY(lora_targets());
     /* KL mode measures the trunk (core/kld.h): a drafter writes no scored rows and a prefix hit
      * would skip positions the reference holds, so both are off, and an explicit depth is refused
@@ -1769,7 +1784,7 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         /* A tree is verified only behind a step issued ahead (step_loop). The KL mode, which issues
          * none, drafts nothing either (n_spec is 0 there by now), so this never runs under it. */
-        draft_tree_ = cfg_.n_spec > 0 && pb.tree_pays != 0;
+        draft_tree_ = cfg_.n_spec > 0 && !solospec_cfg_.enabled && pb.tree_pays != 0;
         ckpt_snap_ok_ = pb.ckpt_snap_ok != 0;
         /* The checkpoint stage (KVManager::ckpt_stage), planned before any KV plan is made, where
          * a tail snapshot can be taken inside the last chunk: the plugin cuts its step for it and
@@ -1795,6 +1810,7 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const char* bad = nullptr;
         if (cfg_.n_spec <= 0)                         bad = "speculation is off (this container carries no draft head)";
+        else if (solospec_cfg_.enabled)               bad = "it cannot be combined with --solospec-adapter";
         else if (draft_tree_)                         bad = "it needs a drafter's chain, not a block drafter's tree";
         else if (cfg_.draft_window == DraftWindow::Adaptive)
                                                       bad = "it needs the fixed window (--draft-window fixed)";
@@ -2180,7 +2196,7 @@ int Engine::declare() {
                 "--kld-record", drafter_.name);
         return RAD_E_UNSUPPORTED;
     }
-    if (cfg_.n_spec <= 0 && !calib_history) drafter_ = RadDrafterDecl{};
+    if ((cfg_.n_spec <= 0 && !calib_history) || solospec_cfg_.enabled) drafter_ = RadDrafterDecl{};
     /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
     tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
     tree_parents_ = tree_ ? p0.drafter_parents : 0;
@@ -2242,6 +2258,9 @@ int Engine::declare() {
                  arch_probe_.draft_depth > 0
                  ? "the container's draft head is left out: not declared, loaded or placed"
                  : "this container declares no draft head");
+    } else if (solospec_cfg_.enabled) {
+        RAD_INFO("speculation: SoloSpec two-pass self-speculation (block %d, %s)",
+                 solospec_cfg_.block_size, solospec_cfg_.use_tree ? "tree" : "chain");
     } else if (cfg_.n_spec > 0) {
         RAD_INFO("speculation: prompt lookup only -- this container declares no draft head");
     }
@@ -2281,7 +2300,9 @@ void Engine::probe_arena_levels() {
         return;
     }
     int64_t lo = 1;
-    const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
+    const int64_t per_seq = std::max<int64_t>(
+        std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block),
+        solospec_cfg_.enabled ? (int64_t)solospec_cfg_.block_size : 0);
     const int64_t rows_min = cfg_.max_seqs * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
@@ -3640,6 +3661,7 @@ int Engine::start() {
     /* Runtime LoRA: the startup adapters, copied into their slots now that every rank's pools
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
+    RAD_TRY(solospec_init());
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *

@@ -206,9 +206,13 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
 
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     if (in.cvec_cast && in.cvec_cast->enabled) {
-        const CvecCastState& st = *in.cvec_cast;
         if (in.n_tok > cap) return RAD_E_FULL;
         std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+        if (in.plan && in.plan->draft_pass == RAD_DRAFT_PASS_SOLOSPEC) {
+            *n_out = in.n_tok;
+            return RAD_OK;
+        }
+        const CvecCastState& st = *in.cvec_cast;
         for (int64_t i = 0; i < in.n_seq; ++i) {
             const StepEntry& e = in.plan->e[(size_t) i];
             if (!e.req || !e.req->sp.use_control_vector) continue;

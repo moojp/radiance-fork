@@ -1056,7 +1056,41 @@ std::vector<Case> build_cases() {
         const double w = std::strcmp(dt, "f32") == 0 ? 4.0 : 2.0;
         add("rda_v_scale", { HI("M", 12), HI("heads", 5), HI("head_v", 33), HS("dtype", dt) },
             EB(12, 5 * 33, w, 2));
+        /* SoloSpec self-speculative execution ops (ABI 53). */
+        add("solospec_carry_reduce",
+            { HI("M", 5), HI("n_embd", 259), HI("carry_k", 4), HS("dtype", dt) },
+            EB(5 * 4, 259, w, 1));
+        for (const char* mode : { "softmax", "sigmoid" }) {
+            add("moe_shared_route",
+                { HI("M", 6), HI("n_expert", 16), HI("top_k", 4), HI("draft_block", 3),
+                  HI("renorm", 1), HF("weight_power", 0.8), HF("routed_scale", 2.5),
+                  HI("n_reserved", 1), HS("mode", mode), HS("dtype", dt) });
+            add("moe_shared_route",
+                { HI("M", 5), HI("n_expert", 16), HI("top_k", 2), HI("draft_block", 5),
+                  HI("renorm", 0), HS("mode", mode), HS("dtype", dt) });
+        }
+        add("ssd_draft",
+            { HI("M", 4), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
+              HI("groups", 2), HS("mode", "verify"), HS("dtype", dt) });
+        add("ssd_update_tree",
+            { HI("M", 4), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
+              HI("groups", 2), HS("mode", "verify"), HS("dtype", dt) });
+        add("ple_conv_bias_draft",
+            { HI("M", 5), HI("n", 128), HI("width", 4), HI("dilation", 2), HS("dtype", dt) });
+        add("ple_conv_bias_tree",
+            { HI("M", 5), HI("n", 128), HI("width", 4), HI("dilation", 2), HS("dtype", dt) });
     }
+    add("solospec_topk",
+        { HI("M", 5), HI("n_vocab", 259), HI("k", 8), HI("vocab_off", 100), HI("mask_id", 107) });
+    add("gdn_conv_draft",
+        { HI("q_len", 3), HI("head_k", 32), HI("head_v", 32), HI("conv_width", 4),
+          HI("n_head_k", 2), HI("n_head_v", 2), HI("n_seq", 2) });
+    add("gdn_recurrent_draft",
+        { HI("q_len", 3), HI("head_k", 32), HI("head_v", 32), HI("n_head_v", 2),
+          HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6), HF("softplus_thr", 20.0),
+          HS("act", "silu"), HI("state_fp16", 0), HI("n_head_k", 2), HI("n_seq", 2) });
+    add("ngram_ids_draft", { HI("M", 6), HI("heads", 6), HI("ngram", 4), HI("eos", 2) });
+    add("ngram_ids_tree",  { HI("M", 6), HI("heads", 6), HI("ngram", 4), HI("eos", 2) });
     add("rda_v_scale", { HI("M", 8), HI("heads", 40), HI("head_v", 128), HS("dtype", "bf16") },
         EB(8, 40 * 128, 2.0, 2));
 

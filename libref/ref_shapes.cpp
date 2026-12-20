@@ -401,22 +401,24 @@ SHAPE_FN(kda_update) {
     return o.t(D, {M, H, V}).finish("kda_update", operand, out);
 }
 
-SHAPE_FN(ssd_update) {
+static int ssd_shape_common(const RadParam* p, int n_p, int operand, const char* op,
+                            bool tree, bool force_verify, RadOpdDesc* out) {
     const char* form = gs(p, n_p, "state_form");
     if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t M = G("M"), H = G("heads"), P = G("head_dim"), N = G("d_state"), G = G("groups");
-    if (M < 1 || H < 1 || P < 1 || N < 1 || G < 1 || H % G) return RAD_E_UNSUPPORTED;
+    const int64_t M = G("M"), H = G("heads"), P = G("head_dim"), N = G("d_state"), Gr = G("groups");
+    if (M < 1 || H < 1 || P < 1 || N < 1 || Gr < 1 || H % Gr) return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
-    const int64_t history = mode && !std::strcmp(mode, "verify") ? M : 1;
+    const int64_t history = (force_verify || (mode && !std::strcmp(mode, "verify"))) ? M : 1;
     Opd o;
-    o.t(D, {M, H, P}); o.t(D, {M, G, N}); o.t(D, {M, G, N}); o.t(D, {M, H});
-    o.f32({H}); o.f32({H}); o.f32({H});
-    o.f32({history + 1, H, P, N}).idx_u({1, history}, history + 1)
-     .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
-    o.idx_c({1}, 1); o.idx_c({1}, 1);
-    return o.t(D, {M, H, P}).finish("ssd_update", operand, out);
+    o.t(D, {M, H, P}).t(D, {M, Gr, N}).t(D, {M, Gr, N}).t(D, {M, H})
+     .f32({H}).f32({H}).f32({H})
+     .f32({history + 1, H, P, N}).idx_u({1, history}, history + 1)
+     .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU).idx_c({1}, 1).idx_c({1}, 1);
+    if (tree) o.idx_c({M}, -2);
+    return o.t(D, {M, H, P}).finish(op, operand, out);
 }
+SHAPE_FN(ssd_update) { return ssd_shape_common(p, n_p, operand, "ssd_update", false, false, out); }
 
 /* The gated DeltaProduct (ref_gdp.cpp): drawn q/k/v/a/b, one sequence of M tokens; gdp_update's
  * verify keeps a candidate state a token, so its state_idx row is M wide. The anchor form (verify
@@ -1288,7 +1290,8 @@ SHAPE_FN(ple_gate) {
 /* PLE's dilated convolution, causal_conv1d, and sconv_res: described as a decode step with
  * `num_accepted` present (warm, read at the deepest offset M, one sequence). */
 static int ple_conv_shape(const RadParam* p, int n_p, int operand, const char* op,
-                          bool dilated, int mid_kind, bool has_bias, RadOpdDesc* out) {
+                          bool dilated, int mid_kind, bool has_bias, RadOpdDesc* out,
+                          bool tree = false) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), wid = G("width");
     const int64_t dil = dilated ? GD("dilation", 1) : 1;
@@ -1301,6 +1304,7 @@ static int ple_conv_shape(const RadParam* p, int n_p, int operand, const char* o
     else if (mid_kind == 2) o.t(D, { M, (heads > 0 ? heads : 1) * wid });
     o.idx_u({ S }, S).idx_c({ S }, 1).idx_c({ S }, M);
     if (has_bias) o.t(D, { n });
+    if (tree) o.idx_c({ M }, -2);
     return o.t(D, { M, n }).finish(op, operand, out);
 }
 
@@ -1319,25 +1323,21 @@ SHAPE_FN(sconv_res) { return ple_conv_shape(p, n_p, operand, "sconv_res", false,
  *
  * `tok` and `state` are unbounded index operands (a token id is bounded by the vocabulary, which
  * this op never sees); drawing over the whole i32 range also exercises the wrapping multiply. */
-SHAPE_FN(ngram_ids) {
-    const int64_t M     = G("M"), heads = G("heads"), ngram = G("ngram"), eos   = G("eos");
-    const int64_t ctx   = ngram > 0 ? ngram - 1 : 0;
-    /* One sequence, a decode step as for ple_conv: `num_accepted` present, a warm window read at
-     * the deepest offset, and a state `ctx - 1 + M` deep for the shifted window. */
-    const int64_t S = 1, depth = ctx - 1 + M;
+static int ngram_ids_shape(const RadParam* p, int n_p, int operand, const char* op,
+                           bool tree, bool trailing_skip, RadOpdDesc* out) {
+    const int64_t M = G("M"), heads = G("heads"), ngram = G("ngram"), eos = G("eos");
+    const int64_t ctx = ngram > 0 ? ngram - 1 : 0, S = 1, depth = ctx - 1 + M;
     Opd o;
-    o.idx({ M }, 0).idx({ S, depth }, 0).cu(S).t((uint32_t)RAD_I64, { ngram });
-    /* Not normal draws: the launch refuses `v <= 0 || off[h] < 0`, which a normal cast to i64
-     * fails on most heads, and the refusal would look like an unserved geometry.
-     *
-     * The vocabulary size is a constant eos + 1 (positive, and the vocabulary must contain eos).
-     * The offsets are drawn non-negative over [0, heads); they give the heads of one n-gram block,
-     * which share `mixed`, different answers. */
-    o.t_idx_dt((uint32_t)RAD_I64, { heads }, 0, eos + 1, 0)
-     .t_idx_dt((uint32_t)RAD_I64, { heads }, 0, -1, 0).idx_u({ S }, S).idx_c({ S }, 1)
-     .idx_c({ S }, M).i32({ M, heads });
-    return o.skip().finish("ngram_ids", operand, out);
+    o.idx({ M }, 0).idx({ S, depth }, 0).cu(S).t((uint32_t)RAD_I64, { ngram })
+     .t_idx_dt((uint32_t)RAD_I64, { heads }, 0, eos + 1, 0)
+     .t_idx_dt((uint32_t)RAD_I64, { heads }, 0, -1, 0)
+     .idx_u({ S }, S).idx_c({ S }, 1).idx_c({ S }, M);
+    if (tree) o.idx_c({ M }, -2);
+    o.i32({ M, heads });
+    if (trailing_skip) o.skip();
+    return o.finish(op, operand, out);
 }
+SHAPE_FN(ngram_ids) { return ngram_ids_shape(p, n_p, operand, "ngram_ids", false, true, out); }
 
 SHAPE_FN(cast) {
     const int64_t M = G("M"), n = G("n");
@@ -4692,3 +4692,40 @@ SHAPE_FN(cfg_zero_euler) {
     return Opd().t(D, { M, n }).t(D, { 2 * M, n }).t(F, { M }).t(F, { 1 }).t(D, { M, n })
         .finish("cfg_zero_euler", operand, out);
 }
+
+/* ================================================================== SoloSpec ops (ABI 53) */
+SHAPE_FN(solospec_carry_reduce) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), E = G("n_embd"), K = G("carry_k");
+    if (M <= 0 || E <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M * K, E }).f32({ M, K }).t(D, { M, E })
+        .finish("solospec_carry_reduce", operand, out);
+}
+
+SHAPE_FN(solospec_topk) {
+    const int64_t M = G("M"), V = G("n_vocab"), K = G("k");
+    if (M <= 0 || V <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, V }).i32({ M, K }).f32({ M, K }).f32({ M })
+        .finish("solospec_topk", operand, out);
+}
+
+SHAPE_FN(moe_shared_route) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), E = G("n_expert"), K = G("top_k"), B = G("draft_block");
+    const int64_t nres = GD("n_reserved", 0);
+    if (M <= 0 || E <= 0 || K <= 0 || K > E || B <= 0 || nres < 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, E }).f32({ E }).f32({ B });
+    if (nres > 0) o.idx_c({ 2 * nres }, 0);
+    else o.skip();
+    return o.i32({ M, K }).t(D, { M, K }).finish("moe_shared_route", operand, out);
+}
+
+SHAPE_FN(gdn_conv_draft)      { return ref_gdn_conv_update_shape(p, n_p, operand, out); }
+SHAPE_FN(gdn_recurrent_draft) { return ref_gdn_recurrent_update_shape(p, n_p, operand, out); }
+SHAPE_FN(ssd_draft)           { return ssd_shape_common(p, n_p, operand, "ssd_draft", false, true, out); }
+SHAPE_FN(ssd_update_tree)     { return ssd_shape_common(p, n_p, operand, "ssd_update_tree", true, true, out); }
+SHAPE_FN(ple_conv_bias_draft) { return ple_conv_shape(p, n_p, operand, "ple_conv_bias_draft", true, 1, true, out); }
+SHAPE_FN(ple_conv_bias_tree)  { return ple_conv_shape(p, n_p, operand, "ple_conv_bias_tree", true, 1, true, out, true); }
+SHAPE_FN(ngram_ids_draft)     { return ngram_ids_shape(p, n_p, operand, "ngram_ids_draft", false, false, out); }
+SHAPE_FN(ngram_ids_tree)      { return ngram_ids_shape(p, n_p, operand, "ngram_ids_tree", true, false, out); }

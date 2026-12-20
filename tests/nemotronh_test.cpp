@@ -639,4 +639,16 @@ TEST(nemotronh_probe_guards_enc_merge_overflow) {
     }
 }
 
+TEST(nemotronh_draft_head_off_omits_lilicorr) {
+    Nemo f;
+    const RadModelMeta meta = f.meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 7;
+    ctx.draft_head_off = 1;
+    REQUIRE_EQ(nemotronh::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
+    CHECK_EQ(buf_named(b, "dflash_src"), 0);
+}
+
 RAD_TEST_MAIN()

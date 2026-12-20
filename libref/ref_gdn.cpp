@@ -343,7 +343,7 @@ int ref_gdn_conv_prep(const RadArgs* a, RadStream) {
  * the read offset instead of recomputing (spec §10).
  *
  * No l2 norm: on the decode path the recurrent update does it, as in libr4d. */
-static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
+static int conv_update_impl(const RadArgs* a, const RadTensor* par, bool read_only = false) {
     if (a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[3], *cu = &a->t[6];
     const RadTensor *q = &a->t[7], *k = &a->t[8], *v = &a->t[9];
@@ -380,7 +380,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
         const int64_t off = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, n)) - 1 : 0;
         if (off < 0) return RAD_E_INVAL;
         if (off + width - 1 > state_len) return RAD_E_SHAPE;
-        if (width > 1 && (width - 2) + slen > state_len) return RAD_E_SHAPE;
+        if (!read_only && width > 1 && (width - 2) + slen > state_len) return RAD_E_SHAPE;
     }
 
     if (par && numel(par) < T) return RAD_E_SHAPE;
@@ -401,7 +401,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
 
         /* Shift down by one: the tail of the old history, then this step's tokens. Safe in place
          * because the history was read into `hist` first. */
-        if (width > 1) {
+        if (!read_only && width > 1) {
             for (int64_t i = 0; i + 1 < width - 1; ++i)
                 stt(cs, at3(cvs, slot, c, i), hist[i + 1]);
             for (int64_t t = 0; t < slen; ++t)
@@ -413,6 +413,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
 }
 
 int ref_gdn_conv_update(const RadArgs* a, RadStream) { return conv_update_impl(a, nullptr); }
+int ref_gdn_conv_draft (const RadArgs* a, RadStream) { return conv_update_impl(a, nullptr, true); }
 
 /* gdn_conv_update over a tree verify (rad_drafter_tree): operand 10, `spec_parent`, names each
  * row's parent within its sequence's rows, and a row's taps are its ancestors' inputs with the
@@ -713,7 +714,7 @@ struct AnchorLayout {
  * from the slot the last accepted token wrote, and every candidate token writes its own slot since
  * survivors are unknown until verification (ref_ops.h). The gated RMS norm is folded into the
  * epilogue, as in libr4d, whose workgroup owns the whole row. */
-static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
+static int recurrent_update_impl(const RadArgs* a, const RadTensor* par, bool read_only = false) {
     if (a->n_t < 14) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *av = &a->t[3], *bvt = &a->t[4];
     const RadTensor *state = &a->t[7], *o = &a->t[13];
@@ -785,7 +786,8 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         if (al.tmax < 1) return RAD_E_SHAPE;
         for (int64_t n = 0; n < n_seq; ++n) {
             const int64_t na = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, n)) : 1;
-            if (cu_at(cu, n + 1) - cu_at(cu, n) > al.tmax || na > al.tmax) return RAD_E_SHAPE;
+            if ((!read_only && cu_at(cu, n + 1) - cu_at(cu, n) > al.tmax) || na < 0 || na > al.tmax)
+                return RAD_E_SHAPE;
         }
     }
 
@@ -796,7 +798,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         const int64_t n = nh / Hv, h = nh % Hv, hk = h / grp;
         const int64_t bos = cu_at(cu, n), q_len = cu_at(cu, n + 1) - bos;
         /* Under `anchor` a sequence with no rows this step still folds its accepted prefix in. */
-        if (q_len <= 0 && !anchor) continue;
+        if (q_len <= 0 && (!anchor || read_only)) continue;
         const int64_t na = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, n)) : 1;
         const int64_t rd = na > 0 ? na - 1 : 0;
         int64_t col[6] = { 0, 0, 0, 0, 0, 0 };
@@ -870,13 +872,14 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         };
 
         if (anchor) {
-            /* Replay the previous step's accepted tokens from their factors, publish the advanced
-             * anchor at column 2, and stamp each factor copy with the column it sits in. */
+            /* Replay the previous step's accepted tokens from their factors; publish when mutating. */
             for (int64_t t = 0; t < na; ++t) replay(fb + t * al.fstr);
-            for (int64_t e = 0; e < V; ++e)
-                for (int64_t d = 0; d < K; ++d)
-                    stt(state, at4(stv, col[2], h, e, d), St[d * V + e]);
-            for (int c = 0; c < 3; ++c) stt(state, fbs[c] + al.mark, (float)(c + 1));
+            if (!read_only) {
+                for (int64_t e = 0; e < V; ++e)
+                    for (int64_t d = 0; d < K; ++d)
+                        stt(state, at4(stv, col[2], h, e, d), St[d * V + e]);
+                for (int c = 0; c < 3; ++c) stt(state, fbs[c] + al.mark, (float)(c + 1));
+            }
         }
 
         /* A tree step (`par`): a row continues from its parent's state, not the row before's, so
@@ -917,7 +920,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
 
             /* This token's factors, for the next step to replay: the normalised k once per
              * 32-row group, v, then the decay exponent and beta once per group. */
-            if (anchor)
+            if (anchor && !read_only)
                 for (int c = 0; c < 3; ++c) {
                     if (c != 1 && !dup_f) continue;
                     const int64_t f = fbs[c] + t * al.fstr;
@@ -968,7 +971,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
                 stt(osc, rowoff(osc, tok, Hv) + h * laststride(osc), qsc);
             }
 
-            if (anchor) continue;
+            if (anchor || read_only) continue;
             const int64_t so = sidx ? ld_int(sidx->dtype, sidx->data,
                                              at2(si, n, t < sw ? t : sw - 1))
                                     : n;
@@ -983,6 +986,9 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
 
 int ref_gdn_recurrent_update(const RadArgs* a, RadStream) {
     return recurrent_update_impl(a, nullptr);
+}
+int ref_gdn_recurrent_draft(const RadArgs* a, RadStream) {
+    return recurrent_update_impl(a, nullptr, true);
 }
 
 /* gdn_recurrent_update over a tree verify (rad_drafter_tree): operand 16, `spec_parent`, names

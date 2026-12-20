@@ -40,6 +40,8 @@
 #include "format/table_share.h"
 #include "lora/adapter.h"
 #include "lora/slots.h"
+#include "solospec/config.h"
+#include "solospec/litetree.h"
 #include "fleet/broker.h"
 #include "place/expert_restore.h"
 
@@ -528,7 +530,8 @@ private:
     int lora_targets();
     int lora_start();
 public:
-    int lora_load(const std::string& name, const std::string& dir, std::string* err);
+    int lora_load(const std::string& name, const std::string& dir, std::string* err,
+                  bool allow_internal = false);
     /* Unpublish an adapter (lora::SlotTable::unload). Idle, its slot is freed at once; in use, it
      * drains: *in_flight says how many requests still hold it, no new request may name it, and the
      * last of them frees the slot, which cools before reuse (lora/slots.h). */
@@ -770,7 +773,7 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueSoloSpecDraft = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
@@ -1262,6 +1265,36 @@ private:
     int     tree_compact(int rows);
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
+
+    /* SoloSpec self-speculative execution (core/engine_solospec.cpp, ABI 53). */
+    struct SoloSpecVerifySnap {
+        uint64_t seq = 0;
+        int32_t  n_spec = 0;
+        bool     produces_token = false, may_spec = false, has_par = false;
+        int32_t  par[RAD_SCHED_MAX_SPEC] = {};
+    };
+    struct SoloSpecEmbed;
+    struct SoloSpecEmbedDeleter { void operator()(SoloSpecEmbed*) const; };
+    solospec::Config          solospec_cfg_;
+    solospec::LiteTree        solospec_litetree_;
+    std::unique_ptr<SoloSpecEmbed, SoloSpecEmbedDeleter> solospec_embed_;
+    int32_t                   solospec_lora_slot_ = -1;
+    std::shared_ptr<void>     solospec_lora_hold_;
+    int                       solospec_topk_k_ = 0;
+    int64_t                   solospec_max_rows_ = 0;
+    std::vector<int32_t>      solospec_h_carry_ids_;
+    std::vector<float>        solospec_h_carry_w_;
+    int  solospec_prepare();
+    int  solospec_init();
+    void solospec_fini();
+    int  issue_solospec_topk(Rank& r, int64_t n_out, bool copy_hidden);
+    void solospec_merge_topk(int64_t row, int k_want, int32_t* out_ids,
+                             float* out_lp, float* out_vals) const;
+    bool solospec_fetch_embed(int32_t tid, float* dst, int64_t d_embed, std::string* why = nullptr);
+    int  solospec_compact_tree(const StepPlan& plan, const StepOut& so);
+    int  run_solospec_draft(const RadBatch* verify_b,
+                            const std::vector<SoloSpecVerifySnap>& verify_snaps,
+                            bool verify_is_tree, const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short
      * block once --draft-short-from sequences decode, back to its own two below or at one sequence
      * (Scheduler::short_block_on). */

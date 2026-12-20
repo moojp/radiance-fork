@@ -1268,6 +1268,7 @@ Engine::~Engine() {
         /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
          * since a pass reads them. Safe after a failed bring-up. */
         for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
+        solospec_fini();
         step_state_fini();
         ranks_.clear();
         for (TableCopy& c : table_copies_) table_copy_free(&c);
@@ -1356,6 +1357,44 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     if (!tok) return RAD_E_STATE;
+
+    if (solospec_cfg_.enabled) {
+        rad_op  sc_ss_op = 0;
+        rad_buf sc_ss_ids = 0, sc_ss_vals = 0, sc_ss_lse = 0;
+        rad_op&  ss_op   = sizing ? sc_ss_op   : r.op_solospec_topk;
+        rad_buf& ss_ids  = sizing ? sc_ss_ids  : r.buf_solospec_ids;
+        rad_buf& ss_vals = sizing ? sc_ss_vals : r.buf_solospec_vals;
+        rad_buf& ss_lse  = sizing ? sc_ss_lse  : r.buf_solospec_lse;
+        const int64_t ss_k = std::max(solospec_cfg_.carry_k,
+                                      solospec_cfg_.use_tree ? solospec_cfg_.tree_k : 1);
+        const int64_t per_seq = std::max<int64_t>(solospec_cfg_.block_size,
+                                                  cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+        int64_t ss_rows = cfg_.max_seqs * per_seq;
+        if (cfg_.max_tok > 0)
+            ss_rows = std::min<int64_t>(ss_rows, std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
+        if (r.program.logits_buf != RAD_NULL_HANDLE && r.program.logits_buf < r.program.buffers.size()) {
+            const int64_t lrows = r.program.buffers[r.program.logits_buf].decl.shape[0];
+            if (lrows > ss_rows) ss_rows = lrows;
+        }
+        RadParam ssp[5] = {
+            RadParam{ "M", RAD_P_RANGE, 1, ss_rows, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)sc.n_vocab_local, 0, nullptr },
+            RadParam{ "k", RAD_P_INT, (long long)ss_k, 0, nullptr },
+            RadParam{ "vocab_off", RAD_P_INT, (long long)sc.vocab_off, 0, nullptr },
+            RadParam{ "mask_id", RAD_P_INT, (long long)solospec_cfg_.mask_token_id, 0, nullptr },
+        };
+        ss_op = rad_decl_op(b, "solospec_topk", ssp, 5, nullptr, 0);
+        RadBufDecl sdb{};
+        sdb.kind = RAD_BUF_PERSIST;
+        sdb.dtype = RAD_I32; sdb.rank = 2; sdb.shape[0] = ss_rows; sdb.shape[1] = ss_k;
+        ss_ids = rad_decl_buffer(b, "solospec.topk_ids", &sdb);
+        sdb.dtype = RAD_F32;
+        ss_vals = rad_decl_buffer(b, "solospec.topk_vals", &sdb);
+        sdb.rank = 1; sdb.shape[0] = ss_rows; sdb.shape[1] = 0;
+        ss_lse = rad_decl_buffer(b, "solospec.topk_lse", &sdb);
+        if (!ss_op || !ss_ids || !ss_vals || !ss_lse) return RAD_E_STATE;
+        if (!sizing) r.solospec_rows_cap = ss_rows;
+    }
 
     if (!cvec_.has_think_exit() && cfg_.control_vector_slots <= 0) return RAD_OK;
 
@@ -1646,6 +1685,16 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
+            } else if (what == kIssueSoloSpecDraft) {
+                if (b->n_out > 0) {
+                    s = issue_solospec_topk(r, b->n_out,
+                                            /*copy_hidden=*/index == 0 && solospec_litetree_.loaded());
+                    if (s < 0) {
+                        RAD_ERR("rank %d step %d: solospec_topk (draft): %s", index, b->step,
+                                rad_strerror(s));
+                        step_status_.store(s, std::memory_order_release);
+                    }
+                }
             } else if (b->n_out > 0 && what != kIssueModel) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
@@ -1662,6 +1711,9 @@ void Engine::rank_loop(int index) {
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
                         s = issue_think_exit_rows(r);
+                    /* SoloSpec verifier carry top-K must run before Sampler::run() mutates logits_buf. */
+                    if (s >= 0 && solospec_cfg_.enabled && b->draft_pass == 0)
+                        s = issue_solospec_topk(r, b->n_out, /*copy_hidden=*/false);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1809,7 +1861,7 @@ int Engine::step_loop() {
     std::vector<uint64_t> cancel;
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
      * pass issued ahead would overwrite them. */
-    pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
+    pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ && !solospec_cfg_.enabled &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
@@ -2229,7 +2281,7 @@ int Engine::step_loop() {
          * Non-final prefill chunks (so.n_rows <= 0) skip waiting in collect_step(), and early-ID
          * draft steps (so.early) leave drafter collectives running until rad_event_sync(step_end_)
          * below, so keep tp_lock held across so.early or drain explicitly before releasing. */
-        if (tp_lock && !ahead && !so.early &&
+        if (tp_lock && !ahead && !so.early && !solospec_cfg_.enabled &&
             (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
             const int drc = drain_streams();
             if (drc < 0)
@@ -2316,6 +2368,32 @@ int Engine::step_loop() {
             }
         }
 
+        /* SoloSpec branched tree compaction runs BEFORE commit()'s KV rollback so rejected
+         * tree pages stay intact while accepted nodes move into their contiguous prefix.
+         * Also snapshot the plan fields run_solospec_draft needs BEFORE commit() can reap
+         * finished requests or overwrite SchedReq::draft_par. */
+        std::vector<SoloSpecVerifySnap> ss_snaps;
+        if (solospec_cfg_.enabled) {
+            if (plan.spec_is_tree) {
+                st = solospec_compact_tree(plan, so);
+                if (st < 0) return fail_loop(st);
+            }
+            ss_snaps.reserve(plan.e.size());
+            for (const StepEntry& e : plan.e) {
+                SoloSpecVerifySnap sn;
+                sn.seq            = e.seq;
+                sn.n_spec         = e.n_spec;
+                sn.produces_token = e.produces_token;
+                sn.may_spec       = e.req && e.req->may_speculate;
+                if (plan.spec_is_tree && e.draft_parent && e.n_spec > 0) {
+                    sn.has_par = true;
+                    const int n = std::min<int>(e.n_spec, RAD_SCHED_MAX_SPEC);
+                    std::memcpy(sn.par, e.draft_parent, (size_t)n * sizeof(int32_t));
+                }
+                ss_snaps.push_back(sn);
+            }
+        }
+
         Scheduler::StepResult res{};
         res.n_seq      = (int)plan.e.size();
         res.n_accepted = so.accepted.data();
@@ -2350,7 +2428,7 @@ int Engine::step_loop() {
             if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
-            if (tp_lock && !ahead &&
+            if (tp_lock && !ahead && !solospec_cfg_.enabled &&
                 (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
                 const int drc = drain_streams();
                 if (drc < 0)
@@ -2363,7 +2441,7 @@ int Engine::step_loop() {
         /* Advance LoRA slot cooling epoch only once this step actually synced on the GPU. */
         if (embedding_ || so.n_rows > 0) {
             lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
-            if (!ahead) gpu_work_pending = false;
+            if (!ahead && !solospec_cfg_.enabled) gpu_work_pending = false;
         }
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
          * wait, so its copy is read on a later step; a finished prompt or request always produced
@@ -2382,8 +2460,25 @@ int Engine::step_loop() {
         /* The drafter for the next step already ran on the card; what remains is to check its
          * acceptance against the host's and publish its proposals. Each driver returns
          * immediately for a kind that is not its own. */
-        st = block_drafting() ? finish_block_drafter(so) : finish_serial_drafter(so);
-        if (st < 0) return fail_loop(st);
+        if (solospec_cfg_.enabled) {
+            st = run_solospec_draft(b, ss_snaps, plan.spec_is_tree, so);
+            if (st < 0) return fail_loop(st);
+            if (!ahead) {
+                if (tp_lock && (tp_cards.size() > 1 || tp_gate_contended(tp_cards))) {
+                    const int drc = drain_streams();
+                    if (drc < 0)
+                        fatal("step loop: refusing to release TP gate after a failed device drain (%s)",
+                              rad_strerror(drc));
+                    tp_lock.reset();
+                    gpu_work_pending = false;
+                } else if ((embedding_ || so.n_rows > 0) && b->n_out > 0) {
+                    gpu_work_pending = false;
+                }
+            }
+        } else {
+            st = block_drafting() ? finish_block_drafter(so) : finish_serial_drafter(so);
+            if (st < 0) return fail_loop(st);
+        }
         /* --draft-depth-load: the step's time and tokens, for the rule's rate and prices. */
         if (depth_load_on_) depth_step_note(b, so);
         /* The step ends here, after its draft rounds, so step timing includes them

@@ -163,7 +163,15 @@ struct ConvOps {
     bool sconv = false;
     const RadTensor* dyn = nullptr;
     int64_t heads = 0;
+    bool read_only = false;
+    const RadTensor* par = nullptr;
 };
+
+static inline int64_t misc_tree_parent(const RadTensor* par, int64_t bos, int64_t t) {
+    if (t <= 0) return -1;
+    const int64_t p = ldi(par, offlin(par, bos + t));
+    return (p < -1 || p >= t) ? t - 1 : p;
+}
 
 static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     const RadTensor *x = o.x, *w = o.w, *cs = o.cs, *cu = o.cu, *resid = o.resid;
@@ -188,6 +196,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     if (numel(x) < M * n || numel(y) < M * n || numel(w) < n * wid) return RAD_E_SHAPE;
     if (resid && numel(resid) < M * n) return RAD_E_SHAPE;
     if (b && numel(b) != n) return RAD_E_SHAPE;
+    if (o.par && numel(o.par) < M) return RAD_E_SHAPE;
     if (dyn) {
         if (o.heads <= 0 || n % o.heads != 0) return RAD_E_SHAPE;
         if (numel(dyn) < M * o.heads * wid) return RAD_E_SHAPE;
@@ -212,7 +221,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
         const int64_t eot = ldi(cu, offlin(cu, s + 1));
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
         const int64_t slen = eot - bos;
-        if (nacc && cs->data && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
+        if (!o.read_only && nacc && cs->data && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
             return RAD_E_SHAPE;
         if (cs->data && cs_slot > 0 && slen > 0) {
             const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
@@ -256,14 +265,29 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
 
         for (int64_t t = 0; t < slen; ++t) {
             float acc = bias;
-            for (int64_t j = 0; j < wid; ++j) {
-                const int64_t src = t - hist_len + j * dil;
-                const float vv = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol)
-                                          : hist[src + hist_len];
-                float tp = tap[j];
-                /* Tap j is lag wid-1-j; dyn's column head*k + lag holds that lag's extra tap. */
-                if (dyn) tp += ldt(dyn, (bos + t) * drow + (head * wid + (wid - 1 - j)) * dcol);
-                acc += vv * tp;
+            if (o.par) {
+                float chain[kHistMax + 1];
+                chain[0] = ldt(x, (bos + t) * xrow + c * xcol);
+                int64_t anc = misc_tree_parent(o.par, bos, t), used = 0;
+                for (int64_t lag = 1; lag <= hist_len; ++lag) {
+                    if (anc >= 0) {
+                        chain[lag] = ldt(x, (bos + anc) * xrow + c * xcol);
+                        anc = misc_tree_parent(o.par, bos, anc);
+                    } else {
+                        chain[lag] = hist[hist_len - 1 - used++];
+                    }
+                }
+                for (int64_t j = 0; j < wid; ++j) acc += chain[(wid - 1 - j) * dil] * tap[j];
+            } else {
+                for (int64_t j = 0; j < wid; ++j) {
+                    const int64_t src = t - hist_len + j * dil;
+                    const float vv = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol)
+                                              : hist[src + hist_len];
+                    float tp = tap[j];
+                    /* Tap j is lag wid-1-j; dyn's column head*k + lag holds that lag's extra tap. */
+                    if (dyn) tp += ldt(dyn, (bos + t) * drow + (head * wid + (wid - 1 - j)) * dcol);
+                    acc += vv * tp;
+                }
             }
             if (o.sconv) {
                 const float r = ldt(x, (bos + t) * xrow + c * xcol);
@@ -275,7 +299,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
         }
     }
 
-    if (cs->data && hist_len > 0) {
+    if (!o.read_only && cs->data && hist_len > 0) {
         AVX_PARALLEL_FOR_IF(N * n >= 64)
         for (int64_t sc = 0; sc < N * n; ++sc) {
             const int64_t s = sc / n, c = sc % n;
@@ -325,6 +349,21 @@ AVX_KERNEL(ple_conv_bias) {
                                       rad_arg_in(a, 6), rad_arg_in(a, 7), rad_arg_in(a, 9), true,
                                       rad_arg_in(a, 8) });
 }
+AVX_KERNEL(ple_conv_bias_draft) {
+    if (a->n_t < 10) return RAD_E_INVAL;
+    return depthwise_causal_conv(a, { rad_arg_in(a, 0), rad_arg_in(a, 1), rad_arg_in(a, 2),
+                                      rad_arg_in(a, 3), rad_arg_in(a, 4), rad_arg_in(a, 5),
+                                      rad_arg_in(a, 6), rad_arg_in(a, 7), rad_arg_in(a, 9), true,
+                                      rad_arg_in(a, 8), false, nullptr, 0, true, nullptr });
+}
+AVX_KERNEL(ple_conv_bias_tree) {
+    const RadTensor* par = a && a->n_t > 9 ? rad_arg_in(a, 9) : nullptr;
+    if (!a || a->n_t < 11 || !par || !par->data) return RAD_E_INVAL;
+    return depthwise_causal_conv(a, { rad_arg_in(a, 0), rad_arg_in(a, 1), rad_arg_in(a, 2),
+                                      rad_arg_in(a, 3), rad_arg_in(a, 4), rad_arg_in(a, 5),
+                                      rad_arg_in(a, 6), rad_arg_in(a, 7), rad_arg_in(a, 10), true,
+                                      rad_arg_in(a, 8), false, nullptr, 0, false, par });
+}
 
 /* ple_conv's operands without `resid`, dilation 1, no activation. */
 AVX_KERNEL(causal_conv1d) {
@@ -370,8 +409,9 @@ static inline int64_t floor_mod(int64_t x, int64_t y) {   /* y > 0 */
     return r < 0 ? r + y : r;
 }
 
-AVX_KERNEL(ngram_ids) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+static int ngram_ids_impl(const RadArgs* a, bool read_only, const RadTensor* par) {
+    const int ids_idx = par ? 10 : 9;
+    if (!a || a->n_t < ids_idx + 1) return RAD_E_INVAL;
     const RadTensor* tok = rad_arg_in(a, 0);
     const RadTensor* st = rad_arg_in(a, 1);
     const RadTensor* cu = rad_arg_in(a, 2);
@@ -381,10 +421,8 @@ AVX_KERNEL(ngram_ids) {
     const RadTensor* sidx = rad_arg_in(a, 6);
     const RadTensor* hini = rad_arg_in(a, 7);
     const RadTensor* nacc = rad_arg_in(a, 8);
-    const RadTensor* ids = rad_arg_in(a, 9);
-    /* Optional ids for the prompt that follows: `tok` holds that many more tokens after the
-     * step's, continuing the last sequence. The state window is still the step's own. */
-    const RadTensor* ahead = a->n_t > 10 ? rad_arg_in(a, 10) : nullptr;
+    const RadTensor* ids = rad_arg_in(a, ids_idx);
+    const RadTensor* ahead = (!read_only && !par && a->n_t > 10) ? rad_arg_in(a, 10) : nullptr;
     if (!tok || !st || !cu || !mult || !vsz || !off_ || !ids) return RAD_E_INVAL;
 
     const int64_t heads = p_int(a, "heads", 0);
@@ -402,7 +440,7 @@ AVX_KERNEL(ngram_ids) {
     if (ngram > 8) return RAD_E_UNSUPPORTED;      /* the shift window is a stack array */
 
     if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
-    if (numel(tok) < M + A || numel(ids) < M * heads) return RAD_E_SHAPE;
+    if (numel(tok) < M + A || numel(ids) < M * heads || (par && numel(par) < M)) return RAD_E_SHAPE;
 
     const int64_t n_seq = numel(cu) - 1;
     if (n_seq <= 0) return RAD_E_SHAPE;
@@ -422,7 +460,7 @@ AVX_KERNEL(ngram_ids) {
         const int64_t eot = ldi(cu, offlin(cu, s + 1));
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
         const int64_t T = eot - bos;
-        if (nacc && T > 0 && ctx - 1 + T > W) return RAD_E_SHAPE;
+        if (!read_only && nacc && T > 0 && ctx - 1 + T > W) return RAD_E_SHAPE;
         if (T > 0) {
             const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
             if (slot >= n_slots) return RAD_E_SHAPE;
@@ -471,9 +509,22 @@ AVX_KERNEL(ngram_ids) {
             int64_t sh[8];
             sh[0] = hist(p);
             bool cut = false;
-            for (int64_t k = 1; k < ngram; ++k) {
-                if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
-                sh[k] = hist(p - k);
+            if (par) {
+                int64_t anc = misc_tree_parent(par, bos, t), used = 0;
+                for (int64_t k = 1; k < ngram; ++k) {
+                    if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                    if (anc >= 0) {
+                        sh[k] = ldi(tok, offlin(tok, bos + anc));
+                        anc = misc_tree_parent(par, bos, anc);
+                    } else {
+                        sh[k] = prev[ctx - 1 - used++];
+                    }
+                }
+            } else {
+                for (int64_t k = 1; k < ngram; ++k) {
+                    if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                    sh[k] = hist(p - k);
+                }
             }
 
             /* Mixes are extended in place: the (b+2)-gram's is the (b+1)-gram's XOR one more
@@ -500,6 +551,7 @@ AVX_KERNEL(ngram_ids) {
         /* State window, written after all reads, in ple_conv's layout: with `num_accepted`, the
          * history shifted by one followed by every id of the step; without, the last `ctx` ids at
          * offset zero. */
+        if (read_only) continue;
         const int64_t base = rowoff(st, slot, W);
         if (nacc) {
             for (int64_t i = 0; i + 1 < ctx; ++i)
@@ -515,6 +567,14 @@ AVX_KERNEL(ngram_ids) {
         }
     }
     return RAD_OK;
+}
+
+AVX_KERNEL(ngram_ids)       { return ngram_ids_impl(a, false, nullptr); }
+AVX_KERNEL(ngram_ids_draft) { return ngram_ids_impl(a, true, nullptr); }
+AVX_KERNEL(ngram_ids_tree)  {
+    const RadTensor* par = a && a->n_t > 9 ? rad_arg_in(a, 9) : nullptr;
+    if (!par || !par->data) return RAD_E_INVAL;
+    return ngram_ids_impl(a, false, par);
 }
 
 /* ================================================================== the collectives

@@ -40,7 +40,7 @@ set(RAD_SUITE_CORE_TESTS
     engine_memory_guard_test engine_quiet_test fleet_config_test fleet_guard_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
-    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test
+    plugin_test shard_auto_test share_test solospec_test spechub_wiring_test systemone_test xstats_test yarn_test
     calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
@@ -62,7 +62,7 @@ set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
-    spark25_convert_test modernbert_e2e_test)
+    spark25_convert_test modernbert_e2e_test solospec_e2e_test)
 set(RAD_SUITE_LEGACY_TESTS
     chatparse_test chatparse_gemma4_test chatparse_inkling2_test)
 set(RAD_SUITE_TOOLS_TESTS
@@ -403,7 +403,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small|solospec)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -949,7 +949,7 @@ if(TARGET libr4d)
 endif()
 
 if(TARGET rad_suite_core)
-  add_dependencies(rad_suite_core radtest_opts radtest_opts_noopen radtest_opts_arch
+  add_dependencies(rad_suite_core libref radtest_opts radtest_opts_noopen radtest_opts_arch
                    radtest_base radtest_over radtest_conflict radtest_badabi radtest_badlayout
                    radtest_arch radtest_arch2 radtest_ord_a radtest_ord_b radtest_extra
                    radtest_badtune_default radtest_badtune_twice radtest_decline
@@ -987,7 +987,7 @@ if(TARGET spechub)
 endif()
 
 # ================================================================== whole models on the CPU
-set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
+set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 qwen35_fp8 qwen4exp_fp8 nemotronh lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
                  llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
@@ -1014,7 +1014,7 @@ if(TARGET generator_lora_engine_test)
   set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
 endif()
 foreach(_e2e engine_e2e_test convert_test spark25_convert_test
-             clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
+             clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test solospec_e2e_test)
   if(TEST ${_e2e})
     set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT 300)
   endif()
@@ -1667,6 +1667,25 @@ if(RAD_HIP_FOUND AND TARGET libv20)
   add_test(NAME v20_mxfp4_device_test
            COMMAND v20_mxfp4_device_test $<TARGET_FILE:libv20>)
   set_tests_properties(v20_mxfp4_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# solospec_device_test: live GPU parity & OOB-guard test for all 13 SoloSpec/attention rows in libgeneric.
+if(RAD_HIP_FOUND AND TARGET libgeneric AND TARGET libref)
+  add_executable(solospec_device_test solospec_device_test.cpp)
+  target_link_libraries(solospec_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  target_include_directories(solospec_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/tests)
+  set_target_properties(solospec_device_test PROPERTIES
+    ENABLE_EXPORTS ON
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(solospec_device_test libgeneric libref)
+  add_test(NAME solospec_device_test
+           COMMAND solospec_device_test $<TARGET_FILE:libgeneric> $<TARGET_FILE:libref>)
+  set_tests_properties(solospec_device_test PROPERTIES
     LABELS "gpu"
     RESOURCE_LOCK card
     SKIP_RETURN_CODE 77

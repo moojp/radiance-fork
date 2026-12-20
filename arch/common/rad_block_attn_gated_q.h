@@ -156,6 +156,8 @@ struct AttnGatedQ {
      * library serves it, which the architecture reads as "no trees". */
     bool       tree = false;
     rad_op     op_attn_tree = 0;
+    /* SoloSpec draft-pass bidirectional block paged attention (causal=0, ABI 53). */
+    rad_op     op_attn_draft = 0;
     /* kv_store_streamed: the host mirror always, the ring slot when `res` says the block is resident
      * (docs/OPS.md). Zero when no row serves it; a streamed group then fails the step. */
     rad_op     op_kv_stream = 0;
@@ -419,6 +421,13 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                     RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                     RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                          RAD_NOWEIGHTS), {w.q}, {w.attn.x});
+        if (op_attn) {
+            solospec_attn_declare(b, g, rad_kv_block_size(b, kv), g.head_dim, g.n_head, g.gqa(),
+                                  0, 0.0, w.q, w.attn.x, g.solospec_block > 0,
+                                  tree || g.solospec_tree != 0, &op_attn_draft, &op_attn_tree);
+            if ((g.solospec_block > 0 && !op_attn_draft) || (g.solospec_tree != 0 && !op_attn_tree))
+                return RAD_E_UNSUPPORTED;
+        }
         op_kv_store = rw(b, RAD_OP(b, "kv_store",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                         RAD_INT("n_head_kv", g.n_head_kv),
@@ -620,24 +629,14 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     declare_bidir(b);
 
-    /* The tree form over the decode rows: a verify block of 1 + max_spec rows a sequence. Dense
-     * attention only; a layer with a QSA selection keeps the chain. */
-    if (tree && op_attn && !(qsa_sel && qsa_sequ) && rad_op_declared(b, "attn_paged_tree")) {
-        const int64_t thi = std::min<int64_t>(g.max_tok, std::max<int64_t>(1, g.max_spec + 1));
-        op_attn_tree = rad_decl_op(b, "attn_paged_tree",
-                         RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
-                                    RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                    RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
-                                    RAD_INT("block_size",
-                                            kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK),
-                                    RAD_INT("max_seqs", g.max_seqs),
-                                    RAD_INT("max_ctx", g.max_ctx),
-                                    RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
-                         RAD_NOWEIGHTS);
-        if (op_attn_tree) {
-            rad_op_reads(b, op_attn_tree, &w.q, 1);
-            rad_op_writes(b, op_attn_tree, &w.attn.x, 1);
-        }
+    if (g.solospec_tree != 0 && qsa_sel && qsa_sequ) return RAD_E_UNSUPPORTED;
+    if (op_attn) {
+        solospec_attn_declare(b, g, rad_kv_block_size(b, kv), g.head_dim, g.n_head, g.gqa(), 0, 0.0,
+                              w.q, w.attn.x, g.solospec_block > 0,
+                              (tree || g.solospec_tree != 0) && !(qsa_sel && qsa_sequ),
+                              &op_attn_draft, &op_attn_tree);
+        if ((g.solospec_block > 0 && !op_attn_draft) || (g.solospec_tree != 0 && !op_attn_tree))
+            return RAD_E_UNSUPPORTED;
     }
 
     /* The resolve belongs here rather than in the indexer: it must follow this layer's store,
@@ -820,7 +819,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * view's plain gemm_nt has no layout in the default libraries, so declaring it for every
      * container stops startup (#587). Every other encoding, and the drafter's same-leaf siblings,
      * declare exactly what the tree declares. */
-    o.plain_bf16_view = src.o && rad_lora_source_targeted(b, src.o);
+    /* Under SoloSpec, native fwht128 LoRA runs directly on rotated int8/IQR weights without
+     * falling back to a plain BF16 weight view. */
+    o.plain_bf16_view = g.solospec_block == 0 && src.o && rad_lora_source_targeted(b, src.o);
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x,
                            0, {}, o_span_lo, o_span_hi));
@@ -1115,7 +1116,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                                  batch->n_tok_decode == 0 && T > 1 &&
                                  qsa_exact_to > 0 && reach <= qsa_exact_to;
     const bool ring_bound = ring_addressed && !covered_prefill && !kv_stage_layer(c, kv, kvb, layer);
-    const bool    sparse = qsa_sel && qsa_sequ &&
+    const bool ss_draft = (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_attn_draft != 0);
+    const bool    sparse = !ss_draft && qsa_sel && qsa_sequ &&
                            (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
     /* At or below the bound a step of one row a sequence has no selection (qsa_use): the sparse
@@ -1249,7 +1251,15 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
         };
-        if (op_attn_bidir) {
+        if (ss_draft) {
+            RAD_ISSUE_N(c, op_attn_draft, batch->max_q_len,
+                        brows(w.q, T), kv_cache(kv, layer),
+                        praw2(table, RAD_I32, batch->n_seq, pitch),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(w.attn.x, T));
+        } else if (op_attn_bidir) {
             RAD_ISSUE(c, op_attn_bidir, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                       praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(w.attn.x, T));
         } else if (tree_step && D == batch->n_seq) {

@@ -37,17 +37,23 @@ static inline uint64_t rad_abi_layout_mix(uint64_t h, uint64_t v) {
     return h;
 }
 
-/* The fingerprint of the abi/ headers this translation unit was compiled against. */
+/* The fingerprint of the abi/ headers this translation unit was compiled against.
+ *
+ * The layout table is held in a static constant array rather than unrolled inline calls so GCC's
+ * optimiser and debug var-tracking do not hit quadratic blowup over thousands of sequential FNV
+ * steps in every plugin translation unit; the computed 64-bit FNV-1a hash is bit-identical. */
 static inline uint64_t rad_abi_layout(void) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    h = rad_abi_layout_mix(h, RAD_ABI_VERSION);
-#define ABI_STRUCT(T) h = rad_abi_layout_mix(h, sizeof(T));
-#define ABI_FIELD(T, f)                                         \
-    h = rad_abi_layout_mix(h, offsetof(T, f));                  \
-    h = rad_abi_layout_mix(h, sizeof(((T*)0)->f));
+    static const uint64_t vals[] = {
+        (uint64_t)RAD_ABI_VERSION,
+#define ABI_STRUCT(T)   (uint64_t)sizeof(T),
+#define ABI_FIELD(T, f) (uint64_t)offsetof(T, f), (uint64_t)sizeof(((T*)0)->f),
 #include "rad_abi_layout_rows.h"
 #undef ABI_STRUCT
 #undef ABI_FIELD
+    };
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i)
+        h = rad_abi_layout_mix(h, vals[i]);
     return h;
 }
 

@@ -813,6 +813,14 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--solospec-adapter", { "/adapters/solospec" } },
+        { "--solospec-block-size", { "16", "--solospec-adapter", "/adapters/solospec" } },
+        { "--solospec-mask-token", { "248063", "--solospec-adapter", "/adapters/solospec" } },
+        { "--solospec-carry-k", { "8", "--solospec-adapter", "/adapters/solospec" } },
+        { "--solospec-tree", { "auto", "--solospec-adapter", "/adapters/solospec" } },
+        { "--solospec-tree-head", { "/adapters/solospec/litetree/head.safetensors",
+                                    "--solospec-adapter", "/adapters/solospec" } },
+        { "--solospec-tree-nodes", { "16", "--solospec-adapter", "/adapters/solospec" } },
     };
     return v;
 }

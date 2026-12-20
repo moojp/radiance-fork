@@ -70,34 +70,17 @@ inline int64_t floor_mod(int64_t a, int64_t b) {    /* b > 0 */
     const int64_t r = a % b;
     return r < 0 ? r + b : r;
 }
+inline int64_t tree_parent(const RadTensor* par, int64_t bos, int64_t t) {
+    if (t <= 0) return -1;
+    const int64_t p = ld_int(par->dtype, par->data, offlin(par, bos + t));
+    return (p < -1 || p >= t) ? t - 1 : p;
+}
 
 }  // namespace
 
-/* ids[m][h] = (hash of the ngram ending at m) % vocab[h] + offset[h].
- *
- *   tok          [M]              i32/i64  the step's token ids, sequences back to back
- *   state        [n_slots][W]     i32      inout: a rolling window of committed ids, W = ctx +
- *                                          n_spec, slot i holding the id at relative position
- *                                          i - ctx from the step's first row
- *   cu           [n_seq+1]        i32
- *   mult         [ngram]          i64  w
- *   vocab_sizes  [heads]          i64  w
- *   offsets      [heads]          i64  w
- *   cache_idx    [n_seq]          i32  ?   the state slot per sequence
- *   has_init     [n_seq]          i32  ?   0 = the window is eos, not what the slot last held
- *   num_accepted [n_seq]          i32  ?   one-based; shifts the read offset, and its presence
- *                                          makes the write-back the decode layout. Absent reads
- *                                          at offset zero and leaves the prefill layout.
- *   ids          [M][heads]       i32      out
- *   ahead_ids    [A][heads]       i32  ?   out: `tok` then holds A more tokens after the step's,
- *                                          continuing the last sequence, and these are their ids
- *                                          as the step that runs them will compute them. The
- *                                          window is the step's own.
- */
-int ref_ngram_ids(const RadArgs* a, RadStream) {
-    /* Eleven positions, four optional, so the optionals are tested one by one; `have()` would
-     * refuse an absent optional operand. */
-    if (a->n_t < 10) return RAD_E_INVAL;
+static int ngram_ids_impl(const RadArgs* a, bool read_only, const RadTensor* par) {
+    const int ids_idx = par ? 10 : 9;
+    if (!a || a->n_t < ids_idx + 1) return RAD_E_INVAL;
     const RadTensor* tok   = t_in(a, 0);
     const RadTensor* st    = t_in(a, 1);
     const RadTensor* cu    = t_in(a, 2);
@@ -107,8 +90,8 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     const RadTensor* sidx  = t_in(a, 6);      /* optional */
     const RadTensor* hini  = t_in(a, 7);      /* optional */
     const RadTensor* nacc  = t_in(a, 8);      /* optional */
-    const RadTensor* ids   = t_in(a, 9);
-    const RadTensor* ahead = a->n_t > 10 ? t_in(a, 10) : nullptr;     /* optional */
+    const RadTensor* ids   = t_in(a, ids_idx);
+    const RadTensor* ahead = (!read_only && !par && a->n_t > 10) ? t_in(a, 10) : nullptr;
     if (!tok || !st || !cu || !mult || !vsz || !off_ || !ids) return RAD_E_INVAL;
 
     const int64_t heads = p_int(a, "heads", 0);
@@ -128,7 +111,7 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (ngram > 8) return RAD_E_UNSUPPORTED;      /* the shift window lives in a stack frame */
 
     if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
-    if (numel(ids) < M * heads) return RAD_E_SHAPE;
+    if (numel(ids) < M * heads || (par && numel(par) < M)) return RAD_E_SHAPE;
     for (int64_t h = 0; h < heads; ++h)
         if (ld_int(vsz->dtype, vsz->data, h) <= 0 || ld_int(off_->dtype, off_->data, h) < 0)
             return RAD_E_SHAPE;
@@ -145,7 +128,7 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         if (o + ctx > W) return RAD_E_SHAPE;
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
-        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
+        if (!read_only && nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
     }
 
     const int64_t ids_ld = rowoff(ids, 1, heads);
@@ -182,9 +165,22 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
             int64_t sh[8];
             sh[0] = hist(p);
             bool cut = false;
-            for (int64_t k = 1; k < ngram; ++k) {
-                if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
-                sh[k] = hist(p - k);
+            if (par) {
+                int64_t anc = tree_parent(par, bos, t), used = 0;
+                for (int64_t k = 1; k < ngram; ++k) {
+                    if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                    if (anc >= 0) {
+                        sh[k] = ld_int(tok->dtype, tok->data, offlin(tok, bos + anc));
+                        anc = tree_parent(par, bos, anc);
+                    } else {
+                        sh[k] = prev[ctx - 1 - used++];
+                    }
+                }
+            } else {
+                for (int64_t k = 1; k < ngram; ++k) {
+                    if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
+                    sh[k] = hist(p - k);
+                }
             }
 
             /* One mix per n-gram order, extended in place: the (b+2)-gram's mix is the
@@ -213,6 +209,7 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         /* Write the window back after all reads, by ple_conv's rule: a decode step (`num_accepted`
          * present) shifts the old ids down by one and appends every id it ran; a step that
          * commits everything leaves its last `ctx` ids at offset zero. */
+        if (read_only) continue;
         const int64_t base = rowoff(st, slot, W);
         if (nacc) {
             for (int64_t i = 0; i + 1 < ctx; ++i)
@@ -230,4 +227,12 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
+}
+
+int ref_ngram_ids      (const RadArgs* a, RadStream) { return ngram_ids_impl(a, false, nullptr); }
+int ref_ngram_ids_draft(const RadArgs* a, RadStream) { return ngram_ids_impl(a, true, nullptr); }
+int ref_ngram_ids_tree (const RadArgs* a, RadStream) {
+    const RadTensor* par = a && a->n_t > 9 ? t_in(a, 9) : nullptr;
+    if (!par || !par->data) return RAD_E_INVAL;
+    return ngram_ids_impl(a, false, par);
 }

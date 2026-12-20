@@ -482,7 +482,7 @@ static inline int64_t tree_parent(const RadTensor* par, int64_t bos, int64_t t) 
  * the front afterwards.
  *
  * No L2 norm here; on the decode path the recurrent update applies it, as in libr4d. */
-static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
+static int conv_update_impl(const RadArgs* a, const RadTensor* par, bool read_only = false) {
     if (a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[3], *cu = &a->t[6];
     const RadTensor *q = &a->t[7], *k = &a->t[8], *v = &a->t[9];
@@ -519,7 +519,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
         const int64_t off = nacc ? ldi(nacc, offlin(nacc, n)) - 1 : 0;
         if (off < 0) return RAD_E_INVAL;
         if (off + width - 1 > state_len) return RAD_E_SHAPE;
-        if (width > 1 && (width - 2) + slen > state_len) return RAD_E_SHAPE;
+        if (!read_only && width > 1 && (width - 2) + slen > state_len) return RAD_E_SHAPE;
     }
     if (par && numel(par) < T) return RAD_E_SHAPE;
 
@@ -618,7 +618,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
          * this step's tokens. Slot i takes slot off + i + 1, which no earlier iteration has
          * written, so the ascending walk is safe in place. Byte moves when both sides are
          * channel-contiguous with the same dtype; scalar otherwise. */
-        if (width > 1) {
+        if (!read_only && width > 1) {
             const uint32_t csbits = rad_dtype_bits(cs->dtype);
             const size_t elbytes = (size_t)csbits / 8;
             /* memmove: the ranges can overlap when the history stride is short. Whole-byte
@@ -652,6 +652,7 @@ static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
 }
 
 AVX_KERNEL(gdn_conv_update) { return conv_update_impl(a, nullptr); }
+AVX_KERNEL(gdn_conv_draft)  { return conv_update_impl(a, nullptr, true); }
 
 /* gdn_conv_update over a tree verify (rad_drafter_tree): operand 10 is `spec_parent`. */
 AVX_KERNEL(gdn_conv_update_tree) {
@@ -996,7 +997,7 @@ struct AnchorLayout {
  * which rows ran between it and its parent, at any state dtype (libref's reading, which libr4d's
  * branch-point rebuild follows). Factor records and per-candidate slots stay indexed by row; the
  * core moves the accepted path's to the front afterwards. */
-static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
+static int recurrent_update_impl(const RadArgs* a, const RadTensor* par, bool read_only = false) {
     if (a->n_t < 14) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *av = &a->t[3], *bvt = &a->t[4];
     const RadTensor *state = &a->t[7], *o = &a->t[13];
@@ -1062,7 +1063,8 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         if (al.tmax < 1) return RAD_E_SHAPE;
         for (int64_t n = 0; n < n_seq; ++n) {
             const int64_t na = nacc ? ldi(nacc, offlin(nacc, n)) : 1;
-            if (cu_at(cu, n + 1) - cu_at(cu, n) > al.tmax || na > al.tmax) return RAD_E_SHAPE;
+            if ((!read_only && cu_at(cu, n + 1) - cu_at(cu, n) > al.tmax) || na < 0 || na > al.tmax)
+                return RAD_E_SHAPE;
         }
     }
 
@@ -1075,7 +1077,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         const int64_t vstride = state->rank >= 4 ? state->stride[2] : K;
         const int64_t dstride = state->rank >= 4 ? state->stride[3] : 1;
         /* Under `anchor` a sequence with no rows this step still folds its accepted prefix in. */
-        if (q_len <= 0 && !anchor) continue;
+        if (q_len <= 0 && (!anchor || read_only)) continue;
         const int64_t na = nacc ? ldi(nacc, offlin(nacc, n)) : 1;
         const int64_t rd = na > 0 ? na - 1 : 0;
         int64_t col[6] = { 0, 0, 0, 0, 0, 0 };
@@ -1160,15 +1162,16 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
         };
 
         if (anchor) {
-            /* Replay the previous step's accepted tokens from their factors, then publish the
-             * state at column 2 and stamp each factor copy with its column. */
+            /* Replay the previous step's accepted tokens from their factors; publish when mutating. */
             for (int64_t t = 0; t < na; ++t) replay(fb + t * al.fstr);
-            for (int64_t e = 0; e < V; ++e)        /* the anchor block is dense (checked) */
-                row_from_f32(state->dtype, S + e * K,
-                             (void*)byte_at(state->data, state->dtype,
-                                            col[2] * sstride + h * hstride + e * K),
-                             K);
-            for (int c = 0; c < 3; ++c) stt(state, fbs[c] + al.mark, (float)(c + 1));
+            if (!read_only) {
+                for (int64_t e = 0; e < V; ++e)        /* the anchor block is dense (checked) */
+                    row_from_f32(state->dtype, S + e * K,
+                                 (void*)byte_at(state->data, state->dtype,
+                                                col[2] * sstride + h * hstride + e * K),
+                                 K);
+                for (int c = 0; c < 3; ++c) stt(state, fbs[c] + al.mark, (float)(c + 1));
+            }
         }
 
         const bool tree = par != nullptr && q_len > 0;
@@ -1219,7 +1222,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
             /* This token's factors, for the next step to replay: the normalised k once per
              * 32-row group, v, then the decay exponent and beta once per group. Written before
              * the update, which a tree step's anchor form applies from them. */
-            if (anchor)
+            if (anchor && !read_only)
                 for (int c = 0; c < 3; ++c) {
                     if (c != 1 && !dup_f) continue;
                     const int64_t f = fbs[c] + t * al.fstr;
@@ -1314,7 +1317,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
                 stt(osc, rowoff(osc, tok, Hv) + h * laststride(osc), qsc);
             }
 
-            if (anchor) continue;
+            if (anchor || read_only) continue;
             const int64_t so = sidx ? ldi(sidx, at2(si, n, t < sw ? t : sw - 1)) : n;
             if (so >= 0) {
                 if (dstride == 1) {
@@ -1336,6 +1339,7 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
 }
 
 AVX_KERNEL(gdn_recurrent_update) { return recurrent_update_impl(a, nullptr); }
+AVX_KERNEL(gdn_recurrent_draft)  { return recurrent_update_impl(a, nullptr, true); }
 
 /* gdn_recurrent_update over a tree verify (rad_drafter_tree): operand 16 is `spec_parent`. */
 AVX_KERNEL(gdn_recurrent_update_tree) {

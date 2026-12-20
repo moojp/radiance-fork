@@ -243,6 +243,7 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
+    RadBatch*       batch_for_mut(int rank) { return builder_.batch_for_mut(rank); }
     /* See BatchBuilder::step_seqs / step_seq_ctx. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
     const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
@@ -639,6 +640,20 @@ public:
     /* Whether the step between block_begin() and block_end() had its context pass skipped by
      * --draft-max-lanes (for the checkpoint warning: the two causes read differently). */
     bool block_context_skipped() const;
+
+    /* ----------------------------------------------------- SoloSpec self-speculation (ABI 53)
+     *
+     * Runs a read-only trunk pass (draft_pass == RAD_DRAFT_PASS_SOLOSPEC) over each eligible
+     * committed sequence with temporary paged KV slots [n_computed .. n_computed + block_size)
+     * reserved by solospec_draft_batch() and immediately rolled back by solospec_draft_end(). */
+    struct SoloSpecSeqInput {
+        uint64_t       seq = 0;
+        const int32_t* top1_tokens = nullptr; /* [block_size]: pending at [0], top1 carry/mask [1..] */
+    };
+    const RadBatch* solospec_draft_batch(int step, int block_size,
+                                         const std::vector<SoloSpecSeqInput>& reqs,
+                                         std::vector<int>* included_indices);
+    void solospec_draft_end();
 
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
@@ -1267,6 +1282,10 @@ private:
 
     /* The conv rolling window, width-1 + num_spec + 1 entries (spec §10). */
     int32_t conv_window() const;
+
+    /* SoloSpec draft pass state: plan + temporary KV reservations rolled back after the pass. */
+    StepPlan solospec_plan_;
+    std::vector<std::pair<uint64_t, int64_t>> solospec_reserved_;
 };
 
 }  /* namespace rad */

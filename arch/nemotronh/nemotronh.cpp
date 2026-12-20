@@ -69,8 +69,9 @@ enum Kind { kMamba, kMoe, kAttn };
 /* The released geometry this graph is written for; a checkpoint that differs is refused by name. */
 struct Shape {
     int64_t n_embd = 0, n_layer = 0, heads = 0, head_dim = 0, state = 0, groups = 0, conv = 0,
-            latent = 0, ff_shared = 0;
+            norm_group = 1024, latent = 0, ff_shared = 0;
     double route_scale = 1;
+    bool is_standalone = false;   /* NemotronHForCausalLM (backbone.*), vs Omni (language_model.backbone.*) */
     std::vector<Kind> kind;
     std::vector<int64_t> experts, ff, top_k;   /* per layer; 0 off the routed layers */
 };
@@ -107,15 +108,14 @@ struct Mamba {
     Wire w{};
     int layer = 0;
     /* This rank's heads, groups and widths. */
-    int64_t H = 0, P = 0, N = 0, G = 0, W = 0, GN = 0;
+    int64_t H = 0, P = 0, N = 0, G = 0, W = 0, GN = 0, norm_group = 1024;
     rad_kvgroup state = 0, history = 0;
     LinearQ in_z{}, in_xbc{}, in_dt{}, output{};
     QuantAct out_quant{};
     rad_weight taps = 0, bias = 0, alog = 0, dtb = 0, dskip = 0, gain = 0;
-    rad_op op_conv = 0, op_prefill = 0, op_verify = 0, op_gate = 0, op_norm = 0, op_gain = 0,
-           op_ar = 0;
-
-    static constexpr int64_t kNormGroup = 1024;
+    rad_op op_conv = 0, op_conv_draft = 0, op_conv_tree = 0,
+           op_prefill = 0, op_verify = 0, op_ssd_draft = 0, op_ssd_tree = 0,
+           op_gate = 0, op_norm = 0, op_gain = 0, op_ar = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* pre, rad_kvgroup st, rad_kvgroup cv) {
@@ -130,6 +130,7 @@ struct Mamba {
         G = s.groups / g.world;
         W = H * P;
         GN = G * N;
+        norm_group = s.norm_group;
         const int64_t Wa = s.heads * s.head_dim, GNa = s.groups * s.state;
         const auto grp = grp_layer(l);
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, st));
@@ -170,33 +171,29 @@ struct Mamba {
         gain = decl_w(b, gn, RAD_F32, { W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
         if (!taps || !bias || !alog || !dtb || !dskip || !gain) return RAD_E_INVAL;
 
-        op_conv = rw(b,
-                     RAD_OP(b, "ple_conv_bias",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", W + 2 * GN),
-                                       RAD_INT("width", s.conv), RAD_INT("dilation", 1),
-                                       RAD_STR("dtype", "bf16")),
-                            RAD_WEIGHTS(taps, bias)),
-                     { w.xbc }, { w.conv });
-        for (int verify = 0; verify < 2; ++verify) {
-            const rad_op op =
-                rw(b,
-                   RAD_OP(b, "ssd_update",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                     RAD_INT("head_dim", P), RAD_INT("d_state", N),
-                                     RAD_INT("groups", G),
-                                     RAD_STR("mode", verify ? "verify" : "prefill"),
-                                     RAD_STR("dtype", "bf16"),
-                                     RAD_STR("state_form",
-                                             g.max_spec > 0 ? "anchor" : "per_candidate")),
-                          RAD_WEIGHTS(alog, dtb, dskip)),
-                   { w.conv, w.dt }, { w.y });
-            if (verify)
-                op_verify = op;
-            else
-                op_prefill = op;
-        }
-        /* RMSNormGated: norm(y * silu(z)) * gain, normed over groups of 1024 (whole groups on a
-         * rank; read as rows of 1024 of the contiguous plane). */
+        auto decl_conv = [&](const char* op) {
+            return rw(b, RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", W + 2 * GN),
+                                                  RAD_INT("width", s.conv), RAD_INT("dilation", 1),
+                                                  RAD_STR("dtype", "bf16")), RAD_WEIGHTS(taps, bias)),
+                      { w.xbc }, { w.conv });
+        };
+        op_conv = decl_conv("ple_conv_bias");
+        if (g.solospec_block > 0 && !(op_conv_draft = decl_conv("ple_conv_bias_draft"))) return RAD_E_UNSUPPORTED;
+        if (g.solospec_tree != 0 && !(op_conv_tree = decl_conv("ple_conv_bias_tree"))) return RAD_E_UNSUPPORTED;
+        auto decl_ssd = [&](const char* op, const char* mode, const char* form) {
+            return rw(b, RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                                  RAD_INT("head_dim", P), RAD_INT("d_state", N),
+                                                  RAD_INT("groups", G), RAD_STR("mode", mode),
+                                                  RAD_STR("dtype", "bf16"), RAD_STR("state_form", form)),
+                                RAD_WEIGHTS(alog, dtb, dskip)), { w.conv, w.dt }, { w.y });
+        };
+        const char* const sf = g.max_spec > 0 ? "anchor" : "per_candidate";
+        op_prefill = decl_ssd("ssd_update", "prefill", sf);
+        op_verify  = decl_ssd("ssd_update", "verify", sf);
+        if (g.solospec_block > 0 && !(op_ssd_draft = decl_ssd("ssd_draft", "verify", sf))) return RAD_E_UNSUPPORTED;
+        if (g.solospec_tree != 0 && (g.max_spec <= 0 || !(op_ssd_tree = decl_ssd("ssd_update_tree", "verify", "anchor")))) return RAD_E_UNSUPPORTED;
+        /* RMSNormGated: norm(y * silu(z)) * gain, normed over groups of norm_group (whole groups on
+         * a rank; read as rows of norm_group of the contiguous plane). */
         op_gate = rw(b,
                      RAD_OP(b, "act_mul",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", W),
@@ -205,8 +202,8 @@ struct Mamba {
                      { w.z, w.y }, { w.core_out.x });
         op_norm = rw(b,
                      RAD_OP(b, "rmsnorm",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * (W / kNormGroup)),
-                                       RAD_INT("n", kNormGroup), RAD_F64("eps", g.eps),
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * (W / norm_group)),
+                                       RAD_INT("n", norm_group), RAD_F64("eps", g.eps),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                      { w.core_out.x }, { w.core_out.x });
@@ -240,28 +237,47 @@ struct Mamba {
         in_z.step(c, w.input, w.z, T);
         in_xbc.step(c, w.input, w.xbc, T);
         in_dt.step(c, w.input, w.dt, T);
-        int64_t D = 0, DT = 0;
-        batch_split(batch, &D, &DT);
-        for (int verify = 1; verify >= 0; --verify) {
-            const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
-            if (!seqs) continue;
-            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
-            const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
-            const RadOperand accepted =
-                verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
-            RAD_ISSUE_N(c, op_conv, rows, brows(w.xbc, rows), RAD_W(taps),
-                        kv_cache(history, layer), cu, RAD_NONE,
-                        praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
-                        RAD_W(bias), brows(w.conv, rows));
-            RAD_ISSUE_N(c, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, W, rows),
-                        bcol(w.conv, W, GN, rows), bcol(w.conv, W + GN, GN, rows),
-                        brows(w.dt, rows), RAD_W(alog), RAD_W(dtb), RAD_W(dskip),
-                        kv_cache(state, layer),
-                        praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
-                        init, brows(w.y, rows));
+        auto issue_scan = [&](rad_op cvop, rad_op ssop, int64_t seq0, int64_t seqs, int64_t rows,
+                              bool with_acc, bool with_par) {
+            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1),
+                             init = praw(batch->ctx_lens + seq0, RAD_I32, seqs),
+                             acc = (with_acc && batch->num_accepted)
+                                       ? praw(batch->num_accepted + seq0, RAD_I32, seqs) : RAD_NONE,
+                             cvi = praw(cv->state_index + seq0, RAD_I32, seqs),
+                             sti = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
+            if (with_par) {
+                const RadOperand par = praw(batch->spec_parent, RAD_I32, rows);
+                RAD_ISSUE_N(c, cvop, rows, brows(w.xbc, rows), RAD_W(taps), kv_cache(history, layer),
+                            cu, RAD_NONE, cvi, init, acc, RAD_W(bias), par, brows(w.conv, rows));
+                RAD_ISSUE_N(c, ssop, rows, bcol(w.conv, 0, W, rows), bcol(w.conv, W, GN, rows),
+                            bcol(w.conv, W + GN, GN, rows), brows(w.dt, rows), RAD_W(alog),
+                            RAD_W(dtb), RAD_W(dskip), kv_cache(state, layer), sti, cu, acc, init, par,
+                            brows(w.y, rows));
+            } else {
+                RAD_ISSUE_N(c, cvop, rows, brows(w.xbc, rows), RAD_W(taps), kv_cache(history, layer),
+                            cu, RAD_NONE, cvi, init, acc, RAD_W(bias), brows(w.conv, rows));
+                RAD_ISSUE_N(c, ssop, rows, bcol(w.conv, 0, W, rows), bcol(w.conv, W, GN, rows),
+                            bcol(w.conv, W + GN, GN, rows), brows(w.dt, rows), RAD_W(alog),
+                            RAD_W(dtb), RAD_W(dskip), kv_cache(state, layer), sti, cu, acc, init,
+                            brows(w.y, rows));
+            }
+        };
+        if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_conv_draft && op_ssd_draft) {
+            issue_scan(op_conv_draft, op_ssd_draft, 0, S, T, true, false);
+        } else {
+            int64_t D = 0, DT = 0;
+            batch_split(batch, &D, &DT);
+            for (int verify = 1; verify >= 0; --verify) {
+                const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
+                if (!seqs) continue;
+                const bool tree = verify && op_conv_tree && op_ssd_tree && batch->spec_parent && batch->draft_pass == 0;
+                issue_scan(tree ? op_conv_tree : op_conv,
+                           tree ? op_ssd_tree : (verify ? op_verify : op_prefill),
+                           seq0, seqs, rows, verify != 0, tree);
+            }
         }
         RAD_ISSUE_N(c, op_gate, T, brows(w.z, T), brows(w.y, T), brows(w.core_out.x, T));
-        RAD_ISSUE_N(c, op_norm, T * (W / kNormGroup), brows(w.core_out.x, T), RAD_NONE,
+        RAD_ISSUE_N(c, op_norm, T * (W / norm_group), brows(w.core_out.x, T), RAD_NONE,
                     brows(w.core_out.x, T));
         RAD_ISSUE_N(c, op_gain, T, brows(w.core_out.x, T), RAD_W(gain), brows(w.core_out.x, T));
         out_quant.step(c, T);
@@ -283,40 +299,24 @@ struct LatentMoe {
     };
     Geom g{};
     Wire w{};
+    bool has_latent = true;
     LinearQ fc1{}, fc2{}, sh_up{}, sh_down{};
     QuantAct lat_in{}, lat_out{};
     GateQuant sh_act{};
     MoeQ moe{};
     rad_op op_join = 0, op_ar = 0;
 
+    rad_buf out_buf() const { return (has_latent || op_join) ? w.routed : w.h.x; }
+
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* pre, MoeQ::Src& ms, int64_t sh_lo, int64_t sh_hi,
                 int64_t sh_w) {
         g = geom;
         w = wire;
+        has_latent = s.latent > 0;
         const auto grp = grp_layer(l);
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
-        /* The routed arm reads the latent's E4M3 codes unless its experts are bf16 or
-         * llama.cpp's blocks (both read the bf16 plane) or rotated (rotated ones read the int8
-         * copy MoeQ writes, `hr`). */
-        if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml && !ms.cfg.expert_rot)
-            RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
-        Geom ge = g;
-        ge.n_embd = s.latent;
-        ge.n_ff_all = s.ff[(size_t)l];
-        MoeQ::Wire mw = w.moe;
-        mw.h = w.lat;
-        mw.route = w.h.x;
-        RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
-        const char* f2 = nm.f("blk.%d.ffn_latent_out", l);
-        RAD_ARCH_TRY(fc2.probe(b, nm, g, f2, { nm.ckpt("%s.fc2_latent_proj.weight", pre) }));
-        if (!fc2.reads_x) RAD_ARCH_TRY(lat_out.declare(b, g, w.lat, s.latent));
-        RAD_ARCH_TRY(fc2.declare(b, nm, g, f2, g.n_embd, s.latent, RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.lat, w.routed));
-        /* The shared expert over the hidden state, this rank's slice of its 5376 columns. */
-        if (sh_w > 0) {
+        auto decl_shared = [&]() -> int {
+            if (sh_w <= 0) return RAD_OK;
             const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
             if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
                 RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
@@ -332,31 +332,56 @@ struct LatentMoe {
             RAD_ARCH_TRY(sh_down.declare(b, nm, g, dn, g.n_embd, sh_w, RAD_SHARD_COL, grp,
                                          { nm.ckpt("%s.shared_experts.down_proj.weight", pre) },
                                          w.sff, w.sout, 0, {}, sh_lo, sh_hi));
-            op_join = rw(b,
-                         RAD_OP(b, "add",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                           RAD_STR("dtype", g.dtype)),
-                                RAD_NOWEIGHTS),
-                         { w.routed, w.sout }, { w.routed });
+            return RAD_OK;
+        };
+        if (!has_latent) RAD_ARCH_TRY(decl_shared());
+        if (has_latent) {
+            RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
+                                     RAD_SHARD_NONE, grp,
+                                     { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
+            if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml && !ms.cfg.expert_rot)
+                RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
+        }
+        Geom ge = g;
+        if (has_latent) ge.n_embd = s.latent;
+        ge.n_ff_all = s.ff[(size_t)l];
+        MoeQ::Wire mw = w.moe;
+        mw.h = has_latent ? w.lat : w.h;
+        mw.route = w.h.x;
+        RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        if (has_latent) {
+            const char* f2 = nm.f("blk.%d.ffn_latent_out", l);
+            RAD_ARCH_TRY(fc2.probe(b, nm, g, f2, { nm.ckpt("%s.fc2_latent_proj.weight", pre) }));
+            if (!fc2.reads_x) RAD_ARCH_TRY(lat_out.declare(b, g, w.lat, s.latent));
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, f2, g.n_embd, s.latent, RAD_SHARD_NONE, grp,
+                                     { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.lat, w.routed));
+            RAD_ARCH_TRY(decl_shared());
+        }
+        if (sh_w > 0) {
+            const rad_buf routed_src = has_latent ? w.routed : w.h.x;
+            op_join = rw(b, RAD_OP(b, "add", RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                        RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
+                                   RAD_NOWEIGHTS), { routed_src, w.sout }, { w.routed });
             if (!op_join) return RAD_E_INVAL;
         }
-        op_ar = reduce(b, g, w.routed);
+        op_ar = reduce(b, g, out_buf());
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
     void step(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
-        fc1.step(c, w.h, w.lat.x, T);
-        lat_in.step(c, T);
-        moe.step(c, batch);
-        lat_out.step(c, T);
-        fc2.step(c, w.lat, w.routed, T);
-        if (op_join) {
-            sh_up.step(c, w.h, w.sup, T);
-            sh_act.step(c, w.sup, T);
-            sh_down.step(c, w.sff, w.sout, T);
-            RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T));
+        auto run_shared = [&]() {
+            sh_up.step(c, w.h, w.sup, T); sh_act.step(c, w.sup, T); sh_down.step(c, w.sff, w.sout, T);
+        };
+        if (has_latent) {
+            fc1.step(c, w.h, w.lat.x, T); lat_in.step(c, T); moe.step(c, batch);
+            lat_out.step(c, T); fc2.step(c, w.lat, w.routed, T);
+            if (op_join) { run_shared(); RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T)); }
+        } else {
+            if (op_join) run_shared();
+            moe.step(c, batch);
+            if (op_join) RAD_ISSUE_N(c, op_join, T, brows(w.h.x, T), brows(w.sout, T), brows(w.routed, T));
         }
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.routed, T), RAD_NONE);
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(out_buf(), T), RAD_NONE);
     }
 };
 
@@ -396,6 +421,7 @@ struct Model {
     /* The llama.cpp block type the head is stored as (rad_ggml.h); null for a plain weight. */
     const char* head_type = nullptr;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
+    SoloSpecCarry solospec_carry{};
     /* The vision encoder (C-RADIO and its projector) and the scatter of its rows over the token
      * embeddings they replace. */
     Radio radio{};
@@ -426,10 +452,22 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.state = cfg(meta, "ssm_state_size", 0);
     s.groups = cfg(meta, "n_groups", 0);
     s.conv = cfg(meta, "conv_kernel", 0);
+    s.norm_group = (s.groups > 0 && s.heads > 0 && s.head_dim > 0 &&
+                    (s.heads * s.head_dim) % s.groups == 0)
+                   ? (s.heads * s.head_dim) / s.groups : 0;
     s.latent = cfg(meta, "moe_latent_size", 0);
     s.ff_shared = cfg(meta, "moe_shared_expert_intermediate_size", 0) *
                   cfg(meta, "n_shared_experts", 0);
     s.route_scale = rad_meta_getf(meta, "routed_scaling_factor", 0.0);
+    {
+        const char* mt = rad_meta_gets(meta, "model_type", "");
+        const char* archs = rad_meta_gets(meta, "architectures", "");
+        const bool is_omni = (mt && !std::strcmp(mt, "nemotron_h_omni")) ||
+                             (archs && std::strstr(archs, "Omni") != nullptr);
+        s.is_standalone = !is_omni &&
+                          ((mt && !std::strcmp(mt, "nemotron_h")) ||
+                           (archs && std::strstr(archs, "NemotronHForCausalLM") != nullptr));
+    }
     /* `layers_block_type` names each block; `block_configs.<l>.*` (Puzzle) gives a routed layer's
      * expert count, width and top-k, the top-level keys where it is absent. */
     bool kinds_ok = true;
@@ -457,7 +495,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         s.top_k[(size_t)l] = per("num_experts_per_tok", "num_experts_per_tok");
         moe_ok = moe_ok && s.experts[(size_t)l] > 0 && s.ff[(size_t)l] > 0 &&
                  s.top_k[(size_t)l] > 0 && s.top_k[(size_t)l] <= s.experts[(size_t)l] &&
-                 s.experts[(size_t)l] <= 512 && s.ff[(size_t)l] % RAD_SCALE_GROUP == 0;
+                 s.experts[(size_t)l] <= 512;
     }
     /* A clamp the scan does not apply: present only when the limit is a list of numbers. */
     bool unclamped = true;
@@ -470,19 +508,20 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         unclamped = lim.empty() || (lim.size() == 2 && lim[0] <= 0 && std::isinf(lim[1]));
     }
     const char* act = rad_meta_gets(meta, "mlp_hidden_act", rad_meta_gets(meta, "hidden_act", ""));
+    const int64_t n_shared = cfg(meta, "n_shared_experts", 0);
     const struct {
         const char* what;
         bool ok;
     } need[] = {
         { "a block type per layer (mamba, moe, attention)",
           kinds_ok && (int64_t)s.kind.size() == s.n_layer },
-        { "Mamba-2 heads of 64 in groups that divide them",
-          s.head_dim == 64 && s.heads > 0 && s.groups > 0 && s.heads % s.groups == 0 },
-        { "a Mamba-2 inner width of whole 1024-wide norm groups",
-          (s.heads * s.head_dim) % (s.groups * Mamba::kNormGroup) == 0 ||
-              (s.heads * s.head_dim) == s.groups * Mamba::kNormGroup },
-        { "a state of 128", s.state == 128 },
-        { "a 4-tap convolution with bias", s.conv == 4 && cfg(meta, "use_conv_bias", 0) != 0 },
+        { "Mamba-2 heads in groups that divide them",
+          s.head_dim > 0 && s.heads > 0 && s.groups > 0 && s.heads % s.groups == 0 },
+        { "a Mamba-2 inner width of whole norm groups",
+          s.norm_group > 0 && (s.heads * s.head_dim) % s.norm_group == 0 },
+        { "a positive SSM state size", s.state > 0 },
+        { "a causal convolution with bias (width <= 16)",
+          s.conv > 0 && s.conv <= 16 && cfg(meta, "use_conv_bias", 0) != 0 },
         { "no in_proj or out_proj bias", cfg(meta, "mamba_proj_bias", 0) == 0 &&
                                              cfg(meta, "use_bias", 0) == 0 },
         { "an unclamped dt (time_step_limit (0, inf))", unclamped },
@@ -490,17 +529,16 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
           !std::strcmp(rad_meta_gets(meta, "mamba_hidden_act", "silu"), "silu") },
         { "relu2 experts", !std::strcmp(act, "relu2") },
         { "routed layers with experts, width and top-k", moe_ok },
-        { "a latent of whole 128-column blocks",
-          s.latent > 0 && s.latent % RAD_SCALE_GROUP == 0 },
-        { "one shared expert of whole 128-column blocks",
-          cfg(meta, "n_shared_experts", 0) == 1 && s.ff_shared % RAD_SCALE_GROUP == 0 },
+        { "a latent of 0 or whole 128-column blocks",
+          s.latent == 0 || (s.latent > 0 && s.latent % RAD_SCALE_GROUP == 0) },
+        { "zero or one shared expert",
+          n_shared == 0 || (n_shared == 1 && s.ff_shared > 0) },
         { "sigmoid scoring",
-          !std::strcmp(rad_meta_gets(meta, "scoring_func", ""), "sigmoid") },
+          !std::strcmp(rad_meta_gets(meta, "scoring_func", "sigmoid"), "sigmoid") },
         { "ungrouped routing", cfg(meta, "n_group", 1) == 1 && cfg(meta, "topk_group", 1) == 1 },
         { "a positive routed_scaling_factor", s.route_scale > 0 },
         { "no attention or MLP bias", cfg(meta, "attention_bias", 0) == 0 &&
                                           cfg(meta, "mlp_bias", 0) == 0 },
-        { "no MTP layers", cfg(meta, "num_nextn_predict_layers", 0) == 0 },
         { "a residual stream in the activation dtype", cfg(meta, "residual_in_fp32", 0) == 0 },
         { "untied embeddings", cfg(meta, "tie_word_embeddings", 0) == 0 },
     };
@@ -573,7 +611,7 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
     auto& g = m.g;
     auto& s = m.s;
     auto& nm = m.nm;
-    const int64_t T = g.max_tok, E = g.n_embd, L = s.latent;
+    const int64_t T = g.max_tok, E = g.n_embd, L = s.latent > 0 ? s.latent : E;
     auto bf = [&](const char* n, std::initializer_list<int64_t> shape) {
         return decl_b(b, nm.f("%s", n), RAD_BF16, shape);
     };
@@ -582,8 +620,10 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
     /* The latent keeps its E4M3 pair on an int8 trunk too: MoeQ takes it as a prepared input
      * and checks that it carries codes, also where rotated experts read their own copy `hr`
      * and lat_in writes none. */
-    ew.lat.x = bf("latent", { T, L });
-    RAD_ARCH_TRY(ew.lat.declare_qs(b, nm, g, "latent", L, 0, m.trunk_i8, true, m.trunk_g8));
+    if (s.latent > 0) {
+        ew.lat.x = bf("latent", { T, L });
+        RAD_ARCH_TRY(ew.lat.declare_qs(b, nm, g, "latent", L, 0, m.trunk_i8, true, m.trunk_g8));
+    }
     ew.routed = m.y;
     if (sh_w > 0) {
         ew.sup = bf("shared_up", { T, sh_w });
@@ -845,7 +885,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "2 or 4 ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
-    if (s.heads % world || s.groups % world || (s.heads / world * s.head_dim) % Mamba::kNormGroup) {
+    if (s.heads % world || s.groups % world || (s.heads / world * s.head_dim) % s.norm_group) {
         fprintf(stderr, "radiance: nemotronh: %lld Mamba heads in %lld groups do not split over %d "
                         "ranks in whole groups of the gated norm\n",
                 (long long)s.heads, (long long)s.groups, world);
@@ -857,14 +897,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    const char* const bb = s.is_standalone ? "backbone" : "language_model.backbone";
+    const char* const hsrc = s.is_standalone ? "lm_head.weight" : "language_model.lm_head.weight";
 
     /* Each routed layer's experts: its own count and width; the slice of each expert this rank
      * holds, even, or by slice_of at four ranks (2, 2, 1, 1 of six blocks, by number mod 4). */
     std::vector<MoeQ::Src> msrc((size_t)s.n_layer);
-    bool calib = calib_dir() != nullptr, any_bf16 = false;
+    bool calib = calib_dir() != nullptr, any_bf16 = false, force_ep = false;
     for (int l = 0; l < (int)s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
-        const char* pre = nm.ckpt("language_model.backbone.layers.%d.mixer", l);
+        const char* pre = nm.ckpt("%s.layers.%d.mixer", bb, l);
         MoeQ::Src& ms = msrc[(size_t)l];
         MoeQ::Config& c = ms.cfg;
         const int64_t ne = s.experts[(size_t)l], ff = s.ff[(size_t)l];
@@ -881,9 +923,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         c.calib = calib && calib_layer_on(l) ? 1 : 0;
         c.probed_expert = (int64_t)g.rank * (ne / world);
         const int64_t eb = ff / RAD_SCALE_GROUP;
-        if (eb % world == 0) {
+        if (world == 1) {
+            c.n_ff_exp = ff;
+        } else if (ff % RAD_SCALE_GROUP == 0 && eb % world == 0) {
             c.n_ff_exp = ff / world;
-        } else if (world == 4) {
+        } else if (ff % RAD_SCALE_GROUP == 0 && world == 4) {
             int64_t widest = 0;
             for (int q = 0; q < 4; ++q) {
                 int64_t lo, hi;
@@ -893,9 +937,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 widest = std::max(widest, c.ff_hi4[q] - c.ff_lo4[q]);
             }
             c.n_ff_exp = widest;
+        } else if (ne % world == 0) {
+            /* Width not divisible by scale-group * world (e.g. Lightning-30B's 1856): use EP. */
+            force_ep = true;
+            c.n_ff_exp = ff;
         } else {
             fprintf(stderr, "radiance: nemotronh: layer %d's experts of %lld do not split over %d "
-                            "ranks in 128-column blocks\n", l, (long long)ff, world);
+                            "ranks in 128-column blocks or whole experts\n", l, (long long)ff, world);
             return RAD_E_UNSUPPORTED;
         }
         ms.router = nm.ckpt("%s.gate.weight", pre);
@@ -904,10 +952,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &c));
         any_bf16 = any_bf16 || c.expert_bf16 || c.expert_ggml;
     }
-    /* Whole experts per rank for a calibration run, for bf16 experts and for experts stored as
-     * llama.cpp's blocks (one table of whole experts too): rank r owns experts [r E/W, (r+1) E/W)
-     * of each layer. */
-    if (world > 1 && (calib || any_bf16))
+    /* Whole experts per rank for a calibration run, for bf16 experts, for experts stored as
+     * llama.cpp's blocks, or when width does not split by scale blocks: rank r owns experts
+     * [r E/W, (r+1) E/W) of each layer. */
+    if (world > 1 && (calib || any_bf16 || force_ep))
         for (int l = 0; l < (int)s.n_layer; ++l) {
             if (s.kind[(size_t)l] != kMoe) continue;
             auto& c = msrc[(size_t)l].cfg;
@@ -926,8 +974,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (s.kind[(size_t)l] != kMamba) continue;
         LinearQ& out = m.layers[(size_t)l].mamba.output;
         RAD_ARCH_TRY(out.probe(b, nm, g, nm.f("blk.%d.ssm_out", l),
-                               { nm.ckpt("language_model.backbone.layers.%d.mixer.out_proj.weight",
-                                         l) }));
+                               { nm.ckpt("%s.layers.%d.mixer.out_proj.weight", bb, l) }));
         m.trunk_i8 = out.probed_i8;
         m.trunk_g8 = out.probed_g8;
         break;
@@ -941,32 +988,41 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (gemm_nt_ggml), so the unit is then also a multiple of the block: NVIDIA's 2-bit release
      * stores it IQ2_XXS, 256 values a block. Each layer's is probed here, before the layers, which
      * makes its name map. */
+    bool sh_all_bf16 = true;
     int64_t sg = m.trunk_i8 ? m.trunk_g8 : (int64_t)RAD_SCALE_GROUP;
     for (int l = 0; s.ff_shared > 0 && l < (int)s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
         RAD_ARCH_TRY(m.layers[(size_t)l].moe.sh_down.probe(
             b, nm, g, dn,
-            { nm.ckpt("language_model.backbone.layers.%d.mixer.shared_experts.down_proj.weight",
-                      l) }));
+            { nm.ckpt("%s.layers.%d.mixer.shared_experts.down_proj.weight", bb, l) }));
         RadEncoding e{};
         int64_t blk = 0;
-        if (weight_enc(b, nm.f("%s.weight", dn), &e) && ggml_type_of(e, &blk))
-            sg = std::lcm(sg, blk);
+        if (weight_enc(b, nm.f("%s.weight", dn), &e)) {
+            if (!(rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16))
+                sh_all_bf16 = false;
+            if (ggml_type_of(e, &blk)) sg = std::lcm(sg, blk);
+        }
     }
-    if (s.ff_shared % sg) {
-        fprintf(stderr, "radiance: nemotronh: the shared expert's %lld columns are not whole "
-                        "%lld-column scale groups\n", (long long)s.ff_shared, (long long)sg);
-        return RAD_E_UNSUPPORTED;
-    }
-    int64_t sh_lo = 0, sh_hi = 0, sh_w = s.ff_shared / world;
-    {
-        const int64_t sb = s.ff_shared / sg;
-        if (sb % world) {
-            slice_of(sb, world, g.rank, 0, &sh_lo, &sh_hi);
-            sh_lo *= sg;
-            sh_hi *= sg;
-            sh_w = sh_hi - sh_lo;
+    int64_t sh_lo = 0, sh_hi = 0, sh_w = 0;
+    if (s.ff_shared > 0) {
+        if (world == 1) {
+            sh_w = s.ff_shared;
+        } else if (s.ff_shared % sg == 0) {
+            sh_w = s.ff_shared / world;
+            const int64_t sb = s.ff_shared / sg;
+            if (sb % world) {
+                slice_of(sb, world, g.rank, 0, &sh_lo, &sh_hi);
+                sh_lo *= sg;
+                sh_hi *= sg;
+                sh_w = sh_hi - sh_lo;
+            }
+        } else if (sh_all_bf16 && s.ff_shared % world == 0) {
+            sh_w = s.ff_shared / world;
+        } else {
+            fprintf(stderr, "radiance: nemotronh: the shared expert's %lld columns are not whole "
+                            "%lld-column scale groups\n", (long long)s.ff_shared, (long long)sg);
+            return RAD_E_UNSUPPORTED;
         }
     }
     RAD_ARCH_TRY(buffers(b, m));
@@ -997,10 +1053,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("language_model.backbone.embeddings.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("language_model.lm_head.weight")));
+                          nm.ckpt("%s.embeddings.weight", bb)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%s", hsrc)));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
-                          nm.ckpt("language_model.backbone.norm_f.weight")));
+                          nm.ckpt("%s.norm_f.weight", bb)));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     /* The head as the release holds it: when its planes are a llama.cpp block type (rad_ggml.h) it
@@ -1020,6 +1076,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.token)),
                  {}, { m.x });
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.embed, m.token, m.y, m.x));
     /* Exact: each token's embedding comes from one rank and the others add zero. */
     m.embed_ar = reduce(b, g, m.x, true);
     /* Images and video: the tower's rows replace their placeholders' embeddings before that
@@ -1030,7 +1087,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* LiLiCorr's taps, only when the container carries the drafter and the deployment speculates:
      * the residual stream after each block `target_layer_ids` names (vLLM's aux layer id + 1, the
      * output of that block), copied into its column slice of `dfsrc` by `cast`. */
-    if (ctx->max_spec > 0) {
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "LiLiCorr")) {
             m.n_taps = parse_layer_ids(
@@ -1051,7 +1108,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.kind = s.kind[(size_t)l];
-        const char* pre = nm.ckpt("language_model.backbone.layers.%d", l);
+        const char* pre = nm.ckpt("%s.layers.%d", bb, l);
         const char* mx = nm.ckpt("%s.mixer", pre);
         if (lay.kind == kAttn) {
             AttnQ::Src as{};
@@ -1070,6 +1127,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                           grp_layer(l));
         RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
+        rad_buf delta = m.y;
         if (lay.kind == kMamba) {
             RAD_ARCH_TRY(lay.mamba.declare(b, nm, g, s, l, m.mw, mx, m.kv_state, m.kv_conv));
         } else {
@@ -1078,13 +1136,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ew.moe = m.classes[Model::moe_class_key(c, g.max_tok)];
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, s, l, ew, mx, msrc[(size_t)l], sh_lo, sh_hi,
                                          sh_w));
+            delta = lay.moe.out_buf();
         }
         lay.op_add = rw(b,
                         RAD_OP(b, "add",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
-                        { m.x, m.y }, { m.x });
+                        { m.x, delta }, { m.x });
         if (!lay.op_add) return RAD_E_INVAL;
     }
     m.norm = rw(b,
@@ -1117,14 +1176,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       RAD_WEIGHTS(m.head)),
                { m.logit_input }, { m.logits });
     if (!m.embed || !m.norm || !m.gather || !m.head_op) return RAD_E_INVAL;
+    if (g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.logit_input, m.token));
     if (m.n_taps > 0) RAD_ARCH_TRY(declare_lilicorr(b, meta, ctx, m, (int)s.n_layer));
     int64_t n_m = 0, n_e = 0, n_a = 0;
     for (Kind k : s.kind) (k == kMamba ? n_m : k == kMoe ? n_e : n_a) += 1;
     rad_note(b,
-             "Nemotron-H (nemotronh): TP%d, %lld blocks: %lld Mamba-2, %lld latent MoE, %lld NoPE "
+             "Nemotron-H (nemotronh): TP%d, %lld blocks: %lld Mamba-2, %lld %sMoE, %lld NoPE "
              "attention; experts %s",
-             world, (long long)s.n_layer, (long long)n_m, (long long)n_e, (long long)n_a,
-             world > 1 && (calib || any_bf16) ? "whole per rank" : "sliced per rank");
+             world, (long long)s.n_layer, (long long)n_m, (long long)n_e,
+             s.latent > 0 ? "latent " : "", (long long)n_a,
+             world > 1 && (calib || any_bf16 || force_ep) ? "whole per rank" : "sliced per rank");
     return RAD_OK;
 }
 
@@ -1179,7 +1241,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A drafter pass runs only the drafter: positive is LiLiCorr's query pass (the backbone, then
      * the correlator over its draft rows), negative its context pass over the rows the trunk step
      * just ran, whose taps are in `dfsrc`. */
-    if (batch->draft_pass) {
+    if (batch->draft_pass && batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC) {
         if (!m.have_df) {
             rad_step_fail(c, "nemotronh: a drafter pass, and no drafter is declared (the container "
                              "carries none, or the deployment does not speculate)");
@@ -1202,26 +1264,33 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         return;
     }
-    RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
-    m.media.step(c, batch, m.x, T);
-    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
+    const bool solo_draft = batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC;
+    if (!m.solospec_carry.step(c, batch, m.x, m.embed_ar)) {
+        RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
+        m.media.step(c, batch, m.x, T);
+        if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
+    }
     for (const auto& l : m.layers) {
+        const int li = (int)(&l - m.layers.data());
+        if (solo_draft && solospec_skip_layer(m.g.solospec_skip_layers, li)) continue;
         if (l.kind == kAttn) {
             l.attn.step(c, batch);
         } else {
             l.norm.step(c, T);
-            if (l.kind == kMamba)
+            if (l.kind == kMamba) {
                 l.mamba.step(c, batch);
-            else
+                RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
+            } else {
                 l.moe.step(c, batch);
-            RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
+                RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(l.moe.out_buf(), T), brows(m.x, T));
+            }
         }
-        const int li = (int)(&l - m.layers.data());
         dump(c, batch, m.x, E, li);
         /* The drafter's taps: this block's output, which the next block overwrites. */
-        for (int t = 0; t < m.n_taps; ++t)
-            if (m.tap_layer[t] == li)
-                RAD_ISSUE(c, m.op_tap, brows(m.x, T), bcol(m.dfsrc, (int64_t)t * E, E, T));
+        if (!solo_draft)
+            for (int t = 0; t < m.n_taps; ++t)
+                if (m.tap_layer[t] == li)
+                    RAD_ISSUE(c, m.op_tap, brows(m.x, T), bcol(m.dfsrc, (int64_t)t * E, E, T));
     }
     RAD_ISSUE_N(c, m.norm, T, brows(m.x, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
     if (batch->n_out > 0) {
@@ -1235,6 +1304,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = 1;
     /* LiLiCorr proposes exactly its trained block less the anchor. */
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "LiLiCorr")) {

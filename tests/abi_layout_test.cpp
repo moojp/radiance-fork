@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -231,7 +231,14 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_block), (size_t)240);      /* ABI 53 */
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_carry_k), (size_t)244);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_moe_mode), (size_t)248);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_moe_topk), (size_t)252);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_moe_power), (size_t)256);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_tree), (size_t)260);
+    CHECK_EQ(offsetof(RadBuildCtx, solospec_skip_layers), (size_t)264);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)272);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -241,7 +248,9 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
+    CHECK_EQ(offsetof(RadArchProbe, solospec_ok), (size_t)200); /* ABI 53 */
+    CHECK_EQ(offsetof(RadArchProbe, solospec_tree_ok), (size_t)204);
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
@@ -249,7 +258,15 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
     CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)552);            /* ABI 51 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)560);
+    CHECK_EQ(offsetof(RadBatch, solospec_block), (size_t)560);   /* ABI 53 */
+    CHECK_EQ(offsetof(RadBatch, solospec_carry_k), (size_t)564);
+    CHECK_EQ(offsetof(RadBatch, solospec_n_reserved), (size_t)568);
+    CHECK_EQ(offsetof(RadBatch, solospec_mask_id), (size_t)572);
+    CHECK_EQ(offsetof(RadBatch, solospec_carry_ids), (size_t)576);
+    CHECK_EQ(offsetof(RadBatch, solospec_carry_w), (size_t)584);
+    CHECK_EQ(offsetof(RadBatch, solospec_row_weights), (size_t)592);
+    CHECK_EQ(offsetof(RadBatch, solospec_reserved), (size_t)600);
+    CHECK_EQ(sizeof(RadBatch), (size_t)608);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }

@@ -418,6 +418,10 @@ public:
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;
     rad_weight score_table  = 0;
+    /* SoloSpec self-speculative execution (rad_declare_solospec): gathered post-final-norm hidden
+     * buffer (kept live through the pass for LiteTree) and the token embedding weight. */
+    rad_buf    solospec_hidden = 0;
+    rad_weight solospec_embed  = 0;
     /* The step's pooled vectors (rad_declare_pooled): set only by an embedding program, which has
      * no logits buffer. */
     rad_buf pooled_buf = 0;
@@ -1500,6 +1504,19 @@ struct Config {
     /* The head's own rounds when --draft-suffix raised `n_spec` (the verify window) past them; 0 =
      * `n_spec` (set by the engine, not a flag). */
     int         n_spec_head = 0;
+
+    /* ---------------- SOLOSPEC SELF-SPECULATIVE EXECUTION (core/solospec/) ----------------
+     *
+     * Two-pass self-speculation using a PEFT LoRA adapter on the target model itself with soft
+     * verifier-carry embeddings, read-only recurrent/conv state drafting, bidirectional block
+     * draft attention, optional shared/narrowed draft MoE routing, and optional LiteTree scoring. */
+    std::string solospec_adapter;              /* --solospec-adapter DIR (empty = off) */
+    int         solospec_block_size = 0;       /* --solospec-block-size N (0 = auto) */
+    int         solospec_mask_token = -1;      /* --solospec-mask-token ID (-1 = auto) */
+    int         solospec_carry_k = 0;          /* --solospec-carry-k K (0 = auto: adapter or 8) */
+    std::string solospec_tree = "auto";        /* --solospec-tree auto|on|off */
+    std::string solospec_tree_head;            /* --solospec-tree-head PATH (empty = auto) */
+    int         solospec_tree_nodes = 0;       /* --solospec-tree-nodes N (0 = auto) */
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *

@@ -114,6 +114,9 @@ struct PleLayer {
     rad_buf b_ids = 0, b_emb = 0, b_embd = 0, b_k = 0, b_v = 0, b_gv = 0, b_gvn = 0, b_out = 0;
     rad_op  op_ids = 0, op_gather = 0, op_embd = 0;
     rad_op  op_gate = 0, op_conv = 0, op_add = 0;
+    /* SoloSpec draft (read-only) and tree-verify PLE ops (ABI 53). */
+    rad_op  op_ids_draft = 0, op_ids_tree = 0;
+    rad_op  op_conv_draft = 0, op_conv_tree = 0;
     /* The draft passes' hint (hint_ids, hint_fetch), where a drafter and `ngram_hint` exist: the
      * per-slot tails the hash continues from, the hinted ids (host domain, as `ple_ids`) and the
      * rows fetched for them, which nothing reads. */
@@ -349,11 +352,14 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * ---- the ops, in the order step() issues them ------------------------------------------- */
     layer_ = layer;
 
-    op_ids = rw(b, RAD_OP(b, "ngram_ids",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", c.heads),
-                              RAD_INT("ngram", c.ngram), RAD_INT("eos", c.eos)),
-                   RAD_WEIGHTS(w_mult, w_vsz, w_off)),
-               {}, {b_ids});
+    auto decl_ids = [&](const char* op) {
+        return rw(b, RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", c.heads),
+                                              RAD_INT("ngram", c.ngram), RAD_INT("eos", c.eos)),
+                            RAD_WEIGHTS(w_mult, w_vsz, w_off)), {}, {b_ids});
+    };
+    op_ids = decl_ids("ngram_ids");
+    if (g.solospec_block > 0) op_ids_draft = decl_ids("ngram_ids_draft");
+    if (g.solospec_tree != 0) op_ids_tree  = decl_ids("ngram_ids_tree");
 
     /* M is T * heads: the gather fetches one table row per head per token, and the band resolves
      * on that count. */
@@ -449,12 +455,15 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                     RAD_WEIGHTS(w_nk, w_nq, w_nc)),
                 {b_k, w.h, b_v}, {b_gv, b_gvn});
 
-    op_conv = rw(b, RAD_OP(b, "ple_conv",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
-                               RAD_INT("width", c.conv_width), RAD_INT("dilation", c.dilation),
-                               RAD_STR("dtype", g.dtype)),
-                    RAD_WEIGHTS(w_conv)),
-                {b_gvn, b_gv}, {b_out});
+    auto decl_conv = [&](const char* op) {
+        return rw(b, RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
+                                              RAD_INT("width", c.conv_width), RAD_INT("dilation", c.dilation),
+                                              RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w_conv)),
+                  {b_gvn, b_gv}, {b_out});
+    };
+    op_conv = decl_conv("ple_conv");
+    if (g.solospec_block > 0) op_conv_draft = decl_conv("ple_conv_bias_draft");
+    if (g.solospec_tree != 0) op_conv_tree  = decl_conv("ple_conv_bias_tree");
 
     /* The add into the stream: `hidden_states + ple(...)`, where ple_conv's residual operand
      * already produced `gv + silu(conv)`. */
@@ -467,6 +476,9 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     if (!op_ids || !op_gather || !op_embd || !key.op || !value.op || !op_gate || !op_conv ||
         !op_add)
         return RAD_E_INVAL;
+    if ((g.solospec_block > 0 && (!op_ids_draft || !op_conv_draft)) ||
+        (g.solospec_tree != 0 && (!op_ids_tree || !op_conv_tree)))
+        return RAD_E_UNSUPPORTED;
     return RAD_OK;
 }
 
@@ -490,11 +502,33 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
     const RadKVGroupBatch* tk = kv_batch(batch, kv_tok);
     const int32_t* tk_idx = tk ? tk->state_index : nullptr;
 
+    if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_ids_draft) {
+        RAD_ISSUE_N(c_, op_ids_draft, T,
+                    praw(batch->token_ids, RAD_I32, T), kv_cache(kv_tok, layer_),
+                    praw(batch->cu_seqlens, RAD_I32, S + 1),
+                    RAD_W(w_mult), RAD_W(w_vsz), RAD_W(w_off),
+                    praw(tk_idx, RAD_I32, S),
+                    praw(batch->ctx_lens, RAD_I32, S),
+                    praw(batch->num_accepted, RAD_I32, S),
+                    brows(b_ids, T));
+        return;
+    }
+
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
     const int64_t P = S - D;
 
-    if (D > 0)
+    if (D > 0 && op_ids_tree && batch->spec_parent && batch->draft_pass == 0)
+        RAD_ISSUE_N(c_, op_ids_tree, DT,
+                    praw(batch->token_ids, RAD_I32, DT), kv_cache(kv_tok, layer_),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    RAD_W(w_mult), RAD_W(w_vsz), RAD_W(w_off),
+                    praw(tk_idx, RAD_I32, D),
+                    praw(batch->ctx_lens, RAD_I32, D),
+                    praw(batch->num_accepted, RAD_I32, D),
+                    praw(batch->spec_parent, RAD_I32, DT),
+                    brows(b_ids, DT));
+    else if (D > 0)
         RAD_ISSUE_N(c_, op_ids, DT,
                     praw(batch->token_ids, RAD_I32, DT), kv_cache(kv_tok, layer_),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -592,7 +626,30 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
                 RAD_W(w_nk), RAD_W(w_nq), RAD_W(w_nc),
                 brows(b_gv, T), brows(b_gvn, T));
 
-    if (D > 0)
+    if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_conv_draft) {
+        RAD_ISSUE_N(c_, op_conv_draft, T,
+                    brows(b_gvn, T), RAD_W(w_conv), kv_cache(kv_conv, layer_),
+                    praw(batch->cu_seqlens, RAD_I32, S + 1), brows(b_gv, T),
+                    praw(cv_idx, RAD_I32, S),
+                    praw(batch->ctx_lens, RAD_I32, S),
+                    praw(batch->num_accepted, RAD_I32, S),
+                    RAD_NONE,
+                    brows(b_out, T));
+        RAD_ISSUE_N(c_, op_add, T, brows(w.h, T), brows(b_out, T), brows(w.h, T));
+        return;
+    }
+
+    if (D > 0 && op_conv_tree && batch->spec_parent && batch->draft_pass == 0)
+        RAD_ISSUE_N(c_, op_conv_tree, DT,
+                    brows(b_gvn, DT), RAD_W(w_conv), kv_cache(kv_conv, layer_),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1), brows(b_gv, DT),
+                    praw(cv_idx, RAD_I32, D),
+                    praw(batch->ctx_lens, RAD_I32, D),
+                    praw(batch->num_accepted, RAD_I32, D),
+                    RAD_NONE,
+                    praw(batch->spec_parent, RAD_I32, DT),
+                    brows(b_out, DT));
+    else if (D > 0)
         RAD_ISSUE_N(c_, op_conv, DT,
                     brows(b_gvn, DT), RAD_W(w_conv), kv_cache(kv_conv, layer_),
                     praw(batch->cu_seqlens, RAD_I32, D + 1), brows(b_gv, DT),

@@ -128,6 +128,7 @@ struct GdnQ {
     rad_op op_ab = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
+    rad_op op_conv_draft  = 0, op_recur_draft = 0;                    /* SoloSpec read-only draft */
     /* `gdn_conv_recurrent_update`, if it resolves: the pair above in one launch, with the
      * convolution in the recurrent update's prologue. The pair is declared either way; cr_rows is
      * the widest decode window the fold serves. */
@@ -234,6 +235,20 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t ab_dim   = cfg.ab_dim();
+    auto decl_solo_draft = [&](const char* act_s, std::initializer_list<rad_buf> rec_in) -> int {
+        if (g.solospec_block <= 0) return RAD_OK;
+        op_conv_draft = rw(b, RAD_OP(b, "gdn_conv_draft",
+                                RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                           RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width)),
+                                RAD_WEIGHTS(w_conv)), {w.in.x}, {w.q, w.k, w.v});
+        op_recur_draft = rw(b, RAD_OP(b, "gdn_recurrent_draft",
+                                RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                           RAD_INT("head_v", cfg.head_v), RAD_INT("n_head_v", cfg.n_head_v),
+                                           RAD_F64("scale", q_scale), RAD_F64("eps", g.eps), RAD_STR("act", act_s),
+                                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
+                                RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)), rec_in, {w.o.x});
+        return (op_conv_draft && op_recur_draft) ? RAD_OK : RAD_E_UNSUPPORTED;
+    };
 
     if (bf16_pack) {
         const int64_t in_dim = cfg.in_dim();
@@ -311,6 +326,24 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                              g.max_spec > 0 ? "anchor" : "per_candidate")),
                           RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
                       {w.q, w.k, w.v, w.in.x, w.z}, {w.o.x});
+        RAD_ARCH_TRY(decl_solo_draft("silu", {w.q, w.k, w.v, w.in.x, w.z}));
+        if ((tree || g.solospec_tree != 0) && g.max_spec > 0 &&
+            rad_op_declared(b, "gdn_conv_recurrent_update_tree")) {
+            const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
+            const RadParam tp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                    RAD_INT("head_v", cfg.head_v),
+                                    RAD_INT("conv_width", cfg.conv_width),
+                                    RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                    RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                                    RAD_STR("state_form", "anchor") };
+            const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
+            if (g.max_spec + 1 <= hi)
+                op_cr_tree = rw(b, rad_decl_op(b, "gdn_conv_recurrent_update_tree",
+                                               tp, (int)(sizeof tp / sizeof *tp), tw, 4),
+                                {w.in.x, w.z}, {w.o.x});
+            if (op_cr_tree) cr_tree_rows = hi;
+        }
+        if (g.solospec_tree != 0 && !op_cr_tree) return RAD_E_UNSUPPORTED;
         out.op = rw(b, RAD_OP(b, "gemm_nt",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
                                    RAD_INT("K", v_dim), RAD_STR("dtype", outl.dtype)),
@@ -461,6 +494,11 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
         RAD_ARCH_TRY(rad_op_writes(b, op_recur, oq, 2));
     }
+    RAD_ARCH_TRY(decl_solo_draft(cfg.act, {w.q, w.k, w.v, w.ab, w.in.x}));
+    if (op_recur_draft && w.o.cq() && !w.o.q8_fed) {
+        const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
+        RAD_ARCH_TRY(rad_op_writes(b, op_recur_draft, oq, 2));
+    }
     /* The conv + recurrent fold. Its window is a register preload, so the band stops at eight
      * tokens per sequence. Optional (no RAD_ARCH_TRY): without it the pair runs. */
     {
@@ -493,7 +531,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
          * its kernel holds in registers: a deployment drafting deeper keeps the pair. */
         if (op_cr && g.max_spec + 1 <= hi) cr_rows = hi;
     }
-    if (tree && g.max_spec > 0) {
+    if ((tree || g.solospec_tree != 0) && g.max_spec > 0) {
         /* The chain fold's codes and `group` (cr_codes above): the rotated form where the chain's
          * is, `group` 256 where the chain's pairs value heads. */
         const bool had = w.o.q8_rot && cr_codes;
@@ -519,11 +557,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         }
         if (op_cr_tree) cr_tree_rows = hi;
     }
+    if (g.solospec_tree != 0 && !op_cr_tree) return RAD_E_UNSUPPORTED;
 
     RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
     /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
      * taken only when a runtime adapter targets this source (see the gated attn block). */
-    out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+    /* Under SoloSpec, native fwht128 LoRA runs directly on rotated int8/IQR weights without
+     * falling back to a plain BF16 weight view. */
+    out.plain_bf16_view = g.solospec_block == 0 && s.out && rad_lora_source_targeted(b, s.out);
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
@@ -579,7 +620,35 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         if (!z_late) RAD_ISSUE(c, op_z, brows(w.h.x, T), RAD_W(w_z), brows(w.z, T));
         const int32_t qd = batch->phase == RAD_PHASE_MIXED ? batch->max_q_len_decode : batch->max_q_len;
         const int64_t P = S - D, PT = T - DT;
-        if (D > 0) {
+        if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_conv_draft && op_recur_draft) {
+            RAD_ISSUE_N(c, op_conv_draft, batch->max_q_len,
+                        brows(w.in.x, T), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                        praw(cv_idx, RAD_I32, S), praw(batch->num_accepted, RAD_I32, S),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T));
+            if (z_late) RAD_ISSUE(c, op_z, brows(w.h.x, T), RAD_W(w_z), brows(w.z, T));
+            RAD_ISSUE_N(c, op_recur_draft, batch->max_q_len,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        bcol(w.in.x, conv_dim, H, T), bcol(w.in.x, conv_dim + H, H, T),
+                        RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, S, st_w), praw(batch->num_accepted, RAD_I32, S),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        brows(w.z, T), RAD_W(w_out_norm), brows(w.o.x, T),
+                        RAD_NONE, RAD_NONE);
+        } else if (D > 0 && op_cr_tree && batch->spec_parent && batch->draft_pass == 0 &&
+                   qd <= cr_tree_rows) {
+            if (z_late) RAD_ISSUE(c, op_z, brows(w.h.x, T), RAD_W(w_z), brows(w.z, T));
+            RAD_ISSUE_N(c, op_cr_tree, qd,
+                        bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                        praw(cv_idx, RAD_I32, D),
+                        bcol(w.in.x, conv_dim, H, DT), bcol(w.in.x, conv_dim + H, H, DT),
+                        RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
+                        praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(w.z, DT), RAD_W(w_out_norm), brows(w.o.x, DT),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->spec_parent, RAD_I32, DT));
+        } else if (D > 0) {
             RAD_ISSUE_N(c, op_conv_update, qd,
                         brows(w.in.x, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                         praw(cv_idx, RAD_I32, D), praw(batch->num_accepted, RAD_I32, D),
@@ -735,6 +804,30 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             rad_lane(c, 0);
         }
     }
+    /* SoloSpec draft pass: read-only conv + recurrence (zero mutations to kv_conv/kv_state). */
+    if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_conv_draft && op_recur_draft) {
+        RAD_ISSUE_N(c, op_conv_draft, batch->max_q_len,
+                    bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                    praw(cv_idx, RAD_I32, S), praw(batch->num_accepted, RAD_I32, S),
+                    praw(batch->cu_seqlens, RAD_I32, S + 1),
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T));
+        RAD_ISSUE_N(c, op_recur_draft, batch->max_q_len,
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                    bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                    RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, S, st_w), praw(batch->num_accepted, RAD_I32, S),
+                    praw(batch->cu_seqlens, RAD_I32, S + 1),
+                    bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm), brows(w.o.x, T),
+                    w.o.cq() && !w.o.q8_fed ? brows(w.o.cq(), T) : RAD_NONE,
+                    w.o.cq() && !w.o.q8_fed ? brows(w.o.cs(), T) : RAD_NONE);
+        if (w.o.q8_fed) q_o.step(c, T, 0, T);
+        out.step(c, w.o, w.h.x, T);
+        if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
+            RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+        if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
+        return;
+    }
+
     /* A tree step (rad_drafter_tree): the decode rows' verify blocks are trees. */
     if (D > 0 && op_cr_tree && batch->spec_parent && batch->draft_pass == 0 &&
         qd <= cr_tree_rows) {

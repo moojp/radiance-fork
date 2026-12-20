@@ -447,6 +447,30 @@ static const RadConstraint cRmsStore[] = {
     C_IN("kv_dtype", "bf16 fp8_e4m3 i8"),
 };
 
+/* SoloSpec ABI 53 constraints */
+static constexpr int GEN_PRIO_FALLBACK = 50;
+static const RadConstraint cSoloCarry[] = { C_GE("M", 1), C_GE("n_embd", 1), C_GE("carry_k", 1), C_IN("dtype", "bf16 f32") };
+static const RadConstraint cSoloTopk[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
+static const RadConstraint cSoloMoeShared[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_LE("top_k", 64),
+    C_GE("draft_block", 1), C_LE("draft_block", 64), C_IN("mode", "softmax sigmoid"), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cSoloGdnConv[] = { C_GE("head_k", 1), C_GE("head_v", 1), C_GE("conv_width", 1), C_LE("conv_width", 16) };
+static const RadConstraint cSoloGdnRec[] = { C_GE("head_k", 1), C_LE("head_k", 128), C_GE("head_v", 1), C_LE("head_v", 128) };
+static const RadConstraint cSoloSsd[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_GE("head_dim", 1), C_LE("head_dim", 256),
+    C_GE("d_state", 1), C_LE("d_state", 128), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cSoloPleConv[] = { C_GE("n", 1), C_GE("width", 1), C_LE("width", 8), C_GE("dilation", 1), C_IN("dtype", "bf16 f32") };
+static const RadConstraint cSoloAttnNocausal[] = {
+    C_EQ("causal", 0), C_GE("head_dim", 16), C_LE("head_dim", 512), C_GE("gqa", 1), C_GE("block_size", 1),
+    C_IN("q_dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 f32 fp8_e4m3 i8"),
+};
+static const RadConstraint cSoloAttnTree[] = {
+    C_EQ("causal", 1), C_GE("head_dim", 16), C_LE("head_dim", 512), C_GE("gqa", 1), C_GE("block_size", 1),
+    C_IN("q_dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 f32 fp8_e4m3 i8"),
+};
+
 /* rmsnorm into y, then kv_store of y's two halves, in one launch. */
 static int gen_rad_rmsnorm_kv_store(const RadArgs* a, RadStream s) {
     if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
@@ -2449,6 +2473,47 @@ ROW_DEV_NOTUNE("join_add_scale_bf16", "join_add_scale", "norm",
     "n <= 6144, any M, row pitches honoured",
     "bf16 activations, f32 gains, bf16 scalar",
     GEN_PRIO_ONLY, cNormJoin, gen_rad_join_add_scale_bf16),
+
+/* SoloSpec ABI 53 kernels + low-priority attn_paged nocausal/tree fallbacks */
+ROW_DEV_NOTUNE("solospec_carry_reduce_gen", "solospec_carry_reduce", "vocab",
+    "SoloSpec soft verifier-carry weighted embedding reduction", "any M, n_embd, carry_k",
+    "bf16/f32 emb and out, f32 weights", GEN_PRIO_ONLY, cSoloCarry, gen_rad_solospec_carry_reduce),
+ROW_DEV_NOTUNE("solospec_topk_gen", "solospec_topk", "sample",
+    "SoloSpec per-row f64 logsumexp and sorted top-k", "any M and vocab, k <= 64",
+    "f32/bf16 logits, i32 ids, f32 vals/lse", GEN_PRIO_ONLY, cSoloTopk, gen_rad_solospec_topk),
+ROW_DEV_NOTUNE("moe_shared_route_gen", "moe_shared_route", "moe",
+    "SoloSpec block-shared MoE router (softmax or sigmoid+reserved)", "n_expert <= 1024, top_k <= 64, draft_block <= 64",
+    "bf16/f32 logits/weights, f32 bias/row_w, i32 reserved/ids", GEN_PRIO_ONLY, cSoloMoeShared, gen_rad_moe_shared_route),
+ROW_DEV_NOTUNE("gdn_conv_draft_gen", "gdn_conv_draft", "gdn",
+    "read-only SoloSpec draft form of gdn_conv_update", "conv_width <= 16, any q_len",
+    "bf16/f32 activations and conv_state", GEN_PRIO_ONLY, cSoloGdnConv, gen_rad_gdn_conv_draft),
+ROW_DEV_NOTUNE("gdn_recurrent_draft_gen", "gdn_recurrent_draft", "gdn",
+    "read-only SoloSpec draft form of gdn_recurrent_update", "head_k <= 128, head_v <= 128, any q_len",
+    "bf16/f32 activations, f32 state, optional fp8 epilogue", GEN_PRIO_ONLY, cSoloGdnRec, gen_rad_gdn_recurrent_draft),
+ROW_DEV_NOTUNE("ssd_draft_gen", "ssd_draft", "gdn",
+    "read-only SoloSpec draft form of ssd_update", "head_dim <= 256, d_state <= 128, any q_len",
+    "bf16/f32 activations, f32 state", GEN_PRIO_ONLY, cSoloSsd, gen_rad_ssd_draft),
+ROW_DEV_NOTUNE("ssd_update_tree_gen", "ssd_update_tree", "gdn",
+    "tree-verify form of ssd_update", "head_dim <= 256, d_state <= 128, tree q_len <= 64",
+    "bf16/f32 activations, f32 state, i32 spec_parent", GEN_PRIO_ONLY, cSoloSsd, gen_rad_ssd_update_tree),
+ROW_DEV_NOTUNE("ple_conv_bias_draft_gen", "ple_conv_bias_draft", "norm",
+    "read-only SoloSpec draft form of ple_conv_bias", "width <= 8, (width-1)*dilation <= 64",
+    "bf16/f32 activations and conv_state", GEN_PRIO_ONLY, cSoloPleConv, gen_rad_ple_conv_bias_draft),
+ROW_DEV_NOTUNE("ple_conv_bias_tree_gen", "ple_conv_bias_tree", "norm",
+    "tree-verify form of ple_conv_bias", "width <= 8, (width-1)*dilation <= 64",
+    "bf16/f32 activations and conv_state, i32 spec_parent", GEN_PRIO_ONLY, cSoloPleConv, gen_rad_ple_conv_bias_tree),
+ROW_DEV_NOTUNE("ngram_ids_draft_gen", "ngram_ids_draft", "vocab",
+    "read-only SoloSpec draft form of ngram_ids", "2 <= ngram <= 8",
+    "i32 tokens/state/ids, i64 hash weights", GEN_PRIO_ONLY, cNgramIds, gen_rad_ngram_ids_draft),
+ROW_DEV_NOTUNE("ngram_ids_tree_gen", "ngram_ids_tree", "vocab",
+    "tree-verify form of ngram_ids", "2 <= ngram <= 8",
+    "i32 tokens/state/ids/spec_parent, i64 hash weights", GEN_PRIO_ONLY, cNgramIds, gen_rad_ngram_ids_tree),
+ROW_DEV_NOTUNE("attn_paged_nocausal_gen", "attn_paged", "attn",
+    "universal GPU fallback for non-causal paged attention (SoloSpec draft)", "causal=0, head_dim <= 512",
+    "bf16/f32 q/out; bf16/f32/fp8_e4m3/i8 kv_cache", GEN_PRIO_FALLBACK, cSoloAttnNocausal, gen_rad_attn_paged_nocausal),
+ROW_DEV_NOTUNE("attn_paged_tree_gen", "attn_paged_tree", "attn",
+    "universal GPU fallback for paged tree-verify attention", "causal=1, head_dim <= 512",
+    "bf16/f32 q/out; bf16/f32/fp8_e4m3/i8 kv_cache; i32 spec_parent", GEN_PRIO_FALLBACK, cSoloAttnTree, gen_rad_attn_paged_tree),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

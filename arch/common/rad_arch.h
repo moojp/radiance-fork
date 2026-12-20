@@ -1060,6 +1060,11 @@ struct Geom {
      * rather than IQ8R. */
     bool    native_fp = false;
 
+    /* SoloSpec two-pass self-speculation geometry (ABI 53; 0 when inactive). */
+    int solospec_block = 0, solospec_carry_k = 0, solospec_moe_mode = 0, solospec_moe_topk = 0, solospec_tree = 0;
+    float solospec_moe_power = 1.0f;
+    const char* solospec_skip_layers = nullptr;
+
     int64_t q_dim()   const { return n_head * head_dim; }
     int64_t kv_dim()  const { return n_head_kv * head_dim; }
     int64_t qkv_dim() const { return q_dim() + 2 * kv_dim(); }
@@ -1476,6 +1481,10 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     /* KL mode reads a row at every prompt position plus the sampler's own rows, which repeat a
      * scored one (RadBuildCtx::max_out_rows), so it can exceed the token count. */
     if (c->max_out_rows > g.max_logit_rows) g.max_logit_rows = c->max_out_rows;
+    g.solospec_block = c->solospec_block; g.solospec_carry_k = c->solospec_carry_k;
+    g.solospec_moe_mode = c->solospec_moe_mode; g.solospec_moe_topk = c->solospec_moe_topk;
+    g.solospec_moe_power = c->solospec_moe_power > 0.0f ? c->solospec_moe_power : 1.0f;
+    g.solospec_tree = c->solospec_tree; g.solospec_skip_layers = c->solospec_skip_layers;
     g.rank      = c->rank;
     g.world     = c->world_size ? c->world_size : 1;
     g.wire_exact= c->tp_wire_lossy ? 0 : 1;
@@ -1575,6 +1584,24 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.vocab_off = shard_begin (g.n_vocab_all, g.world, g.rank);
     if (g.n_vocab <= 0) return RAD_E_INVAL;
     return RAD_OK;
+}
+
+/* ================================================================== SoloSpec shared helpers */
+inline void geom_solospec(Geom& g, const RadBuildCtx* c) {
+    g.solospec_block = c->solospec_block; g.solospec_carry_k = c->solospec_carry_k;
+    g.solospec_moe_mode = c->solospec_moe_mode; g.solospec_moe_topk = c->solospec_moe_topk;
+    g.solospec_moe_power = c->solospec_moe_power > 0.0f ? c->solospec_moe_power : 1.0f;
+    g.solospec_tree = c->solospec_tree; g.solospec_skip_layers = c->solospec_skip_layers;
+}
+inline bool solospec_skip_layer(const char* list, int layer) {
+    if (!list || !*list || layer < 0) return false;
+    bool found = false;
+    for_each_token(list, [&](const char* t, size_t) {
+        char* end = nullptr;
+        if (std::strtol(t, &end, 10) == layer && end != t) { found = true; return false; }
+        return true;
+    });
+    return found;
 }
 
 /* ================================================================== a vocab-sharded draft head */
@@ -1994,6 +2021,133 @@ inline void batch_split(const RadBatch* b, int64_t* n_seq_dec, int64_t* n_tok_de
         case RAD_PHASE_DECODE:  *n_seq_dec = b->n_seq;       *n_tok_dec = b->n_tok;       break;
         default:                *n_seq_dec = b->n_seq_decode; *n_tok_dec = b->n_tok_decode; break;
     }
+}
+
+/* Soft verifier-carry embedding + shared SoloSpec attention/MoE helpers (ABI 53). */
+struct SoloSpecCarry {
+    rad_op op_carry = 0, op_embed = 0;
+    rad_weight w_tok = 0;
+    rad_buf scratch = 0;
+    int64_t cap_rows = 0, K = 0, n_embd = 0;
+
+    int declare(RadBuilder* b, const Geom& g, rad_op embed, rad_weight tok,
+                rad_buf scratch_buf, rad_buf dst, int64_t scratch_rows = 0, int64_t width = 0) {
+        if (g.solospec_block <= 0 || g.solospec_carry_k <= 0) return RAD_OK;
+        op_embed = embed; w_tok = tok; K = g.solospec_carry_k; n_embd = width > 0 ? width : g.n_embd;
+        cap_rows = scratch_rows > 0 ? scratch_rows : g.max_tok; scratch = scratch_buf;
+        if (!scratch || cap_rows < K || n_embd <= 0) return RAD_E_INVAL;
+        if (op_embed) rad_op_writes(b, op_embed, &scratch, 1);
+        op_carry = rw(b, RAD_OP(b, "solospec_carry_reduce",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", n_embd),
+                                           RAD_INT("carry_k", K), RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS), { scratch }, { dst });
+        return op_carry ? RAD_OK : RAD_E_UNSUPPORTED;
+    }
+
+    bool step(RadCtx* c, const RadBatch* batch, rad_buf dst, rad_op op_ar_tok = 0) const {
+        if (!op_carry || batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC ||
+            !batch->solospec_carry_ids || !batch->solospec_carry_w || batch->solospec_carry_k <= 0)
+            return false;
+        const int64_t T = batch->n_tok, k = batch->solospec_carry_k;
+        /* Shrunk shape_probe ArenaLevels floor at >= 256 rows (and always >= T); clamp the carry
+         * chunk capacity to the live scratch row count so cm * k never exceeds the active level. */
+        const int64_t live_cap = std::min<int64_t>(cap_rows, std::max<int64_t>(T, int64_t(256)));
+        const int64_t chunk = live_cap / k;
+        if (chunk <= 0) { rad_step_fail(c, "solospec: carry chunk capacity is zero"); return true; }
+        for (int64_t m0 = 0; m0 < T; m0 += chunk) {
+            const int64_t cm = (m0 + chunk <= T) ? chunk : (T - m0);
+            RAD_ISSUE_N(c, op_embed, cm * k, praw(batch->solospec_carry_ids + m0 * k, RAD_I32, cm * k),
+                        RAD_W(w_tok), brows(scratch, cm * k));
+            RAD_ISSUE_N(c, op_carry, cm, brows(scratch, cm * k),
+                        praw2(batch->solospec_carry_w + m0 * k, RAD_F32, cm, k),
+                        brow_slice(dst, m0, cm, n_embd));
+        }
+        if (op_ar_tok) RAD_ISSUE_N(c, op_ar_tok, T * n_embd, brows(dst, T), RAD_NONE);
+        return true;
+    }
+};
+
+inline void solospec_attn_declare(RadBuilder* b, const Geom& g, int64_t block_size,
+                                  int64_t head_dim, int64_t n_head, int64_t gqa, int64_t window,
+                                  double scale, rad_buf q, rad_buf out, bool want_draft,
+                                  bool want_tree, rad_op* op_draft, rad_op* op_tree,
+                                  int64_t tree_hi_min = 1) {
+    auto decl = [&](const char* op, int64_t hi, int causal) -> rad_op {
+        const RadParam ps[12] = {
+            RAD_RANGE("q_len", 1, hi), RAD_INT("head_dim", head_dim), RAD_INT("gqa", gqa),
+            RAD_INT("causal", causal), RAD_INT("window", window), RAD_INT("n_head", n_head),
+            RAD_INT("block_size", block_size > 0 ? block_size : (int64_t)RAD_KV_BLOCK),
+            RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
+            RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype), RAD_F64("scale", scale),
+        };
+        return rw(b, rad_decl_op(b, op, ps, scale > 0.0 ? 12 : 11, nullptr, 0), { q }, { out });
+    };
+    if (want_draft && op_draft) *op_draft = decl("attn_paged", g.max_tok, 0);
+    if (want_tree && op_tree && rad_op_declared(b, "attn_paged_tree"))
+        *op_tree = decl("attn_paged_tree",
+                        std::min<int64_t>(g.max_tok, std::max<int64_t>(tree_hi_min, g.max_spec + 1)), 1);
+}
+
+inline void solospec_attn_issue(RadCtx* c, const RadBatch* batch, rad_kvgroup kv, int kl,
+                                const int32_t* table, int64_t pitch, const int32_t* used,
+                                rad_buf q_dense, rad_buf out, rad_op op_attn, rad_op op_draft,
+                                rad_op op_tree, RadOperand q_base = RAD_NONE) {
+    const int64_t T = batch->n_tok;
+    const RadOperand kvc = kv_cache(kv, kl);
+    if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_draft) {
+        RAD_ISSUE_N(c, op_draft, batch->max_q_len, brows(q_dense, T), kvc,
+                    praw2(table, RAD_I32, batch->n_seq, pitch), praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(out, T));
+        return;
+    }
+    int64_t D = 0, DT = 0;
+    batch_split(batch, &D, &DT);
+    const bool tree = op_tree && batch->spec_parent && batch->draft_pass == 0 && D > 0;
+    if (!tree || D < batch->n_seq)
+        RAD_ISSUE_N(c, op_attn, batch->max_q_len,
+                    q_base.kind == RAD_OPK_NONE ? brows(q_dense, T) : q_base, kvc,
+                    praw2(table, RAD_I32, batch->n_seq, pitch), praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(out, T));
+    if (tree) {
+        const int32_t qd = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
+                               ? batch->max_q_len_decode : batch->max_q_len;
+        RAD_ISSUE_N(c, op_tree, qd, brows(q_dense, DT), kvc,
+                    praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    brows(out, DT), praw(batch->spec_parent, RAD_I32, DT));
+    }
+}
+
+inline rad_op solospec_moe_declare(RadBuilder* b, const Geom& g, int64_t max_rows, int64_t n_expert,
+                                   int64_t top_k, bool is_sig, int norm_topk, double route_scale,
+                                   const char* dtype, rad_weight w_corr, rad_buf b_logits,
+                                   rad_buf b_ids, rad_buf b_ew, int64_t* out_topk, int64_t* out_block) {
+    if (g.solospec_block <= 0 ||
+        (g.solospec_moe_mode != RAD_SOLOSPEC_MOE_SHARED && g.solospec_moe_mode != RAD_SOLOSPEC_MOE_TOPK))
+        return 0;
+    *out_topk = (g.solospec_moe_topk > 0 && g.solospec_moe_topk <= top_k && g.solospec_moe_topk <= n_expert)
+                    ? g.solospec_moe_topk : top_k;
+    *out_block = g.solospec_moe_mode == RAD_SOLOSPEC_MOE_TOPK ? 1 : g.solospec_block;
+    const RadParam mp[] = {
+        RAD_RANGE("M", 1, max_rows), RAD_INT("n_expert", n_expert), RAD_INT("top_k", *out_topk),
+        RAD_INT("draft_block", *out_block), RAD_STR("mode", is_sig ? "sigmoid" : "softmax"),
+        RAD_INT("renorm", norm_topk), RAD_F64("weight_power", g.solospec_moe_power),
+        RAD_F64("routed_scale", route_scale), RAD_INT("n_reserved", 0), RAD_STR("dtype", dtype),
+    };
+    const rad_weight bw[1] = { w_corr };
+    return rw(b, rad_decl_op(b, "moe_shared_route", mp, 10, bw, (is_sig && w_corr) ? 1 : 0),
+              { b_logits }, { b_ids, b_ew });
+}
+
+inline void solospec_moe_issue(RadCtx* c, const RadBatch* batch, rad_op op, int64_t solo_block,
+                               rad_weight w_corr, rad_buf b_logits, rad_buf b_ids, rad_buf b_ew,
+                               int64_t r0, int64_t rows, int64_t ne_all, int64_t k) {
+    const bool res = solo_block > 1 && batch->solospec_n_reserved > 0 && batch->solospec_reserved;
+    RAD_ISSUE_N(c, op, rows, brow_slice(b_logits, r0, rows, ne_all),
+                w_corr ? RAD_W(w_corr) : RAD_NONE,
+                praw(batch->solospec_row_weights, RAD_F32, solo_block),
+                res ? praw(batch->solospec_reserved, RAD_I32, 2 * batch->solospec_n_reserved) : RAD_NONE,
+                brow_slice(b_ids, r0, rows, k), brow_slice(b_ew, r0, rows, k));
 }
 
 /* What a step's attention reads of the QSA selection (AttnGatedQ::qsa_use), which decides what

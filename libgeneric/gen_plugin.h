@@ -495,6 +495,21 @@ int gen_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
 int gen_rad_fsq_tanh_round(const RadArgs* a, RadStream s);
 int gen_rad_cfg_zero_euler(const RadArgs* a, RadStream s);
 
+/* --- gen_solospec.hip & gen_ngram_ids.hip (SoloSpec ABI 53 + attn_paged nocausal/tree) --- */
+int gen_rad_solospec_carry_reduce(const RadArgs* a, RadStream s);
+int gen_rad_solospec_topk(const RadArgs* a, RadStream s);
+int gen_rad_moe_shared_route(const RadArgs* a, RadStream s);
+int gen_rad_gdn_conv_draft(const RadArgs* a, RadStream s);
+int gen_rad_gdn_recurrent_draft(const RadArgs* a, RadStream s);
+int gen_rad_ssd_draft(const RadArgs* a, RadStream s);
+int gen_rad_ssd_update_tree(const RadArgs* a, RadStream s);
+int gen_rad_ple_conv_bias_draft(const RadArgs* a, RadStream s);
+int gen_rad_ple_conv_bias_tree(const RadArgs* a, RadStream s);
+int gen_rad_ngram_ids_draft(const RadArgs* a, RadStream s);
+int gen_rad_ngram_ids_tree(const RadArgs* a, RadStream s);
+int gen_rad_attn_paged_nocausal(const RadArgs* a, RadStream s);
+int gen_rad_attn_paged_tree(const RadArgs* a, RadStream s);
+
 #ifdef __cplusplus
 }
 #endif

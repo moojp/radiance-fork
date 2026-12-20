@@ -1713,6 +1713,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.ckpt_cut = ck_cut;
         B.ckpt_cu = ck_cut > 0 ? on_rank(base, b0, s.d_ckcu) : nullptr;
         B.n_ahead = n_ahead;
+        /* Reset SoloSpec draft fields on every build; the SoloSpec driver populates them only on
+         * RAD_DRAFT_PASS_SOLOSPEC passes. */
+        B.solospec_block = 0;
+        B.solospec_carry_k = 0;
+        B.solospec_n_reserved = 0;
+        B.solospec_mask_id = 0;
+        B.solospec_carry_ids = nullptr;
+        B.solospec_carry_w = nullptr;
+        B.solospec_row_weights = nullptr;
+        B.solospec_reserved = nullptr;
     }
     /* Record the flight behind everything reading this span: the upload and the derivation
      * copies. */
@@ -1756,6 +1766,13 @@ const std::vector<int32_t>* BatchBuilder::step_seq_ctx(const RadBatch* b) const 
 const RadBatch* BatchBuilder::batch_for(int rank) const {
     if (out_last_ < 0) return nullptr;
     const Out& o = out_[out_last_];
+    if (rank < 0 || (size_t)rank >= o.batch.size()) return nullptr;
+    return &o.batch[(size_t)rank];
+}
+
+RadBatch* BatchBuilder::batch_for_mut(int rank) {
+    if (out_last_ < 0) return nullptr;
+    Out& o = out_[out_last_];
     if (rank < 0 || (size_t)rank >= o.batch.size()) return nullptr;
     return &o.batch[(size_t)rank];
 }

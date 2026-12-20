@@ -111,6 +111,13 @@ enum {
     RAD_CHAIN_ALWAYS = 2    /* with or without one */
 };
 
+/* SoloSpec draft-pass MoE routing mode (RadBuildCtx::solospec_moe_mode). */
+enum {
+    RAD_SOLOSPEC_MOE_NORMAL = 0, /* normal per-token routing (or dense model) */
+    RAD_SOLOSPEC_MOE_SHARED = 1, /* block-shared routing across draft rows */
+    RAD_SOLOSPEC_MOE_TOPK   = 2  /* per-token routing with narrower top-k (Gemma-4) */
+};
+
 typedef struct RadBuildCtx {
     int      rank;            /* declare runs once per rank; the plugin declares dimensions */
     int      world_size;      /* already divided -- the core inserts no collectives (spec §9) */
@@ -356,6 +363,21 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* ---- appended in ABI 53 (SoloSpec self-speculative execution) */
+    /* Draft block width W (e.g. 8, 16, 32) when --solospec-adapter is active; 0 when off. */
+    int32_t  solospec_block;
+    /* Soft verifier-carry top-k width (default 8) on SoloSpec draft passes; 0 when off. */
+    int32_t  solospec_carry_k;
+    /* RAD_SOLOSPEC_MOE_*: draft-pass expert routing mode. */
+    int32_t  solospec_moe_mode;
+    /* Draft-pass MoE top-k when solospec_moe_mode != NORMAL (0 = model default). */
+    int32_t  solospec_moe_topk;
+    /* Shared-MoE logit weight exponent (1.0 default; 0.8 for Nemotron-3.5-Lightning). */
+    float    solospec_moe_power;
+    /* Nonzero when SoloSpec branched tree verification (spec_parent) is enabled. */
+    int32_t  solospec_tree;
+    /* Space-separated layer indices skipped during RAD_DRAFT_PASS_SOLOSPEC, or null. */
+    const char* solospec_skip_layers;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -927,6 +949,13 @@ int rad_declare_logits(RadBuilder* b, rad_buf logits);
  * at a 128K bf16 vocabulary). Optional; one rank only (the core ignores it at --tp > 1).
  * Additive export; RAD_ABI_VERSION does not move. */
 int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table);
+
+/* SoloSpec self-speculative execution (ABI 53): declares the gathered post-final-norm hidden
+ * buffer `[rows, n_embd]` bf16 (written before `lm_head` on RAD_DRAFT_PASS_SOLOSPEC so LiteTree
+ * can score draft candidates from `hidden_states[-1][1:]`) and the model's token embedding weight
+ * `[n_vocab, n_embd]` for on-demand candidate embedding projection. Called when
+ * `ctx->solospec_block > 0`. */
+int rad_declare_solospec(RadBuilder* b, rad_buf hidden, rad_weight tok_embd);
 
 /* Which buffer holds this step's pooled vectors, what an embedding model returns instead of
  * logits. Row s is sequence s's whole input pooled into one vector, with whatever pooling the
@@ -2331,6 +2360,15 @@ typedef struct RadArchProbe {
      * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
      * not refused for a step sized for chunked prompts; an operator-given value is kept. */
     int64_t step_rows;
+
+    /* ---- appended in ABI 53 (SoloSpec self-speculative execution) */
+    /* Nonzero when this architecture plugin supports RAD_DRAFT_PASS_SOLOSPEC (soft verifier-carry
+     * embeddings, read-only recurrent/conv state ops, bidirectional block draft attention, and
+     * optional draft MoE routing / skip_layers). */
+    int32_t solospec_ok;
+    /* Nonzero when this architecture plugin supports branched tree verification (spec_parent)
+     * across all its attention/recurrent/conv layers for SoloSpec LiteTree. */
+    int32_t solospec_tree_ok;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

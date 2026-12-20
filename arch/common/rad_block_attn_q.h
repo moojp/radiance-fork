@@ -79,6 +79,7 @@ struct AttnQ {
     QuantAct     q_attn{};
     rad_op     op_q_bias = 0, op_k_bias = 0, op_v_bias = 0, op_o_bias = 0;
     rad_op     op_rope = 0, op_qlift = 0, op_attn = 0, op_kv_store = 0;
+    rad_op     op_attn_draft = 0, op_attn_tree = 0;
     rad_op     op_ar = 0, op_add = 0;
     bool       ar_out = false;
     int        ar_out_take = kArOutNorm;
@@ -265,6 +266,15 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
                      : head_norms ? std::initializer_list<rad_buf>{w.qkv, w.k}
                                   : std::initializer_list<rad_buf>{w.qkv}, {});
 
+    if (w_sink && (g.solospec_block > 0 || g.solospec_tree != 0)) return RAD_E_UNSUPPORTED;
+    if (!w_sink && op_attn) {
+        solospec_attn_declare(b, g, rad_kv_block_size(b, kv), g.head_dim, g.n_head, g.gqa(),
+                              src.window, 0.0, w.q, w.attn.x, g.solospec_block > 0,
+                              g.solospec_tree != 0, &op_attn_draft, &op_attn_tree);
+        if ((g.solospec_block > 0 && !op_attn_draft) || (g.solospec_tree != 0 && !op_attn_tree))
+            return RAD_E_UNSUPPORTED;
+    }
+
     if (split_qkv && head_norms && g.head_dim == 128 && !std::strcmp(g.dtype, "bf16") &&
         (!std::strcmp(g.kv_dtype, "bf16") || (src.qkr_i8 && !std::strcmp(g.kv_dtype, "i8"))) &&
         !g.rope_mc && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
@@ -359,22 +369,18 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch, int kv_layer) const {
         if (!head_norms) RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
     }
 
+    const int64_t pitch = kvb ? kvb->block_table_pitch : 0;
     if (w_sink)
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                     brows(w.q, T), kv_cache(kv, kl),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                    praw2(table, RAD_I32, batch->n_seq, pitch),
                     praw(used, RAD_I32, batch->n_seq),
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     RAD_W(w_sink), brows(w.attn.x, T));
     else
-        RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, kl),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                    praw(used, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(w.attn.x, T));
+        solospec_attn_issue(c, batch, kv, kl, table, pitch, used, w.q, w.attn.x,
+                            op_attn, op_attn_draft, op_attn_tree);
 
     q_attn.step(c, T);
     o.step(c, w.attn, w.h.x, T);

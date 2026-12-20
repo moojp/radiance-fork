@@ -471,14 +471,16 @@ RAD_ADV_FN void adv_compact(const AdvanceArgs& a, int i, int p, int l, int h, in
         return;
     }
 
-    if (P.kind == ADV_POOL_ANCHOR) {
+    if (P.kind == ADV_POOL_ANCHOR || P.kind == ADV_POOL_SSD_ANCHOR) {
         /* Head h's block of the factor copy; a record is rec_elems elements, a thread per
-         * element. Records past the block's capacity are the kernel's to refuse; the move is
-         * bounded by the head's block. */
+         * element. Mamba-2's SSD anchor stores the record count at offset 0 and records from
+         * offset 1; GDN's anchor stores records from offset 0. */
+        const int64_t off0 = P.kind == ADV_POOL_SSD_ANCHOR ? 1 : 0;
         char* blk = lay + (((int64_t)(slot + P.copy_off) * P.slot_elems + (int64_t)h * P.head_elems)
                            * P.row_bytes);
         for (int32_t t = 0; t < np; ++t) {
-            const int64_t src = (int64_t)S.path[t] * P.rec_elems, dst = (int64_t)(t + 1) * P.rec_elems;
+            const int64_t src = off0 + (int64_t)S.path[t] * P.rec_elems;
+            const int64_t dst = off0 + (int64_t)(t + 1) * P.rec_elems;
             if (src == dst || src + P.rec_elems > P.head_elems || dst + P.rec_elems > P.head_elems)
                 continue;
             if (P.row_bytes == 4) {

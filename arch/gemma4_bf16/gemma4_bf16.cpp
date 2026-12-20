@@ -116,6 +116,8 @@ struct Gemma4Attn {
      * no library serves it, which the model reads as "no trees". */
     bool   tree = false;
     rad_op op_attn_tree = 0, op_tree_lift = 0;
+    /* SoloSpec bidirectional block draft attention (causal = 0), reading dense q. */
+    rad_op op_attn_draft = 0, op_draft_lift = 0;
     /* Pictures read both ways (Model::bidi, set before declare; sliding layers only): attention
      * again over a run's keys without the causal bound (RadBatch::n_bidi), reading q in the row
      * (op_bidi_row) where the step's attention does, else in its own rows (op_bidi); 0 where no
@@ -438,6 +440,11 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     /* The tree form over the decode rows: a verify block of 1 + n_spec rows a sequence, so the
      * split-KV band (q_len * gqa <= 64) covers it at every class here. In the row where the
      * prologue leaves q there, else dense after a copy. */
+    if (g.solospec_block > 0) {
+        op_attn_draft = attn("attn_paged", {w.q}, 0, 0);
+        if (!op_attn_draft) return RAD_E_UNSUPPORTED;
+        if (fused && op_qnr && !op_lift_q) op_draft_lift = lift(qd, w.q);
+    }
     if (tree) {
         const int64_t thi = std::min<int64_t>(
             g.max_tok, std::max<int64_t>({ (int64_t)1, 64 / cls.gqa(), (int64_t)g.max_spec + 1 }));
@@ -568,6 +575,10 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                      RAD_NOWEIGHTS),
                   {w.q}, {w.attn});
+    solospec_attn_declare(b, g, RAD_KV_BLOCK, cls.head_dim, cls.n_head, cls.gqa(), cls.window, 1.0,
+                          w.q, w.attn, g.solospec_block > 0, tree, &op_attn_draft, &op_attn_tree,
+                          64 / cls.gqa());
+    if (g.solospec_block > 0 && !op_attn_draft) return RAD_E_UNSUPPORTED;
     if (want_bidi) {
         auto bidi = [&](const char* op) {
             return rw(b, RAD_OP(b, op,
@@ -688,13 +699,9 @@ bool Gemma4Attn::attend(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_qn, T * cls.n_head, brows(w.q, T), RAD_W(w_qn), brows(w.q, T));
             RAD_ISSUE(c, op_rq, brows(w.q, T), rope_posmc(g, batch, T));
         }
-        RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), kv_cache(kv, kv_layer),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                    praw(used, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(w.attn, T));
+        solospec_attn_issue(c, batch, kv, kv_layer, table, kvb ? kvb->block_table_pitch : 0, used,
+                            w.q, w.attn, op_attn, op_attn_draft, op_attn_tree);
+        if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_attn_draft) return false;
         attend_bidi(c, batch, true);
         return false;
     }
@@ -726,6 +733,21 @@ bool Gemma4Attn::attend(RadCtx* c, const RadBatch* batch) const {
     }
 
     if (op_kv) RAD_ISSUE(c, op_kv, K, V, praw(slot, RAD_I32, T), kv_cache(kv, layer));
+
+    if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC && op_attn_draft) {
+        if (row) {
+            const rad_op lift_op = op_lift_q ? op_lift_q : op_draft_lift;
+            if (lift_op) RAD_ISSUE_N(c, lift_op, T, Q, brows(w.q, T));
+        }
+        RAD_ISSUE_N(c, op_attn_draft, batch->max_q_len,
+                    brows(w.q, T), kv_cache(kv, layer),
+                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                    praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn, T));
+        return false;
+    }
 
     /* A tree step (rad_drafter_tree): every decode row's verify block sees, inside the block,
      * only that row's ancestors (RadBatch::spec_parent), so the decode rows go through the tree
@@ -1238,6 +1260,7 @@ struct Model {
 
     rad_weight w_tok = 0, w_out = 0, w_lm = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final = 0, op_gather = 0, op_logits = 0, op_cap = 0;
+    SoloSpecCarry solospec_carry{};
 
     /* Per-layer embeddings (hidden_size_per_layer_input > 0): the token-identity table
      * (embed_tokens_per_layer, n_layer x n_ple wide), the context projection of the scaled
@@ -1250,6 +1273,7 @@ struct Model {
     G4Linear   ln_ple_proj{};
     rad_buf    b_ple = 0, b_ple_tok = 0, b_pg = 0;
     rad_op     op_ple_tok = 0, op_ple_ar = 0, op_ple_norm = 0, op_ple_add = 0;
+    SoloSpecCarry solospec_ple_carry{};
     /* An image's placeholder positions take the token-identity row of pad_token_id, as the
      * reference looks them up (Gemma4Model.forward: llm_input_ids = pad where multimodal): that row
      * times sqrt(n_ple), made as fill(sqrt(n_ple)) * the row, scattered over the image rows. */
@@ -1563,6 +1587,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_F64("mult", gemma4::embed_scale(g.n_embd))),
                     RAD_WEIGHTS(m.w_tok)),
                    {}, {m.b_x});
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.op_embed, m.w_tok, m.b_h, m.b_x));
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
     /* Media rows (an image's or an audio clip's) overwrite their placeholders' embeddings after
@@ -1608,6 +1633,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      RAD_F64("mult", std::sqrt((double)m.n_ple))),
                           RAD_WEIGHTS(m.w_ple_tok)),
                          {}, {m.b_ple_tok});
+        RAD_ARCH_TRY(m.solospec_ple_carry.declare(b, g, m.op_ple_tok, m.w_ple_tok,
+                                                  m.b_ple, m.b_ple_tok, 0, P));
         /* A rank's lookup writes zeros for ids outside its vocabulary slice; the all-reduce makes
          * every row whole. */
         if (g.world > 1) {
@@ -1666,8 +1693,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
      * the drafter, and used only if every layer has it. Not where a layer reads another layer's
      * cache (KV sharing, Gemma 4 E2B/E4B): untested there. */
-    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2 &&
-                           kv_shared == 0 && ctx->draft_tree != 0;
+    const bool solospec_tree = g.solospec_tree != 0;
+    const bool tree_want = solospec_tree ||
+                           (ctx->max_spec > 0 && m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2 &&
+                            kv_shared == 0 && ctx->draft_tree != 0);
     bool tree_all = tree_want;
 
     /* Pictures read both ways where the model was trained so, on the sliding layers alone: the
@@ -1941,6 +1970,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
                       RAD_NOWEIGHTS),
                      {m.b_logits}, {m.b_logits});
+    if (g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.b_hout, m.w_tok));
 
     /* ---- the assistant head, when the container carries one (`rad-convert --draft-model`) and
      * the deployment speculates; otherwise its ~0.5 GB of weights stay off the card. */
@@ -1971,6 +2002,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * declaration order is the buffer planner's liveness. It reads the taps the trunk copied into
      * `dflash_src` and the trunk's tied table, as its embedding and, where the container holds no
      * 8-bit copy, as its head. */
+    if (solospec_tree && !tree_all) return RAD_E_UNSUPPORTED;
     if (tree_want && !tree_all)
         rad_note(b, "DFlash2 tree: no library serves tree attention for every layer here "
                     "(attn_paged_qrow_tree / attn_paged_tree); the drafter proposes a chain");
@@ -2257,7 +2289,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A draft pass runs only the draft model. The trunk already left its final-normed hidden state
      * in `h`, which the assistant's history pass gathers from, and its taps in `dflash_src`, which
      * the DFlash drafter's context pass reads. */
-    if (batch->draft_pass != 0) {
+    if (batch->draft_pass != 0 && batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC) {
         if (m.have_df) {
             if (batch->draft_pass > 0) m.df.step(c, batch);
             else                       m.df.context(c, batch);
@@ -2277,25 +2309,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.head.step(c, batch);
         return;
     }
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-              brows(m.b_x, batch->n_tok));
-    /* Before the all-reduce: after it, every rank past 0 would write zeros over its image rows. */
-    if (m.op_mm && batch->n_mm_rows > 0)
-        RAD_ISSUE_N(c, m.op_mm, batch->n_mm_rows,
-                    praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.g.n_embd),
-                    praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_x, batch->n_tok));
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
-                    brows(m.b_x, batch->n_tok), RAD_NONE);
+    if (!m.solospec_carry.step(c, batch, m.b_x, m.op_embed_ar)) {
+        RAD_ISSUE(c, m.op_embed,
+                  praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
+                  brows(m.b_x, batch->n_tok));
+        /* Before the all-reduce: after it, every rank past 0 would write zeros over its image rows. */
+        if (m.op_mm && batch->n_mm_rows > 0)
+            RAD_ISSUE_N(c, m.op_mm, batch->n_mm_rows,
+                        praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.g.n_embd),
+                        praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_x, batch->n_tok));
+        if (m.op_embed_ar)
+            RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
+                        brows(m.b_x, batch->n_tok), RAD_NONE);
+    }
 
     const int64_t T = batch->n_tok;
     if (m.n_ple > 0) {
-        RAD_ISSUE(c, m.op_ple_tok, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_ple_tok),
-                  brows(m.b_ple_tok, T));
-        /* before the pad rows of image positions go in: every rank writes those whole */
-        if (m.op_ple_ar)
-            RAD_ISSUE_N(c, m.op_ple_ar, T * m.g.n_layer * m.n_ple, brows(m.b_ple_tok, T), RAD_NONE);
+        if (!m.solospec_ple_carry.step(c, batch, m.b_ple_tok, m.op_ple_ar)) {
+            RAD_ISSUE(c, m.op_ple_tok, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_ple_tok),
+                      brows(m.b_ple_tok, T));
+            /* before the pad rows of image positions go in: every rank writes those whole */
+            if (m.op_ple_ar)
+                RAD_ISSUE_N(c, m.op_ple_ar, T * m.g.n_layer * m.n_ple, brows(m.b_ple_tok, T), RAD_NONE);
+        }
         if (m.op_ple_pscat && batch->n_mm_rows > 0) {
             const int64_t nm_rows = batch->n_mm_rows;
             RAD_ISSUE_N(c, m.op_ple_pfill, nm_rows, brows(m.b_ple_pad, nm_rows));
@@ -2310,7 +2346,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_ple, T));
         RAD_ISSUE(c, m.op_ple_add, brows(m.b_ple, T), brows(m.b_ple_tok, T), brows(m.b_ple, T));
     }
-    const int64_t cut = split_at(m, T);
+    const int64_t cut = batch->draft_pass == 0 ? split_at(m, T) : 0;
     if (cut > 0) trunk_overlap(c, m, batch, cut);
     else if (m.fuse) m.j0.step(c, T);
     /* the junctions carry the reductions in front of them in a step their fold serves */
@@ -2387,6 +2423,10 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->control_vector_ok = 1;
+    const char* qf = rad_meta_gets(meta, "quantization_config.format", "");
+    const bool is_ct_pack = qf && !std::strcmp(qf, "pack-quantized");
+    out->solospec_ok = is_ct_pack ? 0 : 1;
+    out->solospec_tree_ok = is_ct_pack ? 0 : 1;
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;

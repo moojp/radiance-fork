@@ -1038,6 +1038,25 @@ TEST(a_trellis_grid_decodes_through_its_states_and_beats_the_scalar_grid) {
     const double e3 = rel_err(w, d3);
     std::fprintf(stderr, "    two bits, one int8 scale per 8 rows: trellis %.4f\n", e3);
     CHECK(e3 < e2 * 1.02);
+    /* Single-row and unaligned cross-run decodes must agree bit for bit with the full decode
+     * (used by LiteTree to decode individual token embeddings on demand), for both rb=1 and rb>1. */
+    auto check_subranges = [&](const Quantised& qq, const std::vector<float>& full) {
+        std::vector<const void*> pd;
+        for (const auto& p : qq.planes) pd.push_back(p.data());
+        EncodedView ev;
+        enc_view(qq.enc, R, C, pd.data(), &ev);
+        CHECK_EQ(enc_decode_rows(ev, 0, 0, nullptr), RAD_OK);
+        std::vector<float> row((size_t)C);
+        for (int64_t r0 : { (int64_t)0, (int64_t)1, (int64_t)13, (int64_t)255, (int64_t)256, (int64_t)257, R - 1 }) {
+            REQUIRE_EQ(enc_decode_rows(ev, r0, 1, row.data()), RAD_OK);
+            for (int64_t c0 = 0; c0 < C; ++c0) CHECK_EQ(row[(size_t)c0], full[(size_t)(r0 * C + c0)]);
+        }
+        std::vector<float> slice((size_t)(7 * C));
+        REQUIRE_EQ(enc_decode_rows(ev, 253, 7, slice.data()), RAD_OK);
+        for (int64_t i = 0; i < 7 * C; ++i) CHECK_EQ(slice[(size_t)i], full[(size_t)(253 * C + i)]);
+    };
+    check_subranges(q2, d2);
+    check_subranges(q3, d3);
     /* tcq_rb must divide the run */
     Opts t4;
     t4.s("codes", "u2").i("tcq", 10).i("tcq_rows", 256).i("tcq_rb", 24).i("group", 128)

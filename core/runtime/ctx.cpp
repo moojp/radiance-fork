@@ -1051,7 +1051,7 @@ int Ctx::lane_join(int from, int to) {
  * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 560,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 608,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1105,6 +1105,11 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     ptr(b->lora_slot);
     /* Zero issues no projection op (RadBatch::control_vector). */
     mix((uint64_t)b->control_vector);
+    /* ABI 53 SoloSpec self-speculative draft pass fields (zero/null on every other pass). */
+    mix((uint64_t)b->solospec_block);        mix((uint64_t)b->solospec_carry_k);
+    mix((uint64_t)b->solospec_n_reserved);   mix((uint64_t)b->solospec_mask_id);
+    ptr(b->solospec_carry_ids);              ptr(b->solospec_carry_w);
+    ptr(b->solospec_row_weights);            ptr(b->solospec_reserved);
     for (int g = 0; g < b->n_kv_groups; ++g) {
         const RadKVGroupBatch& k = b->kv[g];
         mix((uint64_t)k.group);  ptr(k.slot_mapping); ptr(k.block_table);
@@ -1335,8 +1340,11 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
         const TapeStep& x = a.steps[i];
         const TapeStep& y = b.steps[i];
         if (x.kind != y.kind || x.lane != y.lane || x.opd != y.opd || x.a != y.a || x.b != y.b) {
-            *why = fmt("stretch %zu: kind %d [%d, %d) lane %d against kind %d [%d, %d) lane %d", i,
-                       x.kind, x.a, x.b, x.lane, y.kind, y.a, y.b, y.lane);
+            std::string d;
+            const bool has_d = tape_diff(a.dev, b.dev, &d) >= 0;
+            *why = fmt("stretch %zu: kind %d [%d, %d) lane %d against kind %d [%d, %d) lane %d%s%s", i,
+                       x.kind, x.a, x.b, x.lane, y.kind, y.a, y.b, y.lane,
+                       has_d ? " (" : "", has_d ? (d + ")").c_str() : "");
             return false;
         }
     }

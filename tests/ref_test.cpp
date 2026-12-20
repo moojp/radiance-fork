@@ -3513,6 +3513,10 @@ TEST(op_vocabulary) {
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
         /* VoxCPM2 audio / flow-matching ops. */
         "fsq_tanh_round", "cfg_zero_euler",
+        /* SoloSpec self-speculative execution ops (ABI 53). */
+        "solospec_carry_reduce", "solospec_topk", "moe_shared_route",
+        "gdn_conv_draft", "gdn_recurrent_draft", "ssd_draft", "ssd_update_tree",
+        "ple_conv_bias_draft", "ple_conv_bias_tree", "ngram_ids_draft", "ngram_ids_tree",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -16357,6 +16361,26 @@ std::vector<Geo> geometries() {
                                               .i("group", 128).s("dtype", "bf16")),
         G("gdp_gate_norm_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).i("head_dim", 64)
                                                   .d("eps", 1e-5).i("group", 128).s("dtype", "bf16")),
+        /* SoloSpec ops (ABI 53). */
+        G("solospec_carry_reduce", "M", 3, a.i("M", R).i("n_embd", 8).i("carry_k", 4).s("dtype", "f32")),
+        G("solospec_topk", "M", 3, a.i("M", R).i("n_vocab", 32).i("k", 4).i("mask_id", -1).i("vocab_off", 0)),
+        G("moe_shared_route", "M", 4, a.i("M", R).i("n_expert", 8).i("top_k", 4).i("draft_block", 4)
+                                       .i("renorm", 1).s("mode", "softmax").d("routed_scale", 1.0)
+                                       .d("weight_power", 1.0).i("n_reserved", 0).s("dtype", "f32")),
+        G("gdn_conv_draft", "q_len", 2, a.i("q_len", R).i("head_k", 8).i("head_v", 8)
+                                         .i("conv_width", 4).i("n_head_k", 1).i("n_head_v", 2)),
+        G("gdn_recurrent_draft", "q_len", 2, a.i("q_len", R).i("head_k", 8).i("head_v", 8)
+                                              .i("n_head_k", 1).i("n_head_v", 2)),
+        G("ssd_draft", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 4).i("d_state", 8)
+                                .i("groups", 2).s("dtype", "f32")),
+        G("ssd_update_tree", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 4).i("d_state", 8)
+                                      .i("groups", 2).s("dtype", "f32")),
+        G("ple_conv_bias_draft", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("dilation", 1)
+                                          .s("dtype", "f32")),
+        G("ple_conv_bias_tree", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("dilation", 1)
+                                         .s("dtype", "f32")),
+        G("ngram_ids_draft", "M", 4, a.i("M", R).i("heads", 2).i("ngram", 3).i("eos", 1)),
+        G("ngram_ids_tree", "M", 4, a.i("M", R).i("heads", 2).i("ngram", 3).i("eos", 1)),
     };
 }
 #undef G

@@ -607,7 +607,10 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         return abort_step_msg(h, RAD_E_UNSUPPORTED,
                               "a LoRA-targeted gemm was issued by an encoder pass, which runtime "
                               "LoRA does not reach; leave its module out of --lora-target-modules");
-    if (gen ? gen_lora_slot_ < 0 : (!batch_->lora_slot || batch_->draft_pass != 0)) return RAD_OK;
+    if (gen ? gen_lora_slot_ < 0
+            : (!batch_->lora_slot ||
+               (batch_->draft_pass != 0 && batch_->draft_pass != RAD_DRAFT_PASS_SOLOSPEC)))
+        return RAD_OK;
     const OpPlan& p = plans_[h];
     const LoraIssueSite& s = program_->lora_sites[(size_t)p.lora_site];
     if (n == RAD_N_BATCH) n = batch_->n_tok;

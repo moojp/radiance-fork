@@ -11334,6 +11334,15 @@ TEST(qwen35_fp8_dflash2_drafter_takes_a_power_of_two_block) {
         CHECK_EQ(p.draft_depth_fixed, 1);
         CHECK_EQ(p.chain_pays, 0);   /* chained launches measured even here */
     }
+    {   /* draft_head_off (--solospec-adapter / --spec-ngram) omits both DFlash2 and MTP. */
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_head_off = 1;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
+        CHECK(find_b(b, "dflash_src") == nullptr);
+        CHECK(find_b(b, "mtp_x") == nullptr);
+    }
 }
 
 /* Asked for trees (RadBuildCtx::draft_tree), the DFlash2 drafter keeps its trained block of 8 and

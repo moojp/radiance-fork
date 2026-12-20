@@ -465,6 +465,11 @@ struct MoeQ {
     /* RadBatch::vl_mask for the pass step() is issuing (mutable: a step assigns it before pass(),
      * the unmasked select runs when it is null). */
     mutable const int32_t* vl_mask_ = nullptr;
+    /* Current RadBatch during step() for SoloSpec draft-pass shared routing. */
+    mutable const RadBatch* solo_batch_ = nullptr;
+    rad_op  op_shared_route = 0;
+    int64_t solo_topk       = 0;
+    int64_t solo_block      = 0;
     int    layer = 0;
 
     /* Local expert e's number in the checkpoint (Config::expert_ids). */
@@ -1479,6 +1484,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     RAD_NOWEIGHTS),
                 {w.logits}, {w.ids, w.ew});
     }
+    if (!c.ext_router)
+        op_shared_route = solospec_moe_declare(
+            b, g, c.rows, c.n_expert_all, c.top_k, c.sigmoid_router, c.norm_topk, c.route_scale,
+            c.sigmoid_router ? "f32" : g.dtype, c.sigmoid_router ? glm_router.correction : 0,
+            w.logits, w.ids, w.ew, &solo_topk, &solo_block);
     /* Protected experts are sorted last (`protect`); layers without them declare no protect
      * list, so it is the last parameter and cut off. */
     const int n_prot = prot_list ? 1 : 0;
@@ -2440,7 +2450,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * view is taken only when a runtime adapter targets this source (see the gated attn
          * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
          * the bf16 plane below; with no adapter the probe stays the int8 one. */
-        sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
+        /* Under SoloSpec, native fwht128 LoRA runs directly on rotated int8/IQR weights without
+         * falling back to a plain BF16 weight view. */
+        sh_down.plain_bf16_view = g.solospec_block == 0 && shared_down &&
+                                  rad_lora_source_targeted(b, shared_down);
         if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
         /* The code pair the gate writes, E4M3 or int8 (ActQ::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
@@ -2840,12 +2853,36 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * layer's. */
     const RadOperand ecnt = w.ecnt_pitch > 0 ? brow_slice(w.ecnt, layer, 1, w.ecnt_pitch)
                                              : brows(w.ecnt, ne);
+    /* SoloSpec draft-pass block-shared / reduced-topk routing (skips fused normal routers). */
+    const bool solo_route = op_shared_route && solo_batch_ &&
+                            solo_batch_->draft_pass == RAD_DRAFT_PASS_SOLOSPEC &&
+                            solo_batch_->solospec_row_weights != nullptr;
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
-    const bool rfused = op_router_fused && rows <= router_fused_rows;
-    const bool sgfused = op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows;
-    const bool sfused = !sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
-    if (sgfused) {
+    const bool rfused = !solo_route && op_router_fused && rows <= router_fused_rows;
+    const bool sgfused = !solo_route && op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows;
+    const bool sfused = !solo_route && !sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    if (solo_route) {
+        if (c.sigmoid_router) {
+            glm_router.project(c_, r0, rows, r0);
+        } else if (w_router_bias) {
+            RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
+                        RAD_W(w_router_bias), RAD_NONE, brow_slice(w.logits, r0, rows, ne_all));
+        } else {
+            RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
+                        brow_slice(w.logits, r0, rows, ne_all));
+        }
+        solospec_moe_issue(c_, solo_batch_, op_shared_route, solo_block,
+                           c.sigmoid_router ? glm_router.correction : 0,
+                           w.logits, w.ids, w.ew, r0, rows, ne_all, k);
+        if (scatter_inv)
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
+                        brows(w.inv, rows * k));
+        else
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
+    } else if (sgfused) {
         RAD_ISSUE_N(c_, op_sigmoid_gemm_scatter, rows,
                     brow_slice(glm_router.w.input, r0, rows, glm_router.g.n_embd),
                     RAD_W(glm_router.projection), RAD_W(glm_router.correction),
@@ -2882,8 +2919,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused || sgfused) {
-        /* the fused router wrote all five */
+    if (solo_route || rfused || sfused || sgfused) {
+        /* already routed and scattered */
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
     } else if (op_topk_scatter && rows <= topk_scatter_rows) {
@@ -3299,6 +3336,7 @@ inline bool MoeQ::calib_rows_write(const char* dir, int rank) const {
 
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {
     vl_mask_ = batch->vl_mask;
+    solo_batch_ = batch;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
     if (cut && T > c.rows) {
@@ -3311,6 +3349,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
                 pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
         }
         route_report(c_);
+        solo_batch_ = nullptr;
         return;
     }
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
@@ -3318,11 +3357,14 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
     split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
     step_rows(c_, T, nullptr, ext_scatter);
     split_tok = nullptr;
+    solo_batch_ = nullptr;
 }
 
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) const {
     vl_mask_ = batch->vl_mask;
+    solo_batch_ = batch;
     step_rows(c_, batch->n_tok, &beside);
+    solo_batch_ = nullptr;
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {

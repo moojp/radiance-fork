@@ -245,6 +245,7 @@ struct Model {
     rad_weight w_vw[MAX_VCLS] = {}, w_vs[MAX_VCLS] = {}, w_vi[MAX_VCLS] = {}, w_vrow = 0;
     int64_t    vcls_rows[MAX_VCLS] = {};
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    SoloSpecCarry solospec_carry{};
     /* Set by a plugin built over this one whose head answers a request from its words
      * (RadBatch::plugin_words): a `fill` of the logits rows that plugin declared. A step every
      * sampled row of which carries words then skips the lm_head and leaves those zero rows for the
@@ -861,7 +862,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                  * reads. */
                 const std::string sd_src =
                     nm.ckpt("model.language_model.layers.0.mlp.shared_expert.down_proj.weight");
-                sd.plain_bf16_view = rad_lora_source_targeted(b, sd_src.c_str());
+                sd.plain_bf16_view = g.solospec_block == 0 && rad_lora_source_targeted(b, sd_src.c_str());
                 RAD_ARCH_TRY(sd.probe(b, nm, g, nm.f("blk.0.ffn_down_shexp"),
                                       { sd_src.c_str() }));
                 /* The view still reserves a code pair. Keep the weight's own group so a
@@ -927,7 +928,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     /* The auxiliary taps, only when the container carries the drafter and the deployment
      * speculates: one residual stream per tap, 100 MiB at a 2048-token chunk and five taps. `cast`
      * does the copy into a column slice (libr4d/r4d_rows.cpp). */
-    if (ctx->max_spec > 0) {
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash")) {
             m.n_taps = parse_layer_ids(
@@ -1041,6 +1042,9 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.op_embed, m.w_tok, m.a_h.x, m.b_x));
+    if (opt.lm_head && g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.b_hout, m.w_tok));
     /* The encoder's rows overwrite the lookup before its reduction, which layer 0's norm folds
      * in at two ranks, so this is the only place for them (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -1490,7 +1494,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration cannot use a DFlash2 drafter\n");
         return RAD_E_UNSUPPORTED;
     }
-    const bool want_mtp = opt.lm_head && nextn > 0 && (g.max_spec > 0 || calib_mtp_layer) &&
+    const bool want_mtp = opt.lm_head && nextn > 0 && (rad_ctx_draft_head(ctx) || calib_mtp_layer) &&
                           !m.n_taps;
     const bool draft_q2 = want_mtp &&
         mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"));
@@ -1941,7 +1945,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A drafter pass runs only the drafter. For MTP, the trunk already left its hidden states in
      * `h`; the head turns the rows it wants into a draft token or one more position of its own
      * attention history, by the sign of `draft_pass` (rad_block_mtp_q.h). Zero is a trunk step. */
-    if (batch->draft_pass != 0) {
+    if (batch->draft_pass != 0 && batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC) {
         /* Fill the drafter's own cos/sin rows first. A drafter pass runs past the committed end
          * (the MTP head's round k is at position head_i + k - 1), at rows the trunk step never
          * wrote; a stale row would silently cost acceptance only. A row depends only on its
@@ -1969,17 +1973,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 #if !QWEN35_MOE && !QWEN35_BF16
     bool pipe_failed = false;
-    if (const int32_t* pcu = pipe_ready(c, batch, m, &pipe_failed)) {
-        step_pipelined(c, batch, m, pcu);
-        return;
+    if (batch->draft_pass == 0) {
+        if (const int32_t* pcu = pipe_ready(c, batch, m, &pipe_failed)) {
+            step_pipelined(c, batch, m, pcu);
+            return;
+        }
+        if (pipe_failed) return;
     }
-    if (pipe_failed) return;
 #endif
 
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-              brows(m.b_x, batch->n_tok));
-    m.mrows.step(c, batch, m.b_x, batch->n_tok);
+    if (!m.solospec_carry.step(c, batch, m.b_x)) {
+        RAD_ISSUE(c, m.op_embed,
+                  praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
+                  brows(m.b_x, batch->n_tok));
+        m.mrows.step(c, batch, m.b_x, batch->n_tok);
+    }
 #if QWEN35_BF16
     if (m.op_embed_ar)
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
@@ -2101,6 +2109,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #if QWEN35_BF16
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
@@ -2112,6 +2122,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The delta-net state cache is declared at RadBuildCtx::state_dtype. */
     out->state_f16_ok = 1;
     out->control_vector_ok = 1;
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = 1;
 #if QWEN35_W8A8 && !QWEN35_MOE
     /* Chained launches pay on an int8 or a trellis trunk with and without its drafter: every
      * kernel of its decode chain has a chained form (libr4d's rad_kernel_chain), the two-rank

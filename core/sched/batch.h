@@ -161,6 +161,7 @@ public:
 
     /* The last build's batch for one rank: build()'s result with that rank's slab pointers. */
     const RadBatch* batch_for(int rank) const;
+    RadBatch*       batch_for_mut(int rank);
     /* Program::plugin_words as declared: the most words one request may carry. Admission checks
      * it -- the build stage refuses an over-cap sequence, and a refused build restages forever,
      * so a request admitted past the cap stalls every queue behind it. */

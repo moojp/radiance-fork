@@ -46,6 +46,7 @@
 #include "ref_common.h"
 #include "ref_ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -71,18 +72,24 @@ int64_t anchor_tokens(int64_t P, int64_t Nst) {
     const int64_t fit = (P * Nst - 1) / (1 + P + Nst);
     return fit < 32 ? fit : 32;
 }
+int64_t tree_parent(const RadTensor* par, int64_t bos, int64_t t) {
+    if (t <= 0) return -1;
+    const int64_t p = ld_int(par->dtype, par->data, offlin(par, bos + t));
+    return (p < -1 || p >= t) ? t - 1 : p;
+}
 
 }  // namespace
 
-int ref_ssd_update(const RadArgs* a, RadStream) {
-    if (!a || a->n_t < 13) return RAD_E_INVAL;
+static int ssd_update_impl(const RadArgs* a, bool read_only, const RadTensor* par) {
+    const int out_idx = par ? 13 : 12;
+    if (!a || a->n_t < out_idx + 1) return RAD_E_INVAL;
     for (int i = 0; i < 10; ++i)
         if (!rad_arg_in(a, i)) return RAD_E_INVAL;
-    if (!rad_arg_in(a, 12)) return RAD_E_INVAL;
+    if (!rad_arg_in(a, out_idx)) return RAD_E_INVAL;
     const int64_t H = p_int(a, "heads", 0), P = p_int(a, "head_dim", 0);
     const int64_t Nst = p_int(a, "d_state", 0), G = p_int(a, "groups", 0);
-    const char* mode = p_str(a, "mode", "");
-    const bool verify = !std::strcmp(mode, "verify");
+    const char* mode = p_str(a, "mode", (read_only || par) ? "verify" : "");
+    const bool verify = !std::strcmp(mode, "verify") || (read_only && !std::strcmp(mode, "draft"));
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
     const char* form = p_str(a, "state_form", "per_candidate");
     const bool anchor = !std::strcmp(form, "anchor");
@@ -94,10 +101,10 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
     const auto &alog = a->t[4], &dtb = a->t[5], &dskip = a->t[6], &state = a->t[7];
     const auto &idx = a->t[8], &cu = a->t[9];
     const RadTensor *accepted = rad_arg_in(a, 10), *init = rad_arg_in(a, 11);
-    const auto& out = a->t[12];
+    const auto& out = a->t[out_idx];
     if (x.rank < 2 || cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;
     const int64_t T = x.shape[0], N = cu.shape[0] - 1;
-    if (T < 1) return RAD_E_SHAPE;
+    if (T < 1 || (par && numel(par) < T)) return RAD_E_SHAPE;
     if (!headed(x, T, H, P) || !headed(B, T, G, Nst) || !headed(C, T, G, Nst) ||
         !headed(dt, T, H, 1) || !headed(out, T, H, P) || numel(&alog) != H || numel(&dtb) != H ||
         numel(&dskip) != H || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
@@ -116,7 +123,7 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
             accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, seq)) : 1;
         const int64_t most = anchor ? deepest : width;
         if (begin < 0 || end < begin || end > T || na < 1 || na > most ||
-            (verify && end - begin > most) || (anchor && width < 2))
+            (!read_only && verify && end - begin > most) || (anchor && width < 2))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < width; ++j)
             if (ld_int(idx.dtype, idx.data, seq * idx.stride[0] + j * idx.stride[1]) >= slots)
@@ -184,29 +191,40 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
                     }
                 }
             }
-            for (int64_t e = 0; e < P; ++e)
-                for (int64_t d = 0; d < Nst; ++d)
-                    stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * Nst + d]);
+            if (!read_only)
+                for (int64_t e = 0; e < P; ++e)
+                    for (int64_t d = 0; d < Nst; ++d)
+                        stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * Nst + d]);
+        }
+        std::vector<float> snap;
+        if (par) {
+            snap.resize((size_t)((end - begin + 1) * P * Nst));
+            std::copy(S.begin(), S.end(), snap.begin());
         }
         const float A = -std::exp(ldt(&alog, head * laststride(&alog)));
         const float bias = ldt(&dtb, head * laststride(&dtb));
         const float skip = ldt(&dskip, head * laststride(&dskip));
         for (int64_t t = begin; t < end; ++t) {
+            const int64_t lt = t - begin;
+            if (par) {
+                const int64_t p = tree_parent(par, begin, lt);
+                std::copy_n(snap.data() + (size_t)((p + 1) * P * Nst), (size_t)(P * Nst), S.begin());
+            }
             const float step = softplus(ldt(&dt, off(dt, t, head, 0, 1)) + bias);
             const float decay = std::exp(step * A);
             for (int64_t d = 0; d < Nst; ++d) {
                 b[d] = ldt(&B, off(B, t, grp, d, Nst));
                 c[d] = ldt(&C, off(C, t, grp, d, Nst));
             }
-            const int64_t f = 1 + (t - begin) * rec;
-            if (anchor && verify) {
+            const int64_t f = 1 + lt * rec;
+            if (!read_only && anchor && verify) {
                 stt(&state, factor_at(f), decay);
                 for (int64_t d = 0; d < Nst; ++d) stt(&state, factor_at(f + 1 + P + d), b[d]);
             }
             for (int64_t e = 0; e < P; ++e) {
                 const float xe = ldt(&x, off(x, t, head, e, P));
                 const float u = step * xe;
-                if (anchor && verify) stt(&state, factor_at(f + 1 + e), u);
+                if (!read_only && anchor && verify) stt(&state, factor_at(f + 1 + e), u);
                 float result = 0;
                 for (int64_t d = 0; d < Nst; ++d) {
                     float& s = S[e * Nst + d];
@@ -215,10 +233,11 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
                 }
                 stt(&out, off(out, t, head, e, P), result + skip * xe);
             }
-            if ((verify && !anchor) || (!verify && t + 1 == end)) {
+            if (par) std::copy(S.begin(), S.end(), snap.begin() + (size_t)((lt + 1) * P * Nst));
+            if (!read_only && ((verify && !anchor) || (!verify && t + 1 == end))) {
                 const int64_t write =
                     ld_int(idx.dtype, idx.data,
-                           seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
+                           seq * idx.stride[0] + (verify ? lt : 0) * idx.stride[1]);
                 if (write >= 0)
                     for (int64_t e = 0; e < P; ++e)
                         for (int64_t d = 0; d < Nst; ++d)
@@ -228,7 +247,15 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
                                 S[e * Nst + d]);
             }
         }
-        if (anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
+        if (!read_only && anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
     }
     return RAD_OK;
+}
+
+int ref_ssd_update(const RadArgs* a, RadStream) { return ssd_update_impl(a, false, nullptr); }
+int ref_ssd_draft (const RadArgs* a, RadStream) { return ssd_update_impl(a, true, nullptr); }
+int ref_ssd_update_tree(const RadArgs* a, RadStream) {
+    const RadTensor* par = a && a->n_t > 12 ? t_in(a, 12) : nullptr;
+    if (!par || !par->data) return RAD_E_INVAL;
+    return ssd_update_impl(a, false, par);
 }

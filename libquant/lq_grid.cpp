@@ -1333,11 +1333,13 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
                   rb = tp->block[1];
     const float* cf = cfp ? (const float*)planes[cfp - e->plane] : nullptr;
     if (S < 2 || (S & (S - 1)) || cols % bc || rb < 1 || T % rb) return RAD_E_FORMAT;
-    if (row0 % T || (rows % T && row0 + rows != rows_all)) return RAD_E_SHAPE;
+    if (rows == 0) return RAD_OK;
     int L = 0;
     while (((int64_t)1 << L) < S) ++L;
     const int64_t c = (L + bits - 1) / bits, fw = rad_enc_fwht(e);
     if (fw < 0 || (fw > 0 && cols % fw != 0)) return RAD_E_FORMAT;
+    const int64_t ri_first = row0 / T, ri_last = (row0 + rows - 1) / T;
+    if (T < c || std::min(T, rows_all - ri_last * T) < c) return RAD_E_SHAPE;
     const uint32_t mask = (uint32_t)(S - 1);
     const uint8_t* codes = (const uint8_t*)planes[0];
     const uint8_t* scale = (const uint8_t*)planes[sp - e->plane];
@@ -1360,34 +1362,39 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
         const int64_t i2 = s2rb > 0 ? r / s2rb : 0, j2 = s2cb > 0 ? j / s2cb : 0;
         return round_to(RAD_BF16, l1 * rad_load_f32(s2 + i2 * s2row, s2p->dtype, j2));
     };
-    /* With rows per int8 scale rb > 1 (Grid::tcq_rb), row r's value is
+    /* Runs decode independently, and any subrange [s0, s1) inside a run [r0, r1) only needs the
+     * c - 1 codes circularly preceding s0 to prime the L-bit state register before s0 shifts in.
+     * With rows per int8 scale rb > 1 (Grid::tcq_rb), row r's value is
      * B * rint(lut[state] * (s_r / B)), B the largest of its rb-row block's scales. */
-    /* Runs decode independently. Only the last can be short; one shorter than a state's codes
-     * cannot hold its seam. */
-    if (rows > 0 && std::min(row0 + rows, rows_all) - (row0 + (rows - 1) / T * T) < c)
-        return RAD_E_SHAPE;
-    const int64_t runs = (rows + T - 1) / T;
+    const int64_t runs = ri_last - ri_first + 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (runs > 1 && rows * cols > (1 << 20))
 #endif
     for (int64_t ri = 0; ri < runs; ++ri) {
-        const int64_t r0 = row0 + ri * T;
-        const int64_t r1 = std::min(r0 + T, rows_all);
+        const int64_t r0 = (ri_first + ri) * T;
+        const int64_t run_len = std::min(T, rows_all - r0);
+        const int64_t r1 = r0 + run_len;
+        const int64_t s0 = std::max(r0, row0);
+        const int64_t s1 = std::min(r1, row0 + rows);
         std::vector<float> bmax(rb > 1 ? (size_t)(cols / bc) : 0);
         std::vector<uint32_t> st((size_t)cols, 0u);
-        for (int64_t t = r1 - c; t < r1; ++t)
+        for (int64_t k = c - 1; k >= 1; --k) {
+            const int64_t t = s0 - k < r0 ? s0 - k + run_len : s0 - k;
             for (int64_t j = 0; j < cols; ++j)
                 st[(size_t)j] = ((st[(size_t)j] << bits) |
                                  (uint32_t)rad_load_bits(codes + t * crow, bits, j)) & mask;
-        for (int64_t r = r0; r < r1; ++r) {
+        }
+        for (int64_t r = s0; r < s1; ++r) {
             float* o = out + (r - row0) * cols;
-            if (rb > 1 && r % rb == 0)
+            if (rb > 1 && (r == s0 || r % rb == 0)) {
+                const int64_t rb0 = r - r % rb;
                 for (int64_t jb = 0; jb < cols / bc; ++jb) {
                     float m = 0.0f;
-                    for (int64_t q = r; q < std::min(r + rb, rows_all); ++q)
+                    for (int64_t q = rb0; q < std::min(rb0 + rb, rows_all); ++q)
                         m = std::max(m, block_scale(q, jb * bc));
                     bmax[(size_t)jb] = m;
                 }
+            }
             for (int64_t j = 0; j < cols; ++j) {
                 st[(size_t)j] = ((st[(size_t)j] << bits) |
                                  (uint32_t)rad_load_bits(codes + r * crow, bits, j)) & mask;

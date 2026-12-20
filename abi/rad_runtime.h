@@ -152,6 +152,10 @@ typedef struct RadBatch {
      * i + 1) by the batch builder, so no kernel or plugin applies the shift. Every other field
      * keeps its usual meaning. */
     int32_t        draft_pass;
+    /* Distinct draft_pass sentinel for SoloSpec self-speculative drafting (ABI 53): runs the
+     * trunk in read-only state mode with the SoloSpec LoRA active, soft verifier-carry
+     * embeddings, bidirectional block attention, and optional draft MoE routing / layer skips. */
+#define RAD_DRAFT_PASS_SOLOSPEC (-100)
 
     /* Linear-state checkpointing (spec §7.3): tokens at which the scheduler wants a checkpoint
      * written, already aligned to the checkpoint interval by the chunk split. */
@@ -406,6 +410,16 @@ typedef struct RadBatch {
      * position and a sequence with no item has an empty range. On such a step mm_rows is null --
      * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
     const int32_t* mm_cu;
+    /* ---- appended in ABI 53 (SoloSpec self-speculative draft pass) */
+    /* Active only when `draft_pass == RAD_DRAFT_PASS_SOLOSPEC`; zero/null on every other pass. */
+    int32_t        solospec_block;       /* draft block width W (rows per sequence) */
+    int32_t        solospec_carry_k;     /* soft verifier-carry top-k width K */
+    int32_t        solospec_n_reserved;  /* number of (row, count) entries in solospec_reserved */
+    int32_t        solospec_mask_id;     /* mask token id */
+    const int32_t* solospec_carry_ids;   /* [n_tok, carry_k] i32 device */
+    const float*   solospec_carry_w;     /* [n_tok, carry_k] f32 device */
+    const float*   solospec_row_weights; /* [block] f32 device: shared-MoE per-row vote weights */
+    const int32_t* solospec_reserved;    /* [n_reserved, 2] i32 device: shared-MoE reserved rows */
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

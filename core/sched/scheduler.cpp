@@ -359,8 +359,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     if (pc) pc->set_drafter_floor(draft_refill_);
 
-    /* A tree drafter (rad_drafter_tree): every trunk step verifies its proposals as trees. */
-    tree_ = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter_tree;
+    /* A tree drafter (rad_drafter_tree) or SoloSpec LiteTree: every trunk step verifies its
+     * proposals as trees. */
+    tree_ = cfg.n_spec > 0 && ((prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter_tree) ||
+                               prog.ctx.solospec_tree != 0);
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;
     serial_rot_shift_ = serial_shared_ ? prog.drafter_pos_offset : 0;
@@ -1493,6 +1495,7 @@ void Scheduler::drop_card(SchedReq& s) {
 bool Scheduler::block_holds(uint64_t id) const {
     for (const BlockSeq& d : block_) if (d.seq == id) return true;
     for (const SerialSeq& m : serial_) if (m.seq == id) return true;
+    for (const auto& p : solospec_reserved_) if (p.first == id) return true;
     return false;
 }
 
@@ -1550,6 +1553,7 @@ void Scheduler::shutdown(const char* reason, int status) {
     for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; }
     block_.clear();
     serial_.clear();
+    solospec_reserved_.clear();
     for (auto& ip : enc_want_)
         if (ip) ip->cancelled.store(true, std::memory_order_release);
     enc_want_.clear();
@@ -2882,6 +2886,7 @@ const RadBatch* Scheduler::step(int* status) {
      * stale snapshot cannot keep deferring a release. */
     block_.clear();
     serial_.clear();
+    solospec_reserved_.clear();
     /* The last step's admissions have read their snapshots: its forward committed before this. */
     if (pc_) pc_->begin_step();
 
@@ -5502,6 +5507,76 @@ bool Scheduler::draft_range(uint64_t seq, int64_t* lo, int64_t* hi) const {
 bool Scheduler::block_context_skipped() const {
     std::lock_guard<std::mutex> lk(mu_);
     return block_skip_;
+}
+
+const RadBatch* Scheduler::solospec_draft_batch(int step, int block_size,
+                                                const std::vector<SoloSpecSeqInput>& reqs,
+                                                std::vector<int>* included_indices) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (included_indices) included_indices->clear();
+    solospec_reserved_.clear();
+    if (reqs.empty() || block_size < 2) return nullptr;
+
+    init_draft_plan(solospec_plan_, RAD_DRAFT_PASS_SOLOSPEC, /*tok_shift=*/0,
+                    /*n_spec=*/block_size - 1, reqs.size());
+    int32_t row = 0;
+    const int64_t max_tok = geo_.shared_tok > 0 ? geo_.shared_tok
+                                                : (cfg_.max_tok > 0 ? cfg_.max_tok : (int64_t)1 << 30);
+
+    for (int idx = 0; idx < (int)reqs.size(); ++idx) {
+        const SoloSpecSeqInput& in = reqs[(size_t)idx];
+        auto it = by_id_.find(in.seq);
+        if (it == by_id_.end()) continue;
+        SchedReq& s = *reqs_[(size_t)it->second];
+        Request& r = *s.req;
+        if (r.state != ReqState::Running) continue;
+        if (!draft_spec_eligible(r)) continue;
+        if (r.output.empty()) continue;
+        const int64_t base = r.n_computed;
+        /* A committed sequence that can take another token holds pending at index base. */
+        if (base < 0 || base + 1 > (int64_t)(r.prompt.size() + r.output.size())) continue;
+        if (!draft_ctx_fits(base + block_size)) continue;
+        if (row + block_size > max_tok) break;
+        /* Reserve temporary draft KV pages [base, base + block_size); rolled back by
+         * solospec_draft_end() immediately after the draft pass finishes. */
+        if (kv_->ensure_from(r.id, base + block_size, base) < 0) continue;
+        solospec_reserved_.push_back({ r.id, base });
+
+        StepEntry e = make_draft_entry(&r, r.id, s.slot, s.card, block_size, (int32_t)base);
+        e.draft      = in.top1_tokens ? in.top1_tokens + 1 : nullptr;
+        e.n_draft    = block_size - 1;
+        e.n_accepted = r.n_accepted + 1;
+        e.hidden_row = row + 1;
+        e.hidden_n   = block_size - 1;
+        solospec_plan_.e.push_back(e);
+        solospec_plan_.n_tok += block_size;
+        row += block_size;
+        if (included_indices) included_indices->push_back(idx);
+    }
+    if (solospec_plan_.e.empty()) return nullptr;
+    solospec_plan_.n_seq_decode = (int64_t)solospec_plan_.e.size();
+    solospec_plan_.n_tok_decode = solospec_plan_.n_tok;
+    solospec_plan_.max_q_len    = block_size;
+    const RadBatch* b = builder_.build(solospec_plan_, *kv_, step);
+    if (!b) {
+        for (const auto& [id, saved] : solospec_reserved_) (void)kv_->rollback(id, saved);
+        solospec_reserved_.clear();
+        if (included_indices) included_indices->clear();
+        return nullptr;
+    }
+    return b;
+}
+
+void Scheduler::solospec_draft_end() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [id, saved] : solospec_reserved_) {
+        const int st = kv_->rollback(id, saved);
+        if (st < 0)
+            RAD_WARN("solospec: kv rollback for request %llu to %lld failed: %s",
+                     (unsigned long long)id, (long long)saved, rad_strerror(st));
+    }
+    solospec_reserved_.clear();
+    sweep_deferred();
 }
 
 int32_t Scheduler::conv_window() const {

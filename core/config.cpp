@@ -1340,6 +1340,38 @@ const std::vector<ConfigOpt>& config_opts() {
                 "cut the suffix chain where its path score (the product of the\n"
                 "follower frequencies along it, SuffixDecoding's D) falls under D\n(default 0.3)",
                 &Config::draft_suffix_min_score, "a number"),
+        opt_str("--solospec-adapter", "DIR",
+                "SoloSpec PEFT LoRA adapter directory (enables two-pass self-speculative execution\n"
+                "with soft verifier-carry embeddings and optional LiteTree scoring)",
+                &Config::solospec_adapter),
+        opt_int("--solospec-block-size", "N",
+                "SoloSpec draft block width W including the anchor row (0 = auto from adapter/model)",
+                &Config::solospec_block_size, 0, 64),
+        opt_int("--solospec-mask-token", "ID",
+                "SoloSpec mask token ID (-1 = auto from solospec_config.json / vocab / family default)",
+                &Config::solospec_mask_token, -1, INT32_MAX),
+        opt_int("--solospec-carry-k", "K",
+                "SoloSpec soft verifier-carry top-k width (0 = auto from adapter or 8)",
+                &Config::solospec_carry_k, 0, 64),
+        opt_custom("--solospec-tree", "MODE",
+                "auto (default: on when a LiteTree head is found and supported) | on | off --\n"
+                "SoloSpec branched tree verification",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (std::strcmp(v, "auto") && std::strcmp(v, "on") && std::strcmp(v, "off")) {
+                        RAD_ERR("--solospec-tree must be auto, on or off (got '%s')", v);
+                        return false;
+                    }
+                    c->solospec_tree = v;
+                    return true;
+                },
+                [](const Config& c) { return c.solospec_tree; }),
+        opt_str("--solospec-tree-head", "PATH",
+                "explicit path to a LiteTree head safetensors file (overrides auto-discovery inside\n"
+                "--solospec-adapter)",
+                &Config::solospec_tree_head),
+        opt_int("--solospec-tree-nodes", "N",
+                "total verification tree nodes including root for --solospec-tree (0 = auto)",
+                &Config::solospec_tree_nodes, 0, 64),
         opt_custom("--draft-model", "PATH", "NOT IMPLEMENTED -- merge the drafter at convert time",
                 [](const char*, const char*, Config*, ParseCtx*) {
                     RAD_ERR("--draft-model is not implemented. This engine loads its drafter from the "

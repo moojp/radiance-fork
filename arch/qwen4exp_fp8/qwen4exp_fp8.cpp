@@ -287,6 +287,7 @@ struct Model {
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
+    SoloSpecCarry solospec_carry{};
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -1402,6 +1403,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_INT("vocab_offset", g.vocab_off)),
                        RAD_WEIGHTS(m.w_tok)),
                    {}, {m.a_x.x});
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.op_embed, m.w_tok, m.b_emoe, m.a_x.x));
+    if (g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.b_hout, m.w_tok));
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
@@ -2354,9 +2358,11 @@ struct QsaSide {
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
-    m.mrows.step(c, batch, m.a_x.x, T);
+    if (!m.solospec_carry.step(c, batch, m.a_x.x)) {
+        RAD_ISSUE(c, m.op_embed,
+                  praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
+        m.mrows.step(c, batch, m.a_x.x, T);
+    }
     /* Unconditional, unlike qwen35_fp8's: the first block has no norm to fold it into, only a
      * gated-residual read. */
     if (m.op_embed_ar)
@@ -2405,24 +2411,30 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* The indexer runs first, since the attention reads its selection. The block's input is
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
         if (l.full) {
-            const int use = l.attn.qsa_use(batch);
-            /* At decode heights within the exactness bound nothing of the layer reads the
-             * indexer's keys or tail (they are for later steps), so only the projection stays in
-             * front, beside the attention's own, and the three launches behind it ride behind the
-             * attention's (QsaSide) instead of holding its projections back in turn: -0.3% to
-             * -0.8% a step on chain 3 with coupling at tp 2. */
-            if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
-                l.qsa.deferrable(batch, use, qsa_first)) {
-                QsaSide sd{c, &l.qsa, batch};
-                const SideOps so{QsaSide::at, &sd};
-                l.qsa.step_proj(c, l.attn.w.h, batch);
-                l.attn.step(c, batch, true, nullptr, &so);
-                sd.flush();
-            } else {
-                l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
+            if (batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC) {
+                /* SoloSpec draft pass skips QSA indexing (zero mutations to kv_qsa_bkey /
+                 * kv_qsa_tail) and runs bidirectional dense block attention. */
                 l.attn.step(c, batch);
+            } else {
+                const int use = l.attn.qsa_use(batch);
+                /* At decode heights within the exactness bound nothing of the layer reads the
+                 * indexer's keys or tail (they are for later steps), so only the projection stays in
+                 * front, beside the attention's own, and the three launches behind it ride behind the
+                 * attention's (QsaSide) instead of holding its projections back in turn: -0.3% to
+                 * -0.8% a step on chain 3 with coupling at tp 2. */
+                if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
+                    l.qsa.deferrable(batch, use, qsa_first)) {
+                    QsaSide sd{c, &l.qsa, batch};
+                    const SideOps so{QsaSide::at, &sd};
+                    l.qsa.step_proj(c, l.attn.w.h, batch);
+                    l.attn.step(c, batch, true, nullptr, &so);
+                    sd.flush();
+                } else {
+                    l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
+                    l.attn.step(c, batch);
+                }
+                if (l.qsa.on()) qsa_first = false;
             }
-            if (l.qsa.on()) qsa_first = false;
         }
         else        l.gdn.step(c, batch);
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
@@ -2458,7 +2470,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* An MTP pass runs only the head. The trunk already left its wide stream in `h`; the head
      * turns the rows it wants into a draft token or one more position of its own attention
      * history, by the sign of `draft_pass` (rad_block_mtp_hc.h). Zero is a trunk step. */
-    if (batch->draft_pass != 0) {
+    if (batch->draft_pass != 0 && batch->draft_pass != RAD_DRAFT_PASS_SOLOSPEC) {
         /* DFlash2: positive is the query pass, proposing the whole block at once, negative the
          * context pass, turning the tokens the trunk just committed (their taps in `dflash_src`)
          * into the drafter's own K and V. Its rotary is its own op over the positions, so the
@@ -2494,8 +2506,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool pid_serial =
         m.cvec_has_pid && (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
                            (batch->control_vector & 3) != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
-    else                                step_serial(c, batch, m, pcu);
+    if (batch->draft_pass == 0 && pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
+    else                                                          step_serial(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
@@ -2664,6 +2676,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * the connection reads cut their pieces at the checkpoint (HyperConn::read_pieces), so the
      * rows before it read what a chunk ending there reads. */
     out->ckpt_snap_ok = 1;
+    const int64_t idx_h = meta_int2(meta, "qwen4exp.indexer.head_count", "text_config.indexer_n_heads",
+                                    rad_meta_geti(meta, "indexer_n_heads", 0));
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = idx_h <= 0 ? 1 : 0;
     return RAD_OK;
 }
 

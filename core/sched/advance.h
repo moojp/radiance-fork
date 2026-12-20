@@ -114,6 +114,10 @@ enum AdvPoolKind : int32_t {
      * at state slot + copy_off, record j at j * rec_elems of each head's block. Record path[t]
      * moves to t + 1, so the next step replays the accepted path as its prefix. */
     ADV_POOL_ANCHOR = 2,
+    /* A RAD_KV_LINEAR group under Mamba-2's `ssd_update` `anchor` state form: element 0 of each
+     * head's factor copy holds the record count, and record j sits at 1 + j * rec_elems
+     * (rec_elems = 1 + head_dim + d_state). Record path[t] moves to t + 1. */
+    ADV_POOL_SSD_ANCHOR = 3,
 };
 
 /* One KV group's cache on one rank, as ADV_COMPACT addresses it: `n_layers` caches
@@ -217,6 +221,8 @@ struct AdvanceArgs {
     int64_t  cvec_init_off = -1; /* [n_seq] AdvCvecInit in slab */
     int32_t* proj_on = nullptr;  /* [n_tok] rank's projection_on device buffer */
 };
+static_assert(sizeof(AdvanceArgs) <= 704,
+              "AdvanceArgs must fit inside AQL's 768-byte kernarg slot (with AMDHSA hidden args)");
 
 /* Issue one advance on `s`. The rows are independent, so the card runs them in parallel. */
 int step_advance(const AdvanceArgs& a, RadStream s);

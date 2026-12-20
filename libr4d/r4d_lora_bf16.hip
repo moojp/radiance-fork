@@ -1105,21 +1105,43 @@ static void shrink_freed(const char* lo, const char* hi) {
 [[maybe_unused]] static const int g_shrink_reg = r4d::on_freed(shrink_freed);
 
 static unsigned* shrink_ctr(const void* t, int64_t n, RadStream stream) {
+    (void)stream;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return nullptr;
-    std::lock_guard<std::mutex> lk(g_shrink_mu);
-    ShrinkBlocks& b = g_shrink[std::make_pair(dev, static_cast<const char*>(t))];
-    if (!b.all.empty() && b.cap >= n) return b.all.back();
-    int64_t cap = !b.all.empty() ? 2 * b.cap : 4096;
+    const auto key = std::make_pair(dev, static_cast<const char*>(t));
+    int64_t cap = 4096;
+    {
+        std::lock_guard<std::mutex> lk(g_shrink_mu);
+        ShrinkBlocks& b = g_shrink[key];
+        if (!b.all.empty() && b.cap >= n) return b.all.back();
+        if (!b.all.empty()) cap = 2 * b.cap;
+    }
     while (cap < n) cap *= 2;
     void* p = nullptr;
     if (hipMalloc(&p, (size_t)cap * sizeof(unsigned)) != hipSuccess) return nullptr;
-    /* On the launch's own stream, so the zeros land before the kernel that counts on them. */
-    if (hipMemsetAsync(p, 0, (size_t)cap * sizeof(unsigned), (hipStream_t)stream) != hipSuccess)
+    /* Zero before any launch reads it, outside the launch's stream and mutex so a one-time init
+     * fill is never recorded into a pass tape and never stalls other TP ranks. Under AQL
+     * hipMemset is synchronous and hipStreamSynchronize(nullptr) is a no-op fast path; under HIP's
+     * runtime (r4d_selftest) it waits for the null-stream fill before a non-blocking stream reads it. */
+    if (hipMemset(p, 0, (size_t)cap * sizeof(unsigned)) != hipSuccess ||
+        hipStreamSynchronize(nullptr) != hipSuccess) {
+        (void)hipFree(p);
         return nullptr;
-    b.all.push_back((unsigned*)p);
-    b.cap = cap;
-    return (unsigned*)p;
+    }
+    unsigned* kept = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_shrink_mu);
+        ShrinkBlocks& b = g_shrink[key];
+        if (!b.all.empty() && b.cap >= cap) {
+            kept = b.all.back();
+        } else {
+            b.all.push_back((unsigned*)p);
+            b.cap = cap;
+            return (unsigned*)p;
+        }
+    }
+    (void)hipFree(p);
+    return kept;
 }
 
 template <int ADT, bool VX, bool VA>

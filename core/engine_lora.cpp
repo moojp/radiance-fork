@@ -15,6 +15,7 @@
 #include "lora/library.h"
 #include "lora/lora.h"
 #include "rad_plugin.h"
+#include "solospec/config.h"
 
 #include "util/json.h"
 
@@ -53,9 +54,16 @@ int read_targets(const std::string& dir, std::set<std::string>* out, std::string
     const auto it = j.find("target_modules");
     if (it == j.end() || it->is_null()) { *err = path + " names no target_modules"; return RAD_E_INVAL; }
     if (it->is_string()) {
-        *err = path + ": target_modules is '" + it->get<std::string>() +
-               "', not a list of module names; give them with --lora-target-modules";
-        return RAD_E_UNSUPPORTED;
+        /* PEFT regex string or "all-linear": resolve exact leaf names from the adapter's
+         * safetensors header so SoloSpec and regex PEFT adapters work without duplicating
+         * target lists on the command line. */
+        const int sr = solospec::scan_adapter_leaves(dir, out, nullptr, err);
+        if (sr < 0) {
+            *err = path + ": target_modules is '" + it->get<std::string>() +
+                   "' and " + *err + "; give them with --lora-target-modules";
+            return RAD_E_UNSUPPORTED;
+        }
+        return RAD_OK;
     }
     if (!it->is_array()) { *err = path + ": target_modules is not a list"; return RAD_E_INVAL; }
     for (const auto& m : *it) {
@@ -150,7 +158,12 @@ int Engine::lora_start() {
         for (const auto& r : ranks_)
             for (const lora::Site& site : r->lora_sites)
                 for (const lora::SiteSource& src : site.sources)
-                    if (src.targeted) carried.insert(src.module.substr(src.module.rfind('.') + 1));
+                    if (src.targeted) {
+                        std::string leaf = src.module.substr(src.module.rfind('.') + 1);
+                        const size_t at = leaf.find('@');
+                        if (at != std::string::npos) leaf.resize(at);
+                        carried.insert(std::move(leaf));
+                    }
         for (const std::string& x : lora_targets_)
             if (!carried.count(x)) {
                 RAD_ERR("lora: the target module '%s' is no trunk linear of this model, so no "
@@ -187,7 +200,7 @@ int Engine::lora_start() {
     if (lora_gen_) return gen_lora_start();
     for (const auto& [name, dir] : cfg_.lora.adapters) {
         std::string err;
-        const int s = lora_load(name, dir, &err);
+        const int s = lora_load(name, dir, &err, solospec_cfg_.enabled && name == "__solospec__");
         if (s < 0) {
             RAD_ERR("lora: adapter '%s' (%s): %s", name.c_str(), dir.c_str(), err.c_str());
             return s;
@@ -196,11 +209,16 @@ int Engine::lora_start() {
     return RAD_OK;
 }
 
-int Engine::lora_load(const std::string& name, const std::string& dir, std::string* err) {
+int Engine::lora_load(const std::string& name, const std::string& dir, std::string* err,
+                      bool allow_internal) {
     std::lock_guard<std::mutex> lk(lora_mu_);
     if (!cfg_.lora.enabled()) { *err = "the engine was started without adapters"; return RAD_E_STATE; }
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
     if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
+    if (!allow_internal && name == "__solospec__") {
+        if (err) *err = "adapter name '__solospec__' is reserved for --solospec-adapter";
+        return RAD_E_INVAL;
+    }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
         {
@@ -402,10 +420,15 @@ int Engine::lora_copy_r_scale(int slot, const std::vector<std::vector<std::vecto
 
 int Engine::lora_acquire(const std::string& name, int32_t* slot, uint64_t* uid,
                          std::shared_ptr<void>* hold) {
+    if (name == "__solospec__") return RAD_E_NOTFOUND;
     return lora_table_.acquire(name, slot, uid, hold);
 }
 
 int Engine::lora_unload(const std::string& name, std::string* err, int* in_flight) {
+    if (name == "__solospec__") {
+        if (err) *err = "the SoloSpec adapter is pinned for the engine's lifetime";
+        return RAD_E_INVAL;
+    }
     if (!lora_gen_) return lora_table_.unload(name, in_flight, err);
     const std::lock_guard composition_lock(lora_mu_);
     /* A generator's adapter leaves the library, and every combination holding it its slot (at
@@ -461,7 +484,10 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
 std::vector<std::string> Engine::lora_names() const {
     /* A generator's adapters are a file library selected per request (`gen_loras()`, /v1/loras),
      * not `base:adapter` model names or scheduler-indexed slots. */
-    return lora_gen_ ? std::vector<std::string>{} : lora_table_.names();
+    if (lora_gen_) return {};
+    std::vector<std::string> out = lora_table_.names();
+    out.erase(std::remove(out.begin(), out.end(), std::string("__solospec__")), out.end());
+    return out;
 }
 
 /* ================================================================== generator adapters */

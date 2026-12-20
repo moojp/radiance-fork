@@ -107,6 +107,21 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+    /* SoloSpec per-rank ops and tiny staging/readback buffers (engine_solospec.cpp). */
+    rad_op    op_solospec_topk = 0;
+    rad_buf   buf_solospec_ids = 0;
+    rad_buf   buf_solospec_vals = 0;
+    rad_buf   buf_solospec_lse = 0;
+    int64_t   solospec_rows_cap = 0;
+    int32_t*  d_solospec_lora_slot = nullptr;
+    int32_t*  d_solospec_carry_ids = nullptr;
+    float*    d_solospec_carry_w = nullptr;
+    float*    d_solospec_row_weights = nullptr;
+    int32_t*  d_solospec_reserved = nullptr;
+    int32_t*  h_solospec_ids = nullptr;
+    float*    h_solospec_vals = nullptr;
+    float*    h_solospec_lse = nullptr;
+    uint8_t*  h_solospec_hidden = nullptr;
 
     /* `ctx` is destroyed before `mover`, and when sharing the compute stream the mover issues on
      * the context's stream: detach it while that stream still exists. Engine teardown has already

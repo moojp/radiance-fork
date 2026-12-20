@@ -86,6 +86,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_qkv_norm_rope.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rmsnorm_quant_i8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_router.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_solospec.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_upscaler_cold.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_vision_cold.hip
 )

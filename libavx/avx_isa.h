@@ -207,7 +207,11 @@ int         avx_par_force(int threads);
     X(dflash_conv)                                                                                \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
     X(dflash_markov_greedy) X(dflash_markov_greedy_f32) \
-    X(attn_kv_sink) X(dfly_sel) X(dsa_query_i8) X(engram_gate) X(engram_gate_ihc_attn) X(engram_ids) X(engram_ids_multi) X(engram_norm) X(gate_mul) X(grid_embed_sf) X(idx_pool_gated) X(idx_pool_gated_fp8) X(idx_pool_gated_i8) X(idx_score) X(ihc_post) X(ihc_pre) X(mla_attn_paged_sink) X(mla_attn_sel_sink) X(mla_expand_gate) X(mla_expand_gate_had_quant_i8g) X(mla_kv_split) X(mla_project_kv) X(rmsnorm_ihc_junction) X(swiglu_clamped_had_quant_i8g)
+    X(attn_kv_sink) X(dfly_sel) X(dsa_query_i8) X(engram_gate) X(engram_gate_ihc_attn) X(engram_ids) X(engram_ids_multi) X(engram_norm) X(gate_mul) X(grid_embed_sf) X(idx_pool_gated) X(idx_pool_gated_fp8) X(idx_pool_gated_i8) X(idx_score) X(ihc_post) X(ihc_pre) X(mla_attn_paged_sink) X(mla_attn_sel_sink) X(mla_expand_gate) X(mla_expand_gate_had_quant_i8g) X(mla_kv_split) X(mla_project_kv) X(rmsnorm_ihc_junction) X(swiglu_clamped_had_quant_i8g) \
+    /* ---- SoloSpec self-speculative execution (ABI 53) */                                       \
+    X(solospec_carry_reduce) X(solospec_topk)       X(moe_shared_route)                           \
+    X(gdn_conv_draft)        X(gdn_recurrent_draft) X(ssd_draft)            X(ssd_update_tree)    \
+    X(ple_conv_bias_draft)   X(ple_conv_bias_tree)  X(ngram_ids_draft)      X(ngram_ids_tree)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link
  * error from that level's avx_table.cpp object. */
