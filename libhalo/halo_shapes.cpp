@@ -206,3 +206,30 @@ extern "C" int halo_shape_dsa_token_select(const RadParam* p, int n_p, int opera
     };
     RAD_SHAPE_PICK(list);
 }
+
+extern "C" int halo_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                           RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || M > 64 || K <= 0 || (K % 16) != 0 || ne <= 0 || ne > 512 || k <= 0 || k > 32 ||
+        k > ne || M * k > 1024)
+        return RAD_E_UNSUPPORTED;
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc list[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd((uint32_t)RAD_F32, ne),
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd((uint32_t)RAD_F32, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd((uint32_t)RAD_I32, M * k),
+    };
+    RAD_SHAPE_PICK(list);
+}

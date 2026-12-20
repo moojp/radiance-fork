@@ -119,6 +119,7 @@ set(HALO_UNITS
   "halo_quant_pow2_e4m3|"
   "halo_rmsnorm_quant_i8|"
   "halo_router_gemm_scatter|"
+  "halo_router_sigmoid_gemm|"
   "halo_sam_attn_bf16|"
   "halo_scale_rows_bf16|"
   "halo_upscaler|"

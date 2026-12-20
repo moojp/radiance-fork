@@ -1319,6 +1319,11 @@ int     halo_shape_dsa_token_select            (const RadParam*, int, int operan
 int     halo_rad_gdp_update                    (const RadArgs*, RadStream);
 int     halo_rad_gdp_chunk                     (const RadArgs*, RadStream);
 int64_t halo_rad_gdp_chunk_scratch             (const RadArgs*);
+/* Fused BF16 router GEMM + sigmoid top-k + scatter (halo_router_sigmoid_gemm.hip). */
+int     halo_rad_router_sigmoid_gemm_topk_scatter_init (const RadParam*, int, int rank, int world, void** out);
+void    halo_rad_router_sigmoid_gemm_topk_scatter_fini (void*);
+int     halo_rad_router_sigmoid_gemm_topk_scatter      (const RadArgs*, RadStream);
+int     halo_shape_router_sigmoid_gemm_topk_scatter    (const RadParam*, int, int operand, RadOpdDesc*);
 
 }  /* extern "C" */
 
