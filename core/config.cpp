@@ -1073,7 +1073,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    intervals, and the checkpoints inside a span are not\n"
                 "                                    written", &Config::prefill_span, 1, INT32_MAX),
         opt_bool("--prefill-span-pass", "MODE",
-                "piece (default) | step -- the routed (MoE) block's pass of a\n"
+                "step (default) | piece -- the routed (MoE) block's pass of a\n"
                 "                                    spanned step: a pass an interval, or one pass over the\n"
                 "                                    whole step where the model runs such a step serially\n"
                 "                                    (Flash-Next at one or two ranks). Each expert's weight is\n"
@@ -1091,7 +1091,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
         opt_bool("--prefill-span-first", "MODE",
-                "off (default) | on -- whether a lone prefill may span from\n"
+                "on (default) | off -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
                 "                                    rows read QSA's selection, the same keys as the dense pass\n"
                 "                                    below the exactness bound, summed in another order)",
@@ -2085,7 +2085,7 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--video-min-pixels is above --video-max-pixels"); return RAD_E_INVAL; }
     if (c->video_min_frames && c->video_max_frames && *c->video_min_frames > *c->video_max_frames) {
         RAD_ERR("--video-min-frames is above --video-max-frames"); return RAD_E_INVAL; }
-    if (c->prefill_span_step && c->prefill_span <= 1) {
+    if (c->prefill_span_step && c->prefill_span <= 1 && c->given.count("--prefill-span-pass")) {
         RAD_ERR("--prefill-span-pass step is the routed pass of a spanned step and needs "
                 "--prefill-span above 1");
         return RAD_E_INVAL;

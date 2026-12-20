@@ -1260,7 +1260,7 @@ struct Config {
      * planes are then a step tall (on Qwen3.8-Flash-Next at a 4096 budget 165 MiB more arena a
      * rank), and the output differs from piece passes at tie level, as a spanned step's at one or
      * two ranks already does. Off (piece): a routed pass a piece. */
-    bool    prefill_span_step = false;
+    bool    prefill_span_step = true;
     /* --prefill-span-min auto|N: the shortest prompt, in tokens, a lone prefill spans for
      * (Scheduler::set_span_min). -1 is auto, which Engine::serve resolves: eight intervals where
      * routed experts are staged from host memory (a spanned step runs at the full plan, which lends
@@ -1278,12 +1278,12 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
-     * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
+    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
+     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
-    bool    prefill_span_first = false;
+    bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap

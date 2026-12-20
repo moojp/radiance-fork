@@ -191,6 +191,9 @@ struct Fixture {
         }
 
         cfg.max_tok = max_tok;
+        /* Serving spans start at the prompt's first token; the scheduler cases below test the
+         * explicit boundary rules from their historical off baseline. */
+        cfg.prefill_span_first = false;
         cfg.max_seqs = 32;
         cfg.max_ctx = max_ctx;
         cfg.checkpoint_interval = 256;
@@ -1666,6 +1669,19 @@ TEST(exact_resume_grid_is_the_chunk_an_idle_prefill_cuts) {
     CHECK_EQ(g.grid_floor(767), 256);
     CHECK_EQ(g.grid_floor(1000), 768);
     CHECK(!g.on_grid(512));
+}
+
+TEST(exact_resume_grid_starts_a_first_interval_span_at_zero) {
+    Fixture f;
+    exact_fixture(f, 2);                 /* interval 256, span 2 */
+    f.cfg.prefill_span_first = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    const ChunkGeometry& g = f.sch.geometry();
+    CHECK_EQ(g.grid, 512);
+    CHECK_EQ(g.grid_origin, 0);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 2000, 512, &ck), 512);
+    CHECK_EQ(ck, 512);
 }
 
 /* An interval past the budget that is not a multiple of the budget's chunk would put the chunk

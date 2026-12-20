@@ -508,10 +508,10 @@ TEST(a_prefill_span_below_one_interval_is_refused) {
 TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     LogGuard lg;
     Config d;
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
     CHECK_EQ(parse({ "--prefill-span", "2" }, &d), RAD_OK);
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
 
     Config c;
@@ -522,8 +522,9 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse({ "--prefill-span", "2", "--prefill-span-pass", "whole" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "step" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span", "1", "--prefill-span-pass", "step" }), RAD_E_INVAL);
-    /* piece without a span is the default said aloud. */
+    /* piece without a span is accepted as an explicit value. */
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--prefill-span", "2" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
     CHECK(d.prefill_tail_snapshot);

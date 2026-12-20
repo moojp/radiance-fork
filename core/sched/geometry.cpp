@@ -201,7 +201,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
             const int64_t h = g.span > 1 ? std::max<int64_t>(1, std::min(g.span, cfg.max_tok / I))
                                          : 1;
             g.grid = h * I;
-            g.grid_origin = h > 1 ? I : 0;
+            g.grid_origin = (h > 1 && !cfg.prefill_span_first) ? I : 0;
         } else {
             g.grid = budget_chunk;
             g.grid_origin = 0;
