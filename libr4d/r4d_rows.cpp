@@ -6816,6 +6816,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
