@@ -103,6 +103,8 @@ struct Shape {
     NemoChonkFfnShape moe{};          /* the routed and shared geometry (dense_ff = the `-` width) */
     int n_gdp = 0, n_sdsa = 0, n_dense = 0, n_moe = 0;
     int n_mtp = 0;                    /* mtp.n_layers: 1 when the checkpoint carries the head */
+    int64_t idx_heads = Sdsa::kIdxHeads; /* dsa.n_heads: 4 on Nano, 8 on Flash */
+    bool mtp_shortcut_moe = false;    /* mtp.shortcut_moe: true on Nano, false/absent on Flash */
     /* dsa.fp8_kv_cache: the trunk's core cache is the 528-byte FP8 row in the checkpoint's own
      * serving. mtp.dsa.fp8_kv_cache 0: the MTP head keeps bf16 even when trunk uses fp8. */
     bool fp8_kv = false, mtp_kv_bf16 = false;
@@ -172,6 +174,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.clamp = rad_meta_getf(meta, "squared_relu_tanh_clamp_scale", 0.0);
 
     s.n_mtp = (int)rad_meta_geti(meta, "mtp.n_layers", 0);
+    s.mtp_shortcut_moe = !has(meta, "mtp.shortcut_moe") || !off(meta, "mtp.shortcut_moe");
+    s.idx_heads = rad_meta_geti(meta, "dsa.n_heads", Sdsa::kIdxHeads);
     s.fp8_kv = rad_meta_geti(meta, "dsa.fp8_kv_cache", 0) != 0;
     s.mtp_kv_bf16 = has(meta, "mtp.dsa.fp8_kv_cache") &&
                     rad_meta_geti(meta, "mtp.dsa.fp8_kv_cache", 0) == 0;
@@ -267,8 +271,9 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         { "NoPE sparse attention (dsa.rope_head_dim 0, nope)",
           !any_sdsa || (rad_meta_geti(meta, "dsa.rope_head_dim", -1) == 0 &&
                         (!has(meta, "nope") || is(meta, "nope", "nope"))) },
-        { "an indexer of 4 heads x 128 with a top-2048 selection and a 1e-6 norm eps",
-          !any_sdsa || (rad_meta_geti(meta, "dsa.n_heads", 0) == Sdsa::kIdxHeads &&
+        { "an indexer of 1..64 heads x 128 with a top-2048 selection and a 1e-6 norm eps",
+          !any_sdsa || (rad_meta_geti(meta, "dsa.n_heads", 0) == s.idx_heads &&
+                        s.idx_heads >= 1 && s.idx_heads <= 64 &&
                         rad_meta_geti(meta, "dsa.head_dim", 0) == Sdsa::kIdxDim &&
                         rad_meta_geti(meta, "dsa.topk", 0) == Sdsa::kTopk &&
                         rad_meta_getf(meta, "dsa.norm_eps", 0.0) == Sdsa::kIdxEps &&
@@ -306,22 +311,25 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
  * NoPE sparse-attention mixer with its own indexer at the trunk's geometry, and a shortcut MoE at
  * the trunk's MoE geometry (the draft config inherits every other key from the text config). A
  * missing `mtp.*` key reads as the release's value; a stated different one is refused by name. */
-static int check_mtp(const RadModelMeta* m) {
+static int check_mtp(const RadModelMeta* m, const Shape& s) {
     auto str_is = [&](const char* k, const char* v) { return !has(m, k) || is(m, k, v); };
     auto int_is = [&](const char* k, int64_t v) { return !has(m, k) || rad_meta_geti(m, k, v) == v; };
     auto on = [&](const char* k) { return !has(m, k) || !off(m, k); };
+    auto bool_ok = [&](const char* k) {
+        return !has(m, k) || off(m, k) || is(m, k, "1") || is(m, k, "true") || is(m, k, "True");
+    };
     const struct {
         const char* what;
         bool ok;
     } need[] = {
         { "one MTP layer (mtp.n_layers 1)", rad_meta_geti(m, "mtp.n_layers", 0) == 1 },
         { "megatron input norms (mtp.norm_strategy)", str_is("mtp.norm_strategy", "megatron") },
-        { "a shortcut MoE layer (mtp.is_moe, mtp.shortcut_moe)",
-          on("mtp.is_moe") && on("mtp.shortcut_moe") },
+        { "an MoE layer (mtp.is_moe, optional mtp.shortcut_moe)",
+          on("mtp.is_moe") && bool_ok("mtp.shortcut_moe") },
         { "NoPE attention (mtp.nope)", str_is("mtp.nope", "nope") &&
                                            int_is("mtp.dsa.rope_head_dim", 0) },
-        { "an indexer of 4 heads x 128, top-2048, norm eps 1e-6, unshared",
-          int_is("mtp.dsa.n_heads", Sdsa::kIdxHeads) && int_is("mtp.dsa.head_dim", Sdsa::kIdxDim) &&
+        { "an indexer at the trunk's heads x 128, top-2048, norm eps 1e-6, unshared",
+          int_is("mtp.dsa.n_heads", s.idx_heads) && int_is("mtp.dsa.head_dim", Sdsa::kIdxDim) &&
               int_is("mtp.dsa.topk", Sdsa::kTopk) &&
               (!has(m, "mtp.dsa.norm_eps") ||
                rad_meta_getf(m, "mtp.dsa.norm_eps", 0.0) == Sdsa::kIdxEps) &&
@@ -472,7 +480,8 @@ static int buffers(RadBuilder* b, Model& m) {
     RAD_ARCH_TRY(m.act.declare_pair(b, nm, g, "normed", E, 0, m.trunk_i8, m.trunk_g8,
                                     "rmsnorm_had_quant_i8g"));
     const bool need_moe = s.n_moe || m.want_mtp, need_sdsa = s.n_sdsa || m.want_mtp;
-    if (need_moe) {
+    const bool need_route = s.n_moe || (m.want_mtp && s.mtp_shortcut_moe);
+    if (need_route) {
         m.route.x = bf("route_normed", { T, E });
         RAD_ARCH_TRY(m.route.declare_pair(b, nm, g, "route_normed", E, 0, m.trunk_i8, m.trunk_g8,
                                           "rmsnorm_had_quant_i8g"));
@@ -482,7 +491,7 @@ static int buffers(RadBuilder* b, Model& m) {
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
     if (!m.embd || !m.S || !m.rd || !m.y || !m.act.x || !m.final_hidden || !m.logit_input ||
-        !m.logits || (need_moe && !m.route.x))
+        !m.logits || (need_route && !m.route.x))
         return RAD_E_INVAL;
 
     /* The blocks' scratch, shared by every layer of a kind (each declare binds the layer's own
@@ -495,7 +504,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
-        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire));
+        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
     }
     if (s.n_dense) {
         m.dense_wire.in = m.act;
@@ -503,7 +512,7 @@ static int buffers(RadBuilder* b, Model& m) {
         RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire));
     }
     if (need_moe) {
-        m.moe_wire.shortcut = m.route;
+        m.moe_wire.shortcut = need_route ? m.route : m.act;
         m.moe_wire.in = m.act;
         m.moe_wire.out = m.y;
         const int64_t route_layers = m.s.n_sub + (m.want_mtp ? 1 : 0);
@@ -537,13 +546,14 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     const int l = (int)m.s.n_sub;
     Ml5Mtp::Wire w;
     w.images = m.vision.on;
+    w.shortcut_moe = m.s.mtp_shortcut_moe;
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
     w.token = m.token;
     w.head = m.head;
     w.act = m.act;
-    w.route = m.route;
+    w.route = w.shortcut_moe ? m.route : ActQ{};
 
     const char* q2_opt = rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
     const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
@@ -611,7 +621,9 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     NemoChonkMoe::Config mc = m.moe_cfg;
     mc.combine = true;
     mc.own_reduce = !can_ar_head;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
+    NemoChonkMoe::Wire mw = m.moe_wire;
+    if (!w.shortcut_moe) mw.shortcut = m.act;
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, mw,
                                    Ml5Mtp::kPre));
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.needs_reduce(),
                                     m.mtp_moe.combined_out() ? 0 : m.moe_wire.sout));
@@ -651,7 +663,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "carries no MTP head (mtp.n_layers); serve with 0\n", ctx->max_spec);
             return RAD_E_UNSUPPORTED;
         }
-        RAD_ARCH_TRY(check_mtp(meta));
+        RAD_ARCH_TRY(check_mtp(meta, s));
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
@@ -667,7 +679,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     g.kv_dtype = kv_dt == RAD_F8E4M3 ? "fp8_e4m3" : "bf16";
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
+    m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
+    m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
     if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
     if (s.fp8_kv && !m.sdsa_cfg.fp8_kv && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
@@ -981,7 +995,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
-        out->draft_depth = rad_meta_geti(meta, "mtp.depth", 3);
+        out->draft_depth = (int)rad_meta_geti(meta, "mtp.depth", Ml5Mtp::kDepth);
     /* Chained launches (RadArchProbe::chain_pays): the IQ8R decode's narrow GEMM, its activation
      * quantisers and fused norms have chained forms in libr4d. On 2 R9700 TP2 the greedy decode
      * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text

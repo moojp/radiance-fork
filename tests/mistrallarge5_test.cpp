@@ -440,7 +440,7 @@ TEST(mistrallarge5_refuses_unsupported_variants) {
         { "dsa.rope_head_dim", "64" },
         { "dsa.sharing", "off off off off full off off off off" },
         { "moe.renorm_strategy", "SOFTMAX" },
-        { "moe.router_bias_space", "logit" },
+        { "moe.router_bias_space", "bogus" },
         { "moe.num_expert_groups", "8" },
         { "moe.shortcut_moe_pos1", "0" },
         { "moe.expert_latent_rms_norm", "0" },
@@ -492,7 +492,7 @@ TEST(mistrallarge5_refuses_unsupported_variants) {
     /* An MTP head other than the release's is refused by name. */
     for (const auto& e : std::initializer_list<std::pair<const char*, const char*>>{
              { "mtp.n_layers", "2" }, { "mtp.norm_strategy", "eagle" }, { "mtp.is_moe", "0" },
-             { "mtp.shortcut_moe", "0" }, { "mtp.nope", "rope" }, { "mtp.dsa.topk", "1024" },
+             { "mtp.nope", "rope" }, { "mtp.dsa.topk", "1024" },
              { "mtp.dsa.sharing", "full" }, { "mtp.dspark.n_layers", "1" } }) {
         Chonk f;
         f.kv.set(e.first, e.second);

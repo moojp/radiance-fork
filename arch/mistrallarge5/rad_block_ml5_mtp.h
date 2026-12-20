@@ -56,6 +56,7 @@ struct Ml5Mtp {
         rad_weight token = 0, head = 0;
         ActQ       act{}, route{};
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
+        bool       shortcut_moe = true; /* Nano true (routed reads x0); Flash false (routed reads ffn_norm(r1)) */
         /* Optional 2-bit draft head + rerank + coupling buffers (0 = use full logits_gemm). */
         rad_buf    dq = 0, ds = 0, dsum = 0, dlog = 0, didx = 0, dval = 0;
         rad_buf    dpair = 0, dgath = 0;
@@ -122,7 +123,7 @@ struct Ml5Mtp {
         layer = l;
         E = g.n_embd;
         if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !w.head || !w.act.x ||
-            !w.route.x || g.max_spec < 1)
+            (w.shortcut_moe && !w.route.x) || g.max_spec < 1)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
         op_prev = op_embed = op_embed_ar = op_en = op_hn = 0;
@@ -166,9 +167,12 @@ struct Ml5Mtp {
         an = gain(bare, nm.ckpt("%s.attention_norm.weight", kPre));
         std::snprintf(bare, sizeof bare, "blk.%d.ffn_norm.weight", layer);
         fn = gain(bare, nm.ckpt("%s.ffn_norm.weight", kPre));
-        std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
-        sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
-        if (!en || !hn || !norm || !an || !fn || !sn) return RAD_E_INVAL;
+        if (w.shortcut_moe) {
+            std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
+            sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
+            if (!sn) return RAD_E_INVAL;
+        }
+        if (!en || !hn || !norm || !an || !fn) return RAD_E_INVAL;
 
         op_prev = rw(b, RAD_OP(b, "gather_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -259,8 +263,10 @@ struct Ml5Mtp {
             op_sel_x = select(b, x0, r1);
             op_sel_b = select(b, w.branch, tmp);
             if (!op_sel_x || !op_sel_b) return RAD_E_INVAL;
-            RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
-            RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(r1)));
+            if (w.shortcut_moe) {
+                RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
+                RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(r1)));
+            }
             if (w.act.q8_fed && w.act.q8_rot && w.act.cq() && w.act.cs()) {
                 fuse_sdsa_ar_q = true;
                 op_ar_ffn = rw(b, RAD_OP(b, "ar_rmsnorm_had_quant_i8g",
@@ -293,8 +299,11 @@ struct Ml5Mtp {
                       { x0, tmp, w.branch, out }, { r1 });
         if (!op_sel_x || !op_sel_b || !op_resid) return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
-        RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
-        return rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp));
+        if (w.shortcut_moe) {
+            RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
+            return rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp));
+        }
+        return RAD_OK;
     }
 
     /* After the MoE (which wrote routed + shared into `w.branch`, or unreduced partials into
@@ -452,13 +461,13 @@ struct Ml5Mtp {
         const int64_t T = batch->n_tok, L = head_rows(batch);
         if (fuse_sdsa_ar) {
             if (join_uses_x0(batch)) {
-                route_nq.step(c, L, sn, x0, w.route);
+                if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
                 issue_ar_ffn(c, L, w.branch, x0);
             } else {
                 const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
                 RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
                 RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(tmp, L));
-                route_nq.step(c, L, sn, r1, w.route);
+                if (w.shortcut_moe) route_nq.step(c, L, sn, r1, w.route);
                 issue_ar_ffn(c, L, tmp, r1);
             }
             return;
@@ -466,7 +475,7 @@ struct Ml5Mtp {
         if (batch->draft_pass > 1 || L == T) {
             RAD_ISSUE_N(c, op_resid, L, brows(x0, L), brows(w.branch, L), brows(r1, L));
             ffn_nq.step(c, L, fn, r1, w.act);
-            route_nq.step(c, L, sn, x0, w.route);
+            if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
             return;
         }
         const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
@@ -474,7 +483,7 @@ struct Ml5Mtp {
         RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(out, L));
         RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(out, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
-        route_nq.step(c, L, sn, tmp, w.route);
+        if (w.shortcut_moe) route_nq.step(c, L, sn, tmp, w.route);
     }
     /* Pruned history join when step_history_tail1 (L == 1) or step_history_pruned (L == S > 1)
      * wrote the L proposal rows' attention outputs directly into w.branch[0..L-1]: gathers only
@@ -484,14 +493,14 @@ struct Ml5Mtp {
         const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
         if (fuse_sdsa_ar) {
             RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
-            route_nq.step(c, L, sn, r1, w.route);
+            if (w.shortcut_moe) route_nq.step(c, L, sn, r1, w.route);
             issue_ar_ffn(c, L, w.branch, r1);
             return;
         }
         RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
         RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(w.branch, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
-        route_nq.step(c, L, sn, tmp, w.route);
+        if (w.shortcut_moe) route_nq.step(c, L, sn, tmp, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         const int64_t L = head_rows(batch);
