@@ -360,6 +360,7 @@ static inline T* on_rank(void* base_r, void* base_0, T* p0) {
 /* ------------------------------------------------------------------ init */
 int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
                        const KVGeom& kvg, const std::vector<RankIO>& ranks) {
+    derives_conv_state_index_ = false;
     prog_ = &prog;
     cfg_ = cfg;
     geo_ = geo;
@@ -494,6 +495,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
          * buffer names its group; 0 means the only conv group. With several conv groups and no
          * name, refuse: the wrong depth yields a cursor into history never written. */
         if (std::strcmp(d.name, "conv_state_index") == 0) {
+            derives_conv_state_index_ = true;
             if (b.decl.kv != 0) {
                 if (b.decl.kv >= prog.kv_groups.size() ||
                     prog.kv_groups[b.decl.kv].decl.kind != RAD_KV_CONV) {

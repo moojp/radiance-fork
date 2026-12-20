@@ -188,7 +188,6 @@ struct Fixture {
 
             add_derived("seq_start", "seq_start_index", 257);
             add_derived("chunk_bounds", "state_chunk_bounds", 4097);
-            add_derived("conv_idx", "conv_state_index", 256);
         }
 
         cfg.max_tok = max_tok;
@@ -3252,6 +3251,7 @@ TEST(a_mixed_step_has_the_right_boundaries_and_slot_mapping) {
 
 TEST(derived_metadata_is_computed_once_per_step_into_the_arena) {
     Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
     CHECK_OK(f.start());
 
     f.submit(100, 64);
@@ -6387,6 +6387,21 @@ TEST(the_hybrid_takes_a_long_lookup_match_over_the_heads_proposal) {
     CHECK_EQ(n.sch.set_draft_hybrid(1), 0);
 }
 
+TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
+    Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    auto r = f.request(8, 64);
+    r->speculation_fixed = true;
+    const uint64_t id = r->id;
+    CHECK_OK(f.sch.add(std::move(r)));
+    f.step_req();
+    f.commit_plain(11);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.sch.step_next() == nullptr);
+}
+
 /* --draft-depth0, --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match
  * reach the controller and the hybrid at load, each off (the plain adaptive window) by default. */
 TEST(depth_zero_and_the_hybrid_are_configured_at_load) {
@@ -7479,6 +7494,7 @@ TEST(each_conv_group_derives_against_its_own_window) {
     /* ---- an unnamed group is refused, not guessed at ----------------------------------------- */
     {
         Fixture f;                       /* declares `conv_idx` with no group -- fine at one */
+        f.add_derived("conv_idx", "conv_state_index", 256);
         two_groups(f);
         /* The refusal logs at Error by design; the line is expected here. */
         CHECK_EQ(f.start(), RAD_E_INVAL);
@@ -7486,6 +7502,7 @@ TEST(each_conv_group_derives_against_its_own_window) {
 
     /* ---- named, and each reads its own ------------------------------------------------------- */
     Fixture f;
+    f.add_derived("conv_idx", "conv_state_index", 256);
     two_groups(f);
     /* Group 2 is the width-4 conv build() declared; group 3 is the deep one just added. */
     for (BufferInfo& b : f.prog.buffers) if (b.name == "conv_idx") b.decl.kv = 2;

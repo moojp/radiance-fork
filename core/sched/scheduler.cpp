@@ -3906,8 +3906,10 @@ bool Scheduler::ends_every_request() const {
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
-    /* An admission is a decision about the pool and the queue that the full step makes. */
-    if (!waiting_.empty()) return nullptr;
+    /* `conv_state_index` derives a cursor the commit advances by the accepted count; an ahead
+     * plan built before the commit cannot know it. No current plugin consumes this derivation,
+     * so the conservative hold costs nothing today and keeps it correct when one does. */
+    if (builder_.derives_conv_state_index()) return nullptr;
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
