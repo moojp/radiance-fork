@@ -13987,6 +13987,59 @@ void na3d_cases(const Plugin& pl) {
             }
         check(nm.c_str(), down_bf16(dout, want.size()), want, 8e-3);
     }
+    const RadKernelInfo* rn128 = require_row(pl, "attn_na3d_h128", "attn_na3d"); if (!rn128) return;
+    for (const K w : { K{ 1, 7, 7 }, K{ 1, 31, 31 } }) {
+        const int64_t T0 = 1, H = 16, W = 17, V = T0 * H * W, hd = 128, nhd = 2, D = nhd * hd;
+        std::vector<float> q = randv((size_t)(V * D), 1.0f), k = randv((size_t)(V * D), 1.0f),
+                           v = randv((size_t)(V * D), 1.0f);
+        for (auto* x : { &q, &k, &v })
+            for (auto& e : *x) e = bfr(e);
+        void* dq = up_bf16(q), *dk = up_bf16(k);
+        void* dv = up_bf16(v), *dout = dalloc((size_t)(V * D) * 2);
+        const int rc = launch(rn128, { T(dq, RAD_BF16, { V, D }), T(dk, RAD_BF16, { V, D }),
+                                       T(dv, RAD_BF16, { V, D }),
+                                       TI32({ 3 }, { (int32_t)T0, (int32_t)H, (int32_t)W }),
+                                       T(dout, RAD_BF16, { V, D }) },
+                              { PI("M", V), PI("head_dim", hd), PI("kt", w.kt), PI("kh", w.kh),
+                                PI("kw", w.kw), PS("dtype", "bf16") });
+        const std::string nm = fmt("attn_na3d_h128 %lld x %lld x %lld over 1 x 16 x 17",
+                                   (long long)w.kt, (long long)w.kh, (long long)w.kw);
+        if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        const int64_t nt = std::min(w.kt, T0), nh = std::min(w.kh, H), nw = std::min(w.kw, W);
+        auto start = [](int64_t c, int64_t n, int64_t L) {
+            return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
+        };
+        const double inv_root = 1.0 / std::sqrt((double)hd);
+        std::vector<float> want((size_t)(V * D));
+        for (int64_t r = 0; r < V; ++r)
+            for (int64_t h = 0; h < nhd; ++h) {
+                const int64_t t = r / (H * W), i = (r / W) % H, j = r % W;
+                const int64_t t0 = start(t, nt, T0), i0 = start(i, nh, H), j0 = start(j, nw, W);
+                std::vector<double> sc;
+                std::vector<int64_t> keys;
+                double mx = -1e300;
+                for (int64_t a1 = t0; a1 < t0 + nt; ++a1)
+                    for (int64_t b1 = i0; b1 < i0 + nh; ++b1)
+                        for (int64_t c1 = j0; c1 < j0 + nw; ++c1) {
+                            const int64_t key = (a1 * H + b1) * W + c1;
+                            double d = 0;
+                            for (int64_t e = 0; e < hd; ++e)
+                                d += (double)q[(size_t)(r * D + h * hd + e)] * k[(size_t)(key * D + h * hd + e)];
+                            d *= inv_root;
+                            sc.push_back(d);
+                            keys.push_back(key);
+                            mx = std::max(mx, d);
+                        }
+                double sum = 0;
+                for (double& x : sc) { x = std::exp(x - mx); sum += x; }
+                for (int64_t e = 0; e < hd; ++e) {
+                    double acc = 0;
+                    for (size_t n = 0; n < keys.size(); ++n) acc += sc[n] * v[(size_t)(keys[n] * D + h * hd + e)];
+                    want[(size_t)(r * D + h * hd + e)] = (float)(acc / sum);
+                }
+            }
+        check(nm.c_str(), down_bf16(dout, want.size()), want, 8e-3);
+    }
 }
 
 /* A 3 x 4 x 5 volume's voxel coordinates. */

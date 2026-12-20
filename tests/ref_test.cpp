@@ -14690,6 +14690,75 @@ TEST(attn_na3d_attends_the_inward_shifted_window) {
     }
 }
 
+/* Kandinsky ImageSR 2.0 Flash's attention geometry: 2-D 31 x 31 sliding neighborhood (kt = 1) at
+ * head_dim 128 over strided Q, K, V slices of a packed [M, 3 * nh * 128] bf16 QKV plane. Checks
+ * corner, edge and interior queries against exact shifted-edge neighborhood attention. */
+TEST(attn_na3d_h128_2d_31x31_strided_qkv) {
+    const int64_t Hn = 34, Wn = 35, V = Hn * Wn, hd = 128, nh = 2, D = nh * hd, Wqkv = 3 * D;
+    const int64_t win = 31;
+    std::vector<float> qkv_f((size_t)(V * Wqkv));
+    for (int64_t i = 0; i < V * Wqkv; ++i)
+        qkv_f[(size_t)i] = (float)(((i * 37 + 13) % 29) - 14) / 32.0f;
+    T qkv(RAD_BF16, {V, Wqkv});
+    qkv.f(qkv_f);
+    for (int64_t i = 0; i < V * Wqkv; ++i) qkv_f[(size_t)i] = qkv.at(i);
+
+    RadTensor qt = qkv.t, kt = qkv.t, vt = qkv.t;
+    qt.shape[1] = kt.shape[1] = vt.shape[1] = D;
+    kt.data = (uint8_t*)qkv.t.data + (size_t)D * 2;
+    vt.data = (uint8_t*)qkv.t.data + (size_t)(2 * D) * 2;
+    T g(RAD_I32, {3});
+    g.n({1, Hn, Wn});
+    T o(RAD_BF16, {V, D});
+    A a;
+    a.ts.push_back(qt);
+    a.ts.push_back(kt);
+    a.ts.push_back(vt);
+    a.t(g).t(o)
+     .i("M", V).i("head_dim", hd).i("kt", 1).i("kh", win).i("kw", win)
+     .s("dtype", "bf16").d("scale", 1.0 / std::sqrt((double)hd));
+    CHECK_OK(run("attn_na3d", a));
+
+    const double inv_root = 1.0 / std::sqrt((double)hd);
+    auto start = [](int64_t c, int64_t n, int64_t L) {
+        return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
+    };
+    struct P { int64_t i, j; };
+    for (const P p : { P{ 0, 0 }, P{ 0, Wn - 1 }, P{ Hn - 1, 0 }, P{ Hn - 1, Wn - 1 },
+                       P{ 16, 17 }, P{ 2, 20 } }) {
+        const int64_t r = p.i * Wn + p.j;
+        const int64_t i0 = start(p.i, win, Hn), j0 = start(p.j, win, Wn);
+        for (int64_t h = 0; h < nh; ++h) {
+            std::vector<double> sc;
+            std::vector<int64_t> keys;
+            sc.reserve((size_t)(win * win));
+            keys.reserve((size_t)(win * win));
+            double mx = -1e300;
+            for (int64_t bi = i0; bi < i0 + win; ++bi)
+                for (int64_t bj = j0; bj < j0 + win; ++bj) {
+                    const int64_t key = bi * Wn + bj;
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < hd; ++d)
+                        dot += (double)qkv_f[(size_t)(r * Wqkv + h * hd + d)] *
+                               (double)qkv_f[(size_t)(key * Wqkv + D + h * hd + d)];
+                    const double s = dot * inv_root;
+                    sc.push_back(s);
+                    keys.push_back(key);
+                    mx = std::max(mx, s);
+                }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int64_t d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (size_t u = 0; u < keys.size(); ++u)
+                    acc += (sc[u] / sum) *
+                           (double)qkv_f[(size_t)(keys[u] * Wqkv + 2 * D + h * hd + d)];
+                CHECK_NEAR(o.at(r * D + h * hd + d), acc, 2e-3);
+            }
+        }
+    }
+}
+
 /* attn_block_select: windows on a 2 x 2 grid, radius 0, so query block i's candidates are key
  * blocks i % 4 (keys 0) and i % 4 + 4 (keys 1) with probabilities 1 - sigmoid(c_i) and sigmoid(c_i).
  * With topk 7 the threshold is the eighth largest of the sixteen, row 0's larger: rows 1-7 keep

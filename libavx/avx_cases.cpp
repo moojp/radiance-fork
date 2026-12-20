@@ -659,6 +659,8 @@ std::vector<Case> build_cases() {
         for (int kw : { 3, 4 })
             add("attn_na3d", { HI("M", 64), HI("head_dim", 64), HI("kt", 3), HI("kh", 3),
                                HI("kw", kw), HS("dtype", dt) });
+        add("attn_na3d", { HI("M", 64), HI("head_dim", 128), HI("kt", 1), HI("kh", 5),
+                           HI("kw", 5), HS("dtype", dt) });
     }
     /* Unlimited-OCR's SAM tower: windowed (padded, partial, exact, window 7) and global forms. */
     struct SamCase { int M, hd, nh, gh, gw, win, nseq; double sc; };

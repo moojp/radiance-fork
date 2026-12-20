@@ -170,6 +170,7 @@ static const RadConstraint cAttnLocalRel[] = {
     C_IN("dtype", "bf16"), C_LE("left", 63), C_EQ("right", 0),
 };
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
+static const RadConstraint cAttnNa3d128[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
 static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
 static const RadConstraint cPoolRows[] = { C_IN("dtype", "bf16 f32") };
@@ -963,6 +964,11 @@ ROW_DEV_NOTUNE("attn_na3d_h64", "attn_na3d", "attn",
     "head_dim 64, any window, row pitches honoured",
     "bf16 or f32 q / k / v / out, fp32 accumulate",
     GEN_PRIO_ONLY, cAttnNa3d, gen_rad_attn_na3d),
+ROW_DEV_NOTUNE("attn_na3d_h128", "attn_na3d", "attn",
+    "3-D neighborhood attention at head_dim 128: two threads per (query, head), tiled online softmax over the window",
+    "head_dim 128, any window, row pitches honoured",
+    "bf16 or f32 q / k / v / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cAttnNa3d128, gen_rad_attn_na3d),
 ROW_DEV_NOTUNE("attn_block_select_f32", "attn_block_select", "attn",
     "FlashVSR's block selection: a workgroup a (query block, head) for the probabilities, then a radix select and the mask a workgroup a head",
     "head_dim <= 256, row pitches honoured",
