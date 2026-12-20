@@ -1181,6 +1181,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
             if (need > pitch) pitch = bound_bucket(need, gq);
             if (pitch > s.groups[gi].max_blocks) pitch = s.groups[gi].max_blocks;
+            if (kvgeom_.g[gi].kind == RAD_KV_FULL) {
+                /* No position past max_ctx_ is addressable.  Lookahead and bucket rounding must
+                 * not add a block beyond the context's last partial block. */
+                const int64_t context_blocks = (max_ctx_ + bs - 1) / bs;
+                if (pitch > context_blocks) pitch = context_blocks;
+            }
         }
         pitch_[gi] = pitch;
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);

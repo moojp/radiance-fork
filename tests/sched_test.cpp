@@ -8713,6 +8713,40 @@ TEST(a_sequence_stops_at_the_context_whatever_max_tokens_says) {
     CHECK(f.sch.find(big)->output.capacity() <= (size_t)(170 + RAD_SCHED_MAX_SPEC));
 }
 
+/* Lookahead and bucket rounding cannot extend a full group's block table past max_ctx_.  The
+ * last partial block is addressable, but an additional block is not part of the context. */
+TEST(a_full_group_block_table_stops_at_the_context_edge) {
+    for (int64_t max_ctx : { 1024, 1030 }) {
+        Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, max_ctx,
+                  /*windowed=*/false, /*linear=*/false);
+        CHECK_OK(f.start());
+        const int prompt = (int)max_ctx - 24;
+        const uint64_t id = f.submit(prompt, /*max_tokens=*/24);
+        bool reached_edge = false;
+        for (int guard = 0; guard < 64 &&
+             (f.sch.find(id)->state == ReqState::Waiting ||
+              f.sch.find(id)->state == ReqState::Running); ++guard) {
+            const RadBatch* b = f.sch.step();
+            REQUIRE(b != nullptr);
+            const RadKVGroupBatch& g = b->kv[0];
+            const int64_t context_blocks = (max_ctx + g.block_size - 1) / g.block_size;
+            CHECK(g.block_table_pitch <= context_blocks);
+            for (int64_t i = 0; i < b->n_seq; ++i) {
+                CHECK(g.block_table_pitch * g.block_size >=
+                      (int64_t)b->ctx_lens[i] + b->q_lens[i]);
+            }
+            f.commit_plain();
+            const Request* current = f.sch.find(id);
+            reached_edge = reached_edge ||
+                           (int64_t)(current->prompt.size() + current->output.size()) == max_ctx;
+        }
+        const Request* r = f.sch.find(id);
+        CHECK_EQ((int)r->state, (int)ReqState::Finished);
+        CHECK_EQ((int)(r->prompt.size() + r->output.size()), (int)max_ctx);
+        CHECK(reached_edge);
+    }
+}
+
 /* The cache's reserve is measured against what is held, not what is backed. An elastic pool that
  * has handed its unused top back to the card reads almost no free blocks however little is held,
  * and trimming against that would drain the whole cache after every request. */
