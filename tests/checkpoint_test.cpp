@@ -6425,3 +6425,56 @@ TEST(the_mistrallarge5_release_expert_planes_are_its_file_bytes) {
         CHECK(sp == scales);
     }
 }
+
+/* Kandinsky ImageSR 2.0 Flash: nested flash_layout flattens into transformer.flash_layout,
+ * finish_kandinsky_sr folds scaling into in_layer, builds out_layer.mod_table and rope_pos,
+ * validates bridge.weight / bridge_bias, and refuses a Flash bundle missing the bridge. */
+TEST(kandinsky_imagesr_flash_finishes_and_validates_bridge) {
+    auto mk_flash = [&](bool with_bridge) {
+        const std::string dir = fresh_dir();
+        std::filesystem::create_directories(dir + "/transformer");
+        std::filesystem::create_directories(dir + "/vae");
+        write_file(dir + "/model_index.json",
+                   "{\"_class_name\":\"KandinskyImageSRPipeline\","
+                   "\"transformer\":[\"kandinsky_image_sr\",\"KandinskyImageSRBakedTransformer3DModel\"],"
+                   "\"vae\":[\"diffusers\",\"AutoencoderKL\"]}");
+        write_file(dir + "/vae/config.json",
+                   "{\"_class_name\":\"AutoencoderKL\",\"scaling_factor\":0.5,"
+                   "\"latent_channels\":4}");
+        write_file(dir + "/transformer/config.json",
+                   "{\"_class_name\":\"KandinskyImageSRBakedTransformer3DModel\","
+                   "\"model_dim\":128,\"ff_dim\":256,\"in_visual_dim\":4,\"out_visual_dim\":4,"
+                   "\"num_visual_blocks\":2,\"baked_latent_size\":4,\"patch_size\":[1,2,2],"
+                   "\"time_dim\":8,\"visual_cond\":false,\"baked_visual_modulation\":true,"
+                   "\"axes_dims\":[32,48,48],\"baked_timesteps\":[0.15,0.244],"
+                   "\"flash_layout\":[[1,128],[2,256]]}");
+        std::vector<T> ts = {
+            bf16("visual_embeddings.in_layer.weight", { 128, 16 }, 1.0f),
+            bf16("time_embed_table", { 2, 8 }, 0.25f),
+            bf16("out_layer.modulation.out_layer.weight", { 256, 8 }, 0.5f),
+            bf16("out_layer.modulation.out_layer.bias", { 256 }, 0.0f),
+        };
+        if (with_bridge) {
+            ts.push_back(bf16("bridge.weight", { 128, 128 }, 0.0f));
+            ts.push_back(bf16("bridge_bias", { 128 }, 0.0f));
+        }
+        write_shard(dir + "/transformer/diffusion_pytorch_model.safetensors", ts);
+        return dir;
+    };
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(mk_flash(/*with_bridge=*/true)), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("kandinskyimagesr"));
+        REQUIRE(ck.meta().get("transformer.flash_layout"));
+        CHECK_EQ(std::string(ck.meta().get("transformer.flash_layout")),
+                 std::string("1 128 2 256"));
+        CHECK(ck.find("transformer.out_layer.mod_table") != nullptr);
+        CHECK(ck.find("transformer.rope_pos") != nullptr);
+        CHECK(ck.find("transformer.bridge.weight") != nullptr);
+        CHECK(ck.find("transformer.bridge_bias") != nullptr);
+    }
+    {
+        Checkpoint ck;
+        CHECK_EQ(ck.open(mk_flash(/*with_bridge=*/false)), RAD_E_FORMAT);
+    }
+}

@@ -154,6 +154,9 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
     /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
     int64_t rec_steps[2] = { 0, 0 };
     double  rec_cfg[2] = { -1.0, -1.0 };
@@ -402,6 +405,14 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
     return RAD_OK;
 }
 

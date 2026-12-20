@@ -1393,6 +1393,18 @@ int Checkpoint::finish_kandinsky_sr() {
                 "transformer of 1 x 2 x 2 patches without visual conditioning)", dir_.c_str());
         return RAD_E_UNSUPPORTED;
     }
+    const bool flash = meta_.get("transformer.flash_layout") != nullptr;
+    if (flash) {
+        SrcTensor* bw = find_t("transformer.bridge.weight");
+        SrcTensor* bb = find_t("transformer.bridge_bias");
+        if (!bw || !bb || bw->shape.size() != 2 || bw->shape[0] != D || bw->shape[1] != D ||
+            bb->numel() != D) {
+            RAD_ERR("%s: Kandinsky ImageSR Flash requires transformer.bridge.weight [%lld, %lld] "
+                    "and transformer.bridge_bias [%lld]", dir_.c_str(), (long long)D,
+                    (long long)D, (long long)D);
+            return RAD_E_FORMAT;
+        }
+    }
     const int64_t n_baked = te->shape[0];
     std::vector<SrcTensor> add;
     auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
@@ -1467,8 +1479,9 @@ int Checkpoint::finish_kandinsky_sr() {
         m.rope_theta = 10000.0f;
         m.rope_scale = 1.0f;
     }
-    RAD_INFO("%s: Kandinsky ImageSR, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
-             "latents", dir_.c_str(), (long long)geti("transformer.num_visual_blocks", 50),
+    RAD_INFO("%s: Kandinsky ImageSR%s, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
+             "latents", dir_.c_str(), flash ? " Flash" : "",
+             (long long)geti("transformer.num_visual_blocks", 50),
              (long long)D, (long long)n_baked, (long long)lat);
     return RAD_OK;
 }
