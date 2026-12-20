@@ -698,11 +698,11 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
  * is q_len <= 8 (q_len*gqa <= 64, the drafter's block), prefill takes the rest. */
 static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -1098,7 +1098,7 @@ static const RadConstraint cAttnPrefillH128G8Bf16[] = {
  * so a windowed geometry would silently attend to everything. */
 static const RadConstraint cAttnDecodeH128G8Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* The i8 cache on the same pair (MiniCPM5-2B's trunk and its DSpark drafter). */
 static const RadConstraint cAttnPrefillH128G8I8[] = {
@@ -1107,7 +1107,7 @@ static const RadConstraint cAttnPrefillH128G8I8[] = {
 };
 static const RadConstraint cAttnDecodeH128G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
 /* Seven queries per kv head at head_dim 128 (Nanbeige4.3-33B: 56 query heads over 8), from
@@ -3538,13 +3538,13 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_bf16kv", "attn_paged", "attn",
 
 ROW_DEV("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
     D_20,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_i8, r4d_rad_attn_decode_h128_gqa8w_i8_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     D_20,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
@@ -4466,11 +4466,11 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_bf16kv", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8Bf16, r4d_rad_attn_prefill_h128_gqa8_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8Bf16, r4d_rad_attn_prefill_h128_gqa8_bf16, r4d_rad_attn_prefill_h128_gqa8_scratch, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa8_bf16kv", "attn_paged", "attn",
     D_3,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G8Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_bf16, r4d_rad_attn_decode_h128_gqa8_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
@@ -4478,11 +4478,11 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_i8", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen",
     D_2,
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8I8, r4d_rad_attn_prefill_h128_gqa8_i8, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8I8, r4d_rad_attn_prefill_h128_gqa8_i8, r4d_rad_attn_prefill_h128_gqa8_i8_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa8_i8", "attn_paged", "attn",
     D_3,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G8I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_i8, r4d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, nullptr),
 

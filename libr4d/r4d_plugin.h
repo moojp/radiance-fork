@@ -328,10 +328,12 @@ int64_t r4d_rad_attn_prefill_h256_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa8_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8_scratch(const RadArgs*);
 /* The i8 cache at head_dim 128 (R4D_ATTN_I8 in r4d_attn_paged_gqa8.hip). */
 int     r4d_rad_attn_prefill_h128_gqa8_i8  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8_i8_scratch(const RadArgs*);
 /* SEVEN queries a KV head, head_dim 128 -- Nanbeige4.3-33B (56 over 8). Same body at 21 warps and
