@@ -1446,9 +1446,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
-        /* The fused form is a collective: every rank launches that kernel or none does. So three
-         * ranks' attention-zero rank declares it too, with the attention norm's gain it otherwise
+    } else if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+        /* The fused form is a collective: every rank launches that kernel or none does. So an
+         * attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
          * for col_a on the steps that take it (col_a stays for the wider ones). */
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
@@ -2554,8 +2554,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
-    /* The vision tower last: its blocks are separate movement units after every language layer. */
-    DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd, (int)c.n_layer));
+    /* The vision tower last: its blocks are separate movement units after every language and
+     * DSpark draft layer. */
+    DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd,
+                         (int)c.n_layer + (m.dsp.on ? m.dsp.n_stage : 0)));
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),

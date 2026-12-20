@@ -1126,3 +1126,86 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }
+
+/* At four ranks with fewer output groups than ranks (o_groups = 2, so ranks 2 and 3 are
+ * attention-zero), every rank must declare ar_pcn_a and hand the MoE all-reduce to it identically
+ * so the collective stays symmetric across all four ranks. */
+TEST(ds41_tp4_attention_zero_ranks_declare_fused_ar_pcn_a) {
+    Ds41Meta dm(2);
+    /* Four ranks require an even count of whole experts per rank (16 / 4 = 4). */
+    for (size_t i = 0; i < dm.k.size(); ++i)
+        if (dm.k[i] == "deepseek41.expert_count") dm.v[i] = "16";
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.v.size(); ++i) dm.vp.push_back(dm.v[i].c_str());
+    dm.meta.kv_val = dm.vp.data();
+    dm.meta.n_expert = 16;
+    int ar_pcn_count[4] = {};
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        CHECK_EQ(m.zero, rank >= 2);
+        CHECK_EQ(m.layers[0].ar_pcn_a, (rad_op)0);
+        CHECK(m.layers[1].ar_pcn_a != 0);
+        CHECK(m.layers[2].ar_pcn_a != 0);
+        CHECK(m.layers[0].moe.ar_out);
+        CHECK(m.layers[1].moe.ar_out);
+        for (const auto& o : b.ops)
+            if (o.op == "ar_mhc_post_collapse_rmsnorm") ++ar_pcn_count[rank];
+    }
+    CHECK_EQ(ar_pcn_count[0], 2);
+    CHECK_EQ(ar_pcn_count[1], 2);
+    CHECK_EQ(ar_pcn_count[2], 2);
+    CHECK_EQ(ar_pcn_count[3], 2);
+}
+
+/* When DSpark and the vision tower are both present, the vision tower's layer movement groups
+ * must start after every language layer and every DSpark draft stage. */
+TEST(ds41_vision_groups_follow_dspark_stages) {
+    Ds41Meta dm(2, false, /*dspark=*/true, /*n_layer=*/3, /*engram=*/false, /*stages=*/2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_spec = 3;
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    int vis_blk0_grp = -1;
+    int vis_blk1_grp = -1;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.blk.0.qkv.weight") vis_blk0_grp = w.d.group.layer;
+        if (w.name == "v.blk.1.qkv.weight") vis_blk1_grp = w.d.group.layer;
+    }
+    CHECK_EQ(vis_blk0_grp, 5);
+    CHECK_EQ(vis_blk1_grp, 6);
+}
