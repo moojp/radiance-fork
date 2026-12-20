@@ -760,8 +760,23 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             if (!any) break;
         }
         const auto tA = std::chrono::steady_clock::now();
-        const RadBatch* db = sched_.serial_batch(rd, step);
+        BatchBuilder::BuildFault df;
+        const RadBatch* db = sched_.serial_batch(rd, step, &df);
         if (!db) {
+            if (df.status < 0) {
+                if (df.seq != 0) {
+                    RAD_WARN("drafter '%s': serial pass %d for sequence %llu: %s; failing that "
+                             "sequence", drafter_.name, rd, (unsigned long long)df.seq,
+                             df.why ? df.why : rad_strerror(df.status));
+                    (void)sched_.fail_request(df.seq, df.status, df.why);
+                    sched_.serial_cancel();
+                    serial_rounds_ = serial_rows_ = serial_done_ = 0;
+                    return RAD_OK;
+                }
+                RAD_ERR("drafter '%s': serial pass %d: %s", drafter_.name, rd,
+                        df.why ? df.why : rad_strerror(df.status));
+                return df.status;
+            }
             if (history_only) {
                 RAD_ERR("'%s' calibration: missing history batch for step %d", drafter_.name, step);
                 return RAD_E_STATE;
@@ -1187,7 +1202,21 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
      * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
-    const RadBatch* const cb = sched_.block_context(step);
+    BatchBuilder::BuildFault cf;
+    const RadBatch* const cb = sched_.block_context(step, &cf);
+    if (!cb && cf.status < 0) {
+        if (cf.seq != 0) {
+            RAD_WARN("drafter '%s': block context pass %d for sequence %llu: %s; failing that "
+                     "sequence", drafter_.name, step, (unsigned long long)cf.seq,
+                     cf.why ? cf.why : rad_strerror(cf.status));
+            (void)sched_.fail_request(cf.seq, cf.status, cf.why);
+            sched_.block_cancel();
+            return RAD_OK;
+        }
+        RAD_ERR("drafter '%s': block context pass %d: %s", drafter_.name, step,
+                cf.why ? cf.why : rad_strerror(cf.status));
+        return cf.status;
+    }
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
         RAD_TRY(block_pass(cb, "context", step));
@@ -1218,8 +1247,25 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         RAD_TRY(ss);
     }
     if (n <= 0) return RAD_OK;
-    const RadBatch* qb = sched_.block_query(step);
-    if (!qb) return RAD_OK;
+    BatchBuilder::BuildFault qf;
+    const RadBatch* qb = sched_.block_query(step, &qf);
+    if (!qb) {
+        if (qf.status < 0) {
+            if (qf.seq != 0) {
+                RAD_WARN("drafter '%s': block query pass %d for sequence %llu: %s; failing that "
+                         "sequence", drafter_.name, step, (unsigned long long)qf.seq,
+                         qf.why ? qf.why : rad_strerror(qf.status));
+                (void)sched_.fail_request(qf.seq, qf.status, qf.why);
+                sched_.block_cancel();
+                block_rows_ = 0;
+                return RAD_OK;
+            }
+            RAD_ERR("drafter '%s': block query pass %d: %s", drafter_.name, step,
+                    qf.why ? qf.why : rad_strerror(qf.status));
+            return qf.status;
+        }
+        return RAD_OK;
+    }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
     if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));

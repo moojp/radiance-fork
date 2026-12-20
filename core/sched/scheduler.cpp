@@ -1285,6 +1285,21 @@ int Scheduler::fail_media_item(const mm::Item* item, int status, const char* why
     return n;
 }
 
+int Scheduler::fail_request(uint64_t id, int status, const char* why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return RAD_E_NOTFOUND;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (s.req->state == ReqState::Finished || s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return RAD_OK;
+    const bool in_flight = in_step(s) || block_holds(id) || s.export_busy();
+    close_request(s, ReqState::Failed, "draft batch build failed", in_flight, true,
+                  status, why ? why : rad_strerror(status));
+    wake();
+    return RAD_OK;
+}
+
 int Scheduler::cancel(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -4728,12 +4743,13 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     return n_draft_rows;
 }
 
-const RadBatch* Scheduler::serial_batch(int round, int step) {
+const RadBatch* Scheduler::serial_batch(int round, int step, BatchBuilder::BuildFault* fault) {
     /* RADIANCE_DEBUG_STAGE, below. Read before the lock so the timer covers the wait for it. */
     static const bool stg = std::getenv("RADIANCE_DEBUG_STAGE") != nullptr;
     const auto t_stage0 = stg ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (round < 0 || serial_.empty()) return nullptr;
     /* Round 1 has no pass of its own: the history pass carries it (RadBatch::draft_out_ids). */
     if (round == 1) return nullptr;
@@ -4783,12 +4799,12 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
     /* RADIANCE_DEBUG_STAGE: splits a draft pass's host staging into the plan loop above and
      * `builder_.build`, reporting the average of each. Both are small next to issuing the pass
      * (engine_draft.cpp has that split). Off by default; two clock reads when on. */
-    if (!stg) return builder_.build(serial_plan_, *kv_, step);
+    if (!stg) return builder_.build(serial_plan_, *kv_, step, fault);
 
     static double acc_plan = 0.0, acc_build = 0.0;
     static long   n_calls = 0;
     const auto t1 = std::chrono::steady_clock::now();
-    const RadBatch* b = builder_.build(serial_plan_, *kv_, step);
+    const RadBatch* b = builder_.build(serial_plan_, *kv_, step, fault);
     const auto t2 = std::chrono::steady_clock::now();
     acc_plan  += std::chrono::duration<double, std::micro>(t1 - t_stage0).count();
     acc_build += std::chrono::duration<double, std::micro>(t2 - t1).count();
@@ -5006,8 +5022,9 @@ void Scheduler::retire_ckpt_slot(int32_t slot) {
     if (pc_) pc_->retire_ckpt_slot(slot);
 }
 
-const RadBatch* Scheduler::block_context(int step) {
+const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty()) return nullptr;
 
     /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
@@ -5053,11 +5070,12 @@ const RadBatch* Scheduler::block_context(int step) {
         block_plan_.n_tok += e.n_tokens;
     }
     if (block_plan_.e.empty()) return nullptr;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
 }
 
-const RadBatch* Scheduler::block_query(int step) {
+const RadBatch* Scheduler::block_query(int step, BatchBuilder::BuildFault* fault) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
@@ -5087,12 +5105,22 @@ const RadBatch* Scheduler::block_query(int step) {
         row += block;
     }
     if (block_plan_.e.empty()) return nullptr;
-    return builder_.build(block_plan_, *kv_, step);
+    return builder_.build(block_plan_, *kv_, step, fault);
 }
 
 /* The filled range moves over what the context pass wrote. The query pass's K and V are
  * speculative and not counted; the next step's context pass rewrites them from the trunk's real
  * hidden states. */
+void Scheduler::block_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    block_.clear();
+}
+
+void Scheduler::serial_cancel() {
+    std::lock_guard<std::mutex> lk(mu_);
+    serial_.clear();
+}
+
 void Scheduler::block_end() {
     std::lock_guard<std::mutex> lk(mu_);
     for (const BlockSeq& d : block_) {
