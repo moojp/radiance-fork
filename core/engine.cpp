@@ -458,8 +458,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      * the arena lent keeps the arena copied. */
     /* Reclaim can itself submit copies. Any failure aborts the handoff before paging or
      * discarding memory, and leaves the engine owned and charged for a fenced retry. */
-    auto refuse = [&](int status, const char* operation) {
-        memory_fence_status_.store(status, std::memory_order_release);
+    auto refuse = [&](int status, const char* operation, bool fence_failed = false) {
+        /* Only a failed device fence leaves the step loop unable to trust stream ordering and
+         * forces a fenced retry. Recall/slab/loan errors abort before paging or discarding any
+         * memory and leave the resident model serving after reattach. */
+        if (fence_failed) memory_fence_status_.store(status, std::memory_order_release);
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
         hold_release();
@@ -481,7 +484,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (r->ctx.arena_base() && top > fixed && r->mover.loan_held(Mover::kLendArena) == 0)
             spare.push_back({ (const char*)r->ctx.arena_base() + fixed, top - fixed });
     }
-    if (const int rc = drain_streams(); rc < 0) return refuse(rc, "post-recall device fence failed");
+    if (const int rc = drain_streams(); rc < 0)
+        return refuse(rc, "post-recall device fence failed", true);
     int unback_rc = RAD_OK;
     const char* unback_op = nullptr;
     {
