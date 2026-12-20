@@ -1467,4 +1467,79 @@ TEST(slot_table_reclaim_idle_and_reserve_specific) {
     CHECK_EQ(s, 0);
 }
 
+TEST(mossimage_fused_qkv_alias_splits_alongside_separate_qkv_keys) {
+    /* MOSS-Image exposes `layers.#.proj.{q,k,v}` natively and aliases fused `layers.#.proj.qkv`
+     * onto those three tensors so both adapter layouts place cleanly on the fused DiT QKV site. */
+    const int64_t D = 64, r = 4;
+    RadModelMeta meta{}; meta.n_layers = 1; meta.n_embd = D;
+    RadBuildCtx ctx{}; ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 64;
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings,
+                              { { "layers.#.proj.qkv", "layers.#.proj.q", 0, D, 0 },
+                                { "layers.#.proj.qkv", "layers.#.proj.k", D, 2 * D, 0 },
+                                { "layers.#.proj.qkv", "layers.#.proj.v", 2 * D, 3 * D, 0 } }),
+               RAD_OK);
+    REQUIRE_EQ(AR::map_concat((RadBuilder*)&b, "dit.blk.0.attn_qkv.weight",
+                              { "transformer.layers.0.proj.q.weight",
+                                "transformer.layers.0.proj.k.weight",
+                                "transformer.layers.0.proj.v.weight" }, 0),
+               RAD_OK);
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16; wd.rank = 2; wd.shape[0] = 3 * D; wd.shape[1] = D;
+    wd.access = RAD_ACCESS_PER_TOKEN; wd.shard = RAD_SHARD_NONE;
+    wd.n_row_parts = 3; wd.row_parts[0] = D; wd.row_parts[1] = D; wd.row_parts[2] = D;
+    const rad_weight wqkv = rad_decl_weight((RadBuilder*)&b, "dit.blk.0.attn_qkv.weight", &wd);
+    REQUIRE(wqkv);
+    push_op(b, gemm_op("gemm_nt", 3 * D, D, "bf16", 64, { wqkv }, { 1 }));
+
+    std::vector<lora::Site> sites;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "*" }, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap km(b.program(), sites);
+
+    for (const std::string& key : { std::string("transformer.layers.0.proj.qkv"),
+                                    std::string("diffusion_model.layers.0.proj.qkv"),
+                                    std::string("lora_unet_layers_0_proj_qkv"),
+                                    std::string("layers.0.proj.qkv") }) {
+        std::string why;
+        const std::vector<lora::Target> ts = km.resolve(key, &why);
+        REQUIRE_EQ(ts.size(), (size_t)3);
+        CHECK_EQ(ts[0].module, std::string("transformer.layers.0.proj.q"));
+        CHECK_EQ(ts[0].from_lo, (int64_t)0); CHECK_EQ(ts[0].from_hi, D); CHECK_EQ(ts[0].to_lo, (int64_t)0);
+        CHECK_EQ(ts[1].module, std::string("transformer.layers.0.proj.k"));
+        CHECK_EQ(ts[1].from_lo, D); CHECK_EQ(ts[1].from_hi, 2 * D); CHECK_EQ(ts[1].to_lo, (int64_t)0);
+        CHECK_EQ(ts[2].module, std::string("transformer.layers.0.proj.v"));
+        CHECK_EQ(ts[2].from_lo, 2 * D); CHECK_EQ(ts[2].from_hi, 3 * D); CHECK_EQ(ts[2].to_lo, (int64_t)0);
+    }
+
+    const std::string dir = new_dir("genlora-moss-qkv");
+    const TW f_a = tensor("diffusion_model.layers.0.proj.qkv.lora_A.weight", "F32", { r, D }, 31u);
+    const TW f_b = tensor("diffusion_model.layers.0.proj.qkv.lora_B.weight", "F32", { 3 * D, r }, 32u);
+    write_st(dir + "/fused.safetensors", { f_a, f_b });
+    const TW s_a = tensor("transformer.layers.0.proj.k.lora_A.weight", "F32", { r, D }, 33u);
+    const TW s_b = tensor("transformer.layers.0.proj.k.lora_B.weight", "F32", { D, r }, 34u);
+    write_st(dir + "/separate.safetensors", { s_a, s_b });
+
+    auto fused = std::make_shared<lora::AdapterFile>();
+    auto sep = std::make_shared<lora::AdapterFile>();
+    REQUIRE_EQ(fused->open(dir + "/fused.safetensors", &err), RAD_OK);
+    REQUIRE_EQ(sep->open(dir + "/separate.safetensors", &err), RAD_OK);
+
+    std::map<std::string, lora::Composite> comp;
+    lora::ComposeReport rep;
+    REQUIRE_EQ(lora::compose(km, { { "fused", fused, 1.0 } }, 16, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.unplaced.empty());
+    CHECK_EQ(rep.modules, (int64_t)3);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.q"), (size_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.k"), (size_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.v"), (size_t)1);
+
+    comp.clear();
+    REQUIRE_EQ(lora::compose(km, { { "sep", sep, 1.0 } }, 16, &comp, &rep, &err), RAD_OK);
+    CHECK(rep.unplaced.empty());
+    CHECK_EQ(rep.modules, (int64_t)1);
+    CHECK_EQ(comp.count("transformer.layers.0.proj.k"), (size_t)1);
+}
+
 RAD_TEST_MAIN()

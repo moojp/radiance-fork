@@ -1041,10 +1041,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * decoder (whose latent buffers the DiT declares). */
     RAD_ARCH_TRY(declare_unused(b, meta, m));
     /* ---- adapter key names. LoRA files for MOSS-Image name the DiT's linears as the checkpoint
-     * does (`layers.N.proj.q`, `.k`, `.v`, `.o`, `.ffn_up_gate`, `.ffn_down`), under PEFT's
-     * `transformer.` or ComfyUI's `diffusion_model.`, so no module needs an alias. The trunk takes
-     * no adapters (the trainers keep the text encoder frozen). */
-    RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings, {}));
+     * does (`layers.N.proj.q`, `.k`, `.v`, `.o`, `.ffn_up_gate`, `.ffn_down`), or with a fused
+     * `layers.N.proj.qkv` (`[q | k | v]`), under PEFT's `transformer.` or ComfyUI's
+     * `diffusion_model.`. The trunk takes no adapters (the trainers keep the text encoder
+     * frozen). */
+    {
+        const int64_t D = gd.n_embd;
+        RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings,
+                                { { "layers.#.proj.qkv", "layers.#.proj.q", 0, D, 0 },
+                                  { "layers.#.proj.qkv", "layers.#.proj.k", D, 2 * D, 0 },
+                                  { "layers.#.proj.qkv", "layers.#.proj.v", 2 * D, 3 * D, 0 } }));
+    }
     RAD_ARCH_TRY(declare_te(b, meta, m));
     RAD_ARCH_TRY(declare_txt(b, meta, m));
     RAD_ARCH_TRY(declare_dit(b, meta, m));
