@@ -191,6 +191,9 @@ struct Fixture {
         }
 
         cfg.max_tok = max_tok;
+        /* Exercise scheduler ordering with the historical arrival-order policy unless a case
+         * asks for Throughput; serving defaults to Throughput since the scheduler cleanup. */
+        cfg.sched_policy = Config::SchedPolicy::Latency;
         /* Serving spans start at the prompt's first token; the scheduler cases below test the
          * explicit boundary rules from their historical off baseline. */
         cfg.prefill_span_first = false;
@@ -3079,7 +3082,7 @@ TEST(an_overdue_preempted_prefill_keeps_its_place_ahead_of_the_queue) {
     CHECK(b_first);
 }
 
-/* The same under --sched-policy throughput, where C is also the cheaper request: an overdue
+/* The same under throughput admission, where C is also the cheaper request: an overdue
  * preempted prefill is aged first, or C (and any victim forced off for B, its prompt just
  * published) would take the room back. The live loop: 54 forced preemptions in 3 minutes. */
 TEST(throughput_keeps_an_overdue_preempted_prefill_ahead_of_cheaper_requests) {
@@ -10219,7 +10222,7 @@ TEST(the_head_of_the_queue_blocks_admission_behind_it) {
     CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
 }
 
-/* ================================================================== --sched-policy throughput */
+/* ================================================================== throughput admission */
 static void throughput_setup(Fixture& f, int64_t blocks = 4096, int64_t max_wait_ms = 600000) {
     f.build(blocks, /*states=*/64);
     f.cfg.sched_policy = Config::SchedPolicy::Throughput;

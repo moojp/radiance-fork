@@ -168,7 +168,7 @@ struct SchedReq {
     bool     media_no_skip = false;
     bool     media_skip_checked = false;
 
-    /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
+    /* throughput admission: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
      * one; until the request is scored it is the whole sequence. `aged`: it has waited past
      * --sched-max-wait-ms since it arrived or was last preempted, and goes first in its priority.
@@ -1085,7 +1085,7 @@ private:
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
     bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
-    /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
+    /* optional mixed-step target: learned mixed-step cap and whether this planning pass has a decoder
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
@@ -1110,7 +1110,7 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
-    /* waiting_'s order: ahead_of under --sched-policy latency; under throughput priority, then
+    /* waiting_'s order: ahead_of under latency admission; under throughput priority, then
      * the aged by how long they waited, then the cheapest to start (SchedReq::cost). */
     bool waits_ahead_of(int32_t a, int32_t b) const;
     bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }

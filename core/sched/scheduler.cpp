@@ -309,7 +309,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t mixed_floor = cfg.max_seqs > 1 ? Q + draft_rows : 0;
         if ((cfg.busy_prefill_chunk > 0 && cfg.busy_prefill_chunk < Q) ||
             (mixed_floor > 0 && mixed_budget < mixed_floor)) {
-            RAD_ERR("--mixed-step-target-ms needs room for one legal prefill quantum and "
+            RAD_ERR("mixed-step target needs room for one legal prefill quantum and "
                     "the active decode rows: quantum=%lld, max_seqs=%lld, draft_rows=%lld, "
                     "mixed_step_budget=%lld, max_num_batched_tokens=%lld, busy_prefill_chunk=%lld",
                     (long long)Q, (long long)cfg.max_seqs, (long long)draft_rows,
@@ -320,13 +320,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t max_prefill_quanta = mixed_budget > draft_rows
             ? (mixed_budget - draft_rows) / Q : 0;
         if (cfg.max_seqs > 1 && cfg.max_seqs - 1 > max_prefill_quanta)
-            RAD_WARN("--mixed-step-target-ms: this batch budget can carry at most %lld legal "
+            RAD_WARN("mixed-step target: this batch budget can carry at most %lld legal "
                      "prefill quantum(s) beside a speculative decode row; with more simultaneous "
                      "prefills, priority and arrival order continue across later steps",
                      (long long)max_prefill_quanta);
         mixed_target_.seed(std::max<int64_t>(Q, geo_.shared_tok / 4), Q, geo_.shared_tok);
         m_.mixed_step_target_prefill_cap = mixed_target_.cap();
-        RAD_INFO("scheduler: --mixed-step-target-ms %lld: completed mixed steps teach an adaptive "
+        RAD_INFO("scheduler: mixed-step target %lld: completed mixed steps teach an adaptive "
                  "aggregate prefill-row cap; while another sequence decodes the cap starts at "
                  "%lld rows and aims for a full mixed-step duration near %lld ms (a soft target)",
                  (long long)cfg.mixed_step_target_ms, (long long)mixed_target_.cap(),

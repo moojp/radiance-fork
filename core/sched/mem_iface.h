@@ -228,7 +228,7 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
-    /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
+    /* For ordering the waiting queue (throughput admission): the hit a lookup would find now,
      * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
      * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
     virtual CacheHit probe(const Request& r, int64_t* off_device) const {

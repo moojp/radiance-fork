@@ -723,7 +723,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "decode-only steps after each prefill chunk while other\n"
                 "sequences decode, at most 64; auto fits them in a quarter\n"
                 "of the chunk step's time, auto:SHARE in SHARE of it (0-4];\n"
-                "0 lets every step carry a chunk; served default auto:1\n"
+                "0 lets every step carry a chunk; served default auto:0.25\n"
                 "(0 under --deterministic, KL mode, generators)",
                 parse_prefill_interleave,
                 [](const Config& c) {
@@ -731,39 +731,11 @@ const std::vector<ConfigOpt>& config_opts() {
                          : c.prefill_interleave < 0 ? "auto:" + std::to_string(c.prefill_interleave_share)
                                                     : std::string("off");
                 }),
-        opt_int_z("--mixed-step-target-ms", "N",
-                "soft duration target in milliseconds for a mixed prefill/decode\n"
-                "step. The scheduler learns an aggregate prefill cap from\n"
-                "completed mixed steps; 0 (default) is off", &Config::mixed_step_target_ms, 0, 60000, "off"),
-        opt_int_z("--long-prefill-token-threshold", "N",
-                "cap a long prefill's chunk at N tokens when other\n"
-                "requests exist; adaptive floor budget/eligible; 0 (default) off",
-                &Config::long_prefill_token_threshold, 0, INT64_MAX, "0 (off)"),
-        opt_bool("--prefill-room-gate", "MODE",
-                "on: a fresh prefill starts only when its whole prompt plus one\n"
-                "decode position fits beside every runner; off (the default)\n"
-                "admits a prompt when its first chunk fits",
-                &Config::prefill_room_gate, "on", "off"),
         opt_int("--preempt-wait-ms", "N",
                 "how long a preempted prefill may wait for the whole-\n"
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
-        opt_custom("--sched-policy", "MODE",
-                "latency (default): waiting requests are admitted in arrival\n"
-                "order; throughput: the one with the least prefill left after\n"
-                "its prefix-cache hit first, so cached sessions keep decoding.\n"
-                "Request priority still comes first in both",
-                [](const char*, const char* v, Config* c, ParseCtx*) {
-                    if      (!std::strcmp(v, "latency"))    c->sched_policy = Config::SchedPolicy::Latency;
-                    else if (!std::strcmp(v, "throughput")) c->sched_policy = Config::SchedPolicy::Throughput;
-                    else { RAD_ERR("--sched-policy takes latency or throughput -- got '%s'", v); return false; }
-                    return true;
-                },
-                [](const Config& c) {
-                    return c.sched_policy == Config::SchedPolicy::Throughput ? std::string("throughput")
-                                                                            : std::string("latency");
-                }),
         opt_int("--sched-max-wait-ms", "N",
                 "throughput: a request waiting this long goes ahead of\n"
                 "every request of its priority (default 120000)",
@@ -1805,6 +1777,13 @@ bool diagnose_removed_flag(const std::string& a) {
     if (a == "--prefix-cache-dir" || a == "--prefix-cache-disk-mib") {
         RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
                 "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+        return true;
+    }
+    if (a == "--mixed-step-target-ms" || a == "--long-prefill-token-threshold" ||
+        a == "--prefill-room-gate" || a == "--sched-policy") {
+        RAD_ERR("%s was removed: the scheduler now serves the tuned defaults "
+                "(throughput admission, automatic busy-prefill chunking, auto:0.25 interleave); "
+                "no tuning flag is needed", a.c_str());
         return true;
     }
     return false;
