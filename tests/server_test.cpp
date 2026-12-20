@@ -2105,6 +2105,45 @@ TEST(stop_strings_wait_for_the_reasoning_closer) {
     CHECK(!f.sched.saw_cancel());             /* ended by the reply itself, not cut */
 }
 
+/* Muse opens a channel after <|start|>assistant. A leading space merges with "to"
+ * in the generated header, but the reply parser supplies the trimmed marker. */
+TEST(thinking_budget_recognizes_a_space_merged_into_the_first_opener_token) {
+    struct Merging : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (s == "to=self<|message|>") return {661, 19669, 200023};
+            if (s == " to=self<|message|>") return {328, 19669, 200023};
+            if (s == "<|eom|><|start|>assistant to=user<|message|>")
+                return {200007, 200022, 140680, 328, 76976, 200023};
+            return FakeTokenizer::encode(s, add, special);
+        }
+    } tok;
+    Fixture f;
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError err;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_token_budget":2})",
+        d, f.limits(), &r, &err));
+    const auto& span = r.sp.reasoning;
+    ReasoningCount c;
+    for (int first : {328, 661}) {
+        c.start(span);
+        for (int id : {first, 19669, 200023, 42, 43}) c.push(span, id);
+        CHECK(c.inside());
+        CHECK_EQ(c.body, r.sp.thinking_budget);
+        for (int id : {200007, 200022, 140680, 328, 76976, 200023}) c.push(span, id);
+        CHECK_EQ(c.tokens, 11);
+        CHECK(!c.inside());
+    }
+    c.start(span);
+    for (int id : {328, 76976, 200023}) c.push(span, id);  /* to=user */
+    CHECK_EQ(c.tokens, 0);
+    CHECK(!c.inside());
+}
+
 /* The budget reaches the engine in every spelling (vLLM's, Qwen's and llama.cpp's two) with the
  * block it is held on; one the block cannot hold, or two spellings that disagree, are 400s naming
  * the field, and a negative one is llama.cpp's "no budget". */

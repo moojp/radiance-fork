@@ -2060,6 +2060,12 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                 span.open   = o[0];
                 span.n_open = (uint8_t)o.size();
                 for (size_t i = 0; i < o.size(); ++i) span.open_seq[i] = o[i];
+                /* The parser trims leading whitespace. Muse can emit " to" instead of "to"
+                 * after the assistant header. Accept it only if the rest still matches. */
+                const auto spaced = d.tok->encode(" " + render.think_open, false, true);
+                if (spaced.size() == o.size() && spaced.front() != o.front() &&
+                    std::equal(o.begin() + 1, o.end(), spaced.begin() + 1))
+                    span.open_alt_first = spaced.front();
                 const std::vector<int32_t> o_nl = d.tok->encode(render.think_open + "\n", false, true);
                 if (o_nl.size() == o.size() &&
                     std::equal(o.begin(), o.end() - 1, o_nl.begin()) &&

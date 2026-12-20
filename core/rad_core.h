@@ -664,8 +664,8 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
@@ -686,6 +686,7 @@ struct ReasoningSpan {
     int32_t close_seq[kMaxSeq] = {};
     uint8_t n_open  = 0;
     uint8_t n_close = 0;
+    int32_t open_alt_first = -1;  /* leading space merged into the first opener token */
     int32_t open_alt_last  = -1;
     int32_t close_alt_last = -1;
     bool known() const { return close >= 0 || n_close > 0; }
@@ -718,6 +719,7 @@ struct ReasoningCount {
                 if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
                 const bool last = (open_pos + 1 == s.n_open);
                 const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (open_pos == 0 && s.open_alt_first >= 0 && tok == s.open_alt_first) ||
                                    (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
                 if (match) {
                     ++open_pos;
