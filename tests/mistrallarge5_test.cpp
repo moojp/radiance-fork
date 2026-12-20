@@ -521,6 +521,8 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
+    /* The SDSA core group streams from host RAM when --kv-resident carves a ring. */
+    CHECK_EQ(pr.kv_stream_ok, 1);
     /* The head is in the container (mtp.n_layers 1): its depth, 3, so `auto` resolves to it. */
     CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
@@ -530,6 +532,83 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &none), RAD_OK);
     CHECK_EQ(none.draft_depth, 0);
     CHECK_EQ(none.draft_depth_fixed, 0);
+}
+
+/* The BF16 SDSA core streams when --kv-resident carves a ring (the probe opts in, and the geometry
+ * counts the SDSA layers bound to the core — plus the MTP head when it shares that group). The
+ * core pages at one token and each SDSA layer declares a streamed store and resolve beside the
+ * resident rows; the indexer stays resident at 16. With no ring — or with an fp8 core, which has
+ * no streamed row until the FP8 phase — the declaration keeps its resident form exactly. */
+TEST(mistrallarge5_streams_the_sdsa_core_bf16) {
+    /* A group's block size by name substring: the core, and the resident indexer. */
+    auto group_bs = [](const RadBuilder& b, const char* sub) -> int64_t {
+        for (size_t i = 0; i < b.kv_groups.size(); ++i)
+            if (b.kv_groups[i].name.find(sub) != std::string::npos)
+                return rad_kv_block_size(&b, (rad_kvgroup)(i + 1));
+        return -1;
+    };
+
+    /* No ring: the resident declaration, nothing counted for streaming. */
+    {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), 0);
+        CHECK_EQ(count_ops(b, "kv_resolve"), 0);
+        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 0);
+        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 16);
+        CHECK_EQ(group_bs(b, "kv_sdsa_index"), 16);
+    }
+
+    /* A ring: the one SDSA layer streams its core through the mirror and the ring. */
+    {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.kv_resident_blocks = 4096;
+        ctx.kv_host_tokens = 8192;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), 1);
+        CHECK_EQ(count_ops(b, "kv_resolve"), 1);
+        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 1);
+        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 1);
+        CHECK_EQ(group_bs(b, "kv_sdsa_index"), 16);
+    }
+
+    /* A ring with the MTP head: the head shares the trunk's core group (its fp8_kv matches), so
+     * it is counted with the trunk and streams through the same group. */
+    {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 3;
+        ctx.kv_resident_blocks = 4096;
+        ctx.kv_host_tokens = 8192;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), 2);
+        CHECK_EQ(count_ops(b, "kv_resolve"), 2);
+        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 2);
+        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 1);
+    }
+
+    /* The fp8 core has no streamed row until the FP8 phase: a ring changes nothing. */
+    {
+        Chonk f;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.kv_resident_blocks = 4096;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), 0);
+        CHECK_EQ(count_ops(b, "kv_resolve"), 0);
+        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 0);
+        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 16);
+    }
 }
 
 /* The MTP head at one, two and four ranks: a serial drafter of depth 3 around one more SDSA and

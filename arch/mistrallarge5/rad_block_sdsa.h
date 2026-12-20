@@ -3,7 +3,8 @@
  * attention over them with distinct K and V and no positions.
  *
  *   in (attention_norm output, bf16 plane + the trunk's codes)
- *     -> q|k|v LinearQ [16 x 256 | 256 | 256]          -> kv_store | kv_store_fp8ds (core cache)
+ *     -> q|k|v LinearQ [16 x 256 | 256 | 256]    -> kv_store | kv_store_fp8ds | kv_store_streamed
+ *                                                    (core cache)
  *     -> layernorm (q_input_norm, eps 1e-6) -> quant -> wq_b LinearQ [4 x 128]
  *        -> dsa_quant (per token, head)                                      indexer query
  *     -> wk|weights_proj bf16 LinearQ [128 | 4]
@@ -36,6 +37,12 @@
  *   - KV cache: bf16 [K | V] rows (kv_store at one KV head, 1 KiB a token), or the reference's
  *     528-byte FP8 row (§5.1; Config::fp8_kv), which is what the model is served with in vLLM:
  *     an fp8 cache attends to K and V rounded to E4M3 at a power-of-two scale per 128.
+ *   - The core cache streams from host RAM when a ring is requested (Geom::kv_resident): the BF16
+ *     group pages at one token — a selected token's block IS its slot, so the token-granular
+ *     dsa_token_select output matches the block-granular kv_resolve's ids. kv_store_streamed
+ *     writes the mirror always and the ring where the residency map names a slot; the indexer
+ *     stays resident; the fp8 core joins in the FP8 phase (rad_block_ernie_dsa.h is the
+ *     precedent).
  *
  * Tensor parallel: the 16 query heads split over the ranks (16 % world == 0); the one K/V head and
  * the whole indexer are replicated on every rank, as the reference does (§3, §8), with both caches
@@ -50,7 +57,7 @@
  *   - The Triton kernel's 64-key online-softmax tiles: mqa_attn_sparse rounds p to bf16 against
  *     the row's global maximum (§7's stated reference form).
  *   - Top-k ties (§9): dsa_token_select keeps the lower token at an exact tie.
- *   - The MTP head's SDSA layer (mtp_vision_io.md) and KV streaming of the core cache.
+ *   - The MTP head's SDSA layer (mtp_vision_io.md).
  */
 #ifndef RAD_BLOCK_NEMOCHONK_SDSA_H
 #define RAD_BLOCK_NEMOCHONK_SDSA_H
@@ -74,10 +81,14 @@ struct Sdsa {
     static constexpr int64_t kIdxDim   = 128;
     static constexpr int64_t kIdxKW    = kIdxDim + kIdxHeads; /* merged [wk; weights_proj] rows */
     static constexpr int64_t kTopk     = 2048;
-    /* Both caches page at 16 tokens. The selection is token-granular and the attention reads slots,
-     * so the page only sizes the block tables (ERNIE pages its latent at 1 for KV streaming, which
-     * this block does not do). */
+    /* Both caches page at 16 tokens on the resident path. The selection is token-granular and the
+     * attention reads slots, so the page only sizes the block tables. On the streamed BF16 path the
+     * core pages at ONE token instead (kCoreBlockStream): a selected token's block IS its slot, so
+     * the token-granular dsa_token_select output matches the block-granular kv_resolve's ids
+     * (the same reason ERNIE pages its latent at 1, rad_block_ernie_dsa.h). The dense-read indexer
+     * keeps 16-token pages and stays resident either way. */
     static constexpr int64_t kKvBlock  = 16;
+    static constexpr int64_t kCoreBlockStream = 1;
     static constexpr int64_t kIdxBytes = kIdxDim + 4;      /* 128 E4M3 + one f32 scale (§5.2) */
     static constexpr int64_t kFp8Row   = 2 * kHeadDim + 4 * (2 * kHeadDim / 128); /* 528 (§5.1) */
     static constexpr double  kScale    = 0.0625;           /* head_dim ** -0.5 (§3) */
@@ -143,6 +154,13 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
+    /* The streamed BF16 path: the store into the host mirror and the ring, and the resolve that
+     * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
+     * (kvstream_op_gated), and the step then runs the resident path unchanged. */
+    rad_op op_kv_store_stream = 0, op_resolve = 0;
+    /* The core group's page size: kKvBlock resident, kCoreBlockStream streamed. The indexer is
+     * always kKvBlock. */
+    int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
 
@@ -305,6 +323,14 @@ struct Sdsa {
             if (rep) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->core));
+        /* The streamed BF16 path exists only when a ring was asked for (Geom::kv_resident, which
+         * kvstream_op_gated turns into the streamed rows' declaration) and the row resolved, so a
+         * resident build declares neither and stays byte-identical. The fp8 core has no streamed
+         * row until the FP8 phase, so it keeps 16-token pages; the bf16 core pages at one token so
+         * the token-granular dsa_token_select output matches the block-granular kv_resolve's ids. */
+        const bool stream_core =
+            !cfg.fp8_kv && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
+        core_bs = stream_core ? kCoreBlockStream : kKvBlock;
         op_kv_store = cfg.fp8_kv
             ? rw(b, RAD_OP(b, "kv_store_fp8ds",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
@@ -313,11 +339,27 @@ struct Sdsa {
                  { w.qkv }, {})
             : rw(b, RAD_OP(b, "kv_store",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
+                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
                                       RAD_STR("kv_dtype", "bf16")),
                            RAD_NOWEIGHTS),
                  { w.qkv }, {});
-        if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != kKvBlock) return RAD_E_INVAL;
+        if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != core_bs) return RAD_E_INVAL;
+        /* The streamed store and the resolve (rad_block_ernie_dsa.h is the precedent). The
+         * resolve's sel_pitch is the selection row pitch kTopk: with one-token pages a selected
+         * token's block IS its slot, so the resolve rewrites each entry as `ring_slot * 1 + 0`. */
+        if (stream_core) {
+            op_kv_store_stream = rw(b, RAD_OP(b, "kv_store_streamed",
+                                              RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                         RAD_INT("head_dim", kHeadDim),
+                                                         RAD_INT("n_head_kv", 1),
+                                                         RAD_INT("block_size", core_bs),
+                                                         RAD_STR("kv_dtype", "bf16")),
+                                              RAD_NOWEIGHTS),
+                                    { w.qkv }, {});
+            if (!op_kv_store_stream) return RAD_E_INVAL;
+            op_resolve = kv_resolve_declare(b, g, out_caches->core, w.slots, w.length, kTopk);
+            if (!op_resolve) return RAD_E_INVAL;
+        }
 
         /* 3. Indexer query: LayerNorm(x; q_input_norm) -> wq_b -> FP8 per (token, head). */
         const char* qnw = nm.f("blk.%d.attn_idx_qnorm.weight", l);
@@ -445,7 +487,7 @@ struct Sdsa {
                       { w.iqq, w.iqs, w.gate }, { w.scores });
         op_select = rw(b, RAD_OP(b, "dsa_token_select",
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("topk", kTopk),
-                                            RAD_INT("window", 0), RAD_INT("block_size", kKvBlock),
+                                            RAD_INT("window", 0), RAD_INT("block_size", core_bs),
                                             RAD_INT("seqs", g.max_seqs)),
                                  RAD_NOWEIGHTS),
                        { w.scores }, { w.slots, w.length });
@@ -475,7 +517,7 @@ struct Sdsa {
         op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / g.world),
                                           RAD_INT("head_dim", kHeadDim),
-                                          RAD_INT("block_size", kKvBlock), RAD_F64("scale", kScale),
+                                          RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
                                           RAD_STR("dtype", "bf16"),
                                           RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
                                RAD_NOWEIGHTS),
@@ -498,6 +540,64 @@ struct Sdsa {
         return RAD_OK;
     }
 
+    /* The core store under the streaming ordering (core/kvstream/stage.h; the precedent is
+     * AttnGatedQ::store_cache / ::store_kv and rad_block_ernie_dsa.h). A streamed group writes its
+     * host mirror always and the ring slot only where the residency map names one; the stage wait
+     * goes immediately before the store, and a staged pass also stores at block-id identity, which
+     * is how the stage view is read. A cache-only pass (no attention) on a staged pass must not
+     * touch VRAM at all, so it writes the new chunk into the host mirror only. */
+    void store_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t T, bool cache_only) const {
+        if (!cb->stream) {
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            return;
+        }
+        const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
+        if (!op_kv_store_stream || !L.host || L.blocks <= 0) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
+                               "declared no kv_store_streamed row to write its host mirror with");
+            return;
+        }
+        if (cache_only && rad_kv_stage_layer(ctx, caches.core, cb, -1) != 0) {
+            RAD_ISSUE_N(ctx, op_kv_store_stream, T,
+                        bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                        praw(L.res, RAD_I32, L.blocks),
+                        praw2(L.host, RAD_U8, L.blocks, L.bbytes), RAD_NONE);
+            return;
+        }
+        const bool staged = kv_stage_wait(ctx, caches.core, cb, layer);
+        RAD_ISSUE_N(ctx, op_kv_store_stream, T,
+                    bcol(w.qkv, local_q, kHeadDim, T),
+                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                    praw(L.res, RAD_I32, L.blocks),
+                    praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
+        if (staged)
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+    }
+
+    /* The resolve between this layer's select and its attention, for ring passes only: a staged
+     * pass reads block ids directly and never resolves, and a covered pass's ids ARE its slots.
+     * `rows` is the selection's row count, which the pruned and tail variants narrow. */
+    void resolve_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t rows) const {
+        if (!cb->stream || rows <= 0 || cb->stream->covered) return;
+        if (kv_stage_layer(ctx, caches.core, cb, layer)) return;
+        const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
+        if (!op_resolve || !L.host || L.blocks <= 0 || L.slots <= 0) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
+                               "declared no kv_resolve for its selection");
+            return;
+        }
+        kv_resolve_issue(ctx, op_resolve, L, brow_slice(w.slots, 0, rows, kTopk),
+                         brow_slice(w.length, 0, rows, 1), caches.core, layer, rows);
+    }
+
     void step(RadCtx* ctx, const RadBatch* batch) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
@@ -509,9 +609,9 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: missing core/index KV batch or sequence bounds");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        /* The indexer group is dense_read and stays resident; only the core group streams. */
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         if (T > score_rows && S > 1 && (!op_cu_fill || !op_cu_add0 || !op_cu_add || S > g.max_seqs)) {
@@ -519,8 +619,10 @@ struct Sdsa {
             return;
         }
 
+        /* Both block tables span the same token range in their own page units: the indexer at
+         * kKvBlock, the core at core_bs (one token on the streamed path). */
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
@@ -528,9 +630,7 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        store_core(ctx, cb, T, false);
 
         /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
         if (!take_all) {
@@ -609,6 +709,10 @@ struct Sdsa {
             }
         }
 
+        /* 5b. Ring passes resolve the selection's block ids to ring slots between select and
+         * attention; a staged pass reads block ids directly and a covered pass's ids are slots. */
+        resolve_core(ctx, cb, T);
+
         /* 6. Attention, wo, and the reduction. */
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, T, bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
@@ -619,6 +723,7 @@ struct Sdsa {
                         brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
             attn_quant.step(ctx, T);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
@@ -635,15 +740,14 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: missing core/index KV batch");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        /* No attention launch on this pass, so no resolve and no stage-next: on a staged pass
+         * store_core writes the new chunk into the host mirror only. */
+        store_core(ctx, cb, T, true);
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
@@ -665,13 +769,12 @@ struct Sdsa {
             return;
         }
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         const bool take_all = (live_cols <= kTopk);
@@ -679,9 +782,7 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> score/select ->
          * attn) so transient scratch buffers (qin, iq, kw) never violate arena liveness. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        store_core(ctx, cb, T, false);
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, g.n_embd), RAD_W(w_qn_w),
                         RAD_W(w_qn_b), brows(w.qin.x, 1));
@@ -712,6 +813,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
                         pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
         }
+        resolve_core(ctx, cb, 1);
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, 1,
                         bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1),
@@ -724,6 +826,7 @@ struct Sdsa {
                         brows(w.attn.x, 1));
             attn_quant.step(ctx, 1);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, 1);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, g.n_embd, brows(w.out, 1), RAD_NONE);
     }
@@ -744,7 +847,7 @@ struct Sdsa {
             cb->block_table_pitch < 1 || ib->block_table_pitch < 1)
             return false;
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) return false;
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) return false;
         if (live_cols > kTopk) {
             const int64_t score_floats = score_rows * score_cols;
             const int64_t pack_rows = std::min<int64_t>(
@@ -769,13 +872,12 @@ struct Sdsa {
             return;
         }
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         const bool take_all = (live_cols <= kTopk);
@@ -783,9 +885,7 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> cu/pos ->
          * score/select -> attn) so every transient buffer stays within its planned live range. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        store_core(ctx, cb, T, false);
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_sel_in, S, brows(w.in.x, T), ids, brows(w.out, S));
             RAD_ISSUE_N(ctx, op_qnorm, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
@@ -825,6 +925,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
         }
+        resolve_core(ctx, cb, S);
         RAD_ISSUE_N(ctx, op_sel_q, S, bcol(w.qkv, 0, local_q, T), ids, brows(q_pruned, S));
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, S, brows(q_pruned, S), kv_cache(caches.core, layer),
@@ -835,6 +936,7 @@ struct Sdsa {
                         brows(w.slots, S), brows(w.length, S), brows(w.attn.x, S));
             attn_quant.step(ctx, S);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, S);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, S * g.n_embd, brows(w.out, S), RAD_NONE);
     }
