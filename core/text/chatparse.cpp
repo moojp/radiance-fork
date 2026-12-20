@@ -752,6 +752,11 @@ struct ReplyFormat::Impl {
     /* Each tag split into its core and the whitespace around it that is optional to match. */
     std::string open_core, open_trail, close_core, close_trail, ns_core, ns_trail, end_core,
                 end_trail, co_core, co_trail, section_open_core, section_close_core;
+    /* Muse-style channel headers: `to=RECIPIENT<|message|>`. When the reasoning and content
+     * openers share a prefix and suffix around recipient names, a reply may open on any
+     * recipient header (`to=NAME<|message|>`), e.g. a tool channel with no reasoning. */
+    bool        open_recipient = false;
+    std::string open_prefix, open_suffix;
     /* What begins a call in content. First the format's own opener: call_open's core, or
      * name_prefix when calls are not wrapped. A wrapped format also takes name_prefix alone,
      * second, since models often write a call without its wrapper; a wrapper written without
@@ -850,6 +855,36 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         m.text_markers.push_back(m.section_open_core);
         m.section_close_hit = m.text_markers.size();
         m.text_markers.push_back(m.section_close_core);
+    }
+    /* Muse's channels: reasoning_open and content_open are `to=self<|message|>` and
+     * `to=user<|message|>`, sharing `to=` and `<|message|>` around a recipient name. A reply may
+     * open on any recipient (`to=NAME<|message|>`), e.g. a tool call with no reasoning before it. */
+    if (!m.section_open_core.empty() && !m.open_core.empty() && !f.content_open.empty() &&
+        m.open_core.compare(0, 3, "to=") == 0 && f.content_open.compare(0, 3, "to=") == 0) {
+        const std::string& co = f.content_open;
+        const size_t max_pre = std::min(m.open_core.size(), co.size());
+        size_t pre = 0;
+        while (pre < max_pre && m.open_core[pre] == co[pre]) ++pre;
+        size_t suf = 0;
+        while (suf + pre < max_pre &&
+               m.open_core[m.open_core.size() - 1 - suf] == co[co.size() - 1 - suf])
+            ++suf;
+        auto name_slot = [](const std::string& s, size_t a, size_t b) {
+            if (a >= b) return false;
+            for (size_t i = a; i < b; ++i) {
+                const unsigned char c = (unsigned char)s[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'))
+                    return false;
+            }
+            return true;
+        };
+        if (pre >= 3 && suf > 0 && name_slot(m.open_core, pre, m.open_core.size() - suf) &&
+            name_slot(co, pre, co.size() - suf)) {
+            m.open_recipient = true;
+            m.open_prefix = m.open_core.substr(0, pre);
+            m.open_suffix = m.open_core.substr(m.open_core.size() - suf);
+        }
     }
     m.name_end = f.arg_name_suffix + f.arg_value_prefix;
     if (f.typed_tags()) m.name_end_json = f.arg_name_suffix + f.arg_json_value_prefix;
@@ -1499,6 +1534,8 @@ struct ReplyStream::Impl {
     /* literal match */
     std::string lhold;
     size_t      lpos = 0, trail = 0;
+    uint8_t     co_stage = 0;           /* St::ContentOpen: 0 prefix, 1 recipient, 2 suffix */
+    bool        co_named = false;
     /* a call being opened */
     St          origin = St::Text;
     /* `loose`: opened by something the grammar does not open a call with (name_prefix alone, or
@@ -2812,9 +2849,55 @@ struct ReplyStream::Impl {
 
         case St::ContentOpen: {
             const unsigned char c = (unsigned char)*p;
-            if (lpos < F.f.content_open.size() && (unsigned char)F.f.content_open[lpos] == c) {
+            if (!F.open_recipient) {
+                if (lpos < F.f.content_open.size() &&
+                    (unsigned char)F.f.content_open[lpos] == c) {
+                    lhold.push_back((char)c);
+                    if (++lpos == F.f.content_open.size()) {
+                        lhold.clear();
+                        answer_opened();
+                        st = after_think();
+                    }
+                    return p + 1;
+                }
+                /* Not the header: what was held is content (or the start of the document). */
+                st = after_think();
+                read_again(lhold);
+                lhold.clear();
+                return p;
+            }
+            const std::string& prefix = F.open_prefix;
+            const std::string& suffix = F.open_suffix;
+            if (co_stage == 0) {
+                if (lpos < prefix.size() && (unsigned char)prefix[lpos] == c) {
+                    lhold.push_back((char)c);
+                    if (++lpos == prefix.size()) {
+                        co_stage = 1;
+                        co_named = false;
+                    }
+                    return p + 1;
+                }
+            } else if (co_stage == 1) {
+                if (is_name_byte(c) && lhold.size() < prefix.size() + kFrameHold) {
+                    lhold.push_back((char)c);
+                    co_named = true;
+                    return p + 1;
+                }
+                if (co_named && !suffix.empty() && (unsigned char)suffix[0] == c) {
+                    lhold.push_back((char)c);
+                    trail = 1;
+                    if (trail == suffix.size()) {
+                        lhold.clear();
+                        answer_opened();
+                        st = after_think();
+                    } else {
+                        co_stage = 2;
+                    }
+                    return p + 1;
+                }
+            } else if (trail < suffix.size() && (unsigned char)suffix[trail] == c) {
                 lhold.push_back((char)c);
-                if (++lpos == F.f.content_open.size()) {
+                if (++trail == suffix.size()) {
                     lhold.clear();
                     answer_opened();
                     st = after_think();
@@ -3696,6 +3779,9 @@ struct ReplyStream::Impl {
     St after_no_block() {
         if (F.f.content_open.empty()) return after_think();
         lpos = 0;
+        trail = 0;
+        co_stage = 0;
+        co_named = false;
         return St::ContentOpen;
     }
     St after_think() const { return P.opt.response_format ? St::RfWs : St::Text; }

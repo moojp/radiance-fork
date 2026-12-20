@@ -3500,6 +3500,78 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+/* A tool turn with no reasoning opens directly on the tool's channel: the opening header is
+ * framing like the answer's, not content ahead of the call. */
+TEST(a_muse_tool_call_without_reasoning_drops_the_opening_channel_header) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = false;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK(strict);
+    CHECK_EQ(m.content, std::string());
+    CHECK_EQ(m.reasoning, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+    ++::radtest::checks();
+}
+
+/* Parallel calls with no reasoning drop the opening header and the between-section header. */
+TEST(a_muse_parallel_tool_calls_without_reasoning_drop_both_channel_headers) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Paris</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Tokyo</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = false;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK(strict);
+    CHECK_EQ(m.content, std::string());
+    CHECK_EQ(m.reasoning, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"Paris\"}"));
+    CHECK_EQ(m.calls[1].name, std::string("read"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"Tokyo\"}"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+    ++::radtest::checks();
+}
+
+/* Any recipient header may open a reply: commentary is content, and its header is dropped. */
+TEST(a_muse_reply_opening_on_the_commentary_channel_drops_its_header) {
+    for (bool tools : { false, true }) {
+        const auto rp = muse_parser(tools);
+        muse_reads(rp, " to=commentary<|message|>On it.", "On it.");
+        muse_reads(rp, "to=commentary<|message|>", "");
+    }
+}
+
+/* Text that only starts like another channel header stays content, whole or cut anywhere. */
+TEST(a_muse_reply_that_only_starts_like_a_tool_channel_header_is_unchanged) {
+    for (bool tools : { false, true }) {
+        const auto rp = muse_parser(tools);
+        for (const char* r : { "to=rea", "to=read", "to=read<|message", "to=read<|messages|>x",
+                               "to=read <|message|>x", "to=<|message|>x", "to=read<|message|" })
+            muse_reads(rp, r, r);
+        /* A recipient name past the bounded hold is content, not held forever. */
+        const std::string long_name = "to=" + std::string(300, 'a');
+        muse_reads(rp, long_name, long_name);
+    }
+}
+
 /* Parallel calls are separate assistant messages in the same turn: the channel header between
  * two call sections is framing, not answer content. */
 TEST(a_muse_parallel_tool_calls_drop_the_between_section_channel_header) {
