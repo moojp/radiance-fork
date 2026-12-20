@@ -1228,7 +1228,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
          * that saves a snapshot (every row reaped or cancelled, say) would leave the drafter's
          * window in the slot as the previous tenant's pages. Such a checkpoint is not committed
          * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
-        if (cfg_.checkpoint_draft_window && !cb) {
+        if (!cb) {
             for (const StepEntry& e : sched_.plan().e)
                 if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
                     sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
@@ -1241,7 +1241,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                     }
                 }
         }
-        ckpt_save_skip_ = cfg_.checkpoint_draft_window && !cb;
+        ckpt_save_skip_ = !cb;
         const int ss = save_checkpoints();
         ckpt_save_skip_ = false;
         RAD_TRY(ss);
