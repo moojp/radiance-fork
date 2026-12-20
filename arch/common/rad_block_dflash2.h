@@ -456,17 +456,22 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const int64_t K   = cfg.n_taps * g.n_embd;
         const char*   fwn = nm.f("dflash.fc.weight");
         if (!cfg.fc_mapped) RAD_ARCH_TRY(map_linear(b, fwn, { nm.ckpt("%s.fc.weight", ck) }));
-        /* Split only block fp8 (an MXFP4 GEMM's K split is its own), into equal shares of whole
-         * 16-byte words (the gather's unit). */
+        /* Split block fp8 (via declare_slice) or rotated int8 (via RAD_SHARD_ROW when share is a
+         * multiple of 128) into equal shares of whole 16-byte words. MXFP4 keeps fc whole because
+         * its K split is internal. */
         RadEncoding  fe{};
         const RadEncPlane* fsc = nullptr;
-        const bool fp8 = weight_enc(b, fwn, &fe) && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
+        const bool have_fe = weight_enc(b, fwn, &fe);
+        const bool fp8 = have_fe && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
                          !fe.transform[0] && fe.plane[0].dtype == RAD_F8E4M3 &&
                          (fsc = rad_enc_plane(&fe, "scale")) && fsc->block[0] == RAD_SCALE_GROUP &&
                          fsc->block[1] == RAD_SCALE_GROUP;
-        const int64_t share = (g.world > 1 && g.n_embd % RAD_SCALE_GROUP == 0 &&
+        const bool have_ag = g.world > 1 && rad_op_declared(b, "all_gather");
+        const int64_t share = (have_ag && g.n_embd % RAD_SCALE_GROUP == 0 &&
                                g.n_embd % g.world == 0 && (g.n_embd / g.world) % 8 == 0)
                                   ? g.n_embd / g.world : 0;
+        const bool i8h_shard = cfg.act_i8 && have_fe && linear_w8h_form(fe) != W8hForm::None &&
+                               share > 0 && (share % RAD_SCALE_GROUP) == 0;
         if (fp8 && share > 0) {
             const int64_t B  = RAD_SCALE_GROUP;
             const int64_t lo = share * g.rank / B * B;
@@ -476,6 +481,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             fc_off   = share * g.rank - lo;
             RAD_ARCH_TRY(w_fc.declare_slice(b, nm, nm.f("dflash.fc"), fwn, lo, hi, K,
                                             RAD_ACCESS_PER_TOKEN, grp_model()));
+            if (!w.cpart)
+                w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
+        } else if (i8h_shard) {
+            fc_share = share;
+            fc_rows  = share;
+            fc_off   = 0;
+            RAD_ARCH_TRY(w_fc.declare(b, nm, nm.f("dflash.fc"), share, K, RAD_ACCESS_PER_TOKEN,
+                                      RAD_SHARD_ROW, grp_model(), { nm.ckpt("%s.fc.weight", ck) },
+                                      {}, true));
             if (!w.cpart)
                 w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
         } else {

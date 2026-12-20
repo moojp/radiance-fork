@@ -1938,4 +1938,31 @@ TEST(the_muse_dflash_drafter_reads_its_own_yarn_keys) {
     }
 }
 
+/* At TP2 when n_embd / world is a multiple of 128, a rotated int8 dflash.fc.weight is
+ * row-sharded across ranks into df_cpart and gathered back into df_c. */
+TEST(museglimmer_dflash2_tp2_shards_rotated_i8_fc) {
+    MetaKV mk = muse_dflash2_meta();
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(false);
+        RadBuildCtx ctx = spec_ctx(rank, 2, 3);
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer::Model& m = museglimmer::g_model[rad_build_slot(&ctx)];
+        CHECK(m.have_df2);
+        CHECK_EQ(m.df2.fc_share, (int64_t)128);
+        CHECK_EQ(m.df2.fc_rows, (int64_t)128);
+        CHECK_EQ(m.df2.fc_off, (int64_t)0);
+        const RecWeight* fc = find_w(b, "dflash.fc.weight");
+        REQUIRE(fc != nullptr);
+        CHECK_EQ(fc->d.shape[0], (int64_t)128);
+        CHECK_EQ(fc->d.shard, (int)RAD_SHARD_ROW);
+        const RecBuf* cpart = find_b(b, "df_cpart");
+        REQUIRE(cpart != nullptr);
+        CHECK_EQ(cpart->d.shape[1], (int64_t)128);
+        auto v = run_draft_step(b, 1, rank, 2);
+        for (const auto& pass : v) CHECK(pass->step_fail.empty());
+        CHECK(count_issued(issued_ops(b, *v[1]), "all_gather") >= 1);
+    }
+}
+
 RAD_TEST_MAIN()
