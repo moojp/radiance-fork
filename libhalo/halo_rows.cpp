@@ -1824,6 +1824,14 @@ static const RadConstraint cGemmNtI8A8M16[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", HALO_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtQQuantFp8I8[] = {
+    C_LE("M", 64), C_DIV("K", HALO_FP8_BLOCK), C_DIV("N", 32), C_EQ("group", HALO_FP8_BLOCK),
+    C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtQRelu2HadI8g[] = {
+    C_LE("M", 64), C_DIV("K", HALO_FP8_BLOCK), C_DIV("N", HALO_FP8_BLOCK), C_EQ("group", HALO_FP8_BLOCK),
+    C_IN("dtype", "i8a8h"),
+};
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", HALO_FP8_BLOCK), C_DIV("N", HALO_FP8_BLOCK), C_EQ("group", HALO_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -4239,6 +4247,18 @@ ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
     "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C; int32 accumulation within a 128-K block, folded to f32 at its end. dtype i8a8h: the weight rotated by a 128-wide Hadamard, the 1/128 in its scale, against had_quant_act_i8g's activation",
     HALO_PRIO_GEMM_FP8_M16, cGemmNtI8A8M16, halo_rad_gemm_i8a8_m16, halo_rad_gemm_i8a8_m16_scratch, halo_rad_layout_i8_block, halo_rad_relayout_i8_block, nullptr, halo_rad_unrelayout_i8_block),
 
+ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
+    "int8 GEMM with fused per-32 E4M3 activation quantisation: zero-scratch single-workgroup GEMV (M<=8) and WMMA (M<=64) epilogue writing E4M3 codes, f32 scales (ue8m0 optional), and optional bf16 y",
+    "M <= 64; K a multiple of 128; N a multiple of 32; group 128; out_group 32; dtype i8a8h",
+    "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), E4M3 codes and f32 scales out (plus optional bf16 y); matches gemm_i8a8 + quant_act_fp8(group=32)",
+    HALO_PRIO_ONLY, cGemmNtQQuantFp8I8, halo_rad_gemm_i8a8_quant_fp8, nullptr, halo_rad_layout_i8_block, halo_rad_relayout_i8_block, nullptr, halo_rad_unrelayout_i8_block),
+
+ROW_DEV_NOTUNE("gemm_i8a8_relu2_had_i8g", "gemm_nt_q_relu2_had_i8g", "gemm",
+    "int8 GEMM with fused clamped relu^2 + FWHT-128 + int8 group-128 quantisation: zero-scratch single-workgroup 128-column GEMV (M<=8) and WMMA (M<=64) epilogue writing rotated i8 codes, f32 scales, and optional bf16 y",
+    "M <= 64; K a multiple of 128; N a multiple of 128; group 128; dtype i8a8h",
+    "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out (plus optional bf16 y); matches gemm_i8a8 + relu2_clamped_had_quant_i8g",
+    HALO_PRIO_ONLY, cGemmNtQRelu2HadI8g, halo_rad_gemm_i8a8_relu2_had_i8g, halo_rad_gemm_i8a8_relu2_had_i8g_scratch, halo_rad_layout_i8_block, halo_rad_relayout_i8_block, nullptr, halo_rad_unrelayout_i8_block),
+
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "gemm_fp8a8_tiled at INT8 codes: the same 128x128 prefill tile, the iu8 WMMA for the fp8 one and the weight's scale per row, eight a lane a tile in the fold",
     "the fp8 row's: any M; K and N multiples of 128",
@@ -5311,7 +5331,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
-                "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16", "add_rmsnorm_bf16",
+                "gemm_i8a8_nt_m16", "gemm_i8a8_quant_fp8", "gemm_i8a8_relu2_had_i8g", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16", "add_rmsnorm_bf16",
                 "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
                 "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
                 "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",

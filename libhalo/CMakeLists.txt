@@ -81,6 +81,7 @@ set(HALO_UNITS
   "halo_gemm_fp8_f32scale|"
   "halo_gemm_fp8a16_m1|"
   "halo_gemm_fp8a8|"
+  "halo_gemm_i8a8_fused|"
   "halo_gemm_iqr|"
   "halo_gemm_mxfp4a8_decode|"
   "halo_gemm_mxfp4a8_gated|"

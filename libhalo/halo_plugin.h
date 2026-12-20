@@ -767,6 +767,9 @@ int64_t halo_rad_gemm_mxfp4a8_m64_scratch(const RadArgs*);
 int halo_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 int halo_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t halo_rad_gemm_i8a8_m16_scratch(const RadArgs*);
+int halo_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int halo_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t halo_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
 int halo_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int halo_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (halo_logits_vocab.hip). */
