@@ -425,7 +425,8 @@ static thread_local std::unique_ptr<Model> probe_model;
 /* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
-static int probe_trunk(RadBuilder* b, Model& m) {
+static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                       int world) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
@@ -463,6 +464,24 @@ static int probe_trunk(RadBuilder* b, Model& m) {
         m.gdp_o_g8 = lay.gdp.out.probed_g8;
         break;
     }
+    const char* exp_split_opt =
+        rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
+    const bool can_width_split =
+        world > 1 && !ctx->expert_file_tier &&
+        (NemoChonkMoe::can_split_width(m.s.moe.expert_ff, world, RAD_SCALE_GROUP) ||
+         NemoChonkMoe::can_split_width(m.s.moe.expert_ff, world, 512));
+    bool use_width_split = can_width_split && !std::strcmp(exp_split_opt, "width");
+    if (!std::strcmp(exp_split_opt, "width") && !can_width_split && world > 1) {
+        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
+                        "experts across %d ranks under this configuration\n",
+                (long long)m.s.moe.expert_ff, world);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (use_width_split && (m.s.n_moe || m.want_mtp)) {
+        m.moe_cfg.n_expert = m.s.moe.experts;
+        m.moe_cfg.expert_base = 0;
+        m.moe_cfg.width_split = true;
+    }
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != 'E') continue;
         const int j = lay.bl.ffn_at;
@@ -483,6 +502,22 @@ static int probe_trunk(RadBuilder* b, Model& m) {
                                          &m.probed_moe0));
         m.probed_moe0_at = j;
         m.moe_cfg.expert_a8 = m.probed_moe0.cfg.expert_iqr || m.probed_moe0.cfg.expert_i8;
+        if (m.moe_cfg.width_split) {
+            const int64_t unit =
+                NemoChonkMoe::probed_width_unit(b, m.nm, j, m.moe_shape, m.probed_moe0.cfg);
+            const int ws_rc = NemoChonkMoe::configure_width_split(
+                m.g, m.moe_shape, unit, &m.moe_cfg, &m.probed_moe0.cfg);
+            if (ws_rc != RAD_OK) {
+                if (!std::strcmp(exp_split_opt, "width")) return ws_rc;
+                m.moe_cfg.width_split = false;
+                RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, ctx->rank, &m.moe_cfg));
+                m.probed_moe0.cfg.n_expert = m.moe_cfg.n_expert;
+                m.probed_moe0.cfg.expert_base = m.moe_cfg.expert_base;
+                m.probed_moe0.cfg.n_ff_exp = m.moe_shape.expert_ff;
+                for (int q = 0; q < 2; ++q)
+                    m.probed_moe0.cfg.ff_lo[q] = m.probed_moe0.cfg.ff_hi[q] = 0;
+            }
+        }
         break;
     }
     return RAD_OK;
@@ -738,7 +773,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
-    RAD_ARCH_TRY(probe_trunk(b, m));
+    RAD_ARCH_TRY(probe_trunk(b, m, meta, ctx, world));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.
@@ -1058,14 +1093,18 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(mistrallarge5)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
+static const char* const kExpertSplit[] = { "auto", "experts", "width" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
       "(world > 1 without vocab sharding), off always uses lm_head" },
+    { "expert-split", RAD_OPT_ENUM, "experts", kExpertSplit, 3,
+      "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
+      "width slices every expert across ranks (faster Flash decode)" },
 };
-extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" int rad_plugin_option_count(void) { return 2; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &kOptions[0] : nullptr;
+    return i >= 0 && i < 2 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
