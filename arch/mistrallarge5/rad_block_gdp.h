@@ -253,7 +253,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                  { w.in }, { w.qkv });
 
     const char* on = nm.f("blk.%d.gdp_out", l);
-    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
     const bool out_needs_x = out.reads_x && !(w.o.q8_fed && out.probed_i8);
     op_gate = op_norm = op_gain = op_gate_fused = 0;
     if (!out_needs_x && w.o.q8_fed && w.o.q8_rot && w.o.cq() && w.o.cs() && w.o.cg() == 128 &&

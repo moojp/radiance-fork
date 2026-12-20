@@ -408,6 +408,10 @@ struct Model {
     const WideWrite* tail_write = nullptr;
     WideReadout      readout{};
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
+    bool    gdp_o_i8 = false;
+    int64_t gdp_o_g8 = RAD_SCALE_GROUP;
+    MoeQ::Src probed_moe0{};
+    int       probed_moe0_at = -1;
     bool         want_mtp = false, have_mtp = false;
     Ml5Mtp       mtp{};
     Sdsa         mtp_sdsa{};
@@ -422,6 +426,7 @@ static thread_local std::unique_ptr<Model> probe_model;
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
 static int probe_trunk(RadBuilder* b, Model& m) {
+    bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
@@ -441,10 +446,45 @@ static int probe_trunk(RadBuilder* b, Model& m) {
                     m.nm.ckpt("layers.%d.ffn.ffn.w2.weight", j));
             return RAD_E_UNSUPPORTED;
         }
-        return RAD_OK;
+        found_dense = true;
+        break;
     }
     /* No dense FFN: the trunk's form is the mixers' business. */
-    m.g.w_bf16 = true;
+    if (!found_dense) m.g.w_bf16 = true;
+    m.gdp_o_i8 = m.trunk_i8;
+    m.gdp_o_g8 = m.trunk_g8;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.mixer != 'M') continue;
+        const int i = lay.bl.mix;
+        RAD_ARCH_TRY(lay.gdp.out.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.gdp_out", i),
+            { m.nm.ckpt("layers.%d.attention.wo.weight", i) }));
+        m.gdp_o_i8 = lay.gdp.out.probed_i8;
+        m.gdp_o_g8 = lay.gdp.out.probed_g8;
+        break;
+    }
+    for (Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        const char* pre = m.nm.ckpt("layers.%d", j);
+        RAD_ARCH_TRY(lay.moe.fc2.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
+            { m.nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
+        RAD_ARCH_TRY(lay.moe.shared.down.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
+            { m.nm.ckpt("%s.shared_experts.w2.weight", pre) }));
+        m.moe_cfg.ln_probed = true;
+        m.moe_cfg.ln_i8 = lay.moe.fc2.probed_i8;
+        m.moe_cfg.ln_g8 = lay.moe.fc2.probed_g8;
+        m.moe_cfg.sff_probed = true;
+        m.moe_cfg.sff_i8 = lay.moe.shared.down.probed_i8;
+        m.moe_cfg.sff_g8 = lay.moe.shared.down.probed_g8;
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.nm, m.g, j, m.moe_shape, m.moe_cfg, pre,
+                                         &m.probed_moe0));
+        m.probed_moe0_at = j;
+        m.moe_cfg.expert_a8 = m.probed_moe0.cfg.expert_iqr || m.probed_moe0.cfg.expert_i8;
+        break;
+    }
     return RAD_OK;
 }
 
@@ -503,7 +543,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (s.n_gdp) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
-        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.trunk_i8, m.trunk_g8));
+        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.gdp_o_i8, m.gdp_o_g8));
     }
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
@@ -829,7 +869,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ffn_reduce = lay.dense.needs_reduce();
         } else {
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, trunk_moe_cfg, m.moe_wire,
-                                         nm.ckpt("layers.%d", j)));
+                                         nm.ckpt("layers.%d", j),
+                                         j == m.probed_moe0_at ? &m.probed_moe0 : nullptr));
             u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
             ffn_reduce = lay.moe.needs_reduce();
             if (lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
