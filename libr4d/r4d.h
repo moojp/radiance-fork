@@ -399,7 +399,8 @@ void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long peer_flags5, long peer_flags6, long my_scratch,
                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                 long out, long n_elem, long dtype, long rank, long stream,
-                                long nblocks, long nthreads, long drain, long acq, long pub);
+                                long nblocks, long nthreads, long drain, long acq, long pub,
+                                long chain = 0);
 // r4d_ar_hc_write at four ranks: the 4-rank exact one-shot of `y` [M][n] bf16, in place, with
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r4d_ar_oneshot_4rank_exact, so the two (and the two-shots) may share

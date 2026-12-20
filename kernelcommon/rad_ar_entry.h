@@ -1731,7 +1731,11 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_8rank_exact)(const RadArgs* a, RadStream
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+#if RAD_AR_EXTENDED
+                                   c.pub, ar_chain(a, c.numel)));
+#else
                                    c.pub));
+#endif
     return RAD_OK;
 }
 
