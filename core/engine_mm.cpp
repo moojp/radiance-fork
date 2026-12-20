@@ -327,6 +327,14 @@ int Engine::run_encodes() {
         const int64_t plane_bytes = total_rows * n_embd * (int64_t)sizeof(uint16_t);
         void* span_ptr = (!typed.empty() && enc.span_rows)
             ? r0.ctx.buf_ptr(enc.span_rows) : nullptr;
+        if (!typed.empty()) {
+            bool need_span = false;
+            for (const TypedPart& t : typed)
+                for (size_t ty : t.it->types)
+                    if (ty != 1 && ty <= 3) { need_span = true; break; }
+            if ((enc.span_rows && !span_ptr) || (need_span && !span_ptr))
+                return finish_copies(RAD_E_STATE);
+        }
         const bool have_span = span_ptr != nullptr;
         const int64_t span_bytes = have_span
             ? 4 * n_embd * (int64_t)sizeof(uint16_t) : 0;
