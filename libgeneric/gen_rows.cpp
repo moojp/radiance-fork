@@ -2553,6 +2553,7 @@ extern "C" int rad_kernel_chain(int i) {
         "sigmoid_bf16",
         "silu_mul_bf16",
         "ssd_update_n128_bf16",
+        "swiglu_clamped_quant_fp8",
     };
     for (int k = 0; k < NELEM(kChained); ++k)
         if (!strcmp(n, kChained[k])) return 2;

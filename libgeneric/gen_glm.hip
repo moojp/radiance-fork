@@ -255,35 +255,39 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
                     limit, rows);
 }
 
+template <class CH = GenUnchained>
 __global__ void __launch_bounds__(256)
     swiglu_clamped_quant_kernel(const uint16_t* gu, uint16_t* y, uint8_t* q, float* s, long gp,
-                                long yp, long qp, long sp, int n, int nkb, float limit) {
-    const long r = blockIdx.x;
+                                long yp, long qp, long sp, int n, int nkb, float limit, long rows) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    for (int kb = wave; kb < nkb; kb += (int)(blockDim.x >> 5)) {
-        const int c0 = kb * 128 + lane * 4;
-        float v[4], m = 0.0f;
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        for (int kb = wave; kb < nkb; kb += (int)(blockDim.x >> 5)) {
+            const int c0 = kb * 128 + lane * 4;
+            float v[4], m = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = c0 + j;
-            v[j] = 0.0f;
-            if (c < n) {
-                const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
-                const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
-                const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
-                if (y) y[r * yp + c] = h;
-                v[j] = bf16_to_f32(h);
+            for (int j = 0; j < 4; ++j) {
+                const int c = c0 + j;
+                v[j] = 0.0f;
+                if (c < n) {
+                    const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
+                    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
+                    const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+                    if (y) y[r * yp + c] = h;
+                    v[j] = bf16_to_f32(h);
+                }
             }
-        }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
-        m = gen_wave_max32(m);
-        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
-        if (!lane) s[r * sp + kb] = sc;
-        const float inv = 1.0f / sc;
-        const uint32_t pk = gen_q8_pack4<false>(v[0], v[1], v[2], v[3], inv);
-        if (c0 < n) *(uint32_t*)(q + r * qp + c0) = pk;
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
+            m = gen_wave_max32(m);
+            const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+            if (!lane) s[r * sp + kb] = sc;
+            const float inv = 1.0f / sc;
+            const uint32_t pk = gen_q8_pack4<false>(v[0], v[1], v[2], v[3], inv);
+            if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, sizeof(pk));
+        }
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 int clamped_quant_body(const RadArgs* a, RadStream stream) {
@@ -297,18 +301,25 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     if (gen_geti_or(a, "group", 128) != 128 || n < 4 || n % 4 || n > INT_MAX / 2 ||
         !std::isfinite(limit) || limit <= 0 || !gu.data || !q.data || !sc.data || gu.rank != 2 ||
-        q.rank != 2 || sc.rank != 2 || gu.shape[0] < 1 || gu.shape[0] > 65535 ||
-        gu.shape[1] != 2 * n || q.shape[0] != gu.shape[0] || q.shape[1] != n ||
-        sc.shape[0] != gu.shape[0] || sc.shape[1] != nkb || gu.stride[1] != 1 || q.stride[1] != 1 ||
-        sc.stride[1] != 1 || gu.stride[0] < 2 * n || q.stride[0] < n || sc.stride[0] < nkb ||
+        q.rank != 2 || sc.rank != 2 || gu.shape[0] < 1 || gu.shape[1] != 2 * n ||
+        q.shape[0] != gu.shape[0] || q.shape[1] != n || sc.shape[0] != gu.shape[0] ||
+        sc.shape[1] != nkb || gu.stride[1] != 1 || q.stride[1] != 1 || sc.stride[1] != 1 ||
+        gu.stride[0] < 2 * n || q.stride[0] < n || sc.stride[0] < nkb ||
         (y && (y->rank != 2 || y->shape[0] != gu.shape[0] || y->shape[1] != n ||
                y->stride[1] != 1 || y->stride[0] < n)))
         return RAD_E_SHAPE;
+    const long rows = gu.shape[0];
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    return GEN_EMIT(stream, swiglu_clamped_quant_kernel, dim3((unsigned)gu.shape[0]), dim3(thr), 0,
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid));
+    if (gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows))
+        return GEN_EMIT(stream, swiglu_clamped_quant_kernel<r4dchain>, grid, dim3(thr), 0,
+                        (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
+                        (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
+                        q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
+    return GEN_EMIT(stream, swiglu_clamped_quant_kernel<GenUnchained>, grid, dim3(thr), 0,
                     (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
                     (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
-                    q.stride[0], sc.stride[0], (int)n, (int)nkb, limit);
+                    q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
 }
 
 __global__ void swiglu_oss_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
