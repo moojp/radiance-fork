@@ -550,6 +550,33 @@ TEST(the_museglimmer_iq8r_recipe_decides_the_model_it_was_written_for) {
                     "model.vision_tower.layers.3.attn.q_proj.weight" });
 }
 
+/* Muse Glimmer 1.5 uses IQ8R for both sets of linears and a separate U2 DFlash2 head. */
+TEST(the_museglimmer_1_5_iq8r_recipe_decides_the_trunk_and_the_drafter) {
+    Recipe r;
+    REQUIRE(load_shipped("museglimmer-1.5-30b-iq8r.recipe", &r));
+    CHECK_EQ(r.rules().size(), (size_t)16);
+    check_iq8r(r, { "blk.0.attn_q.weight", "blk.7.attn_gate.weight", "blk.51.attn_k.weight",
+                    "blk.3.attn_v.weight", "blk.3.attn_output.weight", "blk.0.ffn_gate_up.weight",
+                    "blk.51.ffn_down.weight", "dflash.fc.weight", "dflash.blk.0.attn_q.weight",
+                    "dflash.blk.4.attn_k.weight", "dflash.blk.4.attn_v.weight",
+                    "dflash.blk.4.attn_output.weight", "dflash.blk.0.ffn_gate_up.weight",
+                    "dflash.blk.4.ffn_down.weight" }, true);
+    const RecipeRule* head = r.match("output.weight");
+    REQUIRE(head != nullptr);
+    CHECK_EQ(head->quantizer, std::string("rtn"));
+    check_opts(head, { { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" },
+                       { "clamp", "sym" }, { "rule", "search" } });
+    CHECK(!has_key(head, "transform"));
+    check_rule(r, "dflash.draft_head.weight", "rtn",
+               { { "codes", "u2" }, { "zero", "u8" }, { "group", "128" },
+                 { "scale", "f16" }, { "rule", "search" } });
+    check_kept(r, { "blk.3.attn_norm.weight", "token_embd.weight", "output_norm.weight",
+                    "v.blk.0.qkv.weight", "v.proj.weight", "dflash.blk.0.attn_norm.weight",
+                    "dflash.norm.weight", "dflash.hidden_norm.weight", "dflash.sel_proj.weight",
+                    "dflash.sel_pred", "dflash.sel_succ", "dflash.blk.0.attn_conv_proj.weight",
+                    "dflash.blk.0.ffn_conv_proj.weight" });
+}
+
 /* Muse Glimmer IQ4R-V4 uses computed-MAD trellises across the trunk and a compact U3/U4
  * DFlash2. The target head, embedding, norms, vision, selector and convolutions remain BF16. */
 TEST(the_museglimmer_iq4r_v4_recipe_selects_the_trellis_trunk) {

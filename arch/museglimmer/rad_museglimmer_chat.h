@@ -1,30 +1,10 @@
-/* Muse Glimmer's reply format: the ATEM channel protocol its chat template renders.
+/* Muse Glimmer's generation prompt ends at `<|start|>assistant`. Each message opens with
+ * ` to=RECIPIENT<|message|>`. In 1.5, self is private reasoning, commentary is a visible
+ * update and user is the final answer. <|eom|> separates messages within a turn.
  *
- * The template's generation prompt ends at `<|start|>assistant`, so the model opens its own
- * channels: `<to=self>` reasoning first, then the answer:
- *
- *   to=self<|message|> ...reasoning... <|eom|><|start|>assistant to=user<|message|> ...answer...
- *
- * `reasoning_close` carries the whole channel transition, so the answer's own header is consumed
- * with the reasoning block's close and the content begins at the answer's first byte. A reply
- * that skips the reasoning opens on the answer's channel directly (`to=user<|message|> ...`);
- * `content_open` names that header so it is dropped there too.
- *
- * Tool calls are the template's ATEM dialect, emitted as their own assistant turn whose channel
- * names the tool (chat_template.jinja, render_atem):
- *
- *   to=self<|message|> ...reasoning... <|eom|><|start|>assistant to=NAME<|message|>
- *   <atem:function_calls>
- *   <atem:invoke name="NAME">
- *   <atem:parameter name="k">value</atem:parameter>
- *   </atem:invoke>
- *   </atem:function_calls>
- *
- * String parameters are written raw, everything else as JSON (the template's `tojson`); the
- * section opener is the constrained-decoding trigger, and it is also the reasoning break: a call
- * turn's channel header names the tool rather than `user`, so the answer's `reasoning_close`
- * does not match there and the reasoning block runs to the section, swallowing the `<|eom|>` and
- * the header.
+ * A turn can open directly on a tool. Each tool gets its own named recipient and ATEM
+ * section. The template writes strings verbatim between parameter tags, including any
+ * newlines, and other values as JSON. The declared reasoning_close describes self to user.
  */
 #pragma once
 #include "rad_builder.h"
@@ -55,7 +35,7 @@ inline const RadChatFormat* muse_chat_format() {
         x.arg_value_suffix = "</atem:parameter>";
         x.string_value = RAD_CHAT_VALUE_RAW;   /* the template writes string arguments raw */
         x.other_value = RAD_CHAT_VALUE_JSON;   /* booleans, numbers, arrays, objects as tojson */
-        x.value_newlines = 1;
+        x.value_newlines = 0;
         /* No grammar triggers: the reference deployment (vLLM's --tool-call-parser muse) runs
          * unconstrained and parses whatever the model writes. A trigger arms the lazy tool-call
          * grammar, and with the DFlash drafter the trigger fires mid-verify -- inside drafted

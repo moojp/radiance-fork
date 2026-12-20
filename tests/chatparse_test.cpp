@@ -3404,10 +3404,8 @@ TEST(a_long_reply_holds_a_constant_number_of_bytes) {
 
 /* ================================================================== Muse's channels
  *
- * The model opens its own channel after `<|start|>assistant`: ` to=self<|message|>` reasoning
- * first, or ` to=user<|message|>` straight into the answer when it does not reason
- * (arch/rad_museglimmer_chat.h). The header of an answer that follows reasoning is reasoning_close's;
- * the header of an answer that does not is content_open's. */
+ * The model chooses its first recipient after `<|start|>assistant` and can change recipients
+ * at each message boundary. */
 
 static std::shared_ptr<const ReplyParser> muse_parser(bool tools, bool extract = true) {
     static const json t = agent_tools();
@@ -3498,6 +3496,128 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     const std::string e = stream_all(*rp, reply);
     CHECK(e.empty());
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+TEST(muse_1_5_routes_each_message_to_its_recipient) {
+    const std::string next = "<|eom|><|start|>assistant ";
+    const std::string self = "to=self<|message|>Plan.";
+    const std::string update = "to=commentary<|message|>Checking.";
+    const std::string answer = "to=user<|message|> Done.<|eot|>";
+    const std::string quoted = " Example: <atem:function_calls><atem:invoke name=\"ping\">"
+                               "</atem:invoke></atem:function_calls>";
+    for (bool tools : { false, true }) {
+        const auto rp = muse_parser(tools);
+        muse_reads(rp, self + "<|eom|>", "", "Plan.");
+        muse_reads(rp, update + "<|eom|>", "Checking.");
+        muse_reads(rp, "\n " + update + next + answer, "Checking. Done.");
+        muse_reads(rp, self + next + update + next + answer, "Checking. Done.", "Plan.");
+        muse_reads(rp, update + next + self + next + answer, "Checking. Done.", "Plan.");
+        muse_reads(rp, self + quoted + next + answer, " Done.", "Plan." + quoted);
+        muse_reads(rp, self + quoted + "<|eom|>", "", "Plan." + quoted);
+        muse_reads(rp, "to=sel" + next + answer, "to=sel Done.");
+        muse_reads(muse_parser(tools, false), update + next + self + next + answer,
+                   "Checking.Plan. Done.");
+    }
+}
+
+TEST(muse_1_5_named_tool_messages_keep_their_raw_invocation_offsets) {
+    const auto rp = muse_parser(true), off = muse_parser(false);
+    REQUIRE(rp && off);
+    const std::string next = "<|eom|><|start|>assistant ";
+    const std::string self = "to=self<|message|>Plan." + next;
+    const std::string update = "to=commentary<|message|>Checking." + next;
+    const std::string read =
+        "to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">\na\n</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string ping =
+        "to=ping<|message|>\n<atem:function_calls>\n<atem:invoke name=\"ping\">\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    auto check = [&](const std::string& prefix, const std::string& content,
+                     const std::string& reasoning, bool two) {
+        const std::string reply = " " + prefix + read + (two ? next + ping : "") + "<|eot|>";
+        muse_reads(off, reply, content + read + (two ? ping : ""), reasoning);
+        const ReplyMessage m = reply_parse(*rp, reply);
+        check_stream_ok(*rp, reply);
+        CHECK_EQ(m.content, content);
+        CHECK_EQ(m.reasoning, reasoning);
+        REQUIRE_EQ(m.calls.size(), two ? 2u : 1u);
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(m.calls[0].at, reply.find("<atem:invoke"));
+        CHECK_EQ(m.calls[0].name, std::string("read"));
+        CHECK_EQ(m.calls[0].arguments, std::string(R"({"path":"\na\n"})"));
+        if (two) {
+            CHECK(m.calls[1].closed);
+            CHECK_EQ(m.calls[1].at, reply.rfind("<atem:invoke"));
+            CHECK_EQ(m.calls[1].name, std::string("ping"));
+            CHECK_EQ(m.calls[1].arguments, std::string("{}"));
+        }
+    };
+    check("", "", "", false);
+    check(update, "Checking.", "", false);
+    check(self + update, "Checking.", "Plan.", false);
+    check("", "", "", true);
+    check(self, "", "Plan.", true);
+}
+
+TEST(muse_1_5_atem_keeps_json_types_and_literal_headers_inside_values) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string literal = "<|eom|><|start|>assistant to=self<|message|>literal";
+    const std::string reply =
+        "to=configure<|message|><atem:function_calls>\n<atem:invoke name=\"configure\">\n"
+        "<atem:parameter name=\"verbose\">true</atem:parameter>\n"
+        "<atem:parameter name=\"nothing\">null</atem:parameter>\n"
+        "<atem:parameter name=\"level\">2.5</atem:parameter>\n"
+        "<atem:parameter name=\"tags\">[\"a\",\"b\"]</atem:parameter>\n"
+        "<atem:parameter name=\"extra\">{\"x\":1}</atem:parameter>\n"
+        "<atem:parameter name=\"label\">" + literal + "</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    muse_reads(muse_parser(false), reply, reply);
+    const ReplyMessage m = reply_parse(*rp, reply);
+    check_stream_ok(*rp, reply);
+    CHECK(m.reasoning.empty() && m.content.empty());
+    REQUIRE_EQ(m.calls.size(), 1u);
+    CHECK(m.calls[0].closed);
+    const json want = { {"verbose", true}, {"nothing", nullptr}, {"level", 2.5},
+                        {"tags", {"a", "b"}}, {"extra", {{"x", 1}}}, {"label", literal} };
+    CHECK(json::parse(m.calls[0].arguments) == want);
+
+    for (const char* cut : { "\n</atem:invoke>", "\n</atem:function_calls>" }) {
+        const std::string partial = reply.substr(0, reply.find(cut));
+        muse_reads(muse_parser(false), partial, partial);
+        auto stream = rp->open();
+        stream->feed(partial, nullptr);
+        stream->finish(nullptr);
+        check_stream_ok(*rp, partial);
+        REQUIRE_EQ(stream->message().calls.size(), 1u);
+        CHECK(!stream->message().calls[0].closed);
+        CHECK_EQ(stream->content_with_open_call(partial), partial.substr(partial.find("<atem:invoke")));
+    }
+}
+
+TEST(muse_1_5_replays_unconfirmed_recipients_and_ignores_headers_in_prose) {
+    for (bool tools : { false, true }) {
+        const auto rp = muse_parser(tools);
+        const std::string long_prefix = "to=" + std::string(160, 'a') + "<|message|>";
+        muse_reads(rp, long_prefix, long_prefix);
+        for (const char* text : { "to=commentary<|mess", "to=read<|message|>only text",
+                                  "to=read<|message|><atem:function_call", "to=<|message|>",
+                                  "say to=self<|message|> or to=commentary<|message|>",
+                                  "<|start|>assistant to=user<|message|>literal",
+                                  "prefix<|eom|><|start|>assistant to=comment" }) {
+            muse_reads(rp, text, text);
+            muse_reads(rp, std::string("to=commentary<|message|>") + text, text);
+            muse_reads(rp, std::string("to=self<|message|>") + text, "", text);
+        }
+    }
+}
+
+TEST(muse_1_5_recipient_parsing_requires_the_full_marker_set) {
+    ChatFormat f = abi_format(museglimmer::muse_chat_format());
+    const std::string update = "to=commentary<|message|>Checking.<|eom|>";
+    f.section_close = "</other>";
+    muse_reads(parser_of(f, {}), update, update);
 }
 
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent

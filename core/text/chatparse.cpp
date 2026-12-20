@@ -804,6 +804,7 @@ struct ReplyFormat::Impl {
     /* reasoning_anywhere: content is also scanned for a later block's opener and a stray close,
      * after the call openers (text_think) or alone when the request has no calls (think_only). */
     Dfa text_think, think_only;
+    bool muse = false;   /* recipient headers at the start of each assistant message */
     /* Harmony (GPT-OSS): header terminator and body terminator automata. */
     Dfa harmony_hdr, harmony_body;
 };
@@ -827,6 +828,17 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     std::shared_ptr<ReplyFormat> r(new ReplyFormat());
     Impl& m = *r->impl_;
     m.f = f;
+    m.muse = f.reasoning_in_prompt == ChatThink::Never && !f.reasoning_anywhere &&
+             f.reasoning_open == "to=self<|message|>" &&
+             f.reasoning_close == "<|eom|><|start|>assistant to=user<|message|>" &&
+             f.content_open == "to=user<|message|>" && f.message_open.empty() &&
+             f.reasoning_breaks.size() == 1 && f.reasoning_breaks[0] == f.section_open &&
+             f.section_open == "<atem:function_calls>" &&
+             f.section_close == "</atem:function_calls>" &&
+             f.call_open == "<atem:invoke " && f.call_end == "</atem:invoke>" &&
+             f.call_close.empty() && f.name_prefix == "name=\"" && f.name_suffix == "\">" &&
+             f.arg_prefix == "<atem:parameter name=\"" && f.arg_name_suffix == "\">" &&
+             f.arg_value_prefix.empty() && f.arg_value_suffix == "</atem:parameter>";
     if (f.harmony()) {
         m.harmony_hdr.build({ "<|message|>", "<|end|>", "<|call|>", "<|return|>" });
         m.harmony_body.build({ "<|end|>", "<|call|>", "<|return|>", "<|start|>" });
@@ -980,6 +992,11 @@ struct Tool {
  * one or this long, whichever is longer. */
 constexpr size_t kCloseWs   = 24;
 constexpr size_t kLookName  = 64;
+
+/* A function name the grammar does not know is still read as a call, up to this long. */
+constexpr size_t kMaxLooseName = 1024;
+/* And what a loose opener may hold in all before it is known to be a call. */
+constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
 
 /* DeepSeek-V4.1's unconstrained output has been seen to write DSML tags with the typed argument
  * tags but without the `invoke` prefix on the first call (`<skill_view">`), or with a bare
@@ -1172,6 +1189,8 @@ size_t ReplyParser::hold_bound() const {
     size_t frame = 0;
     if (!F.f.message_open.empty())
         frame = F.f.message_open.size() + std::max(F.open_core.size(), F.f.content_open.size());
+    if (F.muse)
+        frame = F.close_core.size() + kMaxLooseName + kCloseWs + F.section_open_core.size();
     /* A value's suffix held while what follows decides it (St::ValClose): whitespace, then the
      * next argument's tag and name, or the call's close, whitespace, and the wrapper's close or
      * the next call's opener, whitespace and name. */
@@ -1421,11 +1440,6 @@ enum class St : uint8_t {
     ObjAfter,     /* after a value: whitespace, then `,` or a closing bracket */
     ObjEnd,       /* after the object: whitespace, then call_end */
 };
-
-/* A function name the grammar does not know is still read as a call, up to this long. */
-constexpr size_t kMaxLooseName = 1024;
-/* And what a loose opener may hold in all before it is known to be a call. */
-constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
 }  /* namespace */
 
 struct ReplyStream::Impl {
@@ -1434,7 +1448,7 @@ struct ReplyStream::Impl {
     explicit Impl(const ReplyParser::Impl& p) : P(p), F(p.fmt->impl()) {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
-        think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        think_hold_on = !F.muse && P.calls && !F.f.reasoning_breaks.empty();
         harmony_init();
         frame_init();
         if (P.anywhere) {
@@ -2821,6 +2835,8 @@ struct ReplyStream::Impl {
                 }
             } else if ((size_t)hit == F.section_open_hit) {
                 open_section();
+                /* Skip ATEM's newline before the first invocation as between invocations. */
+                if (F.muse) st = St::AfterCall;
             } else if ((size_t)hit == F.section_close_hit) {
                 if (!section_active) {
                     lenient();
@@ -3531,6 +3547,7 @@ struct ReplyStream::Impl {
     }
 
     St after_lead() {
+        if (F.muse) return after_think();   /* the frame already tried the initial recipient */
         if (F.f.has_reasoning() && P.opt.extract_reasoning)
             return F.open_core.empty() ? St::Think : St::ThinkOpen;
         return after_no_block();
@@ -3614,6 +3631,12 @@ struct ReplyStream::Impl {
     static constexpr size_t kMaxEnvHead = kMaxLooseName + 64;
 
     void frame_init() {
+        if (F.muse) {
+            fr_on = true;
+            fr = Fr::Head;
+            fr_lead['<'] = true;
+            return;
+        }
         const std::string& h = F.f.message_open;
         fr_env = P.calls && F.f.args_envelope();
         fr_on = !h.empty() || fr_env;
@@ -3655,6 +3678,88 @@ struct ReplyStream::Impl {
     void fr_again(const std::string& s) {
         for (char x : s) fr_byte(x);
     }
+    /* A false prefix can itself end at the start of a real boundary. */
+    void fr_miss() {
+        fr = Fr::Scan;
+        const std::string again = fh.substr(1);
+        fr_pass(std::string_view(fh).substr(0, 1));
+        fh.clear();
+        fr_again(again);
+    }
+
+    /* Only the initial recipient may omit the EOM and assistant prefix. Keep an unconfirmed
+     * header on the previous channel until the recipient and (for tools) section are known. */
+    static constexpr std::string_view kMuseEom = "<|eom|>";
+    static constexpr std::string_view kMuseNext = "<|eom|><|start|>assistant ";
+    bool muse_raw_section = false;   /* tools off: leave the whole ATEM message literal */
+
+    void muse_flush_body(bool closed) {
+        /* An explicit EOM closes self, so a deferred section inside it was a quotation.
+         * Without EOM, finish_all still handles a bare call after unclosed reasoning. */
+        if (closed && st == St::ThinkHeld) {
+            think_out(held.data(), held.size());
+            held.clear();
+            st = St::Think;
+        }
+        /* A partial delimiter at a message boundary belongs to the preceding body. */
+        if (st == St::Think || st == St::Text) {
+            if (st == St::Think) think_out(hold.data(), hold.size());
+            else text_out(hold.data(), hold.size());
+            hold.clear();
+            ds = 0;
+        }
+    }
+
+    /* True while the prefix is viable or has just completed, false to replay it. */
+    bool muse_header() {
+        static constexpr std::string_view message = "<|message|>";
+        std::string_view s(fh);
+        if (muse_raw_section) {
+            if (s != F.f.section_close) return starts(F.f.section_close, s);
+            muse_raw_section = false;
+            fr_pass(s);
+            fh.clear();
+            return true;
+        }
+        if (fr == Fr::Scan) {
+            if (s == kMuseEom) {
+                fr_flush();
+                if (section_active || (st == St::ThinkHeld && held_in_arg)) return false;
+            }
+            if (!s.starts_with(kMuseNext)) return starts(kMuseNext, s);
+            s.remove_prefix(kMuseNext.size());
+        }
+        const std::string_view header = s;
+        if (!s.starts_with("to=")) return starts("to=", s);
+        s.remove_prefix(3);
+        const size_t n = s.find('<');
+        if (n == std::string_view::npos)
+            return s.empty() || (s.size() <= kMaxLooseName && is_name_byte((unsigned char)s.back()));
+        if (!n) return false;
+        const std::string_view recipient = s.substr(0, n);
+        s.remove_prefix(n);
+        if (!s.starts_with(message)) return starts(message, s);
+        const bool self = recipient == "self";
+        std::string_view pass;
+        if (!self && recipient != "user" && recipient != "commentary") {
+            s.remove_prefix(message.size());
+            size_t ws = 0;
+            while (ws < s.size() && is_ws((unsigned char)s[ws])) ++ws;
+            if (ws > kCloseWs) return false;
+            s.remove_prefix(ws);
+            if (s != F.f.section_open) return starts(F.f.section_open, s);
+            muse_raw_section = !P.calls;
+            pass = P.calls ? s : header;
+        }
+        fr_drop(fh.size() - pass.size());
+        muse_flush_body(true);
+        st = self && P.opt.extract_reasoning ? St::Think : after_think();
+        post_call = false;
+        if (!pass.empty()) fr_pass(pass);
+        fh.clear();
+        fr = Fr::Scan;
+        return true;
+    }
 
     void frame_feed(std::string_view in) {
         size_t i = 0;
@@ -3672,10 +3777,12 @@ struct ReplyStream::Impl {
     }
 
     void frame_finish() {
+        const bool muse_eom = F.muse && fh == kMuseEom;
         switch (fr) {
         case Fr::Scan: case Fr::Head: case Fr::EnvHead:
             /* an unfinished header or envelope head: as written */
-            fr_pass(fh);
+            if (muse_eom) fr_drop(fh.size());
+            else fr_pass(fh);
             break;
         case Fr::EnvTail:
             fr_drop(fh.size());
@@ -3687,6 +3794,7 @@ struct ReplyStream::Impl {
         fh.clear();
         fr = Fr::Scan;
         fr_flush();
+        if (F.muse) muse_flush_body(muse_eom);
     }
 
     /* The envelope's head as held: still undecided, or what it turned out to be. */
@@ -3751,6 +3859,12 @@ struct ReplyStream::Impl {
 
     void fr_byte(char ch) {
         const unsigned char c = (unsigned char)ch;
+        if (F.muse) {
+            if (fr == Fr::Head && fh.empty() && is_ws(c)) { fr_pass({ &ch, 1 }); return; }
+            fh.push_back(ch);
+            if (!muse_header()) fr_miss();
+            return;
+        }
         const std::string& h = F.f.message_open;
         switch (fr) {
         case Fr::Scan: {
@@ -3765,10 +3879,7 @@ struct ReplyStream::Impl {
                 return;
             }
             if (starts(h, fh) || (fr_env && starts(F.f.name_suffix, fh))) return;
-            const std::string again = fh.substr(1);
-            fr_pass(std::string_view(fh).substr(0, 1));
-            fh.clear();
-            fr_again(again);
+            fr_miss();
             return;
         }
         case Fr::Head: {
