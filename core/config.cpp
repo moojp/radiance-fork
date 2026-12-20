@@ -1179,12 +1179,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "doubles the probe interval, up to N doublings; a move starts it\n"
                 "over. 0 (default) keeps the interval, at most 8", &Config::draft_probe_backoff, 0, 8),
         opt_bool("--draft-hybrid", "MODE",
-                "off (default) | on -- beside a chain draft head (serial or\n"
+                "on (default) | off -- beside a chain draft head (serial or\n"
                 "block, not a tree), a sequence whose prompt lookup matches at\n"
                 "least --draft-hybrid-match tokens back verifies the lookup's\n"
                 "proposal instead of the head's, and its next step is planned\n"
                 "after the commit. The output is the same",
-                &Config::draft_hybrid, "on", "off", "off or on"),
+                &Config::draft_hybrid, "on", "off", "on or off"),
         opt_int("--draft-hybrid-match", "N",
                 "the lookup match --draft-hybrid needs, in tokens (default 8,\n1 to 256)",
                 &Config::draft_hybrid_match, 1, 256),
@@ -1219,7 +1219,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    block decides the whole chain at once (Block Verification, arXiv\n"
                 "                                    2403.10444; switches --draft-coupling on); traversal decides a\n"
                 "                                    root-to-leaf path bottom-up (Traversal Verification, arXiv\n"
-                "                                    2505.12398; needs --draft-coupling on). The same output law in\n"
+                "                                    2505.12398; switches --draft-coupling on). The same output law in\n"
                 "                                    every mode, more drafts accepted per step in block and traversal",
                 parse_draft_verify,
                 [](const Config& c) { return std::string(c.draft_verify_block ? "block" : c.draft_verify_traversal ? "traversal" : "token"); }),
@@ -1228,8 +1228,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    the step once the product of the head's probabilities along it falls\n"
                 "                                    below --draft-depth-stop, and the next verify carries only the drafts\n"
                 "                                    made (1 .. --draft-depth-max). Same output law (the rule reads the\n"
-                "                                    draft's own laws only); switches --draft-coupling on (an explicit\n"
-                "                                    off is refused) and needs --draft-window fixed (both choose the\n"
+                "                                    draft's own laws only); switches --draft-coupling and traversal\n"
+                "                                    verification on (an explicit coupling off is refused; an explicit\n"
+                "                                    --draft-verify token|block wins) and needs --draft-window fixed (both choose the\n"
                 "                                    depth, so they are not served together)",
                 &Config::draft_depth_adaptive, "adaptive", "fixed", "fixed or adaptive"),
         opt_int_z("--draft-depth-max", "N", "--draft-depth adaptive: the deepest chain (default 0 =\nnum-speculative-tokens)",
@@ -2095,6 +2096,7 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+        if (!c->given.count("--draft-verify")) c->draft_verify_traversal = true;
     }
     if (c->draft_depth_load) {
         if (!c->draft_depth_adaptive) {
@@ -2116,10 +2118,13 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         c->draft_coupling = true;
     }
-    if (c->draft_verify_traversal && !c->draft_coupling) {
-        RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
-                "law Q, which only a coupled draft carries");
-        return RAD_E_INVAL;
+    if (c->draft_verify_traversal) {
+        if (c->given.count("--draft-coupling") && !c->draft_coupling) {
+            RAD_ERR("--draft-verify traversal needs the coupled drafting (--draft-coupling on); "
+                    "--draft-coupling off contradicts it");
+            return RAD_E_INVAL;
+        }
+        c->draft_coupling = true;
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */

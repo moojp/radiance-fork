@@ -194,6 +194,9 @@ struct Fixture {
         /* Exercise scheduler ordering with the historical arrival-order policy unless a case
          * asks for Throughput; serving defaults to Throughput since the scheduler cleanup. */
         cfg.sched_policy = Config::SchedPolicy::Latency;
+        /* Serving enables the prompt-lookup hybrid by default; scheduler cases start with the
+         * plain head and enable it explicitly where they test it. */
+        cfg.draft_hybrid = false;
         /* Serving spans start at the prompt's first token; the scheduler cases below test the
          * explicit boundary rules from their historical off baseline. */
         cfg.prefill_span_first = false;

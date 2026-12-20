@@ -602,7 +602,7 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK(!d.draft_depth0);
-    CHECK(!d.draft_hybrid);
+    CHECK(d.draft_hybrid);
     CHECK(!d.dspark_walk);
     CHECK_EQ(d.draft_probe, 16);
     CHECK_EQ(d.draft_probe_backoff, 0);
@@ -1355,9 +1355,9 @@ TEST(the_draft_window_is_fixed_or_adaptive) {
     CHECK_EQ(std::string(draft_window_name(DraftWindow::Fixed)), std::string("fixed"));
 }
 
-/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting on (its rule reads
- * the draft's laws), excludes the fixed block verify and --draft-window adaptive, and takes its knobs
- * in range. */
+/* --draft-depth is fixed unless asked for. adaptive switches the coupled drafting and traversal
+ * verification on (its rule reads the draft's laws), excludes block verify and --draft-window
+ * adaptive, and takes its knobs in range. */
 TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     Config c;
     CHECK_EQ(parse({}, &c), RAD_OK);
@@ -1376,6 +1376,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
+    CHECK(a.draft_verify_traversal);
     CHECK_EQ(a.draft_depth_max, 6);
     CHECK_EQ(a.draft_depth_min, 2);
     CHECK_EQ(a.draft_depth_lag, 0);
@@ -1385,6 +1386,11 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
+    {
+        Config tok;
+        CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-verify", "token" }, &tok), RAD_OK);
+        CHECK(tok.draft_depth_adaptive && tok.draft_coupling && !tok.draft_verify_traversal);
+    }
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
@@ -1469,8 +1475,8 @@ TEST(the_draft_suffix_flags_default_off_and_parse) {
 }
 
 
-/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse. block
- * implies the coupled drafting and refuses coupling off; traversal needs the coupling and says so. */
+/* --draft-verify is token (alias rowwise) unless asked for; block and traversal parse and both
+ * imply the coupled drafting, refusing an explicit --draft-coupling off. */
 TEST(the_draft_verify_is_token_block_or_traversal) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
@@ -1482,9 +1488,10 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK(!c.draft_verify_traversal);
     CHECK(c.draft_coupling);
     Config t;
-    CHECK_EQ(parse({ "--draft-coupling", "on", "--draft-verify", "traversal" }, &t), RAD_OK);
+    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &t), RAD_OK);
     CHECK(t.draft_verify_traversal);
     CHECK(!t.draft_verify_block);
+    CHECK(t.draft_coupling);
     CHECK_EQ(parse({ "--draft-verify", "rowwise" }, &t), RAD_OK);
     CHECK(!t.draft_verify_traversal);
     CHECK_EQ(parse({ "--draft-verify", "token" }, &t), RAD_OK);
@@ -1495,8 +1502,7 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK_EQ(parse({ "--draft-verify" }, &b), RAD_E_INVAL);
     Config off;
     CHECK_EQ(parse({ "--draft-verify", "block", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
-    Config nocouple;
-    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &nocouple), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-verify", "traversal", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
 }
 
 /* --draft-coupling is off unless asked for, and only off and on parse: a misspelt value must not

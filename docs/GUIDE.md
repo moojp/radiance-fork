@@ -141,7 +141,10 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
-| `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
+| `draft-coupling` | off / implied | Maximal-coupling verification; `draft-depth: adaptive` and `draft-verify: traversal|block` switch it on automatically |
+| `draft-verify` | token | `token`, `block`, or `traversal`; `draft-depth: adaptive` defaults to traversal unless token/block is explicit |
+| `draft-hybrid` | `on` | Prompt-lookup hybrid beside a chain drafter; same output law, lookup proposal at long matches |
+| `draft-depth` | fixed | `fixed` or `adaptive`; adaptive switches coupling+traversal on and cuts the chain at `draft-depth-stop` |
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
