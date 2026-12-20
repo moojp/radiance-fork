@@ -170,15 +170,6 @@ __device__ __forceinline__ void mx_e2m1x8_to_f16x8(uint32_t wv, uint32_t& h0, ui
     h3 = __builtin_amdgcn_perm(ho, he, 0x070C030Cu);
 }
 
-__device__ __forceinline__ v16hf mx_e4m3x16_to_v16hf(halo_u32x4 v) {
-    union { uint32_t u[8]; v16hf f; } q;
-    mx_e4m3x4_to_f16x4(v[0], q.u[0], q.u[1]);
-    mx_e4m3x4_to_f16x4(v[1], q.u[2], q.u[3]);
-    mx_e4m3x4_to_f16x4(v[2], q.u[4], q.u[5]);
-    mx_e4m3x4_to_f16x4(v[3], q.u[6], q.u[7]);
-    return q.f;
-}
-
 __device__ __forceinline__ v16hf mx_e2m1x16_to_v16hf(uint32_t dw0, uint32_t dw1) {
     union { uint32_t u[8]; v16hf f; } q;
     mx_e2m1x8_to_f16x8(dw0, q.u[0], q.u[1], q.u[2], q.u[3]);
@@ -1062,35 +1053,47 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
     if (CH::on) halo_chain_done();
 }
 
-/* ---- Prefill Kernel (4 waves = 128 threads, 16x64 FP16 WMMA per expert) ----------------------- */
+/* ---- Prefill Kernel (4 waves = 128 threads, 32x64 FP16 WMMA with coalesced LDS staging) -------
+ *
+ * Each 4-wave workgroup owns a 32x64 tile (BM=32 rows, BN=64 cols; each wave computes 2x1 WMMA
+ * tiles = 32x16 outputs). All 128 threads cooperatively stage K=128 (4 MXFP4 groups) of:
+ *   - W (64x64 B coalesced along K, 2 uint4 loads/thread -> zero 2 KiB stride L1 thrashing)
+ *   - A (32x128 B coalesced along K, unpacked E4M3->FP16 ONCE cooperatively into bank-conflict-
+ *     free LDS -> 4x-8x fewer E4M3 unpacks)
+ * Next K=128 block is register-prefetched before the 16-WMMA inner loop to overlap DRAM with
+ * tensor-core math. Rows <= 16 skip the second 16-row half (has_m1 == false) at zero overhead. */
 constexpr int MX_WMMA_BN = 64;
 
-__device__ __forceinline__ void mx_exact8_f16(const uint32_t fa[2][8], const uint32_t fw[2][8],
-                                              int h, float* sub) {
-#pragma unroll
-    for (int ee = 0; ee < 8; ++ee) {
-        const int r = 2 * ee + h;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < 2; ++c)
-#pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                const uint32_t dw = __shfl_sync(0xFFFFFFFFFFFFFFFFull, fa[c][d], r);
-                s = __fmaf_rn(mx_f16_lo(dw), mx_f16_lo(fw[c][d]), s);
-                s = __fmaf_rn(mx_f16_hi(dw), mx_f16_hi(fw[c][d]), s);
-            }
-        sub[ee] = s;
-    }
+__device__ __forceinline__ v16hf mx_u4x2_to_v16hf(uint4 a, uint4 b) {
+    union { uint32_t u[8]; v16hf f; } q;
+    q.u[0] = a.x; q.u[1] = a.y; q.u[2] = a.z; q.u[3] = a.w;
+    q.u[4] = b.x; q.u[5] = b.y; q.u[6] = b.z; q.u[7] = b.w;
+    return q.f;
 }
 
-template <int AGroup, bool RELU2_FP8 = false, class CH = HaloUnchained>
-__global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
+template <int AGroup, int BM, bool RELU2_FP8 = false, class CH = HaloUnchained>
+__global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx_moe_wmma_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     void* __restrict__ out_ptr, float* __restrict__ qs_out, MxMeta m) {
+    static_assert(BM == 32 || BM == 64, "supported BM values");
+    constexpr int NW = (BM == 64) ? 8 : 4;
+    constexpr int kThreads = NW * 32;
+    constexpr int kWLoads = (BM == 64) ? 1 : 2;
+    constexpr int kAfRowVecs = 17; /* 16 uint4s + 1 padding -> 0 LDS bank conflicts */
+    constexpr int kWRowVecs  = 5;  /* 4 uint4s + 1 padding  -> 0 LDS bank conflicts */
     if (CH::on) halo_chain_wait();
 
-    __shared__ float s_out[RELU2_FP8 ? 16 : 1][RELU2_FP8 ? 64 : 1];
+    __shared__ alignas(16) union {
+        struct {
+            uint4 af[BM][kAfRowVecs];      /* 8704 B (BM=32) / 17408 B (BM=64) */
+            uint4 w[MX_WMMA_BN][kWRowVecs];/* 5120 B */
+            float as[BM][4];               /*  512 B (BM=32) /  1024 B (BM=64) */
+            uint32_t ws[MX_WMMA_BN];       /*  256 B */
+        } st;
+        float out[RELU2_FP8 ? BM : 1][RELU2_FP8 ? MX_WMMA_BN : 1];
+    } smem;
+    __shared__ int s_ar[BM];
 
     uint16_t* const y = (uint16_t*)out_ptr;
     uint8_t* const q_out = (uint8_t*)out_ptr;
@@ -1098,16 +1101,19 @@ __global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wy = (BM == 64) ? (wave >> 2) : 0; /* 0..1 */
+    const int wx = wave & 3;                     /* 0..3 */
+    const int r_wave = wy * 32;
     const int h = lane >> 4, c = lane & 15;
     const int col0 = (int)blockIdx.x * MX_WMMA_BN;
-    const int n = col0 + 16 * wave + c;
+    const int n = col0 + 16 * wx + c;
 
     if ((int)blockIdx.y >= m.experts) {
         if ((int)blockIdx.y == m.experts) {
             if constexpr (RELU2_FP8)
-                mx_zero_tail_fp8<MX_WMMA_BN, 128>(q_out, qs_out, off, col0, tid, m);
+                mx_zero_tail_fp8<MX_WMMA_BN, kThreads>(q_out, qs_out, off, col0, tid, m);
             else
-                mx_zero_tail<MX_WMMA_BN, 128>(y, off, col0, tid, m);
+                mx_zero_tail<MX_WMMA_BN, kThreads>(y, off, col0, tid, m);
         }
         if (CH::on) halo_chain_done();
         return;
@@ -1123,134 +1129,279 @@ __global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
     const bool col_in = n < m.N;
     const int cls = e & 1, kc = m.k[cls];
     const int fy = m.N / m.parts, fc = m.n[cls] / m.parts;
-    const int part = col_in ? n / fy : 0, within = col_in ? n % fy : 0;
+    const int within = col_in ? n % fy : 0;
     const bool cok = col_in && within < fc;
-    const int wn = cok ? (part * fc + within) : 0;
 
-    const uint8_t* const wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
-                                (long)wn * m.wrow[cls];
-    const uint8_t* const srow = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
-                                (long)wn * m.srow[cls];
+    const uint8_t* const wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    const uint8_t* const sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
-    for (int r0 = lo; r0 < hi; r0 += 16) {
-        const int re = min(r0 + 16, hi);
-        const int ra = r0 + c;
-        int ar = -1;
-        if (ra < re) {
-            const int sv = sorted[ra];
-            if (sv >= 0) {
-                const int t = m.sorted_a ? ra : sv / m.topk;
-                if (t < m.Arows) ar = t;
-            }
-        }
-        const uint8_t* const ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
-
-        int asrow[8];
+    /* Cooperative W loader pointers: 4 lanes/row read 64 contiguous bytes along K. */
+    const int w_r0 = tid >> 2; /* 0..31 (BM=32) or 0..63 (BM=64) */
+    const int w_g  = tid & 3;  /* 0..3 */
+    const uint8_t* wrow_ld[kWLoads];
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = r0 + 2 * ee + h;
+    for (int i = 0; i < kWLoads; ++i) {
+        const int nc = col0 + i * 32 + w_r0;
+        const bool ok_c = (nc < m.N) && ((nc % fy) < fc);
+        const int wn_c = ok_c ? ((nc / fy) * fc + (nc % fy)) : 0;
+        wrow_ld[i] = wbase + (long)wn_c * m.wrow[cls] + w_g * 16;
+    }
+    const uint8_t* srow_ld = nullptr;
+    if (tid < MX_WMMA_BN) {
+        const int nc = col0 + tid;
+        const bool ok_c = (nc < m.N) && ((nc % fy) < fc);
+        const int wn_c = ok_c ? ((nc / fy) * fc + (nc % fy)) : 0;
+        srow_ld = sbase + (long)wn_c * m.srow[cls];
+    }
+
+    /* Cooperative A loader indices: 8 lanes/row read 128 contiguous bytes along K. */
+    constexpr int kAHalf = BM / 2; /* 16 (BM=32) or 32 (BM=64) */
+    const int a_r0 = tid >> 3;     /* 0..kAHalf-1 */
+    const int a_c8 = tid & 7;      /* 0..7 */
+    const int as_r = tid >> 2;     /* 0..BM-1 */
+    const int as_g = tid & 3;      /* 0..3 */
+
+    struct KStage {
+        halo_u32x4 w[kWLoads];
+        uint32_t ws;
+        halo_u32x4 a[2];
+        float as_v;
+    };
+
+    for (int r0 = lo; r0 < hi; r0 += BM) {
+        const int re = min(r0 + BM, hi);
+        const int nr = re - r0;
+        const bool has_hi = (nr > kAHalf);
+        const bool w_has_m0 = (nr > r_wave);
+        const bool w_has_m1 = (nr > r_wave + 16);
+
+        if (tid < BM) {
+            const int r = r0 + tid;
             int t = -1;
             if (r < re) {
                 const int sv = sorted[r];
                 if (sv >= 0) {
-                    const int tt = m.sorted_a ? r : sv / m.topk;
-                    if (tt < m.Arows) t = tt;
+                    const int cand = m.sorted_a ? r : sv / m.topk;
+                    if (cand < m.Arows) t = cand;
                 }
             }
-            asrow[ee] = t;
+            s_ar[tid] = t;
         }
+        lds_barrier();
 
-        float total[8];
+        const int ar_a0 = s_ar[a_r0];
+        const int ar_a1 = has_hi ? s_ar[kAHalf + a_r0] : -1;
+        const uint8_t* const ap_ld0 = ar_a0 >= 0 ? (aq + (long)ar_a0 * m.ar + a_c8 * 16) : nullptr;
+        const uint8_t* const ap_ld1 = ar_a1 >= 0 ? (aq + (long)ar_a1 * m.ar + a_c8 * 16) : nullptr;
+        const int ar_as = s_ar[as_r];
+
+        auto load_k = [&](int kb, KStage& ks) __attribute__((always_inline)) {
+            const int woff = kb >> 1;
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) total[ee] = 0.0f;
+            for (int i = 0; i < kWLoads; ++i) ks.w[i] = mx_ldg16(wrow_ld[i] + woff);
+            ks.ws = 0x7f7f7f7fu;
+            if (tid < MX_WMMA_BN) __builtin_memcpy(&ks.ws, srow_ld + (kb >> 5), 4);
+            ks.a[0] = ap_ld0 ? mx_ldg16(ap_ld0 + kb) : halo_u32x4{ 0, 0, 0, 0 };
+            ks.a[1] = (has_hi && ap_ld1) ? mx_ldg16(ap_ld1 + kb) : halo_u32x4{ 0, 0, 0, 0 };
+            if constexpr (AGroup == 32) {
+                ks.as_v = (ar_as >= 0) ? as[(long)ar_as * m.asr + (kb >> 5) + as_g] : 1.0f;
+            } else {
+                ks.as_v = (tid < BM && s_ar[tid] >= 0) ? as[(long)s_ar[tid] * m.asr + (kb >> 7)]
+                                                       : 1.0f;
+            }
+        };
+
+        auto unpack_store_k = [&](const KStage& ks) __attribute__((always_inline)) {
+#pragma unroll
+            for (int i = 0; i < kWLoads; ++i)
+                smem.st.w[i * 32 + w_r0][w_g] =
+                    make_uint4(ks.w[i][0], ks.w[i][1], ks.w[i][2], ks.w[i][3]);
+            if (tid < MX_WMMA_BN) smem.st.ws[tid] = ks.ws;
+            {
+                uint32_t u0, u1, u2, u3;
+                mx_e4m3x4_to_f16x4(ks.a[0][0], u0, u1);
+                mx_e4m3x4_to_f16x4(ks.a[0][1], u2, u3);
+                smem.st.af[a_r0][a_c8 * 2 + 0] = make_uint4(u0, u1, u2, u3);
+                mx_e4m3x4_to_f16x4(ks.a[0][2], u0, u1);
+                mx_e4m3x4_to_f16x4(ks.a[0][3], u2, u3);
+                smem.st.af[a_r0][a_c8 * 2 + 1] = make_uint4(u0, u1, u2, u3);
+            }
+            if (has_hi) {
+                uint32_t u0, u1, u2, u3;
+                mx_e4m3x4_to_f16x4(ks.a[1][0], u0, u1);
+                mx_e4m3x4_to_f16x4(ks.a[1][1], u2, u3);
+                smem.st.af[kAHalf + a_r0][a_c8 * 2 + 0] = make_uint4(u0, u1, u2, u3);
+                mx_e4m3x4_to_f16x4(ks.a[1][2], u0, u1);
+                mx_e4m3x4_to_f16x4(ks.a[1][3], u2, u3);
+                smem.st.af[kAHalf + a_r0][a_c8 * 2 + 1] = make_uint4(u0, u1, u2, u3);
+            }
+            if constexpr (AGroup == 32) {
+                smem.st.as[as_r][as_g] = ks.as_v;
+            } else {
+                if (tid < BM) smem.st.as[tid][0] = ks.as_v;
+            }
+        };
+
+        float total0[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        float total1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+        KStage cur, nxt;
+        load_k(0, cur);
+        unpack_store_k(cur);
+        lds_barrier();
 
         for (int kb = 0; kb < kc; kb += 128) {
-            float act[8];
-            float amax = 0.0f;
-            if constexpr (AGroup == 128) {
-#pragma unroll
-                for (int ee = 0; ee < 8; ++ee) {
-                    act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 1.0f;
-                    amax = fmaxf(amax, act[ee]);
-                }
-            }
-            uint32_t exps = 0x7f7f7f7fu;
-            __builtin_memcpy(&exps, srow + (kb >> 5), 4);
+            if (kb + 128 < kc) load_k(kb + 128, nxt);
+            sched_barrier();
 
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                if constexpr (AGroup == 32) {
-                    amax = 0.0f;
+            if (w_has_m0) {
+                const uint32_t exps = smem.st.ws[16 * wx + c];
+#pragma unroll 1
+                for (int g = 0; g < 4; ++g) {
+                    const uint4 wv = smem.st.w[16 * wx + c][g];
+                    const v16hf wf0 = mx_e2m1x16_to_v16hf(wv.x, wv.y);
+                    const v16hf wf1 = mx_e2m1x16_to_v16hf(wv.z, wv.w);
+                    const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
+                    const int as_i = (AGroup == 32) ? g : 0;
+
+                    float act0[8];
+                    float amax0 = 0.0f;
 #pragma unroll
                     for (int ee = 0; ee < 8; ++ee) {
-                        act[ee] = asrow[ee] >= 0
-                                      ? as[(long)asrow[ee] * m.asr + (kb >> 5) + g]
-                                      : 1.0f;
-                        amax = fmaxf(amax, act[ee]);
+                        act0[ee] = smem.st.as[r_wave + 2 * ee + h][as_i];
+                        amax0 = fmaxf(amax0, act0[ee]);
+                    }
+                    v8f sub0;
+                    if (__builtin_expect(__any(sb * amax0 > 1.0f), 0)) {
+                        uint32_t fw[16];
+                        mx_e2m1x8_to_f16x8(wv.x, fw[0], fw[1], fw[2], fw[3]);
+                        mx_e2m1x8_to_f16x8(wv.y, fw[4], fw[5], fw[6], fw[7]);
+                        mx_e2m1x8_to_f16x8(wv.z, fw[8], fw[9], fw[10], fw[11]);
+                        mx_e2m1x8_to_f16x8(wv.w, fw[12], fw[13], fw[14], fw[15]);
+#pragma unroll
+                        for (int ee = 0; ee < 8; ++ee) {
+                            const int r = r_wave + 2 * ee + h;
+                            float s = 0.0f;
+#pragma unroll
+                            for (int p = 0; p < 4; ++p) {
+                                const uint4 av = smem.st.af[r][g * 4 + p];
+                                const uint32_t a[4] = { av.x, av.y, av.z, av.w };
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    s = __fmaf_rn(mx_f16_lo(a[q]), mx_f16_lo(fw[4 * p + q]), s);
+                                    s = __fmaf_rn(mx_f16_hi(a[q]), mx_f16_hi(fw[4 * p + q]), s);
+                                }
+                            }
+                            sub0[ee] = s;
+                        }
+                    } else {
+                        const v16hf af0 = mx_u4x2_to_v16hf(smem.st.af[r_wave + c][g * 4 + 0],
+                                                           smem.st.af[r_wave + c][g * 4 + 1]);
+                        const v16hf af1 = mx_u4x2_to_v16hf(smem.st.af[r_wave + c][g * 4 + 2],
+                                                           smem.st.af[r_wave + c][g * 4 + 3]);
+                        sub0 = halo::mma(af1, wf1, halo::mma(af0, wf0, (v8f)(0.0f)));
+                    }
+#pragma unroll
+                    for (int ee = 0; ee < 8; ++ee) total0[ee] += (sub0[ee] * act0[ee]) * sb;
+
+                    if (w_has_m1) {
+                        float act1[8];
+                        float amax1 = 0.0f;
+#pragma unroll
+                        for (int ee = 0; ee < 8; ++ee) {
+                            act1[ee] = smem.st.as[r_wave + 16 + 2 * ee + h][as_i];
+                            amax1 = fmaxf(amax1, act1[ee]);
+                        }
+                        v8f sub1;
+                        if (__builtin_expect(__any(sb * amax1 > 1.0f), 0)) {
+                            uint32_t fw[16];
+                            mx_e2m1x8_to_f16x8(wv.x, fw[0], fw[1], fw[2], fw[3]);
+                            mx_e2m1x8_to_f16x8(wv.y, fw[4], fw[5], fw[6], fw[7]);
+                            mx_e2m1x8_to_f16x8(wv.z, fw[8], fw[9], fw[10], fw[11]);
+                            mx_e2m1x8_to_f16x8(wv.w, fw[12], fw[13], fw[14], fw[15]);
+#pragma unroll
+                            for (int ee = 0; ee < 8; ++ee) {
+                                const int r = r_wave + 16 + 2 * ee + h;
+                                float s = 0.0f;
+#pragma unroll
+                                for (int p = 0; p < 4; ++p) {
+                                    const uint4 av = smem.st.af[r][g * 4 + p];
+                                    const uint32_t a[4] = { av.x, av.y, av.z, av.w };
+#pragma unroll
+                                    for (int q = 0; q < 4; ++q) {
+                                        s = __fmaf_rn(mx_f16_lo(a[q]), mx_f16_lo(fw[4 * p + q]), s);
+                                        s = __fmaf_rn(mx_f16_hi(a[q]), mx_f16_hi(fw[4 * p + q]), s);
+                                    }
+                                }
+                                sub1[ee] = s;
+                            }
+                        } else {
+                            const v16hf af0 = mx_u4x2_to_v16hf(
+                                smem.st.af[r_wave + 16 + c][g * 4 + 0],
+                                smem.st.af[r_wave + 16 + c][g * 4 + 1]);
+                            const v16hf af1 = mx_u4x2_to_v16hf(
+                                smem.st.af[r_wave + 16 + c][g * 4 + 2],
+                                smem.st.af[r_wave + 16 + c][g * 4 + 3]);
+                            sub1 = halo::mma(af1, wf1, halo::mma(af0, wf0, (v8f)(0.0f)));
+                        }
+#pragma unroll
+                        for (int ee = 0; ee < 8; ++ee) total1[ee] += (sub1[ee] * act1[ee]) * sb;
                     }
                 }
-                const int k0 = kb + 32 * g;
-                const halo_u32x4 av0 = ap ? mx_ldg16(ap + k0) : halo_u32x4{ 0, 0, 0, 0 };
-                const halo_u32x4 av1 = ap ? mx_ldg16(ap + k0 + 16) : halo_u32x4{ 0, 0, 0, 0 };
-                const halo_u32x4 wv = mx_ldg16(wrow + (k0 >> 1));
+            }
 
-                const v16hf af0 = mx_e4m3x16_to_v16hf(av0);
-                const v16hf af1 = mx_e4m3x16_to_v16hf(av1);
-                const v16hf wf0 = mx_e2m1x16_to_v16hf(wv[0], wv[1]);
-                const v16hf wf1 = mx_e2m1x16_to_v16hf(wv[2], wv[3]);
-
-                const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
-                v8f sub;
-                if (__any(sb * amax > 1.0f)) {
-                    uint32_t fa[2][8], fw[2][8];
-                    __builtin_memcpy(fa[0], &af0, 32);
-                    __builtin_memcpy(fa[1], &af1, 32);
-                    __builtin_memcpy(fw[0], &wf0, 32);
-                    __builtin_memcpy(fw[1], &wf1, 32);
-                    union { float f[8]; v8f v; } q;
-                    mx_exact8_f16(fa, fw, h, q.f);
-                    sub = q.v;
-                } else {
-                    sub = halo::mma(af0, wf0, (v8f)(0.0f)) + halo::mma(af1, wf1, (v8f)(0.0f));
-                }
-#pragma unroll
-                for (int ee = 0; ee < 8; ++ee) total[ee] += (sub[ee] * act[ee]) * sb;
+            if (kb + 128 < kc) {
+                lds_barrier();
+                unpack_store_k(nxt);
+                lds_barrier();
             }
         }
 
         if constexpr (RELU2_FP8) {
-            const int nr = re - r0;
+            lds_barrier();
+            if (w_has_m0) {
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee) {
-                const int lr = 2 * ee + h;
-                if (lr < nr) {
-                    s_out[lr][16 * wave + c] =
-                        (cok && asrow[ee] >= 0)
-                            ? mx_relu2c_f32(total[ee], m.limit, m.inv_limit, m.relu2_round)
-                            : 0.0f;
+                for (int ee = 0; ee < 8; ++ee) {
+                    const int lr = r_wave + 2 * ee + h;
+                    if (lr < nr) {
+                        smem.out[lr][16 * wx + c] = (cok && s_ar[lr] >= 0) ? total0[ee] : 0.0f;
+                    }
+                    if (w_has_m1 && lr + 16 < nr) {
+                        smem.out[lr + 16][16 * wx + c] =
+                            (cok && s_ar[lr + 16] >= 0) ? total1[ee] : 0.0f;
+                    }
                 }
             }
             lds_barrier();
-            /* 2 groups of 32 cols (g = 0, 1); 4 waves cover all nr * 2 (row, grp) pairs. */
             const int total_pairs = nr * 2;
-            for (int idx = wave; idx < total_pairs; idx += 4) {
+            for (int idx = wave; idx < total_pairs; idx += NW) {
                 const int lr = idx >> 1;
                 const int gp = idx & 1;
                 const int gc = col0 + gp * 32;
                 if (gc < m.N) {
-                    mx_quant32_wave_store(s_out[lr][gp * 32 + lane], q_out, qs_out,
-                                          (long)(r0 + lr), gc, lane, m);
+                    const float v = mx_relu2c_f32(smem.out[lr][gp * 32 + lane], m.limit,
+                                                  m.inv_limit, m.relu2_round);
+                    mx_quant32_wave_store(v, q_out, qs_out, (long)(r0 + lr), gc, lane, m);
                 }
             }
-            if (r0 + 16 < hi) lds_barrier();
+            if (r0 + BM < hi) lds_barrier();
         } else {
+            if (w_has_m0) {
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee) {
-                const int r = r0 + 2 * ee + h;
-                if (r >= re || !col_in) continue;
-                y[(long)r * m.yr + n] =
-                    (cok && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee]) : (uint16_t)0;
+                for (int ee = 0; ee < 8; ++ee) {
+                    const int lr = r_wave + 2 * ee + h;
+                    if (lr < nr && col_in) {
+                        y[(long)(r0 + lr) * m.yr + n] =
+                            (cok && s_ar[lr] >= 0) ? halo::f32_to_bf16(total0[ee]) : (uint16_t)0;
+                    }
+                    if (w_has_m1 && lr + 16 < nr && col_in) {
+                        y[(long)(r0 + lr + 16) * m.yr + n] =
+                            (cok && s_ar[lr + 16] >= 0) ? halo::f32_to_bf16(total1[ee])
+                                                        : (uint16_t)0;
+                    }
+                }
             }
+            if (r0 + BM < hi) lds_barrier();
         }
     }
 
@@ -1385,16 +1536,22 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const long gy = (long)m.experts + 1;
     if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)gx, (unsigned)gy);
-#define HALO_MX_WMMA(AG)                                                                           \
+    const bool use_bm64 = (m.T > 20 * m.experts && m.N <= 1024);
+#define HALO_MX_WMMA(AG, BM_)                                                                      \
     return HALO_EMIT(                                                                              \
         stream,                                                                                    \
-        (chain ? mx_moe_wmma_kernel<AG, false, r4dchain>                                           \
-               : mx_moe_wmma_kernel<AG, false, HaloUnchained>),                                    \
-        grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
-        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
-        (void*)y->data, (float*)nullptr, m)
-    if (a_group == 32) HALO_MX_WMMA(32);
-    HALO_MX_WMMA(128);
+        (chain ? mx_moe_wmma_kernel<AG, BM_, false, r4dchain>                                      \
+               : mx_moe_wmma_kernel<AG, BM_, false, HaloUnchained>),                               \
+        grid, dim3((BM_) == 64 ? 256 : 128), 0, (const uint8_t*)aq->data, (const float*)as->data,  \
+        w[0]->data, s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,                  \
+        (const int*)off->data, (void*)y->data, (float*)nullptr, m)
+    if (a_group == 32) {
+        if (use_bm64) HALO_MX_WMMA(32, 64);
+        HALO_MX_WMMA(32, 32);
+    } else {
+        if (use_bm64) HALO_MX_WMMA(128, 64);
+        HALO_MX_WMMA(128, 32);
+    }
 #undef HALO_MX_WMMA
 }
 
@@ -1522,8 +1679,8 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
 #define HALO_MX_WMMA_R(AG)                                                                         \
     return HALO_EMIT(                                                                              \
         stream,                                                                                    \
-        (chain ? mx_moe_wmma_kernel<AG, true, r4dchain>                                            \
-               : mx_moe_wmma_kernel<AG, true, HaloUnchained>),                                     \
+        (chain ? mx_moe_wmma_kernel<AG, 32, true, r4dchain>                                        \
+               : mx_moe_wmma_kernel<AG, 32, true, HaloUnchained>),                                 \
         grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
         s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
         (void*)q->data, (float*)qs->data, m)
