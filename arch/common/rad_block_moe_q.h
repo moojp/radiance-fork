@@ -710,6 +710,7 @@ struct MoeQ {
      * and the encoding to name it in a refusal. The cohort test is same_serve over these. */
     struct Serve {
         int         f = 0;
+        int64_t     ff = 0;   /* full unsharded expert intermediate width (0 = layer default) */
         EFmt        ef{ 0, nullptr, 0, 0, nullptr };
         RadEncoding enc{};
     };
@@ -717,7 +718,7 @@ struct MoeQ {
         const auto seq = [](const char* x, const char* y) {
             return x == y || (x && y && !std::strcmp(x, y));
         };
-        return a.f == b.f && a.ef.cdt == b.ef.cdt && a.ef.sdt == b.ef.sdt &&
+        return a.f == b.f && a.ff == b.ff && a.ef.cdt == b.ef.cdt && a.ef.sdt == b.ef.sdt &&
                a.ef.sgk == b.ef.sgk && seq(a.ef.cplanes, b.ef.cplanes) &&
                seq(a.ef.splanes, b.ef.splanes);
     }
@@ -738,8 +739,10 @@ struct MoeQ {
      * declare()), and `op` its gate_up and down. */
     struct Cohort {
         int64_t base = 0, len = 0;
+        int64_t w_local = 0;  /* per-rank intermediate width when cohort is narrower than layer max */
         Serve   s[2]{};
         rad_op  op[2] = { 0, 0 };                             /* gate_up, down */
+        rad_op  op_gu_relu2_fp8 = 0;
     };
     /* Most cohorts a layer serves (MoeQ::cohorts): one GEMM pair a cohort, and a layer's experts
      * differ by a code width or by which of one family's forms they use, so a handful covers every
@@ -1163,9 +1166,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             int fe[2];
             const char* names[2];
             fmt_of(e, enc, fe, names);
+            int64_t eff_full = 0;
+            if (fe[0] == 8 && fe[1] == 8) {
+                int64_t sh0[8]{}, sh1[8]{};
+                uint32_t rk0 = 0, rk1 = 0;
+                RadEncoding e0{}, e1{};
+                if (rad_weight_encoding(b, names[0], &e0, sh0, &rk0) == RAD_OK && rk0 == 2 &&
+                    rad_weight_encoding(b, names[1], &e1, sh1, &rk1) == RAD_OK && rk1 == 2 &&
+                    sh0[0] > 0 && (sh0[0] % gu) == 0) {
+                    const int64_t cand = sh0[0] / gu;
+                    if (sh1[1] == cand || sh1[1] * 2 == cand) {
+                        const int64_t full_def = g.n_ff_all > 0 ? g.n_ff_all : c.n_ff_exp;
+                        if (cand != full_def) eff_full = cand;
+                    }
+                }
+            }
             for (int i = 0; i < 2; ++i) {
                 Serve& s = (i ? srv_dn : srv_gu)[(size_t)e];   /* what serves it: see Serve */
                 s.f = fe[i];
+                s.ff = eff_full;
                 s.enc = enc[i];
                 s.ef = efmt_of(fe[i] >= 0 ? fe[i] : want, enc[i]);
             }
@@ -1606,6 +1625,21 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     ct_wq[0] = wq[0];
     ct_wq[1] = wq[1];
+    const bool width_tp = split || (g.world > 1 && c.n_expert == c.n_expert_all);
+    for (Cohort& co : cohorts) {
+        if (co.s[0].ff > 0) {
+            if (width_tp && (co.s[0].ff % g.world)) return RAD_E_SHAPE;
+            const int64_t wl = width_tp ? co.s[0].ff / g.world : co.s[0].ff;
+            if (wl <= 0 || wl > c.n_ff_exp || (wl % RAD_SCALE_GROUP)) {
+                fprintf(stderr, "radiance: layer %d cohort width %lld (local %lld) invalid "
+                                "(max %lld, must divide by %d)\n",
+                        l, (long long)co.s[0].ff, (long long)wl, (long long)c.n_ff_exp,
+                        RAD_SCALE_GROUP);
+                return RAD_E_SHAPE;
+            }
+            co.w_local = wl;
+        }
+    }
     /* The grouped GEMM reads a quantised expert in whole scale blocks, so a quantised width that is
      * not a multiple of the group is refused by name. A plain bf16 expert reads no quantised scale grid
      * (as the calibration tap below already exempts it), so any width is legal. */
@@ -1729,8 +1763,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
-    auto span = [&](rad_weight h, int q, int64_t unit, int64_t s) -> int {
+    auto span = [&](rad_weight h, int q, int64_t unit, int64_t s, int64_t co_w = 0) -> int {
         if (!split || !h) return RAD_OK;
+        if (co_w > 0) {
+            const int64_t lo = g.rank * co_w;
+            return rad_weight_shard_span(b, h, lo / unit, (lo + co_w) / unit);
+        }
         if (c.cyclic6) {
             const int64_t block = (g.rank - (s + l) % 6 + 6) % 6;
             if (block >= 5) return RAD_E_INVAL;
@@ -1829,15 +1867,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 const int64_t s = co.base + j;
                 if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
-                const int64_t parts[2] = { wq[q], wq[q] };
+                const int64_t ew = co.w_local > 0 ? co.w_local : wq[q];
+                const int64_t parts[2] = { ew, ew };
                 rad_weight& h = w_gu[(size_t)s];
                 h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                       gid(e)),
-                              nullptr, co.s[0].ef.cplanes, co.s[0].ef.cdt, {gu * wq[q], g.n_embd},
+                              nullptr, co.s[0].ef.cplanes, co.s[0].ef.cdt, {gu * ew, g.n_embd},
                               RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, 1, s));
+                RAD_ARCH_TRY(span(h, q, 1, s, co.w_local));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
@@ -1846,19 +1885,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[0].ef;
-                const int64_t parts[2] = { wq[q] / sdiv, wq[q] / sdiv };
+                const int64_t ew = co.w_local > 0 ? co.w_local : wq[q];
+                const int64_t parts[2] = { ew / sdiv, ew / sdiv };
                 rad_weight& h = w_gus[(size_t)s];
                 h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.scale", l,
                                       gid(e)),
                               nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                    gid(e)),
                               ef.splanes, ef.sdt,
-                              {rowscale ? gu * wq[q] : scale_groups(gu * wq[q]),
+                              {rowscale ? gu * ew : scale_groups(gu * ew),
                                rowscale ? g.n_embd / ef.sgk : scale_groups(g.n_embd)},
                               RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, sdiv, s));
+                RAD_ARCH_TRY(span(h, q, sdiv, s, co.w_local));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
@@ -1867,13 +1907,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[1].ef;
+                const int64_t ew = co.w_local > 0 ? co.w_local : wq[q];
                 rad_weight& h = w_dn[(size_t)s];
                 h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                       gid(e)),
-                              nullptr, ef.cplanes, ef.cdt, {g.n_embd, wq[q]},
+                              nullptr, ef.cplanes, ef.cdt, {g.n_embd, ew},
                               RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, 1, s));
+                RAD_ARCH_TRY(span(h, q, 1, s, co.w_local));
             }
     for (const Cohort& co : cohorts)
         for (int q = 0; q < ncls; ++q)
@@ -1882,16 +1923,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!local_expert(s)) continue;
                 const int64_t e = reg[(size_t)s];
                 const EFmt& ef = co.s[1].ef;
+                const int64_t ew = co.w_local > 0 ? co.w_local : wq[q];
                 rad_weight& h = w_dns[(size_t)s];
                 h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.scale", l,
                                       gid(e)),
                               nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                    gid(e)),
                               ef.splanes, ef.sdt,
-                              {rowscale ? g.n_embd : scale_groups(g.n_embd), wq[q] / ef.sgk},
+                              {rowscale ? g.n_embd : scale_groups(g.n_embd), ew / ef.sgk},
                               RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
                 if (!h) return RAD_E_INVAL;
-                RAD_ARCH_TRY(span(h, q, ef.sgk, s));
+                RAD_ARCH_TRY(span(h, q, ef.sgk, s, co.w_local));
             }
 
     /* ---- the two grouped GEMMs. `M` is a pass's token count, not the sorted row count: kernels
@@ -2011,16 +2053,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_2", gu * wq[2]), RAD_INT("K_2", g.n_embd),
                                 RAD_INT("N_3", gu * wq[3]), RAD_INT("K_3", g.n_embd),
                                 RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
-        const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
+        const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+        const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+        const bool is_last_co = (&co == &cohorts.back());
+        const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
                                 RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
-                                RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
+                                RAD_INT("N_odd", gu * w1), RAD_INT("K_odd", g.n_embd),
                                 RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
         const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = c.cyclic6
             ? rad_decl_op(b, "moe_gemm_q_sparse6",
-                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
+                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * w0),
                            RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
                            RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                            RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
@@ -2029,7 +2074,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab, false,
-                     gq_skips_tail && co.s[0].f == 8);
+                     (gq_skips_tail || !is_last_co) && co.s[0].f == 8);
         co.op[0] = rw(b, h, {gin_q, gin_s, w.sorted, w.eoff}, {w.egu});
     }
     op_gu = cohorts.empty() ? 0 : cohorts[0].op[0];
@@ -2087,7 +2132,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * when a single two-class MXFP4 cohort is ungated with no bias, no protected experts, and
      * 32-aligned width. Eliminates the intermediate bf16 plane and relu2_clamped_quant_fp8 launch
      * across both decode and prefill; unfused op_gu + gq_exp stay declared for fallback. */
-    if (cohorts.size() == 1 && cohorts[0].len >= 2 && cohorts[0].s[0].f == 8 && ncls == 2 &&
+    if (!cohorts.empty() && ncls == 2 &&
         !c.cyclic6 && prot.empty() && gu == 1 && !src.experts_gate_up_bias && !a8 && !rot &&
         down_eff.q && down_eff.s && !down_eff.q8_fed && down_eff.group == 32 && down_eff.ue8m0 &&
         !gq_exp.silu_only && (wq[0] % 32) == 0 && (wq[1] % 32) == 0 &&
@@ -2095,24 +2140,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         c.swiglu_limit == 0.0 && c.swiglu_step == 0 && c.swiglu_alpha == 0.0 &&
         c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 && !c.calib && !c.calib_exp_hook.fn &&
         rad_op_declared(b, "moe_gemm_q_relu2_fp8")) {
-        const Cohort& co = cohorts[0];
-        const char* const dtype = edtype_of(co, 0);
-        if (dtype && !std::strcmp(dtype, "mxfp4a8")) {
+        bool all_r2 = true;
+        for (Cohort& co : cohorts) {
+            if (co.len < 2 || co.s[0].f != 8) { all_r2 = false; break; }
+            const char* const dtype = edtype_of(co, 0);
+            if (!dtype || std::strcmp(dtype, "mxfp4a8") != 0) { all_r2 = false; break; }
+            const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+            const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+            const bool is_last_co = (&co == &cohorts.back());
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-            const RadParam pr[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", wq[0]),
+            const RadParam pr[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", w0),
                                     RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                                     RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                     RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
-                                    RAD_INT("N_odd", wq[1]), RAD_INT("K_odd", g.n_embd),
+                                    RAD_INT("N_odd", w1), RAD_INT("K_odd", g.n_embd),
                                     RAD_INT("parts", 1), RAD_INT("a_group", gin_g),
                                     RAD_F64("limit", act_limit),
                                     RAD_INT("round", c.relu2_round ? 1 : 0),
                                     RAD_INT("out_group", 32), RAD_INT("ue8m0", 1) };
             rad_op hr = decl_q("moe_gemm_q_relu2_fp8", pr, (int)(sizeof pr / sizeof *pr), tab,
-                               true, ep_no_tail);
-            if (hr) op_gu_relu2_fp8 = rw(b, hr, {gin_q, gin_s, w.sorted, w.eoff},
-                                         {down_eff.cq(), down_eff.cs()});
+                               true, ep_no_tail || !is_last_co);
+            if (hr) {
+                co.op_gu_relu2_fp8 = rw(b, hr, {gin_q, gin_s, w.sorted, w.eoff},
+                                        {down_eff.cq(), down_eff.cs()});
+            }
+            if (!co.op_gu_relu2_fp8) all_r2 = false;
         }
+        if (all_r2) op_gu_relu2_fp8 = cohorts[0].op_gu_relu2_fp8;
     }
     for (Cohort& co : cohorts) {
         const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
@@ -2132,17 +2186,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
                                 RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
+        const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
+        const int64_t w1 = co.w_local > 0 ? co.w_local : wq[1];
+        const bool is_last_co = (&co == &cohorts.back());
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
-                                RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
+                                RAD_INT("K", w0), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", dtype),
-                                RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1]),
+                                RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", w1),
                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
         const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = c.cyclic6
             ? rad_decl_op(b, "moe_gemm_q_sparse6",
                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
-                           RAD_INT("K", wq[0]), RAD_INT("n_expert", n_reg),
+                           RAD_INT("K", w0), RAD_INT("n_expert", n_reg),
                            RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                            RAD_STR("a_order", "sorted"), RAD_STR("dtype", dtype),
                            RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
@@ -2150,7 +2207,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab, false,
-                     ep_no_tail && co.s[1].f == 8);
+                     (ep_no_tail || !is_last_co) && co.s[1].f == 8);
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
@@ -2894,19 +2951,21 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     } else if (use_gu_fused) {
-        const Cohort& co = cohorts[0];
-        const int64_t b = co.base;
-        const int64_t n0 = (co.len + 1) / 2, n1 = co.len / 2;
-        const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
-        const RadOperand o_[] = {
-            brow_slice(gin_q, r0, rows, g.n_embd),
-            brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-            RAD_WTAB(w_gu[(size_t)(b + 0)], n0), RAD_WTAB(w_gus[(size_t)(b + 0)], n0),
-            brows(w.sorted, rows * k), coff,
-            RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
-            brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
-        rad_issue(c_, use_gu_gated ? op_gu_gated : op_gu_relu2_fp8, o_,
-                  (int)(sizeof o_ / sizeof *o_), rows);
+        for (const Cohort& co : cohorts) {
+            const int64_t b = co.base;
+            const int64_t n0 = (co.len + 1) / 2, n1 = co.len / 2;
+            const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
+            const RadOperand o_[] = {
+                brow_slice(gin_q, r0, rows, g.n_embd),
+                brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+                RAD_WTAB(w_gu[(size_t)(b + 0)], n0), RAD_WTAB(w_gus[(size_t)(b + 0)], n0),
+                brows(w.sorted, rows * k), coff,
+                RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
+                brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
+            rad_issue(c_, use_gu_gated ? op_gu_gated : co.op_gu_relu2_fp8, o_,
+                      (int)(sizeof o_ / sizeof *o_), rows);
+            if (use_gu_gated) break;
+        }
     } else
         issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),
                       brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k));

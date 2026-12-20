@@ -599,10 +599,17 @@ int RadFile::index_experts() {
             uint64_t e_end = ebase;
             /* Is this expert in the same run as the previous one -- every slot the same
              * encoding? Contiguity of runs makes that the whole test of run membership. */
+            auto same_shape = [](const RadFileEntry& a, const RadFileEntry& b) {
+                if (a.rank != b.rank) return false;
+                for (uint32_t d = 0; d < a.rank && d < RAD_MAX_RANK; ++d)
+                    if (a.shape[d] != b.shape[d]) return false;
+                return true;
+            };
             bool same_run = e_id > 0 && j + (size_t)g.n_slot <= n;
             if (same_run)
                 for (int32_t s = 0; s < g.n_slot && same_run; ++s)
-                    same_run = dir_[j + s].enc == dir_[j - g.n_slot + s].enc;
+                    same_run = dir_[j + s].enc == dir_[j - g.n_slot + s].enc &&
+                               same_shape(dir_[j + s], dir_[j - g.n_slot + s]);
             for (int32_t s = 0; s < g.n_slot; ++s) {
                 if (j + s >= n || dir_[j + s].layer != layer ||
                     dir_[j + s].expert != e_id || dir_[j + s].slot != s) {
@@ -626,7 +633,7 @@ int RadFile::index_experts() {
                 if (e_id > 0) {
                     const RadFileEntry& pe = dir_[j - g.n_slot + s];
                     const uint64_t pbase = dir_[j - g.n_slot].offset;
-                    if (e.enc == pe.enc) {
+                    if (e.enc == pe.enc && same_shape(e, pe)) {
                         bool layout_ok = (e.bytes == pe.bytes && e.rank == pe.rank &&
                                           e.n_planes == pe.n_planes);
                         if (layout_ok && same_run)
