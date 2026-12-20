@@ -537,11 +537,11 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
 /* The BF16 SDSA core streams when --kv-resident carves a ring (the probe opts in, and the geometry
  * counts the SDSA layers bound to the core — plus the MTP head when it shares that group). The
  * core pages at one token and each SDSA layer declares a streamed store and resolve beside the
- * resident rows; the indexer stays resident at 16. With no ring — or with an fp8 core, which has
- * no streamed row until the FP8 phase — the declaration keeps its resident form exactly. */
+ * resident rows; the indexer stays resident at 16. With no ring the declaration keeps its resident
+ * form exactly. */
 TEST(mistrallarge5_streams_the_sdsa_core_bf16) {
     /* A group's block size by name substring: the core, and the resident indexer. */
-    auto group_bs = [](const RadBuilder& b, const char* sub) -> int64_t {
+    auto group_bs = [](RadBuilder& b, const char* sub) -> int64_t {
         for (size_t i = 0; i < b.kv_groups.size(); ++i)
             if (b.kv_groups[i].name.find(sub) != std::string::npos)
                 return rad_kv_block_size(&b, (rad_kvgroup)(i + 1));
@@ -595,7 +595,7 @@ TEST(mistrallarge5_streams_the_sdsa_core_bf16) {
         CHECK_EQ(group_bs(b, "kv_sdsa_core"), 1);
     }
 
-    /* The fp8 core has no streamed row until the FP8 phase: a ring changes nothing. */
+    /* The FP8 core joins the BF16 one-token core stream and keeps its exact 528-byte row. */
     {
         Chonk f;
         RadBuilder b;
@@ -603,11 +603,12 @@ TEST(mistrallarge5_streams_the_sdsa_core_bf16) {
         RadBuildCtx ctx = build_ctx(0, 1);
         ctx.kv_dtype = RAD_F8E4M3;
         ctx.kv_resident_blocks = 4096;
+        ctx.kv_host_tokens = 8192;
         REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
-        CHECK_EQ(count_ops(b, "kv_store_streamed"), 0);
-        CHECK_EQ(count_ops(b, "kv_resolve"), 0);
-        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 0);
-        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 16);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), 1);
+        CHECK_EQ(count_ops(b, "kv_resolve"), 1);
+        CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, 1);
+        CHECK_EQ(group_bs(b, "kv_sdsa_core"), 1);
     }
 }
 

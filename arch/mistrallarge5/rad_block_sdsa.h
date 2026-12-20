@@ -37,12 +37,11 @@
  *   - KV cache: bf16 [K | V] rows (kv_store at one KV head, 1 KiB a token), or the reference's
  *     528-byte FP8 row (§5.1; Config::fp8_kv), which is what the model is served with in vLLM:
  *     an fp8 cache attends to K and V rounded to E4M3 at a power-of-two scale per 128.
- *   - The core cache streams from host RAM when a ring is requested (Geom::kv_resident): the BF16
- *     group pages at one token — a selected token's block IS its slot, so the token-granular
+ *   - The core cache streams from host RAM when a ring is requested (Geom::kv_resident): BF16 and
+ *     FP8-DS cores page at one token — a selected token's block IS its slot, so the token-granular
  *     dsa_token_select output matches the block-granular kv_resolve's ids. kv_store_streamed
  *     writes the mirror always and the ring where the residency map names a slot; the indexer
- *     stays resident; the fp8 core joins in the FP8 phase (rad_block_ernie_dsa.h is the
- *     precedent).
+ *     stays resident (rad_block_ernie_dsa.h is the precedent).
  *
  * Tensor parallel: the 16 query heads split over the ranks (16 % world == 0); the one K/V head and
  * the whole indexer are replicated on every rank, as the reference does (§3, §8), with both caches
@@ -154,7 +153,7 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
-    /* The streamed BF16 path: the store into the host mirror and the ring, and the resolve that
+    /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
      * (kvstream_op_gated), and the step then runs the resident path unchanged. */
     rad_op op_kv_store_stream = 0, op_resolve = 0;
@@ -323,18 +322,18 @@ struct Sdsa {
             if (rep) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->core));
-        /* The streamed BF16 path exists only when a ring was asked for (Geom::kv_resident, which
+        /* The streamed core path exists only when a ring was asked for (Geom::kv_resident, which
          * kvstream_op_gated turns into the streamed rows' declaration) and the row resolved, so a
-         * resident build declares neither and stays byte-identical. The fp8 core has no streamed
-         * row until the FP8 phase, so it keeps 16-token pages; the bf16 core pages at one token so
-         * the token-granular dsa_token_select output matches the block-granular kv_resolve's ids. */
+         * resident build declares neither and stays byte-identical. Both core formats page at one
+         * token when streamed so the token-granular dsa_token_select output matches the
+         * block-granular kv_resolve's ids. */
         const bool stream_core =
-            !cfg.fp8_kv && g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
+            g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
         core_bs = stream_core ? kCoreBlockStream : kKvBlock;
         op_kv_store = cfg.fp8_kv
             ? rw(b, RAD_OP(b, "kv_store_fp8ds",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("block_size", kKvBlock)),
+                                      RAD_INT("block_size", core_bs)),
                            RAD_NOWEIGHTS),
                  { w.qkv }, {})
             : rw(b, RAD_OP(b, "kv_store",
@@ -345,15 +344,17 @@ struct Sdsa {
                  { w.qkv }, {});
         if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != core_bs) return RAD_E_INVAL;
         /* The streamed store and the resolve (rad_block_ernie_dsa.h is the precedent). The
-         * resolve's sel_pitch is the selection row pitch kTopk: with one-token pages a selected
-         * token's block IS its slot, so the resolve rewrites each entry as `ring_slot * 1 + 0`. */
+         * store's row format follows the cache: BF16 writes [K | V], while FP8-DS writes the exact
+         * 528-byte row consumed by mqa_attn_sparse_h256_fp8ds. The resolve's sel_pitch is the
+         * selection row pitch kTopk: with one-token pages a selected token's block IS its slot, so
+         * the resolve rewrites each entry as `ring_slot * 1 + 0`. */
         if (stream_core) {
             op_kv_store_stream = rw(b, RAD_OP(b, "kv_store_streamed",
                                               RAD_PARAMS(RAD_RANGE("M", 1, T),
                                                          RAD_INT("head_dim", kHeadDim),
                                                          RAD_INT("n_head_kv", 1),
                                                          RAD_INT("block_size", core_bs),
-                                                         RAD_STR("kv_dtype", "bf16")),
+                                                         RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
                                               RAD_NOWEIGHTS),
                                     { w.qkv }, {});
             if (!op_kv_store_stream) return RAD_E_INVAL;

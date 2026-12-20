@@ -945,6 +945,7 @@ int r4d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
 int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
 int r4d_rad_dsa_quant_pow2(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8ds(const RadArgs*, RadStream);
+int r4d_rad_kv_store_streamed_fp8ds(const RadArgs*, RadStream);
 int r4d_shape_dsa_index_store(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_select(const RadParam*, int, int, RadOpdDesc*);

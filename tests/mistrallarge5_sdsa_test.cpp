@@ -455,6 +455,41 @@ TEST(sdsa_streams_bf16_core_at_one_token) {
     run_step(B, { 1 }, { 30 }, 32, nullptr, 2500);
 }
 
+/* The FP8 core joins the same one-token paging when a ring is requested. The resident 528-byte
+ * store is declared at the streamed page size, while the row itself keeps the same quantization. */
+TEST(sdsa_streams_fp8ds_core_at_one_token) {
+    Geom g = sdsa_geom(true);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    Sdsa::Config cfg{};
+    cfg.fp8_kv = true;
+    auto x = build(g, true, cfg);
+    REQUIRE(x);
+    Built& B = *x;
+
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.core), 1);
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.index), 16);
+    CHECK_EQ(count_op(B.b, "kv_store_fp8ds"), 2);
+    CHECK_EQ(count_op(B.b, "kv_store"), 0);
+    CHECK_EQ(count_op(B.b, "kv_store_streamed"), 2);
+    CHECK_EQ(count_op(B.b, "kv_resolve"), 2);
+    const RecOp* sst = find_op(B.b, "kv_store_streamed");
+    REQUIRE(sst);
+    CHECK(pstr(sst, "kv_dtype") == "fp8_ds");
+    CHECK_EQ(pint(sst, "block_size"), 1);
+    CHECK_EQ(pint(sst, "head_dim"), 256);
+    CHECK_EQ(pint(sst, "n_head_kv"), 1);
+    CHECK_EQ(pint(find_op(B.b, "kv_store_fp8ds"), "block_size"), 1);
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    CHECK_EQ(pint(res, "sel_pitch"), 2048);
+    CHECK(pint(res, "slots") > 0);
+    CHECK_EQ(pint(find_op(B.b, "dsa_token_select"), "block_size"), 1);
+    CHECK_EQ(pint(find_op(B.b, "mqa_attn_sparse"), "block_size"), 1);
+    run_step(B, { 1 }, { 30 }, 32);
+    run_step(B, { 1 }, { 30 }, 32, nullptr, 2500);
+}
+
 /* The streamed group's stream rig: the maps and mirror the declaration's own kv_resolve sized.
  * The fake never dereferences them (the mirror aliases the residency map, as arch_test.cpp's rig
  * does); layers 5 and 12 bind the core group, and the fake's rad_kv_layer_index returns the layer

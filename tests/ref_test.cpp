@@ -8496,6 +8496,45 @@ TEST(op_kv_store_streamed_bf16_writes_the_values_into_both_planes) {
     for (size_t i = 0; i < 8; ++i) CHECK_EQ((int)kv.mem[8 + i], (int)host.mem[24 + i]);
 }
 
+/* The FP8-DS core's streamed path is the standalone row in both planes. Rather than duplicate the
+ * power-of-two E4M3 quantiser, this calls the reference row itself for the expected mirror and
+ * ring: a block absent from the ring reaches the mirror only. */
+TEST(op_kv_store_streamed_fp8ds_writes_the_reference_rows_into_both_planes) {
+    constexpr int64_t HD = 128, ROW = 2 * HD + 4 * (2 * HD / 128);
+    T k(RAD_BF16, {2, 1, HD});
+    T v(RAD_BF16, {2, 1, HD});
+    std::vector<float> kf((size_t)(2 * HD)), vf((size_t)(2 * HD));
+    for (int64_t i = 0; i < 2 * HD; ++i) {
+        kf[(size_t)i] = std::sin(0.019f * (float)i) * (1.0f + (float)(i % 5));
+        vf[(size_t)i] = std::cos(0.023f * (float)i) * (1.0f + (float)((i + 1) % 7));
+    }
+    k.f(kf);
+    v.f(vf);
+    T sm(RAD_I32, {2});        sm.n({0, 1});
+    T res(RAD_I32, {2});       res.n({-1, 0});
+    T host(RAD_U8, {2, ROW});
+    T kv(RAD_U8, {1, 1, 1, ROW});
+    CHECK_OK(run("kv_store_streamed",
+                 A().t(k).t(v).t(sm).t(kv).t(res).t(host)
+                     .i("M", 2).i("head_dim", HD).i("n_head_kv", 1).i("block_size", 1)
+                     .s("kv_dtype", "fp8_ds")));
+
+    T expected_host(RAD_U8, {2, 1, 1, ROW});
+    T expected_host_sm(RAD_I32, {2});
+    expected_host_sm.n({0, 1});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_host_sm).t(expected_host)
+                     .i("M", 2).i("head_dim", HD).i("block_size", 1)));
+    T expected_ring(RAD_U8, {1, 1, 1, ROW});
+    T expected_ring_sm(RAD_I32, {1});
+    expected_ring_sm.n({0});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_ring_sm).t(expected_ring)
+                     .i("M", 1).i("head_dim", HD).i("block_size", 1)));
+    CHECK_EQ(std::memcmp(host.mem.data(), expected_host.mem.data(), expected_host.mem.size()), 0);
+    CHECK_EQ(std::memcmp(kv.mem.data(), expected_ring.mem.data(), expected_ring.mem.size()), 0);
+}
+
 /* A block absent from the ring is written to the mirror alone, whatever the map holds: this is the
  * state every token of a block's first step is in, and the resolve copies the whole block in. */
 TEST(op_kv_store_streamed_a_block_with_no_slot_reaches_only_the_mirror) {

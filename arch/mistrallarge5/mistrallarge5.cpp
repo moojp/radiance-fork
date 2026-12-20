@@ -813,11 +813,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
     if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
     /* The streamed core group's free-ring ceiling (Geom::kv_stream_layers, core/kvstream/plan.h's
-     * kv_resolve_declare): the SDSA layers bound to it, plus the MTP head when it shares the group
-     * — with a bf16 trunk its fp8_kv matches, so it always does. The fp8 core has no streamed row
-     * until the FP8 phase, so an fp8 build counts none and its resolves keep the engine default. */
-    if (!m.sdsa_cfg.fp8_kv)
-        g.kv_stream_layers = s.n_sdsa + (m.want_mtp ? 1 : 0);
+     * kv_resolve_declare): the layers bound to the core the engine will choose. A bf16 core is
+     * wider than the 528-byte FP8 core, so MTP joins the trunk count only when it shares it; when
+     * the trunk is FP8 and the head forces BF16, that head's separate group is the wider one. */
+    if (m.want_mtp && m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv)
+        g.kv_stream_layers = 1;
+    else
+        g.kv_stream_layers = s.n_sdsa + (m.want_mtp && m.mtp_sdsa_cfg.fp8_kv ==
+                                                           m.sdsa_cfg.fp8_kv ? 1 : 0);
     if (s.fp8_kv && !m.sdsa_cfg.fp8_kv && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
                         "serving with --kv-cache-dtype bf16 (pass --kv-cache-dtype fp8 for the "
@@ -1184,9 +1187,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
             rad_meta_geti(meta, "mtp.depth", Ml5Mtp::kDepth), std::max<int64_t>(1, tmax - 1));
         out->draft_depth_fixed = 0;
     }
-    /* The SDSA core group streams from host RAM when --kv-resident carves a ring (the BF16 path;
-     * the fp8 core joins in the FP8 phase), as ERNIE's DSA latent does. The indexer group stays
-     * resident, so the streamed rows resolve only for the core. */
+    /* The SDSA core group streams from host RAM when --kv-resident carves a ring, in both its
+     * supported cache formats. The indexer group stays resident, so the streamed rows resolve only
+     * for the core. */
     out->kv_stream_ok = 1;
     /* Chained launches (RadArchProbe::chain_pays): the IQ8R decode's narrow GEMM, its activation
      * quantisers and fused norms have chained forms in libr4d. On 2 R9700 TP2 the greedy decode

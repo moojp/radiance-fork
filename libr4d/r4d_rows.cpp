@@ -2779,6 +2779,14 @@ static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV
                                                     C_IN("kv_dtype", "i8") };
 /* The same store into a bf16 cache: the mirror and the ring are the value itself, as kv_store_bf16
  * writes it. */
+/* The reference FP8 row stores both planes as opaque U8. Admit only its exact group format, not
+ * every U8 cache. */
+static const RadConstraint cKvStoreStreamedFp8ds[] = { C_GE("block_size", 1),
+                                                       C_IN("kv_dtype", "fp8_ds"),
+                                                       C_GE("head_dim", 128),
+                                                       C_LE("head_dim", 4096),
+                                                       C_DIV("head_dim", 128),
+                                                       C_EQ("n_head_kv", 1) };
 /* The rotated int4 cache, plain and streamed: two waves a (token, head), a head one wave's, so head_dim
  * 64, 128 or 256 (the kernel refuses 192). */
 static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
@@ -3365,6 +3373,14 @@ ROW_DEV_NOTUNE("kv_store_streamed_i6r", "kv_store_streamed", "attn",
     "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
     "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
     R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+
+/* The same store into the reference FP8 row. Both destinations are opaque U8; quantize once and
+ * write the host mirror always, then the ring slot when the residency map names one. */
+ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
+    "the host mirror and ring of the reference's per-128-group FP8 row, one workgroup a token",
+    "cache exactly [slots, 1, block_size, 2*head_dim + 8*head_dim/128], mirror [blocks, the same row pitch]; head_dim a multiple of 128; a negative or out-of-range slot stores nothing",
+    "bf16, f16 or f32 k and v, u8 mirror and ring (kv_store_fp8ds's bytes), i32 slot mapping and residency map",
+    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr),
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
