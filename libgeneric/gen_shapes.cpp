@@ -671,7 +671,7 @@ extern "C" int gen_shape_row_topk(const RadParam* p, int n_p, int operand, RadOp
     const int64_t M = PI("M"), N = PI("N"), R = PI("R");
     if (R > 32) return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
-    GEN_RET(opd(D, M, N), opd(kI32, M, R), opd(kF32, M, R), opd(kF32, M, R, 2));
+    GEN_RET(opd(D, M, N), opd(kI32, M, R), opd(kF32, M, R), opd(kF32, M, R, 2), opd_none());
 }
 
 extern "C" int gen_shape_row_topk_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

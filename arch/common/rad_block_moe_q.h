@@ -762,6 +762,7 @@ struct MoeQ {
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml; }
+    bool calib_bf16() const { return act_bf16() || c.expert_mx != 0; }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -1940,7 +1941,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     for (const Cohort& co : cohorts) {
         if ((!a8 && gin_g != RAD_SCALE_GROUP && co.s[0].f != 8) ||
             (dn_g != RAD_SCALE_GROUP && co.s[1].f != 8) ||
-            (c.calib && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
+            (c.calib && !calib_bf16() && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
             fprintf(stderr, "radiance: layer %d's routed activations are quantised at one scale a "
                             "%lld (gate_up) and %lld (down) of K, which only MXFP4 experts read, "
                             "outside calibration\n", l, (long long)gin_g, (long long)dn_g);
@@ -2051,8 +2052,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gq_exp.active_rows_off = c.n_expert;
     }
     RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                false, rot && (!a8 || down_codebook_fp8), act_limit,
-                                c.swiglu_step != 0, c.swiglu_alpha));
+                                c.calib && calib_bf16(), rot && (!a8 || down_codebook_fp8),
+                                act_limit, c.swiglu_step != 0, c.swiglu_alpha));
     if (gq_skips_tail && cohorts[0].s[0].f == 8 && !gq_exp.clamped_fp8) return RAD_E_STATE;
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
@@ -2272,7 +2273,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* bf16 experts read the model's activation and the tap sums that; quantised ones read
          * codes, rotated when the plane is; the files record which. */
         gram_domain = rot ? (uint32_t)RAD_SCALE_GROUP : 0u;
-        if (act_bf16()) {
+        if (calib_bf16()) {
             op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16")),
@@ -2302,26 +2303,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                        {w.eff.q, w.eff.s, b_gram_dn}, {b_gram_dn});
         }
         /* One launch per expert over its run of sorted rows, into its square of the scratch.
-         * Transient: it is copied to the host before the next op is issued. */
-        b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
-                            {c.n_expert * c.n_ff_exp, c.n_ff_exp});
-        if (act_bf16())
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.x, b_gram_dne}, {b_gram_dne});
-        else
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
-        if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+         * Transient: it is copied to the host before the next op is issued. Skip when the
+         * per-expert scratch exceeds 4 GiB a rank (e.g. 7168-wide Flash experts = 24.5 GiB/rank,
+         * 3.8 TB disk), unless RADIANCE_CALIB_EXPERTS=1 explicitly asks for it. */
+        const char* ce_env = std::getenv("RADIANCE_CALIB_EXPERTS");
+        const bool want_dne = ce_env ? std::atoi(ce_env) != 0
+                                     : (c.n_expert * c.n_ff_exp * c.n_ff_exp * 4LL <= (4LL << 30));
+        if (want_dne) {
+            b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
+                                {c.n_expert * c.n_ff_exp, c.n_ff_exp});
+            if (calib_bf16())
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.x, b_gram_dne}, {b_gram_dne});
+            else
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "fp8a8")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
+            if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+        }
     }
 
     /* The gather rounds the routed sum to BF16 before adding the rounded shared product.
@@ -2541,7 +2549,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
-    if (c.sigmoid_router && c.router_fuse) {
+    if (c.sigmoid_router && c.router_fuse && (!c.router_score || !*c.router_score)) {
         if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
             static bool told = false;
             if (!told) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
@@ -2977,7 +2985,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_memset_async(rad_buf_ptr(c_, b_gram_dn), 0,
                              c.n_ff_exp * c.n_ff_exp * 4, rad_stream(c_));
         }
-        if (act_bf16()) {
+        if (calib_bf16()) {
             RAD_ISSUE_N(c_, op_gram_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE,
                         brows(b_gram_gu, g.n_embd));
             RAD_ISSUE_N(c_, op_gram_dn, rows * k, brows(w.eff.x, rows * k), RAD_NONE,
@@ -3101,7 +3109,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off
     for (int64_t e = 0; e < ne; ++e) {
         const int64_t r0 = off[(size_t)e], n = off[(size_t)e + 1] - r0;
         if (n <= 0) continue;
-        if (act_bf16())
+        if (calib_bf16())
             RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(w.eff.x, r0, n, K), RAD_NONE,
                         brow_slice(b_gram_dne, e * K, K, K));
         else
@@ -3123,7 +3131,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off
  * them, is unaffected). */
 inline void MoeQ::calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows, int64_t live) const {
     const int64_t E = g.n_embd, K = c.n_ff_exp;
-    if (act_bf16()) {
+    if (calib_bf16()) {
         rows_gu.offer_bf16(c_, w.h.x, r0, rows, E, E);
         rows_dn.offer_bf16(c_, w.eff.x, 0, live, K, K);
     } else {
@@ -3153,7 +3161,7 @@ inline void MoeQ::calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off
         for (CalibRows& r : rows_e_gu) r.failed = true;
         return;
     }
-    const bool bf16 = act_bf16();
+    const bool bf16 = calib_bf16();
     const uint8_t* hx = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.h.x)) : nullptr;
     const uint8_t* ex = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.x)) : nullptr;
     const ActQ& hq = c.expert_rot ? w.hr : w.h;

@@ -736,8 +736,11 @@ rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
                             const RadWeightDecl* d, int64_t row_off);
 
 /* A whole weight read with its rows in another order: declared row i is the container's row
- * `order[i]` (element `order[i]` of a vector). `order` is a permutation of [0, n), n the declared
- * dim 0 (a vector's length). The loader copies the rows, so such a weight is never served from the
+ * `order[i]` (element `order[i]` of a vector). `order` names n distinct rows, n the declared dim 0
+ * (a vector's length): a permutation of the entry's rows, or a selection of fewer of them (a
+ * gather: a drafter's head over a shortlist of the vocabulary; declare it with the n rows it
+ * selects, and the declare refuses it if no order follows). The loader copies the rows, so such a
+ * weight is never served from the
  * container in place (the file and mapped tiers). For a weight of whole-byte elements declared
  * RAD_SHARD_NONE with no stacked parts: a one-plane weight (a bf16 router, an f32 per-expert
  * vector) or a view of a block-quantised matrix (IQ8R codes, and its scale planes) whose declared

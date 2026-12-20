@@ -2467,7 +2467,8 @@ SHAPE_FN(row_topk) {
     o.t(D, { M, N }).i32({ M, R }).f32({ M, R });
     /* `pairs`, an output, is described to check the packing: an int32 id's bits in the first float
      * slot beside its value, id -1 for an unfilled slot. It must be f32 to hold the value. */
-    return o.f32({ M, R, 2 }).finish("row_topk", operand, out);
+    /* `ids` is described absent: the plain top-R, which every implementation serves. */
+    return o.f32({ M, R, 2 }).skip().finish("row_topk", operand, out);
 }
 
 SHAPE_FN(row_topk_merge) {
