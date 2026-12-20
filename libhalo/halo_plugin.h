@@ -1286,6 +1286,22 @@ int halo_shape_window_order   (const RadParam*, int, int operand, RadOpdDesc*);
 /* Power-of-two E4M3 quantisers for NemoChonk / SDSA (halo_quant_pow2_e4m3.hip). */
 int halo_rad_dsa_quant_pow2   (const RadArgs*, RadStream);
 int halo_rad_kv_store_fp8ds   (const RadArgs*, RadStream);
+/* NemoChonk elementwise, wide-residual and fused quantisers (halo_nemochonk_elem_bf16.hip). */
+int halo_rad_relu2_clamped                (const RadArgs*, RadStream);
+int halo_rad_relu2_clamped_quant_fp8      (const RadArgs*, RadStream);
+int halo_rad_relu2_clamped_had_quant_i8g  (const RadArgs*, RadStream);
+int halo_rad_wres_read                    (const RadArgs*, RadStream);
+int halo_rad_wres_write                   (const RadArgs*, RadStream);
+int halo_rad_wres_read_had_quant_i8g      (const RadArgs*, RadStream);
+int halo_rad_wres_read_had_quant_i8g_dual (const RadArgs*, RadStream);
+int halo_rad_gdp_gate_norm_had_quant_i8g  (const RadArgs*, RadStream);
+int halo_shape_wres_read                  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_write                 (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_read_had_quant_i8g    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 
 }  /* extern "C" */
 

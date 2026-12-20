@@ -62,3 +62,85 @@ extern "C" int halo_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, in
     };
     RAD_SHAPE_PICK(list);
 }
+
+extern "C" int halo_shape_wres_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd(D, M, n) };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand,
+                                                  RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 32);
+    if (M <= 0 || n <= 0 || g <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = (n + g - 1) / g;
+    const RadOpdDesc l[] = { opd(D, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
+                             opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+                             opd((uint32_t)RAD_I32, 1) };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = { opd(D, M, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                  RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams"),
+                  g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || s <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd((uint32_t)RAD_F32, n),
+                             opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng),
+                             opd(D, M, n) };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_wres_read_had_quant_i8g_dual(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams"),
+                  g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || s <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = {
+        opd(D, M, s * n),
+        opd((uint32_t)RAD_F32, s), opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_F32, s), opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+        opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng), opd(D, M, n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, n),
+                             opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng),
+                             opd(D, M, n) };
+    RAD_SHAPE_PICK(l);
+}
+
+extern "C" int halo_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, s),
+                             opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
+    RAD_SHAPE_PICK(l);
+}

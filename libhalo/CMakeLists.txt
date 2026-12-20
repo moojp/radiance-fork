@@ -106,6 +106,7 @@ set(HALO_UNITS
   "halo_moe_iqr|"
   "halo_moe_mxfp4|"
   "halo_mtp_enter|"
+  "halo_nemochonk_elem_bf16|"
   "halo_nemotron_bf16|"
   "halo_p2p_copy2d|"
   "halo_prefetch|"

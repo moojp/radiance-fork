@@ -1746,6 +1746,20 @@ static const RadConstraint cQuantActFp8[] = {
 static const RadConstraint cQuantActFp8G32[] = {
     C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", HALO_FP8_BLOCK), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", HALO_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpGateNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", HALO_FP8_BLOCK), C_EQ("head_dim", 64),
+    C_EQ("group", HALO_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
  * butterfly, matching no rotated weight block). */
@@ -4302,6 +4316,54 @@ ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
     HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8),
 
+ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
+    "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
+    "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch",
+    "bf16 in and out, f32 arithmetic",
+    HALO_PRIO_ONLY, cRelu2Clamped, halo_rad_relu2_clamped, nullptr, nullptr, nullptr, halo_shape_unary),
+
+ROW_DEV_NOTUNE("relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+    "fused clamped_relu2 + per-32 E4M3 activation quantiser (optional ue8m0 power-of-two scales and optional bf16 output) for MXFP4 routed experts",
+    "n a multiple of 32 and group 32; four lanes per group on 16-byte aligned rows, eight-lane fallback otherwise, flat grid-stride over (row, group_32)",
+    "bf16 in, E4M3 codes + f32 scale per (row, 32 columns), optional bf16 out; matches relu2_clamped + quant_act_fp8(group=32)",
+    HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr, halo_shape_relu2_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "quant",
+    "fused clamped_relu2 + width-128 FWHT + per-128 int8 activation quantiser (optional unrotated bf16 output) for IQ8R shared and dense FFNs",
+    "n a multiple of 128 and group 128; 16 lanes per group on 16-byte aligned rows, wave32 fallback otherwise, zero LDS, flat grid-stride over (row, group_128)",
+    "bf16 in, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g",
+    HALO_PRIO_ONLY, cHadQuantActFp8, halo_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_relu2_clamped_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
+    "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
+    "any M and n, streams 1..8; the logits f32 or bf16, read by every thread; eight columns a thread at 16-byte pitches",
+    "bf16 streams and output, f32 or bf16 logits, f32 arithmetic",
+    HALO_PRIO_ONLY, cWres, halo_rad_wres_read, nullptr, nullptr, nullptr, halo_shape_wres_read),
+
+ROW_DEV_NOTUNE("wres_read_had_quant_i8g", "wres_read_had_quant_i8g", "quant",
+    "fused wide-residual read + RMSNorm + width-128 FWHT + per-128 int8 quantiser (optional unrotated bf16 output)",
+    "n a multiple of 128, streams 1..8, group 128; register-cached single read of streams for n <= 4096 with 32B LDS",
+    "bf16 streams, f32/bf16 logits and gain, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    HALO_PRIO_ONLY, cWresHadQuantI8g, halo_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_wres_read_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_had_quant_i8g_dual", "wres_read_had_quant_i8g_dual", "quant",
+    "two fused wide-residual read + RMSNorm + width-128 FWHT + per-128 int8 quantiser ports sharing one read of the wide-residual streams",
+    "n a multiple of 128, streams 1..8, group 128; single read of streams for both ports with 64B LDS",
+    "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_i8g ops",
+    HALO_PRIO_ONLY, cWresHadQuantI8g, halo_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, halo_shape_wres_read_had_quant_i8g_dual),
+
+ROW_DEV_NOTUNE("gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
+    "fused GDP output tail: silu(z)*o in f32, per-64-dim head RMSNorm, per-channel gain, single bf16 round, FWHT128, and per-128 int8 quantiser",
+    "n a multiple of 128, head_dim 64, group 128; 16 lanes per 2 heads (128 cols), zero LDS",
+    "bf16 z and o, f32/bf16 gain, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    HALO_PRIO_ONLY, cGdpGateNormHadQuantI8g, halo_rad_gdp_gate_norm_had_quant_i8g, nullptr, nullptr, nullptr, halo_shape_gdp_gate_norm_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
+    "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2), the coefficients from the write and retention logits rounded to bf16",
+    "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
+    "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
+    HALO_PRIO_ONLY, cWres, halo_rad_wres_write, nullptr, nullptr, nullptr, halo_shape_wres_write),
+
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent
  * covering one outlier channel is the whole error. The trade pays off only with GPTQ: rotation
@@ -5084,6 +5146,9 @@ extern "C" int rad_kernel_chain(int i) {
          * convolution and the verify-height reductions */
                 "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16", "add_rmsnorm_bf16",
                 "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
+                "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+                "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
+                "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
