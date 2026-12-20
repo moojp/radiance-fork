@@ -80,13 +80,12 @@ __device__ __forceinline__ float mx_relu2c_f32(float y_f32, float limit, float i
                                                int round) {
     const float yp = (y_f32 <= 0.0f) ? 0.0f : y_f32;
     const float v = bf16w_hi(bf16_hi_rne_nan(yp));
-    const float neg_k = inv_limit != 0.0f ? (inv_limit * (-2.8853900817779268147f))
-                                          : (-2.8853900817779268147f / limit);
-    const float e = __builtin_amdgcn_exp2f(v * neg_k);
-    const float big_t = fmaf(-limit, e, limit) * __builtin_amdgcn_rcpf(1.0f + e);
-    float t = v < (0.004f * limit) ? v : big_t;
-    if (round) t = bf16w_hi(bf16_hi_rne(t));
-    return bf16w_hi(bf16_hi_rne(t * t));
+    const float x = inv_limit != 0.0f ? (v * inv_limit) : (v / limit);
+    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
+    const float big_t = (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
+    float t = limit * (x < 0.004f ? x : big_t);
+    if (round) t = bf16w_hi(bf16_hi_rne_nan(t));
+    return bf16w_hi(bf16_hi_rne_nan(t * t));
 }
 
 /* Quantize 32 values held across the 32 lanes of one wave into 32 E4M3 bytes + 1 f32 scale. */
@@ -470,7 +469,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         };
 
         const int n_ksteps = (kc + kStepK - 1) / kStepK;
-        const int k_phase = ((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps;
+        const int k_phase = (KL == 16) ? (((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps) : 0;
         auto step_kb = [&](int s) __attribute__((always_inline)) -> int {
             int idx = s + k_phase;
             if (idx >= n_ksteps) idx -= n_ksteps;
@@ -565,7 +564,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             for (int ri = 0; ri < MR; ++ri) acc[ci][ri] = 0.0f;
 
         const int n_ksteps = (kc + kStepK - 1) / kStepK;
-        const int k_phase = ((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps;
+        const int k_phase = (KL == 16) ? (((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps) : 0;
         for (int s = 0; s < n_ksteps; ++s) {
             int idx = s + k_phase;
             if (idx >= n_ksteps) idx -= n_ksteps;
