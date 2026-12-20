@@ -673,6 +673,12 @@ int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         by[u.name] += u.weight;
     }
+    for (const auto& [n, w] : by) {
+        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+            *err = fmt("adapter '%s': summed strength %g is outside [-16, 16]", n.c_str(), w);
+            return RAD_E_INVAL;
+        }
+    }
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });
     if (uses.empty()) {
