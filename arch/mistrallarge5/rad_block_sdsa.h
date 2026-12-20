@@ -546,18 +546,18 @@ struct Sdsa {
      * goes immediately before the store, and a staged pass also stores at block-id identity, which
      * is how the stage view is read. A cache-only pass (no attention) on a staged pass must not
      * touch VRAM at all, so it writes the new chunk into the host mirror only. */
-    void store_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t T, bool cache_only) const {
+    bool store_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t T, bool cache_only) const {
         if (!cb->stream) {
             RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
                         bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
                         praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
-            return;
+            return true;
         }
         const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
         if (!op_kv_store_stream || !L.host || L.blocks <= 0) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
                                "declared no kv_store_streamed row to write its host mirror with");
-            return;
+            return false;
         }
         if (cache_only && rad_kv_stage_layer(ctx, caches.core, cb, -1) != 0) {
             RAD_ISSUE_N(ctx, op_kv_store_stream, T,
@@ -566,7 +566,7 @@ struct Sdsa {
                         praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
                         praw(L.res, RAD_I32, L.blocks),
                         praw2(L.host, RAD_U8, L.blocks, L.bbytes), RAD_NONE);
-            return;
+            return true;
         }
         const bool staged = kv_stage_wait(ctx, caches.core, cb, layer);
         RAD_ISSUE_N(ctx, op_kv_store_stream, T,
@@ -580,22 +580,24 @@ struct Sdsa {
             RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
                         bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
                         praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        return true;
     }
 
     /* The resolve between this layer's select and its attention, for ring passes only: a staged
      * pass reads block ids directly and never resolves, and a covered pass's ids ARE its slots.
      * `rows` is the selection's row count, which the pruned and tail variants narrow. */
-    void resolve_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t rows) const {
-        if (!cb->stream || rows <= 0 || cb->stream->covered) return;
-        if (kv_stage_layer(ctx, caches.core, cb, layer)) return;
+    bool resolve_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t rows) const {
+        if (!cb->stream || rows <= 0 || cb->stream->covered) return true;
+        if (kv_stage_layer(ctx, caches.core, cb, layer)) return true;
         const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
         if (!op_resolve || !L.host || L.blocks <= 0 || L.slots <= 0) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
                                "declared no kv_resolve for its selection");
-            return;
+            return false;
         }
         kv_resolve_issue(ctx, op_resolve, L, brow_slice(w.slots, 0, rows, kTopk),
                          brow_slice(w.length, 0, rows, 1), caches.core, layer, rows);
+        return true;
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
@@ -630,7 +632,7 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
-        store_core(ctx, cb, T, false);
+        if (!store_core(ctx, cb, T, false)) return;
 
         /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
         if (!take_all) {
@@ -711,7 +713,7 @@ struct Sdsa {
 
         /* 5b. Ring passes resolve the selection's block ids to ring slots between select and
          * attention; a staged pass reads block ids directly and a covered pass's ids are slots. */
-        resolve_core(ctx, cb, T);
+        if (!resolve_core(ctx, cb, T)) return;
 
         /* 6. Attention, wo, and the reduction. */
         if (fuse_attn_q) {
@@ -747,7 +749,7 @@ struct Sdsa {
         qkv.step(ctx, w.in, w.qkv, T);
         /* No attention launch on this pass, so no resolve and no stage-next: on a staged pass
          * store_core writes the new chunk into the host mirror only. */
-        store_core(ctx, cb, T, true);
+        if (!store_core(ctx, cb, T, true)) return;
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
@@ -782,7 +784,7 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> score/select ->
          * attn) so transient scratch buffers (qin, iq, kw) never violate arena liveness. */
         qkv.step(ctx, w.in, w.qkv, T);
-        store_core(ctx, cb, T, false);
+        if (!store_core(ctx, cb, T, false)) return;
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, g.n_embd), RAD_W(w_qn_w),
                         RAD_W(w_qn_b), brows(w.qin.x, 1));
@@ -813,7 +815,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
                         pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
         }
-        resolve_core(ctx, cb, 1);
+        if (!resolve_core(ctx, cb, 1)) return;
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, 1,
                         bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1),
@@ -885,7 +887,7 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> cu/pos ->
          * score/select -> attn) so every transient buffer stays within its planned live range. */
         qkv.step(ctx, w.in, w.qkv, T);
-        store_core(ctx, cb, T, false);
+        if (!store_core(ctx, cb, T, false)) return;
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_sel_in, S, brows(w.in.x, T), ids, brows(w.out, S));
             RAD_ISSUE_N(ctx, op_qnorm, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
@@ -925,7 +927,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
         }
-        resolve_core(ctx, cb, S);
+        if (!resolve_core(ctx, cb, S)) return;
         RAD_ISSUE_N(ctx, op_sel_q, S, bcol(w.qkv, 0, local_q, T), ids, brows(q_pruned, S));
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, S, brows(q_pruned, S), kv_cache(caches.core, layer),
