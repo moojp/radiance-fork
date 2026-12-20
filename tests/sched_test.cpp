@@ -2386,6 +2386,36 @@ TEST(the_cache_trim_over_mixed_block_sizes_asks_for_entries) {
 /* The encoder's counters move while a pass runs, not only when it ends: take_encodes publishes the
  * pass's start, both copies add the time since it, the item being encoded still counts as
  * pending, and the end publishes a total no smaller than what a reader saw during the pass. */
+TEST(cpu_vision_stages_the_selected_segment_without_device_input_storage) {
+    Fixture f(4096, 64, 64);
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = 4;
+    enc.patch_dim = 4;
+    enc.merge = 1;
+    enc.max_patches = 128;
+    const auto before = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom);
+    const auto pinned = BatchBuilder::host_bytes(f.prog, f.cfg, f.kv.geom);
+    f.cfg.vision_cpu = true;
+    const auto after = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom);
+    CHECK(after > 0 && after < before);
+    CHECK_EQ(BatchBuilder::host_bytes(f.prog, f.cfg, f.kv.geom), pinned);
+    REQUIRE_EQ(f.start(), RAD_OK);
+    mm::Item it;
+    it.n_seg = 2;
+    it.grid_h = it.grid_w = it.rows_h = it.rows_w = 2;
+    it.seg_rows = 4;
+    it.n_patch = 8;
+    it.patch_dim = 4;
+    for (uint16_t i = 0; i < 32; ++i) it.pixels.push_back(i);
+    const RadBatch* b = f.sch.build_encoder({{ &it, 1, 1 }}, 1, enc);
+    REQUIRE(b && b->enc_pixels && b->enc_coord && b->enc_cu);
+    CHECK_EQ(b->enc_n_patch, 4);
+    CHECK_EQ(b->enc_cu[0], 0);
+    CHECK_EQ(b->enc_cu[1], 4);
+    CHECK_EQ(std::memcmp(b->enc_pixels, it.pixels.data() + 16, 16 * sizeof(uint16_t)), 0);
+}
+
 TEST(an_encoder_pass_reads_busy_while_it_runs) {
     Fixture f;
     CHECK_OK(f.start());

@@ -240,15 +240,18 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
 
     /* ---- activations. `mh`, the merger's input, is declared at the merged width: the norm writes
      * P rows of `width` and the first merger layer reads the same bytes as P/mm rows of
-     * mm * width (the reference's view(), no copy). */
-    b_x   = decl_b(b, nm.f("v.x"),   RAD_BF16, { P, width });
-    b_h   = decl_b(b, nm.f("v.h"),   RAD_BF16, { P, width });
-    b_qkv = decl_b(b, nm.f("v.qkv"), RAD_BF16, { P, 3 * width });
-    b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width });
-    b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
-    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
-    b_mf  = decl_b(b, nm.f("v.mf"),  RAD_BF16, { R, mm * width });
-    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
+     * mm * width (the reference's view(), no copy).
+     *
+     * With --vision-device cpu, only the encoded rows need to reach the device. */
+    const int dom = ctx->vision_host ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+    b_x   = decl_b(b, nm.f("v.x"),   RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_h   = decl_b(b, nm.f("v.h"),   RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_qkv = decl_b(b, nm.f("v.qkv"), RAD_BF16, { P, 3 * width }, RAD_BUF_TRANSIENT, dom);
+    b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff }, RAD_BUF_TRANSIENT, dom);
+    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width }, RAD_BUF_TRANSIENT, dom);
+    b_mf  = decl_b(b, nm.f("v.mf"),  RAD_BF16, { R, mm * width }, RAD_BUF_TRANSIENT, dom);
+    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd }, RAD_BUF_TRANSIENT, dom);
     if (!b_x || !b_h || !b_qkv || !b_att || !b_ff || !b_mh || !b_mf || !b_out) return RAD_E_INVAL;
 
     auto gemm = [&](int64_t rows, int64_t N, int64_t K, const char* a, rad_weight w,
@@ -304,7 +307,7 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
      * the next block. Each tap's output must survive until the language model reads it, so it is
      * PERSIST. */
     for (int t = 0; t < n_ds; ++t) {
-        b_ds[t] = decl_b(b, nm.f("v.ds.%d.out", t), RAD_BF16, { R, n_embd }, RAD_BUF_PERSIST);
+        b_ds[t] = decl_b(b, nm.f("v.ds.%d.out", t), RAD_BF16, { R, n_embd }, RAD_BUF_PERSIST, dom);
         if (!b_ds[t]) return RAD_E_INVAL;
         ds_ln[t] = rw(b, RAD_OP(b, "layernorm",
                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", mm * width),

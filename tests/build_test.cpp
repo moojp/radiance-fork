@@ -2675,15 +2675,18 @@ TEST(encoder_main_output_stays_reusable_scratch_while_auxiliary_outputs_are_kept
 /* Auxiliary features are plugin-provided handles, so reject invalid counts and storage
  * before copying the declaration or planning media buffers. */
 TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
-    for (int variant = 0; variant < 8; ++variant) {
+    for (int variant = 0; variant < 11; ++variant) {
         Registry registry;
         auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        ctx.vision_host = variant >= 8;
         Builder builder(registry, make_meta(), ctx);
         RadBufDecl output{};
         output.dtype = RAD_BF16; output.rank = 2;
         output.shape[0] = 4; output.shape[1] = 8;
         output.kind = RAD_BUF_TRANSIENT; output.domain = RAD_DOMAIN_DEVICE;
+        if (variant == 8 || variant == 9) output.domain = RAD_DOMAIN_HOST;
         const auto base = builder.decl_buffer("encoded", &output);
+        if (variant == 9) output.domain = RAD_DOMAIN_DEVICE;
         if (variant == 3) output.dtype = RAD_F32;
         if (variant == 4) output.domain = RAD_DOMAIN_HOST;
         if (variant == 5) output.shape[0] = 3;
@@ -2697,7 +2700,7 @@ TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
         if (variant == 2) encoder.n_aux = INT64_MAX;
         if (variant == 6) encoder.aux_out[0] = RAD_NULL_HANDLE;
         if (variant == 7) encoder.n_embd = INT64_MAX;
-        CHECK_EQ(builder.declare_encoder(&encoder), variant == 0 ? RAD_OK : RAD_E_INVAL);
+        CHECK_EQ(builder.declare_encoder(&encoder), (variant == 0 || variant == 8) ? RAD_OK : RAD_E_INVAL);
     }
 }
 

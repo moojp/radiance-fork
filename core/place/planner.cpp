@@ -1184,7 +1184,15 @@ int Planner::pin_towers(const Config& cfg, Plan* p) const {
     };
     int64_t need = 0, n = 0;
     for (const MoveUnit& mu : p->units)
-        if (tower(mu)) { need += mu.slot_bytes; ++n; }
+        if (tower(mu)) {
+            if (cfg.vision_cpu && !host_kernel(mu)) {
+                RAD_ERR("--vision-device cpu: missing host kernel for an encoder weight");
+                p->notes.push_back("--vision-device cpu: missing host kernel");
+                return RAD_E_UNSUPPORTED;
+            }
+            need += mu.slot_bytes;
+            ++n;
+        }
     /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
     if (!n) {
         RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
@@ -1205,13 +1213,15 @@ int Planner::pin_towers(const Config& cfg, Plan* p) const {
         p->host_budget -= mu.slot_bytes;
         p->tower_host_bytes += mu.slot_bytes;
         mu.tier = Tier::HostPinned;
-        mu.site = Site::DeviceZeroCopy;
+        mu.site = cfg.vision_cpu ? Site::Host : Site::DeviceZeroCopy;
         mu.movable = false;
         mu.host_forced = true;
-        mu.reason = "--vision-tower-placement ram; read over the link in place";
+        mu.reason = cfg.vision_cpu ? "--vision-device cpu; host kernels"
+                                   : "--vision-tower-placement ram; read over the link in place";
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, %s",
+             (long long)n, humanb(need).c_str(),
+             cfg.vision_cpu ? "computed on CPU" : "read in place (--vision-tower-placement ram)");
     return RAD_OK;
 }
 
@@ -1505,7 +1515,7 @@ std::string Plan::report(const Program& prog) const {
         s += fmt("  embedding     %12s  %12s   (--embedding-placement ram, pinned, read in place)\n",
                  "-", humanb(embedding_host_bytes).c_str());
     if (tower_host_bytes)
-        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned, read in place)\n",
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned)\n",
                  "-", humanb(tower_host_bytes).c_str());
     if (draft_host_bytes)
         s += fmt("  drafter       %12s  %12s   (--draft-expert-placement host, pinned, read in place)\n",

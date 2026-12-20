@@ -1423,16 +1423,17 @@ int Builder::check_program_kind(const char* fn, const char* nm, int self, bool d
 }
 
 bool Builder::check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
-                        uint32_t dtype, int64_t min_numel) {
+                        uint32_t dtype, int64_t min_numel, uint32_t domain) {
     if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "%s '%s': %s %u is not a declared buffer", fn, nm, what, (unsigned)h);
         return false;
     }
     const RadBufDecl& ob = prog_.buffers[h].decl;
-    if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
+    if (ob.dtype != dtype || static_cast<uint32_t>(ob.domain) != domain ||
         decl_numel(ob.rank, ob.shape) < min_numel) {
-        err(RAD_E_INVAL, "%s '%s': %s '%s' must be a device %s buffer of at least %lld elements",
-            fn, nm, what, prog_.buffers[h].name.c_str(), rad_dtype_name(dtype),
+        err(RAD_E_INVAL, "%s '%s': %s '%s' must be a %s %s buffer of at least %lld elements",
+            fn, nm, what, prog_.buffers[h].name.c_str(),
+            domain == RAD_DOMAIN_HOST ? "host" : "device", rad_dtype_name(dtype),
             (long long)min_numel);
         return false;
     }
@@ -1553,7 +1554,8 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
         return RAD_E_UNSUPPORTED;
     }
     const int64_t out_numel = d->max_patches / d->merge * d->n_embd;
-    if (!check_buf("declare_encoder", nm, d->out, "out", RAD_BF16, out_numel))
+    const uint32_t out_domain = !audio && prog_.ctx.vision_host ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+    if (!check_buf("declare_encoder", nm, d->out, "out", RAD_BF16, out_numel, out_domain))
         return RAD_E_INVAL;
     if (d->one_grid != 0 && d->one_grid != 1) {
         err(RAD_E_INVAL, "declare_encoder '%s': one_grid %d is neither 0 nor 1", nm,
@@ -1566,7 +1568,7 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
         return RAD_E_INVAL;
     }
     for (int i = 0; i < d->n_aux; ++i)
-        if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel))
+        if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel, out_domain))
             return RAD_E_INVAL;
     if (d->cross != 0 && d->cross != 1) {
         err(RAD_E_INVAL, "declare_encoder '%s': cross %d is neither 0 nor 1", nm, (int)d->cross);
@@ -3064,14 +3066,20 @@ void Builder::finish_buffer_liveness() {
     std::vector<int32_t> first(nb, -1), last(nb, -1);
     for (size_t o = 1; o < op_bufs_.size(); ++o) {
         bool dev = false;
+        int  nbuf = 0;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
-                if (h && (size_t)h < nb && prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST)
-                    dev = true;
+                if (h && (size_t)h < nb) {
+                    ++nbuf;
+                    if (prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST) dev = true;
+                }
             }
-        if (o < prog_.ops.size()) prog_.ops[o].device_bufs = dev;
+        if (o < prog_.ops.size()) {
+            prog_.ops[o].device_bufs    = dev;
+            prog_.ops[o].host_only_bufs = (nbuf > 0 && !dev);
+        }
     }
 
     for (size_t i = 1; i < nb; ++i) {
