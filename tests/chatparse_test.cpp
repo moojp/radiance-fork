@@ -3500,6 +3500,96 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+/* Parallel calls are separate assistant messages in the same turn: the channel header between
+ * two call sections is framing, not answer content. */
+TEST(a_muse_parallel_tool_calls_drop_the_between_section_channel_header) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Need both.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Paris</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Tokyo</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = false;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK(strict);
+    CHECK_EQ(m.content, std::string());
+    CHECK_EQ(m.reasoning, std::string("Need both."));
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"Paris\"}"));
+    CHECK_EQ(m.calls[1].name, std::string("read"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"Tokyo\"}"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+    ++::radtest::checks();
+}
+
+/* A newline the model writes between the closed section and the next channel header is between
+ * tool calls too, and the framing is still dropped. */
+TEST(a_muse_parallel_tool_calls_drop_whitespace_before_the_channel_header) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Paris</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">Tokyo</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = false;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK(strict);
+    CHECK_EQ(m.content, std::string());
+    CHECK_EQ(m.reasoning, std::string("Both."));
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"Paris\"}"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"Tokyo\"}"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+    ++::radtest::checks();
+}
+
+/* Framing that does not complete is content, as it was read, whole or cut anywhere. */
+TEST(a_muse_incomplete_between_section_framing_is_content) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string head =
+        " to=self<|message|>One.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls><atem:invoke name=\"read\">"
+        "<atem:parameter name=\"path\">Paris</atem:parameter></atem:invoke>"
+        "</atem:function_calls>";
+    const std::string tail =
+        "<atem:invoke name=\"read\">"
+        "<atem:parameter name=\"path\">Tokyo</atem:parameter></atem:invoke>"
+        "</atem:function_calls>";
+    const std::string reply = head + "\n<|eom|><|start|>assistant to=<|message|>"
+                              "<atem:function_calls>" + tail;
+    bool strict = true;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK(!strict);
+    CHECK_EQ(m.content, std::string("\n<|eom|><|start|>assistant to=<|message|>"));
+    CHECK_EQ(m.reasoning, std::string("One."));
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"Tokyo\"}"));
+    std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+
+    const std::string cut = head + "\n<|eom|><|start|>assistant to=read<|message|";
+    strict = true;
+    const ReplyMessage t = reply_parse(*rp, cut, &strict);
+    CHECK(!strict);
+    CHECK_EQ(t.content, std::string("\n<|eom|><|start|>assistant to=read<|message|"));
+    REQUIRE_EQ(t.calls.size(), (size_t)1);
+    e = stream_all(*rp, cut);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, e);
+    ++::radtest::checks();
+}
+
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {
