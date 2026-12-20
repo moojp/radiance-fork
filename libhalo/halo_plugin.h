@@ -1302,6 +1302,19 @@ int halo_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int operand, Ra
 int halo_shape_wres_read_had_quant_i8g    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+/* SDSA token-level indexer, selection, and sparse MQA (halo_ernie_dsa.hip,
+ * halo_attn_mqa_sparse_h256.hip). */
+int     halo_rad_dsa_index_store               (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_score               (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_score_h4            (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_select              (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_select_nemo         (const RadArgs*, RadStream);
+int64_t halo_rad_dsa_token_select_nemo_scratch (const RadArgs*);
+int     halo_rad_mqa_attn_sparse_h256          (const RadArgs*, RadStream);
+int64_t halo_rad_mqa_attn_sparse_h256_scratch  (const RadArgs*);
+int     halo_shape_dsa_index_store             (const RadParam*, int, int operand, RadOpdDesc*);
+int     halo_shape_dsa_token_score             (const RadParam*, int, int operand, RadOpdDesc*);
+int     halo_shape_dsa_token_select            (const RadParam*, int, int operand, RadOpdDesc*);
 
 }  /* extern "C" */
 

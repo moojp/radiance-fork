@@ -144,3 +144,65 @@ extern "C" int halo_shape_wres_write(const RadParam* p, int n_p, int operand, Ra
                              opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
     RAD_SHAPE_PICK(l);
 }
+
+extern "C" int halo_shape_dsa_index_store(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bs = pi(p, n_p, "block_size");
+    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M),
+        opd_idx(M, 0, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
+extern "C" int halo_shape_dsa_token_score(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), H = pi(p, n_p, "heads");
+    const int64_t win = pi(p, n_p, "window"), bs = pi(p, n_p, "block_size"),
+                  S = pi(p, n_p, "seqs");
+    if (M < 1 || n < 4 || (n % 4) != 0 || H < 1 || H > 64 || win < 0 || bs < 1 || S < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, win + bs + 16);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F8E4M3, M, H, n),
+        in_unit(opd((uint32_t)RAD_F32, M, H)),
+        opd((uint32_t)RAD_F32, M, H),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_idx(S, blocks, pages),
+        opd_idx(M, 0, cols),
+        opd_idx(S + 1, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_none(),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
+extern "C" int halo_shape_dsa_token_select(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), topk = pi(p, n_p, "topk");
+    const int64_t win = pi(p, n_p, "window"), bs = pi(p, n_p, "block_size"),
+                  S = pi(p, n_p, "seqs");
+    if (M < 1 || topk < 1 || win < 0 || bs < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, topk + win + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_idx(S, blocks, pages),
+        opd_idx(M, 0, cols),
+        opd_idx(S + 1, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_I32, M, topk + win),
+        opd((uint32_t)RAD_I32, M),
+    };
+    RAD_SHAPE_PICK(list);
+}
