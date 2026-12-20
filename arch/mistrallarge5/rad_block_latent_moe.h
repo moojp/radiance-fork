@@ -541,12 +541,23 @@ struct NemoChonkMoe {
 
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut, then the latent's
          * MXFP8 codes for the experts' first GEMM. */
+        auto stem = [&](const char* field, char* buf, size_t cap) -> const char* {
+            std::snprintf(buf, cap, "blk.%d.%s", l, field);
+            const char* scoped = nm.f("%s", buf);
+            if (std::strcmp(scoped, buf) != 0) {
+                RadEncoding e{};
+                if (!weight_enc(b, nm.ckpt("%s.weight", scoped), &e) &&
+                    weight_enc(b, nm.ckpt("%s.weight", nm.f("%s", scoped)), &e))
+                    return scoped;
+            }
+            return buf;
+        };
         char lat_in[64], lat_out[64], sh_up[64], sh_dn[64];
-        std::snprintf(lat_in,  sizeof lat_in,  "blk.%d.ffn_latent_in", l);
-        std::snprintf(lat_out, sizeof lat_out, "blk.%d.ffn_latent_out", l);
-        std::snprintf(sh_up,   sizeof sh_up,   "blk.%d.ffn_up_shexp", l);
-        std::snprintf(sh_dn,   sizeof sh_dn,   "blk.%d.ffn_down_shexp", l);
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
+        const char* lat_in_s  = stem("ffn_latent_in", lat_in, sizeof lat_in);
+        const char* lat_out_s = stem("ffn_latent_out", lat_out, sizeof lat_out);
+        const char* sh_up_s   = stem("ffn_up_shexp", sh_up, sizeof sh_up);
+        const char* sh_dn_s   = stem("ffn_down_shexp", sh_dn, sizeof sh_dn);
+        RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in_s, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
                                  w.shortcut, w.lat.x));
@@ -601,7 +612,7 @@ struct NemoChonkMoe {
          * plane (`w.ln.x`) or rotated int8 codes (`w.ln.cq`), and whether column sharding is valid
          * (only quantized gemm_nt_q supports column-sliced inputs). */
         if (!fc2.mapped)
-            RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out,
+            RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out_s,
                                    { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
         const bool fc2_needs_x = fc2.reads_x && !(w.ln.q8_fed && fc2.probed_i8);
         fc2_write_x_ = fc2_needs_x;
@@ -672,18 +683,18 @@ struct NemoChonkMoe {
             const int64_t lk = s.latent / g.world;
             fc2.a_full_k = s.latent;
             fc2.a_col_off = (int64_t)g.rank * lk;
-            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, s.embd, lk, RAD_SHARD_COL, grp,
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out_s, s.embd, lk, RAD_SHARD_COL, grp,
                                      { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
                                      w.out, 0, {}, fc2.a_col_off, fc2.a_col_off + lk));
         } else {
-            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, s.embd, s.latent,
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out_s, s.embd, s.latent,
                                      RAD_SHARD_NONE, grp,
                                      { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
                                      w.out));
         }
 
         /* ---- the shared expert over ffn_in (§4.4), and the combine/reduction (§4.5). */
-        RAD_ARCH_TRY(shared.declare(b, nm, g, l, sh_up, sh_dn,
+        RAD_ARCH_TRY(shared.declare(b, nm, g, l, sh_up_s, sh_dn_s,
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
                                     s.clamp, w.in, w.sup, w.sff, w.sout, sh_sh));
