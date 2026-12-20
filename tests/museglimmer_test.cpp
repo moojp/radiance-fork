@@ -1969,10 +1969,12 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     REQUIRE(sl != nullptr);
     REQUIRE(gl != nullptr);
     CHECK_EQ(pint(sl, "rotary_dim"), 128);
+    CHECK_EQ(pint(sl, "block_size"), (int64_t)rad::arch::RAD_KV_BLOCK);
     CHECK(near(pflt(sl, "q_mult"), 3.87, 1e-6));
     CHECK_EQ(pint(sl, "v_norm"), 0);
     CHECK(near(pflt(sl, "yarn_factor"), 8.0, 1e-9));
     CHECK_EQ(pint(gl, "rotary_dim"), 0);
+    CHECK_EQ(pint(gl, "block_size"), (int64_t)rad::arch::RAD_KV_BLOCK);
     CHECK(near(pflt(gl, "q_mult"), 3.87, 1e-6));
     CHECK_EQ(pint(gl, "v_norm"), 0);
     CHECK(param(gl, "yarn_factor") == nullptr);

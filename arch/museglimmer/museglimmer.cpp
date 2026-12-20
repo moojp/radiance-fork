@@ -514,8 +514,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         /* Fuse weightless Q/K RMSNorm, optional sliding NeoX RoPE (with YaRN), and paged KV store
          * into one chained launch when supported (head_dim 128/256/512, bf16); otherwise declare
-         * the separate ops. */
-        const int64_t kv_bs = rad_kv_block_size(b, kg);
+         * the separate ops. The attention op below asks for RAD_KV_BLOCK; the group's block size
+         * can only be read back once that op has resolved, which is after this point. */
         if ((g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
             !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const RadParam qp[] = {
@@ -525,7 +525,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_F64("scale", gr.rope_scale), RAD_STR("mode", "neox"),
                 RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
                 RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
-                RAD_STR("dtype", g.dtype), RAD_INT("block_size", kv_bs),
+                RAD_STR("dtype", g.dtype), RAD_INT("block_size", RAD_KV_BLOCK),
                 RAD_STR("kv_dtype", g.kv_dtype),
             };
             const Geom& qg = lay.rope ? gr : g;
@@ -575,7 +575,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.op_kv = rw(b, RAD_OP(b, "kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head_kv", g.n_head_kv),
-                                          RAD_INT("block_size", kv_bs),
+                                          RAD_INT("block_size", rad_kv_block_size(b, kg)),
                                           RAD_STR("kv_dtype", g.kv_dtype)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
