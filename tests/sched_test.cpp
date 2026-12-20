@@ -6452,6 +6452,62 @@ TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
     }
 }
 
+/* With continuous batching, a full decode batch may still issue ahead while requests wait in
+ * the admission queue: no waiter can enter a full batch, so the next step is the next decode of
+ * the same sequences. A waiter that outranks a runner, or a runner this step can finish on its
+ * own limits, holds the step back until admission has run after the commit. */
+TEST(a_full_decode_batch_issues_ahead_with_waiters) {
+    Fixture f;
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    auto add_req = [&](int max_tokens, int priority) {
+        auto r = f.request(8, max_tokens);
+        r->priority = priority;
+        r->speculation_fixed = true;
+        const uint64_t id = r->id;
+        CHECK_OK(f.sch.add(std::move(r)));
+        return id;
+    };
+    const uint64_t a = add_req(64, 0);
+    const uint64_t b = add_req(64, 0);
+    const uint64_t c = add_req(64, 0);
+    f.step_req();                       /* prefill both slots */
+    f.commit_plain(11);
+    REQUIRE(f.sch.find(a)->state == ReqState::Running);
+    REQUIRE(f.sch.find(b)->state == ReqState::Running);
+    REQUIRE(f.sch.find(c)->state == ReqState::Waiting);
+    REQUIRE(f.sch.step() != nullptr);   /* decode both slots, c waits */
+
+    /* A higher-priority waiter can preempt/reorder the next plan: hold ahead. */
+    f.sch.find(c)->priority = 1;
+    CHECK(f.sch.step_next() == nullptr);
+    f.sch.find(c)->priority = 0;
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(12);
+    f.sch.promote_next();
+    f.commit_plain(13);
+
+    /* One runner two tokens from max_tokens can finish this step, freeing a slot for c. */
+    Fixture g;
+    g.cfg.max_seqs = 2;
+    CHECK_OK(g.start());
+    auto add_g = [&](int max_tokens) {
+        auto r = g.request(8, max_tokens);
+        r->speculation_fixed = true;
+        const uint64_t id = r->id;
+        CHECK_OK(g.sch.add(std::move(r)));
+        return id;
+    };
+    add_g(64);
+    const uint64_t ender = add_g(2);
+    add_g(64);
+    g.step_req();
+    g.commit_plain(11);                  /* each output size 1; ender's next token is its last */
+    REQUIRE(g.sch.step() != nullptr);
+    CHECK_EQ((int)g.sch.find(ender)->output.size(), 1);
+    CHECK(g.sch.step_next() == nullptr);
+}
+
 TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
     Fixture f;
     f.add_derived("conv_idx", "conv_state_index", 256);

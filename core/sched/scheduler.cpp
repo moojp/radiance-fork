@@ -3911,6 +3911,38 @@ const RadBatch* Scheduler::step_next_locked() {
      * plan built before the commit cannot know it. No current plugin consumes this derivation,
      * so the conservative hold costs nothing today and keeps it correct when one does. */
     if (builder_.derives_conv_state_index()) return nullptr;
+    /* An admission is a decision about the pool and the queue that the full step makes. Ahead
+     * is safe only when no waiter can enter this step: the batch is full, every running sequence
+     * is decoding, no request can finish on this step's own limits, and no waiter outranks a
+     * runner (a priority inversion would preempt or reorder the next plan). Otherwise build the
+     * next plan after the commit, where admission has run. */
+    if (!waiting_.empty()) {
+        const int64_t cap = max_in_flight();
+        if (plan_.phase != RAD_PHASE_DECODE || plan_.e.empty() ||
+            plan_.e.size() != running_.size() || (int64_t)plan_.e.size() < cap)
+            return nullptr;
+        int32_t min_prio = INT32_MAX;
+        for (const StepEntry& e : plan_.e) {
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || !s.running || s.req->state != ReqState::Running ||
+                e.is_prefill || !e.req->stop.empty()) return nullptr;
+            const Request& r = *s.req;
+            if (r.priority < min_prio) min_prio = r.priority;
+            if (r.max_tokens > 0 &&
+                (int64_t)r.output.size() + 1 + e.n_spec >= r.max_tokens) return nullptr;
+            /* A decode row starts at seq_len() == n_computed + 1 and can emit a + 1 tokens,
+             * reaching n_computed + 2 + n_spec. */
+            if (ctx_limit_ > 0 &&
+                r.n_computed + 2 + e.n_spec >= ctx_limit_) return nullptr;
+        }
+        for (int32_t slot : waiting_) {
+            if (slot < 0 || (size_t)slot >= reqs_.size()) return nullptr;
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || s.req->state != ReqState::Waiting ||
+                s.req->priority > min_prio) return nullptr;
+        }
+    }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
