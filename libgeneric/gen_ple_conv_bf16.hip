@@ -35,11 +35,12 @@
 namespace {
 
 enum {
-    kPcThreads = 256,
-    kPcW4Thr   = 64,   /* 2 waves, 8 channels/thread -> 512 ch = 1 blk, 2304 ch = 5 blks */
-    kPcBT      = 32,   /* tokens a thread walks; the tile's working set is (BT + hist) * 512 B */
-    kPcMaxW    = 8,    /* taps held in registers, so the weight loop unrolls to a static bound */
-    kPcMaxHist = 16,   /* (width-1)*dilation, the write-back's register window; see cPleConv */
+    kPcThreads   = 256,
+    kPcW4Thr     = 64,   /* 2 waves, 8 channels/thread -> 512 ch = 1 blk, 2304 ch = 5 blks */
+    kPcW4SiluThr = 32,   /* 1 wave, 4 channels/thread -> 128 ch/blk (66 WGs at n = 8448) */
+    kPcBT        = 32,   /* tokens a thread walks; the tile's working set is (BT + hist) * 512 B */
+    kPcMaxW      = 8,    /* taps held in registers, so the weight loop unrolls to a static bound */
+    kPcMaxHist   = 16,   /* (width-1)*dilation, the write-back's register window; see cPleConv */
 };
 
 /* The write-back lives in tile 0, which is sound only while the deepest tap is inside the first
@@ -50,6 +51,14 @@ static_assert(kPcMaxHist < kPcBT, "the conv history must fit inside tile 0 for t
 
 /* expf rather than __expf: matches libref's std::exp and r4d_gdp.hip's siluf_ bit-for-bit. */
 __device__ __forceinline__ float pc_silu(float z) { return z / (1.0f + expf(-z)); }
+
+__device__ __forceinline__ float pc_silu_fast(float z) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return z * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-z * 1.4426950408889634074f));
+#else
+    return z / (1.0f + expf(-z));
+#endif
+}
 
 typedef unsigned int gen_u32x4 __attribute__((ext_vector_type(4)));
 
@@ -538,6 +547,169 @@ void ple_conv_w4_silu_vec8_kernel(
     if (CH::on) gen_chain_done();
 }
 
+/* Vectorized width=4 dilation=1 ple_conv (no bias): 1 wave32 x 4 contiguous channels/thread
+ * (128 ch/WG, 66 WGs at n = 8448), uint2 coalesced loads/stores, a 3-tap register shift window,
+ * fast exp2f+rcpf SiLU, and fused conv-state write-back. */
+template <bool HAS_RESID>
+__device__ __forceinline__ void ple_conv_w4_vec4_body(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ cs, const int32_t* __restrict__ cu,
+    const uint16_t* __restrict__ resid, const int32_t* __restrict__ sidx,
+    const int32_t* __restrict__ hini, const int32_t* __restrict__ nacc,
+    uint16_t* __restrict__ y, uint32_t n,
+    uint32_t xld, uint32_t rld, uint32_t yld, uint32_t wld,
+    long long cs_slot, long long cs_ch, long long cs_tok, long long state_len) {
+    const uint32_t c4 = (blockIdx.x * kPcW4SiluThr + threadIdx.x) * 4u;
+    if (c4 >= n) return;
+    const uint32_t s = blockIdx.z;
+    const int32_t bos = cu[s];
+    const int32_t slen = cu[s + 1] - bos;
+    if (slen <= 0) return;
+    const int32_t t0 = (int32_t)(blockIdx.y * kPcBT);
+    if (t0 >= slen) return;
+    const int32_t t1 = min(t0 + (int32_t)kPcBT, slen);
+
+    const int32_t slot = sidx ? sidx[s] : (int32_t)s;
+    if (slot < 0) return;
+    const bool warm = cs && (!hini || hini[s] != 0);
+    const long long off = nacc ? (long long)nacc[s] - 1 : 0;
+    if (cs && (off < 0 || off + 3 > state_len)) return;
+
+    auto unpack4 = [](uint2 u, float (&f)[4]) {
+        f[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+        f[1] = bf16_to_f32((uint16_t)(u.x >> 16));
+        f[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+        f[3] = bf16_to_f32((uint16_t)(u.y >> 16));
+    };
+    auto pack4 = [](const uint16_t (&h)[4]) -> uint2 {
+        return make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16),
+                          (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+    };
+
+    float wt[4][4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint16_t* wk = w + (size_t)(c4 + (uint32_t)k) * wld;
+        if (wld == 4u) {
+            unpack4(*(const uint2*)wk, wt[k]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wt[k][j] = bf16_to_f32(wk[j]);
+        }
+    }
+
+    const uint16_t* __restrict__ xc = x + (size_t)bos * xld + c4;
+    const uint16_t* __restrict__ rc = HAS_RESID ? resid + (size_t)bos * rld + c4 : nullptr;
+    uint16_t* __restrict__ dst = cs ? cs + (size_t)slot * cs_slot + (size_t)c4 * cs_ch : nullptr;
+    const uint16_t* __restrict__ hc = warm ? dst + off * cs_tok : nullptr;
+    uint16_t* __restrict__ yc = y + (size_t)bos * yld + c4;
+
+    auto ld_src = [&](int32_t idx, float (&out)[4]) {
+        if (idx >= 0) {
+            unpack4(*(const uint2*)(xc + (size_t)idx * xld), out);
+        } else if (hc) {
+            const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) out[k] = bf16_to_f32(hc[(size_t)k * (size_t)cs_ch + hpos]);
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) out[k] = 0.0f;
+        }
+    };
+    auto ld_src_bits = [&](int32_t idx, uint16_t (&out)[4]) {
+        if (idx >= 0) {
+            const uint2 u = *(const uint2*)(xc + (size_t)idx * xld);
+            out[0] = (uint16_t)(u.x & 0xffffu);
+            out[1] = (uint16_t)(u.x >> 16);
+            out[2] = (uint16_t)(u.y & 0xffffu);
+            out[3] = (uint16_t)(u.y >> 16);
+        } else if (hc) {
+            const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) out[k] = hc[(size_t)k * (size_t)cs_ch + hpos];
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) out[k] = 0u;
+        }
+    };
+
+    float s0[4], s1[4], s2[4];
+    ld_src(t0 - 3, s0);
+    ld_src(t0 - 2, s1);
+    ld_src(t0 - 1, s2);
+
+    for (int32_t t = t0; t < t1; ++t) {
+        float s3[4];
+        unpack4(*(const uint2*)(xc + (size_t)t * xld), s3);
+        float rv[4];
+        if constexpr (HAS_RESID) unpack4(*(const uint2*)(rc + (size_t)t * rld), rv);
+        uint16_t ob[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float acc = s0[k] * wt[k][0];
+            acc = fmaf(s1[k], wt[k][1], acc);
+            acc = fmaf(s2[k], wt[k][2], acc);
+            acc = fmaf(s3[k], wt[k][3], acc);
+            const float sv = pc_silu_fast(acc);
+            ob[k] = f32_to_bf16(HAS_RESID ? (rv[k] + sv) : sv);
+            s0[k] = s1[k];
+            s1[k] = s2[k];
+            s2[k] = s3[k];
+        }
+        *(uint2*)(yc + (size_t)t * yld) = pack4(ob);
+    }
+
+    if (!dst || blockIdx.y != 0) return;
+    if (nacc) {
+        uint16_t keep0[4], keep1[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            keep0[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] : (uint16_t)0;
+            keep1[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] : (uint16_t)0;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            dst[(size_t)k * (size_t)cs_ch + 0u]             = keep0[k];
+            dst[(size_t)k * (size_t)cs_ch + (size_t)cs_tok] = keep1[k];
+        }
+        for (int32_t t = 0; t < slen && 2LL + t < state_len; ++t) {
+            const uint2 u = *(const uint2*)(xc + (size_t)t * xld);
+            const size_t pos = (size_t)(2 + t) * (size_t)cs_tok;
+            dst[0u * (size_t)cs_ch + pos] = (uint16_t)(u.x & 0xffffu);
+            dst[1u * (size_t)cs_ch + pos] = (uint16_t)(u.x >> 16);
+            dst[2u * (size_t)cs_ch + pos] = (uint16_t)(u.y & 0xffffu);
+            dst[3u * (size_t)cs_ch + pos] = (uint16_t)(u.y >> 16);
+        }
+        return;
+    }
+    uint16_t k0[4], k1[4], k2[4];
+    ld_src_bits(slen - 3, k0);
+    ld_src_bits(slen - 2, k1);
+    ld_src_bits(slen - 1, k2);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        dst[(size_t)k * (size_t)cs_ch + 0u * (size_t)cs_tok] = k0[k];
+        dst[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] = k1[k];
+        dst[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] = k2[k];
+    }
+}
+
+template <bool HAS_RESID, class CH>
+__global__ __launch_bounds__(kPcW4SiluThr, 4)
+void ple_conv_w4_vec4_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ cs, const int32_t* __restrict__ cu,
+    const uint16_t* __restrict__ resid, const int32_t* __restrict__ sidx,
+    const int32_t* __restrict__ hini, const int32_t* __restrict__ nacc,
+    uint16_t* __restrict__ y, uint32_t n,
+    uint32_t xld, uint32_t rld, uint32_t yld, uint32_t wld,
+    long long cs_slot, long long cs_ch, long long cs_tok, long long state_len) {
+    if (CH::on) gen_chain_wait();
+    ple_conv_w4_vec4_body<HAS_RESID>(x, w, cs, cu, resid, sidx, hini, nacc, y, n,
+                                     xld, rld, yld, wld, cs_slot, cs_ch, cs_tok, state_len);
+    if (CH::on) gen_chain_done();
+}
+
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h), taken at decode heights. */
 template <bool SILU, bool SCONV, class CH>
@@ -664,6 +836,31 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
             else       { if (chain) GEN_SC_V8(false, false, r4dchain); else GEN_SC_V8(false, false, GenUnchained); }
         }
 #undef GEN_SC_V8
+        return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+    }
+    const bool ple_w4_vec4 = silu && !sconv && wid == 4 && dil == 1 && !b && (n % 4) == 0 &&
+                             rad_ptr_aligned(x->data, 8) && (xld % 4) == 0 &&
+                             rad_ptr_aligned(y->data, 8) && (yld % 4) == 0 &&
+                             (!resid || (rad_ptr_aligned(resid->data, 8) && (rld % 4) == 0)) &&
+                             (wld != 4 || rad_ptr_aligned(w->data, 8));
+    if (ple_w4_vec4) {
+        const uint32_t wcb = (uint32_t)(((n / 4) + kPcW4SiluThr - 1) / kPcW4SiluThr);
+#define GEN_PC_V4(HR_, CH_)                                                                     \
+        hipLaunchKernelGGL((ple_conv_w4_vec4_kernel<HR_, CH_>), dim3(wcb, tb, (uint32_t)N),     \
+                           dim3(kPcW4SiluThr), 0, (hipStream_t)s,                               \
+                           (const uint16_t*)gen_addr(x), (const uint16_t*)gen_addr(w),          \
+                           have_cs ? (uint16_t*)gen_addr(cs) : nullptr,                         \
+                           (const int32_t*)gen_addr(cu),                                        \
+                           resid ? (const uint16_t*)gen_addr(resid) : nullptr,                  \
+                           cidx ? (const int32_t*)gen_addr(cidx) : nullptr,                     \
+                           hini ? (const int32_t*)gen_addr(hini) : nullptr,                     \
+                           nacc ? (const int32_t*)gen_addr(nacc) : nullptr,                     \
+                           (uint16_t*)gen_addr(y), (uint32_t)n,                                 \
+                           (uint32_t)xld, (uint32_t)rld, (uint32_t)yld, (uint32_t)wld,          \
+                           cs_slot, cs_ch, cs_tok, state_len)
+        if (resid) { if (chain) GEN_PC_V4(true, r4dchain); else GEN_PC_V4(true, GenUnchained); }
+        else       { if (chain) GEN_PC_V4(false, r4dchain); else GEN_PC_V4(false, GenUnchained); }
+#undef GEN_PC_V4
         return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
     }
     const bool ple_w4_silu_vec8 = silu && !sconv && !resid && !b && wid == 4 && dil == 1 && (n % 8) == 0 &&
