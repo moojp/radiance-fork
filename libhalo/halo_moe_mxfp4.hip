@@ -29,10 +29,12 @@
 #include "halo_chain.h"
 #include "halo_common.h"
 #include "halo_emit.h"
+#include "halo_q8.h"
 #include "halo_wmma.h"
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -44,8 +46,10 @@ typedef halo_u32x4 mx_g16 __attribute__((aligned(1)));
 struct MxMeta {
     long wstep[2], sstep[2];
     int wrow[2], srow[2], n[2], k[2];
-    long ar, asr, yr;
+    long ar, asr, yr, qsr;
     int T, Arows, N, K, experts, topk, sorted_a, parts;
+    float limit, inv_limit;
+    int relu2_round, ue8m0;
 };
 
 __device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, int e) {
@@ -58,6 +62,69 @@ __device__ __forceinline__ halo_u32x4 mx_ldg16(const uint8_t* p) {
 
 __device__ __forceinline__ float mx_e8m0(unsigned e) {
     return __uint_as_float(e == 255u ? 0x7fc00000u : e ? (e << 23) : 0x00400000u);
+}
+
+__device__ __forceinline__ float mx_ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t raw_b = __float_as_uint(raw);
+    const uint32_t bits = raw_b < 0x7f000000u ? raw_b : 0x7f000000u;
+    return __uint_as_float((bits + 0x7fffffu) & 0x7f800000u);
+}
+
+__device__ __forceinline__ float mx_ue8m0_inv(float sc) {
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
+
+__device__ __forceinline__ float mx_relu2c_f32(float y_f32, float limit, float inv_limit,
+                                               int round) {
+    const float yp = (y_f32 <= 0.0f) ? 0.0f : y_f32;
+    const float v = bf16w_hi(bf16_hi_rne_nan(yp));
+    const float neg_k = inv_limit != 0.0f ? (inv_limit * (-2.8853900817779268147f))
+                                          : (-2.8853900817779268147f / limit);
+    const float e = __builtin_amdgcn_exp2f(v * neg_k);
+    const float big_t = fmaf(-limit, e, limit) * __builtin_amdgcn_rcpf(1.0f + e);
+    float t = v < (0.004f * limit) ? v : big_t;
+    if (round) t = bf16w_hi(bf16_hi_rne(t));
+    return bf16w_hi(bf16_hi_rne(t * t));
+}
+
+/* Quantize 32 values held across the 32 lanes of one wave into 32 E4M3 bytes + 1 f32 scale. */
+__device__ __forceinline__ void mx_quant32_wave_store(float v, uint8_t* __restrict__ q_out,
+                                                      float* __restrict__ qs, long row, int col0,
+                                                      int lane, const MxMeta& m) {
+    float am = fabsf(v);
+    am = fmaxf(am, halo_xor_lane<16>(am));
+    am = fmaxf(am, halo_xor_lane<8>(am));
+    am = fmaxf(am, halo_xor_lane<4>(am));
+    am = fmaxf(am, halo_xor_lane<2>(am));
+    am = fmaxf(am, halo_xor_lane<1>(am));
+    const float sc = am > 0.0f
+                         ? (m.ue8m0 ? mx_ue8m0_ceil(am * (1.0f / 448.0f)) : am * (1.0f / 448.0f))
+                         : 1.0f;
+    if (lane == 0) qs[row * m.qsr + (col0 >> 5)] = sc;
+    const float isc = m.ue8m0 ? mx_ue8m0_inv(sc) : (1.0f / sc);
+    const uint8_t code = (uint8_t)q8_pack4<false>(v, 0.0f, 0.0f, 0.0f, isc);
+    q_out[row * m.yr + col0 + lane] = code;
+}
+
+template <int BN, int Threads>
+__device__ __forceinline__ void mx_zero_tail_fp8(uint8_t* __restrict__ q_out,
+                                                 float* __restrict__ qs,
+                                                 const int* __restrict__ off, int col0, int tid,
+                                                 const MxMeta& m) {
+    const int r0 = off[m.experts];
+    if (r0 >= m.T) return;
+    const long total = (long)(m.T - r0) * BN;
+    for (long i = tid; i < total; i += Threads) {
+        const int n = col0 + (int)(i % BN);
+        if (n < m.N) q_out[(long)(r0 + (int)(i / BN)) * m.yr + n] = 0;
+    }
+    const long s_total = (long)(m.T - r0) * (BN / 32);
+    for (long i = tid; i < s_total; i += Threads) {
+        const int g = (col0 >> 5) + (int)(i % (BN / 32));
+        if (g * 32 < m.N) qs[(long)(r0 + (int)(i / (BN / 32))) * m.qsr + g] = 1.0f;
+    }
 }
 
 /* Exact E4M3 -> FP16 unpack for 4 E4M3 bytes -> 2 packed f16x2 dwords (exact for all 256 bytes,
@@ -239,14 +306,20 @@ __device__ __forceinline__ void mx_zero_tail(uint16_t* __restrict__ y,
  * Each 8-lane sub-wave owns COLS_PER_SUB (= BN / 16) output columns; each lane processes 32 K
  * elements (1 MXFP4 E8M0 scale group = 16 packed weight bytes) per K-step -> 256 K/step, 128-byte
  * coalesced cacheline loads per weight row, zero LDS, zero barriers. */
-template <int AGroup, int BN, class CH = HaloUnchained>
+template <int AGroup, int BN, bool RELU2_FP8 = false, class CH = HaloUnchained>
 __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
-    uint16_t* __restrict__ y, MxMeta m) {
+    void* __restrict__ out_ptr, float* __restrict__ qs_out, MxMeta m) {
     static_assert(BN == 16 || BN == 32, "BN must be 16 or 32");
+    static_assert(!RELU2_FP8 || BN == 32, "RELU2_FP8 decode requires BN == 32");
     constexpr int kCols = BN / 16;
     if (CH::on) halo_chain_wait();
+
+    __shared__ float s_rel[RELU2_FP8 ? 4 : 1][RELU2_FP8 ? 32 : 1];
+
+    uint16_t* const y = (uint16_t*)out_ptr;
+    uint8_t* const q_out = (uint8_t*)out_ptr;
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -257,7 +330,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const int exp_rows = min(m.experts, m.T);
 
     if ((int)blockIdx.y >= exp_rows) {
-        if ((int)blockIdx.y == exp_rows) mx_zero_tail<BN, 128>(y, off, col0, tid, m);
+        if ((int)blockIdx.y == exp_rows) {
+            if constexpr (RELU2_FP8) mx_zero_tail_fp8<BN, 128>(q_out, qs_out, off, col0, tid, m);
+            else                     mx_zero_tail<BN, 128>(y, off, col0, tid, m);
+        }
         if (CH::on) halo_chain_done();
         return;
     }
@@ -316,10 +392,17 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             if (t < m.Arows) ar = t;
         }
         if (ar < 0) {
-            if (kl == 0) {
+            if constexpr (RELU2_FP8) {
+                if (wave == 0) {
+                    q_out[(long)r * m.yr + col0 + lane] = 0;
+                    if (lane == 0) qs_out[(long)r * m.qsr + (col0 >> 5)] = 1.0f;
+                }
+            } else {
+                if (kl == 0) {
 #pragma unroll
-                for (int ci = 0; ci < kCols; ++ci)
-                    if (col_in[ci]) y[(long)r * m.yr + col_n[ci]] = 0;
+                    for (int ci = 0; ci < kCols; ++ci)
+                        if (col_in[ci]) y[(long)r * m.yr + col_n[ci]] = 0;
+                }
             }
             if (CH::on) halo_chain_done();
             return;
@@ -366,12 +449,28 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                 }
             }
         }
+        if constexpr (RELU2_FP8) {
 #pragma unroll
-        for (int ci = 0; ci < kCols; ++ci) {
-            const float tot = mx_sub8_sum(acc[ci]);
-            if (kl == 0 && col_in[ci]) {
-                y[(long)r * m.yr + col_n[ci]] =
-                    cok[ci] ? halo::f32_to_bf16(tot) : (uint16_t)0;
+            for (int ci = 0; ci < kCols; ++ci) {
+                const float tot = mx_sub8_sum(acc[ci]);
+                if (kl == 0) {
+                    const int lc = (wave * 4 + sub) * kCols + ci;
+                    s_rel[0][lc] = cok[ci] ? mx_relu2c_f32(tot, m.limit, m.inv_limit, m.relu2_round)
+                                           : 0.0f;
+                }
+            }
+            lds_barrier();
+            if (wave == 0) {
+                mx_quant32_wave_store(s_rel[0][lane], q_out, qs_out, (long)r, col0, lane, m);
+            }
+        } else {
+#pragma unroll
+            for (int ci = 0; ci < kCols; ++ci) {
+                const float tot = mx_sub8_sum(acc[ci]);
+                if (kl == 0 && col_in[ci]) {
+                    y[(long)r * m.yr + col_n[ci]] =
+                        cok[ci] ? halo::f32_to_bf16(tot) : (uint16_t)0;
+                }
             }
         }
         if (CH::on) halo_chain_done();
@@ -403,11 +502,19 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             if (t >= 0) any_valid = true;
         }
         if (!any_valid) {
-            if (kl == 0) {
-                for (int ri = 0; ri < nr; ++ri) {
+            if constexpr (RELU2_FP8) {
+                if (wave < nr) {
+                    const long row = (long)(r0 + wave);
+                    q_out[row * m.yr + col0 + lane] = 0;
+                    if (lane == 0) qs_out[row * m.qsr + (col0 >> 5)] = 1.0f;
+                }
+            } else {
+                if (kl == 0) {
+                    for (int ri = 0; ri < nr; ++ri) {
 #pragma unroll
-                    for (int ci = 0; ci < kCols; ++ci)
-                        if (col_in[ci]) y[(long)(r0 + ri) * m.yr + col_n[ci]] = 0;
+                        for (int ci = 0; ci < kCols; ++ci)
+                            if (col_in[ci]) y[(long)(r0 + ri) * m.yr + col_n[ci]] = 0;
+                    }
                 }
             }
             continue;
@@ -480,14 +587,36 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             }
         }
 
+        if constexpr (RELU2_FP8) {
 #pragma unroll
-        for (int ci = 0; ci < kCols; ++ci) {
+            for (int ci = 0; ci < kCols; ++ci) {
 #pragma unroll
-            for (int ri = 0; ri < MR; ++ri) {
-                const float tot = mx_sub8_sum(acc[ci][ri]);
-                if (kl == 0 && ri < nr && col_in[ci]) {
-                    y[(long)(r0 + ri) * m.yr + col_n[ci]] =
-                        (cok[ci] && ar[ri] >= 0) ? halo::f32_to_bf16(tot) : (uint16_t)0;
+                for (int ri = 0; ri < MR; ++ri) {
+                    const float tot = mx_sub8_sum(acc[ci][ri]);
+                    if (kl == 0 && ri < nr) {
+                        const int lc = (wave * 4 + sub) * kCols + ci;
+                        s_rel[ri][lc] = (cok[ci] && ar[ri] >= 0)
+                                            ? mx_relu2c_f32(tot, m.limit, m.inv_limit, m.relu2_round)
+                                            : 0.0f;
+                    }
+                }
+            }
+            lds_barrier();
+            if (wave < nr) {
+                mx_quant32_wave_store(s_rel[wave][lane], q_out, qs_out, (long)(r0 + wave), col0,
+                                      lane, m);
+            }
+            if (r0 + MR < hi) lds_barrier();
+        } else {
+#pragma unroll
+            for (int ci = 0; ci < kCols; ++ci) {
+#pragma unroll
+                for (int ri = 0; ri < MR; ++ri) {
+                    const float tot = mx_sub8_sum(acc[ci][ri]);
+                    if (kl == 0 && ri < nr && col_in[ci]) {
+                        y[(long)(r0 + ri) * m.yr + col_n[ci]] =
+                            (cok[ci] && ar[ri] >= 0) ? halo::f32_to_bf16(tot) : (uint16_t)0;
+                    }
                 }
             }
         }
@@ -517,12 +646,17 @@ __device__ __forceinline__ void mx_exact8_f16(const uint32_t fa[2][8], const uin
     }
 }
 
-template <int AGroup, class CH = HaloUnchained>
+template <int AGroup, bool RELU2_FP8 = false, class CH = HaloUnchained>
 __global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
-    uint16_t* __restrict__ y, MxMeta m) {
+    void* __restrict__ out_ptr, float* __restrict__ qs_out, MxMeta m) {
     if (CH::on) halo_chain_wait();
+
+    __shared__ float s_out[RELU2_FP8 ? 16 : 1][RELU2_FP8 ? 64 : 1];
+
+    uint16_t* const y = (uint16_t*)out_ptr;
+    uint8_t* const q_out = (uint8_t*)out_ptr;
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -532,7 +666,12 @@ __global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
     const int n = col0 + 16 * wave + c;
 
     if ((int)blockIdx.y >= m.experts) {
-        if ((int)blockIdx.y == m.experts) mx_zero_tail<MX_WMMA_BN, 128>(y, off, col0, tid, m);
+        if ((int)blockIdx.y == m.experts) {
+            if constexpr (RELU2_FP8)
+                mx_zero_tail_fp8<MX_WMMA_BN, 128>(q_out, qs_out, off, col0, tid, m);
+            else
+                mx_zero_tail<MX_WMMA_BN, 128>(y, off, col0, tid, m);
+        }
         if (CH::on) halo_chain_done();
         return;
     }
@@ -642,12 +781,39 @@ __global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
             }
         }
 
+        if constexpr (RELU2_FP8) {
+            const int nr = re - r0;
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = r0 + 2 * ee + h;
-            if (r >= re || !col_in) continue;
-            y[(long)r * m.yr + n] =
-                (cok && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee]) : (uint16_t)0;
+            for (int ee = 0; ee < 8; ++ee) {
+                const int lr = 2 * ee + h;
+                if (lr < nr) {
+                    s_out[lr][16 * wave + c] =
+                        (cok && asrow[ee] >= 0)
+                            ? mx_relu2c_f32(total[ee], m.limit, m.inv_limit, m.relu2_round)
+                            : 0.0f;
+                }
+            }
+            lds_barrier();
+            /* 2 groups of 32 cols (g = 0, 1); 4 waves cover all nr * 2 (row, grp) pairs. */
+            const int total_pairs = nr * 2;
+            for (int idx = wave; idx < total_pairs; idx += 4) {
+                const int lr = idx >> 1;
+                const int gp = idx & 1;
+                const int gc = col0 + gp * 32;
+                if (gc < m.N) {
+                    mx_quant32_wave_store(s_out[lr][gp * 32 + lane], q_out, qs_out,
+                                          (long)(r0 + lr), gc, lane, m);
+                }
+            }
+            if (r0 + 16 < hi) lds_barrier();
+        } else {
+#pragma unroll
+            for (int ee = 0; ee < 8; ++ee) {
+                const int r = r0 + 2 * ee + h;
+                if (r >= re || !col_in) continue;
+                y[(long)r * m.yr + n] =
+                    (cok && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee]) : (uint16_t)0;
+            }
         }
     }
 
@@ -745,11 +911,11 @@ int mx_body(const RadArgs* a, RadStream stream) {
 #define HALO_MX_DEC(AG, BN_)                                                                       \
     return HALO_EMIT(                                                                              \
         stream,                                                                                    \
-        (chain ? mx_moe_decode_kernel<AG, BN_, r4dchain>                                           \
-               : mx_moe_decode_kernel<AG, BN_, HaloUnchained>),                                    \
+        (chain ? mx_moe_decode_kernel<AG, BN_, false, r4dchain>                                    \
+               : mx_moe_decode_kernel<AG, BN_, false, HaloUnchained>),                             \
         grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
         s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
-        (uint16_t*)y->data, m)
+        (void*)y->data, (float*)nullptr, m)
         if (a_group == 32) {
             if (narrow_n) HALO_MX_DEC(32, 16);
             HALO_MX_DEC(32, 32);
@@ -767,15 +933,135 @@ int mx_body(const RadArgs* a, RadStream stream) {
 #define HALO_MX_WMMA(AG)                                                                           \
     return HALO_EMIT(                                                                              \
         stream,                                                                                    \
-        (chain ? mx_moe_wmma_kernel<AG, r4dchain> : mx_moe_wmma_kernel<AG, HaloUnchained>),        \
+        (chain ? mx_moe_wmma_kernel<AG, false, r4dchain>                                           \
+               : mx_moe_wmma_kernel<AG, false, HaloUnchained>),                                    \
         grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
         s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
-        (uint16_t*)y->data, m)
+        (void*)y->data, (float*)nullptr, m)
     if (a_group == 32) HALO_MX_WMMA(32);
     HALO_MX_WMMA(128);
 #undef HALO_MX_WMMA
 }
 
+int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 10) return HALO_NO(RAD_E_INVAL);
+    const RadTensor* aq = rad_arg_in(a, 0);
+    const RadTensor* as = rad_arg_in(a, 1);
+    const RadTensor* sorted = rad_arg_in(a, 4);
+    const RadTensor* off = rad_arg_in(a, 5);
+    const RadTensor* q = rad_arg_in(a, 8);
+    const RadTensor* qs = rad_arg_in(a, 9);
+    if (!aq || !as || !sorted || !off || !q || !qs) return HALO_NO(RAD_E_INVAL);
+    MxMeta m{};
+    const long n0 = halo_geti_or(a, "N", 0), k0 = halo_geti_or(a, "K", 0);
+    const long nn[2] = { n0, halo_geti_or(a, "N_odd", n0) },
+               kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
+    const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
+               parts = halo_geti_or(a, "parts", 1);
+    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts != 1 ||
+        halo_geti_or(a, "group", 0) != 128)
+        return HALO_NO(RAD_E_SHAPE);
+    const long a_group = halo_geti_or(a, "a_group", 128);
+    if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
+    if (halo_geti_or(a, "out_group", 32) != 32) return HALO_NO(RAD_E_SHAPE);
+    const double limit = halo_getf(a, "limit", 0.0);
+    if (!std::isfinite(limit) || !(limit > 0.0)) return HALO_NO(RAD_E_SHAPE);
+    m.limit = (float)limit;
+    int ex = 0;
+    m.inv_limit = std::frexp(m.limit, &ex) == 0.5f && ex > -125 && ex < 126
+                      ? std::ldexp(1.0f, 1 - ex)
+                      : 0.0f;
+    m.relu2_round = halo_geti_or(a, "round", 1) != 0 ? 1 : 0;
+    m.ue8m0 = halo_geti_or(a, "ue8m0", 1) != 0 ? 1 : 0;
+
+    const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
+    const RadTensor* s[2] = { rad_arg_in(a, 3), rad_arg_in(a, 7) };
+    for (int qi = 0; qi < 2; ++qi) {
+        if (nn[qi] < 1 || nn[qi] > INT_MAX - 16 || kk[qi] < 128 || kk[qi] > INT_MAX ||
+            kk[qi] % 128)
+            return HALO_NO(RAD_E_SHAPE);
+        m.n[qi] = (int)nn[qi];
+        m.k[qi] = (int)kk[qi];
+        int rc = mx_table(w[qi], RAD_FP4E2M1, 4, (ne + 1 - qi) / 2, nn[qi], kk[qi], &m.wstep[qi],
+                          &m.wrow[qi]);
+        if (rc < 0) return rc;
+        const uint32_t dt = s[qi] ? s[qi]->dtype : 0;
+        if (dt != RAD_U8 && dt != RAD_E8M0) return HALO_NO(RAD_E_DTYPE);
+        rc = mx_table(s[qi], dt, 8, (ne + 1 - qi) / 2, nn[qi], kk[qi] / 32, &m.sstep[qi],
+                      &m.srow[qi]);
+        if (rc < 0) return rc;
+    }
+    m.N = (int)std::max(nn[0], nn[1]);
+    m.K = (int)std::max(kk[0], kk[1]);
+    if (m.N % 32) return HALO_NO(RAD_E_SHAPE);
+    if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || q->dtype != RAD_F8E4M3 ||
+        qs->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return HALO_NO(RAD_E_DTYPE);
+    const long as_cols = m.K / a_group;
+    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
+        aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
+        as->shape[1] != as_cols || as->stride[1] != 1 || as->stride[0] < as_cols ||
+        q->rank != 2 || q->shape[0] < 1 || q->shape[0] > INT_MAX || q->shape[1] != m.N ||
+        q->stride[1] != 1 || q->stride[0] < m.N || qs->rank != 2 || qs->shape[0] != q->shape[0] ||
+        qs->shape[1] != m.N / 32 || qs->stride[1] != 1 || qs->stride[0] < m.N / 32 ||
+        sorted->rank != 1 || sorted->stride[0] != 1 || sorted->shape[0] < q->shape[0] ||
+        off->rank != 1 || off->stride[0] != 1 || off->shape[0] < ne + 1)
+        return HALO_NO(RAD_E_SHAPE);
+    const char* ord = halo_gets(a, "a_order");
+    if (!ord || (std::strcmp(ord, "token") && std::strcmp(ord, "sorted"))) return HALO_NO(RAD_E_INVAL);
+    m.sorted_a = !std::strcmp(ord, "sorted");
+    m.T = (int)q->shape[0];
+    m.Arows = (int)aq->shape[0];
+    if (m.T % top || m.Arows < (m.sorted_a ? m.T : m.T / top)) return HALO_NO(RAD_E_SHAPE);
+    m.experts = (int)ne;
+    m.topk = (int)top;
+    m.parts = 1;
+    m.ar = aq->stride[0];
+    m.asr = as->stride[0];
+    m.yr = q->stride[0];
+    m.qsr = qs->stride[0];
+
+    const bool chain = halo_geti_or(a, "chain", 0) != 0;
+    const bool use_decode = (m.T <= std::max(512, 2 * m.experts));
+    if (use_decode) {
+        const int exp_rows = std::min(m.experts, m.T);
+        const long gx = ((long)m.N + 31) / 32;
+        const long gy = (long)exp_rows + 1;
+        if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+        const dim3 grid((unsigned)gx, (unsigned)gy);
+#define HALO_MX_DEC_R(AG)                                                                          \
+    return HALO_EMIT(                                                                              \
+        stream,                                                                                    \
+        (chain ? mx_moe_decode_kernel<AG, 32, true, r4dchain>                                      \
+               : mx_moe_decode_kernel<AG, 32, true, HaloUnchained>),                               \
+        grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
+        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+        (void*)q->data, (float*)qs->data, m)
+        if (a_group == 32) HALO_MX_DEC_R(32);
+        HALO_MX_DEC_R(128);
+#undef HALO_MX_DEC_R
+    }
+
+    const long gx = ((long)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
+    const long gy = (long)m.experts + 1;
+    if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)gx, (unsigned)gy);
+#define HALO_MX_WMMA_R(AG)                                                                         \
+    return HALO_EMIT(                                                                              \
+        stream,                                                                                    \
+        (chain ? mx_moe_wmma_kernel<AG, true, r4dchain>                                            \
+               : mx_moe_wmma_kernel<AG, true, HaloUnchained>),                                     \
+        grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
+        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+        (void*)q->data, (float*)qs->data, m)
+    if (a_group == 32) HALO_MX_WMMA_R(32);
+    HALO_MX_WMMA_R(128);
+#undef HALO_MX_WMMA_R
+}
+
 }  // namespace
 
 extern "C" int halo_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return mx_body(a, stream); }
+extern "C" int halo_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream stream) {
+    return mx_body_relu2_fp8(a, stream);
+}

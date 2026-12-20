@@ -1597,6 +1597,73 @@ static const RadConstraint cMoeMx[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMxRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
+static int shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t N = rad_param_getdim(p, n_p, "N", 0);
+    const int64_t K = rad_param_getdim(p, n_p, "K", 0);
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N);
+    const int64_t K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = rad_param_getdim(p, n_p, "n_expert", 0);
+    const int64_t top = rad_param_getdim(p, n_p, "top_k", 0);
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    const int64_t og = rad_param_geti(p, n_p, "out_group", 32);
+    const int64_t parts = rad_param_geti(p, n_p, "parts", 1);
+    if (M <= 0 || N <= 0 || K <= 0 || N1 <= 0 || K1 <= 0 || ne < 2 || top <= 0 ||
+        (ag != 128 && ag != 32) || og != 32 || parts != 1 || (K % 128) || (K1 % 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t nn = N > N1 ? N : N1;
+    const int64_t nk = K > K1 ? K : K1;
+    if (nn % 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    auto mk = [](uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0) {
+        RadOpdDesc d{};
+        d.dtype = dt;
+        d.fill = RAD_FILL_NORMAL;
+        d.idx_const = -1;
+        if (d0 > 0) d.shape[d.rank++] = d0;
+        if (d1 > 0) d.shape[d.rank++] = d1;
+        if (d2 > 0) d.shape[d.rank++] = d2;
+        return d;
+    };
+    RadOpdDesc s0 = mk((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = mk((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    RadOpdDesc st = mk((uint32_t)RAD_I32, M * top);
+    st.fill = RAD_FILL_INDEX;
+    st.idx_max = M * top;
+    st.flags = RAD_OPD_F_IDX_UNIQUE;
+    RadOpdDesc eo = mk((uint32_t)RAD_I32, ne + 1);
+    eo.fill = RAD_FILL_INDEX;
+    eo.idx_max = M * top + 1;
+    eo.flags = RAD_OPD_F_IDX_PREFIX;
+    RadOpdDesc none{};
+    none.idx_const = -1;
+    none.flags = RAD_OPD_F_ABSENT;
+    const RadOpdDesc l[] = {
+        mk((uint32_t)RAD_F8E4M3, ar, nk),
+        mk((uint32_t)RAD_F32, ar, nk / ag),
+        mk((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+        s0,
+        st,
+        eo,
+        mk((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+        s1,
+        mk((uint32_t)RAD_F8E4M3, M * top, nn),
+        mk((uint32_t)RAD_F32, M * top, nn / og),
+        none,
+    };
+    if (operand < 0 || operand >= (int)(sizeof(l) / sizeof(l[0]))) return RAD_E_SHAPE;
+    *out = l[operand];
+    return RAD_OK;
+}
 /* The same op at a four-bit expert weight: same band and operands, only the stored weight plane
  * and scale grid differ, so the dtype string alone separates the rows.
  *
@@ -4310,10 +4377,16 @@ ROW_DEV_NOTUNE("moe_scatter_inv_i32", "moe_scatter_inv", "moe",
     HALO_PRIO_ONLY, cMoeScatter, halo_rad_moe_scatter_inv, halo_rad_moe_scatter_scratch, nullptr, nullptr, halo_shape_moe_scatter_inv),
 
 ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
-    "canonical MXFP4 experts decoded in packed words into exact FP8 WMMA tiles, scales folded per 32 values",
-    "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts",
+    "canonical MXFP4 experts decoded into exact FP16 tiles (v_dot2_f32_f16 decode, FP16 WMMA prefill), scales folded per 32 values",
+    "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
     HALO_PRIO_ONLY, cMoeMx, halo_rad_moe_mxfp4, nullptr, halo_rad_layout_moe_mxfp4, nullptr, halo_shape_moe_mxfp4),
+
+ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+    "fused canonical MXFP4 grouped GEMM + clamped relu^2 + per-32 E4M3 activation quantisation across decode and prefill, eliminating intermediate bf16 DRAM traffic and relu2_clamped_quant_fp8 launches",
+    "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 128 or 32",
+    "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out (ue8m0 optional)",
+    HALO_PRIO_ONLY, cMoeMxRelu2Fp8, halo_rad_moe_mxfp4_relu2_fp8, nullptr, halo_rad_layout_moe_mxfp4, nullptr, shape_moe_mxfp4_relu2_fp8),
 
 ROW_DEV_NOTUNE("moe_gemm_fp8a8", "moe_gemm_q", "moe",
     "the grouped block-scaled fp8 GEMM: one contiguous range of expert-sorted rows a block, looping over the experts that range covers",
@@ -5281,7 +5354,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_hc_write", "ar_gather_hc_write",
         /* the routed GEMM's other formats at decode heights (halo_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
-        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8",
+        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the

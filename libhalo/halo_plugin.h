@@ -593,6 +593,7 @@ int halo_rad_mhc_pre_finish(const RadArgs*, RadStream);
 int halo_rad_kda_update(const RadArgs*, RadStream);
 int halo_rad_ssd_update(const RadArgs*, RadStream);
 int halo_rad_moe_mxfp4(const RadArgs*, RadStream);
+int halo_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int halo_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, RadLayout*);
 int halo_rad_mhc_post(const RadArgs*, RadStream);
