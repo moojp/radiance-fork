@@ -827,20 +827,20 @@ static const RadConstraint cDequantI8[]  = { C_IN("dtype", "i8"), C_EQ("group", 
 
 /* The GEMMs. The skinny row's band is the decode and verify height, M <= 16: it covers a
  * speculative verify with room to spare and stays below the height where staging the activations
- * through LDS pays. K even because the inner loop consumes pairs. N has no bound: a wave covering N
- * handles the tail, and feed-forward and vocabulary widths (11008, 14336, 128256, a checkpoint's
- * `intermediate_size`) vary. */
+ * through LDS pays. K divisible by 8 because the kernel loads 16-byte chunks (kUnit = 8, a_ld % 8).
+ * N has no bound: a wave covering N handles the tail, and feed-forward and vocabulary widths
+ * (11008, 14336, 128256, a checkpoint's `intermediate_size`) vary. */
 static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 65535),
                                             C_GE("N", 1),         C_LE("N", 512),
                                             C_GE("K", 1),         C_LE("K", 16384),
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16),
-                                          C_DIV("K", 2), C_GE("N", 1) };
+                                          C_DIV("K", 8), C_GE("N", 1) };
 /* The biased tiled GEMM stages 16-byte chunks, so K must be a multiple of 8 (a chunk is whole or
  * absent); M and N take the kernel's tile tails at any positive extent. */
 static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
-                                             C_DIV("K", 2), C_GE("N", 1) };
+                                             C_DIV("K", 8), C_GE("N", 1) };
 /* The a16 band: the 16x16x16 f16 tile's M, the group's K, the tile's N. K divisible by 128
  * because the slab is a whole (scale, zero) group; N by 16 because a wave's column tile is a
  * tile. */
