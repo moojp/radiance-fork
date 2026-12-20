@@ -307,6 +307,7 @@ struct TokenScoreMeta {
     int  h;       /* live heads; HEADS - h padding heads score zero */
     int  kiter;   /* key tiles a block */
 };
+static_assert(sizeof(TokenScoreMeta) == 13 * 8 + 10 * 4, "TokenScoreMeta carries no padding");
 
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
@@ -4039,10 +4040,11 @@ struct MlaSparseMeta {
     void*           scratch;
     uint16_t*       out;
     int  rows, heads, bs, max_sel, splits;
+    float scale;
     long max_slots;
     long q_r, q_h, qr_r, qr_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s, sk_s;
-    float scale;
 };
+static_assert(sizeof(MlaSparseMeta) == 8 * 8 + 6 * 4 + 13 * 8, "MlaSparseMeta carries no padding");
 
 __device__ __forceinline__ void mla_load16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
@@ -4233,8 +4235,11 @@ struct MlaSparseSrc {
         const int32_t*   slots;
         const int32_t*   len;
         int  bs, max_sel, max_slots;
+        int  pad_ = 0;
         long kv_p, kv_t, sl_r, sl_c, ln_s;
     };
+    static_assert(sizeof(Meta) == sizeof(r4d_lmqa::Common) + 3 * 8 + 4 * 4 + 5 * 8,
+                  "MlaSparseSrc::Meta carries no padding");
     const int32_t* row = nullptr;
     __device__ int init(const Meta& M, int r) {
         row = M.slots + (long)r * M.sl_r;
