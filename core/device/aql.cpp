@@ -1383,6 +1383,9 @@ struct Tape {
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
     char*                karg = nullptr;    /* placed at the end of the capture */
+    /* Every dispatch's argument block fits one queue argument slot: play writes it beside the
+     * packet instead of giving the tape a VRAM copy of its own. */
+    bool                 queue_kargs = false;
     std::string          bad;               /* why this tape cannot be played, if it cannot */
     /* Last packet the latest play wrote on each queue; the argument block is freed only after
      * all of them are consumed. */
@@ -1802,17 +1805,18 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
+        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
          * dependent packet because that packet's barrier held both behind everything earlier, and
          * a chained packet that dropped the bit holds only itself, in its prologue. */
         const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
-        if (r.chain && tape) {
+        if (r.kind == kTapeDispatch && qkarg) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
+            std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+            p->kernarg_address = slot;
             if (chain) {
-                std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
-                p->kernarg_address = slot;
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
@@ -2855,6 +2859,15 @@ RadTape a_tape_end(int keep) {
             tape_free(t);
             return nullptr;
         }
+    }
+    bool all_fit = true;
+    for (const TapeRec& r : t->rec)
+        if (r.kind == kTapeDispatch && r.karg_len > kKargSlot) { all_fit = false; break; }
+    if (!t->karg_host.empty() && all_fit) {
+        t->queue_kargs = true;
+        for (TapeRec& r : t->rec)
+            if (r.kind == kTapeDispatch) r.pkt.kernarg_address = nullptr;
+        return t;
     }
     if (!t->karg_host.empty()) {
         Dev& d = G().dev[(size_t)ord];
