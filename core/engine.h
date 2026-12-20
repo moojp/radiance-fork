@@ -912,6 +912,8 @@ private:
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     bool think_exit_needs_pid() const;
+    struct TgatePidRow { int32_t slot; uint64_t id; bool use_control_vector; bool is_prefill; };
+    std::vector<TgatePidRow> tgate_pid_rows_;
     int  tgate_pid_probe_issue(const RadBatch* b, const StepOut& so);
     void tgate_pid_probe_take(const StepPlan& plan, const StepOut& so);
     int  collect_scored_rows();

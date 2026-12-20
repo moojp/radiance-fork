@@ -2258,6 +2258,18 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        /* Snapshot the fields tgate_pid_probe_take reads from plan.e[].req before commit():
+         * commit may finish/cancel and release Requests, and the probe runs after it. */
+        tgate_pid_rows_.clear();
+        tgate_pid_rows_.reserve(plan.e.size());
+        for (const StepEntry& e : plan.e) {
+            TgatePidRow row{};
+            row.slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+            row.id = e.req ? e.req->id : 0;
+            row.use_control_vector = e.req && e.req->sp.use_control_vector;
+            row.is_prefill = e.is_prefill;
+            tgate_pid_rows_.push_back(row);
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -2939,14 +2951,14 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
     const int64_t n_gates = std::min<int64_t>(cvec_.tgate_n_gates, RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
     if (cvec_.tgate_pid_cfg.size() < (size_t)(n_gates * 5)) return;
 
-    for (size_t i = 0; i < plan.e.size(); ++i) {
-        const StepEntry& e = plan.e[i];
-        const Request* r = e.req;
-        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+    const size_t n_rows = std::min(plan.e.size(), tgate_pid_rows_.size());
+    for (size_t i = 0; i < n_rows; ++i) {
+        const TgatePidRow& e = tgate_pid_rows_[i];
+        const int32_t slot = e.slot;
         if (slot < 0 || (int64_t)slot >= tgate_pid_max_slots_) continue;
         TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
 
-        if (!r || !r->sp.use_control_vector) {
+        if (!e.use_control_vector || e.id == 0) {
             ss = TgatePidSlot{};
             continue;
         }
@@ -2955,9 +2967,9 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
             ss = TgatePidSlot{};
             continue;
         }
-        if (ss.req_id != r->id) {
+        if (ss.req_id != e.id) {
             ss = TgatePidSlot{};
-            ss.req_id = r->id;
+            ss.req_id = e.id;
         }
         if (e.is_prefill) {
             /* Prefill chunks reset PID history; wait for the first decode step to populate u. */
