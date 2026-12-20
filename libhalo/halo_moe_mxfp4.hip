@@ -469,10 +469,18 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             }
         };
 
+        const int n_ksteps = (kc + kStepK - 1) / kStepK;
+        const int k_phase = ((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps;
+        auto step_kb = [&](int s) __attribute__((always_inline)) -> int {
+            int idx = s + k_phase;
+            if (idx >= n_ksteps) idx -= n_ksteps;
+            return idx * kStepK;
+        };
+
         Stage cur, nxt;
-        load_stage(0, cur);
-        for (int kb = kStepK; kb < kc; kb += kStepK) {
-            load_stage(kb, nxt);
+        load_stage(step_kb(0), cur);
+        for (int s = 1; s < n_ksteps; ++s) {
+            load_stage(step_kb(s), nxt);
             sched_barrier();
             consume_stage(cur);
             cur = nxt;
@@ -556,7 +564,12 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
 #pragma unroll
             for (int ri = 0; ri < MR; ++ri) acc[ci][ri] = 0.0f;
 
-        for (int kb = 0; kb < kc; kb += kStepK) {
+        const int n_ksteps = (kc + kStepK - 1) / kStepK;
+        const int k_phase = ((int)blockIdx.x + wave * kSubsPerWave + sub) % n_ksteps;
+        for (int s = 0; s < n_ksteps; ++s) {
+            int idx = s + k_phase;
+            if (idx >= n_ksteps) idx -= n_ksteps;
+            const int kb = idx * kStepK;
             const int k = kb + kl * 32;
             if (k < kc) {
                 const int g = k >> 5;
@@ -567,15 +580,6 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                 for (int ci = 0; ci < kCols; ++ci) {
                     wp[ci] = mx_ldg16(wrow[ci] + (k >> 1));
                     sb[ci] = mx_e8m0(srow[ci][g]);
-                }
-
-                uint32_t wh[kCols][16];
-#pragma unroll
-                for (int ci = 0; ci < kCols; ++ci) {
-#pragma unroll
-                    for (int p = 0; p < 4; ++p)
-                        mx_e2m1x8_to_f16x8(wp[ci][p], wh[ci][4 * p + 0], wh[ci][4 * p + 1],
-                                           wh[ci][4 * p + 2], wh[ci][4 * p + 3]);
                 }
 
 #pragma unroll
@@ -595,21 +599,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                         mx_e4m3x4_to_f16x4(a1[3], ah[14], ah[15]);
 #pragma unroll
                         for (int ci = 0; ci < kCols; ++ci) {
-                            float sub_v = 0.0f;
-                            if (__builtin_expect(__any(sb[ci] * sa > 1.0f), 0)) {
-#pragma unroll
-                                for (int q = 0; q < 16; ++q) {
-                                    sub_v = __fmaf_rn(mx_f16_lo(ah[q]), mx_f16_lo(wh[ci][q]), sub_v);
-                                    sub_v = __fmaf_rn(mx_f16_hi(ah[q]), mx_f16_hi(wh[ci][q]), sub_v);
-                                }
-                            } else {
-#pragma unroll
-                                for (int q = 0; q < 16; ++q) {
-                                    sub_v = __builtin_amdgcn_fdot2(
-                                        __builtin_bit_cast(mx_v2hf, ah[q]),
-                                        __builtin_bit_cast(mx_v2hf, wh[ci][q]), sub_v, false);
-                                }
-                            }
+                            const float sub_v =
+                                __builtin_expect(__any(sb[ci] * sa > 1.0f), 0)
+                                    ? mx_dot32_exact(ah, wp[ci])
+                                    : mx_dot32_f16(ah, wp[ci]);
                             acc[ci][ri] += (sub_v * sa) * sb[ci];
                         }
                     }
