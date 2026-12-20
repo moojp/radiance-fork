@@ -6425,3 +6425,174 @@ TEST(the_mistrallarge5_release_expert_planes_are_its_file_bytes) {
         CHECK(sp == scales);
     }
 }
+
+/* ComfyUI comfy_quant int8_tensorwise (with and without ConvRot grouped regular Hadamard):
+ * ckpt_resolve recognises it, refuses raw serving (!trivial && !imported), and ckpt_rows_f32
+ * dequantises and un-rotates both whole tensors and RAD_MAP_ROWS slices against explicit
+ * Kronecker H_4 matrix multiplication. */
+TEST(comfy_quant_int8_convrot_decodes_and_unrotates_whole_and_row_slices) {
+    auto kron_h4 = [](int64_t g) {
+        std::vector<double> H = { 1.0 };
+        int64_t cur = 1;
+        static const double h4[4][4] = {
+            {  1,  1,  1, -1 }, {  1,  1, -1,  1 },
+            {  1, -1,  1,  1 }, { -1,  1,  1,  1 },
+        };
+        while (cur < g) {
+            std::vector<double> nxt((size_t)(cur * 4 * cur * 4), 0.0);
+            for (int64_t r = 0; r < cur; ++r)
+                for (int64_t c = 0; c < cur; ++c)
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 4; ++j)
+                            nxt[(size_t)((r * 4 + i) * (cur * 4) + (c * 4 + j))] =
+                                H[(size_t)(r * cur + c)] * h4[i][j] * 0.5;
+            H.swap(nxt);
+            cur *= 4;
+        }
+        return H;
+    };
+    auto u8_str = [](const std::string& name, const std::string& s) {
+        T t{ name, "U8", { (int64_t)s.size() }, {} };
+        t.bytes.assign(s.begin(), s.end());
+        return t;
+    };
+    auto make_convrot = [&](const std::string& stem, int64_t N, int64_t K, int64_t g,
+                            std::vector<float>* ref_out) {
+        const std::vector<double> H = g > 0 ? kron_h4(g) : std::vector<double>{};
+        std::vector<int8_t> q((size_t)(N * K));
+        std::vector<float> sc((size_t)N);
+        ref_out->assign((size_t)(N * K), 0.0f);
+        for (int64_t r = 0; r < N; ++r) {
+            sc[(size_t)r] = 0.02f * (float)(r + 1);
+            for (int64_t c = 0; c < K; ++c)
+                q[(size_t)(r * K + c)] = (int8_t)(((r * 37 + c * 13) % 201) - 100);
+            if (g > 0) {
+                for (int64_t b = 0; b < K; b += g)
+                    for (int64_t j = 0; j < g; ++j) {
+                        double acc = 0.0;
+                        for (int64_t i = 0; i < g; ++i)
+                            acc += ((double)q[(size_t)(r * K + b + i)] * (double)sc[(size_t)r]) *
+                                   H[(size_t)(i * g + j)];
+                        (*ref_out)[(size_t)(r * K + b + j)] = (float)acc;
+                    }
+            } else {
+                for (int64_t c = 0; c < K; ++c)
+                    (*ref_out)[(size_t)(r * K + c)] = (float)q[(size_t)(r * K + c)] * sc[(size_t)r];
+            }
+        }
+        T tw{ stem + ".weight", "I8", { N, K }, {} };
+        tw.bytes.resize((size_t)(N * K));
+        std::memcpy(tw.bytes.data(), q.data(), tw.bytes.size());
+        T ts{ stem + ".weight_scale", "F32", { N, 1 }, {} };
+        ts.bytes.resize((size_t)N * 4);
+        std::memcpy(ts.bytes.data(), sc.data(), ts.bytes.size());
+        const std::string meta = g > 0
+            ? "{\"format\":\"int8_tensorwise\",\"convrot\":true,\"convrot_groupsize\":" +
+                  std::to_string(g) + "}"
+            : "{\"format\":\"int8_tensorwise\",\"convrot\":false}";
+        return std::vector<T>{ std::move(tw), std::move(ts), u8_str(stem + ".comfy_quant", meta) };
+    };
+
+    std::vector<float> ref64, ref16, ref_plain;
+    std::vector<T> ts;
+    for (T& t : make_convrot("a", 6, 128, 64, &ref64)) ts.push_back(std::move(t));
+    for (T& t : make_convrot("b", 4, 32, 16, &ref16)) ts.push_back(std::move(t));
+    for (T& t : make_convrot("c", 3, 16, 0, &ref_plain)) ts.push_back(std::move(t));
+    /* Unsupported format and non-power-of-4 group size must be refused. */
+    ts.push_back(T{ "bad_fmt.weight", "I8", { 2, 16 }, std::vector<uint8_t>(32, 1) });
+    ts.push_back(T{ "bad_fmt.weight_scale", "F32", { 2, 1 }, std::vector<uint8_t>(8, 0) });
+    ts.push_back(u8_str("bad_fmt.comfy_quant", "{\"format\":\"float8_e4m3fn\"}"));
+    ts.push_back(T{ "bad_gs.weight", "I8", { 2, 16 }, std::vector<uint8_t>(32, 1) });
+    ts.push_back(T{ "bad_gs.weight_scale", "F32", { 2, 1 }, std::vector<uint8_t>(8, 0) });
+    ts.push_back(u8_str("bad_gs.comfy_quant",
+                        "{\"format\":\"int8_tensorwise\",\"convrot\":true,\"convrot_groupsize\":8}"));
+
+    Checkpoint ck;
+    REQUIRE_EQ(open_ck(ck, ts), RAD_OK);
+
+    /* Whole tensor decode (convrot_groupsize=64 and unrotated). */
+    for (const auto& tc : std::vector<std::tuple<const char*, const std::vector<float>*, bool>>{
+             { "a.weight", &ref64, true }, { "c.weight", &ref_plain, false } }) {
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(resolve_one(ck, "w", std::get<0>(tc), &w, &why), RAD_OK);
+        CHECK(!w.trivial && !w.imported);
+        CHECK_EQ(has(w.why, "convrot"), std::get<2>(tc));
+        std::vector<float> got((size_t)(w.rows * w.cols));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, w.rows, got.data(), &why), RAD_OK);
+        const auto& ref = *std::get<1>(tc);
+        REQUIRE_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i)
+            CHECK(std::fabs(got[i] - ref[i]) < 1e-4f);
+    }
+
+    /* Row-sliced decode (RAD_MAP_ROWS, as adaln_proj splits 3 modalities). */
+    RadNameMap rm{};
+    rm.declared = "slice";
+    rm.mode = RAD_MAP_ROWS;
+    rm.n_src = 1;
+    rm.src[0] = "b.weight";
+    rm.src_index[0] = 1;
+    rm.src_rows[0] = 2;
+    CkptWeight sw;
+    std::string why;
+    REQUIRE_EQ(resolve_one(ck, rm, &sw, &why), RAD_OK);
+    CHECK(!sw.trivial && !sw.imported);
+    CHECK_EQ(sw.rows, (int64_t)2);
+    std::vector<float> sgot((size_t)(2 * 32));
+    REQUIRE_EQ(ckpt_rows_f32(sw, 0, 2, sgot.data(), &why), RAD_OK);
+    for (int64_t i = 0; i < 2 * 32; ++i)
+        CHECK(std::fabs(sgot[(size_t)i] - ref16[(size_t)(32 + i)]) < 1e-4f);
+
+    expect_resolve_fail(ck, map("bf", RAD_MAP_COPY, { "bad_fmt.weight" }), "float8_e4m3fn",
+                        RAD_E_UNSUPPORTED);
+    expect_resolve_fail(ck, map("bg", RAD_MAP_COPY, { "bad_gs.weight" }), "power of 4",
+                        RAD_E_FORMAT);
+}
+
+/* Overlaying a ComfyUI MiniMax-H3 single-file denoiser via add_file detects the ComfyUI layout,
+ * prefix, and curve-form adaln_t_table dimensions in metadata. */
+TEST(minimaxh3_comfyui_add_sets_layout_and_curve_metadata) {
+    const std::string dir = fresh_dir();
+    write_file(dir + "/model_index.json",
+               "{\"_class_name\":\"MiniMaxH3ModularPipeline\"}");
+    for (const char* sub : { "text_encoder", "transformer", "vae", "audio_vae",
+                             "scheduler", "audio_scheduler" })
+        REQUIRE(std::filesystem::create_directory(dir + "/" + sub));
+    write_file(dir + "/text_encoder/config.json",
+               "{\"model_type\":\"qwen3_vl\",\"text_config\":{\"hidden_size\":256,"
+               "\"num_hidden_layers\":51,\"num_attention_heads\":2,\"num_key_value_heads\":2,"
+               "\"head_dim\":128,\"intermediate_size\":256,\"vocab_size\":256}}");
+    write_shard(dir + "/text_encoder/model.safetensors", { bf16("x", { 2, 2 }, 0) });
+    write_file(dir + "/transformer/config.json",
+               "{\"num_layers\":1,\"hidden_size\":256,\"time_embed_dim\":2688}");
+    write_shard(dir + "/transformer/diffusion_pytorch_model.safetensors",
+                { bf16("context_embedder.weight", { 4, 4 }, 0) });
+    write_file(dir + "/vae/config.json", "{\"latent_channels\":24}");
+    write_shard(dir + "/vae/diffusion_pytorch_model.safetensors", { bf16("v", { 2, 2 }, 0) });
+    write_file(dir + "/audio_vae/config.json", "{\"latent_channels\":32}");
+    write_shard(dir + "/audio_vae/diffusion_pytorch_model.safetensors", { bf16("a", { 2, 2 }, 0) });
+    write_file(dir + "/scheduler/scheduler_config.json", "{\"shift\":12.0}");
+    write_file(dir + "/audio_scheduler/scheduler_config.json", "{\"shift\":3.0}");
+
+    const std::string comfy = dir + "/singularity_pruned.safetensors";
+    write_shard(comfy, {
+        bf16("model.diffusion_model.condition_proj.weight", { 4, 4 }, 1),
+        bf16("model.diffusion_model.blocks.0.attn.qkv_proj.weight", { 12, 4 }, 2),
+        bf16("model.diffusion_model.video_patch_proj.weight", { 4, 4 }, 3),
+        T{ "model.diffusion_model.adaln_t_table", "F32", { 1025, 8 },
+           std::vector<uint8_t>(1025 * 8 * 4, 0) },
+    });
+
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("minimaxh3"));
+    CHECK(ck.meta().get("minimaxh3.transformer_layout") == nullptr);
+    REQUIRE_EQ(ck.add_file(comfy), RAD_OK);
+    REQUIRE(ck.meta().get("minimaxh3.transformer_layout") != nullptr);
+    CHECK_EQ(std::string(ck.meta().get("minimaxh3.transformer_layout")), std::string("comfy"));
+    CHECK_EQ(std::string(ck.meta().get("minimaxh3.transformer_prefix")),
+             std::string("model.diffusion_model."));
+    CHECK_EQ(std::string(ck.meta().get("transformer.adaln_curve_grid")), std::string("1025"));
+    CHECK_EQ(std::string(ck.meta().get("transformer.time_embed_dim")), std::string("8"));
+}

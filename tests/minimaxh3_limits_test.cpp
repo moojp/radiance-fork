@@ -845,4 +845,77 @@ TEST(h3_image_probe_bounds_its_step_and_vision_patches) {
     CHECK(probe.gen_patches >= 4 * 1024 * 1024 / 256);
 }
 
+TEST(h3_comfyui_and_transformer_ref_layouts_map_expected_sources) {
+    auto find_map = [](const RadBuilder& b, const char* decl) -> const RecMap* {
+        for (const RecMap& m : b.maps)
+            if (m.declared == decl) return &m;
+        return nullptr;
+    };
+
+    /* 1. Diffusers transformer_ref/ selection (even when transformer.* keys are absent). */
+    {
+        auto base = h3_fixture();
+        RadModelMeta raw = *base.meta();
+        raw.n_kv = 0; raw.kv_key = nullptr; raw.kv_val = nullptr;
+        MetaKV meta(raw);
+        for (int64_t i = 0; i < base.meta()->n_kv; ++i) {
+            std::string k = base.meta()->kv_key[i];
+            if (k.starts_with("transformer.")) k = "transformer_ref." + k.substr(12);
+            meta.set(k.c_str(), base.meta()->kv_val[i]);
+        }
+        meta.set("minimaxh3.transformer", "transformer_ref");
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ctxm = find_map(builder, "ref.ctx.weight");
+        REQUIRE(qkv && ctxm);
+        REQUIRE_EQ(qkv->src.size(), (size_t)3);
+        CHECK_EQ(qkv->src[0], std::string("transformer_ref.transformer_blocks.0.attn.to_q.weight"));
+        CHECK_EQ(ctxm->src[0], std::string("transformer_ref.context_embedder.weight"));
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("transformer_ref."));
+        CHECK(!builder.lora_aliases.empty());
+    }
+
+    /* 2. ComfyUI layout, both full timestep MLP and pruned curve-form (adaln_t_table). */
+    for (bool curve : { false, true }) {
+        auto meta = h3_fixture();
+        meta.set("minimaxh3.transformer_layout", "comfy")
+            .set("minimaxh3.transformer_prefix", "model.diffusion_model.");
+        if (curve) {
+            meta.set("transformer.adaln_curve_grid", "1025")
+                .set("transformer.time_embed_dim", "8");
+        }
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ffn = find_map(builder, "dit.blk.0.ffn_gate_up.weight");
+        const RecMap* vout = find_map(builder, "dit.video_out.weight");
+        REQUIRE(qkv && ffn && vout);
+        CHECK_EQ(qkv->mode, (int)RAD_MAP_COPY);
+        CHECK_EQ(qkv->src[0], std::string("model.diffusion_model.blocks.0.attn.qkv_proj.weight"));
+        CHECK_EQ(ffn->mode, (int)RAD_MAP_COPY);   /* already [gate | value], no row swap */
+        CHECK_EQ(ffn->src[0], std::string("model.diffusion_model.blocks.0.mlp.fc1.weight"));
+        CHECK_EQ(vout->src[0], std::string("model.diffusion_model.final_layer.video_out.weight"));
+        if (curve) {
+            const RecMap* tab = find_map(builder, "tmb.table");
+            REQUIRE(tab);
+            CHECK_EQ(tab->src[0], std::string("model.diffusion_model.adaln_t_table"));
+        } else {
+            const RecMap* t1 = find_map(builder, "tmb.l1.weight");
+            REQUIRE(t1);
+            CHECK_EQ(t1->src[0], std::string("model.diffusion_model.time_embedder.proj_in.weight"));
+        }
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("model.diffusion_model."));
+        CHECK(builder.lora_aliases.empty());
+    }
+}
+
 RAD_TEST_MAIN()

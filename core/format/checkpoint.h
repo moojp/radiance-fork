@@ -102,6 +102,9 @@ struct SrcTensor {
      * z-lab's int4 (Import::ParoI4) is the same without the fifth-bit planes (aux[0], aux[2] null). */
     int                  pbits = 0;            /* 5 for int5-bitplane, 4 for z-lab's plain AWQ-packed int4; 0 otherwise */
     const SrcTensor*     aux[3] = { nullptr, nullptr, nullptr };
+    /* ComfyUI ConvRot (comfy_quant int8_tensorwise with convrot=true): power-of-4 group size of
+     * the orthogonal regular Hadamard rotation applied along K (e.g. 64, 256). 0 when unrotated. */
+    int32_t              convrot_group = 0;
     std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
 
     int64_t numel() const {
@@ -230,6 +233,8 @@ public:
     /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor, as a view owned here (a
      * RAD_MAP_ROWS piece). Null, with the reason logged, when the rows are not there. */
     const SrcTensor* rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared);
+    /* A view of `st` tagged with ComfyUI's ConvRot group size along K, owned here. */
+    const SrcTensor* with_convrot(const SrcTensor& st, int32_t group);
 
     /* FP8's block, from quantization_config.weight_block_size; 128x128 when it says nothing. */
     int64_t fp8_block_rows() const { return fp8_br_; }
@@ -315,6 +320,7 @@ private:
     int finish_kandinsky_sr();
     int finish_kandinsky6_sr();
     int finish_ideogram46();
+    int finish_minimaxh3();
     int open_flashvsr();
     int open_sgm();
     int open_hy3d(const std::string& weights);

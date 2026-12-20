@@ -1229,7 +1229,43 @@ int Checkpoint::open_diffusers() {
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
     if (meta_.arch == "kandinsky6sr") RAD_TRY(finish_kandinsky6_sr());
     if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* MiniMax-H3 ComfyUI single-file denoiser (e.g. Singularity V3, bf16 / int8 ConvRot / pruned
+ * curve-form int8), either merged with --add (`model.diffusion_model.*`) or placed in
+ * `transformer/`. Records the layout and prefix in metadata, and reads `adaln_t_table`'s grid
+ * and embedding width when a curve-form checkpoint replaces the timestep MLP. */
+int Checkpoint::finish_minimaxh3() {
+    static const char* const kPre[] = {
+        "model.diffusion_model.", "diffusion_model.", "",
+        "transformer.model.diffusion_model.", "transformer.diffusion_model.", "transformer."
+    };
+    for (const char* p : kPre) {
+        const std::string pre = p;
+        if (!find(pre + "condition_proj.weight") ||
+            !find(pre + "blocks.0.attn.qkv_proj.weight") ||
+            !find(pre + "video_patch_proj.weight"))
+            continue;
+        meta_.set("minimaxh3.transformer_layout", "comfy");
+        meta_.set("minimaxh3.transformer_prefix", pre);
+        if (const SrcTensor* tab = find(pre + "adaln_t_table")) {
+            if (tab->shape.size() != 2 || tab->shape[0] < 2 || tab->shape[1] <= 0) {
+                RAD_ERR("%s: '%s' is not a 2-D [grid, width] curve table", path_.c_str(),
+                        tab->name.c_str());
+                return RAD_E_SHAPE;
+            }
+            meta_.set("transformer.adaln_curve_grid", std::to_string(tab->shape[0]));
+            meta_.set("transformer.time_embed_dim", std::to_string(tab->shape[1]));
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s' (curve table [%lld, %lld])",
+                     pre.c_str(), (long long)tab->shape[0], (long long)tab->shape[1]);
+        } else {
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s'", pre.c_str());
+        }
+        return RAD_OK;
+    }
     return RAD_OK;
 }
 
@@ -5018,6 +5054,7 @@ int Checkpoint::add_file(const std::string& path) {
     } else {
         RAD_TRY(add_shard(path));
     }
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
     return RAD_OK;
 }
@@ -5084,6 +5121,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.shape.assign(st.shape.begin() + 1, st.shape.end());
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -5127,10 +5165,18 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     v.shape[0]  = n;
     v.bytes     = rb * n;
     v.data      = (const uint8_t*)st.data + (size_t)(r0 * rb);
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         for (LoraPatch& lp : v.loras) lp.b_row_off += r0;
     }
+    sliced_.push_back(std::move(v));
+    return &sliced_.back();
+}
+
+const SrcTensor* Checkpoint::with_convrot(const SrcTensor& st, int32_t group) {
+    SrcTensor v = st;
+    v.convrot_group = group;
     sliced_.push_back(std::move(v));
     return &sliced_.back();
 }
@@ -5695,6 +5741,67 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                             [](char c) { return c >= '0' && c <= '9'; }))
                 if ((sc = ck.find(n.substr(0, at) + ".weight_scale"))) shard_scaled = true;
         }
+        /* ComfyUI comfy_quant companion (`X.comfy_quant` UTF-8 JSON U8 tensor beside `X.weight`
+         * and `X.weight_scale`): int8_tensorwise, optionally with ConvRot grouped regular
+         * Hadamard rotation along K. Decoded to f32 on read so a recipe rule can quantise or cast
+         * it; never served raw. */
+        if (!sc && st) {
+            std::string base;
+            if (weight_base(s1.name, &base)) {
+                if (const SrcTensor* cq = ck.find(base + ".comfy_quant")) {
+                    if (st->rad_dtype != RAD_I8)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has a comfy_quant "
+                                                    "descriptor beside non-int8 data");
+                    if (cq->rad_dtype != RAD_U8 || !cq->data || cq->bytes <= 0)
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a U8 JSON "
+                                                    "descriptor");
+                    bool over = false, deep = false;
+                    const std::string raw(static_cast<const char*>(cq->data), (size_t)cq->bytes);
+                    const Json j = Json::parse_container(raw, &over, &deep);
+                    if (over || deep || j.is_discarded() || !j.is_object())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a valid JSON object");
+                    const auto fit = j.find("format");
+                    if (fit == j.end() || !fit->is_string())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' names no format");
+                    const std::string fmt = fit->get<std::string>();
+                    if (fmt != "int8_tensorwise")
+                        return refuse(RAD_E_UNSUPPORTED, "'" + cq->name + "' uses comfy_quant "
+                                                         "format '" + fmt + "', which this reader "
+                                                         "does not decode (int8_tensorwise is "
+                                                         "supported)");
+                    bool convrot = false;
+                    if (const auto cit = j.find("convrot"); cit != j.end()) {
+                        if (!cit->is_boolean())
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot is not a bool");
+                        convrot = cit->get<bool>();
+                    }
+                    int32_t cg = 0;
+                    if (convrot) {
+                        int64_t gs = 256;
+                        if (const auto git = j.find("convrot_groupsize"); git != j.end()) {
+                            if (!git->is_number_integer())
+                                return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize "
+                                                            "is not an integer");
+                            gs = git->get<int64_t>();
+                        }
+                        int64_t p = 4;
+                        while (p < gs && p <= (int64_t)INT32_MAX / 4) p *= 4;
+                        if (gs < 4 || p != gs)
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize " +
+                                                        std::to_string(gs) + " is not a power of 4");
+                        if (st->shape.size() != 2 || st->shape[1] <= 0 || st->shape[1] % gs != 0)
+                            return refuse(RAD_E_SHAPE, "'" + st->name + "' columns do not divide "
+                                                       "by convrot_groupsize " + std::to_string(gs));
+                        cg = (int32_t)gs;
+                    }
+                    sc = ck.find(base + ".weight_scale");
+                    if (!sc)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has comfy_quant but no '" +
+                                                    base + ".weight_scale'");
+                    if (cg > 0) st = ck.with_convrot(*st, cg);
+                }
+            }
+        }
         /* A weight shipped in an imported form is read through that form's views. A row piece
          * of an NVFP4 import (e2m1 codes beside an f32 scale plane with one row a weight row, as
          * import_piece makes ModelOpt's and compressed-tensors' NVFP4) takes those rows of both
@@ -5775,6 +5882,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                     sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
+                } else if (per_tensor_scale(*sc, whole_rows)) {
+                    /* A single scale covers every row slice as-is. */
                 } else {
                     return refuse(RAD_E_SHAPE, "'" + sc->name + "' has " + std::to_string(srows) +
                                                " rows for the " + std::to_string(whole_rows) +
@@ -6088,6 +6197,44 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
                     n_row ? 0 : bc);
         }
+    } else if (dt == RAD_I8 && scaled) {
+        /* ComfyUI int8_tensorwise (with or without ConvRot): signed int8 codes beside a per-row
+         * ([N] or [N, 1]) or per-tensor float scale. Never served raw; ckpt_rows_f32 dequantises
+         * and un-rotates it for a recipe rule to quantise or cast. */
+        const uint32_t sdt = out->scales[0]->rad_dtype;
+        bool bad = sdt != RAD_F32 && sdt != RAD_BF16 && sdt != RAD_F16;
+        if (bad) out->why = "its int8 scale plane is not f32, bf16 or f16";
+        bool any_rot = false;
+        for (size_t k = 0; k < out->pieces.size() && !bad; ++k) {
+            const SrcTensor& pk = *out->pieces[k];
+            const SrcTensor& sk = *out->scales[k];
+            if (pk.convrot_group > 0) any_rot = true;
+            int64_t r = 0, c = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &r, &c);
+            int64_t sr = 0, scl = 0;
+            rad_enc_view((uint32_t)sk.shape.size(), sk.shape.data(), &sr, &scl);
+            const bool one = per_tensor_scale(sk, r);
+            const bool row1 = sk.shape.size() == 1 && sk.shape[0] == r;
+            const bool row2 = sk.shape.size() >= 2 && sr == r && scl == 1;
+            if (sk.rad_dtype != sdt) {
+                bad = true;
+                out->why = "its int8 pieces' scale planes differ in dtype";
+            } else if (!(one || row1 || row2)) {
+                bad = true;
+                out->why = "'" + sk.name + "' is neither a per-row nor per-tensor scale of '" +
+                           pk.name + "'";
+            }
+        }
+        if (!bad && d != 0 && out->pieces.size() > 1) {
+            bad = true;
+            out->why = "its int8 pieces are joined along a column, across their scale planes";
+        }
+        if (!bad) {
+            set_enc("affine", RAD_I8, sdt, 1, 0);
+            out->why = std::string("it is ComfyUI int8_tensorwise") +
+                       (any_rot ? " (convrot)" : "") +
+                       ", which no kernel serves as stored; a recipe rule re-quantises or casts it";
+        }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's
          * codes become signed i4 (the offset removed at relayout); an asymmetric one keeps its u4
@@ -6356,6 +6503,29 @@ int walk_padded(const CkptWeight& w, int64_t pos, int64_t end, OnValid&& on_vali
     return RAD_OK;
 }
 
+/* Inverse (and forward: H4 is symmetric and orthogonal) of ComfyUI's ConvRot regular Hadamard
+ * transform over one g-element group (g a power of 4): Kronecker product of
+ *   1/2 * [[ 1,  1,  1, -1],
+ *          [ 1,  1, -1,  1],
+ *          [ 1, -1,  1,  1],
+ *          [-1,  1,  1,  1]]. */
+void convrot_hadamard_inplace(float* v, int64_t g) {
+    for (int64_t s = 1; s < g; s *= 4) {
+        for (int64_t b = 0; b < g; b += 4 * s) {
+            for (int64_t i = 0; i < s; ++i) {
+                const double a0 = v[b + i];
+                const double a1 = v[b + s + i];
+                const double a2 = v[b + 2 * s + i];
+                const double a3 = v[b + 3 * s + i];
+                v[b + i]         = (float)(0.5 * ( a0 + a1 + a2 - a3));
+                v[b + s + i]     = (float)(0.5 * ( a0 + a1 - a2 + a3));
+                v[b + 2 * s + i] = (float)(0.5 * ( a0 - a1 + a2 + a3));
+                v[b + 3 * s + i] = (float)(0.5 * (-a0 + a1 + a2 + a3));
+            }
+        }
+    }
+}
+
 }  /* namespace */
 
 int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::string* why) {
@@ -6479,6 +6649,27 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                                      one ? 0 : ((r - base) / br) * sc + c / bc);
                     out[(r - r0) * w.cols + c] *= lv;
                 }
+            base += pr;
+        }
+    }
+    /* Undo ComfyUI's ConvRot grouped regular Hadamard rotation along K per piece after scaling. */
+    {
+        int64_t base = 0;
+        for (size_t k = 0; k < w.pieces.size(); ++k) {
+            const SrcTensor& pk = *w.pieces[k];
+            int64_t pr = 0, pc = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &pr, &pc);
+            if (pk.convrot_group > 0) {
+                const int64_t g = pk.convrot_group;
+                if (w.cols % g != 0)
+                    return refuse(RAD_E_SHAPE, "'" + pk.name + "' width does not divide by "
+                                               "convrot_groupsize " + std::to_string(g));
+                for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + pr); ++r) {
+                    float* row = out + (r - r0) * w.cols;
+                    for (int64_t col = 0; col < w.cols; col += g)
+                        convrot_hadamard_inplace(row + col, g);
+                }
+            }
             base += pr;
         }
     }
