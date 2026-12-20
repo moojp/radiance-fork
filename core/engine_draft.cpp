@@ -79,6 +79,12 @@ int Engine::step_state_init() {
                     drafter_.name ? drafter_.name : "(none)", drafter_.kind, drafter_.depth);
             return RAD_E_UNSUPPORTED;
         }
+        if (drafter_.depth > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            RAD_ERR("--draft-coupling: drafter '%s' declares depth %d, above the coupled plane's "
+                    "%d rounds", drafter_.name ? drafter_.name : "(none)", drafter_.depth,
+                    (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_INVAL;
+        }
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
