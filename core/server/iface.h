@@ -822,6 +822,10 @@ struct VideoGenInfo {
     int64_t max_text = 0;
     int64_t fps_num = 1, fps_den = 1;
     int64_t frames_per_chunk = 1, frames_tail = 0, min_chunks = 1, max_chunks = 1;
+    /* Rolling-window long video cap (0 or <= max_chunks: single-window only) and whether
+     * first_frame/last_frame keyframes may be combined with ref_* reference media. */
+    int64_t max_long_chunks = 0;
+    bool    keyframes_with_refs = false;
     int64_t size_multiple = 32, min_side = 0, max_area = 0, max_aspect = 1;
     int64_t default_width = 0, default_height = 0, default_chunks = 1;
     int64_t sample_rate = 0, channels = 0;

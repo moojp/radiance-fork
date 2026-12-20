@@ -60,6 +60,7 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
 namespace {
 RadVideoGenDecl recorded_video{};
 int recorded_video_calls = 0;
+struct { int64_t max_long_chunks; int32_t long_overlap_chunks, keyframes_with_refs; } recorded_long{};
 
 std::string repeated_values(int count, int value) {
     std::string out = "[";
@@ -109,6 +110,11 @@ extern "C" int rad_declare_video_generator(RadBuilder*, const RadVideoGenDecl* d
     recorded_video.name = recorded_video.tmpl = nullptr;
     recorded_video.rungs = nullptr;
     ++recorded_video_calls;
+    return RAD_OK;
+}
+extern "C" int rad_video_long(RadBuilder*, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                              int32_t keyframes_with_refs) {
+    recorded_long = { max_long_chunks, long_overlap_chunks, keyframes_with_refs };
     return RAD_OK;
 }
 
@@ -963,6 +969,202 @@ TEST(h3_comfyui_and_transformer_ref_layouts_map_expected_sources) {
         CHECK_EQ(builder.lora_roots[0].first, std::string("model.diffusion_model."));
         CHECK(builder.lora_aliases.empty());
     }
+}
+
+TEST(h3_declaration_advertises_long_video_and_keyframes_with_refs) {
+    auto meta = h3_fixture();
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
+        CHECK_EQ(recorded_long.max_long_chunks, minimaxh3::kMaxLongChunks);
+        CHECK_EQ(recorded_long.long_overlap_chunks, minimaxh3::kLongOverlapChunks);
+        CHECK_EQ(recorded_long.keyframes_with_refs, 1);
+        CHECK_EQ(recorded_video.max_mod_cells, minimaxh3::kMaxSegs);
+    }
+    {
+        /* Without the video VAE encoder, keyframes_with_refs stays off. */
+        RadBuilder builder;
+        builder.encs.push_back({"dit.blk.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128)});
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_long.keyframes_with_refs, 0);
+        CHECK_EQ(recorded_long.max_long_chunks, minimaxh3::kMaxLongChunks);
+    }
+}
+
+TEST(h3_keyframe_slots_do_not_alias_refs_and_support_continuation_parts) {
+    using namespace minimaxh3;
+    std::vector<int64_t> used;
+    for (int32_t s = 1; s <= 9; ++s) used.push_back(venc_slot_row(RAD_ENC_IMAGE, s));
+    for (int32_t s = 1; s <= 3; ++s) used.push_back(venc_slot_row(RAD_ENC_VIDEO, s));
+    for (int32_t s = 1; s <= 2; ++s) {
+        const int64_t r = venc_slot_row(RAD_ENC_KEYFRAME, s);
+        CHECK(r >= 0);
+        CHECK(r + kEncSlotRowsV <= (int64_t)kEncSlotsV * kEncSlotRowsV);
+        for (int64_t other : used) CHECK(r != other);
+        used.push_back(r);
+    }
+    CHECK_EQ(venc_slot_row(RAD_ENC_KEYFRAME, 3), (int64_t)-1);
+
+    /* Paired continuation keyframe + last_frame + guide_audio + ref_image_1. */
+    const RadVideoGeom g{ 32, 124, 37, 16, 16, 207 };
+    const std::vector<int32_t> tab = {
+        1, 3,
+        RAD_VREF_PICTURE, 1, 8, 8, 1, 0,
+        0, 12, 65,
+        123, 1, 0,
+        60, 0, 40,
+        0
+    };
+    Ref2VAPack p;
+    REQUIRE(ref_pack_of(&g, tab.data(), &p, false));
+    std::vector<RefPart> parts;
+    ref_parts(tab.data(), &parts, true);
+    REQUIRE_EQ(parts.size(), (size_t)5);
+    CHECK_EQ(parts[0].cont, 1);
+    CHECK_EQ(parts[0].audio, 0);
+    CHECK_EQ(parts[1].cont, 1);
+    CHECK_EQ(parts[1].audio, 1);
+    CHECK_EQ(parts[2].cont, 0);
+    CHECK_EQ(parts[2].audio, 0);
+    CHECK_EQ(parts[2].row, venc_slot_row(RAD_ENC_KEYFRAME, 1));
+    CHECK_EQ(parts[3].cont, 0);
+    CHECK_EQ(parts[3].audio, 1);
+    CHECK_EQ(parts[3].row, aenc_slot_row(RAD_ENC_GUIDE, 1));
+    CHECK_EQ(parts[4].cont, 0);
+    CHECK_EQ(parts[4].audio, 0);
+    CHECK_EQ(parts[4].row, venc_slot_row(RAD_ENC_IMAGE, 1));
+}
+
+TEST(h3_continuation_passes_issue_and_lint_cleanly) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    meta.set("latent_upscaler._class_name", "LatentResizer3D")
+        .set("latent_upscaler.channels", "32")
+        .set("latent_upscaler.embed_dim", "16")
+        .set("latent_upscaler.norm_num_groups", "8")
+        .set("latent_upscaler.in_blocks", "1")
+        .set("latent_upscaler.out_blocks", "1")
+        .set("latent_upscaler.temporal_every", "1")
+        .set("latent_upscaler.temporal_kernel", "3")
+        .set("latent_upscaler.conv_kernel_size", "3")
+        .set("latent_upscaler.scale_range", "[1.0, 2.0]")
+        .set("latent_upscaler.latent_normalization.mean", repeated_values(24, 0).c_str())
+        .set("latent_upscaler.latent_normalization.std", repeated_values(24, 1).c_str());
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    const auto& model = g_model[rad_build_slot(&ctx)];
+    REQUIRE(model.ups);
+
+    const int32_t n_text = 8, lat_frames = 12, lat_h = 8, lat_w = 8, n_audio = 60;
+    const int32_t ov_lat = 7, ov_aud = 35;
+    const RadVideoGeom geom{ n_text, 39, lat_frames, lat_h, lat_w, n_audio };
+    /* 1 ref image + 1 paired continuation keyframe. */
+    const std::vector<int32_t> tab = {
+        1, 1,
+        RAD_VREF_PICTURE, 1, 4, 4, 1, 0,
+        0, ov_lat, ov_aud,
+        0
+    };
+    Ref2VAPack pack;
+    REQUIRE(ref_pack_of(&geom, tab.data(), &pack, false));
+    Ref2VAModGroups grp;
+    ref2va_mod_groups(pack, 2, {}, &grp);
+    std::vector<int32_t> seg_cu, mod_cu;
+    for (const Ref2VASeg& s : pack.segs) seg_cu.push_back((int32_t)s.start);
+    seg_cu.push_back((int32_t)pack.rows);
+    for (int64_t x : grp.bound) mod_cu.push_back((int32_t)x);
+    for (int c : grp.col) mod_cu.push_back((int32_t)c);
+
+    const int64_t fpp = (lat_h / kPatch) * (lat_w / kPatch);
+    const int64_t vrows = (int64_t)lat_frames * fpp;
+    const int64_t arows = kAudioCh * n_audio;
+    std::vector<int32_t> lat_cu = { 0, (int32_t)vrows, 0, (int32_t)arows };
+    std::vector<int32_t> geom_d(RAD_VGEOM_N, 0), lane_d = { 0 }, first_y = { 1 }, first_n = { 0 };
+    std::vector<int32_t> cu_cond = { 0, n_text }, cu_step = { 0, (int32_t)pack.rows };
+    std::vector<int32_t> pos_tok(n_text);
+    for (int32_t i = 0; i < n_text; ++i) pos_tok[(size_t)i] = i;
+    std::vector<float> t_vid = { 1000.0f, 500.0f }, t_aud = { 1000.0f, 500.0f };
+    std::vector<float> sched(16, 0.5f);
+    sched[3] = 0.0f; sched[7] = 0.0f;
+    std::vector<uint32_t> seed = { 1, 0, 2, 0 };
+    std::vector<float> weights(256, 0.5f);
+
+    /* 1. Tables-only VCOND on continuation window (skips prompt LLM). */
+    RadVideoGenBatch vc{};
+    vc.lane = 0; vc.geom = geom; vc.geom_d = geom_d.data(); vc.lane_d = lane_d.data();
+    vc.n_steps = 2; vc.t_video = t_vid.data(); vc.t_audio = t_aud.data();
+    vc.ref_tab = tab.data();
+    RadVideoGenCont wc{};
+    wc.cond_tables_only = 1;
+    RadBatch b_cond{};
+    b_cond.gen = RAD_GEN_PASS_VCOND; b_cond.n_tok = n_text; b_cond.n_seq = 1;
+    b_cond.positions = pos_tok.data(); b_cond.cu_seqlens = cu_cond.data(); b_cond.vgen_b = &vc;
+    RadCtx r_cond{}; r_cond.b = &builder; r_cond.batch = &b_cond; r_cond.vgen_cont = &wc;
+    minimaxh3::step(&r_cond, &b_cond);
+    CHECK(r_cond.step_fail.empty());
+
+    /* 2. VUPSCALE saving small-res continuation tail. */
+    std::vector<int32_t> cu_up = { 0, (int32_t)vrows };
+    float ups_f = 2.0f;
+    RadVideoGenBatch vu{};
+    vu.lane = 0; vu.geom = geom; vu.geom_from = { n_text, 39, lat_frames, 4, 4, n_audio };
+    vu.geom_d = geom_d.data(); vu.lane_d = lane_d.data();
+    vu.upscale = &ups_f; vu.sched = sched.data(); vu.seed = seed.data();
+    RadVideoGenCont wu{};
+    wu.cont_src_vs = (int32_t)(5 * (4 / kPatch) * (4 / kPatch));
+    wu.cont_save_vs = (int32_t)(ov_lat * (4 / kPatch) * (4 / kPatch));
+    RadBatch b_up{};
+    b_up.gen = RAD_GEN_PASS_VUPSCALE; b_up.n_tok = vrows; b_up.n_seq = 1;
+    b_up.cu_seqlens = cu_up.data(); b_up.vgen_b = &vu;
+    RadCtx r_up{}; r_up.b = &builder; r_up.batch = &b_up; r_up.vgen_cont = &wu;
+    minimaxh3::step(&r_up, &b_up);
+    CHECK(r_up.step_fail.empty());
+    REQUIRE(!r_up.issues.empty());
+    CHECK_EQ(r_up.issues[0].op, model.op_cont_cpvs);
+
+    /* 3. Continuation VSTEP at step 0 (copies clean tail + cond_aug, projects cont keyframe). */
+    RadVideoGenBatch vs0{};
+    vs0.lane = 0; vs0.geom = geom; vs0.geom_d = geom_d.data(); vs0.lane_d = lane_d.data();
+    vs0.first_d = first_y.data(); vs0.seg_cu = seg_cu.data(); vs0.lat_cu = lat_cu.data();
+    vs0.mod_cu = mod_cu.data(); vs0.ref_tab = tab.data(); vs0.step = 0; vs0.n_steps = 2;
+    vs0.sched = sched.data(); vs0.pos = pack.pos.data(); vs0.seed = seed.data();
+    RadVideoGenCont ws0{};
+    ws0.cont_has_cond = 1;
+    ws0.cont_src_v = (int32_t)(5 * fpp); ws0.cont_copy_v = (int32_t)(ov_lat * fpp);
+    ws0.cont_src_a = 25; ws0.cont_copy_a = ov_aud; ws0.cont_prev_audio = n_audio;
+    RadBatch b_s0{};
+    b_s0.gen = RAD_GEN_PASS_VSTEP; b_s0.n_tok = pack.rows; b_s0.n_seq = 1;
+    b_s0.cu_seqlens = cu_step.data(); b_s0.vgen_b = &vs0;
+    RadCtx r_s0{}; r_s0.b = &builder; r_s0.batch = &b_s0; r_s0.vgen_cont = &ws0;
+    minimaxh3::step(&r_s0, &b_s0);
+    CHECK(r_s0.step_fail.empty());
+
+    /* 4. Continuation VSTEP at final step (blends saved clean tail into denoised head). */
+    RadVideoGenBatch vs1 = vs0;
+    vs1.first_d = first_n.data(); vs1.step = 1;
+    RadVideoGenCont ws1 = ws0;
+    ws1.cont_copy_v = 0; ws1.cont_copy_a = 0;
+    ws1.cont_blend_v = ov_lat; ws1.cont_blend_a = ov_aud;
+    ws1.cont_blend_a_step = 4; ws1.cont_blend_a_total = ov_aud;
+    ws1.cont_weights = weights.data();
+    RadBatch b_s1 = b_s0;
+    b_s1.vgen_b = &vs1;
+    RadCtx r_s1{}; r_s1.b = &builder; r_s1.batch = &b_s1; r_s1.vgen_cont = &ws1;
+    minimaxh3::step(&r_s1, &b_s1);
+    CHECK(r_s1.step_fail.empty());
+
+    CHECK_EQ(issues_past_range(builder, r_cond) + issues_past_range(builder, r_up) +
+             issues_past_range(builder, r_s0) + issues_past_range(builder, r_s1), (size_t)0);
+    CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
 }
 
 RAD_TEST_MAIN()

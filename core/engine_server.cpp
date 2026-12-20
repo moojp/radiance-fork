@@ -1389,6 +1389,8 @@ int Engine::run_server() {
         in.frames_tail = vd.frames_tail;
         in.min_chunks = vd.min_chunks;
         in.max_chunks = vd.max_chunks;
+        in.max_long_chunks = pg.video_long.max_long_chunks;
+        in.keyframes_with_refs = pg.video_long.keyframes_with_refs != 0;
         in.size_multiple = vd.size_multiple;
         in.min_side = vd.min_side;
         in.max_area = vd.max_area;

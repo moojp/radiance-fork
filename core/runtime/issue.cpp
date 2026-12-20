@@ -1613,6 +1613,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
 
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) {
+    const RadBatch* b = rad_batch(c);
+    return b && b->vgen_b ? &rad::VideoGenPass::of(b->vgen_b)->cont : nullptr;
+}
+
 int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
     if (g >= kv_.size() || !kv_[g].base || layer < 0) return -1;
     const std::vector<int32_t>& ls = kv_[g].layer_slot;

@@ -161,7 +161,8 @@ enum { kMaxSteps = 64, kDefSteps = 50 };
 /* Time: 24 frames a second; a video of n chunks is 17 n + 5 frames over 5 n + 2 latent frames,
  * and a decode pass reads 7 latent frames from 5 c. 5 to 15 seconds: 7 to 20 chunks. */
 enum { kFps = 24, kFpc = 17, kFtail = 5, kLpc = 5, kLtail = 2, kDecLat = 7 };
-enum { kMinChunks = 7, kMaxChunks = 20, kDefChunks = 7 };
+enum { kMinChunks = 7, kMaxChunks = 20, kDefChunks = 7, kMaxLongChunks = 85,
+       kLongOverlapChunks = 2, kContMaxOvChunks = 3 };
 /* Space: 16 pixels a latent, 2 x 2 latents a patch; sides multiples of 32 from 256, at most the
  * 1344 x 768 canvas's area, 4:1 at most. */
 enum { kScale = 16, kPatch = 2, kMult = 32, kMinSide = 256, kMaxAspect = 4 };
@@ -436,7 +437,7 @@ enum { kEncMaxSide = 384, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
  * the canvas's area. */
 enum { kEncOneFrames = ((int64_t)kDefW * kDefH + (int64_t)kEncMaxSide * kEncMaxSide - 1) /
                        ((int64_t)kEncMaxSide * kEncMaxSide) };
-enum { kEncSlotsV = 12, kEncSlotsA = 7 };
+enum { kEncSlotsV = 14, kEncSlotsA = 7 };
 enum { kEncSlotRowsV = 82 * (kEncMaxSide / 32) * (kEncMaxSide / 32),
        kEncSlotRowsA = kAudioCh * (kEncMaxSamples / kAudioHop) };
 
@@ -468,6 +469,7 @@ struct Model {
     int64_t D = 0, S = kMaxSteps;
     int64_t W = 1, Ws = 0;       /* ranks, and a rank's share of a modality's six vectors */
     int64_t maxV = 0, maxA = 0;  /* a lane's video and soundtrack latent rows */
+    int64_t contMaxV = 0, contMaxA = 0;   /* a lane's rolling-window continuation tail rows */
     int64_t max_area = kMaxArea;
     int64_t tiles = 0, tpr = 0;  /* the most tiles a decode carries, and a rank's share of them */
     int64_t vdim = 0;            /* the video decoder's width */
@@ -511,6 +513,10 @@ struct Model {
     rad_buf b_astate = 0;        /* [lanes * maxA, 32] f32 */
     rad_buf b_vx0 = 0;           /* [lanes * maxV, 96] f32: res_multistep's last estimate */
     rad_buf b_ax0 = 0;           /* [lanes * maxA, 32] f32 */
+    rad_buf b_cont_vc = 0;       /* [lanes * contMaxV, 96] f32: clean tail for overlap blend */
+    rad_buf b_cont_v = 0;        /* [lanes * contMaxV, 96] f32: augmented tail for cond */
+    rad_buf b_cont_vs = 0;       /* [lanes * contMaxV, 96] f32: small-res tail (with upscaler) */
+    rad_buf b_cont_a = 0;        /* [lanes * contMaxA, 32] f32: clean audio tail */
     rad_buf b_prev = 0;          /* [lanes * 5 * area, 3] bf16: the decoder's frames across chunks */
 
     /* ---- the DiT */
@@ -545,6 +551,8 @@ struct Model {
     rad_weight w_no_n = 0, w_vout = 0, b_vout = 0, w_aout = 0, b_aout = 0;
     rad_op  op_nout = 0, op_hcast = 0, op_vout = 0, op_aout = 0, op_ev = 0, op_ea = 0;
     rad_op  op_rmv = 0, op_rma = 0;   /* res_multistep, video and soundtrack */
+    rad_op  op_cont_cpvc = 0, op_cont_cpv = 0, op_cont_cpvs = 0, op_cont_cpa = 0;
+    rad_op  op_cont_augv = 0, op_cont_augvs = 0, op_cont_blendv = 0, op_cont_blenda = 0;
 
     /* ---- the audio decoder */
     std::string          a_mean, a_std;
@@ -1705,7 +1713,40 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                        RAD_STR("dtype", "f32")),
                             RAD_NOWEIGHTS),
                   { m.b_avel, m.b_ax0, m.b_astate }, { m.b_ax0, m.b_astate });
-    return m.op_hcast && m.op_vout && m.op_aout && m.op_ev && m.op_ea && m.op_rmv && m.op_rma
+    /* Rolling-window latent continuation: per-lane tail buffers, copies, condition noise
+     * augmentation, and overlap blending (using flow_res_multistep with sg=0, hb1=0). */
+    m.contMaxV = max_lat_frames(kContMaxOvChunks) * (m.max_area / (kMult * kMult));
+    m.contMaxA = kAudioCh * (max_audio(kContMaxOvChunks) + 8);
+    m.b_cont_vc = decl_b(b, nm.f("lane.cont_vc"), RAD_F32, { La * m.contMaxV, kPatchVals },
+                         RAD_BUF_PERSIST);
+    m.b_cont_v = decl_b(b, nm.f("lane.cont_v"), RAD_F32, { La * m.contMaxV, kPatchVals },
+                        RAD_BUF_PERSIST);
+    m.b_cont_a = decl_b(b, nm.f("lane.cont_a"), RAD_F32, { La * m.contMaxA, kAudioC },
+                        RAD_BUF_PERSIST);
+    m.op_cont_cpvc = cast_op(b, m.contMaxV, kPatchVals, "f32", "f32", m.b_vstate, m.b_cont_vc);
+    m.op_cont_cpv = cast_op(b, m.contMaxV, kPatchVals, "f32", "f32", m.b_cont_vc, m.b_cont_v);
+    m.op_cont_cpa = cast_op(b, m.contMaxA / kAudioCh, kAudioC, "f32", "f32", m.b_astate, m.b_cont_a);
+    m.op_cont_augv = rw(b, RAD_OP(b, "cond_aug",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, m.contMaxV),
+                                             RAD_INT("n", kPatchVals), RAD_INT("stream", 2),
+                                             RAD_F64("aug", 0.999), RAD_STR("dtype", "f32")),
+                                  RAD_NOWEIGHTS),
+                        { m.b_cont_v }, { m.b_cont_v });
+    m.op_cont_blendv = rw(b, RAD_OP(b, "flow_res_multistep",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, m.contMaxV),
+                                               RAD_INT("n", kPatchVals), RAD_STR("dtype", "f32")),
+                                    RAD_NOWEIGHTS),
+                          { m.b_vel, m.b_cont_vc, m.b_vstate }, { m.b_cont_vc, m.b_vstate });
+    m.op_cont_blenda = rw(b, RAD_OP(b, "flow_res_multistep",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, m.contMaxA / kAudioCh),
+                                               RAD_INT("n", kAudioC), RAD_STR("dtype", "f32")),
+                                    RAD_NOWEIGHTS),
+                          { m.b_avel, m.b_cont_a, m.b_astate }, { m.b_cont_a, m.b_astate });
+    if (m.op_vin && m.b_cont_v) RAD_ARCH_TRY(rad_op_reads(b, m.op_vin, &m.b_cont_v, 1));
+    if (m.op_ain && m.b_cont_a) RAD_ARCH_TRY(rad_op_reads(b, m.op_ain, &m.b_cont_a, 1));
+    return m.op_hcast && m.op_vout && m.op_aout && m.op_ev && m.op_ea && m.op_rmv && m.op_rma &&
+                   m.b_cont_vc && m.b_cont_v && m.b_cont_a && m.op_cont_cpvc && m.op_cont_cpv &&
+                   m.op_cont_cpa && m.op_cont_augv && m.op_cont_blendv && m.op_cont_blenda
                ? RAD_OK : RAD_E_INVAL;
 }
 
@@ -2290,7 +2331,19 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     };
     m.op_urnv = renoise(P, kPatchVals, m.b_vstate);
     m.op_urna = renoise(m.maxA, kAudioC, m.b_astate);
-    if (!m.op_unout || !m.op_ucout || !m.op_ufold || !m.op_urnv || !m.op_urna) return RAD_E_INVAL;
+    m.b_cont_vs = decl_b(b, nm.f("lane.cont_vs"), RAD_F32, { m.lanes * m.contMaxV, kPatchVals },
+                         RAD_BUF_PERSIST);
+    m.op_cont_cpvs = cast_op(b, m.contMaxV, kPatchVals, "f32", "f32", m.b_vstate, m.b_cont_vs);
+    m.op_cont_augvs = rw(b, RAD_OP(b, "cond_aug",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, m.contMaxV),
+                                              RAD_INT("n", kPatchVals), RAD_INT("stream", 2),
+                                              RAD_F64("aug", 0.999), RAD_STR("dtype", "f32")),
+                                   RAD_NOWEIGHTS),
+                         { m.b_cont_vs }, { m.b_cont_vs });
+    if (m.op_vin && m.b_cont_vs) RAD_ARCH_TRY(rad_op_reads(b, m.op_vin, &m.b_cont_vs, 1));
+    if (!m.op_unout || !m.op_ucout || !m.op_ufold || !m.op_urnv || !m.op_urna || !m.b_cont_vs ||
+        !m.op_cont_cpvs || !m.op_cont_augvs)
+        return RAD_E_INVAL;
     return RAD_OK;
 }
 
@@ -2360,15 +2413,14 @@ static bool aenc_geom(int64_t samples, int64_t ch, int32_t* out) {
     return true;
 }
 
-/* A media's first row in b_evc / b_enca: nine pictures then three videos, three videos'
- * soundtracks then three standalone ones and the song guide. A request with picture keyframes
- * carries no references, so its two keyframes take the first two pictures' rows. -1 for no
- * slot. */
+/* A media's first row in b_evc / b_enca: nine pictures, three videos, and two dedicated keyframe
+ * slots (non-overlapping with ref pictures so keyframes and refs can be combined); three videos'
+ * soundtracks, three standalone ones, and the song guide. -1 for no slot. */
 static int64_t venc_slot_row(int32_t kind, int32_t slot) {
     int64_t idx = -1;
     if (kind == RAD_ENC_IMAGE && slot >= 1 && slot <= 9) idx = slot - 1;
-    else if (kind == RAD_ENC_KEYFRAME && slot >= 1 && slot <= 2) idx = slot - 1;
     else if (kind == RAD_ENC_VIDEO && slot >= 1 && slot <= 3) idx = 9 + slot - 1;
+    else if (kind == RAD_ENC_KEYFRAME && slot >= 1 && slot <= 2) idx = 12 + slot - 1;
     return idx < 0 ? -1 : idx * (int64_t)kEncSlotRowsV;
 }
 static int64_t aenc_slot_row(int32_t kind, int32_t slot) {
@@ -3353,8 +3405,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.max_ref_audios = 3;
             d.max_enc_samples = kEncMaxSamples;
         }
-        if (m.venc || m.aenc) d.max_mod_cells = kMaxSegs;
+        d.max_mod_cells = kMaxSegs;
         RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+        const bool long_video = max_chunks > kLongOverlapChunks;
+        RAD_ARCH_TRY(rad_video_long(b, long_video ? kMaxLongChunks : 0,
+                                    long_video ? kLongOverlapChunks : 0, m.venc ? 1 : 0));
         /* A distilled release at its trained steps, the base around its 50; guidance-distilled,
          * so neither takes guidance. */
         if (!m.rungs.empty()) RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
@@ -3393,13 +3448,15 @@ static bool ref_pack_of(const RadVideoGeom* g, const int32_t* ref_tab, Ref2VAPac
         if (w[0] < RAD_VREF_PICTURE || w[0] > RAD_VREF_VIDEO || w[1] < 1) return false;
         refs.push_back(Ref2VARef{ w[0], w[2], w[3], w[4], w[5] });
     }
-    /* The keyframes' slots: two pictures, the first and last frames', and one soundtrack, the
-     * song guide's. */
-    int32_t pics = 0, songs = 0;
+    /* The keyframes' slots: up to two visual keyframes (first/last frame, or rolling-window
+     * continuation + last frame), at most one standalone song guide (audio-only keyframe), and at
+     * most one paired video+audio continuation keyframe. */
+    int32_t pics = 0, pure_songs = 0, paired = 0;
     for (int32_t i = 0; i < nk; ++i, w += 3) {
-        pics += w[1] > 0;
-        songs += w[2] > 0;
-        if (pics > 2 || songs > 1) return false;
+        if (w[1] > 0) ++pics;
+        if (w[1] == 0 && w[2] > 0) ++pure_songs;
+        if (w[1] > 0 && w[2] > 0) ++paired;
+        if (pics > 2 || pure_songs > 1 || paired > 1) return false;
         keys.push_back(Ref2VAKeyframe{ w[0], w[1], w[2] });
     }
     const Ref2VAGeom pg{ (int)g->lat_frames, (int)g->lat_h, (int)g->lat_w, (int)g->n_audio };
@@ -3417,26 +3474,32 @@ static std::vector<Ref2VATagRun> ref_pads_of(const int32_t* ref_tab) {
 }
 
 /* Where each reference block's latents are, in the order the pack lays the blocks down: the
- * keyframes, then the references, a video's soundtrack before the video. `audio` picks b_enca
- * over b_evc; `row` is -1 for a slot no encode pass wrote. */
-struct RefPart { int audio; int64_t row; };
-static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out) {
+ * keyframes, then the references, a video's soundtrack before the video. `audio` picks audio over
+ * video; `cont` picks the lane's rolling-window continuation buffer over b_evc / b_enca; `row` is
+ * -1 for a slot no encode pass wrote. */
+struct RefPart { int audio; int cont; int64_t row; };
+static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out, bool cont_first = false) {
     const int32_t nr = ref_tab[0], nk = ref_tab[1];
     const int32_t* k = ref_tab + 2 + 6 * (int64_t)nr;
     for (int32_t i = 0, pic = 0; i < nk; ++i, k += 3) {
-        if (k[1] > 0) out->push_back({ 0, venc_slot_row(RAD_ENC_KEYFRAME, ++pic) });
-        if (k[2] > 0) out->push_back({ 1, aenc_slot_row(RAD_ENC_GUIDE, 1) });
+        if (cont_first && i == 0) {
+            if (k[1] > 0) out->push_back({ 0, 1, 0 });
+            if (k[2] > 0) out->push_back({ 1, 1, 0 });
+            continue;
+        }
+        if (k[1] > 0) out->push_back({ 0, 0, venc_slot_row(RAD_ENC_KEYFRAME, ++pic) });
+        if (k[2] > 0) out->push_back({ 1, 0, aenc_slot_row(RAD_ENC_GUIDE, 1) });
     }
     const int32_t* w = ref_tab + 2;
     for (int32_t i = 0; i < nr; ++i, w += 6) {
         const int32_t kind = w[0], slot = w[1];
         if (kind == RAD_VREF_AUDIO) {
-            out->push_back({ 1, aenc_slot_row(RAD_ENC_AUDIO, slot) });
+            out->push_back({ 1, 0, aenc_slot_row(RAD_ENC_AUDIO, slot) });
         } else if (kind == RAD_VREF_PICTURE) {
-            out->push_back({ 0, venc_slot_row(RAD_ENC_IMAGE, slot) });
+            out->push_back({ 0, 0, venc_slot_row(RAD_ENC_IMAGE, slot) });
         } else {
-            if (w[5] > 0) out->push_back({ 1, aenc_slot_row(RAD_ENC_VAUDIO, slot) });
-            out->push_back({ 0, venc_slot_row(RAD_ENC_VIDEO, slot) });
+            if (w[5] > 0) out->push_back({ 1, 0, aenc_slot_row(RAD_ENC_VAUDIO, slot) });
+            out->push_back({ 0, 0, venc_slot_row(RAD_ENC_VIDEO, slot) });
         }
     }
 }
@@ -3551,10 +3614,18 @@ static void step_tables(RadCtx* c, const Model& m, int64_t S, const RadOperand& 
 
 /* The conditioning pass: the text encoder, context_embedder and the refiner into the lane's prompt
  * rows, then every step's modulation into the lane's tables. */
+/* The pass's rolling-window continuation state; all zero on a single-window request's. */
+static const RadVideoGenCont* window_cont(RadCtx* c) {
+    static const RadVideoGenCont none{};
+    const RadVideoGenCont* w = rad_video_gen_cont(c);
+    return w ? w : &none;
+}
+
 static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
+    const RadVideoGenCont* W = window_cont(c);
     const int64_t lane = V->lane, S = V->n_steps;
-    step_prompt(c, batch, m, lane * m.max_text);
+    if (!W->cond_tables_only) step_prompt(c, batch, m, lane * m.max_text);
 
     /* A request with references has a cell for each distinct modulation its groups read
      * (rad_ref2va_pack.h). */
@@ -3703,6 +3774,7 @@ static void step_blocks(RadCtx* c, const Model& m, const DitSeq& q, const RadOpe
  * steps. */
 static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
+    const RadVideoGenCont* W = window_cont(c);
     const Geom& g = m.gd;
     const int64_t R = batch->n_tok, lane = V->lane, nt = V->geom.n_text;
     const int64_t arows = (int64_t)kAudioCh * V->geom.n_audio;
@@ -3751,6 +3823,48 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
 
     if (V->step == 0) {
+        /* Rolling-window continuation: snapshot the previous window's clean tail latents out of
+         * b_vstate / b_astate BEFORE op_rnd_v / op_rnd_a overwrite them with this window's noise. */
+        if (W->cont_copy_v > 0) {
+            if (W->cont_src_v < 0 || (int64_t)W->cont_src_v + W->cont_copy_v > m.maxV ||
+                W->cont_copy_v > m.contMaxV) {
+                rad_step_fail(c, "minimaxh3: rolling-window video tail exceeds continuation buffer");
+                return;
+            }
+            RAD_ISSUE_N(c, m.op_cont_cpvc, W->cont_copy_v,
+                        brow_slice(m.b_vstate, lane * m.maxV + W->cont_src_v, W->cont_copy_v,
+                                   kPatchVals),
+                        brow_slice(m.b_cont_vc, lane * m.contMaxV, W->cont_copy_v, kPatchVals));
+            RAD_ISSUE_N(c, m.op_cont_cpv, W->cont_copy_v,
+                        brow_slice(m.b_cont_vc, lane * m.contMaxV, W->cont_copy_v, kPatchVals),
+                        brow_slice(m.b_cont_v, lane * m.contMaxV, W->cont_copy_v, kPatchVals));
+            RAD_ISSUE_N(c, m.op_cont_augv, W->cont_copy_v, praw(V->seed, RAD_U32, 2),
+                        brow_slice(m.b_cont_v, lane * m.contMaxV, W->cont_copy_v, kPatchVals));
+        }
+        if (W->cont_save_vs > 0 && m.op_cont_augvs) {
+            if (W->cont_save_vs > m.contMaxV) {
+                rad_step_fail(c, "minimaxh3: rolling-window small tail exceeds continuation buffer");
+                return;
+            }
+            RAD_ISSUE_N(c, m.op_cont_augvs, W->cont_save_vs, praw(V->seed, RAD_U32, 2),
+                        brow_slice(m.b_cont_vs, lane * m.contMaxV, W->cont_save_vs, kPatchVals));
+        }
+        if (W->cont_copy_a > 0) {
+            const int64_t contAudCh = m.contMaxA / kAudioCh;
+            if (W->cont_src_a < 0 || W->cont_prev_audio <= 0 ||
+                (int64_t)W->cont_src_a + W->cont_copy_a > W->cont_prev_audio ||
+                (int64_t)kAudioCh * W->cont_prev_audio > m.maxA || W->cont_copy_a > contAudCh) {
+                rad_step_fail(c, "minimaxh3: rolling-window audio tail exceeds continuation buffer");
+                return;
+            }
+            for (int64_t ch = 0; ch < kAudioCh; ++ch)
+                RAD_ISSUE_N(c, m.op_cont_cpa, W->cont_copy_a,
+                            brow_slice(m.b_astate,
+                                       lane * m.maxA + ch * W->cont_prev_audio + W->cont_src_a,
+                                       W->cont_copy_a, kAudioC),
+                            brow_slice(m.b_cont_a, lane * m.contMaxA + ch * contAudCh,
+                                       W->cont_copy_a, kAudioC));
+        }
         RAD_ISSUE_N(c, m.op_rnd_v, vrows, praw(V->first_d, RAD_I32, 1), praw(V->seed, RAD_U32, 2),
                     lane_d, praw(V->lat_cu, RAD_I32, 2), brows(m.b_vstate, La * m.maxV));
         RAD_ISSUE_N(c, m.op_rnd_a, arows, praw(V->first_d, RAD_I32, 1),
@@ -3775,11 +3889,12 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_vin, vrows, brow_slice(m.b_vstate, lane * m.maxV, vrows, kPatchVals),
                 RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE, brow_slice(m.b_h, vseg, vrows, D));
     /* Then each keyframe's and reference's block, through the same projection from the rows its
-     * encode pass wrote. */
+     * encode pass wrote (or from the lane's rolling-window continuation buffers). */
     if (V->ref_tab) {
         std::vector<RefPart> parts;
-        ref_parts(V->ref_tab, &parts);
+        ref_parts(V->ref_tab, &parts, W->cont_has_cond != 0);
         size_t pi = 0;
+        const int64_t contAudCh = m.contMaxA / kAudioCh;
         for (const Ref2VASeg& s : pk.segs) {
             if (s.update || s.kind == kR2VText) continue;
             const bool aud = ref2va_is_audio(s.kind) != 0;
@@ -3788,7 +3903,38 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                 rad_step_fail(c, "minimaxh3: a reference block with no encoded latents");
                 return;
             }
-            const int64_t row = parts[pi++].row;
+            const RefPart part = parts[pi++];
+            if (part.cont) {
+                if (aud) {
+                    const int64_t t = n / kAudioCh;
+                    if (t > contAudCh) {
+                        rad_step_fail(c, "minimaxh3: continuation audio segment exceeds buffer");
+                        return;
+                    }
+                    for (int64_t ch = 0; ch < kAudioCh; ++ch)
+                        RAD_ISSUE_N(c, m.op_ain, t,
+                                    brow_slice(m.b_cont_a, lane * m.contMaxA + ch * contAudCh, t,
+                                               kAudioC),
+                                    RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE,
+                                    brow_slice(m.b_h, s.start + ch * t, t, D));
+                } else {
+                    const rad_buf vbuf = (W->cont_use_small && m.b_cont_vs) ? m.b_cont_vs
+                                                                            : m.b_cont_v;
+                    if (n > m.contMaxV) {
+                        rad_step_fail(c, "minimaxh3: continuation video segment exceeds buffer");
+                        return;
+                    }
+                    RAD_ISSUE_N(c, m.op_vin, n, brow_slice(vbuf, lane * m.contMaxV, n, kPatchVals),
+                                RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE,
+                                brow_slice(m.b_h, s.start, n, D));
+                }
+                continue;
+            }
+            if (aud ? !m.b_enca : !m.b_evc) {
+                rad_step_fail(c, "minimaxh3: a reference block requires the VAE encoder");
+                return;
+            }
+            const int64_t row = part.row;
             /* A soundtrack's slot holds a channel every kEncSlotRowsA / kAudioCh rows (step_aenc)
              * and its segment the channels one after the other, n / 2 latents each: a song
              * guide's are the encoded song's first, cut where the video ends. */
@@ -3860,6 +4006,52 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
         RAD_ISSUE_N(c, m.op_ea, arows, brows(m.b_avel, arows), praw(V->sched + 3, RAD_F32, 1),
                     praw(V->sched + 4, RAD_F32, 1), praw(V->sched + 5, RAD_F32, 1),
                     brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC));
+    }
+    /* On the final step of a continuation window, crossfade the overlap head of b_vstate /
+     * b_astate with the previous window's clean tail in b_cont_vc / b_cont_a. */
+    if (W->cont_weights && (W->cont_blend_v > 0 || W->cont_blend_a > 0)) {
+        const RadOperand zero = praw(W->cont_weights, RAD_F32, 1);
+        const RadOperand two = praw(W->cont_weights + 1, RAD_F32, 1);
+        if (W->cont_blend_v > 0) {
+            const int64_t ppf = (V->geom.lat_h / kPatch) * (V->geom.lat_w / kPatch);
+            if ((int64_t)W->cont_blend_v * ppf > m.contMaxV ||
+                (int64_t)W->cont_blend_v * ppf > vrows) {
+                rad_step_fail(c, "minimaxh3: continuation video blend exceeds latent buffer");
+                return;
+            }
+            for (int64_t f = 0; f < W->cont_blend_v; ++f) {
+                const RadOperand wn = praw(W->cont_weights + 2 + 2 * f, RAD_F32, 1);
+                const RadOperand wp = praw(W->cont_weights + 3 + 2 * f, RAD_F32, 1);
+                RAD_ISSUE_N(c, m.op_cont_blendv, ppf, brows(m.b_vel, ppf),
+                            brow_slice(m.b_cont_vc, lane * m.contMaxV + f * ppf, ppf, kPatchVals),
+                            zero, wn, zero, wp, two,
+                            brow_slice(m.b_vstate, lane * m.maxV + f * ppf, ppf, kPatchVals));
+            }
+        }
+        if (W->cont_blend_a > 0 && W->cont_blend_a_total > 0) {
+            const int64_t contAudCh = m.contMaxA / kAudioCh;
+            const int64_t na = V->geom.n_audio, tot = W->cont_blend_a_total;
+            if (tot > na || tot > contAudCh || W->cont_blend_a_step <= 0) {
+                rad_step_fail(c, "minimaxh3: continuation audio blend exceeds latent buffer");
+                return;
+            }
+            const float* aw = W->cont_weights + 2 + 2 * (int64_t)W->cont_blend_v;
+            for (int64_t s = 0; s < W->cont_blend_a; ++s) {
+                const int64_t a0 = s * (int64_t)W->cont_blend_a_step;
+                const int64_t len = (s + 1 == W->cont_blend_a)
+                    ? (tot - a0)
+                    : std::min<int64_t>(W->cont_blend_a_step, tot - a0);
+                if (len <= 0) break;
+                const RadOperand wn = praw(aw + 2 * s, RAD_F32, 1);
+                const RadOperand wp = praw(aw + 2 * s + 1, RAD_F32, 1);
+                for (int64_t ch = 0; ch < kAudioCh; ++ch)
+                    RAD_ISSUE_N(c, m.op_cont_blenda, len, brows(m.b_avel, len),
+                                brow_slice(m.b_cont_a, lane * m.contMaxA + ch * contAudCh + a0,
+                                           len, kAudioC),
+                                zero, wn, zero, wp, two,
+                                brow_slice(m.b_astate, lane * m.maxA + ch * na + a0, len, kAudioC));
+            }
+        }
     }
 }
 
@@ -3959,6 +4151,7 @@ static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
  * seed; the first step drew stream 0). */
 static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
+    const RadVideoGenCont* W = window_cont(c);
     const RadVideoGeom& s = V->geom_from;
     const RadVideoGeom& d = V->geom;
     const int64_t lane = V->lane, F = d.lat_frames, C = m.uC;
@@ -3970,6 +4163,19 @@ static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadOperand gdst = praw(gd + RAD_VGEOM_UP_DST, RAD_I32, 3);
     const RadOperand st = RAD_B(m.b_ust);
 
+    /* When another rolling window follows, save this window's clean small-resolution tail BEFORE
+     * op_ufold overwrites b_vstate with the upscaled full-resolution latents. */
+    if (W->cont_save_vs > 0 && m.op_cont_cpvs) {
+        if (W->cont_src_vs < 0 || (int64_t)W->cont_src_vs + W->cont_save_vs > ps ||
+            W->cont_save_vs > m.contMaxV) {
+            rad_step_fail(c, "minimaxh3: rolling-window small tail exceeds continuation buffer");
+            return;
+        }
+        RAD_ISSUE_N(c, m.op_cont_cpvs, W->cont_save_vs,
+                    brow_slice(m.b_vstate, lane * m.maxV + W->cont_src_vs, W->cont_save_vs,
+                               kPatchVals),
+                    brow_slice(m.b_cont_vs, lane * m.contMaxV, W->cont_save_vs, kPatchVals));
+    }
     RAD_ISSUE_N(c, m.op_uunf, vs, brow_slice(m.b_vstate, lane * m.maxV, ps, kPatchVals),
                 praw(gd + RAD_VGEOM_UP_PSRC, RAD_I32, 3), brows(m.b_uin32, vs));
     RAD_ISSUE_N(c, m.op_ucast, vs, brows(m.b_uin32, vs), brows(m.b_uin, vs));

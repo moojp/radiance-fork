@@ -9,10 +9,12 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -393,6 +395,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -518,6 +531,12 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
     /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
      * none were stated, the guidance pair negative when none was. */
     struct GenRecommended {

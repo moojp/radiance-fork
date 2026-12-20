@@ -192,6 +192,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    const RadVideoGenCont* vgen_cont = nullptr;   /* what rad_video_gen_cont answers */
     int             rank  = 0;
     int             world = 1;
     int             slot_base = 0;   /* the engine's RadBuildCtx::slot_base: slot_base + rank is its
@@ -713,6 +714,7 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) { return c->vgen_cont; }
 extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */

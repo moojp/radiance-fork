@@ -813,7 +813,46 @@ typedef struct RadVideoGenBatch {
      * cell each reads; `seg_cu` then holds the segment boundaries. A request without references
      * stages `seg_cu`'s four and no cells. */
     const int32_t*  mod_cu;
+
 } RadVideoGenBatch;
+
+/* A rolling-window video pass's continuation state (rad_video_long), beside its RadVideoGenBatch:
+ * what rad_video_gen_cont answers. All zero on a single-window request's passes. */
+typedef struct RadVideoGenCont {
+    /* VCOND: nonzero to recompute only the per-step modulation tables, reusing the lane's prompt
+     * rows from window 0. */
+    int32_t         cond_tables_only;
+    /* VSTEP: nonzero when this window is a continuation (window > 0), so keyframe 0 in ref_tab
+     * reads from the lane's continuation buffers rather than the VAE encoder slots. */
+    int32_t         cont_has_cond;
+    /* VSTEP (step == 0 of window k+1): copy window k's clean tail latents out of b_vstate /
+     * b_astate into the lane's continuation buffers before drawing fresh noise. */
+    int32_t         cont_src_v;
+    int32_t         cont_copy_v;
+    int32_t         cont_src_a;
+    int32_t         cont_copy_a;
+    int32_t         cont_prev_audio;
+    /* VUPSCALE (when another window follows): save the clean small-resolution tail video latents
+     * before upscaling overwrites b_vstate. On window k+1's small VSTEP pass, cont_use_small
+     * selects that small continuation buffer (and cont_save_vs on step 0 gives its row count for
+     * cond_aug). */
+    int32_t         cont_src_vs;
+    int32_t         cont_save_vs;
+    int32_t         cont_use_small;
+    /* VSTEP (final step of window k >= 1): blend the lane's saved clean continuation tail from
+     * window k-1 into the head of window k's newly denoised b_vstate / b_astate. cont_weights
+     * holds [0]=0.0f, [1]=2.0f, then (w, 1-w) pairs for cont_blend_v video overlap frames and
+     * cont_blend_a audio overlap segments. */
+    int32_t         cont_blend_v;
+    int32_t         cont_blend_a;
+    int32_t         cont_blend_a_step;
+    int32_t         cont_blend_a_total;
+    const float*    cont_weights;
+} RadVideoGenCont;
+
+/* The current video generator pass's continuation state (RadVideoGenCont); NULL on every other
+ * step. Additive export; RAD_ABI_VERSION does not move. */
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c);
 
 enum { RAD_SAMPLER_EULER = 0, RAD_SAMPLER_RES_MULTISTEP = 1, RAD_SAMPLER_UNIPC = 2 };
 enum { RAD_VIDEO_UNIPC_COEFF_OFFSET = 6 };

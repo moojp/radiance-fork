@@ -1941,6 +1941,17 @@ typedef struct RadVideoGenDecl {
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 
+/* Rolling-window long video and keyframes with references for the video generator this program
+ * declares. `max_long_chunks` > max_chunks: a request longer than max_chunks is split into
+ * overlapping windows of at most max_chunks chunks, each continuing the last from its tail latents
+ * (rad_video_gen_cont); 0 for single-window only. `long_overlap_chunks`: the overlap between
+ * adjacent windows (0: 2, or max_chunks - 1 when fewer), less than max_chunks; long windows need
+ * `frames_tail` >= 0. `keyframes_with_refs` 1: first_frame / last_frame may come with ref_* media
+ * (task ref2va). Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs);
+
 /* The step and guidance ranges the model's authors recommend for the image or video generator
  * this program declares, which its card states (image_recommended_steps and
  * image_recommended_guidance, or the video_ pair) for a client to offer: `min_steps` to

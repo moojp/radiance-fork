@@ -2589,6 +2589,29 @@ int Builder::drafter_shared_kv(int pos_offset) {
     return RAD_OK;
 }
 
+int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                        int32_t keyframes_with_refs) {
+    if (finished_) { err(RAD_E_STATE, "video_long after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_long before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    const RadVideoGenDecl& d = prog_.video_gen;
+    if (max_long_chunks < 0 || long_overlap_chunks < 0 ||
+        (keyframes_with_refs != 0 && keyframes_with_refs != 1) ||
+        (max_long_chunks > d.max_chunks &&
+         (d.frames_tail < 0 || long_overlap_chunks >= d.max_chunks))) {
+        err(RAD_E_INVAL, "video_long: rolling-window settings out of range (max_long_chunks %lld, "
+                         "long_overlap_chunks %d, keyframes_with_refs %d)",
+            (long long)max_long_chunks, (int)long_overlap_chunks, (int)keyframes_with_refs);
+        return RAD_E_INVAL;
+    }
+    prog_.video_long.max_long_chunks = max_long_chunks;
+    prog_.video_long.long_overlap_chunks = long_overlap_chunks;
+    prog_.video_long.keyframes_with_refs = keyframes_with_refs;
+    return RAD_OK;
+}
+
 int Builder::gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg) {
     if (finished_) { err(RAD_E_STATE, "gen_recommend after declare finished"); return RAD_E_STATE; }
     if (!prog_.is_generator() && !prog_.is_video_generator()) {
@@ -3499,6 +3522,12 @@ int rad_audio_kind(RadBuilder* b, int32_t kind) {
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);
+}
+
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_long(max_long_chunks, long_overlap_chunks, keyframes_with_refs);
 }
 
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
