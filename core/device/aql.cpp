@@ -738,8 +738,9 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * another computes on the card, so a model's queues outlive it here and the next engine on that
  * card takes them over. A kept queue holds its context save area on the card, about 41 MiB on an
  * R9700 (24 of them 0.99 GiB, measured). The queues of a card are destroyed at process exit, and
- * where the caller answers for nothing computing on the card (a_stream_trim). Keyed by card and
- * priority.
+ * where the caller answers for nothing computing on the card (a_stream_trim). One oldest-first
+ * pool per card; priority is updated on reuse via hsa_amd_queue_set_priority so a high-priority
+ * caller reuses an existing queue instead of opening an extra one and breaking pipe order.
  *
  * Handed out oldest first. The firmware puts a card's queues on its pipes in the order they were
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
@@ -749,7 +750,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
-std::vector<Stream*>      g_spare[kMaxDevices][2];
+std::vector<Stream*>      g_spare[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -2193,7 +2194,7 @@ int a_stream_create(RadStream* out, int high_priority) {
         Stream* r = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
-            auto& v = g_spare[ord][high_priority ? 1 : 0];
+            auto& v = g_spare[ord];
             if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
         }
         if (r) {
@@ -2220,6 +2221,12 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->peer_inflight = false;
                 r->ride.handle = 0;
                 r->link_hold = 0;
+                const bool want_high = high_priority != 0;
+                if (r->high != want_high &&
+                    hsa_amd_queue_set_priority(r->q, want_high ? HSA_AMD_QUEUE_PRIORITY_HIGH
+                                                               : HSA_AMD_QUEUE_PRIORITY_NORMAL) == HSA_STATUS_SUCCESS) {
+                    r->high = want_high;
+                }
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
                 _mm_sfence();
                 {
@@ -2388,7 +2395,7 @@ void a_stream_destroy(RadStream rs) {
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
         s->in_spare.store(true, std::memory_order_release);
-        g_spare[s->ord][s->high ? 1 : 0].push_back(s);
+        g_spare[s->ord].push_back(s);
         return;
     }
     stream_close(s);
@@ -2404,7 +2411,7 @@ void a_stream_counts(int ord, int* open, int* idle) {
             for (const Stream* s : G().streams) n += s->ord == ord;
         }
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        k = (int)(g_spare[ord][0].size() + g_spare[ord][1].size());
+        k = (int)g_spare[ord].size();
     }
     if (open) *open = n;
     if (idle) *idle = k;
@@ -2438,16 +2445,14 @@ int a_stream_trim(int ord, int keep) {
                     return 0;
             }
         }
-        left = g_spare[ord][0].size() + g_spare[ord][1].size();
-        for (int hi = 1; hi >= 0; --hi) {
-            auto& v = g_spare[ord][hi];
-            for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
-                Stream* cand = v[i - 1];
-                if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
-                go.push_back(cand);
-                v.erase(v.begin() + (long)(i - 1));
-                --left;
-            }
+        left = g_spare[ord].size();
+        auto& v = g_spare[ord];
+        for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
+            Stream* cand = v[i - 1];
+            if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            go.push_back(cand);
+            v.erase(v.begin() + (long)(i - 1));
+            --left;
         }
     }
     for (Stream* s : go) stream_close(s);
