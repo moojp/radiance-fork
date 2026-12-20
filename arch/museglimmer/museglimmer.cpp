@@ -11,12 +11,14 @@
  * BF16, or int8 with a bf16 scale per (row, 128 of K) read by gemm_i8a8_row; block FP8 is retired.
  * The stem, position table, norms and biases stay BF16 and are refused by name if quantised.
  *
- * Rotated i8a8h trunks are whole-trunk forms, detected from layer 0's q projection before any
- * activation is declared. IQ8R uses a 256-column scale group; computed-trellis IQR (including
+ * Rotated i8a8h trunks are detected from the first rotated trunk linear before any activation is
+ * declared; any trunk linear may stay plain bf16 beside them (a measured mix). IQ8R uses a 256-column scale group; computed-trellis IQR (including
  * IQ4R-V4) uses 128. Both reuse LinearQ's encoding-aware IQR views and GEMMs. The two centered
  * pre-norms produce rotated int8 pairs, the gated product produces the down-projection pair, and
- * o_proj quantises its gated attention input. q, gate, k and v share one pair. Every trunk linear
- * must use the same rotated family; mixed encodings fail at declaration with the offending name.
+ * o_proj quantises its gated attention input. q, gate, k and v share one pair. Every rotated trunk
+ * linear must use the same family at the same group, and every other one must be plain bf16 (it
+ * rides gemm_nt over the bf16 row the producer writes beside the codes); any other mix fails at
+ * declaration with the offending name.
  *
  * The lm_head is declared at whatever the model holds (weight_codes_dtype): bf16, or a recipe-made
  * int8 head (`codes=i8 group=128 scale=bf16`), which `logits_gemm` then reads with the int8 head
@@ -55,6 +57,14 @@ static bool muse_draft_is_dflash2(const RadModelMeta* meta) {
 #include <arch/rad_gemma_linear.h>
 using MlLinear = G4Linear;
 
+/* A layer's seven trunk linears, in declaration order; bit i of Layer::rot is kTrunkLinear[i]. */
+constexpr const char* kTrunkLinear[7] = { "attn_q",      "attn_gate",   "attn_k",  "attn_v",
+                                          "attn_output", "ffn_gate_up", "ffn_down" };
+enum : uint8_t {
+    kRotQ = 1, kRotGate = 2, kRotK = 4, kRotV = 8, kRotO = 16, kRotGU = 32, kRotDown = 64,
+    kRotIn = kRotQ | kRotGate | kRotK | kRotV,
+};
+
 /* One trunk layer. The rope ops exist only where layer_rope_theta says so; the branch is fixed
  * per layer by the model. */
 struct Layer {
@@ -72,6 +82,14 @@ struct Layer {
     LinearQ    rq, rgate, rk, rv, ro, rgu, rdown;
     NormQuant nq_attn, nq_ffn;
     GateQuant gq_ffn;
+    /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
+     * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
+     * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
+    uint8_t rot = 0;
+    /* Which of the seven the trunk probe already name-mapped (kRot* bits): asking a weight's
+     * encoding needs its map first in rad-convert, so the probe makes it and the declare below
+     * does not make it again. */
+    uint8_t premap = 0;
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_kv = 0, op_attn = 0, op_sig = 0, op_mul = 0, op_ar = 0;
@@ -99,8 +117,9 @@ struct Model {
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gu = 0, b_ffn = 0;
 
-    /* A whole-trunk rotated-int8 mode selected from layer 0's q projection. `iq8r` is the
-     * wide-group (256) case; IQR-V4 is computed trellis/MAD at group 128. */
+    /* A rotated-int8 trunk, its family read from the first rotated trunk linear (layer 0's q in a
+     * whole rotated trunk). `iq8r` is the wide-group (256) case; IQR-V4 is computed trellis/MAD
+     * at group 128. Every other trunk linear is the same family at the same group or plain bf16. */
     bool   rotated_i8 = false, iq8r = false, iqr_v4 = false;
     int64_t rot_group = RAD_SCALE_GROUP;
     ActQ a_h{}, a_attn{}, a_ffn{};
@@ -284,15 +303,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)g.n_layer);
     RAD_ARCH_TRY(m.layers[0].rq.probe(b, nm, g, nm.f("blk.0.attn_q"),
                                       { nm.ckpt("%s.0.self_attn.q_proj.weight", pre) }));
-    {
-        RadEncoding e0{};
-        const bool known = weight_enc(b, nm.f("blk.0.attn_q.weight"), &e0);
-        const W8hForm form = known ? linear_w8h_form(e0) : W8hForm::None;
-        m.iq8r = known && linear_is_iq8r(e0);
-        m.iqr_v4 = known && !m.iq8r && form == W8hForm::Trellis && linear_w8h_mad(e0);
-        m.rotated_i8 = m.iq8r || m.iqr_v4;
-        if (m.rotated_i8) m.rot_group = linear_w8h_group(e0);
-    }
+    m.layers[0].premap = kRotQ;
+    /* Make linear i of layer l's name map, once. rad_weight_encoding answers a name only after
+     * its map (in rad-convert the recipe is matched through it), so the trunk probe and rot_mask
+     * map each linear before they ask; the declares then pass no sources for it. */
+    auto premap = [&](int l, int i) -> int {
+        Layer& ly = m.layers[(size_t)l];
+        const uint8_t bit = (uint8_t)(1u << i);
+        if (ly.premap & bit) return RAD_OK;
+        static const char* const kSrc[7] = { "self_attn.q_proj", "self_attn.gate_proj",
+                                             "self_attn.k_proj", "self_attn.v_proj",
+                                             "self_attn.o_proj", nullptr, "mlp.down_proj" };
+        const char* wn = nm.f("blk.%d.%s.weight", l, kTrunkLinear[i]);
+        if (i == 5)
+            RAD_ARCH_TRY(map_linear(b, wn, { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
+                                             nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) }));
+        else
+            RAD_ARCH_TRY(map_linear(b, wn, { nm.ckpt("%s.%lld.%s.weight", pre, (long long)l,
+                                                     kSrc[i]) }));
+        ly.premap |= bit;
+        return RAD_OK;
+    };
+    for (int l = 0; l < g.n_layer && !m.rotated_i8; ++l)
+        for (int ti = 0; ti < 7; ++ti) {
+            const char* t = kTrunkLinear[ti];
+            RAD_ARCH_TRY(premap(l, ti));
+            RadEncoding e{};
+            if (!weight_enc(b, nm.f("blk.%d.%s.weight", l, t), &e)) continue;
+            m.iq8r = linear_is_iq8r(e);
+            m.iqr_v4 = !m.iq8r && linear_w8h_form(e) == W8hForm::Trellis && linear_w8h_mad(e);
+            m.rotated_i8 = m.iq8r || m.iqr_v4;
+            if (!m.rotated_i8) continue;
+            m.rot_group = linear_w8h_group(e);
+            break;
+        }
     if (m.rotated_i8 && (g.n_embd % m.rot_group || q_dim % m.rot_group ||
                          g.n_ff % m.rot_group)) {
         fprintf(stderr, "radiance: museglimmer: the rotated trunk's %lld-column activation group "
@@ -416,14 +460,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!valid || linear_w8h_group(e) != m.rot_group) {
             char en[256] = "plain bf16";
             if (known) rad_enc_format(&e, en, sizeof en);
-            fprintf(stderr, "radiance: '%s' is %s, which does not match this container's whole "
-                            "rotated trunk (layer 0 attn_q selects %s)\n", wn, en,
-                    m.iq8r ? "IQ8R" : "computed-trellis IQR");
+            fprintf(stderr, "radiance: '%s' is %s; a linear of this %s trunk is %s at group "
+                            "%lld or plain bf16\n", wn, en,
+                    m.iq8r ? "IQ8R" : "computed-trellis IQR",
+                    m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group);
             return RAD_E_DTYPE;
         }
         return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, 0,
                          parts);
     };
+    /* Which of layer l's linears are rotated: in a rotated trunk every linear but a plain bf16 one
+     * (rot_linear refuses any other form by name); none in a plain trunk. */
+    auto rot_mask = [&](int l, uint8_t* out) -> int {
+        *out = 0;
+        if (!m.rotated_i8) return RAD_OK;
+        uint8_t mask = 0;
+        for (int i = 0; i < 7; ++i) {
+            RAD_ARCH_TRY(premap(l, i));
+            RadEncoding e{};
+            const bool known = weight_enc(b, nm.f("blk.%d.%s.weight", l, kTrunkLinear[i]), &e);
+            const bool bf16 = !known || (rad_enc_is(&e, "plain") && e.n_planes == 1 &&
+                                         e.plane[0].dtype == RAD_BF16);
+            if (!bf16) mask |= (uint8_t)(1u << i);
+        }
+        *out = mask;
+        return RAD_OK;
+    };
+    /* A plain bf16 (or plain-trunk) linear: its sources, or none where premap made its map. */
+    auto plain_linear = [&](Layer& ly, int i, MlLinear& L, const char* base,
+                            std::initializer_list<const char*> src, int64_t n_out, int64_t n_in,
+                            int shard, int l, rad_buf a, rad_buf y,
+                            std::initializer_list<int64_t> parts = {},
+                            const MlLinear* in_from = nullptr) -> int {
+        if (ly.premap & (1u << i))
+            return L.declare(b, nm, g, base, {}, n_out, n_in, shard, grp_layer(l), a, y, parts,
+                             in_from);
+        return L.declare(b, nm, g, base, src, n_out, n_in, shard, grp_layer(l), a, y, parts,
+                         in_from);
+    };
+    int n_plain = 0;   /* bf16 linears beside a rotated trunk, for the note */
     /* The pre-norms' geometry for NormQuant, which reads `wadd` from it: this family's input
      * and pre-feed-forward norms are centered, x_hat * (1 + w), at rms_norm_eps. */
     Geom gn = g;
@@ -433,6 +508,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Layer&   lay  = m.layers[(size_t)l];
         lay.full     = full[(size_t)l];
         lay.rope     = theta[(size_t)l] > 0.0f;
+        RAD_ARCH_TRY(rot_mask(l, &lay.rot));
+        {   /* a rotated linear premap mapped: its probe does not map it again */
+            LinearQ* const rl[7] = { &lay.rq, &lay.rgate, &lay.rk, &lay.rv,
+                                     &lay.ro, &lay.rgu,   &lay.rdown };
+            for (int i = 0; i < 7; ++i)
+                if (lay.premap & (1u << i)) rl[i]->mapped = true;
+        }
+        if (m.rotated_i8)
+            for (int i = 0; i < 7; ++i) n_plain += !(lay.rot & (1u << i));
         const bool   glob = lay.full;
         rad_kvgroup  kg   = glob ? m.kv_full : m.kv_win;
         const Geom&  gr   = lay.rope ? m.g_rope : m.g;
@@ -461,8 +545,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* -- ops, in run order except attn_paged, declared before kv_store like every family: the
          * two touch disjoint buffers and the block size comes from the resolved kernel. */
-        /* A rotated trunk can fuse the centered norm and its int8 pair into one pass. */
-        if (m.rotated_i8 && m.a_h.q8_fed)
+        /* A rotated layer can fuse the centered norm and its int8 pair into one pass; the pass
+         * also writes the bf16 row a plain bf16 q, gate, k or v reads. */
+        if ((lay.rot & kRotIn) && m.a_h.q8_fed)
             RAD_ARCH_TRY(lay.nq_attn.declare(b, gn, lay.w_norm, m.b_x, m.a_h, g.n_embd));
         else
             lay.op_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -476,41 +561,48 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             nm.ckpt("%s.%lld.self_attn.gate_proj.weight", pre, (long long)l);
         const char* const src_k = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
         const char* const src_v = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
-        if (m.rotated_i8) {
-            /* q, gate, k and v read one int8 pair of the norm output: the norm's, or q's own
-             * quantiser's where the norm writes none. The three after q read it as fed. */
+        if (lay.rot & kRotIn) {
+            /* The rotated ones of q, gate, k and v read one int8 pair of the norm output: the
+             * norm's, or the first rotated one's own quantiser where the norm writes none; those
+             * after it read the pair as fed. A plain bf16 one reads the norm's bf16 row (layer 0's
+             * q was mapped by the trunk probe either way). */
             ActQ h_shared = m.a_h;
             h_shared.q8_fed = h_shared.q8_rot = true;
-            RAD_ARCH_TRY(rot_linear(l, lay.rq, nm.f("blk.%d.attn_q", (int)l), {src_q}, q_dim,
-                                    g.n_embd, RAD_SHARD_ROW, m.a_h, m.b_q, {}));
-            RAD_ARCH_TRY(rot_linear(l, lay.rgate, nm.f("blk.%d.attn_gate", (int)l), {src_gate},
-                                    q_dim, g.n_embd, RAD_SHARD_ROW, h_shared, m.b_gate, {}));
-            RAD_ARCH_TRY(rot_linear(l, lay.rk, nm.f("blk.%d.attn_k", (int)l), {src_k}, kv_dim,
-                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_k, {}));
-            RAD_ARCH_TRY(rot_linear(l, lay.rv, nm.f("blk.%d.attn_v", (int)l), {src_v}, kv_dim,
-                                    g.n_embd, RAD_SHARD_ROW, h_shared, m.b_v, {}));
+            bool first = true;
+            struct In { uint8_t bit; LinearQ* r; MlLinear* p; const char* t; const char* src;
+                        int64_t n; rad_buf y; };
+            const In ins[4] = { { kRotQ, &lay.rq, &lay.lq, "attn_q", src_q, q_dim, m.b_q },
+                                { kRotGate, &lay.rgate, &lay.lgate, "attn_gate", src_gate, q_dim,
+                                  m.b_gate },
+                                { kRotK, &lay.rk, &lay.lk, "attn_k", src_k, kv_dim, m.b_k },
+                                { kRotV, &lay.rv, &lay.lv, "attn_v", src_v, kv_dim, m.b_v } };
+            for (const In& x : ins) {
+                const char* base = nm.f("blk.%d.%s", (int)l, x.t);
+                if (lay.rot & x.bit) {
+                    RAD_ARCH_TRY(rot_linear(l, *x.r, base, {x.src}, x.n, g.n_embd, RAD_SHARD_ROW,
+                                            first ? m.a_h : h_shared, x.y, {}));
+                    first = false;
+                } else {
+                    RAD_ARCH_TRY(plain_linear(lay, __builtin_ctz(x.bit), *x.p, base, {x.src},
+                                              x.n, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, x.y));
+                }
+            }
         } else {
             /* The linears, declared in run order after the norm that feeds them: q first, so
              * gate, k and v quantise its same norm output and, on the grouped grids, read its
              * int8 pair (MlLinear::in_from). o and down are cut along K, in whole scale groups.
              * Layer 0's q was mapped by the trunk probe. */
-            if (l == 0)
-                RAD_ARCH_TRY(lay.lq.declare(b, nm, g, nm.f("blk.%d.attn_q", (int)l), {}, q_dim,
-                                            g.n_embd, RAD_SHARD_ROW, grp_layer((int)l), m.b_h,
-                                            m.b_q));
-            else
-                RAD_ARCH_TRY(lay.lq.declare(b, nm, g, nm.f("blk.%d.attn_q", (int)l), {src_q},
-                                            q_dim, g.n_embd, RAD_SHARD_ROW, grp_layer((int)l),
-                                            m.b_h, m.b_q));
-            RAD_ARCH_TRY(lay.lgate.declare(b, nm, g, nm.f("blk.%d.attn_gate", (int)l), {src_gate},
-                              q_dim, g.n_embd, RAD_SHARD_ROW, grp_layer((int)l), m.b_h, m.b_gate,
-                              {}, &lay.lq));
-            RAD_ARCH_TRY(lay.lk.declare(b, nm, g, nm.f("blk.%d.attn_k", (int)l), {src_k},
-                              kv_dim, g.n_embd, RAD_SHARD_ROW, grp_layer((int)l), m.b_h, m.b_k,
-                              {}, &lay.lq));
-            RAD_ARCH_TRY(lay.lv.declare(b, nm, g, nm.f("blk.%d.attn_v", (int)l), {src_v},
-                              kv_dim, g.n_embd, RAD_SHARD_ROW, grp_layer((int)l), m.b_h, m.b_v,
-                              {}, &lay.lq));
+            RAD_ARCH_TRY(plain_linear(lay, 0, lay.lq, nm.f("blk.%d.attn_q", (int)l), {src_q},
+                                      q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, m.b_q));
+            RAD_ARCH_TRY(plain_linear(lay, 1, lay.lgate, nm.f("blk.%d.attn_gate", (int)l),
+                                      {src_gate}, q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h,
+                                      m.b_gate, {}, &lay.lq));
+            RAD_ARCH_TRY(plain_linear(lay, 2, lay.lk, nm.f("blk.%d.attn_k", (int)l), {src_k},
+                                      kv_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, m.b_k, {},
+                                      &lay.lq));
+            RAD_ARCH_TRY(plain_linear(lay, 3, lay.lv, nm.f("blk.%d.attn_v", (int)l), {src_v},
+                                      kv_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, m.b_v, {},
+                                      &lay.lq));
         }
         /* the q/k norms are weightless (no gain operand), the query carrying qk_scale_factor on
          * `mult`. Both run in place: a row's scale is computed before the row is written. */
@@ -567,13 +659,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             RAD_NOWEIGHTS),
                         {m.b_attn, m.b_gate}, {m.b_attn});
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        /* The rotated path quantises o_proj's gated product into its int8 pair. */
-        if (m.rotated_i8)
+        /* A rotated o_proj quantises its gated product into its int8 pair. */
+        if (lay.rot & kRotO)
             RAD_ARCH_TRY(rot_linear(l, lay.ro, nm.f("blk.%d.attn_output", (int)l), {src_o},
                                     g.n_embd, q_dim, RAD_SHARD_COL, m.a_attn, m.b_h, {}));
         else
-            RAD_ARCH_TRY(lay.lo.declare(b, nm, g, nm.f("blk.%d.attn_output", l), {src_o},
-                              g.n_embd, q_dim, RAD_SHARD_COL, grp_layer(l), m.b_attn, m.b_h));
+            RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
+                                      g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
 
         if (g.world > 1)
             lay.op_ar = decl_all_reduce(b, g, m.b_h);
@@ -590,8 +682,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             RAD_NOWEIGHTS),
                         {m.b_x, m.b_h}, {m.b_x});
 
-        /* ---- the feed-forward, the same double norm. A rotated trunk can fuse the norm and pair. */
-        if (m.rotated_i8 && m.a_h.q8_fed)
+        /* ---- the feed-forward, the same double norm. A rotated gate/up can fuse the norm and pair. */
+        if ((lay.rot & kRotGU) && m.a_h.q8_fed)
             RAD_ARCH_TRY(lay.nq_ffn.declare(b, gn, lay.w_fnorm, m.b_x, m.a_h, g.n_embd));
         else
             lay.op_fnorm = rw(b, RAD_OP(b, "rmsnorm",
@@ -603,38 +695,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const char* const src_gate_ff = nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l);
         const char* const src_up = nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l);
         const char* const src_down = nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l);
-        if (m.rotated_i8) {
-            /* gate|up in the checkpoint's row order, two row parts; then silu(gate) * up. Where
-             * `a_ffn` is fed, gated_had_quant_i8g writes down_proj's int8 pair, and the bf16
-             * product only when the calibration taps read it (down_proj reads codes alone).
-             * Where it is not, silu_mul writes the product and down_proj quantises it. */
+        /* gate|up in the checkpoint's row order, two row parts; then silu(gate) * up. A rotated
+         * gate/up reads the norm's pair; a plain bf16 one its bf16 row. Where down_proj is rotated
+         * and `a_ffn` is fed, gated_had_quant_i8g writes down_proj's int8 pair, and the bf16 product
+         * only when the calibration taps read it (down_proj reads codes alone). Otherwise
+         * silu_mul writes the product, which a rotated down_proj quantises and a bf16 one reads. */
+        if (lay.rot & kRotGU)
             RAD_ARCH_TRY(rot_linear(l, lay.rgu, nm.f("blk.%d.ffn_gate_up", (int)l),
                                     {src_gate_ff, src_up}, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW,
                                     m.a_h, m.b_gu, {g.n_ff, g.n_ff}));
-            if (m.a_ffn.q8_fed)
-                RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
-                                                m.calib.records(l)));
-            else
-                lay.op_act = rw(b, RAD_OP(b, "silu_mul",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
-                                             RAD_STR("dtype", g.dtype)),
-                                  RAD_NOWEIGHTS),
-                              {m.b_gu}, {m.b_ffn});
-            RAD_ARCH_TRY(rot_linear(l, lay.rdown, nm.f("blk.%d.ffn_down", (int)l), {src_down},
-                                    g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}));
-        } else {
-            RAD_ARCH_TRY(lay.lgu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
-                              {src_gate_ff, src_up},
-                              2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), m.b_h, m.b_gu,
-                              {g.n_ff, g.n_ff}));
+        else
+            RAD_ARCH_TRY(plain_linear(lay, 5, lay.lgu, nm.f("blk.%d.ffn_gate_up", l),
+                                      {src_gate_ff, src_up}, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW,
+                                      l, m.b_h, m.b_gu, {g.n_ff, g.n_ff}));
+        if ((lay.rot & kRotDown) && m.a_ffn.q8_fed)
+            RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
+                                            m.calib.records(l)));
+        else
             lay.op_act = rw(b, RAD_OP(b, "silu_mul",
                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_gu}, {m.b_ffn});
-            RAD_ARCH_TRY(lay.ldown.declare(b, nm, g, nm.f("blk.%d.ffn_down", l), {src_down},
-                              g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), m.b_ffn, m.b_h));
-        }
+        if (lay.rot & kRotDown)
+            RAD_ARCH_TRY(rot_linear(l, lay.rdown, nm.f("blk.%d.ffn_down", (int)l), {src_down},
+                                    g.n_embd, g.n_ff, RAD_SHARD_COL, m.a_ffn, m.b_h, {}));
+        else
+            RAD_ARCH_TRY(plain_linear(lay, 6, lay.ldown, nm.f("blk.%d.ffn_down", l), {src_down},
+                                      g.n_embd, g.n_ff, RAD_SHARD_COL, l, m.b_ffn, m.b_h));
         if (g.world > 1)
             lay.op_far = decl_all_reduce(b, g, m.b_h);
         lay.op_fpost = rw(b, RAD_OP(b, "rmsnorm",
@@ -800,6 +888,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               : "are plain (q and gate/up quantise)",
                  m.a_ffn.q8_fed ? "writes down_proj's codes (gated_had_quant_i8g)"
                                 : "is plain (down_proj quantises)");
+    if (m.rotated_i8 && n_plain > 0)
+        rad_note(b, "%d of the trunk's %lld linears are plain bf16 beside the rotated ones "
+                    "(gemm_nt over the producers' bf16 rows)", n_plain, (long long)(7 * g.n_layer));
     rad_note(b, "logits for at most %lld sampled rows a step (of %lld tokens): gather_rows "
                 "selects RadBatch::out_ids before the lm_head", (long long)g.max_logit_rows,
             (long long)g.max_tok);
@@ -864,17 +955,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.nq_attn.op) l.nq_attn.step(c, T);
         else RAD_ISSUE(c, l.op_norm, brows(m.b_x, T), RAD_W(l.w_norm), brows(m.b_h, T));
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (m.rotated_i8) {
-            l.rq.step(c, m.a_h, m.b_q, T);
-            l.rgate.step(c, m.a_h, m.b_gate, T);
-            l.rk.step(c, m.a_h, m.b_k, T);
-            l.rv.step(c, m.a_h, m.b_v, T);
-        } else {
-            l.lq.step(c, m.b_h, m.b_q, T);
-            l.lgate.step(c, m.b_h, m.b_gate, T);
-            l.lk.step(c, m.b_h, m.b_k, T);
-            l.lv.step(c, m.b_h, m.b_v, T);
-        }
+        if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);       else l.lq.step(c, m.b_h, m.b_q, T);
+        if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
+        if (l.rot & kRotK) l.rk.step(c, m.a_h, m.b_k, T);       else l.lk.step(c, m.b_h, m.b_k, T);
+        if (l.rot & kRotV) l.rv.step(c, m.a_h, m.b_v, T);       else l.lv.step(c, m.b_h, m.b_v, T);
         RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,      brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
         RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv,   brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
         if (l.rope) {
@@ -895,8 +979,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
         RAD_ISSUE(c, l.op_mul, brows(m.b_attn, T), brows(m.b_gate, T), brows(m.b_attn, T));
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
-        if (m.rotated_i8) l.ro.step(c, m.a_attn, m.b_h, T);
-        else        l.lo.step(c, m.b_attn, m.b_h, T);
+        if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
+        else               l.lo.step(c, m.b_attn, m.b_h, T);
         if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
         RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_add,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
@@ -905,16 +989,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.nq_ffn.op) l.nq_ffn.step(c, T);
         else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (m.rotated_i8) {
-            l.rgu.step(c, m.a_h, m.b_gu, T);
-            if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
-            else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
-            l.rdown.step(c, m.a_ffn, m.b_h, T);
-        } else {
-            l.lgu.step(c, m.b_h, m.b_gu, T);
-            RAD_ISSUE(c, l.op_act,   brows(m.b_gu, T), brows(m.b_ffn, T));
-            l.ldown.step(c, m.b_ffn, m.b_h, T);
-        }
+        if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
+        else                l.lgu.step(c, m.b_h, m.b_gu, T);
+        if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+        else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+        if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
+        else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
         RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));

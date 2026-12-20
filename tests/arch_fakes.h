@@ -169,6 +169,8 @@ struct RadBuilder {
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
@@ -221,6 +223,11 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
         if (!source || !std::strstr(source, key.c_str())) continue;
         *out = e;
