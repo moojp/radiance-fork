@@ -578,6 +578,12 @@ static void check_attn_gqa16_selection() {
           "attn_decode_h128_gqa16_bf16kv" },
         { "Nemotron-H decode at an 8-row verify, bf16 cache", geom(8, 16, "bf16"),
           "attn_decode_h128_gqa16_bf16kv" },
+        { "Muse Glimmer 1.5 at a 16-row verify, bf16 cache", geom(16, 16, "bf16"),
+          "attn_decode_h128_gqa16_bf16kv" },
+        { "Muse Glimmer 1.5 at a 16-row verify, i8 cache", geom(16, 16, "i8"),
+          "attn_decode_h128_gqa16_i8" },
+        { "Muse Glimmer 1.5 past the verify width, i8 cache", geom(17, 16, "i8"),
+          "attn_prefill_h128_gqa16_i8" },
         { "Nemotron-H prefill, i8 cache", geom(658, 16, "i8"),
           "attn_prefill_h128_gqa16_i8" },
         { "Nemotron-H decode, i8 cache", geom(1, 16, "i8"),
@@ -7498,13 +7504,17 @@ static void check_attn_decode_h256_i8() {
         { "attn_qrow_h128_gqa8_rep2_i8", 8, 5, 1, nullptr, false, 0, 128 },
         /* This wave's lattice remainder (the split-KV decode body and the query-tiled prefill body
          * at the geometries above): one case per row at its band's widest verify (q_len 9 at gqa 7
-         * -- 63 rows, q_len 8 at gqa 16 -- 128 rows, q_len 16 at h256 gqa 4 -- 64 rows), the
+         * -- 63 rows, q_len 8 and 16 at gqa 16 -- 128 and 256 rows, and 11, whose last tiles are idle, q_len 16 at h256 gqa 4 -- 64 rows), the
          * prefills at 20 query rows over both contexts, causal (the prefill rows' constraints take
          * causal 1 only). h64 gqa 4 is the prefill body's 64-wide leg; h256 gqa 1 is plain MHA. */
         { "attn_decode_h128_gqa7_bf16kv", 7, 9, 1, nullptr, true, 0, 128 },
         { "attn_decode_h128_gqa7_i8", 7, 9, 1, nullptr, false, 0, 128 },
         { "attn_decode_h128_gqa16_bf16kv", 16, 8, 1, nullptr, true, 0, 128 },
         { "attn_decode_h128_gqa16_i8", 16, 8, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa16_bf16kv", 16, 11, 1, nullptr, true, 0, 128 },
+        { "attn_decode_h128_gqa16_i8", 16, 11, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa16_bf16kv", 16, 16, 1, nullptr, true, 0, 128 },
+        { "attn_decode_h128_gqa16_i8", 16, 16, 1, nullptr, false, 0, 128 },
         { "attn_decode_h256_gqa4_bf16kv", 4, 16, 1, nullptr, true, 0, 256 },
         { "attn_decode_h256_gqa4_i8", 4, 16, 1, nullptr, false, 0, 256 },
         { "attn_prefill_h128_gqa7_bf16kv", 7, 20, 1, nullptr, true, 0, 128 },

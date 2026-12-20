@@ -1456,11 +1456,12 @@ static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int r
 //
 // MAXR: the q_len * gqa rows one workgroup may hold, 64 (four row tiles) unless the geometry's unit
 // raises it to 128, which takes eight row tiles past four (gqa 16: a verify of seven drafts in the
-// decode kernel); a row tile past the last query row computes a copy of it and stores nothing.
+// decode kernel) or to 256, which adds sixteen past eight (gqa 16: a verify of fifteen drafts). A row
+// tile past the last query row computes a copy of it and stores nothing.
 template <int HEAD_DIM, int GQA, int BS, int OPT, int KVP, int WIN = 0, int MAXR = 64>
 static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* gq = nullptr) {
-    static_assert(MAXR == 64 || (MAXR == 128 && r3dh_dec_ds(HEAD_DIM) == 1) || MAXR < 64,
-                  "eight row tiles only where a row tile is one wave");
+    static_assert(MAXR == 64 || ((MAXR == 128 || MAXR == 256) && r3dh_dec_ds(HEAD_DIM) == 1) || MAXR < 64,
+                  "eight or sixteen row tiles only where a row tile is one wave");
     constexpr int TILE = R3DH_D_TILE, JPB = R3DH_D_JPB, VECMIN = R3DH_D_VECMIN;
     constexpr int PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
@@ -1485,9 +1486,11 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     // fit a WGP worse than eight: 6-7% slower at q_len 5-8 and 16K, 2% at 2K.
     constexpr int NW1 = r3dh_dec_ds(HEAD_DIM) > 1 ? 2 : 1, NW3 = r3dh_dec_ds(HEAD_DIM) > 1 ? 4 : 3;
     constexpr int NW8 = (MAXR > 64) ? 8 : 4;   // five to eight row tiles take eight (MAXR 128)
+    constexpr int NW16 = (MAXR > 128) ? 16 : NW8;   // nine to sixteen take sixteen (MAXR 256)
     if      (nw == 1) { R3DH_D_LAUNCH(NW1); }
     else if (nw == 2) { R3DH_D_LAUNCH(2); }
     else if (nw == 3) { R3DH_D_LAUNCH(NW3); }
+    else if (MAXR > 128 && nw > 8) { R3DH_D_LAUNCH(NW16); }
     else if (MAXR > 64 && nw > 4) { R3DH_D_LAUNCH(NW8); }
     else              { R3DH_D_LAUNCH(4); }
 #undef R3DH_D_LAUNCH
@@ -2391,8 +2394,9 @@ extern "C" int r3d_rad_attn_decode_h256_gqa4_i8(const RadArgs* a, RadStream s) {
  * the gqa8 body at their ratios), window 0 as the rows' constraints state. The body is the same
  * split-KV decode at head_dim 128 the h128 gqa4 entries above instantiate; the ratio changes the
  * verify width only: MAXR 63 at gqa 7 (nine query positions -- 7 divides neither 384 nor 64),
- * MAXR 128 at gqa 16 (eight, which takes the eight-row-tile kernel, allowed at head_dim 128
- * where a row tile is one wave). A token's row in the int8 cache is 2 * 128 + 4 bytes. ---- */
+ * MAXR 256 at gqa 16 (sixteen: past four row tiles the eight-tile kernel, past eight the
+ * sixteen-tile one, both allowed at head_dim 128 where a row tile is one wave; Muse Glimmer 1.5's
+ * DFlash2 drafter proposes 15, so its verify is 16 rows). A token's row in the int8 cache is 2 * 128 + 4 bytes. ---- */
 #define A_H128_I8_ROW  (2 * 128 + 4)
 
 extern "C" int64_t r3d_rad_attn_decode_h128_gqa7_bf16_scratch(const RadArgs* a) {
@@ -2421,7 +2425,7 @@ extern "C" int r3d_rad_attn_decode_h128_gqa16_bf16(const RadArgs* a, RadStream s
     HaloArgs r;
     const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r);
     if (rc != RAD_OK) return rc;
-    return decode_launch<128, 16, 16, R3DH_D_OPT, 1, 0, 128>(&r, (hipStream_t)s);
+    return decode_launch<128, 16, 16, R3DH_D_OPT, 1, 0, 256>(&r, (hipStream_t)s);
 }
 extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs* a) {
     return decode_scratch<128, 16, 16, R3DH_D_OPT>(a, A_H128_I8_ROW);
@@ -2430,6 +2434,6 @@ extern "C" int r3d_rad_attn_decode_h128_gqa16_i8(const RadArgs* a, RadStream s) 
     HaloArgs r;
     const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r, A_H128_I8_ROW);
     if (rc != RAD_OK) return rc;
-    return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8, 0, 0, 128>(&r, (hipStream_t)s);
+    return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8, 0, 0, 256>(&r, (hipStream_t)s);
 }
 #undef A_H128_I8_ROW

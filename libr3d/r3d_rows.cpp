@@ -1207,11 +1207,11 @@ static const RadConstraint cAttnDecodeH128G7I8[] = {
 };
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnPrefillH128G7Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
@@ -3257,13 +3257,13 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa7_i8", "attn_paged", "attn",
 
 ROW_DEV_NOTUNE("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     "paged causal attention, split-KV (decode / draft block)",
-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
     "bf16 query, bf16 kv cache, bf16 out, f32 partials",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, r3d_rad_attn_decode_h128_gqa16_bf16, r3d_rad_attn_decode_h128_gqa16_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
     "paged causal attention, split-KV (decode / draft block)",
-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
     "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f32 partials",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I8, r3d_rad_attn_decode_h128_gqa16_i8, r3d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
