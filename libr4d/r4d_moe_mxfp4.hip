@@ -2384,7 +2384,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     }
 }
 template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
-__global__ __launch_bounds__(128) R4D_WAVES((StageK == 256 ? 8 : 4)) void moe_mxfp4_small_kernel(
+__global__ __launch_bounds__(128) R4D_WAVES((StageK <= 256 ? 8 : 4)) void moe_mxfp4_small_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     if (CH::on) r4d_chain_wait_vec();
@@ -2872,9 +2872,9 @@ int body(const RadArgs* a, RadStream stream) {
 #undef MX_P64_AG32
         }
     }
-    if (ag32_fast && m.T < p64_min_T && kk[0] % 256 == 0) {
+    if (ag32_fast && m.T < p64_min_T && kk[0] % 128 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + tail_row;
-        if (m.N <= 1024 && kk[0] >= 2048) {
+        if (m.N <= 1024 && kk[0] >= 2048 && kk[0] % 256 == 0) {
             const long gx = ((long)m.N + 15) / 16;
             const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
             return (decode_chain && gx * lrows <= 96)
@@ -2905,6 +2905,7 @@ int body(const RadArgs* a, RadStream stream) {
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint16_t*)y->data, m);                                              \
     }()
+        if (kk[0] % 256 != 0) return MX_SMALL_AG32(128, 2);
         if (kk[0] <= 512) return MX_SMALL_AG32(256, 2);
         if (m.N <= 1024) return MX_SMALL_AG32(256, 1);
         if (kk[0] % 512 == 0) {
