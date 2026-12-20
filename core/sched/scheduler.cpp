@@ -805,8 +805,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     by_id_[s.req->id] = slot;
     /* Enough headroom that a step preempting every running request does not grow the queue under
      * the lock. */
-    if (waiting_.capacity() < waiting_.size() + (size_t)cfg_.max_seqs + 1)
-        waiting_.reserve(waiting_.size() + (size_t)cfg_.max_seqs + 1);
+    const size_t need = waiting_.size() + (size_t)cfg_.max_seqs + 1;
+    if (waiting_.capacity() < need)
+        waiting_.reserve(std::max(need, waiting_.capacity() + waiting_.capacity() / 2));
     queue_insert(waiting_, slot);
     return RAD_OK;
 }
@@ -2803,6 +2804,9 @@ const RadBatch* Scheduler::step(int* status) {
 
     plan_.reset();
     plan_.spec_is_tree = tree_;
+    /* `took_` names waiting_ positions only while the admission walk runs; a later step's
+     * overdue-preemption gate must not see the previous step's pre-compaction indices. */
+    took_.clear();
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
