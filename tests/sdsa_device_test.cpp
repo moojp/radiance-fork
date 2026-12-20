@@ -275,7 +275,7 @@ void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& r
                                 hhost.data()), ps);
     const int grc = run(g, tens(dqkv.p, dsm.p, dres.p, dsblk.p, dkv.p, dhost.p), ps);
     hipcheck(hipDeviceSynchronize(), "sync");
-    const auto gkv = dkv.get(), ghost = dhost.get(), gres = dres.get(), gsblk = dsblk.get();
+    auto gkv = dkv.get(); auto ghost = dhost.get(); auto gres = dres.get(); auto gsblk = dsblk.get();
     size_t kvd = 0, hostd = 0, resd = 0, sbd = 0;
     for (size_t i = 0; i < hkv.size(); ++i) kvd += gkv[i] != hkv[i];
     for (size_t i = 0; i < hhost.size(); ++i) hostd += ghost[i] != hhost[i];
