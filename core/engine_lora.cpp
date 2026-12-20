@@ -452,10 +452,9 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
 }
 
 std::vector<std::string> Engine::lora_names() const {
-    if (!lora_gen_) return lora_table_.names();
-    std::vector<std::string> names;
-    for (const auto& [name, path] : gen_loras()) names.push_back(name);
-    return names;
+    /* A generator's adapters are a file library selected per request (`gen_loras()`, /v1/loras),
+     * not `base:adapter` model names or scheduler-indexed slots. */
+    return lora_gen_ ? std::vector<std::string>{} : lora_table_.names();
 }
 
 /* ================================================================== generator adapters */

@@ -525,6 +525,7 @@ public:
      * slot holds, or one that is draining. */
     int lora_acquire(const std::string& name, int32_t* slot, uint64_t* uid,
                      std::shared_ptr<void>* hold);
+    /* Loaded runtime-LoRA names in slot order (empty for generators, which serve `gen_loras()`). */
     std::vector<std::string> lora_names() const;
     /* A generator's adapters: a request names one or more adapter files at their strengths, and
      * gets the slot holding exactly that combination, composed into a free (or the least recently
