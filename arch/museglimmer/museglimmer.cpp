@@ -74,6 +74,7 @@ struct Layer {
     GateQuant gq_ffn;
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
+    rad_op op_qgkv_multi = 0;
     rad_op op_kv = 0, op_attn = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
@@ -489,6 +490,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     g.n_embd, RAD_SHARD_ROW, h_shared, m.b_k, {}));
             RAD_ARCH_TRY(rot_linear(l, lay.rv, nm.f("blk.%d.attn_v", (int)l), {src_v}, kv_dim,
                                     g.n_embd, RAD_SHARD_ROW, h_shared, m.b_v, {}));
+            if (m.iq8r && m.a_h.q8_fed && (q_dim % 16) == 0 && (kv_dim % 16) == 0 &&
+                (g.n_embd % m.rot_group) == 0 && rad_op_declared(b, "gemm_nt_q_multi")) {
+                const int64_t chi = g.max_tok < 16 ? g.max_tok : 16;
+                const rad_op hm = RAD_OP_OPT(
+                    b, "gemm_nt_q_multi",
+                    RAD_PARAMS(RAD_RANGE("M", 1, chi), RAD_INT("K", g.n_embd),
+                               RAD_INT("group", m.rot_group), RAD_STR("dtype", "i8a8h"),
+                               RAD_INT("N0", q_dim), RAD_INT("N1", q_dim),
+                               RAD_INT("N2", kv_dim), RAD_INT("N3", kv_dim),
+                               RAD_INT("src0", 0), RAD_INT("src1", 0),
+                               RAD_INT("src2", 0), RAD_INT("src3", 0)),
+                    RAD_WEIGHTS(lay.rq.w, lay.rq.ws, lay.rgate.w, lay.rgate.ws,
+                                lay.rk.w, lay.rk.ws, lay.rv.w, lay.rv.ws));
+                if (hm && rad_op_resolved(b, hm))
+                    lay.op_qgkv_multi = rw(b, hm, {m.a_h.q8, m.a_h.s8},
+                                           {m.b_q, m.b_gate, m.b_k, m.b_v});
+            }
         } else {
             /* The linears, declared in run order after the norm that feeds them: q first, so
              * gate, k and v quantise its same norm output and, on the grouped grids, read its
@@ -865,10 +883,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else RAD_ISSUE(c, l.op_norm, brows(m.b_x, T), RAD_W(l.w_norm), brows(m.b_h, T));
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
         if (m.rotated_i8) {
-            l.rq.step(c, m.a_h, m.b_q, T);
-            l.rgate.step(c, m.a_h, m.b_gate, T);
-            l.rk.step(c, m.a_h, m.b_k, T);
-            l.rv.step(c, m.a_h, m.b_v, T);
+            if (l.op_qgkv_multi && T <= 16) {
+                RAD_ISSUE_N(c, l.op_qgkv_multi, T,
+                            brows(m.a_h.q8, T), brows(m.a_h.s8, T),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(l.rq.w), RAD_W(l.rq.ws),
+                            RAD_W(l.rgate.w), RAD_W(l.rgate.ws),
+                            RAD_W(l.rk.w), RAD_W(l.rk.ws),
+                            RAD_W(l.rv.w), RAD_W(l.rv.ws),
+                            RAD_NONE, RAD_NONE,
+                            brows(m.b_q, T), brows(m.b_gate, T),
+                            brows(m.b_k, T), brows(m.b_v, T), RAD_NONE);
+            } else {
+                l.rq.step(c, m.a_h, m.b_q, T);
+                l.rgate.step(c, m.a_h, m.b_gate, T);
+                l.rk.step(c, m.a_h, m.b_k, T);
+                l.rv.step(c, m.a_h, m.b_v, T);
+            }
         } else {
             l.lq.step(c, m.b_h, m.b_q, T);
             l.lgate.step(c, m.b_h, m.b_gate, T);

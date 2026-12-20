@@ -9608,6 +9608,198 @@ static void iq8r_numeric(const Plugin& pl) {
     same("gate_had_quant_i8g group 256 is byte-identical to sigmoid + mul + had_quant_act_i8g", rc, R, H);
 }
 
+/* gemm_i8a8_multi_m16 at group=256 (IQ8R): byte-identical to separate gemm_iq8r_nt_m16 launches
+ * across kw=1/2/4, shared and distinct input slots, and Muse 1.5 TP4 Q/gate/K/V proportions;
+ * also checks the exact fold of a small case and rejects invalid K / group values. */
+static void i8a8_multi_iq8r_case(const Plugin& pl) {
+    if (!sel("gemm_i8a8_multi_m16")) return;
+    const RadKernelInfo* mm = find(pl, "gemm_i8a8_multi_m16");
+    const RadKernelInfo* rf = find(pl, "gemm_iq8r_nt_m16");
+    if (!mm || !rf) { ok("gemm_i8a8_multi_m16 iq8r rows", false, "rows absent"); return; }
+    auto launch = [](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        return st_r4d_launch(k, std::move(ts), std::move(ps));
+    };
+    constexpr int64_t G = 256;
+    struct Cfg {
+        int64_t M, K;
+        int64_t N[4];
+        int src[4];
+        bool check_fold;
+    };
+    const Cfg cfgs[] = {
+        {  1,  256, {   64,   64,  16,  16 }, { 0, 0, 0, 0 }, false },
+        {  5,  256, {   64,   64,  16,  16 }, { 0, 0, 0, 0 }, false },
+        { 16,  256, {   64,   64,  16,  16 }, { 0, 0, 0, 0 }, false },
+        {  1,  512, {  128,  128,  32,  32 }, { 0, 1, 2, 1 }, false },
+        {  5,  512, {  128,  128,  32,  32 }, { 0, 1, 2, 1 }, true  },
+        { 16,  512, {  128,  128,  32,  32 }, { 0, 1, 2, 1 }, false },
+        {  1, 1024, {  128,  128,  32,  32 }, { 0, 0, 0, 0 }, false },
+        {  5, 1024, {  128,  128,  32,  32 }, { 0, 0, 0, 0 }, false },
+        { 16, 1024, {  128,  128,  32,  32 }, { 0, 0, 0, 0 }, false },
+        {  1, 4096, { 1024, 1024, 128, 128 }, { 0, 0, 0, 0 }, false },
+        { 16, 4096, { 1024, 1024, 128, 128 }, { 0, 0, 0, 0 }, false },
+    };
+    for (const Cfg& c : cfgs) {
+        const int64_t nkb = c.K / G;
+        char nm[160];
+        std::snprintf(nm, sizeof nm,
+                      "gemm_i8a8_multi_m16 group=256 M=%lld K=%lld N={%lld,%lld,%lld,%lld} src={%d,%d,%d,%d}",
+                      (long long)c.M, (long long)c.K,
+                      (long long)c.N[0], (long long)c.N[1], (long long)c.N[2], (long long)c.N[3],
+                      c.src[0], c.src[1], c.src[2], c.src[3]);
+        std::vector<int8_t> aq[3];
+        std::vector<float> as[3];
+        void* d_a[3] = {};
+        void* d_as[3] = {};
+        bool alloc_ok = true;
+        for (int s = 0; s < 3; ++s) {
+            aq[s].resize((size_t)(c.M * c.K));
+            as[s].resize((size_t)(c.M * nkb));
+            for (int64_t m = 0; m < c.M; ++m) {
+                for (int64_t k = 0; k < c.K; ++k)
+                    aq[s][(size_t)(m * c.K + k)] = (int8_t)(((s * 53 + m * 29 + k * 13) % 127) - 63);
+                for (int64_t g = 0; g < nkb; ++g)
+                    as[s][(size_t)(m * nkb + g)] = 0.002f * (float)(1 + ((s * 7 + m * 5 + g * 3) % 9));
+            }
+            d_a[s] = dput(aq[s]);
+            d_as[s] = dput(as[s]);
+            alloc_ok &= d_a[s] && d_as[s];
+        }
+        std::vector<uint8_t> wraw[4];
+        std::vector<float> ws_eff[4];
+        void* d_w[4] = {};
+        void* d_ws[4] = {};
+        void* d_ym[4] = {};
+        void* d_yr[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            const int64_t Ni = c.N[i];
+            Planes p;
+            rad_enc_clear(&p.enc);
+            rad_enc_copy_str(p.enc.scheme, "affine");
+            rad_enc_copy_str(p.enc.transform, "fwht128");
+            rad_enc_add_plane(&p.enc, "codes", RAD_I8, 1, 1);
+            rad_enc_add_plane(&p.enc, "scale", RAD_U8, 1, G);
+            rad_enc_add_plane(&p.enc, "scale.1", RAD_BF16, 1, 0);
+            p.size(Ni, c.K);
+            wraw[i].resize((size_t)(Ni * c.K));
+            ws_eff[i].resize((size_t)(Ni * nkb));
+            for (int64_t n = 0; n < Ni; ++n) {
+                const float s2 = 0.0005f * (float)(1 + ((i * 11 + n * 7) % 13));
+                rad_store_f32(p.data[2].data(), RAD_BF16, n, s2 / 128.0f);
+                for (int64_t g = 0; g < nkb; ++g) {
+                    const uint8_t l1 = (uint8_t)(1 + ((i * 17 + n * 5 + g * 3) % 200));
+                    p.data[1][(size_t)(n * nkb + g)] = l1;
+                    uint16_t h = 0;
+                    rad_store_f32(&h, RAD_BF16, 0, (float)l1 * (s2 / 128.0f));
+                    ws_eff[i][(size_t)(n * nkb + g)] = rad_load_f32(&h, RAD_BF16, 0);
+                }
+                for (int64_t k = 0; k < c.K; ++k) {
+                    const int8_t v = (int8_t)(((i * 41 + n * 31 + k * 19) % 127) - 63);
+                    p.data[0][(size_t)(n * c.K + k)] = (uint8_t)v;
+                    wraw[i][(size_t)(n * c.K + k)] = (uint8_t)v;
+                }
+            }
+            const std::vector<RadParam> lp = { PI("N", Ni), PI("K", c.K), PI("group", G), PS("dtype", "i8a8h") };
+            std::vector<uint8_t> wq, wsc;
+            if (stored(rf, lp, 2, p, { "codes" }, &wq) != RAD_OK ||
+                stored(rf, lp, 3, p, { "scale", "scale.1" }, &wsc) != RAD_OK) {
+                ok(nm, false, "layout refused slice " + std::to_string(i));
+                alloc_ok = false;
+                break;
+            }
+            std::vector<uint16_t> sent((size_t)(c.M * Ni), 0x7E00u);
+            d_w[i] = dput(wq);
+            d_ws[i] = dput(wsc);
+            d_ym[i] = dput(sent);
+            d_yr[i] = dput(sent);
+            alloc_ok &= d_w[i] && d_ws[i] && d_ym[i] && d_yr[i];
+        }
+        if (!alloc_ok) { ok(nm, false, "alloc/layout failed"); continue; }
+
+        std::vector<RadTensor> mts(21);
+        for (int s = 0; s < 3; ++s) {
+            mts[(size_t)(2 * s)]     = T(d_a[s], RAD_I8, { c.M, c.K });
+            mts[(size_t)(2 * s + 1)] = T(d_as[s], RAD_F32, { c.M, nkb });
+        }
+        for (int i = 0; i < 4; ++i) {
+            mts[(size_t)(6 + 2 * i)]     = T(d_w[i], RAD_I8, { c.N[i], c.K });
+            mts[(size_t)(6 + 2 * i + 1)] = T(d_ws[i], RAD_BF16, { c.N[i], nkb });
+            mts[(size_t)(16 + i)]        = T(d_ym[i], RAD_BF16, { c.M, c.N[i] });
+        }
+        absent(mts[14]); absent(mts[15]); absent(mts[20]);
+        const std::vector<RadParam> mp = {
+            PI("M", c.M), PI("K", c.K), PI("group", G), PS("dtype", "i8a8h"),
+            PI("N0", c.N[0]), PI("N1", c.N[1]), PI("N2", c.N[2]), PI("N3", c.N[3]),
+            PI("src0", c.src[0]), PI("src1", c.src[1]), PI("src2", c.src[2]), PI("src3", c.src[3]),
+        };
+        const int mrc = launch(mm, mts, mp);
+        if (mrc != RAD_OK) { ok(nm, false, "multi launch rc=" + std::to_string(mrc)); continue; }
+
+        int64_t differ = 0;
+        double fold_num = 0.0, fold_den = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const int s = c.src[i];
+            std::vector<RadTensor> rts = {
+                T(d_a[s], RAD_I8, { c.M, c.K }), T(d_as[s], RAD_F32, { c.M, nkb }),
+                T(d_w[i], RAD_I8, { c.N[i], c.K }), T(d_ws[i], RAD_BF16, { c.N[i], nkb }),
+                T(d_yr[i], RAD_BF16, { c.M, c.N[i] }),
+                T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }),
+            };
+            absent(rts[5]); absent(rts[6]);
+            const int rrc = launch(rf, rts, { PI("M", c.M), PI("N", c.N[i]), PI("K", c.K),
+                                              PI("group", G), PS("dtype", "i8a8h") });
+            if (rrc != RAD_OK) { ok(nm, false, "ref launch rc=" + std::to_string(rrc)); differ = -1; break; }
+            auto gm = dget<uint16_t>(d_ym[i], (size_t)(c.M * c.N[i]));
+            auto gr = dget<uint16_t>(d_yr[i], (size_t)(c.M * c.N[i]));
+            for (size_t j = 0; j < gm.size(); ++j) differ += gm[j] != gr[j];
+            if (c.check_fold) {
+                for (int64_t m = 0; m < c.M; ++m)
+                    for (int64_t n = 0; n < c.N[i]; ++n) {
+                        double acc = 0.0;
+                        for (int64_t g = 0; g < nkb; ++g) {
+                            int64_t sum = 0;
+                            for (int64_t j = 0; j < G; ++j)
+                                sum += (int64_t)aq[s][(size_t)(m * c.K + g * G + j)] *
+                                       (int64_t)(int8_t)wraw[i][(size_t)(n * c.K + g * G + j)];
+                            acc += (double)sum * (double)as[s][(size_t)(m * nkb + g)] *
+                                   (double)ws_eff[i][(size_t)(n * nkb + g)];
+                        }
+                        const double y = h_bf16(gm[(size_t)(m * c.N[i] + n)]);
+                        fold_num += (y - acc) * (y - acc);
+                        fold_den += acc * acc;
+                    }
+            }
+        }
+        if (differ < 0) continue;
+        const double e_fold = c.check_fold && fold_den > 0 ? std::sqrt(fold_num / fold_den) : 0.0;
+        const bool fold_ok = !c.check_fold || e_fold < 3e-3;
+        ok(nm, differ == 0 && fold_ok,
+           "differ=" + std::to_string(differ) +
+           (c.check_fold ? ", rel_l2 fold=" + std::to_string(e_fold) : ""));
+    }
+
+    /* Negative checks: K not divisible by 256, and invalid group 192. */
+    {
+        void* d_a = dalloc(1 * 384), *d_as = dalloc(1 * 3 * 4);
+        void* d_w = dalloc(16 * 384), *d_ws = dalloc(16 * 3 * 2), *d_y = dalloc(1 * 16 * 2);
+        std::vector<RadTensor> mts(21);
+        for (auto& t : mts) absent(t);
+        mts[0] = T(d_a, RAD_I8, { 1, 384 });
+        mts[1] = T(d_as, RAD_F32, { 1, 3 });
+        mts[6] = T(d_w, RAD_I8, { 16, 384 });
+        mts[7] = T(d_ws, RAD_BF16, { 16, 3 });
+        mts[16] = T(d_y, RAD_BF16, { 1, 16 });
+        const int rc_k = launch(mm, mts, { PI("M", 1), PI("K", 384), PI("group", 256),
+                                           PS("dtype", "i8a8h"), PI("N0", 16), PI("src0", 0) });
+        ok("gemm_i8a8_multi_m16 group=256 rejects K=384", rc_k != RAD_OK,
+           "rc=" + std::to_string(rc_k));
+        const int rc_g = launch(mm, mts, { PI("M", 1), PI("K", 384), PI("group", 192),
+                                           PS("dtype", "i8a8h"), PI("N0", 16), PI("src0", 0) });
+        ok("gemm_i8a8_multi_m16 rejects group=192", rc_g != RAD_OK,
+           "rc=" + std::to_string(rc_g));
+    }
+}
+
 
 /* A single row's outputs must not depend on covering one or two M tiles per block. Keep each
  * split fixed and check ragged columns, narrow projections and HYV3's shared MLP, with guards. */
@@ -40724,6 +40916,7 @@ static void device_phase(const Plugin& pl) {
         i8a8_gated_case(pl, 12, 1024, 512, false);
         i8a8_gated_case(pl, 5, 2048, 2048, false);
         iq8r_numeric(pl);
+        i8a8_multi_iq8r_case(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 64, 2560, 6144, RAD_F16);
         gemm_case(pl, "gemm_w4a8_nt_m64",    "w4a8",    M, N, K, RAD_I8,  1, 0, 0, N*K/2, N*(K/128)*4);
