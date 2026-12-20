@@ -23,6 +23,7 @@
  */
 
 #include "r4d_plugin.h"
+#include "r4d_attn_gqa3.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -703,6 +704,24 @@ static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
 static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Head_dim 128, 3 queries per kv head (NemoChonk DFlash2: 24 over 8, 4x sliding 4096 + 1x full).
+ * Decode covers q_len * 3 <= 64 (q_len <= 21); window >= 0 covers both sliding and full layers. */
+static const RadConstraint cAttnDecodeH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -3547,6 +3566,44 @@ ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+{ "attn_prefill_h128_gqa3_i8", "attn_paged", "attn",
+  "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 3 queries per kv head, paged block 16, varlen, window >= 0",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa3I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa3_i8, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_prefill_h128_gqa3_bf16kv", "attn_paged", "attn",
+  "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 3 queries per kv head, paged block 16, varlen, window >= 0",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa3Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa3_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa3_i8", "attn_paged", "attn",
+  "paged attention (full or sliding window), split-KV (decode / verify)",
+  "head_dim 128, 3 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 0",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa3I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa3_i8, r4d_rad_attn_decode_h128_gqa3_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_h128_gqa3_bf16kv", "attn_paged", "attn",
+  "paged attention (full or sliding window), split-KV (decode / verify)",
+  "head_dim 128, 3 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 0",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa3Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa3_bf16, r4d_rad_attn_decode_h128_gqa3_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
 
 { "attn_prefill_h128_gqa4w_i8", "attn_paged", "attn",
   "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
@@ -6629,6 +6686,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
+        "attn_decode_h128_gqa3_i8", "attn_decode_h128_gqa3_bf16kv",
         "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",

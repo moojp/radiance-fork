@@ -1555,7 +1555,7 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
  * attn_paged_qrow row reads it at that pitch, as from a fused q|k|v projection). */
 static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
                               int64_t q_len, const char* kv_dtype, int window, int64_t ctx = 64,
-                              int64_t bs = 16, int64_t q_extra = 0) {
+                              int64_t bs = 16, int64_t q_extra = 0, int causal = 1) {
     if (!sel(name)) return;
     FIND_ROW_OR_RETURN(r, pl, name);
     const int64_t seqs = 1, kv_heads = 2;
@@ -1604,7 +1604,7 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
     absent(ts[6]);
     std::vector<RadParam> ps = { PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
-        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
+        PI("block_size", bs), PI("causal", causal), PI("window", window), PS("q_dtype", "bf16"),
         PS("kv_dtype", kv_dtype) };
     run_case(r, ts, ps);
 
@@ -1617,7 +1617,7 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
         const int64_t tok = th / q_heads, h = th % q_heads;
         attn_oracle_one(&qh[(tok * q_heads + h) * head_dim], kv.data(), kv_is_fp8,
                         head_dim, kv_heads, bs, h / gqa, bt.data(), max_blocks, ctx,
-                        1.0f, 1.0f, 1, window, scale, q_len, tok,
+                        1.0f, 1.0f, causal, window, scale, q_len, tok,
                         &oref[(size_t)(tok * q_heads + h) * head_dim], kvq);
     });
     for (int64_t tok = 0; tok < total_q; ++tok)
@@ -17742,8 +17742,9 @@ static void dflash_conv_had_quant_i8g_numeric(const Plugin& pl) {
     }
 
     /* taps=4 host reference check (group_size=4 and 128) plus aliasing refusal. */
-    for (const int64_t group : { (int64_t)4, (int64_t)128 }) {
-        const int64_t nt = 16, H = 256, taps = 4, bsz = 8, qgrp = 128, NG = H / group, nkb = H / qgrp;
+    for (const std::pair<int64_t, int64_t>& cg : { std::pair<int64_t,int64_t>{4, 256}, {128, 256}, {16, 3072} }) {
+        const int64_t group = cg.first, H = cg.second;
+        const int64_t nt = 16, taps = 4, bsz = (H == 3072 ? 16 : 8), qgrp = 128, NG = H / group, nkb = H / qgrp;
         std::vector<uint16_t> hx((size_t)(nt * H)), hd((size_t)(nt * taps * NG)),
                               hb((size_t)(taps * H));
         for (int64_t t = 0; t < nt; ++t)
@@ -17921,6 +17922,67 @@ static void dflash_conv_add_rmsnorm_numeric(const Plugin& pl) {
                    "x differs " + std::to_string(ndx) + ", y differs " + std::to_string(ndy));
             }
         }
+    }
+
+    /* taps=4 NemoChonk geometry check: T=16, H=3072, bsz=16, group=16 against CPU conv + add_rmsnorm. */
+    {
+        const int64_t nt = 16, H = 3072, taps = 4, group = 16, NG = H / group, dpitch = 2 * taps * NG, bsz = 16;
+        const float eps = 1e-6f;
+        std::vector<uint16_t> hs((size_t)(nt * H)), hd((size_t)(nt * dpitch)),
+                              hb((size_t)(taps * H)), hx((size_t)(nt * H)),
+                              hconv((size_t)(nt * H));
+        std::vector<float> hwf((size_t)H);
+        for (int64_t t = 0; t < nt; ++t)
+            for (int64_t h = 0; h < H; ++h) {
+                hs[(size_t)(t * H + h)] = h_to_bf16(0.023f * (float)((t * 31 + h * 17) % 73) - 0.8f);
+                hx[(size_t)(t * H + h)] = h_to_bf16(0.019f * (float)((t * 13 + h * 23) % 61) - 0.5f);
+            }
+        for (int64_t t = 0; t < nt; ++t)
+            for (int64_t j = 0; j < dpitch; ++j)
+                hd[(size_t)(t * dpitch + j)] = h_to_bf16(0.013f * (float)((t * 7 + j * 11) % 31) - 0.2f);
+        for (int64_t k = 0; k < taps; ++k)
+            for (int64_t h = 0; h < H; ++h)
+                hb[(size_t)(k * H + h)] = h_to_bf16(0.017f * (float)((k * 41 + h * 7) % 53) - 0.4f);
+        for (int64_t h = 0; h < H; ++h) hwf[(size_t)h] = 0.5f + 0.01f * (float)(h % 100);
+        for (int64_t t = 0; t < nt; ++t)
+            for (int64_t h = 0; h < H; ++h) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < taps; ++k) {
+                    if ((t & (bsz - 1)) < k) continue;
+                    const float coef = h_bf16(hb[(size_t)(k * H + h)]) +
+                                       h_bf16(hd[(size_t)(t * dpitch + k * NG + h / group)]);
+                    acc += coef * h_bf16(hs[(size_t)((t - k) * H + h)]);
+                }
+                hconv[(size_t)(t * H + h)] = h_to_bf16(acc);
+            }
+        const size_t nb = (size_t)(nt * H) * 2;
+        void* dsrc = dput(hs), *dd = dput(hd), *db = dput(hb), *dconv = dput(hconv), *dw = dput(hwf);
+        void* dx0 = dalloc(nb), *dy0 = dalloc(nb), *dx1 = dalloc(nb), *dy1 = dalloc(nb);
+        st_memcpy(dx0, hx.data(), nb, hipMemcpyHostToDevice);
+        st_memcpy(dx1, hx.data(), nb, hipMemcpyHostToDevice);
+        int rc0 = launch_row(an,
+            { T(dx0, RAD_BF16, { nt, H }), T(dconv, RAD_BF16, { nt, H }),
+              T(dw, RAD_F32, { H }), T(dy0, RAD_BF16, { nt, H }) },
+            { PI("M", nt), PI("n", H), PF("eps", eps), PS("dtype", "bf16") });
+        int rc1 = launch_row(fz,
+            { T(dsrc, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, dpitch }),
+              T(db, RAD_BF16, { taps, H }), T(dx1, RAD_BF16, { nt, H }),
+              T(dw, RAD_F32, { H }), T(dy1, RAD_BF16, { nt, H }) },
+            { PI("T", nt), PI("hidden_size", H), PI("taps", taps),
+              PI("group_size", group), PI("NG", NG), PI("block_size", bsz),
+              PF("eps", eps), PS("dtype", "bf16"), PI("chain", 1) });
+        std::vector<uint16_t> ux0((size_t)(nt * H)), uy0((size_t)(nt * H)),
+                              ux1((size_t)(nt * H)), uy1((size_t)(nt * H));
+        if (rc0 == RAD_OK && rc1 == RAD_OK) {
+            dget_into(dx0, ux0); dget_into(dy0, uy0);
+            dget_into(dx1, ux1); dget_into(dy1, uy1);
+        }
+        size_t ndx = 0, ndy = 0;
+        for (size_t i = 0; i < ux0.size(); ++i) { ndx += ux0[i] != ux1[i]; ndy += uy0[i] != uy1[i]; }
+        ok("dflash_conv_add_rmsnorm T=16 H=3072 taps=4 g=16 matches CPU conv + add_rmsnorm",
+           rc0 == RAD_OK && rc1 == RAD_OK && ndx == 0 && ndy == 0,
+           "rc0=" + std::to_string(rc0) + " rc1=" + std::to_string(rc1) +
+           " x_diff=" + std::to_string(ndx) + " y_diff=" + std::to_string(ndy));
     }
 
     /* Alias refusal check: src == x, src == y, x == y must all return RAD_E_INVAL. */
@@ -39269,7 +39331,7 @@ static void device_phase(const Plugin& pl) {
     /* --- attention --- */
     {
         struct AttnSmoke { const char* nm; int64_t hd, gqa, q; const char* kv; int pre; int win = 0; };
-        struct AttnNum { const char* nm; int64_t hd, gqa, q; const char* kv; int win; int64_t ctx = 64, bs = 16, qex = 0; };
+        struct AttnNum { const char* nm; int64_t hd, gqa, q; const char* kv; int win; int64_t ctx = 64, bs = 16, qex = 0; int causal = 1; };
         static const AttnSmoke kSmoke[] = {
             { "attn_prefill_h256_gqa6_bf16kv", 256, 6, 32, "bf16", 1 },
             { "attn_decode_h256_gqa6_bf16kv", 256, 6, 1, "bf16", 0 },
@@ -39389,6 +39451,22 @@ static void device_phase(const Plugin& pl) {
             { "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16", 2048, 4096 },
             { "attn_decode_h128_gqa8w_i8", 128, 8, 8, "i8", 2048, 4096 },
             { "attn_decode_h128_gqa8w_bf16kv", 128, 8, 1, "bf16", 2048, 4096 },
+            /* NemoChonk DFlash2 drafter: head_dim 128, gqa 3 (24 Q / 8 KV), mixed window=4096 & full. */
+            { "attn_prefill_h128_gqa3_i8", 128, 3, 64, "i8", 4096, 6144 },
+            { "attn_prefill_h128_gqa3_bf16kv", 128, 3, 64, "bf16", 4096, 6144 },
+            { "attn_prefill_h128_gqa3_i8", 128, 3, 64, "i8", 0, 2048 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 1, "i8", 0, 2048 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 16, "i8", 4096, 6144 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 16, "i8", 0, 2048 },
+            { "attn_decode_h128_gqa3_bf16kv", 128, 3, 16, "bf16", 4096, 6144 },
+            { "attn_decode_h128_gqa3_bf16kv", 128, 3, 16, "bf16", 0, 2048 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 16, "i8", 4096, 6144, 16, 0, 0 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 16, "i8", 0, 2048, 16, 0, 0 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 8, "i8", 4096, 6144 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 21, "i8", 4096, 6144 },
+            { "attn_decode_h128_gqa3_i8", 128, 3, 21, "i8", 4096, 6144, 16, 0, 0 },
+            { "attn_decode_h128_gqa3_bf16kv", 128, 3, 16, "bf16", 4096, 6144, 16, 0, 0 },
+            { "attn_decode_h128_gqa3_bf16kv", 128, 3, 21, "bf16", 0, 2048, 16, 0, 0 },
             /* ...the other cache at each decode width, and a history inside the window (the
              * drafter's first blocks after a short prompt). */
             { "attn_decode_h128_gqa8w_i8", 128, 8, 1, "i8", 2048, 4096 },
@@ -39410,7 +39488,7 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
         };
-        for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
+        for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
         for (const char* dt : { "i4r", "i6r" }) {
             const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", dt);

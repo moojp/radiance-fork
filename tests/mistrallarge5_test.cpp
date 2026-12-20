@@ -846,4 +846,224 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
         }
 }
 
+TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
+    Chonk f;
+    f.kv.set("draft.architectures", "DFlash2DraftModel")
+        .set("draft.model_type", "qwen3")
+        .set("draft.hidden_size", "3072")
+        .set("draft.intermediate_size", "12288")
+        .set("draft.num_hidden_layers", "5")
+        .set("draft.num_attention_heads", "24")
+        .set("draft.num_key_value_heads", "8")
+        .set("draft.head_dim", "128")
+        .set("draft.rms_norm_eps", "1e-6")
+        .set("draft.rope_theta", "10000")
+        .set("draft.vocab_size", "262144")
+        .set("draft.is_causal", "0")
+        .set("draft.sliding_window", "4096")
+        .set("draft.use_sliding_window", "1")
+        .set("draft.layer_types", "sliding_attention sliding_attention sliding_attention sliding_attention full_attention")
+        .set("draft.no_rope_layers", "4")
+        .set("draft.dflash_config.block_size", "16")
+        .set("draft.dflash_config.mask_token_id", "999")
+        .set("draft.dflash_config.conv_kernel_size", "4")
+        .set("draft.dflash_config.conv_group_size", "16")
+        .set("draft.dflash_config.selector_rank", "256")
+        .set("draft.dflash_config.selector_top_k", "32")
+        .set("draft.dflash_config.target_layer_ids", "0 1 2 3 4");
+
+    RadArchProbe pr{};
+    REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.draft_depth, 15);
+    CHECK_EQ(pr.draft_depth_fixed, 1);
+    CHECK_EQ(pr.chain_pays, RAD_CHAIN_ALWAYS);
+
+    RadBuilder b;
+    iq8r_encs(b);
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    b.encs.insert(b.encs.begin(),
+                  { { "attn_output.weight", rad_enc_plain(RAD_BF16) },
+                    { "output.weight", head_i8 },
+                    { "dflash.fc.", iq8r } });
+    for (int l = 0; l < 5; ++l) {
+        const std::string p = "dflash.blk." + std::to_string(l) + ".";
+        for (const char* w : { "attn_q.", "attn_k.", "attn_v.", "attn_output.", "ffn_gate_up.", "ffn_down." })
+            b.encs.insert(b.encs.begin(), { p + w, iq8r });
+    }
+
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 15;
+    ctx.kv_dtype = RAD_F8E4M3;
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    CHECK(mistrallarge5::models[0]->have_df);
+    CHECK(!mistrallarge5::models[0]->have_mtp);
+    CHECK_EQ(b.drafter_name, std::string("dflash2"));
+    CHECK_EQ(b.drafter.depth, 15);
+    CHECK_EQ(b.drafter.block, 16);
+    CHECK_EQ(b.drafter.window, 0);
+    CHECK_EQ(b.bufs[mistrallarge5::models[0]->dfw.dlog - 1].d.dtype, RAD_F32);
+
+    bool saw_win = false, saw_full = false;
+    auto bound_count = [&](rad_kvgroup g) {
+        int n = 0;
+        for (const auto& bd : b.binds) n += (bd.second == g);
+        return n;
+    };
+    for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) {
+        const auto& kv = b.kv_groups[gi];
+        const rad_kvgroup h = (rad_kvgroup)(gi + 1);
+        if (kv.name == "kv_draft") {
+            saw_win = true;
+            CHECK_EQ(kv.d.kind, RAD_KV_WINDOW);
+            CHECK_EQ(kv.d.window, 4096);
+            CHECK_EQ(kv.d.dtype, RAD_I8);
+            CHECK_EQ(bound_count(h), 4);
+        } else if (kv.name == "kv_draft_full") {
+            saw_full = true;
+            CHECK_EQ(kv.d.kind, RAD_KV_FULL);
+            CHECK_EQ(kv.d.window, 0);
+            CHECK_EQ(kv.d.dtype, RAD_I8);
+            CHECK_EQ(bound_count(h), 1);
+        }
+    }
+    CHECK(saw_win && saw_full);
+
+    /* Verify trunk tap count (5), context pass (draft_pass=-1) & query pass (draft_pass=1),
+     * and that layer 4 (no_rope_layers=[4]) skips RoPE on both context and query passes. */
+    auto ver = kit(b, std::vector<int>(2, 16), {});
+    auto ctx_k = history_pass(b, *ver);
+    auto q_k = query_pass(b, 2, 16, 15);
+    auto v = run_passes(b, mistrallarge5::step, { ver.get(), ctx_k.get(), q_k.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    auto count_issued = [&](const std::unique_ptr<RadCtx>& pl, const char* op) {
+        int n = 0;
+        for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
+        return n;
+    };
+    CHECK_EQ(count_issued(v[0], "wres_read"), 12);
+    CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
+    CHECK_EQ(count_issued(v[1], "qkv_norm_rope_kv_store"), 4);
+    CHECK_EQ(count_issued(v[1], "rope"), 0);
+    CHECK_EQ(count_issued(v[1], "kv_store"), 1);
+    CHECK_EQ(count_issued(v[2], "qkv_norm_rope_kv_store"), 4);
+    CHECK_EQ(count_issued(v[2], "rope"), 0);
+    CHECK_EQ(count_issued(v[2], "kv_store"), 1);
+}
+
+
+TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
+    auto make_meta = [](const char* taps, const char* no_rope) {
+        Chonk f;
+        f.kv.set("draft.architectures", "DFlash2DraftModel")
+            .set("draft.model_type", "qwen3")
+            .set("draft.hidden_size", "3072")
+            .set("draft.intermediate_size", "12288")
+            .set("draft.num_hidden_layers", "5")
+            .set("draft.num_attention_heads", "24")
+            .set("draft.num_key_value_heads", "8")
+            .set("draft.head_dim", "128")
+            .set("draft.rms_norm_eps", "1e-6")
+            .set("draft.rope_theta", "10000")
+            .set("draft.vocab_size", "262144")
+            .set("draft.is_causal", "0")
+            .set("draft.sliding_window", "4096")
+            .set("draft.use_sliding_window", "1")
+            .set("draft.layer_types", "sliding_attention sliding_attention sliding_attention sliding_attention full_attention")
+            .set("draft.no_rope_layers", no_rope)
+            .set("draft.dflash_config.block_size", "16")
+            .set("draft.dflash_config.mask_token_id", "999")
+            .set("draft.dflash_config.conv_kernel_size", "4")
+            .set("draft.dflash_config.conv_group_size", "16")
+            .set("draft.dflash_config.selector_rank", "256")
+            .set("draft.dflash_config.selector_top_k", "32")
+            .set("draft.dflash_config.target_layer_ids", taps);
+        return f;
+    };
+    auto setup_builder = [](RadBuilder& b) {
+        iq8r_encs(b);
+        RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+        rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        b.encs.insert(b.encs.begin(),
+                      { { "attn_output.weight", rad_enc_plain(RAD_BF16) },
+                        { "output.weight", head_i8 },
+                        { "dflash.fc.", iq8r } });
+        for (int l = 0; l < 5; ++l) {
+            const std::string p = "dflash.blk." + std::to_string(l) + ".";
+            for (const char* w : { "attn_q.", "attn_k.", "attn_v.", "attn_output.", "ffn_gate_up.", "ffn_down." })
+                b.encs.insert(b.encs.begin(), { p + w, iq8r });
+        }
+    };
+
+    /* TP2 replicated (default) and TP2 sharded (RADIANCE_DF2_REPL=0). */
+    const char* prev = std::getenv("RADIANCE_DF2_REPL");
+    const std::string saved = prev ? prev : "";
+    for (int sharded = 0; sharded < 2; ++sharded) {
+        if (sharded) setenv("RADIANCE_DF2_REPL", "0", 1);
+        else         unsetenv("RADIANCE_DF2_REPL");
+        Chonk f = make_meta("0 1 2 3 4", "4");
+        RadBuilder b;
+        setup_builder(b);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_spec = 15;
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(b.bufs[mistrallarge5::models[0]->dfw.dlog - 1].d.dtype, RAD_F32);
+        bool saw_win = false, saw_full = false;
+        for (const auto& kv : b.kv_groups) {
+            if (kv.name == "kv_draft") {
+                saw_win = true;
+                CHECK_EQ(kv.d.n_head_kv, sharded ? 4 : 8);
+                CHECK_EQ(kv.d.dtype, RAD_I8);
+            } else if (kv.name == "kv_draft_full") {
+                saw_full = true;
+                CHECK_EQ(kv.d.n_head_kv, sharded ? 4 : 8);
+                CHECK_EQ(kv.d.dtype, RAD_I8);
+            }
+        }
+        CHECK(saw_win && saw_full);
+        auto ver = kit(b, std::vector<int>(2, 16), {});
+        auto ctx_k = history_pass(b, *ver);
+        auto q_k = query_pass(b, 2, 16, 15);
+        auto v = run_passes(b, mistrallarge5::step, { ver.get(), ctx_k.get(), q_k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        auto count_issued = [&](const std::unique_ptr<RadCtx>& pl, const char* op) {
+            int n = 0;
+            for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
+            return n;
+        };
+        CHECK_EQ(count_issued(v[0], "wres_read"), 5);
+        CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
+    }
+    if (prev) setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);
+    else      unsetenv("RADIANCE_DF2_REPL");
+
+    /* Refusals: malformed/out-of-range no_rope_layers and out-of-range target_layer_ids. */
+    {
+        Chonk f = make_meta("0 1 2 3 4", "bad");
+        RadBuilder b; setup_builder(b);
+        RadBuildCtx ctx = build_ctx(0, 1); ctx.max_spec = 15; ctx.kv_dtype = RAD_F8E4M3;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_INVAL);
+    }
+    {
+        Chonk f = make_meta("0 1 2 3 4", "9");
+        RadBuilder b; setup_builder(b);
+        RadBuildCtx ctx = build_ctx(0, 1); ctx.max_spec = 15; ctx.kv_dtype = RAD_F8E4M3;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_INVAL);
+    }
+    {
+        Chonk f = make_meta("0 99", "4");
+        RadArchProbe pr{};
+        REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
+        CHECK_EQ(pr.draft_depth_fixed, 0);
+        RadBuilder b; setup_builder(b);
+        RadBuildCtx ctx = build_ctx(0, 1); ctx.max_spec = 15; ctx.kv_dtype = RAD_F8E4M3;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_INVAL);
+    }
+}
+
 RAD_TEST_MAIN()

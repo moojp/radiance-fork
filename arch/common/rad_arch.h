@@ -2146,20 +2146,25 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
 /* The drafter's own KV group, bound to its layers from `base_layer`: it differs from the trunk's
  * in layer count and head geometry. A `window` > 0 makes it RAD_KV_WINDOW, which recycles blocks
  * below the window. Its dtype is --kv-cache-dtype, like every attention cache, and is written to
- * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
+ * dg.kv_dtype. Under a rotated or fp8 trunk (i4r / i6r / f8e4m3) the drafter keeps the int8 cache:
  * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
-                            int64_t window, int base_layer, rad_kvgroup* out) {
+                            int64_t window, int base_layer, rad_kvgroup* out,
+                            uint32_t layer_mask = 0, const char* group_name = "kv_draft") {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R ||
+                           ctx->kv_dtype == RAD_F8E4M3))
                       ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;
-    *out = rad_decl_kv_group(b, nm.f("kv_draft"), &d);
-    for (int64_t l = 0; l < dg.n_layer; ++l)
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    *out = rad_decl_kv_group(b, nm.f("%s", group_name), &d);
+    for (int64_t l = 0; l < dg.n_layer; ++l) {
+        if (layer_mask && l >= 32) return RAD_E_INVAL;
+        if (!layer_mask || ((layer_mask >> l) & 1u))
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    }
     dg.kv_dtype = rad_dtype_name(d.dtype);
     return RAD_OK;
 }
