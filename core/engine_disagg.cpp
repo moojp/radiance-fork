@@ -472,7 +472,17 @@ void Engine::export_run_one(Export& x) {
             const ParcelLayout& dec = x.parcel->p2p_target_layout;
             P2PParcelArena* pa = x.parcel->p2p_arena.get();
             p2p_push.resize(ranks_.size());
-            if (parcel_layout_.paged_exact_match(dec)) {
+            bool exact_push = parcel_layout_.paged_exact_match(dec);
+            if (exact_push) {
+                for (int32_t r = 0; r < dec.tp; ++r) {
+                    if ((size_t)r >= ranks_.size() ||
+                        pa->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes()) {
+                        exact_push = false;
+                        break;
+                    }
+                }
+            }
+            if (exact_push) {
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     TierExec::P2PPush::Target t;
                     t.arena = pa;
