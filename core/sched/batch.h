@@ -355,6 +355,7 @@ private:
     std::vector<std::vector<RadEvent>> ev_;
     std::vector<int>                   ev_free_;
     Out  out_[kOut];
+    RadBatch encoder_batch_{};  // TP1 worker never borrows an in-flight text batch
     int  out_next_ = 0;
     int  out_last_ = -1;    /* the Out build() just filled */
     /* Per group, this build's block-table pitch: sized before the span is reserved. */

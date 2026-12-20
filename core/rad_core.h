@@ -1217,7 +1217,9 @@ struct Config {
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
      * image, and its VRAM goes to the KV cache. */
     TablePlacement tower_placement = TablePlacement::Vram;
-    bool vision_cpu = false;  /* synchronous CPU encoder, independent of the text trunk */
+    bool vision_cpu = false;
+    bool vision_async = false;
+    int64_t vision_cache_mib = 0;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */

@@ -9,6 +9,7 @@
  * wait, not a host sync" is checked through Ctx::stream_waits() and the device layer's count of
  * host blocks (rad_dev_host_blocks).
  */
+#include "runtime/encoder_cancel.h"
 #include "rad_test.h"
 #include "host_kargs_main.h"
 #include "rad_prefill_split.h"
@@ -251,10 +252,12 @@ struct Fixture {
         return (rad_op)(P.ops.size() - 1);
     }
 
+    bool encoder_only = false;
     bool row_prefetch = true;   /* CtxDesc::row_prefetch */
 
     int start(rad::ResidencyTable* res = nullptr, bool profile = false, bool record = false,
               uint64_t (*pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr) {        CtxDesc d;
+        d.encoder_only = encoder_only;
         d.program     = &P;
         d.rank        = 1;
         d.world_size  = 2;
@@ -2434,6 +2437,32 @@ int32_t dev_get(Fixture& f, const void* src) {
     return *g_ord_stage;
 }
 }  /* namespace */
+
+TEST(encoder_worker_uses_private_host_storage_and_cancels_between_ops) {
+    ord_setup();
+    Fixture f;
+    f.encoder_only = true;
+    f.P.ctx.vision_host = 1;
+    rad_buf hb = f.add_buffer("pixels", RAD_I32, 4, 1, 0);
+    f.P.buffers[hb].decl.domain = RAD_DOMAIN_HOST;
+    rad_buf db = f.add_buffer("text", RAD_I32, 4, 1, 0);
+    rad_op hst = host_op(f, k_host_read, "host_read");
+    f.P.ops[hst].host_only_bufs = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    REQUIRE(f.ctx.buf_ptr(hb));
+    CHECK(!f.ctx.buf_ptr(db));
+    *static_cast<int32_t*>(f.ctx.buf_ptr(hb)) = 42;
+    f.batch.enc = RAD_MM_IMAGE;
+    bool cancelled = false;
+    rad::EncoderCancel guard(&cancelled, [](const void* p) { return *static_cast<const bool*>(p); });
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
+        const RadOperand o[] = { RAD_B(hb) };
+        CHECK_OK(c.issue(hst, o, 1, 4));
+        CHECK_EQ(g_ord_seen, 42);
+        cancelled = true;
+        CHECK_EQ(c.issue(hst, o, 1, 4), RAD_E_CANCELLED);
+    }));
+}
 
 /* A host-site op reads what device ops issued before it wrote into the host arena: it waits on
  * the last device op that touched the host arena, without draining the stream. Unordered, a host

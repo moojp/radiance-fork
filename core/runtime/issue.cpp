@@ -9,6 +9,7 @@
  * prepare, and the only device call besides the launch is rad_event_wait, which does not block
  * the host. See ctx.h for the cost budget (spec §3.2).
  */
+#include "encoder_cancel.h"
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
@@ -559,6 +560,8 @@ void Ctx::free_weight_tables() {
  * after_op runs on the op's stream, where "every reader of this weight is behind us" can be
  * recorded. */
 int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+    if (batch_ && batch_->enc && EncoderCancel::current && EncoderCancel::current->stop())
+        return RAD_E_CANCELLED;
     if (!staging_) {
         const int rc = issue_body(h, opd, n_opd, n);
         if (rc < 0 || (size_t)h >= plans_.size() || plans_[h].lora_site < 0) return rc;

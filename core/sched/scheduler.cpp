@@ -179,6 +179,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (!kv || !pc) return RAD_E_INVAL;
     prog_ = &prog;
     cfg_ = cfg;
+    encoder_stop_ = false;
+    vcache_.clear();
+    vcache_bytes_ = 0;
+    vcache_cap_ = cfg.vision_cache_mib * (1LL << 20);
     kv_ = kv;
     pc_ = pc;
     /* THE STEP RECORD EXISTS ONLY FOR --diagnose. Sized here, once, and never on the serving
@@ -915,6 +919,8 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    vcache_.clear();
+    vcache_bytes_ = 0;
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
@@ -2492,6 +2498,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     it.prefix_covered = false;
                     it.queued = true;
                     enc_want_.push_back(p.item);
+                    if (cfg_.vision_async) encoder_cv_.notify_one();
                 }
             }
             return kAdmitWait;
@@ -3692,6 +3699,76 @@ bool Scheduler::media_item_covered(const Request& r, const mm::Item& it, int64_t
     return found && any_positive;
 }
 
+static uint64_t vcache_key(uint64_t hi, uint64_t lo) {
+    uint64_t x = hi * 0x9E3779B97F4A7C15ull ^ (lo + 0xBB67AE8584CAA73Bull);
+    x ^= x >> 33; x *= 0xFF51AFD7ED558CCDull; x ^= x >> 33;
+    return x ? x : 1;
+}
+
+/* mu_ held by the caller (media_ready). A hit fills it.embd and marks it encoded. */
+bool Scheduler::vision_cache_hit(mm::Item& it) {
+    if (vcache_cap_ <= 0 || it.encoded || it.kind != mm::Kind::Image ||
+        (!it.key_hi && !it.key_lo) || it.seg_done != 0) return false;
+    const uint64_t k = vcache_key(it.key_hi, it.key_lo);
+    auto f = vcache_.find(k);
+    if (f == vcache_.end() || f->second.key_hi != it.key_hi || f->second.key_lo != it.key_lo ||
+        f->second.rows != it.n_rows())
+        return false;
+    f->second.seq = ++vcache_clock_;
+    it.embd = f->second.embd;
+    it.seg_done = it.n_seg;
+    it.encoded = true;
+    it.pixels.clear();
+    it.pixels.shrink_to_fit();
+    return true;
+}
+
+/* Called from the encoder after an item is encoded; takes mu_ itself (the step loop does not
+ * hold it). Evicts LRU entries until the new one fits the cap. */
+void Scheduler::vision_cache_store(mm::Item& it) {
+    // Publish completion under the same lock used by admission, even without caching.
+    std::lock_guard<std::mutex> lk(mu_);
+    if (it.cancelled.load(std::memory_order_acquire)) return;
+    it.encoded = true;
+    if (vcache_cap_ <= 0 || it.embd.empty() || it.kind != mm::Kind::Image ||
+        !it.aux_embd.empty() || (!it.key_hi && !it.key_lo)) return;
+    const int64_t bytes = (int64_t)it.embd.size() * sizeof(uint16_t);
+    if (bytes > vcache_cap_) return;
+    const uint64_t k = vcache_key(it.key_hi, it.key_lo);
+    auto f = vcache_.find(k);
+    if (f != vcache_.end()) {
+        vcache_bytes_ -= (int64_t)f->second.embd.size() * sizeof(uint16_t);
+        vcache_.erase(f);
+    }
+    while (bytes > vcache_cap_ - vcache_bytes_ && !vcache_.empty()) {
+        auto oldest = vcache_.begin();
+        for (auto e = vcache_.begin(); e != vcache_.end(); ++e)
+            if (e->second.seq < oldest->second.seq) oldest = e;
+        vcache_bytes_ -= (int64_t)oldest->second.embd.size() * sizeof(uint16_t);
+        vcache_.erase(oldest);
+    }
+    vcache_.emplace(k, VisionCacheEntry{});
+    f = vcache_.find(k);
+    f->second.rows = it.n_rows();
+    f->second.key_hi = it.key_hi;
+    f->second.key_lo = it.key_lo;
+    f->second.seq = ++vcache_clock_;
+    f->second.embd = it.embd;
+    vcache_bytes_ += bytes;
+}
+
+bool Scheduler::wait_for_encoder() {
+    std::unique_lock<std::mutex> lk(mu_);
+    encoder_cv_.wait(lk, [this] { return encoder_stop_ || !enc_want_.empty(); });
+    return !encoder_stop_;
+}
+
+void Scheduler::stop_encoder() {
+    std::lock_guard<std::mutex> lk(mu_);
+    encoder_stop_ = true;
+    encoder_cv_.notify_all();
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
     Request& r = *s.req;
     bool ready = true;
@@ -3702,6 +3779,7 @@ bool Scheduler::media_ready(SchedReq& s) {
     for (mm::Placed& p : r.media->items) {
         mm::Item& it = *p.item;
         if (it.encoded) continue;
+        if (!it.queued && vision_cache_hit(it)) continue;
         if (can_probe) {
             if (reuse < 0) reuse = media_prefix_reuse(r);
             if (reuse > 0 && media_item_covered(r, it, reuse)) {
@@ -3714,6 +3792,7 @@ bool Scheduler::media_ready(SchedReq& s) {
         if (!it.queued) {
             it.queued = true;
             enc_want_.push_back(p.item);
+            if (cfg_.vision_async) encoder_cv_.notify_one();
         }
     }
     if (can_probe) s.media_skip_checked = true;
@@ -3762,12 +3841,16 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
                                return !ip || ip->cancelled.load(std::memory_order_acquire);
                            }),
             enc_want_.end());
+        // An earlier pass may have populated the cache while this item waited.
+        if (vcache_cap_ > 0)
+            enc_want_.erase(std::remove_if(enc_want_.begin(), enc_want_.end(),
+                [this](auto& ip) { return vision_cache_hit(*ip); }), enc_want_.end());
         out->swap(enc_want_);
         if (out->empty()) return;
         enc_active_ = (int64_t)out->size();
         enc_started_ns_ = (int64_t)rad_mono_ns();
     }
-    publish_held();
+    if (!cfg_.vision_async) publish_held();  // only the step thread owns publication scratch
 }
 
 void Scheduler::requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
@@ -3799,12 +3882,12 @@ void Scheduler::encodes_done(int64_t items, int64_t patches, double wall_s) {
         m_.encode_ns += elapsed_ns;
         enc_started_ns_ = 0;
         enc_active_ = 0;
-        if (cfg_.prefill_interleave != 0 && has_decoding_locked()) {
+        if (!cfg_.vision_async && cfg_.prefill_interleave != 0 && has_decoding_locked()) {
             const double pass_s = wall_s >= 0.0 ? wall_s : (double)elapsed_ns * 1e-9;
             interleave_left_ = std::max(interleave_left_, interleave_steps_for(pass_s));
         }
     }
-    publish_held();
+    if (!cfg_.vision_async) publish_held();  // only the step thread owns publication scratch
 }
 
 /* ------------------------------------------------------------------ the step's head depth */

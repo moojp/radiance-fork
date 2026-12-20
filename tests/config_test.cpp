@@ -74,6 +74,13 @@ TEST(vision_compute_defaults_to_gpu_and_rejects_unknown_devices) {
     CHECK(!c.vision_cpu);
     CHECK_OK(parse({ "--vision-device", "cpu" }, &c));
     CHECK(c.vision_cpu);
+    CHECK(!c.vision_async);
+    CHECK_EQ(c.vision_cache_mib, 0);
+    CHECK_OK(parse({ "--vision-device", "cpu", "--vision-async", "on",
+                     "--vision-cache-mib", "512" }, &c));
+    CHECK(c.vision_async);
+    CHECK_EQ(c.vision_cache_mib, 512);
+    CHECK_EQ(parse({ "--vision-cache-mib", "-1" }, &c), RAD_E_INVAL);
     CHECK_OK(parse({ "--vision-device", "gpu" }, &c));
     CHECK(!c.vision_cpu);
     CHECK_EQ(parse({ "--vision-device", "cuda" }, &c), RAD_E_INVAL);
@@ -707,6 +714,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
+        { "--vision-async", { "on" } }, { "--vision-cache-mib", { "128" } },
         { "--vision-device", { "cpu" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },

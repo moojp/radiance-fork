@@ -2383,9 +2383,6 @@ TEST(the_cache_trim_over_mixed_block_sizes_asks_for_entries) {
     CHECK_EQ(f.pc.trims[0], 8ll);
 }
 
-/* The encoder's counters move while a pass runs, not only when it ends: take_encodes publishes the
- * pass's start, both copies add the time since it, the item being encoded still counts as
- * pending, and the end publishes a total no smaller than what a reader saw during the pass. */
 TEST(cpu_vision_stages_the_selected_segment_without_device_input_storage) {
     Fixture f(4096, 64, 64);
     auto& enc = f.prog.encoder;
@@ -2396,7 +2393,7 @@ TEST(cpu_vision_stages_the_selected_segment_without_device_input_storage) {
     enc.max_patches = 128;
     const auto before = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom);
     const auto pinned = BatchBuilder::host_bytes(f.prog, f.cfg, f.kv.geom);
-    f.cfg.vision_cpu = true;
+    f.cfg.vision_cpu = f.cfg.vision_async = true;
     const auto after = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom);
     CHECK(after > 0 && after < before);
     CHECK_EQ(BatchBuilder::host_bytes(f.prog, f.cfg, f.kv.geom), pinned);
@@ -2416,6 +2413,123 @@ TEST(cpu_vision_stages_the_selected_segment_without_device_input_storage) {
     CHECK_EQ(std::memcmp(b->enc_pixels, it.pixels.data() + 16, 16 * sizeof(uint16_t)), 0);
 }
 
+TEST(async_vision_rechecks_the_cache_after_an_inflight_duplicate) {
+    Fixture f;
+    f.cfg.vision_cpu = f.cfg.vision_async = true;
+    f.cfg.vision_cache_mib = 1;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    std::shared_ptr<mm::Item> a, b;
+    f.submit_unencoded(160, 8, &a);
+    a->key_hi = 71;
+    a->n_seg = a->seg_rows = 1;
+    f.sch.step();
+    REQUIRE(f.sch.encodes_pending());
+    CHECK(f.sch.wait_for_encoder());
+    std::vector<std::shared_ptr<mm::Item>> jobs;
+    f.sch.take_encodes(&jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    f.submit_unencoded(160, 8, &b);
+    b->key_hi = 71;
+    b->n_seg = b->seg_rows = 1;
+    f.sch.step();
+    REQUIRE(f.sch.encodes_pending());
+    a->embd = {1, 2, 3};
+    f.sch.vision_cache_store(*a);
+    f.sch.encodes_done(1, 1);
+    f.sch.take_encodes(&jobs);
+    CHECK(jobs.empty());
+    CHECK(b->encoded);
+    CHECK(b->embd == a->embd);
+    f.sch.stop_encoder();
+    CHECK(!f.sch.wait_for_encoder());
+}
+
+TEST(vision_cache_skips_cancelled_oversize_and_auxiliary_outputs) {
+    for (int mode = 0; mode < 3; ++mode) {
+        Fixture f;
+        f.cfg.vision_cpu = true;
+        f.cfg.vision_cache_mib = 1;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        mm::Item prior;
+        prior.key_hi = 33;
+        prior.embd.resize(mode == 0 ? 600000 : 4);
+        if (mode == 1) prior.cancelled.store(true);
+        if (mode == 2) prior.aux_embd.resize(1);
+        f.sch.vision_cache_store(prior);
+        CHECK_EQ(prior.encoded, mode != 1);
+        std::shared_ptr<mm::Item> next;
+        f.submit_unencoded(160, 8, &next);
+        next->key_hi = prior.key_hi;
+        f.sch.step();
+        CHECK(f.sch.encodes_pending());
+        CHECK(!next->encoded);
+    }
+}
+
+TEST(async_vision_preserves_a_live_text_batch_and_wakes_on_stop) {
+    Fixture f(4096, 64, 64);
+    f.cfg.vision_async = f.cfg.vision_cpu = true;
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = enc.patch_dim = 4;
+    enc.merge = 1;
+    enc.max_patches = 128;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    f.submit(4, 16);
+    const RadBatch* text = f.sch.step();
+    REQUIRE(text);
+    const auto step = text->step;
+    const auto count = text->n_tok;
+    mm::Item it;
+    it.n_seg = 1;
+    it.grid_h = it.grid_w = it.rows_h = it.rows_w = 2;
+    it.seg_rows = it.n_patch = it.patch_dim = 4;
+    it.pixels.resize(16);
+    bool isolated = true;
+    std::thread worker([&] {
+        for (int i = 0; i < 8; ++i) {
+            const auto* b = f.sch.build_encoder({{ &it, 0, 1 }}, 100 + i, enc);
+            if (!b || b == text || !b->enc || b->step != 100 + i) isolated = false;
+        }
+    });
+    worker.join();
+    CHECK(isolated);
+    CHECK_EQ(text->step, step);
+    CHECK_EQ(text->n_tok, count);
+    CHECK_EQ(text->enc, 0);
+    f.commit_plain(10);
+    bool ready = true;
+    std::thread waiter([&] { ready = f.sch.wait_for_encoder(); });
+    f.sch.stop_encoder();
+    waiter.join();
+    CHECK(!ready);
+}
+
+TEST(vision_cache_evicts_the_oldest_payload_to_stay_within_budget) {
+    Fixture f;
+    f.cfg.vision_cpu = true;
+    f.cfg.vision_cache_mib = 1;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    for (int k = 1; k <= 2; ++k) {
+        mm::Item it;
+        it.key_hi = k;
+        it.embd.resize(300000, (uint16_t)k);
+        f.sch.vision_cache_store(it);
+    }
+    std::shared_ptr<mm::Item> a, b;
+    f.submit_unencoded(160, 8, &a);
+    f.submit_unencoded(160, 8, &b);
+    a->key_hi = 1;
+    b->key_hi = 2;
+    f.sch.step();
+    CHECK(!a->encoded);
+    CHECK(b->encoded);
+    CHECK_EQ(b->embd.size(), 300000u);
+}
+
+/* The encoder's counters move while a pass runs, not only when it ends: take_encodes publishes the
+ * pass's start, both copies add the time since it, the item being encoded still counts as
+ * pending, and the end publishes a total no smaller than what a reader saw during the pass. */
 TEST(an_encoder_pass_reads_busy_while_it_runs) {
     Fixture f;
     CHECK_OK(f.start());

@@ -857,8 +857,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    table, or a host without the memory, keeps it on the card",
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
+        opt_bool("--vision-async", "MODE",
+                "on|off: encode images on a worker thread with its\n"
+                "                                    own host context, so GPU steps continue while an image\n"
+                "                                    encodes. Needs --vision-device cpu",
+                &Config::vision_async, "on", "off"),
+        opt_int("--vision-cache-mib", "N",
+                "cap of the RAM cache of encoded-image embeddings, in MiB;\n"
+                "                                    0 = off. A repeat of an encoded image skips the tower",
+                &Config::vision_cache_mib, 0, INT64_MAX / ((int64_t)1 << 20)),
         opt_custom("--vision-device", "DEVICE",
-                "gpu (default) | cpu: synchronous vision tower execution. cpu uses pinned RAM",
+                "gpu (default) | cpu: vision tower execution. cpu uses pinned RAM",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     if (std::strcmp(v, "cpu") && std::strcmp(v, "gpu")) {
                         RAD_ERR("--vision-device takes gpu or cpu, not '%s'", v);

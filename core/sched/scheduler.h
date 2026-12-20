@@ -426,6 +426,9 @@ public:
      * to the counters with the time since it began (SchedMetrics::encode_items), and decode
      * interleave is armed when sequences are actively decoding. */
     void     encodes_done(int64_t items, int64_t patches, double wall_s = -1.0);
+    void vision_cache_store(mm::Item& it);
+    bool wait_for_encoder();
+    void stop_encoder();
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
@@ -941,6 +944,19 @@ private:
     int      n_deferred_ = 0;
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
+    std::condition_variable encoder_cv_;
+    bool encoder_stop_ = false;
+    bool vision_cache_hit(mm::Item& it);
+    struct VisionCacheEntry {
+        int64_t rows = 0;
+        uint64_t            key_hi = 0, key_lo = 0;
+        uint64_t            seq    = 0;              /* insertion clock, for LRU */
+        std::vector<uint16_t> embd;                  /* bf16 rows, n_rows x n_embd */
+    };
+    std::unordered_map<uint64_t, VisionCacheEntry> vcache_;
+    uint64_t vcache_clock_ = 0;
+    int64_t  vcache_bytes_ = 0;
+    int64_t  vcache_cap_   = 0;                      /* bytes; 0 off */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
     /* The effective prefix length admission could reuse for this request now, with the same
      * checkpoint, exact-grid, window and drafter-refill rules. Used before encoding to tell whether

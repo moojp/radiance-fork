@@ -980,6 +980,10 @@ int Engine::read_metadata() {
     const RadFileHeader& h = file_->header();
     meta_ = RadModelMeta{};
     meta_.arch_id = file_->str(h.arch_id);
+    if ((cfg_.vision_async || cfg_.vision_cache_mib) && !cfg_.vision_cpu) {
+        RAD_ERR("--vision-async and --vision-cache-mib require --vision-device cpu");
+        return RAD_E_INVAL;
+    }
     if (cfg_.vision_cpu) {
         if (cfg_.tp != 1 || !meta_.arch_id ||
             (std::strcmp(meta_.arch_id, "museglimmer") && std::strcmp(meta_.arch_id, "qwen4exp"))) {
