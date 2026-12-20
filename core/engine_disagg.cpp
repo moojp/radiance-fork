@@ -859,6 +859,10 @@ void Engine::drain_stream_imports_locked() {
             p.stream_failed.store(true, std::memory_order_release);
             continue;
         }
+        if (streams_drained && !streams_fenced) {
+            p.stream_failed.store(true, std::memory_order_release);
+            continue;
+        }
         bool failed = false;
         for (size_t r = 0; r < ranks_.size() && !failed; ++r) {
             for (size_t i = 0; i < lc.jobs.size(); ++i) {
