@@ -6387,6 +6387,71 @@ TEST(the_hybrid_takes_a_long_lookup_match_over_the_heads_proposal) {
     CHECK_EQ(n.sch.set_draft_hybrid(1), 0);
 }
 
+/* A long lookup match that only appears after the step in flight commits: its last tokens are
+ * a prefix of the current draft plus the target's bonus token. A step issued ahead cannot know
+ * which proposal (the head's drafts or the lookup's whole window) the next plan will verify, and
+ * the verify width changes the step's logits; so ahead is held back until that commit. */
+TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
+    auto setup = [](Fixture& f) {
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+        CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+    };
+    auto add_prompt = [](Fixture& f) {
+        auto r = std::make_unique<Request>();
+        r->id = f.next_id++;
+        r->max_tokens = 64;
+        r->ignore_eos = true;
+        r->speculation_fixed = true;
+        /* "11..18" at the start; unique middle; ending "11,12" so committing token 13 leaves
+         * the last three tokens "11,12,13" (a 3-token match, not yet a long one). */
+        r->prompt = { 11, 12, 13, 14, 15, 16, 17, 18 };
+        for (int i = 0; i < 24; ++i) r->prompt.push_back(2000 + i);
+        r->prompt.push_back(11);
+        r->prompt.push_back(12);
+        const uint64_t id = r->id;
+        CHECK_OK(f.sch.add(std::move(r)));
+        return id;
+    };
+
+    {
+        Fixture f;
+        setup(f);
+        const uint64_t id = add_prompt(f);
+        f.step_req();                       /* prefill */
+        f.commit(13);                       /* history now ends 11,12,13 */
+        CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
+        REQUIRE(f.sch.step() != nullptr);  /* decode step, the head's four drafts */
+        const StepEntry& e = f.sch.plan().e.front();
+        CHECK(!e.is_prefill);
+        CHECK(!e.ngram);
+        CHECK_EQ(e.n_spec, 4);
+        CHECK_EQ(e.draft[0], 14);
+        /* Accepting all four drafts + bonus 18 makes history end 11..18, matching the start. */
+        CHECK(f.sch.step_next() == nullptr);
+
+        /* After the commit the lookup match is real, and the next step takes its window. */
+        CHECK_OK(f.commit(18, 0, [](const StepEntry&) { return 4; }));
+        REQUIRE(f.sch.step() != nullptr);
+        const StepEntry& n = f.sch.plan().e.front();
+        CHECK(n.ngram);
+        CHECK_EQ(n.draft[0], 2000);
+    }
+    {
+        /* A draft that cannot complete the earlier pattern leaves ahead free to issue. */
+        Fixture f;
+        setup(f);
+        const uint64_t id = add_prompt(f);
+        f.step_req();
+        f.commit(13);
+        CHECK_OK(f.set_draft(id, { 99, 98, 97, 96 }));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.step_next() != nullptr);
+    }
+}
+
 TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
     Fixture f;
     f.add_derived("conv_idx", "conv_state_index", 256);

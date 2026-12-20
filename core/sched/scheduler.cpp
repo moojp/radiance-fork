@@ -1124,6 +1124,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     s.req->cvec_hold2.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
+    s.guard_ix.reset();
     s.suffix_ix.reset();
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
         RAD_DEBUG("prompt lookup: request %llu made %lld proposals, held back %lld (%lld drafts, "
@@ -3916,8 +3917,11 @@ const RadBatch* Scheduler::step_next_locked() {
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
-     * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
-     * is never entered and no step is held back from issuing ahead. */
+     * verifies the lookup's proposal next, which only step() can plan, after the commit. A match
+     * can also appear at the commit of the step in flight: its last tokens are a prefix of the
+     * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
+     * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
+     * entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
@@ -3930,6 +3934,14 @@ const RadBatch* Scheduler::step_next_locked() {
                 ++hybrid_unahead_;
                 return nullptr;
             }
+            if (!e.produces_token) continue;
+            const int h = hybrid_match_ - 1;
+            if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
+                e.n_spec > e.n_draft || !e.req) return nullptr;
+            const TokenSeq hist = history_of(*e.req);
+            auto& ix = s.guard_ix;
+            if (ix.owner() != e.req->id) ix.reset(e.req->id);
+            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) return nullptr;
         }
     }
 

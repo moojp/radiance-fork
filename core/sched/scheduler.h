@@ -117,6 +117,7 @@ struct SchedReq {
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
     NgramIndex ngram_ix;
+    NgramIndex guard_ix;
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
     LookupSeq  look;
