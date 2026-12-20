@@ -261,7 +261,7 @@ void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& r
     std::vector<uint8_t> hsm = bytes(sm), hres = bytes(res), hsblk = bytes(sblk);
     std::vector<uint8_t> hkv((size_t)(slots * row), 0xa5), hhost((size_t)(T * row), 0xa5);
     Dbuf dqkv(hqkv), dsm(hsm), dres(hres), dsblk(hsblk), dkv(hkv), dhost(hhost);
-    auto tens = [&](uint8_t* qp, uint8_t* sp, uint8_t* rp, uint8_t* bp, uint8_t* kp, uint8_t* hp) {
+    auto tens = [&](uint8_t* qp, void* sp, void* rp, void* bp, void* kp, void* hp) {
         return std::vector<RadTensor>{
             tensor(qp, RAD_BF16, { T, D }, { 2 * D, 1 }),
             tensor(qp + D * 2, RAD_BF16, { T, D }, { 2 * D, 1 }),
@@ -271,7 +271,7 @@ void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& r
     };
     std::vector<RadParam> ps = { pint("M", T), pint("head_dim", D), pint("n_head_kv", 1),
                                  pint("block_size", 1), pstr("kv_dtype", "fp8_ds") };
-    const int orc = run(o, tens(hqkv.data(), hsm.data(), res.data(), sblk.data(), hkv.data(),
+    const int orc = run(o, tens(hqkv.data(), sm.data(), res.data(), sblk.data(), hkv.data(),
                                 hhost.data()), ps);
     const int grc = run(g, tens(dqkv.p, dsm.p, dres.p, dsblk.p, dkv.p, dhost.p), ps);
     hipcheck(hipDeviceSynchronize(), "sync");
@@ -279,8 +279,8 @@ void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& r
     size_t kvd = 0, hostd = 0, resd = 0, sbd = 0;
     for (size_t i = 0; i < hkv.size(); ++i) kvd += gkv[i] != hkv[i];
     for (size_t i = 0; i < hhost.size(); ++i) hostd += ghost[i] != hhost[i];
-    for (size_t i = 0; i < hres.size(); ++i) resd += (as<int32_t>(gres)[i] != as<int32_t>(res)[i]);
-    for (size_t i = 0; i < hsblk.size(); ++i) sbd += (as<int32_t>(gsblk)[i] != as<int32_t>(sblk)[i]);
+    for (int64_t i = 0; i < slots; ++i) resd += (as<int32_t>(gres)[i] != res[(size_t)i]);
+    for (int64_t i = 0; i < slots; ++i) sbd += (as<int32_t>(gsblk)[i] != sblk[(size_t)i]);
     report(fmt("kv_store_streamed_fp8ds T=%lld slots=%lld", (long long)T, (long long)slots),
            orc == RAD_OK && grc == RAD_OK && kvd == 0 && hostd == 0 && resd == 0 && sbd == 0,
            fmt("orc=%d grc=%d ring %zu mirror %zu res %zu slot_block %zu", orc, grc, kvd, hostd,
