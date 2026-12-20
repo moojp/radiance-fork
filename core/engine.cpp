@@ -2448,6 +2448,13 @@ int Engine::stream_probe_issue(const RadBatch* b) {
                     rad_dev_last_error());
             return RAD_E_STATE;
         }
+        /* The copy above already captured this step's overflow latch. Clear it right behind the
+         * copy, before issue_ahead() can enqueue the next resolve on the same stream; clearing it
+         * later in stream_probe_take() would erase an ahead step's overflow before its copy. */
+        if (rad_memset_async(sv->ctl + 3, 0, 4, st) < 0) {
+            RAD_ERR("kv streaming: could not clear the overflow latch: %s", rad_dev_last_error());
+            return RAD_E_STATE;
+        }
     }
     return RAD_OK;
 }
@@ -2460,7 +2467,6 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     if (!b || !stream_ctl_p_ || b->n_kv_groups <= 0) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_prev_.size() < n) stream_prev_.assign(n, StreamRead{});
-    RadStream st = ranks_[0]->ctx.stream();
     bool       overflowed = false;
     std::string overflow_why;
     for (size_t i = 0; i < n; ++i) {
@@ -2507,7 +2513,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         (void)sched_.fail_prefilling(overflow_why.c_str());
         for (size_t i = 0; i < n; ++i) {
             const RadKVStream* sv = b->kv[i].stream;
-            if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+            if (sv && sv->ctl) {
+                /* The card latch was already cleared in stream_probe_issue() behind this step's
+                 * copy; clear the host edge detector with it so a later overflow is reported. */
+                stream_prev_[i].overflow = false;
+            }
         }
     }
     return RAD_OK;
