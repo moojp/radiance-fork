@@ -241,13 +241,18 @@ int Engine::run_encodes() {
         const std::vector<int> tp_cards = rank_devices();
         TpStepLock tp_lock(tp_cards, !tp_cards.empty());
         RAD_TRY(prepare_release(b));
-        /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the card's pixel staging exactly
+        auto read_plane = [&](void* dst, const void* src, int64_t bytes) -> int {
+            if (!cfg_.vision_cpu) return rad_memcpy_async(dst, src, bytes, r0.ctx.stream());
+            std::memcpy(dst, src, (size_t)bytes);
+            return RAD_OK;
+        };
+        /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the pixel staging exactly
          * as the pass reads it, so a bad upload is visible without a host probe. */
         if (dump_dir && *dump_dir && b->enc_pixels && b->enc_n_patch > 0) {
             const int64_t nbytes = (int64_t)b->enc_n_patch * enc.patch_dim *
                                    (int64_t)sizeof(uint16_t);
             std::vector<char> pix((size_t)nbytes);
-            if (rad_memcpy_async(pix.data(), b->enc_pixels, nbytes, r0.ctx.stream()) >= 0) {
+            if (read_plane(pix.data(), b->enc_pixels, nbytes) >= 0) {
                 rad_stream_sync(r0.ctx.stream());
                 char path[512];
                 std::snprintf(path, sizeof path, "%s/mm_pix.%016llx%016llx.raw", dump_dir,
@@ -365,14 +370,12 @@ int Engine::run_encodes() {
             }
             int copy_rc = RAD_OK;
             if (plane_bytes > 0) {
-                copy_rc = rad_memcpy_async(host, out, plane_bytes, r0.ctx.stream());
+                copy_rc = read_plane(host, out, plane_bytes);
                 for (int tap = 0; tap < enc.n_aux && copy_rc >= 0; ++tap)
-                    copy_rc = rad_memcpy_async(host + plane_bytes * (1 + tap), aux[tap],
-                                               plane_bytes, r0.ctx.stream());
+                    copy_rc = read_plane(host + plane_bytes * (1 + tap), aux[tap], plane_bytes);
             }
             if (copy_rc >= 0 && have_span)
-                copy_rc = rad_memcpy_async(host + plane_bytes * (1 + enc.n_aux), span_ptr,
-                                           span_bytes, r0.ctx.stream());
+                copy_rc = read_plane(host + plane_bytes * (1 + enc.n_aux), span_ptr, span_bytes);
             if (copy_rc < 0) return finish_copies(copy_rc);
             RAD_TRY(finish_copies(RAD_OK));
         } else {

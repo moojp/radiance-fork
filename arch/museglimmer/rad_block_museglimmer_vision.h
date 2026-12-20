@@ -87,10 +87,10 @@ namespace arch {
  * refused rather than served by a fragment-order tile that the mapped tier cannot read. */
 struct MuseVisionAct {
     rad_buf q = 0, s = 0;
-    int declare(RadBuilder* b, Names& nm, const char* name, int64_t rows, int64_t n) {
+    int declare(RadBuilder* b, Names& nm, const char* name, int64_t rows, int64_t n, int dom) {
         if (n % RAD_SCALE_GROUP) return RAD_E_SHAPE;
-        q = decl_b(b, nm.f("%s.q", name), RAD_I8, { rows, n });
-        s = decl_b(b, nm.f("%s.s", name), RAD_F32, { rows, n / RAD_SCALE_GROUP });
+        q = decl_b(b, nm.f("%s.q", name), RAD_I8, { rows, n }, RAD_BUF_TRANSIENT, dom);
+        s = decl_b(b, nm.f("%s.s", name), RAD_F32, { rows, n / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT, dom);
         return q && s ? RAD_OK : RAD_E_INVAL;
     }
 };
@@ -506,22 +506,25 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
 
     /* ---- activations. `mh` holds the merged rows: `pixtral_merge` folds each 2x2 block's four
      * patch rows into one row of mm * width in the reference's pixel_shuffle layout, and the
-     * adapter's first layer reads it. */
-    b_x   = decl_b(b, nm.f("v.x"),   RAD_BF16, { P, width });
-    b_h   = decl_b(b, nm.f("v.h"),   RAD_BF16, { P, width });
-    b_p   = decl_b(b, nm.f("v.p"),   RAD_BF16, { P, width });
-    b_qkv = decl_b(b, nm.f("v.qkv"), RAD_BF16, { P, 3 * width });
-    b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width });
-    b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
-    b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
-    b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
-    b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
-    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
-    b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
-    b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });
-    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
+     * adapter's first layer reads it.
+     *
+     * With --vision-device cpu, only the encoded rows need to reach the device. */
+    const int dom = ctx->vision_host ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+    b_x   = decl_b(b, nm.f("v.x"),   RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_h   = decl_b(b, nm.f("v.h"),   RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_p   = decl_b(b, nm.f("v.p"),   RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_qkv = decl_b(b, nm.f("v.qkv"), RAD_BF16, { P, 3 * width }, RAD_BUF_TRANSIENT, dom);
+    b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width }, RAD_BUF_TRANSIENT, dom);
+    b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff }, RAD_BUF_TRANSIENT, dom);
+    b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P }, RAD_BUF_TRANSIENT, dom);
+    b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P }, RAD_BUF_TRANSIENT, dom);
+    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P }, RAD_BUF_TRANSIENT, dom);
+    b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 }, RAD_BUF_TRANSIENT, dom);
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }, RAD_BUF_TRANSIENT, dom) : 0;
+    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width }, RAD_BUF_TRANSIENT, dom);
+    b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff }, RAD_BUF_TRANSIENT, dom);
+    b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff }, RAD_BUF_TRANSIENT, dom);
+    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd }, RAD_BUF_TRANSIENT, dom);
     if (!b_x || !b_h || !b_p || !b_qkv || !b_att || !b_ff || !b_idx || !b_inv || !b_pos || !b_cuw ||
         (video_pool > 1 && !b_vcrd) || !b_mh || !b_m1 || !b_m2 || !b_out)
         return RAD_E_INVAL;
@@ -531,11 +534,11 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
         width_i8 |= l.qkv.quant || l.proj.quant || l.up.quant;
         ff_i8 |= l.down.quant;
     }
-    if (width_i8) RAD_ARCH_TRY(a_width.declare(b, nm, "v.i8_width", P, width));
-    if (ff_i8) RAD_ARCH_TRY(a_ff.declare(b, nm, "v.i8_ff", P, ff));
-    if (a1.quant) RAD_ARCH_TRY(a_merged.declare(b, nm, "v.i8_merged", R, mm * width));
+    if (width_i8) RAD_ARCH_TRY(a_width.declare(b, nm, "v.i8_width", P, width, dom));
+    if (ff_i8) RAD_ARCH_TRY(a_ff.declare(b, nm, "v.i8_ff", P, ff, dom));
+    if (a1.quant) RAD_ARCH_TRY(a_merged.declare(b, nm, "v.i8_merged", R, mm * width, dom));
     if (a2.quant || proj.quant)
-        RAD_ARCH_TRY(a_projector.declare(b, nm, "v.i8_projector", R, proj_ff));
+        RAD_ARCH_TRY(a_projector.declare(b, nm, "v.i8_projector", R, proj_ff, dom));
 
     auto lnorm = [&](int64_t rows, int64_t n, double e, rad_weight w, rad_weight bias) -> rad_op {
         return RAD_OP(b, "layernorm",

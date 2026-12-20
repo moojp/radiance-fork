@@ -596,6 +596,27 @@ TEST(museglimmer_refuses_a_position_grid_past_its_bounds) {
 
 /* An encoder pass issues the tower and nothing else, over two 8 x 4 frames (two windows each);
  * the rotary reads the order op's positions and each attention its own segment bounds. */
+TEST(museglimmer_cpu_vision_changes_only_tower_buffer_domains) {
+    MetaKV mk = with_vision(muse_meta());
+    RadBuilder gpu, cpu;
+    RadBuildCtx ctx = muse_ctx(0, 1, 64);
+    REQUIRE_EQ(museglimmer::declare(&gpu, mk.meta(), &ctx), RAD_OK);
+    ctx.vision_host = 1;
+    REQUIRE_EQ(museglimmer::declare(&cpu, mk.meta(), &ctx), RAD_OK);
+    REQUIRE_EQ(cpu.bufs.size(), gpu.bufs.size());
+    int changed = 0;
+    for (size_t i = 0; i < cpu.bufs.size(); ++i) {
+        const auto& buf = cpu.bufs[i];
+        CHECK_EQ(buf.name, gpu.bufs[i].name);
+        if (buf.d.domain == gpu.bufs[i].d.domain) continue;
+        CHECK(buf.name.find("v.") == 0);
+        CHECK(buf.d.domain == RAD_DOMAIN_HOST);
+        ++changed;
+    }
+    CHECK(changed > 0);
+    CHECK(cpu.bufs.at(cpu.encoder.out - 1).d.domain == RAD_DOMAIN_HOST);
+}
+
 TEST(a_museglimmer_encoder_pass_issues_the_tower_and_nothing_else) {
     MetaKV mk = with_vision(muse_meta());
     RadBuilder b;

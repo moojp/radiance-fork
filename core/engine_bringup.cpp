@@ -980,6 +980,14 @@ int Engine::read_metadata() {
     const RadFileHeader& h = file_->header();
     meta_ = RadModelMeta{};
     meta_.arch_id = file_->str(h.arch_id);
+    if (cfg_.vision_cpu) {
+        if (cfg_.tp != 1 || !meta_.arch_id ||
+            (std::strcmp(meta_.arch_id, "museglimmer") && std::strcmp(meta_.arch_id, "qwen4exp"))) {
+            RAD_ERR("--vision-device cpu requires TP1 and museglimmer or qwen4exp");
+            return RAD_E_UNSUPPORTED;
+        }
+        cfg_.tower_placement = TablePlacement::Ram;
+    }
     meta_.name    = file_->str(h.model_name);
     meta_.quant   = file_->str(h.quant);
 
@@ -1214,6 +1222,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.draft_tree = draft_tree_ ? 1 : 0;
     bc.trunk_shard = trunk_shard_;
     bc.attn_shard = attn_shard_;
+    bc.vision_host = cfg_.vision_cpu;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */

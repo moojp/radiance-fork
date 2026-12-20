@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -231,7 +231,8 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, vision_host), (size_t)240);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)248);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;

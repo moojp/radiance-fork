@@ -4233,6 +4233,32 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
 /* --vision-tower-placement ram: every tower unit goes to the pinned pool, read in place, before
  * any strategy runs, so a weights budget sized for the text model alone still plans and keeps the
  * text model on the card. Vram keeps the tower with the other weights. */
+TEST(cpu_vision_requires_host_kernels_and_leaves_the_text_trunk_on_device) {
+    Fixture f;
+    build_dense_lookup(f, 2, 4 * MiB);
+    const size_t first = f.prog.weights.size();
+    const size_t op = f.prog.ops.size();
+    add_tower(f, 2, 3, 2 * MiB);
+    Config cfg = make_config("all_vram", 10);
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = 8;
+    cfg.vision_cpu = true;
+    Plan rejected;
+    CHECK_EQ(run_plan(f.prog, cfg, &rejected), RAD_E_UNSUPPORTED);
+    for (size_t i = op; i < f.prog.ops.size(); ++i)
+        f.prog.ops[i].bands[0].dom[RAD_DOMAIN_HOST].row = &g_host_row;
+    Plan plan;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &plan), RAD_OK);
+    CHECK_EQ(plan.tower_host_bytes, 8 * MiB);
+    for (size_t w = 1; w < f.prog.weights.size(); ++w) {
+        if (w < first) CHECK(plan.weight[w].tier == Tier::VRAM);
+        else {
+            CHECK(plan.weight[w].site == Site::Host);
+            CHECK(plan.weight[w].tier == Tier::HostPinned);
+        }
+    }
+}
+
 TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     Fixture f;
     build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);

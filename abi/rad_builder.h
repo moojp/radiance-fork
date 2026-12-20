@@ -356,6 +356,10 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* --vision-device cpu: the encoder towers declare their activation buffers in the host domain
+     * (RAD_DOMAIN_HOST), so the tower's ops run host kernels and an image never touches the card.
+     * 0, the zero-initialised default, keeps the tower on the device. */
+    int      vision_host;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

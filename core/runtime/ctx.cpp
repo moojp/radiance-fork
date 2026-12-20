@@ -469,6 +469,15 @@ int Ctx::bind_ops() {
             }
             if (all_host) dom = RAD_DOMAIN_HOST;
         }
+        /* Weightless encoder ops (e.g. rope) also consume the host buffers.
+         * Never dispatch an incompatible weighted op against host activations. */
+        if (program_->ctx.vision_host && oi.host_only_bufs && !oi.optional_declined && !oi.lora_declined) {
+            if (!oi.weights.empty() && dom != RAD_DOMAIN_HOST) {
+                RAD_ERR("--vision-device cpu: incompatible host placement for '%s'", oi.op.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+            dom = RAD_DOMAIN_HOST;
+        }
         op_domain_[i].store((uint8_t)dom, std::memory_order_relaxed);
         if (oi.optional_declined || oi.lora_declined) continue;
 

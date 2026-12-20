@@ -321,6 +321,7 @@ struct OpInfo {
      * arena). On a GPU, a RAD_DOMAIN_HOST kernel cannot dereference device pointers, so the
      * planner must not place this op's weights on Site::Host. */
     bool                  device_bufs = false;
+    bool                  host_only_bufs = false;  /* at least one buffer, all on host */
 };
 
 struct KVGroupInfo {
@@ -1221,6 +1222,7 @@ struct Config {
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
      * image, and its VRAM goes to the KV cache. */
     TablePlacement tower_placement = TablePlacement::Vram;
+    bool vision_cpu = false;  /* synchronous CPU encoder, independent of the text trunk */
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */

@@ -830,6 +830,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    table, or a host without the memory, keeps it on the card",
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
+        opt_custom("--vision-device", "DEVICE",
+                "gpu (default) | cpu: synchronous vision tower execution. cpu uses pinned RAM",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (std::strcmp(v, "cpu") && std::strcmp(v, "gpu")) {
+                        RAD_ERR("--vision-device takes gpu or cpu, not '%s'", v);
+                        return false;
+                    }
+                    c->vision_cpu = !std::strcmp(v, "cpu");
+                    return true;
+                },
+                [](const Config& c) { return std::string(c.vision_cpu ? "cpu" : "gpu"); }),
         opt_custom("--vision-tower-placement", "WHERE",
                 "vram (default) | ram: where the encoder towers live (the\n"
                 "                                    vision tower; the audio encoder too). ram pins them in host\n"

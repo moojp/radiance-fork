@@ -400,7 +400,7 @@ int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeo
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
     if (m.mm < 0) return -1;
-    return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
+    return b.set_.dev_bytes + m.mm + (cfg.vision_cpu ? 0 : m.pix + m.crd + m.cu);
 }
 
 int64_t BatchBuilder::host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
@@ -595,6 +595,10 @@ int BatchBuilder::alloc_media() {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RAD_TRY(rad_dev_set(ranks_[r].device));
         mm_dev_[r]        = rad_dev_alloc(mm_bytes, RAD_MEM_DEVICE);
+        if (cfg_.vision_cpu) {
+            if (!mm_dev_[r]) return RAD_E_NOMEM;
+            continue;
+        }
         enc_pix_dev_[r]   = rad_dev_alloc(pix_bytes, RAD_MEM_DEVICE);
         enc_coord_dev_[r] = rad_dev_alloc(crd_bytes, RAD_MEM_DEVICE);
         enc_cu_dev_[r]    = rad_dev_alloc(cu_bytes, RAD_MEM_DEVICE);
@@ -1850,7 +1854,8 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             at += np;
         }
     }
-    for (size_t r = 0; r < ranks_.size(); ++r) {
+    // CPU passes read pinned staging directly until the synchronous pass returns.
+    for (size_t r = 0; !cfg_.vision_cpu && r < ranks_.size(); ++r) {
         RadStream st = ranks_[r].stream;
         if (rad_memcpy_async(enc_pix_dev_[r], enc_pix_host_,
                              n_patch * enc_dim * (int64_t)sizeof(uint16_t), st) < 0 ||
@@ -1887,10 +1892,10 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.kv = o.kv[r].data();
         B.enc = (int32_t)enc_mod;
         B.enc_n_patch = n_patch;
-        B.enc_pixels = enc_pix_dev_[r];
-        B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
+        B.enc_pixels = cfg_.vision_cpu ? enc_pix_host_ : enc_pix_dev_[r];
+        B.enc_coord = cfg_.vision_cpu ? enc_coord_host_ : static_cast<const int32_t*>(enc_coord_dev_[r]);
         B.enc_n_seg = n_seg;
-        B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[r]);
+        B.enc_cu = cfg_.vision_cpu ? enc_cu_host_ : static_cast<const int32_t*>(enc_cu_dev_[r]);
         B.enc_max_seg = (int32_t)max_seg;
         B.enc_seg_h = enc_seg_h_host_.data();
         B.enc_seg_w = enc_seg_w_host_.data();

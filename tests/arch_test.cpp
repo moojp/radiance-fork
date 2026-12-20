@@ -4970,6 +4970,30 @@ TEST(flashnext_tp3_zeroes_the_third_ranks_attention_and_splits_gdn_heads_unevenl
     }
 }
 
+TEST(qwen4exp_cpu_vision_declares_host_activations) {
+    RadModelMeta meta = qwen4exp_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    for (size_t i = 0; i < sizeof(k_vl_keys) / sizeof(k_vl_keys[0]); ++i) {
+        if (std::strncmp(k_vl_keys[i], "vision_config.", 14) != 0) continue;
+        keys.push_back(k_vl_keys[i]);
+        vals.push_back(std::strcmp(k_vl_keys[i], "vision_config.out_hidden_size") == 0
+                       ? "2560" : k_vl_vals[i]);
+    }
+    meta.n_kv = (int)keys.size();
+    meta.kv_key = keys.data();
+    meta.kv_val = vals.data();
+    RadBuilder b;
+    RadBuildCtx ctx = qwen4exp_ctx();
+    ctx.max_enc_patches = 1024;
+    ctx.vision_host = 1;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    REQUIRE(b.encoder.out != 0);
+    CHECK(b.bufs.at(b.encoder.out - 1).d.domain == RAD_DOMAIN_HOST);
+    for (const auto& buf : b.bufs)
+        if (buf.name.find("v.") == 0) CHECK(buf.d.domain == RAD_DOMAIN_HOST);
+}
+
 TEST(a_vision_container_declares_the_tower_when_the_engine_asks_for_it) {
     /* With no encoder budget the tower is not declared, whatever the container carries. */
     {
