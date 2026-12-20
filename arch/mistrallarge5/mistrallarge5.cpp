@@ -534,33 +534,50 @@ static WideWrite::Src write_src(Names& nm, int i, const char* conn) {
  * at its own layer, its weights under `mtp_layers.0` and its declared names under the `mtp` scope.
  * Declared after the trunk's head, in the order draft_pass issues it. */
 /* Read ranked token ids; zero rows means all usable ids. */
-static int read_draft_vocab(const RadModelMeta* meta, const Geom& g, std::vector<int32_t>* out) {
+static int read_draft_vocab(const RadModelMeta* meta, const Geom& g, std::vector<int32_t>* out,
+                            int rank = 0, int world = 1, int64_t default_rows = 0,
+                            bool mult16 = true) {
     out->clear();
     const char* path = rad_param_gets(meta->options, meta->n_options, "draft-vocab", "");
     if (!path || !*path) return RAD_OK;
-    const int64_t want = rad_param_geti(meta->options, meta->n_options, "draft-vocab-rows", 0);
+    const int64_t want = rad_param_geti(meta->options, meta->n_options, "draft-vocab-rows",
+                                        default_rows);
     std::ifstream f(path);
     if (!f) {
         fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' cannot be read\n", path);
         return RAD_E_INVAL;
     }
+    std::vector<int32_t> ranked;
     std::vector<uint8_t> seen((size_t)g.n_vocab_all, 0);
-    for (long long id; (want <= 0 || (int64_t)out->size() < want) && (f >> id);)
+    for (long long id; (want <= 0 || (int64_t)ranked.size() < want) && (f >> id);)
         if (id >= 0 && id < (long long)g.n_vocab_all && !seen[(size_t)id]) {
             seen[(size_t)id] = 1;
-            out->push_back((int32_t)id);
+            ranked.push_back((int32_t)id);
         }
-    if ((int64_t)out->size() < Ml5Mtp::kDraftTopR) {
+    if (world > 1) {
+        const size_t n = ranked.size() / (size_t)world * (size_t)world;
+        if (n < (size_t)world) {
+            fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' holds fewer than %d usable ids\n",
+                    path, world);
+            return RAD_E_INVAL;
+        }
+        out->reserve(n / (size_t)world);
+        for (size_t i = (size_t)rank; i < n; i += (size_t)world) out->push_back(ranked[i]);
+        std::sort(out->begin(), out->end());
+        return RAD_OK;
+    }
+    if ((int64_t)ranked.size() < Ml5Mtp::kDraftTopR) {
         fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' has too few usable ids\n", path);
         return RAD_E_INVAL;
     }
-    const size_t n = out->size() / 16 * 16;
+    const size_t n = mult16 ? (ranked.size() / 16 * 16) : ranked.size();
     if (n < (size_t)Ml5Mtp::kDraftTopR) {
         out->clear();
         return RAD_OK;
     }
-    out->resize(n);
-    std::sort(out->begin(), out->end());
+    ranked.resize(n);
+    std::sort(ranked.begin(), ranked.end());
+    *out = std::move(ranked);
     return RAD_OK;
 }
 
@@ -576,17 +593,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.head = m.head;
     w.act = m.act;
     w.route = m.route;
-    RAD_ARCH_TRY(read_draft_vocab(meta, g, &m.draft_vocab));
-
     const char* q2_opt = rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
     const bool q2_off = std::strcmp(q2_opt, "off") == 0 ||
                         (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !vocab_head_sharded(g));
-    if (q2_off && ctx->draft_coupling) {
-        fprintf(stderr, "radiance: mistrallarge5: --draft-coupling on requires the 2-bit MTP "
-                        "draft head (incompatible with mtp-draft-head-q2=%s)\n", q2_opt);
-        return RAD_E_UNSUPPORTED;
-    }
     if (!q2_off && mtp_draft_head_q2(b, Ml5Mtp::head_name(m.mtp.nm), m.nm.ckpt("output.weight"))) {
+        RAD_ARCH_TRY(read_draft_vocab(meta, g, &m.draft_vocab));
         const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
         const bool sl = !m.draft_vocab.empty() && !vocab_head_sharded(g);
         if (!m.draft_vocab.empty() && !sl)
@@ -625,14 +636,36 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
             if (!w.couple_draws || !w.couple_state) return RAD_E_INVAL;
         }
     } else {
-        if (ctx->draft_coupling) {
-            fprintf(stderr, "radiance: mistrallarge5: --draft-coupling on requires mtp.draft_head.weight "
-                            "(U2) in the container\n");
-            return RAD_E_UNSUPPORTED;
+        RAD_ARCH_TRY(read_draft_vocab(meta, g, &m.draft_vocab, g.rank, g.world, 49152, false));
+        w.coupled = ctx->draft_coupling != 0;
+        if (w.coupled) {
+            const int64_t S = g.max_seqs, R = Ml5Mtp::kDraftTopR;
+            w.didx = decl_b(b, m.mtp.nm.f("didx"), RAD_I32, { S, R });
+            w.dval = decl_b(b, m.mtp.nm.f("dval"), RAD_F32, { S, R });
+            if (!w.didx || !w.dval) return RAD_E_INVAL;
+            if (g.world > 1) {
+                w.dpair = decl_b(b, m.mtp.nm.f("dpair"), RAD_F32, { S, 2 * R });
+                w.dgath = decl_b(b, m.mtp.nm.f("dgath"), RAD_F32, { S, (int64_t)g.world * 2 * R });
+                if (!w.dpair || !w.dgath) return RAD_E_INVAL;
+            }
+            w.couple_draws = decl_b(b, m.mtp.nm.f("mtp_couple_draws"), RAD_U32,
+                                    { S, (int64_t)RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+            w.couple_state = decl_b(b, m.mtp.nm.f("mtp_couple_state"), RAD_U32,
+                                    { g.max_spec, S, (int64_t)RAD_MTP_COUPLE_STATE_WORDS },
+                                    RAD_BUF_PERSIST);
+            if (!w.couple_draws || !w.couple_state) return RAD_E_INVAL;
+            if (!m.draft_vocab.empty()) {
+                /* Draft directly over the trunk's output.weight (bf16 or i8*bf16[1x128]). */
+                w.head_src = m.nm.f("output.weight");
+                w.vocab = m.draft_vocab;
+                w.sl_ids = decl_b(b, m.mtp.nm.f("draft_vocab"), RAD_I32,
+                                  { (int64_t)w.vocab.size() }, RAD_BUF_PERSIST);
+                if (!w.sl_ids) return RAD_E_INVAL;
+            }
+        } else if (!m.draft_vocab.empty()) {
+            rad_note(b, "mistrallarge5: draft-vocab on a non-U2 draft head requires "
+                        "--draft-coupling on; using the whole vocabulary");
         }
-        if (!m.draft_vocab.empty())
-            rad_note(b, "mistrallarge5: draft-vocab is set but the model holds no 2-bit draft "
-                        "head; the MTP head drafts over the whole vocabulary");
     }
 
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));

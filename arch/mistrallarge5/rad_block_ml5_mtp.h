@@ -57,6 +57,8 @@ struct Ml5Mtp {
         rad_weight token = 0, head = 0;
         ActQ       act{}, route{};
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
+        bool       coupled = false;  /* non-U2 --draft-coupling on: shortlist + coupled proposal */
+        const char* head_src = nullptr; /* shortlist weight source (mtp.output.weight or output.weight) */
         /* Optional 2-bit draft head + rerank + coupling buffers (0 = use full logits_gemm). */
         rad_buf    dq = 0, ds = 0, dsum = 0, dlog = 0, didx = 0, dval = 0;
         rad_buf    dpair = 0, dgath = 0;
@@ -91,6 +93,10 @@ struct Ml5Mtp {
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
     LinearQ eh{};
     DraftHeadQ2 dhead{};
+    DraftTopK   sl_topk{};
+    rad_weight  sl_head = 0;
+    rad_buf     sl_logits = 0;
+    rad_op      op_sl_head = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0;
     rad_op op_en_q = 0, op_en_ar = 0, op_en_ar_q = 0, op_hn_q = 0;
     rad_op op_resid = 0, op_sel_x = 0, op_sel_b = 0, op_ar_ffn = 0;
@@ -404,20 +410,68 @@ struct Ml5Mtp {
                 }
             }
         } else {
-            op_head = rw(b, RAD_OP(b, "logits_gemm",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                              RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_WEIGHTS(w.head)),
-                         { hidden }, { w.logits });
-            if (!op_head) return RAD_E_INVAL;
+            if (w.coupled && !w.vocab.empty()) {
+                const int64_t n = (int64_t)w.vocab.size();
+                if (!w.head_src || n < 1 || !w.sl_ids) return RAD_E_INVAL;
+                sl_head = decl_view(b, head_name(nm), w.head_src, nullptr,
+                                    weight_codes_dtype(b, w.head_src, RAD_BF16), { n, E },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+                if (!sl_head) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_weight_row_order(b, sl_head, w.vocab.data(), n));
+                sl_logits = decl_b(b, nm.f("draft_logits"), RAD_F32, { g.max_logit_rows, n });
+                if (!sl_logits) return RAD_E_INVAL;
+                op_sl_head = rw(b, RAD_OP(b, "logits_gemm",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                                     RAD_INT("n_vocab", n), RAD_INT("n_embd", E),
+                                                     RAD_STR("dtype", "bf16")),
+                                          RAD_WEIGHTS(sl_head)),
+                                { hidden }, { sl_logits });
+                if (!op_sl_head) return RAD_E_INVAL;
+            } else {
+                op_head = rw(b, RAD_OP(b, "logits_gemm",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                                  RAD_INT("n_vocab", g.n_vocab),
+                                                  RAD_INT("n_embd", E),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_WEIGHTS(w.head)),
+                             { hidden }, { w.logits });
+                if (!op_head) return RAD_E_INVAL;
+            }
+            if (w.coupled) {
+                if (!w.didx || !w.dval || !w.couple_draws || !w.couple_state ||
+                    g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS)
+                    return RAD_E_UNSUPPORTED;
+                if (!rad_op_declared(b, "mtp_couple_propose")) {
+                    fprintf(stderr, "radiance: mistrallarge5: load spechub kernels for "
+                                    "--draft-coupling on\n");
+                    return RAD_E_UNSUPPORTED;
+                }
+                const int64_t S = g.max_seqs, R = kDraftTopR;
+                const bool split = g.world > 1;
+                const int64_t n_cols = sl_head ? (int64_t)w.vocab.size() : g.n_vocab;
+                RAD_ARCH_TRY(sl_topk.declare_merge(b, g, S, n_cols, R, "f32", "f32", split,
+                                                   sl_head ? sl_logits : w.logits,
+                                                   w.didx, w.dval, w.dpair, w.dgath,
+                                                   sl_head ? w.sl_ids : 0));
+                for (int rd = 1; rd <= g.max_spec; ++rd) {
+                    op_couple[rd - 1] = rw(
+                        b, RAD_OP(b, "mtp_couple_propose",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, S),
+                                             RAD_INT("n_vocab", g.n_vocab_all),
+                                             RAD_INT("round", rd),
+                                             RAD_INT("max_rounds", g.max_spec)),
+                                  RAD_NOWEIGHTS),
+                        { w.didx, w.dval, w.couple_draws }, { w.didx, w.couple_state });
+                    if (!op_couple[rd - 1]) return RAD_E_INVAL;
+                }
+            }
         }
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
         dd.depth = (int)g.max_spec;
         dd.mask_token = -1;
-        if (q2) {
+        if (q2 || w.coupled) {
             dd.proposal = w.didx;
             dd.proposal_pitch = kDraftTopR;
         }
@@ -545,7 +599,26 @@ struct Ml5Mtp {
                             RAD_B(w.couple_state));
             }
         } else {
-            RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+            if (op_sl_head) {
+                upload_vocab(c);
+                RAD_ISSUE_N(c, op_sl_head, L, brows(hidden, L), RAD_W(sl_head),
+                            brows(sl_logits, L));
+            } else {
+                RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+            }
+            if (w.coupled) {
+                const int rd = batch->draft_pass < 0 ? 1 : batch->draft_pass;
+                if (rd < 1 || rd > (int)g.max_spec) {
+                    rad_step_fail(c, "mistrallarge5: a coupled MTP pass outside the declared draft depth");
+                    return;
+                }
+                sl_topk.step_topk(c, L, op_sl_head ? sl_logits : w.logits, w.didx, w.dval, w.dpair,
+                                  sl_head ? w.sl_ids : 0);
+                sl_topk.step_merge(c, L, w.dpair, w.dgath, w.didx, w.dval);
+                RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(w.didx, L), brows(w.dval, L),
+                            praw(batch->seq_ids, RAD_I32, batch->n_seq), brows(w.couple_draws, L),
+                            RAD_B(w.couple_state));
+            }
         }
     }
 
