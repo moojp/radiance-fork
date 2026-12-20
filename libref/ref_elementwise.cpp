@@ -454,13 +454,26 @@ int ref_window_order(const RadArgs* a, RadStream) {
     const RadTensor *crd = &a->t[0], *cu = &a->t[1];
     RadTensor *idx = const_cast<RadTensor*>(&a->t[2]), *inv = const_cast<RadTensor*>(&a->t[3]),
               *pos = const_cast<RadTensor*>(&a->t[4]), *cuw = const_cast<RadTensor*>(&a->t[5]);
-    const int64_t M = p_int(a, "M", 0);
+    const int64_t capacity = p_int(a, "M", 0);
     const int64_t win = p_int(a, "window", 0);
-    if (M <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M) return RAD_E_SHAPE;
-    if (numel(cu) < 2 || numel(idx) < M || numel(inv) < M || numel(pos) < 2 * M ||
-        numel(cuw) < M + 1)
+    if (capacity <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] <= 0)
         return RAD_E_SHAPE;
+    // The encoder narrows the pass and exposes only n_windows + 1 boundaries.
+    const int64_t M = std::min<int64_t>(capacity, crd->shape[1]);
+    const int64_t limit = std::min<int64_t>(numel(cuw), M + 1);
     const int64_t P = crd->shape[1];
+    if (numel(cu) < 2 || numel(idx) < P || numel(inv) < P || numel(pos) < 2 * P ||
+        limit < 2)
+        return RAD_E_SHAPE;
+    // A [2, patches] view retains the encoder arena's full plane pitch.
+    // RoPE reads the second component at that pitch, including on short passes.
+    const int64_t pitch = pos->rank == 2 ? pos->stride[0] : P;
+    if (pos->rank == 2) {
+        if (pos->shape[0] < 2 || pos->shape[1] < P || pos->stride[1] != 1 || pitch < P)
+            return RAD_E_SHAPE;
+    } else if (pos->rank != 1 || pos->stride[0] != 1 || numel(pos) < 2 * P) {
+        return RAD_E_SHAPE;
+    }
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     auto gx = [&](int c, int64_t p) {
         return ld_int(crd->dtype, crd->data, (int64_t)c * cs + p * ms);
@@ -473,10 +486,10 @@ int ref_window_order(const RadArgs* a, RadStream) {
             st_int(inv->dtype, inv->data, p, p);
             if (p < M) {
                 st_int(pos->dtype, pos->data, p, gx(1, p) + 1);
-                st_int(pos->dtype, pos->data, P + p, gx(0, p) + 1);
+                st_int(pos->dtype, pos->data, pitch + p, gx(0, p) + 1);
             } else {
                 st_int(pos->dtype, pos->data, p, 1);
-                st_int(pos->dtype, pos->data, P + p, 1);
+                st_int(pos->dtype, pos->data, pitch + p, 1);
             }
         }
         int64_t last = 0;
@@ -485,9 +498,10 @@ int ref_window_order(const RadArgs* a, RadStream) {
             last = ld_int(cu->dtype, cu->data, i);
             st_int(cuw->dtype, cuw->data, i, last);
         }
-        for (int64_t i = k; i < M + 1; ++i) st_int(cuw->dtype, cuw->data, i, last);
+        for (int64_t i = k; i < limit; ++i) st_int(cuw->dtype, cuw->data, i, last);
     };
     if (win <= 0) {
+        if (limit < std::min<int64_t>(numel(cu), M + 1)) return RAD_E_SHAPE;
         identity();
         return RAD_OK;
     }
@@ -511,6 +525,7 @@ int ref_window_order(const RadArgs* a, RadStream) {
         for (int64_t p = start; p < end; ++p) seg[p] = (int64_t)seg_first_win.size() - 1;
         for (int64_t wr = 0; wr < nh; ++wr)
             for (int64_t wc = 0; wc < nw; ++wc) {
+                if (nwin + 1 >= limit) return RAD_E_SHAPE;
                 const int64_t rows_in = std::min(win, gh - wr * win);
                 const int64_t cols_in = std::min(win, gw - wc * win);
                 st_int(cuw->dtype, cuw->data, nwin, slot);
@@ -521,14 +536,14 @@ int ref_window_order(const RadArgs* a, RadStream) {
         ++s;
     }
     st_int(cuw->dtype, cuw->data, nwin, slot);
-    for (int64_t i = nwin + 1; i < M + 1; ++i) st_int(cuw->dtype, cuw->data, i, slot);
+    for (int64_t i = nwin + 1; i < limit; ++i) st_int(cuw->dtype, cuw->data, i, slot);
 
     for (int64_t p = 0; p < P; ++p) {
         if (p >= M) {
             st_int(idx->dtype, idx->data, p, p);
             st_int(inv->dtype, inv->data, p, p);
             st_int(pos->dtype, pos->data, p, 1);
-            st_int(pos->dtype, pos->data, P + p, 1);
+            st_int(pos->dtype, pos->data, pitch + p, 1);
             continue;
         }
         const int64_t r = gx(0, p), c = gx(1, p);
@@ -542,7 +557,7 @@ int ref_window_order(const RadArgs* a, RadStream) {
         st_int(idx->dtype, idx->data, at, p);
         st_int(inv->dtype, inv->data, p, at);
         st_int(pos->dtype, pos->data, at, c + 1);
-        st_int(pos->dtype, pos->data, P + at, r + 1);
+        st_int(pos->dtype, pos->data, pitch + at, r + 1);
     }
     return RAD_OK;
 }
