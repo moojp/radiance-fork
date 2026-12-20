@@ -424,6 +424,51 @@ TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
         }
 }
 
+/* Rotated four-bit modulation projections (DenseQ w4a8i8_asym) and text encoder weights share the
+ * rotated int8 activation path and add their bias into the lane's modulation table. */
+TEST(h3_rotated_w4a8_conditioning_and_modulation_select_w4a8i8_asym) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        RadBuilder builder;
+        for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"}) {
+            for (int l = 0; l < 50; ++l)
+                builder.encs.push_back({"te.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+            for (int l = 0; l < 2; ++l)
+                builder.encs.push_back({"ref.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+        }
+        for (int md = 0; md < 3; ++md)
+            builder.encs.push_back({"dit.blk.0.ada" + std::to_string(md) + ".weight", encoding});
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world);
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK(model.te_i8);
+        CHECK_EQ(model.te_g8, 128);
+        CHECK(model.ref_i8);
+        CHECK_EQ(model.ref_g8, 128);
+        CHECK(model.ada_i8);
+        CHECK_EQ(model.ada_g8, 128);
+        const auto* te_gemm = builder.op_of(model.te[0].qkv.op);
+        REQUIRE(te_gemm);
+        CHECK_EQ(pstr(te_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_quant = builder.op_of(model.q_temb.op);
+        REQUIRE(ada_quant);
+        CHECK_EQ(ada_quant->op, std::string("had_quant_act_i8g"));
+        const auto* ada_gemm = builder.op_of(model.dit[0].op_ada[0]);
+        REQUIRE(ada_gemm);
+        CHECK_EQ(pstr(ada_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_bias = builder.op_of(model.dit[0].op_ada_b[0]);
+        REQUIRE(ada_bias);
+        CHECK_EQ(ada_bias->op, std::string("table_add"));
+    }
+}
+
 /* Reference clips and pictures use the same device encoder graph on every rank. */
 TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
     for (bool same_final_width : {false, true}) {

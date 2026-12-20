@@ -1118,7 +1118,7 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                  * rotated int8 projections the int8 pair at their scale group. */
                 if (l == 0 && md == 0) {
                     RadEncoding e{};
-                    if (weight_enc(b, wn, &e) && linear_is_w8h(e)) {
+                    if (weight_enc(b, wn, &e) && (linear_is_w8h(e) || linear_is_wnh(e))) {
                         m.ada_i8 = true;
                         m.ada_g8 = linear_w8h_group(e);
                     }

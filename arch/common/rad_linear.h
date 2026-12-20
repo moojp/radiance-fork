@@ -2201,12 +2201,13 @@ struct DenseQ {
      * works against the same E4M3 activation pair. */
     rad_weight ref = 0;
     bool       mx = false;
-    /* Or a weight served at i8a8h (linear_w8h_form): IQ8R, the rotated int8 grid at 128, or a
-     * narrower form on it (signed codes, a zero point, a codebook, a trellis), its views as
-     * LinearQ declares them. It reads an INT8 activation pair with one scale per (row, `g8`) under
-     * the same rotation (had_quant_act_i8g at that group); the block declares that pair where it
-     * would the E4M3 one. `w_rb`: a trellis on a grid of several rows a scale says how many. */
+    /* Or a weight served at i8a8h (linear_w8h_form: IQ8R, rotated int8, or narrower IQR forms) or
+     * rotated asymmetric 4/5-bit (linear_is_wnh: w4a8i8_asym / w5a8i8), its views as LinearQ
+     * declares them. It reads an INT8 activation pair with one scale per (row, `g8`) under the
+     * same rotation (had_quant_act_i8g at that group); the block declares that pair where it would
+     * the E4M3 one. `w_rb`: a trellis on a grid of several rows a scale says how many. */
     bool       w8h = false;
+    uint32_t   asym_dt = 0;
     int64_t    g8 = RAD_SCALE_GROUP;
     int64_t    w_rb = 0;
     /* Set before declare by a block that declares the int8 activation pair such a weight reads;
@@ -2276,7 +2277,8 @@ struct DenseQ {
                 std::initializer_list<rad_buf> reads, std::initializer_list<rad_buf> writes,
                 int64_t split_n = 0) const {
         const int64_t grp = w8h ? g8 : mx ? (int64_t)RAD_MX_GROUP : (int64_t)RAD_SCALE_GROUP;
-        const char*   dt  = w8h ? "i8a8h" : mx ? "mxfp4a8" : "fp8a8";
+        const char*   dt  = asym_dt ? (asym_dt == RAD_U5 ? "w5a8i8" : "w4a8i8_asym")
+                                    : w8h ? "i8a8h" : mx ? "mxfp4a8" : "fp8a8";
         RadParam ps[6] = { RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                            RAD_INT("group", grp), RAD_STR("dtype", dt), {} };
         int np = 5;
@@ -2308,10 +2310,11 @@ inline int DenseQ::declare(RadBuilder* b, Names& nm, const char* base, int64_t N
          * drafter in it. */
         if (known && !mx)
             if (const char* gone = linear_retired(enc)) return linear_refuse_retired(wn, gone);
+        const bool asym = known && linear_is_wnh(enc);
         const W8hForm form = known ? linear_w8h_form(enc) : W8hForm::None;
-        w8h = form != W8hForm::None;
+        w8h = form != W8hForm::None || asym;
         if (w8h && !w8h_ok) {
-            fprintf(stderr, "radiance: '%s' is a rotated int8 weight, which reads an int8 "
+            fprintf(stderr, "radiance: '%s' is a rotated quantised weight, which reads an int8 "
                             "activation; this block quantises its activations to E4M3 and takes "
                             "block fp8 or MXFP4 weights\n", base);
             return RAD_E_DTYPE;
@@ -2346,11 +2349,13 @@ inline int DenseQ::declare(RadBuilder* b, Names& nm, const char* base, int64_t N
 inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
                                const RadEncoding& enc, int64_t N, int64_t K, int access, int shard,
                                RadWeightGroup grp, std::initializer_list<int64_t> row_parts) {
-    if (linear_w8h_form(enc) == W8hForm::None) return RAD_E_DTYPE;
-    mx  = false;
-    ref = 0;
-    w8h = true;
-    g8 = linear_w8h_group(enc);
+    const bool asym = linear_is_wnh(enc);
+    if (linear_w8h_form(enc) == W8hForm::None && !asym) return RAD_E_DTYPE;
+    mx      = false;
+    ref     = 0;
+    w8h     = true;
+    asym_dt = asym ? enc.plane[0].dtype : 0;
+    g8      = linear_w8h_group(enc);
     if (N % 16 || K % g8) {
         fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a rotated int8 weight takes "
                         "rows in 16s and K in whole %lld-column scale groups\n",
@@ -2359,7 +2364,7 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     }
     RowParts rp;
     RAD_ARCH_TRY(rp.set(row_parts, 16, 1, wn, "int8 tiles"));
-    return decl_w8h_views(b, wn, sn, enc, N, K, g8, false, access, shard, grp, rp,
+    return decl_w8h_views(b, wn, sn, enc, N, K, g8, asym, access, shard, grp, rp,
                           &w, &s, nullptr, &w_rb);
 }
 
