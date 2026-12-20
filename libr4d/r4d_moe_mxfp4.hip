@@ -2687,6 +2687,13 @@ __global__ __launch_bounds__(128) R4D_WAVES(12) void moe_mxfp4_small_kpar_kernel
     if (CH::on) r4d_chain_done();
 }
 
+/* Lower wave cap for short latent MoE batches on gfx1201. Same arithmetic and LDS
+ * reduction as small_kpar; dispatched only for the unchained launch. */
+__global__ __launch_bounds__(128) R4D_WAVES(7) void moe_mxfp4_small_kpar_decode_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    moe_mxfp4_small_kpar_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+}
 
 int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k, long* step,
           int* row) {
@@ -2877,6 +2884,13 @@ int body(const RadArgs* a, RadStream stream) {
         if (m.N <= 1024 && kk[0] >= 2048) {
             const long gx = ((long)m.N + 15) / 16;
             const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
+            if (m.K == 4096 && m.N == 768 && m.experts == 256 && m.topk == 10 &&
+                m.sorted_a && m.parts == 1 && m.T <= 50 && gx * lrows > 96)
+                return R4D_EMIT(stream, moe_mxfp4_small_kpar_decode_kernel,
+                                dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
+                                (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
+                                s[1]->data, (const int*)sorted->data, (const int*)off->data,
+                                (uint16_t*)y->data, m);
             return (decode_chain && gx * lrows <= 96)
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
                                   dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
@@ -3125,6 +3139,9 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint8_t*)q->data, (float*)qs->data, m);                             \
     }()
+        /* One 64-column tile per block for short latent MoE verify passes. */
+        if (kk[0] == 768 && nn[0] == 4096 && m.experts == 256 && m.topk == 10 &&
+            m.T >= 20 && m.T <= 50) return MX_SMALL_AG32_R2(256, 1);
         if (kk[0] <= 512) return MX_SMALL_AG32_R2(256, 2);
         if (m.N <= 1024) return MX_SMALL_AG32_R2(256, 1);
         if (kk[0] % 512 == 0) {
