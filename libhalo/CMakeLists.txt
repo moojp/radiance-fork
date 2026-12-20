@@ -45,6 +45,7 @@ set(HALO_UNITS
   "halo_ar_twoshot_Nrank_exact|"
   "halo_ar_twoshot_Nrank_ti8|"
   "halo_attn_dense_bf16|"
+  "halo_attn_embed_bf16|"
   "halo_attn_gen|"
   "halo_attn_mqa_sparse_h256|"
   "halo_attn_paged_gqa8|"
