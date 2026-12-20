@@ -5281,7 +5281,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_hc_write", "ar_gather_hc_write",
         /* the routed GEMM's other formats at decode heights (halo_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
-        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
+        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the

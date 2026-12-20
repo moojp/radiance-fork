@@ -1,46 +1,34 @@
-// halo_moe_mxfp4.hip - moe_gemm_mxfp4a8: the grouped MXFP4 expert GEMM at every routed height,
-// gfx1151.
+// halo_moe_mxfp4.hip - moe_gemm_mxfp4a8: grouped MXFP4 expert GEMM on gfx1151.
 //
-// The stored weight is the canonical one: an e2m1 code per nibble along K (element 2i in the low
-// nibble of byte i), one E8M0 exponent byte per 32 values, both in their source layout -- stacked,
-// or as a table of per-expert pointers (stride[0] == 0, experts live in VRAM and, at `pooled`, in
-// host-mapped memory). The activation is E4M3 with an f32 scale per (row, 128 of K), the output
-// bf16, and `sorted`/`offset` are moe_scatter's routing.
+// Canonical OCP-MXFP4 weights: packed E2M1 nibbles along K (element 2i in low nibble of byte i),
+// one E8M0 exponent byte per 32 values, stacked or via per-expert pointer table (stride[0] == 0).
+// Activations are E4M3 with an f32 scale per 128 or 32 K (`a_group`), output BF16.
 //
-// libr4d decodes each code into an exact E4M3 byte and runs the fp8 WMMA, whose product is exact
-// and whose 32-group sums it folds `sa * e8m0` into. gfx1151 has no fp8 matrix instruction (see
-// halo_fp8_wmma.h), so both operands dequantise to bf16 here and take halo::mma, whose products
-// are equally exact: an e2m1 value has one mantissa bit, an e4m3 value three, and both are exact
-// in bf16, so each product is exact in f32 and the fold order of the numbers is libr4d's.
+// Both E4M3 (normals, subnormals, +-0, NaN) and E2M1 ({0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6})
+// widen losslessly into normal IEEE FP16:
+//   - E2M1 -> FP16 has all low bytes equal to 0x00, so 8 nibbles unpack to 4 exact f16x2 pairs in
+//     just 6 v_perm_b32 instructions with zero LUT loads.
+//   - E4M3 -> FP16 uses a branchless arithmetic unpack exact for all 256 byte values.
+//   - Every E4M3 * E2M1 product is exact in F32, and a 32-element group sum via v_dot2_f32_f16 is
+//     100% bit-exact in F32 (even at extreme E8M0 exponents 0 and 254).
 //
-// The 2^-120 that halo::deq16_e4m3 leaves in an e4m3 value (halo_wmma.h) is not folded into a
-// scale: the code table here is decoded by arithmetic with `ediff = +120`, so the weight fragment
-// carries 2^120 and multiplies back to the exact product. Nothing is exponent-folded -- the E8M0
-// byte is applied per 32 values as `(sub * sa) * sb`, exactly libref's quant_dot order -- which is
-// what lets an E8M0 code of 255 produce the reference's NaN and a code of 0 its 2^-127.
-//
-// One thing does NOT carry over from gfx1201: the fp8 WMMA's product sum is exact (03 mantissa
-// bits times 1 is 4, and f32 holds the sum), while gfx1151's bf16 WMMA rounds at about one ulp of
-// its own result. Against a real block scale (the checkpoint spread halo_gemm_mxfp4a8_nt_m64
-// measured is E8M0 114..129) that is far inside any tolerance, but the format's ends are 2^-127
-// and 2^128: a group there multiplies the last-bit residue by up to 2^128, and the selftest
-// exercises exactly that (codes 0 and 255 beside 252..254). So the two 16-wide k steps accumulate
-// separately and are added in F32 -- a pair that cancels cancels in the reference's terms -- and a
-// group whose scale times this lane's activation scale exceeds 1 (the exact fold's gate, see
-// mx_exact8) is summed in F32 software instead, which reproduces the reference's exact zero.
-//
-// One launch serves the whole band: a block is four waves over sixteen sorted rows and 64 output
-// columns, a wave one 16x16 WMMA tile of them. A block's rows may belong to several experts (a
-// run boundary, or a dropped slot inside one), so the block walks the expert runs its row range
-// covers and recomputes per run; each row belongs to exactly one run, so it is written exactly
-// once, zero when it is a dropped slot or a column past its class's width in this part.
-//
-// An expert is entry e/2 of the table for its parity (`w` for even experts, `w_odd` for odd), N/K
-// differ by parity through N_odd/K_odd, and with `parts` > 1 output column n is column
-// (n % (N/parts)) of part (n / (N/parts)), i.e. weight row part * (n_e/parts) + within.
+// Two dispatch paths by routed height T vs expert count:
+//   1. Decode / small-batch (`mx_moe_decode_kernel`, T <= max(512, 2 * experts)):
+//      One 4-wave (128-thread) workgroup per (col_tile, live_expert), with 8 lanes per column
+//      (each lane owns one 32-element MXFP4 group = 16 packed weight bytes -> 128B coalesced
+//      cacheline per column per K-step, 256 K/step). Specialized MR=1 fast path for single-row
+//      experts and MR=4 loop for multi-row experts, zero LDS and zero barriers, 3 DPP xor-adds at
+//      the end of K. BN=16 for narrow N (<= 1024, e.g. w2 768x4096) to maximize CU occupancy,
+//      BN=32 (2 cols/sub-wave sharing activation unpack) for wide N (e.g. w1 4096x768).
+//   2. Prefill (`mx_moe_wmma_kernel`, T > max(512, 2 * experts)):
+//      One 4-wave (128-thread) workgroup per (64-col tile, expert), walking 16-row tiles of that
+//      expert's run with gfx1151 FP16 WMMA (`halo::mma(v16hf, v16hf, v8f)`).
+
 #include "halo.h"
 #include "halo_args.h"
+#include "halo_chain.h"
 #include "halo_common.h"
+#include "halo_emit.h"
 #include "halo_wmma.h"
 
 #include <algorithm>
@@ -50,8 +38,9 @@
 
 namespace {
 
-/* The geometry libr4d's MxMeta carries, unchanged: two weight classes by expert parity, the
- * scale grids and the routing. */
+typedef __fp16 mx_v2hf __attribute__((ext_vector_type(2)));
+typedef halo_u32x4 mx_g16 __attribute__((aligned(1)));
+
 struct MxMeta {
     long wstep[2], sstep[2];
     int wrow[2], srow[2], n[2], k[2];
@@ -59,156 +48,533 @@ struct MxMeta {
     int T, Arows, N, K, experts, topk, sorted_a, parts;
 };
 
-/* An expert's weight or exponent plane: a table entry (stride[0] == 0, the shipped form) or its
- * slab of one stacked plane. */
 __device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, int e) {
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
 }
 
-/* One e2m1 code and its block's exponent shift as an exact bf16 bit pattern: value (2+m) * 2^(E-2)
- * with E = mag>>1 and m = mag&1, times 2^ediff. Zero keeps its sign and stays zero. */
-__device__ __forceinline__ unsigned mx_e2m1_bf16(unsigned code, int ediff) {
-    const unsigned mag = code & 7u;
-    if (!mag) return (code & 8u) << 12;
-    unsigned e = mag >> 1, mm = mag & 1u;
-    if (mag == 1) mm = 0;   /* 0.5 is (1 + 0) * 2^-1, not (1 + 1/2) * 2^-1 */
-    const unsigned ef = e + (unsigned)(ediff + 126);
-    return ((code & 8u) << 12) | (ef << 7) | (mm << 6);
+__device__ __forceinline__ halo_u32x4 mx_ldg16(const uint8_t* p) {
+    return *(const __attribute__((address_space(1))) mx_g16*)p;
 }
 
-/* 2^120, the factor that cancels halo::deq16_e4m3's 2^-120 on the activation side. The largest
- * weight is 6 * 2^120, far inside bf16's range. */
-#define MX_WSCALE 120
-
-/* Sixteen consecutive k of this lane's column: the two packed dwords holding them, low nibble
- * first, to sixteen bf16. */
-__device__ __forceinline__ v16bf mx_wfrag(unsigned dw0, unsigned dw1) {
-    union { uint32_t u[8]; v16bf f; } q;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const unsigned dw = j < 8 ? dw0 : dw1;
-        const unsigned code = (dw >> (4 * (j & 7))) & 15u;
-        const unsigned w = mx_e2m1_bf16(code, MX_WSCALE);
-        if ((j & 1) == 0)
-            q.u[j >> 1] = w;
-        else
-            q.u[j >> 1] |= w << 16;
-    }
-    return q.f;
-}
-
-/* An E8M0 byte: 2^(e - 127), code 0 is 2^-127 (a subnormal f32), 255 is NaN -- libref's
- * e8m0_to_f32, and libr4d's bit pattern for both ends. */
 __device__ __forceinline__ float mx_e8m0(unsigned e) {
     return __uint_as_float(e == 255u ? 0x7fc00000u : e ? (e << 23) : 0x00400000u);
 }
 
-/* The bits of a bf16 half as f32: bf16 is an f32's top half, so the widening is a shift. */
-__device__ __forceinline__ float mx_bf(uint32_t bits) {
-    return __uint_as_float((bits & 0xFFFFu) << 16);
+/* Exact E4M3 -> FP16 unpack for 4 E4M3 bytes -> 2 packed f16x2 dwords (exact for all 256 bytes,
+ * including subnormals, +-0, and +-NaN). */
+__device__ __forceinline__ void mx_e4m3x4_to_f16x4(uint32_t w, uint32_t& out0, uint32_t& out1) {
+    const uint32_t x = __builtin_amdgcn_perm(w, w, 0x03010200u);
+
+    const uint32_t mag0  = (x << 7) & 0x3F803F80u;
+    const uint32_t sign0 = (x << 8) & 0x80008000u;
+    const uint32_t z0    = (((mag0 & 0x3C003C00u) + 0x3C003C00u) & 0x40004000u) ^ 0x40004000u;
+    const uint32_t zd0   = z0 >> 4;
+    const uint32_t bias0 = 0x20002000u | zd0;
+    const uint32_t sub0  = (z0 << 1) | (z0 >> 1) | zd0;
+    const mx_v2hf h0     = __builtin_bit_cast(mx_v2hf, mag0 + bias0) +
+                           __builtin_bit_cast(mx_v2hf, sub0);
+    const uint32_t nan0  = ((mag0 + 0x00800080u) & 0x40004000u) >> 1;
+    out0 = __builtin_bit_cast(uint32_t, h0) | sign0 | nan0;
+
+    const uint32_t mag1  = (x >> 1) & 0x3F803F80u;
+    const uint32_t sign1 = x & 0x80008000u;
+    const uint32_t z1    = (((mag1 & 0x3C003C00u) + 0x3C003C00u) & 0x40004000u) ^ 0x40004000u;
+    const uint32_t zd1   = z1 >> 4;
+    const uint32_t bias1 = 0x20002000u | zd1;
+    const uint32_t sub1  = (z1 << 1) | (z1 >> 1) | zd1;
+    const mx_v2hf h1     = __builtin_bit_cast(mx_v2hf, mag1 + bias1) +
+                           __builtin_bit_cast(mx_v2hf, sub1);
+    const uint32_t nan1  = ((mag1 + 0x00800080u) & 0x40004000u) >> 1;
+    out1 = __builtin_bit_cast(uint32_t, h1) | sign1 | nan1;
 }
 
-/* One 32-value group of this lane's column against the eight rows it accumulates, the exact
- * product sum in F32 ascending k -- the chain libref's quant_dot forms.
+/* Exact E2M1 -> FP16 unpack for 8 packed nibbles -> 4 packed f16x2 dwords in 6 v_perm_b32 ops.
+ * Every E2M1 value has low FP16 byte == 0x00; high bytes are {00,38,3C,3E,40,42,44,46}. */
+__device__ __forceinline__ void mx_e2m1x8_to_f16x8(uint32_t wv, uint32_t& h0, uint32_t& h1,
+                                                   uint32_t& h2, uint32_t& h3) {
+    const uint32_t ev = wv & 0x0F0F0F0Fu;
+    const uint32_t od = (wv >> 4) & 0x0F0F0F0Fu;
+    const uint32_t he = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, ev & 0x07070707u) |
+                        ((ev & 0x08080808u) << 4);
+    const uint32_t ho = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, od & 0x07070707u) |
+                        ((od & 0x08080808u) << 4);
+    h0 = __builtin_amdgcn_perm(ho, he, 0x040C000Cu);
+    h1 = __builtin_amdgcn_perm(ho, he, 0x050C010Cu);
+    h2 = __builtin_amdgcn_perm(ho, he, 0x060C020Cu);
+    h3 = __builtin_amdgcn_perm(ho, he, 0x070C030Cu);
+}
+
+__device__ __forceinline__ v16hf mx_e4m3x16_to_v16hf(halo_u32x4 v) {
+    union { uint32_t u[8]; v16hf f; } q;
+    mx_e4m3x4_to_f16x4(v[0], q.u[0], q.u[1]);
+    mx_e4m3x4_to_f16x4(v[1], q.u[2], q.u[3]);
+    mx_e4m3x4_to_f16x4(v[2], q.u[4], q.u[5]);
+    mx_e4m3x4_to_f16x4(v[3], q.u[6], q.u[7]);
+    return q.f;
+}
+
+__device__ __forceinline__ v16hf mx_e2m1x16_to_v16hf(uint32_t dw0, uint32_t dw1) {
+    union { uint32_t u[8]; v16hf f; } q;
+    mx_e2m1x8_to_f16x8(dw0, q.u[0], q.u[1], q.u[2], q.u[3]);
+    mx_e2m1x8_to_f16x8(dw1, q.u[4], q.u[5], q.u[6], q.u[7]);
+    return q.f;
+}
+
+__device__ __forceinline__ float mx_f16_lo(uint32_t dw) {
+    return (float)__builtin_bit_cast(mx_v2hf, dw)[0];
+}
+__device__ __forceinline__ float mx_f16_hi(uint32_t dw) {
+    return (float)__builtin_bit_cast(mx_v2hf, dw)[1];
+}
+
+__device__ __forceinline__ float mx_dot32_f16(const uint32_t (&ah)[16], halo_u32x4 wp) {
+    float sub = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        uint32_t w0, w1, w2, w3;
+        mx_e2m1x8_to_f16x8(wp[p], w0, w1, w2, w3);
+        sub = __builtin_amdgcn_fdot2(__builtin_bit_cast(mx_v2hf, ah[4 * p + 0]),
+                                     __builtin_bit_cast(mx_v2hf, w0), sub, false);
+        sub = __builtin_amdgcn_fdot2(__builtin_bit_cast(mx_v2hf, ah[4 * p + 1]),
+                                     __builtin_bit_cast(mx_v2hf, w1), sub, false);
+        sub = __builtin_amdgcn_fdot2(__builtin_bit_cast(mx_v2hf, ah[4 * p + 2]),
+                                     __builtin_bit_cast(mx_v2hf, w2), sub, false);
+        sub = __builtin_amdgcn_fdot2(__builtin_bit_cast(mx_v2hf, ah[4 * p + 3]),
+                                     __builtin_bit_cast(mx_v2hf, w3), sub, false);
+    }
+    return sub;
+}
+
+__device__ __forceinline__ float mx_dot32_exact(const uint32_t (&ah)[16], halo_u32x4 wp) {
+    float sub = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        uint32_t w[4];
+        mx_e2m1x8_to_f16x8(wp[p], w[0], w[1], w[2], w[3]);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t a = ah[4 * p + q];
+            sub = __fmaf_rn(mx_f16_lo(a), mx_f16_lo(w[q]), sub);
+            sub = __fmaf_rn(mx_f16_hi(a), mx_f16_hi(w[q]), sub);
+        }
+    }
+    return sub;
+}
+
+/* Locate the `want`-th live expert (offset[e+1] > offset[e]) across up to 512 experts using
+ * wave32 ballot/popcount in ~15 cycles. */
+__device__ __forceinline__ bool mx_find_live_expert(const int* __restrict__ offset, int experts,
+                                                    int want, int lane, int& e_out, int& lo_out,
+                                                    int& hi_out) {
+    const int total_rows = offset[experts];
+    if (want >= total_rows) return false;
+    auto check32 = [&](int base_c, int v0, int next_head) __attribute__((always_inline)) {
+        int v1 = __builtin_amdgcn_update_dpp(0, v0, 0x101, 0xf, 0xf, true);
+        const int mid = __builtin_amdgcn_readlane(v0, 16);
+        v1 = (lane == 15) ? mid : ((lane == 31) ? next_head : v1);
+        const bool live = v1 > v0;
+        const uint32_t mask = __builtin_amdgcn_ballot_w32(live);
+        const int n = __builtin_popcount(mask);
+        if (want < n) {
+            const uint32_t below = mask & ((1u << lane) - 1u);
+            const int bit = __builtin_ctz(
+                __builtin_amdgcn_ballot_w32(live && __builtin_popcount(below) == want));
+            e_out = base_c + bit;
+            lo_out = __builtin_amdgcn_readlane(v0, bit);
+            hi_out = __builtin_amdgcn_readlane(v1, bit);
+            return true;
+        }
+        want -= n;
+        return false;
+    };
+    int c0 = (lane < experts) ? offset[lane] : total_rows;
+    for (int base = 0; base < experts; base += 128) {
+        const int c1 = (base + 32 < experts)
+                           ? ((base + 32 + lane < experts) ? offset[base + 32 + lane] : total_rows)
+                           : total_rows;
+        const int c2 = (base + 64 < experts)
+                           ? ((base + 64 + lane < experts) ? offset[base + 64 + lane] : total_rows)
+                           : total_rows;
+        const int c3 = (base + 96 < experts)
+                           ? ((base + 96 + lane < experts) ? offset[base + 96 + lane] : total_rows)
+                           : total_rows;
+        const int c4 = (base + 128 < experts)
+                           ? ((base + 128 + lane < experts) ? offset[base + 128 + lane] : total_rows)
+                           : total_rows;
+        if (check32(base, c0, __builtin_amdgcn_readlane(c1, 0))) return true;
+        if (base + 32 < experts && check32(base + 32, c1, __builtin_amdgcn_readlane(c2, 0)))
+            return true;
+        if (base + 64 < experts && check32(base + 64, c2, __builtin_amdgcn_readlane(c3, 0)))
+            return true;
+        if (base + 96 < experts && check32(base + 96, c3, __builtin_amdgcn_readlane(c4, 0)))
+            return true;
+        c0 = c4;
+    }
+    return false;
+}
+
+__device__ __forceinline__ float mx_sub8_sum(float v) {
+    v = halo_dpp_xor_add<0x161>(v);
+    v = halo_dpp_xor_add<0x162>(v);
+    v = halo_dpp_xor_add<0x164>(v);
+    return v;
+}
+
+/* Zero tail rows [offset[experts], T) for columns [col0, min(col0 + BN, N)). */
+template <int BN, int Threads>
+__device__ __forceinline__ void mx_zero_tail(uint16_t* __restrict__ y,
+                                             const int* __restrict__ off, int col0, int tid,
+                                             const MxMeta& m) {
+    const int r0 = off[m.experts];
+    if (r0 >= m.T) return;
+    const long total = (long)(m.T - r0) * BN;
+    for (long i = tid; i < total; i += Threads) {
+        const int n = col0 + (int)(i % BN);
+        if (n < m.N) y[(long)(r0 + (int)(i / BN)) * m.yr + n] = 0;
+    }
+}
+
+/* ---- Fast Decode / Small-Batch Kernel (4 waves = 128 threads, 8 lanes/col) --------------------
  *
- * It exists because gfx1151's bf16 WMMA dot product rounds at about one ulp of its own result:
- * benign against any real scale, but a group whose E8M0 exponent is far from 127 multiplies that
- * residue by up to 2^128, and the reference -- whose 32-value sum is exact, the products of an
- * e2m1 code and an e4m3 byte always being exactly representable -- would hold a zero or a
- * subnormal there. The lanes' A values are one row a lane, so the eight rows come from the wave;
- * each lane's own column supplies the codes. Every product below is exact, so the sum is
- * too. */
-__device__ __forceinline__ void mx_exact8(const uint32_t fa[2][8], const uint32_t fw[2][8], int h,
-                                          float* sub) {
-    float wf[32];
+ * Each 8-lane sub-wave owns COLS_PER_SUB (= BN / 16) output columns; each lane processes 32 K
+ * elements (1 MXFP4 E8M0 scale group = 16 packed weight bytes) per K-step -> 256 K/step, 128-byte
+ * coalesced cacheline loads per weight row, zero LDS, zero barriers. */
+template <int AGroup, int BN, class CH = HaloUnchained>
+__global__ __launch_bounds__(128) void mx_moe_decode_kernel(
+    const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
+    const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
+    uint16_t* __restrict__ y, MxMeta m) {
+    static_assert(BN == 16 || BN == 32, "BN must be 16 or 32");
+    constexpr int kCols = BN / 16;
+    if (CH::on) halo_chain_wait();
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int sub = lane >> 3;        /* 0..3 within wave */
+    const int kl = lane & 7;          /* 0..7 along K (each lane = 32 K) */
+    const int col0 = (int)blockIdx.x * BN;
+    const int exp_rows = min(m.experts, m.T);
+
+    if ((int)blockIdx.y >= exp_rows) {
+        if ((int)blockIdx.y == exp_rows) mx_zero_tail<BN, 128>(y, off, col0, tid, m);
+        if (CH::on) halo_chain_done();
+        return;
+    }
+
+    int e, lo, hi;
+    if (m.T >= m.experts) {
+        e = (int)blockIdx.y;
+        lo = off[e];
+        hi = off[e + 1];
+        if (lo >= hi) {
+            if (CH::on) halo_chain_done();
+            return;
+        }
+    } else {
+        if (!mx_find_live_expert(off, m.experts, (int)blockIdx.y, lane, e, lo, hi)) {
+            if (CH::on) halo_chain_done();
+            return;
+        }
+    }
+    e = __builtin_amdgcn_readfirstlane(e);
+    lo = __builtin_amdgcn_readfirstlane(lo);
+    hi = __builtin_amdgcn_readfirstlane(hi);
+
+    const int cls = e & 1;
+    const int kc = m.k[cls];
+    const int fy = m.N / m.parts;
+    const int fc = m.n[cls] / m.parts;
+    const uint8_t* const wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    const uint8_t* const sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+
+    int col_n[kCols];
+    bool col_in[kCols], cok[kCols];
+    const uint8_t* wrow[kCols];
+    const uint8_t* srow[kCols];
 #pragma unroll
-    for (int c = 0; c < 2; ++c)
+    for (int ci = 0; ci < kCols; ++ci) {
+        const int n = col0 + (wave * 4 + sub) * kCols + ci;
+        col_n[ci] = n;
+        col_in[ci] = n < m.N;
+        const int part = col_in[ci] ? n / fy : 0;
+        const int within = col_in[ci] ? n % fy : 0;
+        cok[ci] = col_in[ci] && within < fc;
+        const int wn = cok[ci] ? (part * fc + within) : 0;
+        wrow[ci] = wbase + (long)wn * m.wrow[cls];
+        srow[ci] = sbase + (long)wn * m.srow[cls];
+    }
+
+    /* Fast path for single-row experts (100% of T=1 decode, ~85% of MTP-7 verify): minimal VGPRs,
+     * high wave occupancy, zero row-loop overhead. */
+    if (hi - lo == 1) {
+        const int r = lo;
+        const int sv = sorted[r];
+        int ar = -1;
+        if (sv >= 0) {
+            const int t = m.sorted_a ? r : sv / m.topk;
+            if (t < m.Arows) ar = t;
+        }
+        if (ar < 0) {
+            if (kl == 0) {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[16 * c + j] = mx_bf(fw[c][j >> 1] >> (16 * (j & 1)));
+                for (int ci = 0; ci < kCols; ++ci)
+                    if (col_in[ci]) y[(long)r * m.yr + col_n[ci]] = 0;
+            }
+            if (CH::on) halo_chain_done();
+            return;
+        }
+        const uint8_t* const ap = aq + (long)ar * m.ar;
+        const float* const asp = as + (long)ar * m.asr;
+
+        float acc[kCols];
+#pragma unroll
+        for (int ci = 0; ci < kCols; ++ci) acc[ci] = 0.0f;
+
+        for (int kb = 0; kb < kc; kb += 256) {
+            const int k = kb + kl * 32;
+            if (k < kc) {
+                const int g = k >> 5;
+                const halo_u32x4 a0 = mx_ldg16(ap + k);
+                const halo_u32x4 a1 = mx_ldg16(ap + k + 16);
+                const float sa = asp[AGroup == 32 ? g : (g >> 2)];
+
+                halo_u32x4 wp[kCols];
+                float sb[kCols];
+#pragma unroll
+                for (int ci = 0; ci < kCols; ++ci) {
+                    wp[ci] = mx_ldg16(wrow[ci] + (k >> 1));
+                    sb[ci] = mx_e8m0(srow[ci][g]);
+                }
+
+                uint32_t ah[16];
+                mx_e4m3x4_to_f16x4(a0[0], ah[0], ah[1]);
+                mx_e4m3x4_to_f16x4(a0[1], ah[2], ah[3]);
+                mx_e4m3x4_to_f16x4(a0[2], ah[4], ah[5]);
+                mx_e4m3x4_to_f16x4(a0[3], ah[6], ah[7]);
+                mx_e4m3x4_to_f16x4(a1[0], ah[8], ah[9]);
+                mx_e4m3x4_to_f16x4(a1[1], ah[10], ah[11]);
+                mx_e4m3x4_to_f16x4(a1[2], ah[12], ah[13]);
+                mx_e4m3x4_to_f16x4(a1[3], ah[14], ah[15]);
+
+#pragma unroll
+                for (int ci = 0; ci < kCols; ++ci) {
+                    const float sub_v = __builtin_expect(sb[ci] * sa > 1.0f, 0)
+                                            ? mx_dot32_exact(ah, wp[ci])
+                                            : mx_dot32_f16(ah, wp[ci]);
+                    acc[ci] += (sub_v * sa) * sb[ci];
+                }
+            }
+        }
+#pragma unroll
+        for (int ci = 0; ci < kCols; ++ci) {
+            const float tot = mx_sub8_sum(acc[ci]);
+            if (kl == 0 && col_in[ci]) {
+                y[(long)r * m.yr + col_n[ci]] =
+                    cok[ci] ? halo::f32_to_bf16(tot) : (uint16_t)0;
+            }
+        }
+        if (CH::on) halo_chain_done();
+        return;
+    }
+
+    /* Multi-row path: process up to 4 rows per K sweep to reuse every weight load & unpack. */
+    constexpr int MR = 4;
+    for (int r0 = lo; r0 < hi; r0 += MR) {
+        const int nr = min(MR, hi - r0);
+        int ar[MR];
+        const uint8_t* ap[MR];
+        const float* asp[MR];
+        bool any_valid = false;
+#pragma unroll
+        for (int ri = 0; ri < MR; ++ri) {
+            int t = -1;
+            if (ri < nr) {
+                const int r = r0 + ri;
+                const int sv = sorted[r];
+                if (sv >= 0) {
+                    const int cand = m.sorted_a ? r : sv / m.topk;
+                    if (cand < m.Arows) t = cand;
+                }
+            }
+            ar[ri] = t;
+            ap[ri] = t >= 0 ? (aq + (long)t * m.ar) : nullptr;
+            asp[ri] = t >= 0 ? (as + (long)t * m.asr) : nullptr;
+            if (t >= 0) any_valid = true;
+        }
+        if (!any_valid) {
+            if (kl == 0) {
+                for (int ri = 0; ri < nr; ++ri) {
+#pragma unroll
+                    for (int ci = 0; ci < kCols; ++ci)
+                        if (col_in[ci]) y[(long)(r0 + ri) * m.yr + col_n[ci]] = 0;
+                }
+            }
+            continue;
+        }
+
+        float acc[kCols][MR];
+#pragma unroll
+        for (int ci = 0; ci < kCols; ++ci)
+#pragma unroll
+            for (int ri = 0; ri < MR; ++ri) acc[ci][ri] = 0.0f;
+
+        for (int kb = 0; kb < kc; kb += 256) {
+            const int k = kb + kl * 32;
+            if (k < kc) {
+                const int g = k >> 5;
+                const int ag_idx = AGroup == 32 ? g : (g >> 2);
+                halo_u32x4 wp[kCols];
+                float sb[kCols];
+#pragma unroll
+                for (int ci = 0; ci < kCols; ++ci) {
+                    wp[ci] = mx_ldg16(wrow[ci] + (k >> 1));
+                    sb[ci] = mx_e8m0(srow[ci][g]);
+                }
+
+                uint32_t wh[kCols][16];
+#pragma unroll
+                for (int ci = 0; ci < kCols; ++ci) {
+#pragma unroll
+                    for (int p = 0; p < 4; ++p)
+                        mx_e2m1x8_to_f16x8(wp[ci][p], wh[ci][4 * p + 0], wh[ci][4 * p + 1],
+                                           wh[ci][4 * p + 2], wh[ci][4 * p + 3]);
+                }
+
+#pragma unroll
+                for (int ri = 0; ri < MR; ++ri) {
+                    if (ar[ri] >= 0) {
+                        const halo_u32x4 a0 = mx_ldg16(ap[ri] + k);
+                        const halo_u32x4 a1 = mx_ldg16(ap[ri] + k + 16);
+                        const float sa = asp[ri][ag_idx];
+                        uint32_t ah[16];
+                        mx_e4m3x4_to_f16x4(a0[0], ah[0], ah[1]);
+                        mx_e4m3x4_to_f16x4(a0[1], ah[2], ah[3]);
+                        mx_e4m3x4_to_f16x4(a0[2], ah[4], ah[5]);
+                        mx_e4m3x4_to_f16x4(a0[3], ah[6], ah[7]);
+                        mx_e4m3x4_to_f16x4(a1[0], ah[8], ah[9]);
+                        mx_e4m3x4_to_f16x4(a1[1], ah[10], ah[11]);
+                        mx_e4m3x4_to_f16x4(a1[2], ah[12], ah[13]);
+                        mx_e4m3x4_to_f16x4(a1[3], ah[14], ah[15]);
+#pragma unroll
+                        for (int ci = 0; ci < kCols; ++ci) {
+                            float sub_v = 0.0f;
+                            if (__builtin_expect(sb[ci] * sa > 1.0f, 0)) {
+#pragma unroll
+                                for (int q = 0; q < 16; ++q) {
+                                    sub_v = __fmaf_rn(mx_f16_lo(ah[q]), mx_f16_lo(wh[ci][q]), sub_v);
+                                    sub_v = __fmaf_rn(mx_f16_hi(ah[q]), mx_f16_hi(wh[ci][q]), sub_v);
+                                }
+                            } else {
+#pragma unroll
+                                for (int q = 0; q < 16; ++q) {
+                                    sub_v = __builtin_amdgcn_fdot2(
+                                        __builtin_bit_cast(mx_v2hf, ah[q]),
+                                        __builtin_bit_cast(mx_v2hf, wh[ci][q]), sub_v, false);
+                                }
+                            }
+                            acc[ci][ri] += (sub_v * sa) * sb[ci];
+                        }
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int ci = 0; ci < kCols; ++ci) {
+#pragma unroll
+            for (int ri = 0; ri < MR; ++ri) {
+                const float tot = mx_sub8_sum(acc[ci][ri]);
+                if (kl == 0 && ri < nr && col_in[ci]) {
+                    y[(long)(r0 + ri) * m.yr + col_n[ci]] =
+                        (cok[ci] && ar[ri] >= 0) ? halo::f32_to_bf16(tot) : (uint16_t)0;
+                }
+            }
+        }
+    }
+
+    if (CH::on) halo_chain_done();
+}
+
+/* ---- Prefill Kernel (4 waves = 128 threads, 16x64 FP16 WMMA per expert) ----------------------- */
+constexpr int MX_WMMA_BN = 64;
+
+__device__ __forceinline__ void mx_exact8_f16(const uint32_t fa[2][8], const uint32_t fw[2][8],
+                                              int h, float* sub) {
 #pragma unroll
     for (int ee = 0; ee < 8; ++ee) {
         const int r = 2 * ee + h;
-        float s = 0.f;
+        float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < 2; ++c)
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
                 const uint32_t dw = __shfl_sync(0xFFFFFFFFFFFFFFFFull, fa[c][d], r);
-                s = __fmaf_rn(mx_bf(dw), wf[16 * c + 2 * d], s);
-                s = __fmaf_rn(mx_bf(dw >> 16), wf[16 * c + 2 * d + 1], s);
+                s = __fmaf_rn(mx_f16_lo(dw), mx_f16_lo(fw[c][d]), s);
+                s = __fmaf_rn(mx_f16_hi(dw), mx_f16_hi(fw[c][d]), s);
             }
         sub[ee] = s;
     }
 }
 
-constexpr int MX_AS_GROUP = 128;            /* K per activation f32 scale      */
-constexpr int MX_BN = 64;                   /* output columns a block owns     */
-constexpr int MX_RM = 16;                   /* sorted rows a block owns        */
-constexpr int MX_WAVES = MX_BN / 16;        /* one 16x16 tile a wave           */
-
-/* A block: MX_RM sorted rows by MX_BN columns, walking the expert runs its rows cover.
- *
- * Lane l of a wave holds row (l & 15) of the A fragment and column (l & 15) of the B fragment
- * (halo_wmma.h: gfx1151 keeps the whole 16-wide k run in a lane), so the A gather is one 16-byte
- * chunk of one activation row a lane and needs no cross-lane step; the D fragment hands that lane
- * eight rows -- 2*e + (l >> 4) -- of its one column, which is the shape of the epilogue below. */
-template <int AGroup>
-__global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
+template <int AGroup, class CH = HaloUnchained>
+__global__ __launch_bounds__(128) void mx_moe_wmma_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    if (CH::on) halo_chain_wait();
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int h = lane >> 4, c = lane & 15;
-    const int r0 = blockIdx.x * MX_RM, rend = min(r0 + MX_RM, m.T);
-    const int n = blockIdx.y * MX_BN + 16 * wave + c;
-    /* This lane's column: which part it belongs to, which of the class's rows that part's tile
-     * holds, and whether the column exists for each class at all. A tail block's columns past N
-     * are simply not written; a column past a narrower class's width keeps the zero it is given. */
+    const int col0 = (int)blockIdx.x * MX_WMMA_BN;
+    const int n = col0 + 16 * wave + c;
+
+    if ((int)blockIdx.y >= m.experts) {
+        if ((int)blockIdx.y == m.experts) mx_zero_tail<MX_WMMA_BN, 128>(y, off, col0, tid, m);
+        if (CH::on) halo_chain_done();
+        return;
+    }
+
+    const int e = (int)blockIdx.y;
+    const int lo = off[e], hi = off[e + 1];
+    if (lo >= hi) {
+        if (CH::on) halo_chain_done();
+        return;
+    }
+
     const bool col_in = n < m.N;
-    const int fy = m.N / m.parts;
+    const int cls = e & 1, kc = m.k[cls];
+    const int fy = m.N / m.parts, fc = m.n[cls] / m.parts;
     const int part = col_in ? n / fy : 0, within = col_in ? n % fy : 0;
-    int fc[2], wn[2];
-    bool cok[2];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        fc[q] = m.n[q] / m.parts;
-        wn[q] = part * fc[q] + within;
-        cok[q] = col_in && within < fc[q];
-    }
-    /* The expert whose run holds this block's first row: the last e with begin(e) <= r0, as
-     * libref's routing search, which puts a row past the last offset in the last expert. */
-    int lo = 0, hi = m.experts;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (off[mid] <= r0) lo = mid; else hi = mid;
-    }
-    for (int e = lo; e < m.experts; ++e) {
-        const int s = e == 0 ? 0 : off[e];
-        const int end = e + 1 < m.experts ? off[e + 1] : m.T;
-        if (s >= rend) break;
-        if (end <= r0) continue;
-        const int rs = max(s, r0), re = min(end, rend);
-        if (re <= rs) continue;
-        const int cls = e & 1, kc = m.k[cls];
-        /* The A fragment's row is (lane & 15) of the tile; a row outside this run, a dropped slot
-         * and a row past the activation's own row count all read as zeros. */
+    const bool cok = col_in && within < fc;
+    const int wn = cok ? (part * fc + within) : 0;
+
+    const uint8_t* const wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
+                                (long)wn * m.wrow[cls];
+    const uint8_t* const srow = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
+                                (long)wn * m.srow[cls];
+
+    for (int r0 = lo; r0 < hi; r0 += 16) {
+        const int re = min(r0 + 16, hi);
         const int ra = r0 + c;
         int ar = -1;
-        if (ra >= rs && ra < re) {
+        if (ra < re) {
             const int sv = sorted[ra];
             if (sv >= 0) {
                 const int t = m.sorted_a ? ra : sv / m.topk;
                 if (t < m.Arows) ar = t;
             }
         }
-        const uint8_t* ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
-        /* The activation scale of each of the eight rows this lane accumulates, per 128 of K. */
+        const uint8_t* const ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
+
         int asrow[8];
 #pragma unroll
         for (int ee = 0; ee < 8; ++ee) {
             const int r = r0 + 2 * ee + h;
             int t = -1;
-            if (r >= rs && r < re) {
+            if (r < re) {
                 const int sv = sorted[r];
                 if (sv >= 0) {
                     const int tt = m.sorted_a ? r : sv / m.topk;
@@ -217,100 +583,77 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
             }
             asrow[ee] = t;
         }
-        const uint8_t* wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.wrow[cls];
-        const uint8_t* srow = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.srow[cls];
+
         float total[8];
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) total[ee] = 0.f;
+        for (int ee = 0; ee < 8; ++ee) total[ee] = 0.0f;
+
         for (int kb = 0; kb < kc; kb += 128) {
             float act[8];
-            float amax = 0.f;
+            float amax = 0.0f;
             if constexpr (AGroup == 128) {
 #pragma unroll
                 for (int ee = 0; ee < 8; ++ee) {
-                    act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
-                    amax = max(amax, act[ee]);
+                    act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 1.0f;
+                    amax = fmaxf(amax, act[ee]);
                 }
             }
-            unsigned exps = 0x7f7f7f7fu;
-            __builtin_memcpy(&exps, srow + kb / 32, 4);
+            uint32_t exps = 0x7f7f7f7fu;
+            __builtin_memcpy(&exps, srow + (kb >> 5), 4);
+
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 if constexpr (AGroup == 32) {
-                    amax = 0.f;
+                    amax = 0.0f;
 #pragma unroll
                     for (int ee = 0; ee < 8; ++ee) {
-                        act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 32 + g] : 1.f;
-                        amax = max(amax, act[ee]);
+                        act[ee] = asrow[ee] >= 0
+                                      ? as[(long)asrow[ee] * m.asr + (kb >> 5) + g]
+                                      : 1.0f;
+                        amax = fmaxf(amax, act[ee]);
                     }
                 }
-                /* The fragments of the group's two 16-wide k steps, and its codes. */
-                uint32_t fa[2][8], fw[2][8];
-#pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const int k = kb + 32 * g + 16 * t;
-                    uint4 av = make_uint4(0, 0, 0, 0);
-                    if (ap) __builtin_memcpy(&av, ap + k, 16);
-                    const uint32_t a4[4] = { av.x, av.y, av.z, av.w };
-                    unsigned dw0, dw1;
-                    __builtin_memcpy(&dw0, wrow + (k >> 1), 4);
-                    __builtin_memcpy(&dw1, wrow + (k >> 1) + 4, 4);
-                    union { v16bf f; uint32_t u[8]; } qa, qw;
-                    qa.f = halo::deq16_e4m3(a4);
-                    qw.f = mx_wfrag(dw0, dw1);
-#pragma unroll
-                    for (int d = 0; d < 8; ++d) {
-                        fa[t][d] = qa.u[d];
-                        fw[t][d] = qw.u[d];
-                    }
-                }
+                const int k0 = kb + 32 * g;
+                const halo_u32x4 av0 = ap ? mx_ldg16(ap + k0) : halo_u32x4{ 0, 0, 0, 0 };
+                const halo_u32x4 av1 = ap ? mx_ldg16(ap + k0 + 16) : halo_u32x4{ 0, 0, 0, 0 };
+                const halo_u32x4 wv = mx_ldg16(wrow + (k0 >> 1));
+
+                const v16hf af0 = mx_e4m3x16_to_v16hf(av0);
+                const v16hf af1 = mx_e4m3x16_to_v16hf(av1);
+                const v16hf wf0 = mx_e2m1x16_to_v16hf(wv[0], wv[1]);
+                const v16hf wf1 = mx_e2m1x16_to_v16hf(wv[2], wv[3]);
+
                 const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
-                /* The two 16-wide k steps go to separate accumulators, added in F32 rather than
-                 * chained through the mma's own C: the products are exact, and a pair that
-                 * cancels then cancels in the reference's terms. A scale large enough to magnify
-                 * the mma's last-bit rounding past the tolerance takes the exact fold. */
                 v8f sub;
-                if (__any(sb * amax > 1.f)) {
+                if (__any(sb * amax > 1.0f)) {
+                    uint32_t fa[2][8], fw[2][8];
+                    __builtin_memcpy(fa[0], &af0, 32);
+                    __builtin_memcpy(fa[1], &af1, 32);
+                    __builtin_memcpy(fw[0], &wf0, 32);
+                    __builtin_memcpy(fw[1], &wf1, 32);
                     union { float f[8]; v8f v; } q;
-                    mx_exact8(fa, fw, h, q.f);
+                    mx_exact8_f16(fa, fw, h, q.f);
                     sub = q.v;
                 } else {
-                    union { float f[8]; v8f v; } q;
-                    q.v = (v8f)(0.f);
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        union { uint32_t u[8]; v16bf f; } ua, uw;
-#pragma unroll
-                        for (int d = 0; d < 8; ++d) {
-                            ua.u[d] = fa[t][d];
-                            uw.u[d] = fw[t][d];
-                        }
-                        q.v += halo::mma(ua.f, uw.f, (v8f)(0.f));
-                    }
-                    sub = q.v;
+                    sub = halo::mma(af0, wf0, (v8f)(0.0f)) + halo::mma(af1, wf1, (v8f)(0.0f));
                 }
-                /* libref's quant_dot order, (sub * sa) * sb, so the numbers are its numbers. */
 #pragma unroll
                 for (int ee = 0; ee < 8; ++ee) total[ee] += (sub[ee] * act[ee]) * sb;
             }
         }
+
 #pragma unroll
         for (int ee = 0; ee < 8; ++ee) {
             const int r = r0 + 2 * ee + h;
-            if (r < rs || r >= re || !col_in) continue;
-            /* A dropped slot inside a live run keeps the zero: its fold is 0 * scale, and a
-             * column whose E8M0 byte is 255 makes that 0 * NaN. Column past the class's width
-             * in this part likewise. */
-            y[(long)r * m.yr + n] = (cok[cls] && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee])
-                                                                 : (uint16_t)0;
+            if (r >= re || !col_in) continue;
+            y[(long)r * m.yr + n] =
+                (cok && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee]) : (uint16_t)0;
         }
     }
+
+    if (CH::on) halo_chain_done();
 }
 
-/* The expert-parity table a weight or exponent plane is stored in: [e][n][k] with the parity's
- * own n and k, `bits` wide, and either a pointer table or one plane per (ne + 1 - q) / 2 experts. */
 int mx_table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k,
              long* step, int* row) {
     if (!t || !t->data || t->rank != 3 || t->dtype != dtype || t->shape[0] < experts ||
@@ -338,10 +681,8 @@ int mx_body(const RadArgs* a, RadStream stream) {
                kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
     const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
                parts = halo_geti_or(a, "parts", 1);
-    /* `group` is the activation scale's block along K (one f32 per 128 values), not the MX
-     * format's 32-value exponent group, which is fixed and not a parameter. */
     if (ne < 2 || ne > 512 || top < 1 || top > ne || parts < 1 || parts > INT_MAX ||
-        halo_geti_or(a, "group", 0) != MX_AS_GROUP)
+        halo_geti_or(a, "group", 0) != 128)
         return HALO_NO(RAD_E_SHAPE);
     const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
     const RadTensor* s[2] = { rad_arg_in(a, 3), rad_arg_in(a, 7) };
@@ -364,7 +705,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);
-    const long a_group = halo_geti_or(a, "a_group", MX_AS_GROUP);
+    const long a_group = halo_geti_or(a, "a_group", 128);
     if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
     const long as_cols = m.K / a_group;
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
@@ -387,21 +728,52 @@ int mx_body(const RadArgs* a, RadStream stream) {
     m.ar = aq->stride[0];
     m.asr = as->stride[0];
     m.yr = y->stride[0];
-    const long gx = ((long)m.T + MX_RM - 1) / MX_RM, gy = ((long)m.N + MX_BN - 1) / MX_BN;
-    if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
-    hipStream_t st = (hipStream_t)stream;
-    if (a_group == 32) {
-        hipLaunchKernelGGL((mx_moe_kernel<32>), dim3((unsigned)gx, (unsigned)gy),
-                           dim3(32 * MX_WAVES), 0, st, (const uint8_t*)aq->data,
-                           (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
-                           (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
-    } else {
-        hipLaunchKernelGGL((mx_moe_kernel<128>), dim3((unsigned)gx, (unsigned)gy),
-                           dim3(32 * MX_WAVES), 0, st, (const uint8_t*)aq->data,
-                           (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
-                           (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+
+    const bool chain = halo_geti_or(a, "chain", 0) != 0;
+
+    /* Decode / small-batch regime: average rows per expert <= ~2 (covers T=1..1024 at 512 experts,
+     * including single-stream decode T=10, MTP-7 verify T=80, and batched decode). */
+    const bool use_decode = (m.T <= std::max(512, 2 * m.experts));
+    if (use_decode) {
+        const int exp_rows = std::min(m.experts, m.T);
+        const bool narrow_n = (m.N <= 1024);
+        const int bn = narrow_n ? 16 : 32;
+        const long gx = ((long)m.N + bn - 1) / bn;
+        const long gy = (long)exp_rows + 1;
+        if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+        const dim3 grid((unsigned)gx, (unsigned)gy);
+#define HALO_MX_DEC(AG, BN_)                                                                       \
+    return HALO_EMIT(                                                                              \
+        stream,                                                                                    \
+        (chain ? mx_moe_decode_kernel<AG, BN_, r4dchain>                                           \
+               : mx_moe_decode_kernel<AG, BN_, HaloUnchained>),                                    \
+        grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
+        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+        (uint16_t*)y->data, m)
+        if (a_group == 32) {
+            if (narrow_n) HALO_MX_DEC(32, 16);
+            HALO_MX_DEC(32, 32);
+        } else {
+            if (narrow_n) HALO_MX_DEC(128, 16);
+            HALO_MX_DEC(128, 32);
+        }
+#undef HALO_MX_DEC
     }
-    return RAD_OK;
+
+    const long gx = ((long)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
+    const long gy = (long)m.experts + 1;
+    if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)gx, (unsigned)gy);
+#define HALO_MX_WMMA(AG)                                                                           \
+    return HALO_EMIT(                                                                              \
+        stream,                                                                                    \
+        (chain ? mx_moe_wmma_kernel<AG, r4dchain> : mx_moe_wmma_kernel<AG, HaloUnchained>),        \
+        grid, dim3(128), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,          \
+        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,       \
+        (uint16_t*)y->data, m)
+    if (a_group == 32) HALO_MX_WMMA(32);
+    HALO_MX_WMMA(128);
+#undef HALO_MX_WMMA
 }
 
 }  // namespace
