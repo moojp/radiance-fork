@@ -1283,6 +1283,9 @@ int halo_rad_window_order     (const RadArgs*, RadStream);
 int halo_shape_grid_embed_cpe (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_grid_embed_pad (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_window_order   (const RadParam*, int, int operand, RadOpdDesc*);
+/* Power-of-two E4M3 quantisers for NemoChonk / SDSA (halo_quant_pow2_e4m3.hip). */
+int halo_rad_dsa_quant_pow2   (const RadArgs*, RadStream);
+int halo_rad_kv_store_fp8ds   (const RadArgs*, RadStream);
 
 }  /* extern "C" */
 

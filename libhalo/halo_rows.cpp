@@ -1442,6 +1442,11 @@ static const RadConstraint cDsaScore[] = {
     C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 32),
     C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
 };
+static const RadConstraint cDsaQuantPow2[] = { C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096),
+                                               C_IN("dtype", "bf16") };
+static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 128),
+                                               C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+                                               C_GE("block_size", 1) };
 static const RadConstraint cMlaAttn[] = {
     C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
     C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16")
@@ -1737,6 +1742,9 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
 /* libhalo's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", HALO_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQuantActFp8G32[] = {
+    C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
@@ -2576,6 +2584,16 @@ ROW_DEV_NOTUNE("dsa_score_fp8", "dsa_score", "attn",
     "n=128, heads=32; ragged sequences and pitched tensors",
     "E4M3 codes, f32 scales and gates",
     HALO_PRIO_ONLY, cDsaScore, halo_rad_dsa_score, nullptr, nullptr, nullptr, halo_shape_dsa_score),
+ROW_DEV_NOTUNE("dsa_quant_pow2_e4m3", "dsa_quant", "attn",
+    "rows to E4M3 at one power-of-two f32 scale a row, no transform: a wave a row",
+    "n 1..4096; x [R, n] or [rows, k n] read as k rows",
+    "bf16 x, fp8_e4m3 codes, f32 scale; libref's bytes",
+    HALO_PRIO_ONLY, cDsaQuantPow2, halo_rad_dsa_quant_pow2, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("kv_store_fp8ds", "kv_store_fp8ds", "attn",
+    "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a workgroup a token, a wave a group",
+    "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
+    "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+    HALO_PRIO_ONLY, cKvStoreFp8ds, halo_rad_kv_store_fp8ds, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("mla_attn_paged_bf16", "mla_attn_paged", "attn",
     "dense causal latent attention with a rotary part, a wave a (row, head), split history",
@@ -4278,6 +4296,11 @@ ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
     "n a multiple of 4 -- a lane owns four columns, so the store is one dword and the wave's is 128 contiguous bytes; group 128, which is the WEIGHT scale's block width and therefore a property of the checkpoint rather than a knob; a ragged last group is written zero-padded",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
     HALO_PRIO_ONLY, cQuantActFp8, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8),
+ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
+    "per-(row, 32-column) symmetric E4M3 quantisation of a bf16 activation (optional ue8m0 power-of-two scales)",
+    "n a multiple of 32, group 32; four lanes per 32-column group on 16-byte aligned rows, eight-lane fallback otherwise",
+    "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
+    HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8),
 
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent
@@ -5059,7 +5082,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
-                "gemm_i8a8_nt_m16", "quant_act_fp8", "rmsnorm_bf16", "add_rmsnorm_bf16",
+                "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16", "add_rmsnorm_bf16",
+                "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser

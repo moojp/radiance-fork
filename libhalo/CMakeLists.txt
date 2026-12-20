@@ -112,6 +112,7 @@ set(HALO_UNITS
   "halo_qk_norm_rope_gate|"
   "halo_qsa_score_bf16|"
   "halo_quant_act_fp8|"
+  "halo_quant_pow2_e4m3|"
   "halo_rmsnorm_quant_i8|"
   "halo_router_gemm_scatter|"
   "halo_sam_attn_bf16|"

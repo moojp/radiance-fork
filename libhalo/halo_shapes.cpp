@@ -8,9 +8,10 @@
 #include "halo_plugin.h"
 #include "rad_sample.h"
 
-#define RAD_SHAPES_PFX    halo
-#define RAD_SHAPES_UPFX   HALO
-#define RAD_SHAPES_IS_R4D 0
+#define RAD_SHAPES_PFX     halo
+#define RAD_SHAPES_UPFX    HALO
+#define RAD_SHAPES_IS_R4D  0
+#define RAD_SHAPES_IS_HALO 1
 
 #include "rad_gpu_shapes.h"
 

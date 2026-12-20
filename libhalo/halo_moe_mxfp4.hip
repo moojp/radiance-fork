@@ -152,6 +152,7 @@ constexpr int MX_WAVES = MX_BN / 16;        /* one 16x16 tile a wave           *
  * (halo_wmma.h: gfx1151 keeps the whole 16-wide k run in a lane), so the A gather is one 16-byte
  * chunk of one activation row a lane and needs no cross-lane step; the D fragment hands that lane
  * eight rows -- 2*e + (l >> 4) -- of its one column, which is the shape of the epilogue below. */
+template <int AGroup>
 __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
@@ -225,16 +226,26 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
         for (int ee = 0; ee < 8; ++ee) total[ee] = 0.f;
         for (int kb = 0; kb < kc; kb += 128) {
             float act[8];
+            float amax = 0.f;
+            if constexpr (AGroup == 128) {
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee)
-                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
+                for (int ee = 0; ee < 8; ++ee) {
+                    act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
+                    amax = max(amax, act[ee]);
+                }
+            }
             unsigned exps = 0x7f7f7f7fu;
             __builtin_memcpy(&exps, srow + kb / 32, 4);
-            float amax = 0.f;
-#pragma unroll
-            for (int ee = 0; ee < 8; ++ee) amax = max(amax, act[ee]);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
+                if constexpr (AGroup == 32) {
+                    amax = 0.f;
+#pragma unroll
+                    for (int ee = 0; ee < 8; ++ee) {
+                        act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 32 + g] : 1.f;
+                        amax = max(amax, act[ee]);
+                    }
+                }
                 /* The fragments of the group's two 16-wide k steps, and its codes. */
                 uint32_t fa[2][8], fw[2][8];
 #pragma unroll
@@ -353,9 +364,12 @@ int mx_body(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);
+    const long a_group = halo_geti_or(a, "a_group", MX_AS_GROUP);
+    if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
+    const long as_cols = m.K / a_group;
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
-        as->shape[1] != m.K / 128 || as->stride[1] != 1 || as->stride[0] < m.K / 128 ||
+        as->shape[1] != as_cols || as->stride[1] != 1 || as->stride[0] < as_cols ||
         y->rank != 2 || y->shape[0] < 1 || y->shape[0] > INT_MAX || y->shape[1] != m.N ||
         y->stride[1] != 1 || y->stride[0] < m.N || sorted->rank != 1 || sorted->stride[0] != 1 ||
         sorted->shape[0] < y->shape[0] || off->rank != 1 || off->stride[0] != 1 ||
@@ -376,10 +390,17 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const long gx = ((long)m.T + MX_RM - 1) / MX_RM, gy = ((long)m.N + MX_BN - 1) / MX_BN;
     if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
     hipStream_t st = (hipStream_t)stream;
-    hipLaunchKernelGGL(mx_moe_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(32 * MX_WAVES), 0,
-                       st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
-                       s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                       (const int*)off->data, (uint16_t*)y->data, m);
+    if (a_group == 32) {
+        hipLaunchKernelGGL((mx_moe_kernel<32>), dim3((unsigned)gx, (unsigned)gy),
+                           dim3(32 * MX_WAVES), 0, st, (const uint8_t*)aq->data,
+                           (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                           (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    } else {
+        hipLaunchKernelGGL((mx_moe_kernel<128>), dim3((unsigned)gx, (unsigned)gy),
+                           dim3(32 * MX_WAVES), 0, st, (const uint8_t*)aq->data,
+                           (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                           (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    }
     return RAD_OK;
 }
 
