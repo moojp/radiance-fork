@@ -22,6 +22,8 @@ set(CDNA_UNITS
   "cdna_gemm_bf16|"
   "cdna_gemm_q|"
   "cdna_attn_paged|"
+  "cdna_inkling|"
+  "cdna_ink_fused|"
   "cdna_gdn_conv|"
   "cdna_gdn_chunk|"
   "cdna_gdn_recurrent|"

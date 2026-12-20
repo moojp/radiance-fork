@@ -383,6 +383,57 @@ relu2_had_quant_i8g_kernel(const uint16_t* __restrict__ x, int8_t* __restrict__ 
     }
 }
 
+/* ===================================================== gate_had_quant_i8g
+ * libr4d's gate_quant_fp8 body at rotated int8 codes: a = bf16(act(gate)), h = bf16(a x) (to `out`
+ * when bound), then the width-128 rotation and int8 groups. ACT 0 silu, 1 sigmoid. A wave a
+ * (row, group); rows of gate, x, out at their own pitches. */
+template <int GROUP, int ACT>
+__global__ void __launch_bounds__(256)
+gate_had_quant_i8g_kernel(const uint16_t* __restrict__ gt, const uint16_t* __restrict__ x,
+                          int8_t* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ out,
+                          int M, int n, long long g_ld, long long x_ld, long long q_ld,
+                          long long s_ld, long long o_ld)
+{
+    constexpr int kBlocks = GROUP / 128;
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int ng = n / GROUP;
+    const long long gw = (long long)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
+    if (gw >= (long long)M * ng) return;
+    const int row = (int)(gw / ng), g = (int)(gw - (long long)row * ng);
+    float v0[kBlocks], v1[kBlocks];
+    float amax = 0.0f;
+#pragma unroll
+    for (int b = 0; b < kBlocks; ++b) {
+        const int c = g * GROUP + b * 128 + 2 * lane;
+        float h[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float gv = bf16_to_f32(gt[(long long)row * g_ld + c + j]);
+            const float av = bf16_to_f32(f32_to_bf16(ACT == 0 ? gv / (1.0f + expf(-gv))
+                                                              : 1.0f / (1.0f + expf(-gv))));
+            const uint16_t hb = f32_to_bf16(av * bf16_to_f32(x[(long long)row * x_ld + c + j]));
+            if (out) out[(long long)row * o_ld + c + j] = hb;
+            h[j] = bf16_to_f32(hb);
+        }
+        v0[b] = h[0];
+        v1[b] = h[1];
+        fwht128_wave64_norm(v0[b], v1[b], lane);
+        amax = fmaxf(amax, fmaxf(fabsf(v0[b]), fabsf(v1[b])));
+    }
+    amax = wave_max(amax);
+    const float s   = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv = (amax > 0.0f) ? (1.0f / s) : 0.0f;
+    if (lane == 0) sc[(long long)row * s_ld + g] = s;
+    int8_t* qr = q + (long long)row * q_ld;
+#pragma unroll
+    for (int b = 0; b < kBlocks; ++b) {
+        const int c = g * GROUP + b * 128 + 2 * lane;
+        const uint8_t a0 = (uint8_t)f32_to_i8_rne(v0[b] * inv);
+        const uint8_t a1 = (uint8_t)f32_to_i8_rne(v1[b] * inv);
+        *(uint16_t*)(qr + c) = (uint16_t)a0 | ((uint16_t)a1 << 8);
+    }
+}
+
 int weight_fmt(uint32_t dt, int act_f16)
 {
     if (dt == RAD_F32)  return 1;
@@ -687,4 +738,44 @@ extern "C" int cdna_rad_gemm_nt_q_relu2_had_i8g(const RadArgs* a, RadStream stre
     aq.t = tq; aq.n_t = Ob ? 4 : 3; aq.p = pq; aq.n_p = 5;
     aq.scratch = nullptr; aq.scratch_bytes = 0;
     return cdna_rad_relu2_clamped_had_quant_i8g(&aq, stream);
+}
+
+/* gate_had_quant_i8g: gate x -> q scale [out_bf16]; rows = numel(x) / n (a [T, heads, hd] view is
+ * T * heads rows when its pitches are uniform). x_groups 1 only. */
+extern "C" int cdna_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream)
+{
+    const RadTensor *G = cdna_opt(a, 0), *X = cdna_opt(a, 1), *Q = cdna_opt(a, 2),
+                    *S = cdna_opt(a, 3), *O = cdna_opt(a, 4);
+    if (!G || !X || !Q || !S) return CDNA_NO(RAD_E_INVAL);
+    if (G->dtype != RAD_BF16 || X->dtype != RAD_BF16 || Q->dtype != RAD_I8 || S->dtype != RAD_F32 ||
+        (O && O->dtype != RAD_BF16))
+        return CDNA_NO(RAD_E_DTYPE);
+    const long long n = cdna_geti_or(a, "n", 0), group = cdna_geti_or(a, "group", 128);
+    if (cdna_geti_or(a, "x_groups", 1) != 1) return CDNA_NO(RAD_E_UNSUPPORTED);
+    const char* act = cdna_gets(a, "act");
+    int mode = 1;
+    if (act && *act) {
+        if (!strcmp(act, "sigmoid")) mode = 1;
+        else if (!strcmp(act, "silu")) mode = 0;
+        else return CDNA_NO(RAD_E_UNSUPPORTED);
+    }
+    if (n <= 0 || (group != 128 && group != 256) || n % group) return CDNA_NO(RAD_E_SHAPE);
+    const long long ng = n / group;
+    long long M = 0, mg = 0, mq = 0, ms = 0, mo = 0;
+    const long long x_ld = cdna_rows_pitch(X, n, &M), g_ld = cdna_rows_pitch(G, n, &mg),
+                    q_ld = cdna_rows_pitch(Q, n, &mq), s_ld = cdna_rows_pitch(S, ng, &ms),
+                    o_ld = O ? cdna_rows_pitch(O, n, &mo) : 0;
+    if (x_ld < 0 || g_ld < 0 || q_ld < 0 || s_ld < 0 || o_ld < 0) return CDNA_NO(RAD_E_STRIDE);
+    if (M <= 0 || mg < M || mq < M || ms < M || (O && mo < M)) return CDNA_NO(RAD_E_SHAPE);
+    if (!cdna_aligned(cdna_p(Q), 2) || (q_ld % 2)) return CDNA_NO(RAD_E_ALIGN);
+    const unsigned blocks = (unsigned)((M * ng + 3) / 4);
+    hipStream_t s = (hipStream_t)(uintptr_t)stream;
+#define LGH(GR, AC) CDNA_KLAUNCH(CDNA_KNAME((gate_had_quant_i8g_kernel<GR, AC>)), dim3(blocks), dim3(256), s, \
+                 (const uint16_t*)cdna_p(G), (const uint16_t*)cdna_p(X), (int8_t*)cdna_p(Q),                 \
+                 (float*)cdna_p(S), O ? (uint16_t*)cdna_p(O) : nullptr, (int)M, (int)n, g_ld, x_ld, q_ld,      \
+                 s_ld, o_ld)
+    if (group == 128) { if (mode) LGH(128, 1); else LGH(128, 0); }
+    else              { if (mode) LGH(256, 1); else LGH(256, 0); }
+#undef LGH
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

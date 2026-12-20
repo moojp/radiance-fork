@@ -401,6 +401,31 @@ static const RadConstraint cWresHq[] = { C_GE("M", 1), C_DIV("n", 128), C_LE("n"
 static const RadConstraint cRelu2HadI8g[] = { C_GE("M", 1), C_DIV("n", 128), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16") };
 static const RadConstraint cGemmQEpiFp8[] = { C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 32), C_EQ("out_group", 32) };
 static const RadConstraint cGemmQEpiR2[] = { C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 128) };
+static const RadConstraint cGateHadI8g[] = { C_GE("M", 1), C_DIV("n", 128), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16") };
+static const RadConstraint cSconvW4[] = { C_IN("dtype", "bf16"), C_EQ("width", 4), C_GE("heads", 0),
+                                          C_DIV("n", 8) };
+static const RadConstraint cAttnResMix1[] = { C_GE("n_state", 0), C_LE("n_state", 7), C_EQ("n_query", 1),
+                                              C_LE("n", 3072), C_IN("dtype", "bf16") };
+/* libr4d's Inkling 2 fusions (cdna_ink_fused.hip), at libr4d's constraints */
+static const RadConstraint cLoopCtl[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
+    C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtlBlend[] = { C_GE("n", 1), C_IN("dtype", "bf16") };
+static const RadConstraint cKvClipNormStoreBf16[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreI8[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQrL2Clip[] = {
+    C_GE("nq", 1), C_GE("gq", 1), C_GE("nr", 1), C_GE("gr", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnResMixMulti[] = { C_GE("n_state", 0), C_LE("n_state", 15), C_IN("dtype", "bf16") };
+static const RadConstraint cAttnRel[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"), C_EQ("head_dim", 128), C_EQ("gqa", 3),
+    C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("d_rel", 1), C_LE("d_rel", 32), C_GE("extent", 1)
+};
 static const RadConstraint cRelu2QFp8[] = { C_GE("M", 1), C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16") };
 static const RadConstraint cWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16") };
@@ -495,6 +520,91 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRelu2HadI8g), NOTUNE,
       nullptr, nullptr, cdna_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr,
       cdna_shape_relu2_clamped_had_quant_i8g },
+    { "gate_had_quant_i8g_bf16", "gate_had_quant_i8g", "quant",
+      "the gated attention output (bf16(act(gate)) x, bf16-rounded) rotated and quantised to int8 "
+      "for an i8a8h out projection; libr4d's arithmetic",
+      "n a multiple of the group (128 or 256), act sigmoid or silu, x_groups 1; a wave a (row, group)",
+      "bf16 gate and x, i8 q, f32 scale, optional bf16 product",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGateHadI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+#ifndef CDNA_NO_INK_FUSED
+    { "loop_ctl_bf16", "loop_ctl", "elem",
+      "Inkling 2 fused controller (libr4d port): two weightless RMS norms, down projection into f32 scratch, gain and forget projections, tanh and gated blend",
+      "M <= 16, n <= 8192, rank <= 256; two launches",
+      "bf16 x, msg, w_down, w_gain, w_forget and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtl), NOTUNE,
+      nullptr, nullptr, cdna_rad_loop_ctl, cdna_rad_loop_ctl_scratch, nullptr, nullptr, cdna_shape_loop_ctl },
+    { "loop_ctl_blend_bf16", "loop_ctl_blend", "elem",
+      "Inkling 2 controller elementwise tail (libr4d port): (1 - tanh(fp)) * x + tanh(gp) * msg",
+      "any M and n",
+      "bf16 x, msg, gp, fp and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtlBlend), NOTUNE,
+      nullptr, nullptr, cdna_rad_loop_ctl_blend, nullptr, nullptr, nullptr, cdna_shape_loop_ctl_blend },
+    { "plane_copy_bf16", "plane_copy", "elem",
+      "copy ref->shape[0] rows of width n from src to dst across [M, n] and [1, MT, n] planes (libr4d port)",
+      "any M and n; 16-byte vectorised when n and pitches are multiples of 8",
+      "bf16 src, ref and dst",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtlBlend), NOTUNE,
+      nullptr, nullptr, cdna_rad_plane_copy, nullptr, nullptr, nullptr, nullptr },
+    { "kv_clip_norm_store_bf16", "kv_clip_norm_store", "attn",
+      "Inkling 2 fused K L2 clip + V weightless RMS norm + paged bf16 KV cache scatter (libr4d port), a 32-lane half-wave a head",
+      "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+      "bf16 k, v and kv_cache; i32 slot_mapping",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvClipNormStoreBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, cdna_shape_kv_clip_norm_store },
+    { "kv_clip_norm_store_i8", "kv_clip_norm_store", "attn",
+      "Inkling 2 fused K L2 clip + V weightless RMS norm + paged int8 KV cache scatter (libr4d port), a 32-lane half-wave a head",
+      "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+      "bf16 k and v; int8 kv_cache with per-head f16 scales; i32 slot_mapping",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvClipNormStoreI8), NOTUNE,
+      nullptr, nullptr, cdna_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, cdna_shape_kv_clip_norm_store },
+    { "qr_l2_clip_bf16", "qr_l2_clip", "elem",
+      "Inkling 2 fused Q and R per-group L2 clip with optional position tau (libr4d port)",
+      "gq dividing nq, gr dividing nr",
+      "bf16 xq, wq, xr, wr, yq and yr; optional i32 positions",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cQrL2Clip), NOTUNE,
+      nullptr, nullptr, cdna_rad_qr_l2_clip, nullptr, nullptr, nullptr, cdna_shape_qr_l2_clip },
+    { "attn_res_mix3_bf16", "attn_res_mix3", "norm",
+      "Inkling 2 three-query block attention residuals sharing states and cur reads, optional gains (libr4d port)",
+      "any M and n; n_state <= 15",
+      "bf16 states, cur and y0..y2; f32 q0..q2; optional f32 or bf16 w0..w2",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMixMulti), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix3, nullptr, nullptr, nullptr, cdna_shape_attn_res_mix3 },
+    { "attn_res_mix4_bf16", "attn_res_mix4", "norm",
+      "Inkling 2 four-query block attention residuals sharing states and cur reads (libr4d port)",
+      "any M and n; n_state <= 15",
+      "bf16 states, cur and y0..y3; f32 q0..q3",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMixMulti), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix4, nullptr, nullptr, nullptr, cdna_shape_attn_res_mix4 },
+#endif
+    { "sconv_res_w4_bf16", "sconv_res", "conv",
+      "Inkling 2's short convolution with its residual: libgeneric's vec8 arithmetic with a tile's "
+      "8 rows, window, dyn and residual loaded before any is used",
+      "width 4, undilated, n a multiple of 8; heads 0 or a count dividing n into multiples of 8",
+      "bf16 activations, weights, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cSconvW4), NOTUNE,
+      nullptr, nullptr, cdna_rad_sconv_res, nullptr, nullptr, nullptr, nullptr },
+    { "sconv_res_add_w4_bf16", "sconv_res_add", "conv",
+      "sconv_res_w4 with the stream residual added (y = add_resid + sconv_res(x))",
+      "width 4, undilated, n a multiple of 8; heads 0 or a count dividing n into multiples of 8",
+      "bf16 activations, weights, add_resid, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cSconvW4), NOTUNE,
+      nullptr, nullptr, cdna_rad_sconv_res_add, nullptr, nullptr, nullptr, nullptr },
+    { "attn_res_mix_q1_bf16", "attn_res_mix", "norm",
+      "block attention residuals at one query: a block a row, values in registers, one block "
+      "reduction for the norms and scores and one for the gain's norm",
+      "n_query 1, n_state <= 7, n <= 3072",
+      "bf16 states, cur, addend and y; f32 or bf16 query and gain; f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMix1), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix, nullptr, nullptr, nullptr, nullptr },
+    { "attn_paged_rel_h128_gqa3", "attn_paged_rel", "attn",
+      "attn_paged_bf16's Wave64 kernel with Inkling 2's relative-position bias (r . rel_proj[:, d] "
+      "for 0 <= d < extent, unscaled) and a sink logit per (row, head); split-KV at decode",
+      "head_dim 128, gqa 3, block_size 16, d_rel <= 32; any q_len (no MFMA prefill path)",
+      "bf16 q and out, bf16 or f32 r, rel_proj and sink; bf16 or int8 kv_cache; fp32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE, ROW(cAttnRel), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_paged_rel_h128_gqa3, cdna_rad_attn_paged_rel_h128_gqa3_scratch,
+      nullptr, nullptr, nullptr },
     { "relu2_clamped_quant_fp8_bf16", "relu2_clamped_quant_fp8", "quant",
       "relu2_clamped then quant_act_fp8 in one pass: E4M3 codes over the bf16-rounded activation, "
       "ue8m0 power-of-two scales when asked",
