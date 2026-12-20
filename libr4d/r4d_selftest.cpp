@@ -38112,7 +38112,7 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
     if (!r || !oracle || !store) { ok(row_name, false, "kernel or oracle missing"); return; }
     const int64_t D = 256, bs = 16, pages = 6, slots_n = pages * bs, row = fp8 ? 528 : 2 * D;
     const int64_t sel = 80;
-    for (int64_t M : { 2, 20 }) for (int64_t H : { 16, 6 }) {
+    for (int64_t M : { 2, 20 }) for (int64_t H : { 16, 8, 6, 4 }) {
         std::vector<uint16_t> kvb((size_t)(slots_n * 2 * D)), q((size_t)(M * H * D));
         for (size_t i = 0; i < kvb.size(); ++i)
             kvb[i] = h_to_bf16(((int)(st_mix32((uint32_t)i * 3 + 1) % 2001) - 1000) * 0.002f);

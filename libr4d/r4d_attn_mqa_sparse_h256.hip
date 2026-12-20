@@ -638,6 +638,10 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
             sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), qf[3], sacc0);
             sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), qf[3], sacc1);
 
+            /* Keep all QK WMMAs convergent under full EXEC=0xffffffff: LLVM does not treat the
+             * gfx12 WMMA builtin as convergent and can sink it into `if (n < 8)`, masking out
+             * half the wave's K rows during the cross-lane matrix multiply. */
+            asm volatile("" : "+v"(sacc0), "+v"(sacc1));
             if (n < 8) {
                 const int lid = hh * 8 + n;
                 s_x[(sl * 4 + 0) * 16 + lid] = make_float4(sacc0[0], sacc0[1], sacc0[2], sacc0[3]);
@@ -1074,6 +1078,8 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         for (int c = 0; c < kDW / 16; ++c)
             sacc = wmma_bf16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
         if constexpr (H8) {
+            /* Keep all QK WMMAs convergent under full EXEC=0xffffffff (see fp8_ds H8 comment). */
+            asm volatile("" : "+v"(sacc));
             if (n < 8) {
                 const int lid = hh * 8 + n;
                 s_x[(sl * 2 + 0) * 16 + lid] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
