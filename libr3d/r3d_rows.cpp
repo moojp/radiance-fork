@@ -1208,8 +1208,6 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
     };
 R3D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 1)
 R3D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
-R3D_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0)
-R3D_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
 R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
@@ -2904,8 +2902,6 @@ ROW_DEV_NOTUNE("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
   nullptr, nullptr, SH },
 R3D_WIN_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
-R3D_WIN_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16", r3d_shape_attn_paged)
-R3D_WIN_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)

@@ -542,8 +542,6 @@ int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_i8  (const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa16_bf16(const RadArgs* a, RadStream s);
-int     r3dh_rad_attn_window_h128_gqa16_i8  (const RadArgs* a, RadStream s);
 /* The tree verify: the same kernel with TREE, reading spec_parent as its ninth operand. */
 int     r3dh_rad_attn_window_tree_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_tree_h256_gqa2_i8   (const RadArgs* a, RadStream s);
