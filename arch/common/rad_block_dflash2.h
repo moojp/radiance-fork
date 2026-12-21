@@ -730,7 +730,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                           rad_op_declared(b, "gemm_nt_q_multi");
     auto is_plain_i8h = [&](const char* wn) -> bool {
         RadEncoding enc{};
-        return weight_enc(b, wn, &enc) && lora_plain_view_enc(enc);
+        return weight_enc(b, wn, &enc) && rotated_plain_i8_enc(enc);
     };
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;

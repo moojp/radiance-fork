@@ -561,8 +561,8 @@ struct ErnieMoe {
             const LinearQ& sgu = shared.gate_up;
             if (w.in.q8_fed && w.in.q8_rot &&
                 w.in.g8 == S::kTrunkGroup &&
-                sgu.i8_rot && !sgu.iqr && !sgu.op_q && !sgu.viewed &&
-                fc1.i8_rot && !fc1.iqr && !fc1.op_q && !fc1.viewed &&
+                sgu.i8_rot && !sgu.iqr && !sgu.op_q &&
+                fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
                 rad_op_declared(b, "gemm_nt_q_multi")) {
                 const int64_t m_hi = std::min<int64_t>(g.max_tok, multi_max_m());
                 if (router_iq8r) {

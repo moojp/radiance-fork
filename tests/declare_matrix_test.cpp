@@ -18,8 +18,12 @@
 #include "build/rad_build.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
+#include "lora/config.h"
+#include "lora/declare.h"
+#include "lora/lora.h"
 #include "plugin/registry.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -772,6 +776,125 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
         }
     }
     if (tested == 0) SKIP("ernie55/mistrallarge5 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
+}
+
+/* ================================================================== runtime LoRA on the trunk */
+
+namespace {
+
+/* The engine's own order (core/build/startup.cpp): the targets set while the architecture
+ * declares, then lora_declare over its finished graph, then finish(). With an adapter on q/k/v,
+ * o_proj, out_proj and down_proj, the case fails if declare, lora_declare or finish refuses
+ * anything, or if a device band is left without a kernel on this backend. Then, for each name in
+ * `want` (the residual-writing projections: the gated attention's attn_output, the delta net's
+ * ssm_out, the shared expert's or the dense MLP's down projection), at least one adapter site
+ * over a weight of that name must take the rotated input (fwht128_input), and no plain gemm_nt
+ * (the bf16 view this build removed) may read one. The q/k/v sites are only required to declare;
+ * no site may sit in a drafter. */
+void check_lora_case(BackendEnv& env, const std::string& case_name, const std::string& arch_stem,
+                     MetaKV mk, const CompiledRecipe& cr, int tp, int max_spec,
+                     const std::vector<std::string>& want) {
+    const Plugin* ap = env.arch_plugin(arch_stem);
+    REQUIRE(ap && ap->arch_declare);
+    const RadModelMeta* meta = mk.meta();
+    RadBuildCtx c2{};
+    c2.rank = 0;
+    c2.world_size = tp;
+    c2.max_tok = 2048;
+    c2.max_seqs = 8;
+    c2.max_ctx = 32768;
+    c2.max_spec = max_spec;
+    c2.kv_dtype = RAD_I8;
+    c2.max_enc_patches = 4096;
+    Builder b(env.reg, *meta, c2);
+    b.set_instances(false);
+    b.set_allow_unsized_sources(true);
+    b.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+        if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
+        const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+        cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+        out->rank = 0;
+        return RAD_OK;
+    });
+    LoraConfig cfg;
+    cfg.max_loras = 1;
+    cfg.max_rank = 32;
+    LoraDeclare d;
+    d.cfg = &cfg;
+    d.targets = { "q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "down_proj" };
+    std::vector<lora::Site> sites;
+    d.sites_out = &sites;
+    const std::string what = "[" + env.lib_stem + "] " + case_name + " tp=" + std::to_string(tp);
+    b.set_lora_targets(&d.targets);
+    int rc = ap->arch_declare(&b, meta, &c2);
+    b.set_lora_targets(nullptr);
+    if (rc == RAD_OK) rc = lora_declare(b, d);
+    const int frc = rc == RAD_OK ? b.finish() : rc;
+    const auto misses = b.program().device_holes(/*host_backend=*/false);
+    if (rc != RAD_OK || frc != RAD_OK || !misses.empty()) {
+        std::ostringstream os;
+        os << what << ": declare " << rad_strerror(rc) << ", finish " << rad_strerror(frc) << ", "
+           << misses.size() << " device band(s) with no kernel";
+        for (const auto& e : b.errors()) os << "\n    " << e;
+        for (size_t i = 0; i < std::min<size_t>(misses.size(), 6); ++i)
+            os << "\n    " << misses[i]->line();
+        ::radtest::fail(__FILE__, __LINE__, os.str());
+        return;
+    }
+    const Program& P = b.program();
+    for (const std::string& w : want) {
+        int rotated = 0, plain = 0;
+        for (const lora::Site& s : sites)
+            if (s.weight.find(w) != std::string::npos) rotated += s.fwht128_input ? 1 : 0;
+        for (const OpInfo& op : P.ops) {
+            if (op.op != "gemm_nt" || op.weights.empty()) continue;
+            for (rad_weight h : op.weights)
+                if (h && h < P.weights.size() && P.weights[h].name.find(w) != std::string::npos)
+                    ++plain;
+        }
+        if (rotated == 0 || plain != 0)
+            ::radtest::fail(__FILE__, __LINE__,
+                            what + ": '" + w + "': " + std::to_string(rotated) +
+                                " rotated adapter site(s), " + std::to_string(plain) +
+                                " plain gemm_nt reader(s)");
+    }
+    /* The drafter's weights are never the trunk's modules. */
+    for (const lora::Site& s : sites)
+        if (s.weight.rfind("dflash", 0) == 0 || s.weight.find("mtp") != std::string::npos)
+            ::radtest::fail(__FILE__, __LINE__, what + ": drafter weight '" + s.weight +
+                                                    "' carries an adapter");
+}
+
+}  /* namespace */
+
+/* Over every GPU kernel library found (libr4d, libr3d, libhalo; skipped when none is built). */
+TEST(declare_matrix_runtime_lora_on_rotated_int8_trunks) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+    for (const std::string& lib : libs) {
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe q4, q35, q35moe;
+        REQUIRE(q4.load_file("qwen4-35b-a3b-df2.recipe", env.reg, &why));
+        REQUIRE(q4.load_file("qwen4-35b-a3b-iqr-v4.recipe", env.reg, &why));
+        REQUIRE(q4.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+        REQUIRE(q35.load_text(kQwen35Iq8rRecipe, "inline:q35-iq8r", env.reg, &why));
+        REQUIRE(q35moe.load_text(kQwen35IqrV4MoeRecipe, "inline:q35-iqr-v4", env.reg, &why));
+        for (int tp : { 1, 2 }) {
+            check_lora_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
+                            qwen4_35b_a3b_meta(true), q4, tp, 7,
+                            { "attn_output", "ssm_out", "ffn_down_shexp" });
+            check_lora_case(env, "qwen35-27b-iq8r-df2", "qwen35_fp8",
+                            qwen35_27b_meta(true, "w8a8_fwht128"), q35, tp, 7,
+                            { "attn_output", "ssm_out", "ffn_down" });
+        }
+        check_lora_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
+                        qwen35_35b_moe_meta("w8a8_fwht128"), q35moe, 1, 0,
+                        { "attn_output", "ssm_out", "ffn_down_shexp" });
+    }
 }
 
 RAD_TEST_MAIN()

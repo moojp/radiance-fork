@@ -509,15 +509,15 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     if (!qkv_lora && w.h.q8_fed && w.h.q8_rot &&
         w.h.g8 == RAD_SCALE_GROUP && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
         (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
-        qg.i8_rot && !qg.iqr && !qg.op_q && !qg.viewed &&
-        kp.i8_rot && !kp.iqr && !kp.op_q && !kp.viewed &&
-        vp.i8_rot && !vp.iqr && !vp.op_q && !vp.viewed &&
+        qg.i8_rot && !qg.iqr && !qg.op_q &&
+        kp.i8_rot && !kp.iqr && !kp.op_q &&
+        vp.i8_rot && !vp.iqr && !vp.op_q &&
         rad_op_declared(b, "gemm_nt_q_multi")) {
         RadEncoding eq{}, ek{}, ev{};
         const bool plain_i8h =
-            weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && lora_plain_view_enc(eq) &&
-            weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && lora_plain_view_enc(ek) &&
-            weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && lora_plain_view_enc(ev);
+            weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && rotated_plain_i8_enc(eq) &&
+            weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && rotated_plain_i8_enc(ek) &&
+            weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && rotated_plain_i8_enc(ev);
         if (plain_i8h) {
             const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;
             const rad_op o = RAD_OP_OPT(
@@ -814,13 +814,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         }
     }
 
-    /* qwen4exp_lora: self_attn.o_proj is a LoRA module kind. Over a rotated int8 container
-     * it runs as a plain bf16 GEMM over the kernel-relaid weight view (LinearQ::plain_bf16_view)
-     * only when a runtime adapter targets this source. With none it keeps gemm_nt_q i8a8h: the
-     * view's plain gemm_nt has no layout in the default libraries, so declaring it for every
-     * container stops startup (#587). Every other encoding, and the drafter's same-leaf siblings,
-     * declare exactly what the tree declares. */
-    o.plain_bf16_view = src.o && rad_lora_source_targeted(b, src.o);
+    /* self_attn.o_proj is a LoRA module kind. Over a rotated int8 container a runtime adapter
+     * rides its gemm_nt_q i8a8h, A rotated into the codes' basis (core/lora/lora.cpp,
+     * accepts_fwht128_input; docs/LORA-ROTATED.md). */
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x,
                            0, {}, o_span_lo, o_span_hi));

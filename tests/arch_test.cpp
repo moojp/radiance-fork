@@ -12616,15 +12616,15 @@ TEST(qwen35_w8a8_feeds_its_rotated_codes_from_the_producers_where_libr4d_serves_
     }
 }
 
-/* The plain bf16 view (#552) is a runtime-LoRA declaration, not the container's. With no adapter
- * the 36 trunk linears stay gemm_nt_q i8a8h. An adapter on o_proj switches only the two attention
- * outputs; one on out_proj switches only the six delta-net outputs. q_proj is a target the blocks
- * do not detour, and a drafter source of the same leaf is not a trunk target. */
-TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
+/* A runtime adapter does not change the rotated int8 trunk's declaration: the core carries it on
+ * the i8a8h GEMMs themselves (core/lora/lora.cpp, accepts_fwht128_input), so with or without one,
+ * on o_proj, out_proj or q_proj, the 36 trunk linears stay gemm_nt_q i8a8h and no plain gemm_nt
+ * reads the attention or delta-net outputs. */
+TEST(qwen35_w8a8_runtime_lora_keeps_the_rotated_int8_gemms) {
     MetaKV mk = q35w8a8_meta();
     RadBuildCtx ctx = build_ctx();
     auto count = [&](const std::set<std::string>& targets) {
-        struct C { int rc = 0, rot = 0, view_o = 0, view_ssm = 0; };
+        struct C { int rc = 0, rot = 0, plain = 0; };
         C c;
         RadBuilder b;
         w8a8_encs(&b);
@@ -12635,8 +12635,8 @@ TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
             if (o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h") ++c.rot;
             if (o.op != "gemm_nt" || o.w.empty() || !o.w[0]) continue;
             const std::string& n = b.weights[o.w[0] - 1].name;
-            c.view_o += n.find("attn_output.weight") != std::string::npos;
-            c.view_ssm += n.find("ssm_out.weight") != std::string::npos;
+            c.plain += n.find("attn_output.weight") != std::string::npos ||
+                       n.find("ssm_out.weight") != std::string::npos;
         }
         return c;
     };
@@ -12644,22 +12644,19 @@ TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
     const auto none = count({});
     REQUIRE_EQ(none.rc, RAD_OK);
     CHECK_EQ(none.rot, trunk);
-    CHECK_EQ(none.view_o, 0);
-    CHECK_EQ(none.view_ssm, 0);
+    CHECK_EQ(none.plain, 0);
     const auto q = count({ "q_proj" });
     REQUIRE_EQ(q.rc, RAD_OK);
     CHECK_EQ(q.rot, trunk);
-    CHECK_EQ(q.view_o, 0);
+    CHECK_EQ(q.plain, 0);
     const auto o = count({ "o_proj" });
     REQUIRE_EQ(o.rc, RAD_OK);
-    CHECK_EQ(o.view_o, 2);
-    CHECK_EQ(o.view_ssm, 0);
-    CHECK_EQ(o.rot, trunk - 2);
+    CHECK_EQ(o.plain, 0);
+    CHECK_EQ(o.rot, trunk);
     const auto ssm = count({ "out_proj" });
     REQUIRE_EQ(ssm.rc, RAD_OK);
-    CHECK_EQ(ssm.view_o, 0);
-    CHECK_EQ(ssm.view_ssm, 6);
-    CHECK_EQ(ssm.rot, trunk - 6);
+    CHECK_EQ(ssm.plain, 0);
+    CHECK_EQ(ssm.rot, trunk);
 }
 
 /* What the int8 build refuses: a trunk that is not int8 (no stated encoding, which a block-fp8
@@ -13282,12 +13279,11 @@ TEST(qwen35moe_w8a8_refuses_another_format_by_name) {
     }
 }
 
-/* The shared down projection is pre-probed while sizing its activation pair. When a runtime
- * adapter targets it, the plain BF16 view (a gemm_nt over the activation's bf16 plane) must be
- * taken at that first probe, or layer 0's consumer reads a plane the gate was told not to write.
- * With no adapter the stock int8 form is kept. A 384-wide TP shard also needs its weight's
- * group 128, rather than the IQ8R trunk's 256, in either case. */
-TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
+/* The shared down projection is pre-probed while sizing its activation pair. A runtime adapter
+ * on it keeps the stock int8 form (the core carries the adapter on the i8a8h GEMM), so the probe
+ * and every consumer agree that the gate writes the int8 pair. A 384-wide TP shard also needs its
+ * weight's group 128, rather than the IQ8R trunk's 256, in either case. */
+TEST(qwen35moe_w8a8_shared_down_keeps_its_producer_and_quant_group) {
     for (bool targeted : { false, true }) for (int shared_width : {512, 768}) for (int world : {1, 2})
         for (int rank = 0; rank < world; ++rank) {
             MetaKV mk = q35moe_w8a8_meta();
@@ -13299,12 +13295,10 @@ TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
             REQUIRE_EQ(qwen35moe_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
             const auto& model = qwen35moe_w8a8::g_model[rad_build_slot(&ctx)];
             CHECK(model.layers[0].mlp.sh_down.reads_x);
-            CHECK_EQ(model.layers[0].mlp.sh_down.probed_i8, !targeted);
-            CHECK_EQ(model.layers[0].mlp.sh_down.viewed, targeted);
+            CHECK(model.layers[0].mlp.sh_down.probed_i8);
             /* The gate's code pair keeps the shared weight's group 128, not the trunk's 256. */
             CHECK_EQ(model.a_sff.g8, (int64_t)128);
-            /* The trunk's shared downs take the plain view only when targeted; the MTP head's
-             * (past n_main) is never a LoRA target and stays the int8 GEMM either way. */
+            /* The trunk's shared downs and the MTP head's (past n_main) stay the int8 GEMM. */
             int trunk_views = 0, trunk_i8 = 0, mtp_i8 = 0;
             for (const RecOp& o : b.ops) {
                 if (o.w.empty() || !o.w[0]) continue;
@@ -13315,8 +13309,8 @@ TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
                 if (layer < model.n_main) { trunk_views += o.op == "gemm_nt"; trunk_i8 += i8op; }
                 else mtp_i8 += i8op;
             }
-            CHECK_EQ(trunk_views > 0, targeted);
-            CHECK_EQ(trunk_i8 > 0, !targeted);
+            CHECK_EQ(trunk_views, 0);
+            CHECK(trunk_i8 > 0);
             CHECK(mtp_i8 > 0);
             const auto decode = kit(b, {1, 1}, {});
             const auto prefill = kit(b, {}, {32});

@@ -75,17 +75,31 @@ Two small ops per targeted GEMM and the slot pools (`max-loras` x `max-lora-rank
   half a code.
 - `tests/lora_test.cpp`: sites and refusals on a text model's program, including the alignment
   rules at one, two and three ranks.
+- `tests/declare_matrix_test.cpp`: the real qwen4exp and qwen35 plugins over real recipes, with an
+  adapter on q/k/v/o, the delta net's `out_proj` and the (shared) `down_proj`, at one and two
+  ranks, against each GPU kernel library in the build (skipped when none is; libr4d alone in the
+  author's): nothing is refused, every adapter op resolves, each of `attn_output`, `ssm_out` and
+  the (shared) down projection has at least one rotated site and no plain GEMM reading it, and no
+  site is in a drafter.
 - `tests/engine_e2e_test.cpp`: a tiny LLaMA in a rotated int8 container, on the host backend at
   one rank, with a runtime adapter on all seven projections scores as the same container converted
   from the merged checkpoint; base rows, mixed base/adapter steps and side-by-side decode are
   exact.
 
-## 5. The bf16 detour on qwen4exp / qwen35
+## 5. History
 
 Before this, the core refused a text model's adapter on a rotated GEMM (the gate was generators
-only). On qwen4exp / qwen35 the residual-writing projections (`attn_output`, `ssm_out`,
-`ffn_down_shexp`) still take a detour when an adapter targets them (#475, #479): a plain bf16
-`gemm_nt` over a view of the weight's planes, which a kernel library (`plugin/lora_plain`, removed
-from the tree in 2.5.0) decodes to plain bf16 at load. Without that plugin those modules cannot
-carry an adapter, and the startup fails (#587). The rotated int8 GEMM above can carry them
-instead.
+only), and on qwen4exp / qwen35 the residual-writing projections (`attn_output`, `ssm_out`,
+`ffn_down_shexp`) took a detour when an adapter targeted them (#475, #479): a plain bf16 `gemm_nt`
+over a view of the weight's planes, which a kernel library (`plugin/lora_plain`, removed from the
+tree in 2.5.0) decoded to plain bf16 at load. Without that plugin the startup failed (#587). The
+detour is gone: those projections keep their i8a8h GEMMs and carry the adapter as above. The
+difference in results is the activation's precision: the detour multiplied bf16 activations by a
+bf16 copy of the weight, base product included; the int8 path keeps the container's own base
+product and computes the delta from the int8 codes. Against the detour rebuilt out of tree, on
+Qwen4-35B-A3B (IQR-V4, two ranks), the two paths are indistinguishable beyond the detour's own
+base-row drift (KL 0.016 between its base rows and the int8 ones): with an adapter on all three
+projections, KL between the paths stays at 0.014-0.016 while the adapter's effect grows from 0.015
+to 0.054 (8x), which bounds a mismatch in the delta to about a quarter of its norm. That
+adapter's effect is mostly its o_proj; on `out_proj` and the shared `down_proj` alone it stays
+within the drift, and those two rest on the declare test above and on exact base and mixed rows.

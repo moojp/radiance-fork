@@ -1529,9 +1529,10 @@ int rad_lora_alias(RadBuilder* b, const char* native, const char* from, const ch
 /* Is checkpoint tensor `src` a runtime-LoRA target of this build? 1 when an adapter configured
  * for this startup targets it, 0 otherwise (no adapter, a different module, a tower, the drafter,
  * or a generator source outside a declared root). The same predicate as lora::source_targeted:
- * the leaf of a `.weight` name. A plugin asks before the weight exists, and sets a LoRA-only
- * declaration (the plain bf16 view of a rotated int8 trunk weight) only on 1. Null or an empty
- * name is 0. Additive export; RAD_ABI_VERSION does not move. */
+ * the leaf of a `.weight` name. A plugin asks before the weight exists, so it can choose a
+ * declaration only when an adapter is configured on 1 (the gated attention and DFlash2 decline
+ * their fused q|k|v GEMM for a targeted q, k or v, so each projection is its own adapter site).
+ * Null or an empty name is 0. Additive export; RAD_ABI_VERSION does not move. */
 int rad_lora_source_targeted(RadBuilder* b, const char* src);
 
 /* ================================================================== the audio generator */
