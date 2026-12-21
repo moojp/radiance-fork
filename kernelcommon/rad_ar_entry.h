@@ -1906,6 +1906,32 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
     return RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+enum { kAr8CodedMinBytes = 4 << 20, kAr8CodedNbCap = 16 };
+static bool ar8_coded_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("R4D_AR8_CODED");
+        return !e || std::atoi(e) != 0;  /* default ON on RDNA4; R4D_AR8_CODED=0 disables */
+    }();
+    return on;
+}
+static int ar8_coded_nb_cap(bool overlap) {
+    static const int env_v = [] {
+        const char* e = std::getenv("R4D_AR8_CODED_NB");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (env_v > 0) return env_v;
+    return overlap ? 8 : (int)kAr8CodedNbCap;
+}
+static bool ar8_coded(const RadArgs* a, const ArInst* in, long numel, const int* weights) {
+    if (in->host || in->dtype != 0) return false;
+    const long long pin = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "coded", -1);
+    const bool want = pin >= 0 ? pin != 0
+                               : ar8_coded_env() && (long long)numel * in->esize >= kAr8CodedMinBytes;
+    return want && r4d_ar_twoshot_8rank_coded_ok(numel, in->dtype, weights, in->slot16);
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 1);
@@ -1924,17 +1950,43 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream
     const long long asked = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "pieces", in->pieces);
     if (asked < 0 || asked > RAD_AR_SYM(AR_TS_MAX_PIECES)) return RAD_E_INVAL;
     const long long pieces = ar8_pieces_for(in, c.numel, asked);
-    /* Both for measuring a board (r4d_selftest --perfar8), never set by the engine: `timeline` a
-     * device buffer of nblocks * R4D_AR_TL_WORDS int64 stamps (r4d.h), `form` a schedule other than
-     * lockstep (r4d_ar_shards.h). Lockstep is the serving form: on eight R9700 the ring form takes
-     * 2-6% less time for 8 and 16 MiB messages, but at TP8 the split form, which includes the ring
-     * order, moves neither prefill nor decode beyond run-to-run noise. */
     const long long timeline = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "timeline", 0);
     const long long form = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "form", RAD_AR_SYM(AR8_FORM_LOCKSTEP));
     if (form < RAD_AR_SYM(AR8_FORM_LOCKSTEP) || form > RAD_AR_SYM(AR8_FORM_SPLIT)) return RAD_E_INVAL;
 #if RAD_AR_EXTENDED
+    if (ar8_coded(a, in, c.numel, weights) && form == RAD_AR_SYM(AR8_FORM_LOCKSTEP) && !timeline) {
+        RAD_AR_CFG_T cfgv;
+        RAD_AR_FN(cfg_ar)(a, &cfgv);
+        int nb = c.nblocks;
+        if (cfgv.nblocks <= 0) {
+            const bool ov = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "overlap", 0) > 0;
+            const int cap = std::min(in->max_blocks, ar8_coded_nb_cap(ov));
+            nb = nb_for(sh_max, cap);
+            if (nb > in->max_blocks) nb = in->max_blocks;
+        }
+        traffic_twoshot(in, c.numel, weights, kTrCoded, 122, 160);
+        RAD_AR_TRY("ar_twoshot_8rank_exact (coded)",
+            r4d_ar_twoshot_8rank_exact_coded(in->peer_scratch, in->peer_flags, in->my_scratch,
+                                             in->my_flags, in->my_seq, in->slot16, c.inp, c.out,
+                                             c.numel, in->rank, (long)(uintptr_t)s, nb,
+                                             RAD_AR_SYM(AR_CODED_THREADS), c.drain, c.acq, c.pub,
+                                             weights, (long)pieces, ar_chain(a, c.numel)));
+        return RAD_OK;
+    }
     traffic_twoshot(in, c.numel, weights, kTrTwoShot);
-#endif
+    RAD_AR_TRY("ar_twoshot_8rank_exact",
+        r4d_ar_twoshot_8rank_exact_c(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                     in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
+                                     in->peer_scratch[6],
+                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                     in->peer_flags[3], in->peer_flags[4], in->peer_flags[5],
+                                     in->peer_flags[6],
+                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                     c.inp, c.out, c.numel, in->dtype, in->rank,
+                                     (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                     c.pub, weights, (long)pieces, (long)timeline, (long)form,
+                                     ar_chain(a, c.numel)));
+#else
     RAD_AR_TRY("ar_twoshot_8rank_exact",
         RAD_AR_FN(ar_twoshot_8rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
@@ -1946,6 +1998,7 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                                    c.pub, weights, (long)pieces, (long)timeline, (long)form));
+#endif
     return RAD_OK;
 }
 

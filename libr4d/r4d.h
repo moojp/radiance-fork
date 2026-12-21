@@ -520,6 +520,22 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long nblocks, long nthreads, long drain, long acq, long pub,
                                 const int* shard_weights, long pieces, long timeline,
                                 long form);
+extern "C" void r4d_ar_twoshot_8rank_exact_c(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3,
+    long peer_scratch4, long peer_scratch5, long peer_scratch6, long peer_flags0,
+    long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4, long peer_flags5,
+    long peer_flags6, long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long inp, long out, long n_elem, long dtype, long rank, long stream, long nblocks,
+    long nthreads, long drain, long acq, long pub, const int* shard_weights, long pieces,
+    long timeline, long form, long chain);
+int r4d_ar_twoshot_8rank_coded_ok(long n_elem, long dtype, const int* shard_weights,
+                                  long slot_stride16);
+void r4d_ar_twoshot_8rank_exact_coded(const long* peer_scratch, const long* peer_flags,
+                                      long my_scratch, long my_flags, long seq_ctrs,
+                                      long slot_stride16, long inp, long out, long n_elem,
+                                      long rank, long stream, long nblocks, long nthreads,
+                                      long drain, long acq, long pub, const int* shard_weights,
+                                      long pieces, long chain = 0);
 // `form` is R4D_AR8_FORM_* (r4d_ar_shards.h), the same on every rank: lockstep, ring or split,
 // all with the same bits. `timeline`, a diagnostic, is 0 or a device buffer of
 // nblocks * R4D_AR_TL_WORDS int64 that every block fills with wall-clock stamps (r4d_ar_wide.h):
