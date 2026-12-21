@@ -144,6 +144,9 @@ set(R4D_UNITS
   # 528-byte FP8 row) and its power-of-two E4M3 quantisers.
   "r4d_attn_mqa_sparse_h256|"
   "r4d_quant_pow2_e4m3|"
+  # Sculpt-E sparse prefill selection (sculpt_select): hot keys per finalised
+  # segment and expansion pages per query page, head_dim 128 / gqa 16.
+  "r4d_sculpt|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
@@ -294,6 +297,14 @@ target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelc
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})
+endif()
+# Diagnostic only: SCULPT_DIAG_DEF=R4D_ATTN_DIAG_NOMATH (or _NOGATHER)
+# stubs one half of sculpt_attn_sel_kernel for perf isolation.
+# Comma-separated values define several diag variants at once, e.g.
+# SCULPT_DIAG_DEF=R4D_ATTN_DIAG_DSSWIZZLE,R4D_ATTN_DIAG_BSUB4.
+if(DEFINED ENV{SCULPT_DIAG_DEF})
+  string(REPLACE "," ";" _sculpt_diag_defs "$ENV{SCULPT_DIAG_DEF}")
+  target_compile_definitions(libr4d PRIVATE ${_sculpt_diag_defs})
 endif()
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to

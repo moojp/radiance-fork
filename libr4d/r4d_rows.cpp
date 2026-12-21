@@ -2192,6 +2192,24 @@ static const RadConstraint cQsaScore[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
 };
+/* Sculpt-E selection (sculpt_select), head_dim 128 / gqa 16 / block 16. */
+static const RadConstraint cSculptSelectI8[] = {
+    C_GE("q_len", 9), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cSculptSelectBf16[] = {
+    C_GE("q_len", 9), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Sculpt-E attention over a selection (sculpt_attn_sel), same geometry. */
+static const RadConstraint cSculptAttnSelI8[] = {
+    C_GE("q_len", 9), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cSculptAttnSelBf16[] = {
+    C_GE("q_len", 9), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cQsaScoreH16[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 9), C_LE("heads", 16),
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
@@ -5708,6 +5726,34 @@ ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflas
 /* The indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive
  * dims of the query heads and the block key, so a head's dot product is one wave reduction and the
  * block key is read once for all heads (the head loop is inside the block loop). */
+/* Sculpt-E selection (sculpt_select): hot keys per finalised segment and
+ * expansion pages per query page, head_dim 128 / gqa 16, paged block 16.
+ * The HIP unit serves bf16 queries over a bf16 or int8 KV cache; the
+ * selection tables are int32. */
+ROW_DEV_NOTUNE("sculpt_select_h128_gqa16_i8", "sculpt_select", "attn",
+    "Sculpt-E selection: hot keys per finalised segment and expansion pages per query page, from q and the paged K cache",
+    "head_dim 128, 16 queries per kv head, paged block 16, page_size*seg_pages <= 4096",
+    "bf16 queries; i8 kv cache (2*head_dim+4 bytes per slot); i32 hot and page outputs",
+    R4D_PRIO_ONLY, cSculptSelectI8, r4d_rad_sculpt_select, nullptr, nullptr, nullptr, r4d_shape_sculpt_select),
+
+ROW_DEV_NOTUNE("sculpt_select_h128_gqa16_bf16kv", "sculpt_select", "attn",
+    "Sculpt-E selection: hot keys per finalised segment and expansion pages per query page, from q and the paged K cache",
+    "head_dim 128, 16 queries per kv head, paged block 16, page_size*seg_pages <= 4096",
+    "bf16 queries; bf16 kv cache with optional per-(seq,head) K descales; i32 hot and page outputs",
+    R4D_PRIO_ONLY, cSculptSelectBf16, r4d_rad_sculpt_select, nullptr, nullptr, nullptr, r4d_shape_sculpt_select),
+
+ROW_DEV_NOTUNE("sculpt_attn_sel_h128_gqa16_i8", "sculpt_attn_sel", "attn",
+    "Sculpt-E attention over a sculpt_select key set: header + hot keys + expansion pages (hot excluded) + local window; dense below dense_kv_threshold",
+    "head_dim 128, 16 queries per kv head, paged block 16, page_size*seg_pages <= 4096",
+    "bf16 queries and out; i8 kv cache (2*head_dim+4 bytes per slot); i32 selection tables",
+    R4D_PRIO_ONLY, cSculptAttnSelI8, r4d_rad_sculpt_attn_sel, nullptr, nullptr, nullptr, r4d_shape_sculpt_attn_sel),
+
+ROW_DEV_NOTUNE("sculpt_attn_sel_h128_gqa16_bf16kv", "sculpt_attn_sel", "attn",
+    "Sculpt-E attention over a sculpt_select key set: header + hot keys + expansion pages (hot excluded) + local window; dense below dense_kv_threshold",
+    "head_dim 128, 16 queries per kv head, paged block 16, page_size*seg_pages <= 4096",
+    "bf16 queries and out; bf16 kv cache with optional per-(seq,head) descales; i32 selection tables",
+    R4D_PRIO_ONLY, cSculptAttnSelBf16, r4d_rad_sculpt_attn_sel, nullptr, nullptr, nullptr, r4d_shape_sculpt_attn_sel),
+
 ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "the QSA indexer's block score: relu per (block, head), summed over heads, over 1/sqrt(n)",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",

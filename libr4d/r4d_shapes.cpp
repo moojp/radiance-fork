@@ -838,4 +838,86 @@ extern "C" int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, int
     };
     R4D_PICK(l);
 }
+
+/* Sculpt-E selection (sculpt_select): attn_paged's q/kv/block-table/
+ * seqused/k_descale/cu_seqlens, then the three selection tables the
+ * HIP kernel writes. The tables are sized from ctx exactly as
+ * libref's SHAPE_FN(sculpt_select) does, so the two shape hooks agree. */
+extern "C" int r4d_shape_sculpt_select(const RadParam* p, int n_p, int operand,
+                                       RadOpdDesc* out) {
+    const int64_t q_len = pi(p, n_p, "q_len"), hd = pi(p, n_p, "head_dim"),
+                  gqa = pi(p, n_p, "gqa"), bs = pi(p, n_p, "block_size"),
+                  nh = pi(p, n_p, "n_head");
+    const int64_t BN = pi(p, n_p, "page_size", 128), Gp = pi(p, n_p, "seg_pages", 32),
+                  hp = pi(p, n_p, "hot_pages", 1);
+    if (q_len <= 0 || hd <= 0 || gqa <= 0 || bs <= 0 || nh <= 0 || nh % gqa ||
+        BN <= 0 || Gp <= 0 || hp < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    int64_t ctx = pi(p, n_p, "ctx", 0);
+    if (ctx < q_len) ctx = q_len;
+    const int64_t nblk = (ctx + bs - 1) / bs;
+    const int64_t max_seg = std::max<int64_t>(ctx / (BN * Gp), 1);
+    const int64_t max_page = (ctx - 1) / BN + 1;
+    const uint32_t Q = dt_act(p, n_p, "q_dtype");
+    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    int64_t kvrow = 2 * hd;
+    if (KV == (uint32_t)RAD_I8) kvrow = 2 * hd + 4;
+    else if (KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(Q, q_len, nh, hd),
+        opd(KV, nblk, kvh, bs, kvrow),
+        opd_idx(1, nblk, nblk),
+        opd_idx(1, 0, 0, ctx),
+        opd_none(),
+        opd_none(),
+        opd((uint32_t)RAD_I32, 1, kvh, max_seg, BN * hp),
+        opd((uint32_t)RAD_I32, 1, kvh, max_page, 256),
+        opd((uint32_t)RAD_I32, 1, kvh, max_page),
+        /* Phase C per-layer caches (optional, all-or-none): hot_cache,
+         * hot_done, rep_cache, rep_done, prev_ctx. Described as absent
+         * here -- the kernel validates their shapes at launch -- so
+         * kbench sampling never fabricates cache state. */
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+    };
+    R4D_PICK(l);
+}
+
+/* Sculpt-E attention over a selection (sculpt_attn_sel): attn_paged's
+ * operands, then the selection tables sculpt_select writes, then out.
+ * The table shapes mirror libref's SHAPE_FN(sculpt_attn_sel). */
+extern "C" int r4d_shape_sculpt_attn_sel(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t q_len = pi(p, n_p, "q_len"), hd = pi(p, n_p, "head_dim"),
+                  gqa = pi(p, n_p, "gqa"), bs = pi(p, n_p, "block_size"),
+                  nh = pi(p, n_p, "n_head");
+    const int64_t BN = pi(p, n_p, "page_size", 128), Gp = pi(p, n_p, "seg_pages", 32),
+                  hp = pi(p, n_p, "hot_pages", 1);
+    if (q_len <= 0 || hd <= 0 || gqa <= 0 || bs <= 0 || nh <= 0 || nh % gqa ||
+        BN <= 0 || Gp <= 0 || hp < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    int64_t ctx = pi(p, n_p, "ctx", 0);
+    if (ctx < q_len) ctx = q_len;
+    const int64_t nblk = (ctx + bs - 1) / bs;
+    const int64_t max_seg = std::max<int64_t>(ctx / (BN * Gp), 1);
+    const int64_t max_page = (ctx - 1) / BN + 1;
+    const uint32_t Q = dt_act(p, n_p, "q_dtype");
+    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    int64_t kvrow = 2 * hd;
+    if (KV == (uint32_t)RAD_I8) kvrow = 2 * hd + 4;
+    else if (KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(Q, q_len, nh, hd),
+        opd(KV, nblk, kvh, bs, kvrow),
+        opd_idx(1, nblk, nblk),
+        opd_idx(1, 0, 0, ctx),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+        opd((uint32_t)RAD_I32, 1, kvh, max_seg, BN * hp),
+        opd((uint32_t)RAD_I32, 1, kvh, max_page, 256),
+        opd((uint32_t)RAD_I32, 1, kvh, max_page),
+        opd(Q, q_len, nh, hd),
+    };
+    R4D_PICK(l);
+}
 #undef R4D_PICK
