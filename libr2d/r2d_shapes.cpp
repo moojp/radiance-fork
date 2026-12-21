@@ -111,6 +111,47 @@ int r2d_shape_moe_gemm_q_i8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     R2D_PICK(list);
 }
 
+/* moe_gemm_q at canonical OCP-MXFP4 (E2M1 weights + E8M0 scales per 32, E4M3 activations + f32
+ * scales per 32 or 128). */
+int r2d_shape_moe_gemm_q_mxfp4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N0 = gi(p, n_p, "N", 0), K0 = gi(p, n_p, "K", 0);
+    const int64_t N1 = gi(p, n_p, "N_odd", N0), K1 = gi(p, n_p, "K_odd", K0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), tk = gi(p, n_p, "top_k", 0);
+    const int64_t ag = gi(p, n_p, "a_group", 128);
+    if (M <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || (K0 % 128) || (K1 % 128) ||
+        ne <= 0 || tk <= 0 || (ag != 32 && ag != 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t N = N0 > N1 ? N0 : N1, K = K0 > K1 ? K0 : K1;
+    const int64_t T = M * tk, ng = K / ag;
+    const char* ord = gs(p, n_p, "a_order");
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? T : M;
+    const int64_t ne0 = (ne + 1) / 2, ne1 = ne / 2;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F8E4M3, AR, K),                                /* a */
+        opd((uint32_t)RAD_F32, AR, ng),                                  /* a_scale */
+        opd((uint32_t)RAD_FP4E2M1, ne0, N0, K0),                         /* w */
+        opd((uint32_t)RAD_E8M0, ne0, N0, K0 / 32),                       /* w_scale */
+        opd_idx(T, 0, T),                                                /* sorted_tok */
+        opd_idx(ne + 1, 0, T + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),   /* expert_offset */
+        opd((uint32_t)RAD_FP4E2M1, ne1, N1, K1),                         /* w_odd */
+        opd((uint32_t)RAD_E8M0, ne1, N1, K1 / 32),                       /* w_odd_scale */
+        opd((uint32_t)RAD_BF16, T, N),                                   /* y */
+        opd_none() };                                                    /* split */
+    R2D_PICK(list);
+}
+
+/* relu2_clamped_quant_fp8: bf16 x [M, n] -> F8E4M3 q [M, n], F32 s [M, n/32], optional bf16 y,
+ * optional i32 active_rows [1]. */
+int r2d_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 32);
+    if (M <= 0 || n <= 0 || g != 32 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
+                                opd((uint32_t)RAD_F32, M, n / g), opd(D, M, n),
+                                opd((uint32_t)RAD_I32, 1) };
+    R2D_PICK(list);
+}
+
 /* moe_gemm_ggml's operands in the float logical form (libref's ref_shapes.cpp): a, w [ne, N, K]
  * f32, sorted_tok, expert_offset, y. */
 int r2d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

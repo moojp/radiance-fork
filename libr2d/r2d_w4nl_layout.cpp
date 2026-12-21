@@ -120,3 +120,122 @@ extern "C" int r2d_rad_unrelayout_moe_w4nl(const RadParam* p, int n_p, int opera
     if (rc != RAD_OK) return rc;
     return rad_planes_unrelayout(enc, sel, src, src_bytes, planes, n_planes);
 }
+
+/* ================================================================== r4d.moew4nh64.{w,s} layout
+ * Matches kernelcommon/rad_gpu_layout.h's `r4d.moew4nh64.w` (per-dword nibble-shuffled u4 codes,
+ * dtype RAD_DT_PLUGIN_BASE + 7) and `r4d.moew4nh64.s` (raw E4M3 scales at fixed scale.1 = 2^-13)
+ * bit for bit so RDNA2 can execute experts laid out by RDNA4/RDNA3/Halo directly as a GPU tail. */
+namespace {
+
+constexpr uint32_t kR4dDtMoew4   = RAD_DT_PLUGIN_BASE + 7;
+constexpr float    kR4dW4G64S2   = 0x1p-13f;
+
+inline uint32_t moew4_bytes32(uint32_t x) {
+    return (x & 0xFF0000FFu) | ((x & 0x0000FF00u) << 8) | ((x >> 8) & 0x0000FF00u);
+}
+inline uint32_t moew4_nibbles32(uint32_t x) {
+    return (x & 0xF00FF00Fu) | ((x & 0x00F000F0u) << 4) | ((x >> 4) & 0x00F000F0u);
+}
+void moew4_permute_r4d(const uint8_t* s, uint8_t* d, int64_t bytes, bool forward) {
+    for (int64_t i = 0; i + 4 <= bytes; i += 4) {
+        uint32_t w;
+        std::memcpy(&w, s + i, 4);
+        w = forward ? moew4_nibbles32(moew4_bytes32(w)) : moew4_bytes32(moew4_nibbles32(w));
+        std::memcpy(d + i, &w, 4);
+    }
+}
+
+int r4d_w4nl_layout_impl(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                         const int* sel, int n_planes, const RadTensor* planes,
+                         RadLayout* out, int64_t* n_out, int64_t* k_out) {
+    if (!out || !planes) return RAD_E_INVAL;
+    if (n_planes != 2) return RAD_E_UNSUPPORTED;
+    const char* dt = rad_param_gets(p, n_p, "dtype", nullptr);
+    if (!dt || std::strcmp(dt, "w4nl64a8i8h") != 0) return RAD_E_UNSUPPORTED;
+    const int rc = rad_moe_cb_check(p, n_p, operand, enc, sel, n_planes, 0);
+    if (rc < 0) return rc;
+    const bool odd = (operand == 6 || operand == 7);
+    const int64_t N0 = rad_param_geti(p, n_p, "N", 0);
+    const int64_t K0 = rad_param_geti(p, n_p, "K", 0);
+    const int64_t N = odd ? rad_param_geti(p, n_p, "N_odd", N0) : N0;
+    const int64_t K = odd ? rad_param_geti(p, n_p, "K_odd", K0) : K0;
+    if (N <= 0 || K <= 0 || (N % 16) != 0 || (K % 64) != 0) return RAD_E_SHAPE;
+    if (planes[0].rank != 2 || planes[0].shape[0] != N) return RAD_E_SHAPE;
+    if (planes[1].dtype != RAD_F32) return RAD_E_DTYPE;
+    if (n_out) *n_out = N;
+    if (k_out) *k_out = K;
+    std::memset(out, 0, sizeof *out);
+    if (is_codes_operand(operand)) {
+        if (planes[0].shape[1] != K || rad_tensor_numel(&planes[1]) < r2d_w4nl::kEntries)
+            return RAD_E_SHAPE;
+        out->tag      = "r4d.moew4nh64.w";
+        out->dtype    = kR4dDtMoew4;
+        out->rank     = 2;
+        out->shape[0] = N;
+        out->shape[1] = K;
+        out->bytes    = N * (K / 2);
+        out->align    = 256;
+        return RAD_OK;
+    }
+    if (is_scale_operand(operand)) {
+        if (planes[0].shape[1] != K / 64 || rad_tensor_numel(&planes[1]) < 1)
+            return RAD_E_SHAPE;
+        out->tag      = "r4d.moew4nh64.s";
+        out->dtype    = RAD_F8E4M3;
+        out->rank     = 2;
+        out->shape[0] = N;
+        out->shape[1] = K / 64;
+        out->bytes    = N * (K / 64);
+        out->align    = 256;
+        return RAD_OK;
+    }
+    return RAD_E_UNSUPPORTED;
+}
+
+}  /* namespace */
+
+extern "C" int r2d_rad_layout_moe_w4nl_r4d(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* planes, int n_planes, RadLayout* out) {
+    return r4d_w4nl_layout_impl(p, n_p, operand, enc, sel, n_planes, planes, out, nullptr, nullptr);
+}
+
+extern "C" int r2d_rad_relayout_moe_w4nl_r4d(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const RadTensor* planes, int n_planes, void* dst,
+                                             int64_t dst_bytes) {
+    RadLayout L{};
+    int64_t N = 0, K = 0;
+    const int rc = r4d_w4nl_layout_impl(p, n_p, operand, enc, sel, n_planes, planes, &L, &N, &K);
+    if (rc != RAD_OK) return rc;
+    if (!dst || dst_bytes != L.bytes || !planes[0].data || !planes[1].data) return RAD_E_SHAPE;
+    if (is_scale_operand(operand)) {
+        float s2 = 0.0f;
+        std::memcpy(&s2, planes[1].data, sizeof s2);
+        if (s2 != kR4dW4G64S2) return RAD_E_DTYPE;
+        std::memcpy(dst, planes[0].data, (size_t)L.bytes);
+        return RAD_OK;
+    }
+    if (!r2d_w4nl::table_matches((const float*)planes[1].data)) return RAD_E_DTYPE;
+    moew4_permute_r4d((const uint8_t*)planes[0].data, (uint8_t*)dst, L.bytes, true);
+    return RAD_OK;
+}
+
+extern "C" int r2d_rad_unrelayout_moe_w4nl_r4d(const RadParam* p, int n_p, int operand,
+                                               const RadEncoding* enc, const int* sel,
+                                               const void* src, int64_t src_bytes,
+                                               const RadTensor* planes, int n_planes) {
+    RadLayout L{};
+    int64_t N = 0, K = 0;
+    const int rc = r4d_w4nl_layout_impl(p, n_p, operand, enc, sel, n_planes, planes, &L, &N, &K);
+    if (rc != RAD_OK) return rc;
+    if (!src || src_bytes != L.bytes || !planes[0].data || !planes[1].data) return RAD_E_SHAPE;
+    if (is_scale_operand(operand)) {
+        std::memcpy(planes[0].data, src, (size_t)L.bytes);
+        std::memcpy(planes[1].data, &kR4dW4G64S2, sizeof kR4dW4G64S2);
+        return RAD_OK;
+    }
+    moew4_permute_r4d((const uint8_t*)src, (uint8_t*)planes[0].data, L.bytes, false);
+    std::memcpy(planes[1].data, r2d_w4nl::kTable, sizeof r2d_w4nl::kTable);
+    return RAD_OK;
+}

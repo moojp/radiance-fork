@@ -54,6 +54,21 @@ int r2d_rad_relayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, con
                               const RadTensor*, int, void*, int64_t);
 int r2d_rad_unrelayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const void*, int64_t, const RadTensor*, int);
+/* RDNA4-compatible `r4d.moew4nh64.{w,s}` layout variant for cross-arch GPU-tail sharing. */
+int r2d_rad_moe_gemm_w4nl64i8_r4d(const RadArgs*, RadStream);
+int r2d_rad_layout_moe_w4nl_r4d(const RadParam*, int, int, const RadEncoding*, const int*,
+                                const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_moe_w4nl_r4d(const RadParam*, int, int, const RadEncoding*, const int*,
+                                  const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_moe_w4nl_r4d(const RadParam*, int, int, const RadEncoding*, const int*,
+                                    const void*, int64_t, const RadTensor*, int);
+
+/* --- the same GEMM at canonical OCP-MXFP4 weights + FP8 E4M3 activations (r2d_moe_mxfp4.hip)
+ * and the companion clamped relu^2 + per-32 FP8 quantiser (NemoChonk / MistralLarge5). --- */
+int r2d_rad_moe_gemm_q_mxfp4(const RadArgs*, RadStream);
+int r2d_shape_moe_gemm_q_mxfp4(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int r2d_shape_relu2_clamped_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
 
 /* --- the grouped GEMM over llama.cpp's native GGUF blocks (r2d_moe_ggml.hip, r2d_ggml_layout.cpp)
  * for DeepSeek-V4.1 routed experts (iq1_s, iq2_xxs, iq3_xxs, iq4_nl, q5_K, q6_K, q8_0). --- */

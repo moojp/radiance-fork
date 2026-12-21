@@ -112,9 +112,11 @@ constexpr int kRowUnits = kGRP / kStageCodes;     /* 8 units a row */
 struct W4Cls {
     const uint8_t* w;
     const uint8_t* s;
-    uint32_t w_s0;
-    uint32_t s_s0;
+    size_t   w_s0;
+    size_t   s_s0;
     uint32_t n, k;
+    uint32_t w_row_bytes;
+    uint32_t s_ld;
 };
 
 /* A plane of the joined form: where its bytes start, the extents it was joined with and the block
@@ -194,7 +196,7 @@ __device__ __forceinline__ uint32_t w4_ld_code4(const uint8_t* __restrict__ p, b
  * codebook that is not this one, a scale at another group -- writes nothing at all, which is the
  * library's idiom for a weight that was re-declared under a row that cannot read it.
  */
-template <int MT, bool ALIGN8>
+template <int MT, bool ALIGN8, bool R4D_LAYOUT = false>
 __global__ __launch_bounds__(kSegThreads) void moe_w4nl_seg_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS, int32_t has_as,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
@@ -229,27 +231,45 @@ __global__ __launch_bounds__(kSegThreads) void moe_w4nl_seg_kernel(
     const void* wb = moe_wtab_at((const void* const*)c.w, c.w_s0, ix);
     const void* sb = moe_wtab_at((const void* const*)c.s, c.s_s0, ix);
 
-    W4Plane codes, table, scale, s2p;
-    if (!w4_plane(wb, "codes", &codes) || !w4_plane(wb, "table", &table) ||
-        !w4_plane(sb, "scale", &scale) || !w4_plane(sb, "scale.1", &s2p))
-        return;
-    /* The geometry the layout hook accepted, re-checked where the bytes are: a code a value, a
-     * scale a (row, 64 of K), a codebook of sixteen f32 entries and one second-level scale. */
-    if (codes.dt != (int)RAD_U4 || codes.block0 != 1 || codes.block1 != 1 ||
-        codes.rows < (long long)c.n || codes.cols < (long long)c.k ||
-        codes.row_bytes * 2 < (long long)c.k)
-        return;
-    if (scale.dt != (int)RAD_F8E4M3 || scale.block0 != 1 || scale.block1 != kGRP ||
-        scale.rows < (long long)c.n || scale.row_bytes < (long long)(c.k / kGRP))
-        return;
-    if (table.dt != (int)RAD_F32 || table.rows * table.cols < w4nl::kEntries) return;
-    if (s2p.dt != (int)RAD_F32 || s2p.rows * s2p.cols < 1) return;
-    /* The codebook itself, once for the block: sixteen uniform loads against sixteen constants. */
-    if (!w4nl::table_matches((const float*)table.p)) return;
-    const float s2 = *(const float*)s2p.p;
-    if (!(s2 > 0.0f) || !(s2 < 3.0e38f)) return;
+    const uint8_t* codes_p = nullptr;
+    const uint8_t* scale_p = nullptr;
+    size_t codes_rb = 0;
+    size_t scale_rb = 0;
+    float s2 = 0.0f;
+    if constexpr (R4D_LAYOUT) {
+        if (!wb || !sb) return;
+        codes_p  = (const uint8_t*)wb;
+        scale_p  = (const uint8_t*)sb;
+        codes_rb = (size_t)c.w_row_bytes;
+        scale_rb = (size_t)c.s_ld;
+        s2       = 0x1p-13f;
+    } else {
+        W4Plane codes, table, scale, s2p;
+        if (!w4_plane(wb, "codes", &codes) || !w4_plane(wb, "table", &table) ||
+            !w4_plane(sb, "scale", &scale) || !w4_plane(sb, "scale.1", &s2p))
+            return;
+        /* The geometry the layout hook accepted, re-checked where the bytes are: a code a value, a
+         * scale a (row, 64 of K), a codebook of sixteen f32 entries and one second-level scale. */
+        if (codes.dt != (int)RAD_U4 || codes.block0 != 1 || codes.block1 != 1 ||
+            codes.rows < (long long)c.n || codes.cols < (long long)c.k ||
+            codes.row_bytes * 2 < (long long)c.k)
+            return;
+        if (scale.dt != (int)RAD_F8E4M3 || scale.block0 != 1 || scale.block1 != kGRP ||
+            scale.rows < (long long)c.n || scale.row_bytes < (long long)(c.k / kGRP))
+            return;
+        if (table.dt != (int)RAD_F32 || table.rows * table.cols < w4nl::kEntries) return;
+        if (s2p.dt != (int)RAD_F32 || s2p.rows * s2p.cols < 1) return;
+        /* The codebook itself, once for the block: sixteen uniform loads against sixteen constants. */
+        if (!w4nl::table_matches((const float*)table.p)) return;
+        s2 = *(const float*)s2p.p;
+        if (!(s2 > 0.0f) || !(s2 < 3.0e38f)) return;
+        codes_p  = codes.p;
+        scale_p  = scale.p;
+        codes_rb = (size_t)codes.row_bytes;
+        scale_rb = (size_t)scale.row_bytes;
+    }
     /* Whether this expert's code plane can be read a dword at a time (see w4_ld8). */
-    const bool codes4 = (((uintptr_t)codes.p | (uintptr_t)codes.row_bytes) & 3u) == 0;
+    const bool codes4 = (((uintptr_t)codes_p | (uintptr_t)codes_rb) & 3u) == 0;
 
     /* The expansion's table, two codes an entry: built once, read four times a code dword. */
     __shared__ uint32_t sPair[256];
@@ -282,8 +302,8 @@ __global__ __launch_bounds__(kSegThreads) void moe_w4nl_seg_kernel(
     const uint32_t fc  = c.n / parts;
     const bool col_live = (n < N) && (pp < parts) && (jj < fc);
     const uint32_t wrow = col_live ? pp * fc + jj : 0u;
-    const uint8_t* __restrict__ b_row = codes.p + (size_t)wrow * (size_t)codes.row_bytes;
-    const uint8_t* __restrict__ s_row = scale.p + (size_t)wrow * (size_t)scale.row_bytes;
+    const uint8_t* __restrict__ b_row = codes_p + (size_t)wrow * codes_rb;
+    const uint8_t* __restrict__ s_row = scale_p + (size_t)wrow * scale_rb;
 
     float acc[MT];
 #pragma unroll
@@ -316,7 +336,13 @@ __global__ __launch_bounds__(kSegThreads) void moe_w4nl_seg_kernel(
         if (col_live) {
             /* The code dword: 32 bytes a group, four a lane, the lane's eight codes. */
             const uint8_t* __restrict__ cp = b_row + (size_t)k0 / 2 + (size_t)kl * 4;
-            const uint32_t wc = w4_ld_code4(cp, codes4);
+            uint32_t wc = w4_ld_code4(cp, codes4);
+            if constexpr (R4D_LAYOUT) {
+                /* Undo r4d.moew4nh64.w's per-dword shuffle (n0,n4,n1,n5,n2,n6,n3,n7 -> 0..7). */
+                const uint32_t u = (wc & 0xF00FF00Fu) | ((wc & 0x00F000F0u) << 4) |
+                                   ((wc >> 4) & 0x00F000F0u);
+                wc = (u & 0xFF0000FFu) | ((u & 0x0000FF00u) << 8) | ((u >> 8) & 0x0000FF00u);
+            }
             uint32_t lv[2];
             w4nl::levels_of_dword(sPair, wc, &lv[0], &lv[1]);
             if constexpr (MT == 1) {
@@ -375,43 +401,64 @@ static constexpr long long kBlobMin =
  * keeps each entry's declared shape ([cnt, n, k] for codes and [cnt, n, k/64] or [cnt, n, k] for
  * scales), while a standalone caller may pass [cnt, blob_bytes]; both are accepted and the kernel
  * validates the joined header on the device. */
+static constexpr uint32_t kR4dDtMoew4 = RAD_DT_PLUGIN_BASE + 7;
+
 static int moe_w4nl_cls_of(const RadTensor* w, const RadTensor* s, long long cnt, long long n,
-                           long long k, W4Cls* c) {
+                           long long k, bool r4d_layout, W4Cls* c) {
     if (!w || !s || w->rank < 2 || s->rank < 2) return R2D_NO(RAD_E_SHAPE);
-    /* A joined blob carries its own header per expert, so the table has to be an array of its own
-     * pointers: the stacked form has no per-expert header to walk. */
-    if (w->stride[0] != 0 || s->stride[0] != 0) return R2D_NO(RAD_E_UNSUPPORTED);
-    if (w->shape[0] < cnt || s->shape[0] < cnt) return R2D_NO(RAD_E_SHAPE);
-    if (w->rank >= 3) {
-        if (w->shape[1] < n || w->shape[2] < k) return R2D_NO(RAD_E_SHAPE);
-    } else if (r2d_dim(w, 1) < kBlobMin) {
-        return R2D_NO(RAD_E_SHAPE);
+    if (!r4d_layout) {
+        /* A joined blob carries its own header per expert, so the table has to be an array of its own
+         * pointers: the stacked form has no per-expert header to walk. */
+        if (w->stride[0] != 0 || s->stride[0] != 0) return R2D_NO(RAD_E_UNSUPPORTED);
+        if (w->shape[0] < cnt || s->shape[0] < cnt) return R2D_NO(RAD_E_SHAPE);
+        if (w->rank >= 3) {
+            if (w->shape[1] < n || w->shape[2] < k) return R2D_NO(RAD_E_SHAPE);
+        } else if (r2d_dim(w, 1) < kBlobMin) {
+            return R2D_NO(RAD_E_SHAPE);
+        }
+        if (s->rank >= 3) {
+            if (s->shape[1] < n || s->shape[2] < (k / kGRP)) return R2D_NO(RAD_E_SHAPE);
+        } else if (r2d_dim(s, 1) < kBlobMin) {
+            return R2D_NO(RAD_E_SHAPE);
+        }
+        /* The join's stored dtype is its first plane's: u4 codes and E4M3 scales, in that order, so a
+         * swapped pair of operands is refused here rather than read as the other one's bytes. */
+        if (w->dtype != RAD_U4 || s->dtype != RAD_F8E4M3) return R2D_NO(RAD_E_DTYPE);
+        if (!r2d_p(w) || !r2d_p(s)) return R2D_NO(RAD_E_INVAL);
+        c->w    = (const uint8_t*)r2d_p(w);
+        c->s    = (const uint8_t*)r2d_p(s);
+        c->w_s0 = 0;
+        c->s_s0 = 0;
+        c->n    = (uint32_t)n;
+        c->k    = (uint32_t)k;
+        c->w_row_bytes = 0;
+        c->s_ld = 0;
+        return RAD_OK;
     }
-    if (s->rank >= 3) {
-        if (s->shape[1] < n || s->shape[2] < (k / kGRP)) return R2D_NO(RAD_E_SHAPE);
-    } else if (r2d_dim(s, 1) < kBlobMin) {
-        return R2D_NO(RAD_E_SHAPE);
-    }
-    /* The join's stored dtype is its first plane's: u4 codes and E4M3 scales, in that order, so a
-     * swapped pair of operands is refused here rather than read as the other one's bytes. */
-    if (w->dtype != RAD_U4 || s->dtype != RAD_F8E4M3) return R2D_NO(RAD_E_DTYPE);
+    if (w->rank != 3 || s->rank != 3) return R2D_NO(RAD_E_SHAPE);
+    const long long ng = k / kGRP;
+    if (w->shape[0] < cnt || w->shape[1] < n || w->shape[2] < k) return R2D_NO(RAD_E_SHAPE);
+    if (s->shape[0] < cnt || s->shape[1] < n || s->shape[2] < ng) return R2D_NO(RAD_E_SHAPE);
+    if (w->stride[2] != 1 || s->stride[2] != 1) return R2D_NO(RAD_E_STRIDE);
+    if (w->stride[1] < k || (w->stride[1] & 7) != 0 || s->stride[1] < ng)
+        return R2D_NO(RAD_E_STRIDE);
+    if (w->stride[0] < 0 || (w->stride[0] & 7) != 0 || s->stride[0] < 0)
+        return R2D_NO(RAD_E_STRIDE);
+    if (w->dtype != kR4dDtMoew4 || s->dtype != RAD_F8E4M3)
+        return R2D_NO(RAD_E_DTYPE);
     if (!r2d_p(w) || !r2d_p(s)) return R2D_NO(RAD_E_INVAL);
-    c->w    = (const uint8_t*)r2d_p(w);
-    c->s    = (const uint8_t*)r2d_p(s);
-    c->w_s0 = 0;
-    c->s_s0 = 0;
-    c->n    = (uint32_t)n;
-    c->k    = (uint32_t)k;
+    c->w           = (const uint8_t*)r2d_p(w);
+    c->s           = (const uint8_t*)r2d_p(s);
+    c->w_s0        = (size_t)(w->stride[0] / 2);
+    c->s_s0        = (size_t)s->stride[0];
+    c->n           = (uint32_t)n;
+    c->k           = (uint32_t)k;
+    c->w_row_bytes = (uint32_t)(w->stride[1] / 2);
+    c->s_ld        = (uint32_t)s->stride[1];
     return RAD_OK;
 }
 
-}  /* namespace */
-
-/* moe_gemm_q's ten-operand schema: [a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd,
- * w_odd_scale, y, split]. `a_order` is read as either: the gate_up projection gathers one row a
- * token (`token`) and the down projection reads one a (token, slot) (`sorted`), and this dtype is
- * both of them. */
-extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
+int launch_moe_w4nl64i8(const RadArgs* a, RadStream stream, bool r4d_layout) {
     if (!a) return R2D_NO(RAD_E_INVAL);
     const char* dt = r2d_gets(a, "dtype");
     if (!dt || std::strcmp(dt, "w4nl64a8i8h") != 0) return R2D_NO(RAD_E_DTYPE);
@@ -507,7 +554,7 @@ extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
     const RadTensor* St[2] = { S0, S1 };
     for (int q = 0; q < 2; ++q) {
         if (cnt[q] <= 0) continue;
-        const int rc = moe_w4nl_cls_of(Wt[q], St[q], cnt[q], Nq[q], Kq[q], &cls[q]);
+        const int rc = moe_w4nl_cls_of(Wt[q], St[q], cnt[q], Nq[q], Kq[q], r4d_layout, &cls[q]);
         if (rc < 0) return rc;
     }
 
@@ -538,13 +585,18 @@ extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
         (int32_t)N, (int32_t)n_expert, (int32_t)top_k, a_sorted, (int32_t)AR, (int32_t)a_ld,     \
         (int32_t)as_ld, (int32_t)y_ld, parts_u, fy, a_shift, cls[0], cls[1]
 
-#define R2D_MOEW4_LAUNCH(MTV, ALIGNED)                                                          \
-    moe_w4nl_seg_kernel<MTV, ALIGNED><<<grid, block, 0, st>>>(R2D_MOEW4_ARGS)
+#define R2D_MOEW4_LAUNCH(MTV, ALIGNED, R4D)                                                     \
+    moe_w4nl_seg_kernel<MTV, ALIGNED, R4D><<<grid, block, 0, st>>>(R2D_MOEW4_ARGS)
 
 #define R2D_MOEW4_MT(MTV)                                                                       \
     do {                                                                                        \
-        if (aligned8) R2D_MOEW4_LAUNCH(MTV, true);                                              \
-        else          R2D_MOEW4_LAUNCH(MTV, false);                                             \
+        if (r4d_layout) {                                                                       \
+            if (aligned8) R2D_MOEW4_LAUNCH(MTV, true, true);                                    \
+            else          R2D_MOEW4_LAUNCH(MTV, false, true);                                   \
+        } else {                                                                                \
+            if (aligned8) R2D_MOEW4_LAUNCH(MTV, true, false);                                   \
+            else          R2D_MOEW4_LAUNCH(MTV, false, false);                                  \
+        }                                                                                       \
     } while (0)
 
     if (mt <= 1)       R2D_MOEW4_MT(1);
@@ -558,4 +610,14 @@ extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
 #undef R2D_MOEW4_ARGS
 
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+}
+
+}  /* namespace */
+
+extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
+    return launch_moe_w4nl64i8(a, stream, false);
+}
+
+extern "C" int r2d_rad_moe_gemm_w4nl64i8_r4d(const RadArgs* a, RadStream stream) {
+    return launch_moe_w4nl64i8(a, stream, true);
 }

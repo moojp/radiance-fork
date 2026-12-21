@@ -150,6 +150,19 @@ static const RadConstraint cMoeGemmQW4Nl[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
 
+static const RadConstraint cMoeGemmQMxfp4[] = {
+    C_IN("dtype", "mxfp4a8"),
+    C_EQ("group", 128),
+    C_IN("a_group", "32 128"),
+    C_DIV("K", 128),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+
+static const RadConstraint cRelu2ClampedQuantFp8[] = {
+    C_GE("M", 1), C_GE("n", 32), C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
+};
+
 #if defined(R2D_HAVE_GGML)
 static const RadConstraint cMoeGemmGgml256[] = {
     C_IN("dtype", "bf16"),
@@ -509,6 +522,43 @@ static const RadKernelInfo kKernels[] = {
                    r2d_rad_moe_gemm_w4nl64i8, nullptr,
                    r2d_rad_layout_moe_w4nl, r2d_rad_relayout_moe_w4nl,
                    nullptr, r2d_rad_unrelayout_moe_w4nl),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_q_w4nl_r4d", "moe_gemm_q", "moe",
+                   "RDNA2 wave32 grouped GEMM over RDNA4-laid-out w4nl64a8i8h experts "
+                   "(r4d.moew4nh64.{w,s}, per-dword nibble-shuffled u4 codes + raw E4M3 scales at "
+                   "fixed scale.1 = 2^-13), enabling cross-arch GPU-tail sharing from RDNA4/RDNA3",
+                   "dtype=w4nl64a8i8h, K a multiple of 64, N a multiple of 16, N_q a multiple of "
+                   "16 and of parts, a_group 64, 128 or 256, a_order token or sorted",
+                   "i8 a codes with an f32 scale per (row, a_group of K), two parity tables of "
+                   "r4d.moew4nh64.{w,s} experts -> bf16 y",
+                   R2D_PRIO - 1, cMoeGemmQW4Nl,
+                   r2d_rad_moe_gemm_w4nl64i8_r4d, nullptr,
+                   r2d_rad_layout_moe_w4nl_r4d, r2d_rad_relayout_moe_w4nl_r4d,
+                   nullptr, r2d_rad_unrelayout_moe_w4nl_r4d),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_q_mxfp4", "moe_gemm_q", "moe",
+                   "RDNA2 wave32 grouped OCP-MXFP4 GEMM over an expert-sorted order: E4M3 "
+                   "activations and E2M1 nibbles widened exactly to IEEE FP16 and contracted via "
+                   "v_dot2_f32_f16 per 32-element block, folded with f32 activation and E8M0 "
+                   "weight scales",
+                   "dtype=mxfp4a8, group=128, a_group 32 or 128, K a multiple of 128, "
+                   "n_expert <= 512, any M, N, top_k and parts, a_order token or sorted",
+                   "E4M3 activations with f32 scales, canonical E2M1 expert weights with E8M0 "
+                   "scales per 32, i32 sorted_tok and expert_offset -> bf16 y",
+                   R2D_PRIO, cMoeGemmQMxfp4,
+                   r2d_rad_moe_gemm_q_mxfp4, nullptr, nullptr, nullptr,
+                   r2d_shape_moe_gemm_q_mxfp4),
+
+    ROW_DEV_NOTUNE("r2d_relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+                   "RDNA2 wave32 clamped relu^2 activation (max(limit*tanh(x/limit), 0)^2) and "
+                   "per-32 FP8 E4M3 quantiser (f32 or UE8M0 power-of-two scales): one wave per "
+                   "32-column group, zero LDS",
+                   "group=32, n a multiple of 32, dtype=bf16, limit > 0, optional bf16 output "
+                   "and active_rows",
+                   "bf16 x [M, n] -> E4M3 q [M, n], f32 scales [M, n/32], optional bf16 y",
+                   R2D_PRIO, cRelu2ClampedQuantFp8,
+                   r2d_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr,
+                   r2d_shape_relu2_clamped_quant_fp8),
 
 #if defined(R2D_HAVE_GGML)
     ROW_DEV_NOTUNE("r2d_moe_gemm_ggml_qk256", "moe_gemm_ggml", "moe",
