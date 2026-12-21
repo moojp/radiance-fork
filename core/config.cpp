@@ -1419,12 +1419,15 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the reference pictures an image generator takes a request. Default: the\n"
                 "                              model's; its conditioning buffers are sized for them",
                 &Config::image_gen_max_refs, 1, INT64_MAX, "the model's"),
+        /* The bound quoted below is the arch plugin's own: kMaxChunks (21) chunks of 17 frames
+         * after a 5-frame tail, 21 * 17 + 5 = 362 (arch/minimaxh3/minimaxh3.cpp). The option table
+         * cannot reach the plugin's constants, so the figure is spelled out here -- keep the two in
+         * step when kMaxChunks moves. */
         opt_int_z("--video-gen-max-frames", "N",
                 "a video generator's longest video, in frames. Default: the model's.\n"
                 "                              Its step-sized activation buffers, and the activation arena with them, are\n"
-                "                              sized for it; a longer request is refused. Frames run in\n"
-                "                              chunks of 17 after a 5-frame tail; the model's own bound is 345 (14.375 s\n"
-                "                              at 24 fps)",
+                "                              sized for it; a longer request is refused. Frames run in chunks of 17\n"
+                "                              after a 5-frame tail; the model's own bound is 362 (15.08 s at 24 fps)",
                 &Config::video_gen_max_frames, 1, INT64_MAX, "the model's"),
         opt_int_z("--video-gen-max-steps", "N",
                 "a video generator's longest schedule, in denoising steps. Default: the\n"

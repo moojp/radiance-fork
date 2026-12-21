@@ -65,10 +65,11 @@ TEST(h3_probe_reports_the_frame_bound_and_rejects_videos_it_cannot_serve) {
     RadModelMeta meta{};
     RadArchProbe baseline{};
     REQUIRE_EQ(minimaxh3::probe(&meta, &baseline), RAD_OK);
-    /* The model's own bound: 345 frames, 20 chunks. */
+    /* The model's own bound: 362 frames, 21 chunks. */
     CHECK_EQ(chunks_of_frames(0), kMaxChunks);
-    CHECK_EQ(chunks_of_frames(345), kMaxChunks);
-    CHECK_EQ(chunks_of_frames(362), kMaxChunks);          /* past the model's own: clamped */
+    CHECK_EQ(chunks_of_frames(345), 20);                   /* 345 = 17*20+5, one chunk under the max */
+    CHECK_EQ(chunks_of_frames(362), kMaxChunks);           /* 362 = 17*21+5, the max itself */
+    CHECK_EQ(chunks_of_frames(400), kMaxChunks);           /* past the model's own: clamped */
     CHECK_EQ(chunks_of_frames(207), 11);
     CHECK_EQ(chunks_of_frames(124), kMinChunks);
     RadArchProbe half{};
@@ -163,7 +164,7 @@ TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference
     CHECK_EQ(recorded_video.default_width, 1344);
     CHECK_EQ(recorded_video.default_height, 768);
     CHECK_EQ(recorded_video.default_chunks, 7);
-    CHECK_EQ(recorded_video.max_chunks, 20);
+    CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
     const RecBuf* full_ref = named_buffer(baseline, "venc.tplan");
     const RecBuf* full_decode = named_buffer(baseline, "vae.x");
     REQUIRE(full_ref); REQUIRE(full_decode);
@@ -176,7 +177,7 @@ TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference
     CHECK(recorded_video.default_width * recorded_video.default_height <= small.gen_max_pixels);
     CHECK_EQ(recorded_video.max_area, small.gen_max_pixels);
     CHECK_EQ(recorded_video.default_chunks, 7);
-    CHECK_EQ(recorded_video.max_chunks, 20);
+    CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
     const RecBuf* small_ref = named_buffer(capped, "venc.tplan");
     const RecBuf* small_decode = named_buffer(capped, "vae.x");
     REQUIRE(small_ref); REQUIRE(small_decode);
@@ -255,7 +256,7 @@ TEST(h3_declaration_applies_the_frame_bound_to_max_chunks) {
         ctx.max_tok = 1000000;
         ctx.gen_max_frames = 1000;
         REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
-        CHECK_EQ(recorded_video.max_chunks, 20);
+        CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
     }
 }
 
