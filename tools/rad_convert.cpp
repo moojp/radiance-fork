@@ -1845,7 +1845,16 @@ int main(int argc, char** argv) {
     if (!tokjson2.empty()) {
         VocabBuild vb2;
         RAD_INFO("vocab 2  %s", tokjson2.c_str());
-        if (parse_tokenizer_json(tokjson2.c_str(), vb2) < 0) { w.abort(); return 1; }
+        /* The second vocab's whole job is the specials the reference stack's encode() adds, and
+         * T5-family tokenizer.json files state the rule only in post_processor (TemplateProcessing
+         * `<Sequence> <SpecialToken </s>>`). Without use_post_processor_ids the flags are read but
+         * the id is not, eos stays -1, and Tokenizer::encode(add_special) drops the trailing </s> --
+         * Anima's LLMAdapter amplifies that one missing row into a ~50% conditioning divergence
+         * (the 2025-12 sketchy-output audit). Read the ids too. */
+        if (parse_tokenizer_json(tokjson2.c_str(), vb2, /*use_post_processor_ids=*/true) < 0) {
+            w.abort();
+            return 1;
+        }
         std::vector<uint8_t> blob2;
         if (vocab_serialize(vb2, sink, 0, blob2) < 0 ||
             w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {
