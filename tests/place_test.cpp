@@ -295,6 +295,92 @@ TEST(planner_host_runs_are_contiguous) {
     }
 }
 
+TEST(layer_offload_h3_full_chain_from_budget_to_stager) {
+    /* The Phase-1 chain end to end, with the H3 shape: a 32 GiB card, the 992^2@14ch@24-step
+     * activation arena (19.9 GiB), 14.30 GiB of statics and no KV groups. The budget clamps the
+     * statics to the claimable and hands the planner the resolved pool; the planner keeps the
+     * DiT trunk resident and streams the once-per-request VAE/audio tail into the host pool;
+     * the LayerStager binds over the spilled layers. The numbers are the ones the startup
+     * report prints (see TODO-H3-ARENA.md). */
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    constexpr int kDiT = 50, kVAE = 12, kAud = 3;
+
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.gpu_headroom_mib = 96;
+    c.host_pool_mib = 16384;
+
+    VramFacts f{};
+    f.capacity    = 32 * GiB;
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(19.9 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = (int64_t)(14.30 * (double)GiB);
+    f.experts     = 0;
+    VramBudget b;
+    CHECK_EQ(vram_budget_resolve(c, { f }, &b), (int)RAD_OK);
+    /* The pool is sized for the SPILLED footprint: the whole claimable, not the full statics,
+     * and the cache keeps its one-MiB floor (no dead pool). */
+    CHECK(b.statics < (int64_t)(14.30 * (double)GiB));
+    CHECK_EQ(c.vram_kv_mib, 1ll);
+    CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);
+
+    Fixture fx;
+    fx.prog.generator.layout = 1;
+    const rad_weight patch = fx.weight("patch_embed.weight", 64 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1);
+    fx.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            fx.weight("dit." + std::to_string(l) + ".weight", 192 * MiB, RAD_ACCESS_PER_TOKEN, l, -1);
+        fx.op("dit" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kVAE; ++l) {
+        const rad_weight w = fx.weight("vae." + std::to_string(l) + ".weight",
+                                      384 * MiB, RAD_ACCESS_RARE, kDiT + l, -1);
+        fx.op("vae" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kAud; ++l) {
+        const rad_weight w = fx.weight("aud." + std::to_string(l) + ".weight",
+                                      100 * MiB, RAD_ACCESS_RARE, 200 + l, -1);
+        fx.op("aud" + std::to_string(l), {w}, false);
+    }
+
+    /* The planner runs against the pool the budget resolved -- not a hand-picked number. */
+    PlannerInput pin{&fx.prog, &c, 0, 1, nullptr, 0};
+    Planner planner(pin);
+    Plan p;
+    CHECK_OK(planner.plan(&p));
+    CHECK_EQ((int)p.strategy, (int)Strategy::LayerOffload);
+    int dit_hosted = 0, vae_hosted = 0, aud_hosted = 0;
+    for (size_t w = 1; w < fx.prog.weights.size(); ++w) {
+        const int32_t u = p.unit_of_weight[w];
+        if (u < 0 || p.units[(size_t)u].tier != Tier::HostPinned) continue;
+        const std::string n = fx.prog.weights[w].name;
+        if (n.rfind("dit.", 0) == 0) ++dit_hosted;
+        if (n.rfind("vae.", 0) == 0) ++vae_hosted;
+        if (n.rfind("aud.", 0) == 0) ++aud_hosted;
+    }
+    /* The DiT trunk -- what runs every step -- stays resident; the once-per-request tail
+     * streams. At this geometry the pool holds all of it; a larger arena (Phase 3's 21 chunks)
+     * shrinks the pool until DiT layers themselves join the spill. */
+    CHECK_EQ(dit_hosted, 0);
+    CHECK_EQ(aud_hosted, kAud);
+    CHECK_EQ(vae_hosted, kVAE - 1);
+    CHECK(p.totals.bytes[(int)Tier::HostPinned] <= (int64_t)16384 * MiB);
+
+    MoverRig rig;
+    CHECK_OK(rig.init(fx.prog, p));
+    LayerStager lst;
+    CHECK_OK(lst.init(fx.prog, p, &rig.m));
+    CHECK(lst.enabled());
+    CHECK_EQ(lst.n_layers(), (size_t)(kVAE - 1 + kAud));
+}
+
 TEST(layer_offload_spills_an_h3_shaped_kvless_generator) {
     /* An H3-shaped program: a dense DiT trunk with no KV and no experts -- model-level units, 50
      * DiT layers, then VAE layers, then audio layers, all run once each in that order. The budget
