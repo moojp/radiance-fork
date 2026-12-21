@@ -1057,8 +1057,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             /* A text value: to its suffix, or, where values sit on lines of their own (Qwen's
              * format) and the request takes several calls, over any suffix too (value-text,
              * below). With one call allowed, a value that could run on over its suffix could
-             * also take in a second call as text, which that grammar exists to refuse. */
-            const bool widen = f.value_newlines && req.parallel_tool_calls;
+             * also take in a second call as text, which that grammar exists to refuse. A forced
+             * call (required, or a named function) is the same: a value read on over its
+             * suffix could take in a call to another tool, prose, or the answer's channel,
+             * and end at a later call's closer, so the grammar would admit what it exists to
+             * refuse and the parser would read it back as such. */
+            const bool widen = f.value_newlines && req.parallel_tool_calls && !req.require_call;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
             std::vector<std::string> names;   /* the tools a call may name, in order */

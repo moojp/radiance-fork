@@ -1304,6 +1304,8 @@ TEST(a_required_call_grammar_is_the_whole_reply) {
         CHECK_EQ(admits(one, T + bash + "\n" + rd), 0);
         CHECK_EQ(admits(read, T + rd), 1);
         CHECK_EQ(admits(read, T + bash), 0);
+        /* nor after it: a value cannot run on over its closer into another tool's call */
+        CHECK_EQ(admits(read, T + rd + "\n" + bash), 0);
 
         ChatGrammarRequest gq;
         gq.tools = &agent_tools();
@@ -4066,6 +4068,9 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
         "</atem:invoke>\n</atem:function_calls>",
         /* an answer after the call */
         " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done.",
+        /* the same, ending at a later call's closer, as a value read on over its own would */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done." +
+            "<|eom|><|start|>assistant to=read<|message|>" + read_b,
     };
     for (const std::string& r : refused)
         if (gbnf_admits(g.text, r, gp) == 1)
@@ -4079,6 +4084,14 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
     CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c, gp), 1);
     CHECK_EQ(gbnf_admits(n.text, " to=read<|message|>" + read_a, gp), 0);
     CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + read_a, gp), 0);
+    /* nor a second message after it on another tool's channel, which a value read on over its
+     * closer would take in (the model wrote this, named get_time, asked for the weather) */
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "\n<|eom|><|start|>assistant to=read<|message|>" + read_a, gp),
+             0);
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "<|eom|><|start|>assistant to=write<|message|>" + write_c, gp),
+             1);
 
     /* parallel_tool_calls off: one message. */
     const ChatGrammar one = make_grammar(f, tools, gp, false, true);
