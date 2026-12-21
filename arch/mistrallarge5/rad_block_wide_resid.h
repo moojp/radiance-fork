@@ -121,7 +121,7 @@ struct WideRead {
     int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = op_fused = 0;
         if (out_act.q8_fed && out_act.q8_rot && out_act.cq() && out_act.cs() &&
-            out_act.cg() == 128 && (g.n_embd & 127) == 0 &&
+            (out_act.cg() == 128 || out_act.cg() == 256) && (g.n_embd % out_act.cg()) == 0 &&
             rad_op_declared(b, "wres_read_had_quant_i8g")) {
             op_fused = rw(b, RAD_OP(b, "wres_read_had_quant_i8g",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -172,8 +172,9 @@ struct WideReadDual {
     static bool can_fuse(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                          const ActQ& a0, const ActQ& a1) {
         return WideResid::config_ok(c) && a0.q8_fed && a0.q8_rot && a0.cq() && a0.cs() &&
-               a0.cg() == 128 && a1.q8_fed && a1.q8_rot && a1.cq() && a1.cs() && a1.cg() == 128 &&
-               (g.n_embd & 127) == 0 && rad_op_declared(b, "wres_read_had_quant_i8g_dual") != 0;
+               (a0.cg() == 128 || a0.cg() == 256) && a1.q8_fed && a1.q8_rot && a1.cq() && a1.cs() &&
+               a1.cg() == a0.cg() && (g.n_embd % a0.cg()) == 0 &&
+               rad_op_declared(b, "wres_read_had_quant_i8g_dual") != 0;
     }
 
     bool active() const { return op != 0; }

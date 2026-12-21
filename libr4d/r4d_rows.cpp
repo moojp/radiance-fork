@@ -1550,6 +1550,10 @@ static const RadConstraint cWresHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cWresHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", 2 * R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 2 * R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGdpGateNormHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("head_dim", 64),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
@@ -5396,6 +5400,18 @@ ROW_DEV_NOTUNE("wres_read_had_quant_i8g_dual", "wres_read_had_quant_i8g_dual", "
     "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_i8g ops",
     R4D_PRIO_ONLY, cWresHadQuantI8g, r4d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g_dual),
 
+ROW_DEV_NOTUNE("wres_read_had_quant_iq8r", "wres_read_had_quant_i8g", "quant",
+    "wres_read_had_quant_i8g at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256, streams 1..8, group 256; register-cached single read of streams for n <= 6144 with 32B LDS",
+    "bf16 streams, f32/bf16 logits and gain, int8 codes + f32 scale per (row, 256 columns), optional unrotated bf16 out",
+    R4D_PRIO_ONLY, cWresHadQuantIq8r, r4d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_had_quant_iq8r_dual", "wres_read_had_quant_i8g_dual", "quant",
+    "wres_read_had_quant_i8g_dual at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256, streams 1..8, group 256; single read of streams for both ports with 64B LDS",
+    "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_iq8r ops",
+    R4D_PRIO_ONLY, cWresHadQuantIq8r, r4d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g_dual),
+
 ROW_DEV_NOTUNE("gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
     "fused GDP output tail: silu(z)*o in f32, per-64-dim head RMSNorm, per-channel gain, single bf16 round, FWHT128, and per-128 int8 quantiser",
     "n a multiple of 128, head_dim 64, group 128; one wave32 per 2 heads (128 cols), zero LDS",
@@ -6757,7 +6773,9 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
-        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual", "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
+        "wres_read_had_quant_iq8r", "wres_read_had_quant_iq8r_dual",
+        "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
         "gdp_update_k128_bf16",
         "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",

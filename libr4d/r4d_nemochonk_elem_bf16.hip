@@ -488,7 +488,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
 /* One block (8 waves = 256 threads) per row. For n <= 4096 (NemoChonk's 3072 = 24 groups = 3
  * groups/wave), each lane caches its collapsed bf16 elements in registers so S is read exactly
  * once from global memory with only 32 bytes of LDS for the RMS reduction. */
-template <bool WF32, bool REG_CACHE, class CH>
+template <bool WF32, bool REG_CACHE, bool G256, class CH>
 __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     const uint16_t* __restrict__ st, const void* __restrict__ logit, const void* __restrict__ w,
     uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, long rows, long n,
@@ -528,86 +528,188 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     };
 
     float ss = 0.0f;
-    uint16_t hx[4][4];
-    if constexpr (REG_CACHE) {
+    if constexpr (!G256) {
+        uint16_t hx[4][4];
+        if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
-            if (kb < ng) {
-                read_collapsed(kb * 128 + (long)lane * 4, hx[t]);
+            for (int t = 0; t < 4; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+                    read_collapsed(kb * 128 + (long)lane * 4, hx[t]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float xv = bf(hx[t][j]);
+                        ss += xv * xv;
+                    }
+                }
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t tmp[4];
+                read_collapsed(kb * 128 + (long)lane * 4, tmp);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float xv = bf(hx[t][j]);
+                    const float xv = bf(tmp[j]);
                     ss += xv * xv;
                 }
             }
         }
-    } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
-            uint16_t tmp[4];
-            read_collapsed(kb * 128 + (long)lane * 4, tmp);
+        const float rs = rsqrtf(nm_block_sum<kNW>(ss, lds) / (float)n + eps);
+
+        auto emit_group = [&](long kb, const uint16_t xh[4]) {
+            const long c0 = kb * 128 + (long)lane * 4;
+            typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
+            typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
+            float gw[4];
+            if constexpr (WF32) {
+                const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)w + c0);
+                gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+            } else {
+                const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)w + c0);
+                gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
+            }
+            uint16_t ho[4];
+            float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float xv = bf(tmp[j]);
-                ss += xv * xv;
+                const uint16_t h = rne(bf(xh[j]) * rs * (gw[j] + wadd));
+                ho[j] = h;
+                v[j] = bf(h);
             }
-        }
-    }
-    const float rs = rsqrtf(nm_block_sum<kNW>(ss, lds) / (float)n + eps);
+            if (y) {
+                uint16_t* yr = y + r * yld + c0;
+                if (yvec) {
+                    *reinterpret_cast<uint2*>(yr) = uint2{
+                        (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
+                        (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
+                    };
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) yr[j] = ho[j];
+                }
+            }
+            r4d_fwht_wave<128>(v, (int)lane);
+            float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            m = nm_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) s[r * scld + kb] = sc;
+            const float isc = 1.0f / sc;
+            *reinterpret_cast<uint32_t*>(q + r * qld + c0) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
+        };
 
-    auto emit_group = [&](long kb, const uint16_t xh[4]) {
-        const long c0 = kb * 128 + (long)lane * 4;
-        typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
-        typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
-        float gw[4];
-        if constexpr (WF32) {
-            const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)w + c0);
-            gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) emit_group(kb, hx[t]);
+            }
         } else {
-            const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)w + c0);
-            gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
-        }
-        uint16_t ho[4];
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint16_t h = rne(bf(xh[j]) * rs * (gw[j] + wadd));
-            ho[j] = h;
-            v[j] = bf(h);
-        }
-        if (y) {
-            uint16_t* yr = y + r * yld + c0;
-            if (yvec) {
-                *reinterpret_cast<uint2*>(yr) = uint2{
-                    (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
-                    (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
-                };
-            } else {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) yr[j] = ho[j];
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t tmp[4];
+                read_collapsed(kb * 128 + (long)lane * 4, tmp);
+                emit_group(kb, tmp);
             }
-        }
-        r4d_fwht_wave<128>(v, (int)lane);
-        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        m = nm_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) s[r * scld + kb] = sc;
-        const float isc = 1.0f / sc;
-        *reinterpret_cast<uint32_t*>(q + r * qld + c0) =
-            q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
-    };
-
-    if constexpr (REG_CACHE) {
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
-            if (kb < ng) emit_group(kb, hx[t]);
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
-            uint16_t tmp[4];
-            read_collapsed(kb * 128 + (long)lane * 4, tmp);
-            emit_group(kb, tmp);
+        uint16_t hx[3][2][4];
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        read_collapsed((kb * 2 + h) * 128 + (long)lane * 4, hx[t][h]);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float xv = bf(hx[t][h][j]);
+                            ss += xv * xv;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint16_t tmp[4];
+                    read_collapsed((kb * 2 + h) * 128 + (long)lane * 4, tmp);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float xv = bf(tmp[j]);
+                        ss += xv * xv;
+                    }
+                }
+            }
+        }
+        const float rs = rsqrtf(nm_block_sum<kNW>(ss, lds) / (float)n + eps);
+
+        auto emit_group2 = [&](long kb, const uint16_t xh[2][4]) {
+            typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
+            typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
+            float v[2][4];
+            float m = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+                float gw[4];
+                if constexpr (WF32) {
+                    const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)w + c0);
+                    gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+                } else {
+                    const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)w + c0);
+                    gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
+                }
+                uint16_t ho[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint16_t hv = rne(bf(xh[h][j]) * rs * (gw[j] + wadd));
+                    ho[j] = hv;
+                    v[h][j] = bf(hv);
+                }
+                if (y) {
+                    uint16_t* yr = y + r * yld + c0;
+                    if (yvec) {
+                        *reinterpret_cast<uint2*>(yr) = uint2{
+                            (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
+                            (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
+                        };
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[j] = ho[j];
+                    }
+                }
+                r4d_fwht_wave<128>(v[h], (int)lane);
+                const float mh = fmaxf(fmaxf(fabsf(v[h][0]), fabsf(v[h][1])),
+                                       fmaxf(fabsf(v[h][2]), fabsf(v[h][3])));
+                m = fmaxf(m, mh);
+            }
+            m = nm_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) s[r * scld + kb] = sc;
+            const float isc = 1.0f / sc;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+                *reinterpret_cast<uint32_t*>(q + r * qld + c0) =
+                    q8_pack4<true>(v[h][0], v[h][1], v[h][2], v[h][3], isc);
+            }
+        };
+
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) emit_group2(kb, hx[t]);
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t tmp[2][4];
+                read_collapsed((kb * 2 + 0) * 128 + (long)lane * 4, tmp[0]);
+                read_collapsed((kb * 2 + 1) * 128 + (long)lane * 4, tmp[1]);
+                emit_group2(kb, tmp);
+            }
         }
     }
     }
@@ -617,7 +719,7 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
 /* ================================================================== wres_read_had_quant_i8g_dual */
 /* Two read ports over the same wide-residual state `st` in one pass (reading `st` once for both
  * mixer and shortcut-MoE router ports, reducing both RMS sums in one lds_barrier()). */
-template <bool WF32, bool REG_CACHE, class CH>
+template <bool WF32, bool REG_CACHE, bool G256, class CH>
 __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     const uint16_t* __restrict__ st,
     const void* __restrict__ logit0, const void* __restrict__ w0,
@@ -673,108 +775,232 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     };
 
     float ss0 = 0.0f, ss1 = 0.0f;
-    uint16_t hx0[4][4], hx1[4][4];
-    if constexpr (REG_CACHE) {
+    if constexpr (!G256) {
+        uint16_t hx0[4][4], hx1[4][4];
+        if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
-            if (kb < ng) {
-                read_both(kb * 128 + (long)lane * 4, hx0[t], hx1[t]);
+            for (int t = 0; t < 4; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+                    read_both(kb * 128 + (long)lane * 4, hx0[t], hx1[t]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float x0 = bf(hx0[t][j]), x1 = bf(hx1[t][j]);
+                        ss0 += x0 * x0;
+                        ss1 += x1 * x1;
+                    }
+                }
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t t0[4], t1[4];
+                read_both(kb * 128 + (long)lane * 4, t0, t1);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float x0 = bf(hx0[t][j]), x1 = bf(hx1[t][j]);
+                    const float x0 = bf(t0[j]), x1 = bf(t1[j]);
                     ss0 += x0 * x0;
                     ss1 += x1 * x1;
                 }
             }
         }
-    } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
-            uint16_t t0[4], t1[4];
-            read_both(kb * 128 + (long)lane * 4, t0, t1);
+        ss0 = r4d_wave_sum(ss0);
+        ss1 = r4d_wave_sum(ss1);
+        if (lane == 0) {
+            lds[0][wave] = ss0;
+            lds[1][wave] = ss1;
+        }
+        lds_barrier();
+        float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < kNW; ++ww) {
+            b0 += lds[0][ww];
+            b1 += lds[1][ww];
+        }
+        const float rs0 = rsqrtf(b0 / (float)n + eps);
+        const float rs1 = rsqrtf(b1 / (float)n + eps);
+
+        auto emit_port = [&](long kb, const uint16_t xh[4], const void* __restrict__ wp, float rs,
+                             uint8_t* __restrict__ qp, float* __restrict__ sp, uint16_t* __restrict__ yp,
+                             long qld, long scld, long yld, int yvec) {
+            const long c0 = kb * 128 + (long)lane * 4;
+            typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
+            typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
+            float gw[4];
+            if constexpr (WF32) {
+                const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)wp + c0);
+                gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+            } else {
+                const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)wp + c0);
+                gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
+            }
+            uint16_t ho[4];
+            float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float x0 = bf(t0[j]), x1 = bf(t1[j]);
-                ss0 += x0 * x0;
-                ss1 += x1 * x1;
+                const uint16_t h = rne(bf(xh[j]) * rs * (gw[j] + wadd));
+                ho[j] = h;
+                v[j] = bf(h);
             }
-        }
-    }
-    ss0 = r4d_wave_sum(ss0);
-    ss1 = r4d_wave_sum(ss1);
-    if (lane == 0) {
-        lds[0][wave] = ss0;
-        lds[1][wave] = ss1;
-    }
-    lds_barrier();
-    float b0 = 0.0f, b1 = 0.0f;
+            if (yp) {
+                uint16_t* yr = yp + r * yld + c0;
+                if (yvec) {
+                    *reinterpret_cast<uint2*>(yr) = uint2{
+                        (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
+                        (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
+                    };
+                } else {
 #pragma unroll
-    for (int ww = 0; ww < kNW; ++ww) {
-        b0 += lds[0][ww];
-        b1 += lds[1][ww];
-    }
-    const float rs0 = rsqrtf(b0 / (float)n + eps);
-    const float rs1 = rsqrtf(b1 / (float)n + eps);
+                    for (int j = 0; j < 4; ++j) yr[j] = ho[j];
+                }
+            }
+            r4d_fwht_wave<128>(v, (int)lane);
+            float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            m = nm_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) sp[r * scld + kb] = sc;
+            const float isc = 1.0f / sc;
+            *reinterpret_cast<uint32_t*>(qp + r * qld + c0) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
+        };
 
-    auto emit_port = [&](long kb, const uint16_t xh[4], const void* __restrict__ wp, float rs,
-                         uint8_t* __restrict__ qp, float* __restrict__ sp, uint16_t* __restrict__ yp,
-                         long qld, long scld, long yld, int yvec) {
-        const long c0 = kb * 128 + (long)lane * 4;
-        typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
-        typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
-        float gw[4];
-        if constexpr (WF32) {
-            const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)wp + c0);
-            gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+                    emit_port(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
+                    emit_port(kb, hx1[t], w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
+                }
+            }
         } else {
-            const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)wp + c0);
-            gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
-        }
-        uint16_t ho[4];
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint16_t h = rne(bf(xh[j]) * rs * (gw[j] + wadd));
-            ho[j] = h;
-            v[j] = bf(h);
-        }
-        if (yp) {
-            uint16_t* yr = yp + r * yld + c0;
-            if (yvec) {
-                *reinterpret_cast<uint2*>(yr) = uint2{
-                    (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
-                    (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
-                };
-            } else {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) yr[j] = ho[j];
-            }
-        }
-        r4d_fwht_wave<128>(v, (int)lane);
-        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        m = nm_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) sp[r * scld + kb] = sc;
-        const float isc = 1.0f / sc;
-        *reinterpret_cast<uint32_t*>(qp + r * qld + c0) =
-            q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
-    };
-
-    if constexpr (REG_CACHE) {
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
-            if (kb < ng) {
-                emit_port(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
-                emit_port(kb, hx1[t], w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t t0[4], t1[4];
+                read_both(kb * 128 + (long)lane * 4, t0, t1);
+                emit_port(kb, t0, w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
+                emit_port(kb, t1, w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
             }
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
-            uint16_t t0[4], t1[4];
-            read_both(kb * 128 + (long)lane * 4, t0, t1);
-            emit_port(kb, t0, w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
-            emit_port(kb, t1, w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
+        uint16_t hx0[3][2][4], hx1[3][2][4];
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        read_both((kb * 2 + h) * 128 + (long)lane * 4, hx0[t][h], hx1[t][h]);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float x0 = bf(hx0[t][h][j]), x1 = bf(hx1[t][h][j]);
+                            ss0 += x0 * x0;
+                            ss1 += x1 * x1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint16_t t0[4], t1[4];
+                    read_both((kb * 2 + h) * 128 + (long)lane * 4, t0, t1);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float x0 = bf(t0[j]), x1 = bf(t1[j]);
+                        ss0 += x0 * x0;
+                        ss1 += x1 * x1;
+                    }
+                }
+            }
+        }
+        ss0 = r4d_wave_sum(ss0);
+        ss1 = r4d_wave_sum(ss1);
+        if (lane == 0) {
+            lds[0][wave] = ss0;
+            lds[1][wave] = ss1;
+        }
+        lds_barrier();
+        float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < kNW; ++ww) {
+            b0 += lds[0][ww];
+            b1 += lds[1][ww];
+        }
+        const float rs0 = rsqrtf(b0 / (float)n + eps);
+        const float rs1 = rsqrtf(b1 / (float)n + eps);
+
+        auto emit_port2 = [&](long kb, const uint16_t xh[2][4], const void* __restrict__ wp, float rs,
+                              uint8_t* __restrict__ qp, float* __restrict__ sp, uint16_t* __restrict__ yp,
+                              long qld, long scld, long yld, int yvec) {
+            typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
+            typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
+            float v[2][4];
+            float m = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+                float gw[4];
+                if constexpr (WF32) {
+                    const f4a4 gv = *reinterpret_cast<const f4a4*>((const float*)wp + c0);
+                    gw[0] = gv[0]; gw[1] = gv[1]; gw[2] = gv[2]; gw[3] = gv[3];
+                } else {
+                    const h4a2 gv = *reinterpret_cast<const h4a2*>((const uint16_t*)wp + c0);
+                    gw[0] = bf(gv[0]); gw[1] = bf(gv[1]); gw[2] = bf(gv[2]); gw[3] = bf(gv[3]);
+                }
+                uint16_t ho[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint16_t hv = rne(bf(xh[h][j]) * rs * (gw[j] + wadd));
+                    ho[j] = hv;
+                    v[h][j] = bf(hv);
+                }
+                if (yp) {
+                    uint16_t* yr = yp + r * yld + c0;
+                    if (yvec) {
+                        *reinterpret_cast<uint2*>(yr) = uint2{
+                            (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
+                            (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
+                        };
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[j] = ho[j];
+                    }
+                }
+                r4d_fwht_wave<128>(v[h], (int)lane);
+                const float mh = fmaxf(fmaxf(fabsf(v[h][0]), fabsf(v[h][1])),
+                                       fmaxf(fabsf(v[h][2]), fabsf(v[h][3])));
+                m = fmaxf(m, mh);
+            }
+            m = nm_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) sp[r * scld + kb] = sc;
+            const float isc = 1.0f / sc;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+                *reinterpret_cast<uint32_t*>(qp + r * qld + c0) =
+                    q8_pack4<true>(v[h][0], v[h][1], v[h][2], v[h][3], isc);
+            }
+        };
+
+        if constexpr (REG_CACHE) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const long kb = (long)wave + (long)t * kNW;
+                if (kb < ng) {
+                    emit_port2(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
+                    emit_port2(kb, hx1[t], w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
+                }
+            }
+        } else {
+            for (long kb = (long)wave; kb < ng; kb += kNW) {
+                uint16_t t0[2][4], t1[2][4];
+                read_both((kb * 2 + 0) * 128 + (long)lane * 4, t0[0], t1[0]);
+                read_both((kb * 2 + 1) * 128 + (long)lane * 4, t0[1], t1[1]);
+                emit_port2(kb, t0, w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
+                emit_port2(kb, t1, w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
+            }
         }
     }
     }
@@ -1329,13 +1555,14 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream strea
         return R4D_NO(RAD_E_DTYPE);
     const long long n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
     const long long group = r4d_geti_or(a, "group", 128);
-    if (n <= 0 || ns < 1 || ns > kMaxStreams || group != 128 || (n & 127)) return R4D_NO(RAD_E_SHAPE);
+    if (n <= 0 || ns < 1 || ns > kMaxStreams || (group != 128 && group != 256) || (n % group))
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(w) < n) return R4D_NO(RAD_E_SHAPE);
     int rb = 0;
     long rst = 1;
     const int rc = coef_operand(rl, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return R4D_NO(rc);
-    const long long ng = n / 128;
+    const long long ng = n / group;
     long long rows = 0, srows = 0, scrows = 0, yrows = 0;
     const long long qld = r4d_rows_pitch(q, n, &rows);
     const long long sld = r4d_rows_pitch(st, ns * n, &srows);
@@ -1349,20 +1576,29 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream strea
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const bool wf32 = w->dtype == RAD_F32;
-    const bool reg = ng <= 32;
+    const bool g256 = group == 256;
+    const bool reg = g256 ? (ng <= 24) : (ng <= 32);
     const bool chain = nm_chain_ok(a, rows);
     const unsigned grid = nm_grid_blks(rows, chain);
-#define R4D_WRH(WF, REG, CH)                                                                       \
-    R4D_EMIT(stream, (wres_read_had_quant_i8g_kernel<WF, REG, CH>), dim3(grid),                    \
+#define R4D_WRH(WF, REG, G2, CH)                                                                   \
+    R4D_EMIT(stream, (wres_read_had_quant_i8g_kernel<WF, REG, G2, CH>), dim3(grid),                \
              dim3(kThreads), 0, (const uint16_t*)st->data, rl->data, w->data, (uint8_t*)q->data,   \
              (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (long)rows, (long)n, (long)ng,    \
              (int)ns, (long)sld, (long)qld, (long)scld, (long)yld, rb, rst, eps, wadd, svec, yvec)
-    if (wf32) {
-        if (reg) return chain ? R4D_WRH(true, true, r4dchain) : R4D_WRH(true, true, R4dUnchained);
-        return chain ? R4D_WRH(true, false, r4dchain) : R4D_WRH(true, false, R4dUnchained);
+    if (g256) {
+        if (wf32) {
+            if (reg) return chain ? R4D_WRH(true, true, true, r4dchain) : R4D_WRH(true, true, true, R4dUnchained);
+            return chain ? R4D_WRH(true, false, true, r4dchain) : R4D_WRH(true, false, true, R4dUnchained);
+        }
+        if (reg) return chain ? R4D_WRH(false, true, true, r4dchain) : R4D_WRH(false, true, true, R4dUnchained);
+        return chain ? R4D_WRH(false, false, true, r4dchain) : R4D_WRH(false, false, true, R4dUnchained);
     }
-    if (reg) return chain ? R4D_WRH(false, true, r4dchain) : R4D_WRH(false, true, R4dUnchained);
-    return chain ? R4D_WRH(false, false, r4dchain) : R4D_WRH(false, false, R4dUnchained);
+    if (wf32) {
+        if (reg) return chain ? R4D_WRH(true, true, false, r4dchain) : R4D_WRH(true, true, false, R4dUnchained);
+        return chain ? R4D_WRH(true, false, false, r4dchain) : R4D_WRH(true, false, false, R4dUnchained);
+    }
+    if (reg) return chain ? R4D_WRH(false, true, false, r4dchain) : R4D_WRH(false, true, false, R4dUnchained);
+    return chain ? R4D_WRH(false, false, false, r4dchain) : R4D_WRH(false, false, false, R4dUnchained);
 #undef R4D_WRH
 }
 
@@ -1393,14 +1629,15 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream 
         return R4D_NO(RAD_E_DTYPE);
     const long long n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
     const long long group = r4d_geti_or(a, "group", 128);
-    if (n <= 0 || ns < 1 || ns > kMaxStreams || group != 128 || (n & 127)) return R4D_NO(RAD_E_SHAPE);
+    if (n <= 0 || ns < 1 || ns > kMaxStreams || (group != 128 && group != 256) || (n % group))
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(w0) < n || r4d_numel(w1) < n) return R4D_NO(RAD_E_SHAPE);
     int r0b = 0, r1b = 0;
     long r0st = 1, r1st = 1;
     int rc = coef_operand(r0, (int)ns, &r0b, &r0st);
     if (rc == RAD_OK) rc = coef_operand(r1, (int)ns, &r1b, &r1st);
     if (rc != RAD_OK) return R4D_NO(rc);
-    const long long ng = n / 128;
+    const long long ng = n / group;
     long long rows = 0, srows = 0, s0rows = 0, y0rows = 0, q1rows = 0, s1rows = 0, y1rows = 0;
     const long long q0ld = r4d_rows_pitch(q0, n, &rows);
     const long long sld  = r4d_rows_pitch(st, ns * n, &srows);
@@ -1422,23 +1659,32 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream 
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const bool wf32 = w0->dtype == RAD_F32;
-    const bool reg = ng <= 32;
+    const bool g256 = group == 256;
+    const bool reg = g256 ? (ng <= 24) : (ng <= 32);
     const bool chain = nm_chain_ok(a, rows);
     const unsigned grid = nm_grid_blks(rows, chain);
-#define R4D_WRHD(WF, REG, CH)                                                                      \
-    R4D_EMIT(stream, (wres_read_had_quant_i8g_dual_kernel<WF, REG, CH>), dim3(grid),               \
+#define R4D_WRHD(WF, REG, G2, CH)                                                                  \
+    R4D_EMIT(stream, (wres_read_had_quant_i8g_dual_kernel<WF, REG, G2, CH>), dim3(grid),           \
              dim3(kThreads), 0, (const uint16_t*)st->data, r0->data, w0->data, r1->data, w1->data, \
              (uint8_t*)q0->data, (float*)s0->data, y0 ? (uint16_t*)y0->data : nullptr,             \
              (uint8_t*)q1->data, (float*)s1->data, y1 ? (uint16_t*)y1->data : nullptr,             \
              (long)rows, (long)n, (long)ng, (int)ns, (long)sld, (long)q0ld, (long)s0ld,            \
              (long)y0ld, (long)q1ld, (long)s1ld, (long)y1ld, r0b, r0st, r1b, r1st, eps, wadd,      \
              svec, y0vec, y1vec)
-    if (wf32) {
-        if (reg) return chain ? R4D_WRHD(true, true, r4dchain) : R4D_WRHD(true, true, R4dUnchained);
-        return chain ? R4D_WRHD(true, false, r4dchain) : R4D_WRHD(true, false, R4dUnchained);
+    if (g256) {
+        if (wf32) {
+            if (reg) return chain ? R4D_WRHD(true, true, true, r4dchain) : R4D_WRHD(true, true, true, R4dUnchained);
+            return chain ? R4D_WRHD(true, false, true, r4dchain) : R4D_WRHD(true, false, true, R4dUnchained);
+        }
+        if (reg) return chain ? R4D_WRHD(false, true, true, r4dchain) : R4D_WRHD(false, true, true, R4dUnchained);
+        return chain ? R4D_WRHD(false, false, true, r4dchain) : R4D_WRHD(false, false, true, R4dUnchained);
     }
-    if (reg) return chain ? R4D_WRHD(false, true, r4dchain) : R4D_WRHD(false, true, R4dUnchained);
-    return chain ? R4D_WRHD(false, false, r4dchain) : R4D_WRHD(false, false, R4dUnchained);
+    if (wf32) {
+        if (reg) return chain ? R4D_WRHD(true, true, false, r4dchain) : R4D_WRHD(true, true, false, R4dUnchained);
+        return chain ? R4D_WRHD(true, false, false, r4dchain) : R4D_WRHD(true, false, false, R4dUnchained);
+    }
+    if (reg) return chain ? R4D_WRHD(false, true, false, r4dchain) : R4D_WRHD(false, true, false, R4dUnchained);
+    return chain ? R4D_WRHD(false, false, false, r4dchain) : R4D_WRHD(false, false, false, R4dUnchained);
 #undef R4D_WRHD
 }
 
