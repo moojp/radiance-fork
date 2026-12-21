@@ -49,7 +49,7 @@
 
 #if !RAD_HAVE_HIP
 extern "C" {
-int rad_gt_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::gt::PeerPools,
+int rad_gt_post_launch(int32_t*, int32_t*, int32_t*, int, int, void* const*, rad::gt::PeerPools,
                        const int8_t*, const float*, const void*, int, int, int, int, int, int, int,
                        int, int, int, rad::gt::Mailbox*, const uint32_t*, rad::gt::Ctl*,
                        rad::gt::HostStats*, void*) { return -1; }
@@ -294,14 +294,19 @@ struct GtLayer {
     int64_t     n_reg = 0;
     int64_t     top_k = 0;
     int64_t     n_embd = 0;
+    int64_t     parts_cnt = 2;
     int64_t     wq0 = 0, wq1 = 0, wmax = 0;
     int64_t     a_group = 128, q_group = 128;
     int64_t     gu_N0 = 0, gu_N1 = 0, dn_K0 = 0, dn_K1 = 0;
-    std::string gu_dtype, dn_dtype, q_act;
+    int64_t     min_ne = 1;
+    std::string gu_dtype, dn_dtype, q_op_name, q_act;
+    uint32_t    act_dtype = RAD_I8, q_dtype = RAD_I8;
     bool        gu_gated = false;
+    bool        gu_relu2_fp8 = false;
     bool        gu_token = false;
+    bool        pad_topk = false;
     uint32_t    dt4[4] = {};
-    int64_t     sh4[4][2] = {};
+    int64_t     sh4[2][4][2] = {};
     int64_t     bytes_per_expert = 0;
     const OpInfo* gu_op = nullptr;
     const OpInfo* dn_op = nullptr;
@@ -357,7 +362,7 @@ private:
     bool closed_ = true;
     int64_t peer_experts_ = 0;
     int64_t peer_slab_bytes_ = 0;
-    int64_t max_embd_ = 0, max_wmax_ = 0, max_nas_ = 0;
+    int64_t max_embd_ = 0, max_wmax_ = 0, max_nas_ = 0, max_nqs_ = 0;
     bool any_ungated_ = false;
 
     std::unique_ptr<Registry> tail_reg_;
@@ -488,7 +493,7 @@ bool GpuTail::open() {
         }
     }
 
-    /* Extract paired moe_gemm_q (gu + dn) and gated_had_quant_i8g per PeerVRAM layer. */
+    /* Extract paired moe_gemm_q (gu/w1 + dn in program order) per PeerVRAM layer. */
     for (const OpInfo& op : P.ops) {
         if (op.lora_declined || op.optional_declined || op.weights.empty()) continue;
         const rad_weight w0 = op.weights[0];
@@ -497,11 +502,9 @@ bool GpuTail::open() {
         const int32_t l = wi.decl.group.layer;
         if (l < 0 || (size_t)l >= layers_.size() || !layers_[(size_t)l].has_peer) continue;
         if (op.op != "moe_gemm_q" || wi.decl.access != RAD_ACCESS_CONDITIONAL) continue;
-        long long parts = 1;
-        op.base.get_i("parts", &parts);
         GtLayer& L = layers_[(size_t)l];
-        if (parts > 1 && !L.gu_op) L.gu_op = &op;
-        else if (parts == 1 && !L.dn_op) L.dn_op = &op;
+        if (!L.gu_op) L.gu_op = &op;
+        else if (!L.dn_op) L.dn_op = &op;
     }
 
     int n_bound_layers = 0;
@@ -515,46 +518,74 @@ bool GpuTail::open() {
         };
         if (!L.gu_op || !L.dn_op) return reject_layer("missing gu/dn moe_gemm_q");
 
-        long long parts = 0, N0 = 0, K0 = 0, N1 = 0, DN0 = 0, DK0 = 0, DK1 = 0;
+        long long parts = 1, dn_parts = 1;
+        long long N0 = 0, K0 = 0, N1 = 0, K1 = 0, DN0 = 0, DN1 = 0, DK0 = 0, DK1 = 0;
         long long n_reg = 0, top_k = 0, ag = 128, qg = 128;
-        if (!L.gu_op->base.get_i("parts", &parts) || parts != 2)
-            return reject_layer("parts != 2");
+        L.gu_op->base.get_i("parts", &parts);
+        L.dn_op->base.get_i("parts", &dn_parts);
+        if ((parts != 1 && parts != 2) || dn_parts != 1)
+            return reject_layer("unsupported parts");
         if (!L.gu_op->base.get_i("N", &N0) || !L.gu_op->base.get_i("K", &K0))
             return reject_layer("missing gu N/K");
         N1 = N0; L.gu_op->base.get_i("N_odd", &N1);
+        K1 = K0; L.gu_op->base.get_i("K_odd", &K1);
         if (!L.dn_op->base.get_i("N", &DN0) || !L.dn_op->base.get_i("K", &DK0))
             return reject_layer("missing dn N/K");
+        DN1 = DN0; L.dn_op->base.get_i("N_odd", &DN1);
         DK1 = DK0; L.dn_op->base.get_i("K_odd", &DK1);
         if (!L.gu_op->base.get_i("n_expert", &n_reg) || !L.gu_op->base.get_i("top_k", &top_k))
             return reject_layer("missing n_expert/top_k");
         L.gu_op->base.get_i("a_group", &ag);
         L.dn_op->base.get_i("a_group", &qg);
         const int64_t wq0 = N0 / parts, wq1 = N1 / parts;
-        if (wq0 <= 0 || wq0 != wq1 || K0 <= 0 || K0 != DN0 || DK0 != wq0 ||
-            ag <= 0 || (K0 % ag) != 0 ||
+        const int64_t wmax = std::max(wq0, wq1);
+        if (wq0 <= 0 || wq1 <= 0 || K0 <= 0 || K0 != K1 || K0 != DN0 || DN0 != DN1 ||
+            DK0 != wq0 || DK1 != wq1 ||
+            ag <= 0 || (K0 % ag) != 0 || qg <= 0 || (wq0 % qg) != 0 || (wq1 % qg) != 0 ||
             n_reg <= 0 || n_reg > kGpuTailMaxNe || top_k <= 0 ||
-            K0 > kGpuTailMaxEmbd || (K0 % 128) != 0 || wq0 > kGpuTailMaxFf || (wq0 % 128) != 0) {
+            K0 > kGpuTailMaxEmbd || (K0 % 128) != 0 || wmax > kGpuTailMaxFf ||
+            (wq0 % 128) != 0 || (wq1 % 128) != 0) {
             return reject_layer("unsupported geometry");
         }
 
-        /* Find matching gated_had_quant_i8g between gu and dn. */
+        /* Find matching quantizer between gu and dn. */
         for (size_t oi = (size_t)L.gu_op->index + 1;
              oi < (size_t)L.dn_op->index && oi < P.ops.size(); ++oi) {
             const OpInfo& cand = P.ops[oi];
-            if (cand.op != "gated_had_quant_i8g") continue;
-            long long qn = 0, grp = 0;
-            if (!cand.base.get_i("n", &qn) || qn != wq0) continue;
-            if (!cand.base.get_i("group", &grp) || (grp != 128 && grp != 256) || grp != qg) continue;
-            const char* act = cand.base.get_s("act");
-            const char* dt  = cand.base.get_s("dtype");
-            if (!act || (strcmp(act, "silu") != 0 && strcmp(act, "sigmoid") != 0)) continue;
-            if (!dt || strcmp(dt, "bf16") != 0) continue;
-            L.q_op = &cand;
-            L.q_act = act;
-            L.q_group = grp;
-            break;
+            if (parts == 2 && cand.op == "gated_had_quant_i8g") {
+                long long qn = 0, grp = 0;
+                if (!cand.base.get_i("n", &qn) || qn != wmax) continue;
+                if (!cand.base.get_i("group", &grp) || (grp != 128 && grp != 256) || grp != qg) continue;
+                const char* act = cand.base.get_s("act");
+                const char* dt  = cand.base.get_s("dtype");
+                if (!act || (strcmp(act, "silu") != 0 && strcmp(act, "sigmoid") != 0)) continue;
+                if (!dt || strcmp(dt, "bf16") != 0) continue;
+                L.q_op = &cand;
+                L.q_op_name = cand.op;
+                L.q_act = act;
+                L.q_group = grp;
+                L.act_dtype = RAD_I8;
+                L.q_dtype = RAD_I8;
+                break;
+            }
+            if (parts == 1 && cand.op == "relu2_clamped_quant_fp8") {
+                long long qn = 0, grp = 0;
+                double lim = 0.0;
+                if (!cand.base.get_i("n", &qn) || qn != wmax) continue;
+                if (!cand.base.get_i("group", &grp) || grp != 32 || grp != qg) continue;
+                if (!cand.base.get_f("limit", &lim) || !(lim > 0.0)) continue;
+                const char* dt = cand.base.get_s("dtype");
+                if (!dt || strcmp(dt, "bf16") != 0) continue;
+                L.q_op = &cand;
+                L.q_op_name = cand.op;
+                L.q_act = "relu2";
+                L.q_group = grp;
+                L.act_dtype = RAD_F8E4M3;
+                L.q_dtype = RAD_F8E4M3;
+                break;
+            }
         }
-        if (!L.q_op) return reject_layer("missing gated_had_quant_i8g");
+        if (!L.q_op) return reject_layer("missing supported quantizer");
 
         std::vector<rad_weight> wgu, wgus, wdn, wdns;
         if (!gt_extract_op_weights(P, *L.gu_op, n_reg, &wgu, &wgus) ||
@@ -563,13 +594,28 @@ bool GpuTail::open() {
         }
 
         L.n_reg = n_reg; L.top_k = top_k; L.n_embd = K0;
-        L.wq0 = wq0; L.wq1 = wq1; L.wmax = wq0;
+        L.parts_cnt = parts;
+        L.wq0 = wq0; L.wq1 = wq1; L.wmax = wmax;
         L.a_group = ag;
         L.gu_N0 = N0; L.gu_N1 = N1; L.dn_K0 = DK0; L.dn_K1 = DK1;
         const char* gdt = L.gu_op->base.get_s("dtype");
         const char* ddt = L.dn_op->base.get_s("dtype");
         L.gu_dtype = gdt ? gdt : "";
         L.dn_dtype = ddt ? ddt : "";
+        auto dtype_matches_act = [](const std::string& dt, bool fp8_act) -> bool {
+            if (!fp8_act) {
+                return dt == "i8a8" || dt == "i8a8h" || dt == "w4a8i8" || dt == "w4a8i8h" ||
+                       dt == "w4nl64a8i8h" || dt == "w4nl32a8i8h";
+            }
+            return dt == "mxfp4a8" || dt == "fp8a8" || dt == "fp8a8f32" ||
+                   dt == "w4nl64a8h" || dt == "w4nl32a8h";
+        };
+        const bool fp8_act = (L.act_dtype == RAD_F8E4M3);
+        if (!dtype_matches_act(L.gu_dtype, fp8_act) || !dtype_matches_act(L.dn_dtype, fp8_act))
+            return reject_layer("activation/weight dtype mismatch");
+        const bool is_mxfp4 = L.gu_dtype == "mxfp4a8" || L.dn_dtype == "mxfp4a8";
+        L.min_ne = is_mxfp4 ? 2 : 1;
+        L.pad_topk = is_mxfp4;
 
         L.parts.resize((size_t)n_reg * 4);
         for (int64_t e = 0; e < n_reg; ++e) {
@@ -579,52 +625,94 @@ bool GpuTail::open() {
             L.parts[(size_t)(e * 4 + 3)] = wdns[(size_t)e];
         }
 
-        const rad_weight sample[4] = { wgu[0], wgus[0], wdn[0], wdns[0] };
+        const int64_t odd_e = n_reg > 1 ? 1 : 0;
+        const rad_weight sample[2][4] = {
+            { wgu[0], wgus[0], wdn[0], wdns[0] },
+            { wgu[(size_t)odd_e], wgus[(size_t)odd_e], wdn[(size_t)odd_e], wdns[(size_t)odd_e] },
+        };
         L.bytes_per_expert = 0;
         for (int k = 0; k < 4; ++k) {
-            const WeightInfo& wi = P.weights[(size_t)sample[k]];
-            L.dt4[k] = wi.stored_dtype != RAD_DT_INVALID ? wi.stored_dtype : wi.decl.dtype;
-            /* Always use per-rank logical shape (wi.decl.shape), matching Ctx::bind_weights(). */
-            L.sh4[k][0] = wi.decl.rank >= 1 ? wi.decl.shape[0] : 1;
-            L.sh4[k][1] = wi.decl.rank >= 2 ? wi.decl.shape[1] : 1;
-            L.bytes_per_expert += wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+            const WeightInfo& wi0 = P.weights[(size_t)sample[0][k]];
+            L.dt4[k] = wi0.stored_dtype != RAD_DT_INVALID ? wi0.stored_dtype : wi0.decl.dtype;
+            L.bytes_per_expert += wi0.stored_bytes > 0 ? wi0.stored_bytes : wi0.logical_bytes;
+            for (int p = 0; p < 2; ++p) {
+                const WeightInfo& wip = P.weights[(size_t)sample[p][k]];
+                /* Always use per-rank logical shape (wi.decl.shape), matching Ctx::bind_weights(). */
+                L.sh4[p][k][0] = wip.decl.rank >= 1 ? wip.decl.shape[0] : 1;
+                L.sh4[p][k][1] = wip.decl.rank >= 2 ? wip.decl.shape[1] : 1;
+            }
         }
 
-        /* Probe fused moe_gemm_q_gated (only for unclamped silu + group-128 + i8a8h). */
+        /* Probe fused first-stage kernels: moe_gemm_q_gated (i8a8h silu) or
+         * moe_gemm_q_relu2_fp8 (mxfp4a8 clamped relu^2). */
         const Registry::RowFilter gu_filt = gt_layout_filter(P, *L.gu_op);
         double cap_dummy = 0.0;
         const bool can_fuse_gated =
-            L.gu_dtype == "i8a8h" && L.q_act == "silu" && L.q_group == 128 &&
-            !L.q_op->base.get_f("gate_cap", &cap_dummy) &&
+            L.parts_cnt == 2 && L.wq0 == L.wq1 && L.gu_dtype == "i8a8h" && L.q_act == "silu" &&
+            L.q_group == 128 && !L.q_op->base.get_f("gate_cap", &cap_dummy) &&
             !L.q_op->base.get_f("up_cap", &cap_dummy);
         if (can_fuse_gated) {
             Geometry g = L.gu_op->base;
             g.set_i("M", 1);
-            g.set_i("n_expert", 1);
+            g.set_i("n_expert", L.min_ne);
             g.set_s("a_order", "token");
             if (tail_reg_->select("moe_gemm_q_gated", g, RAD_DOMAIN_DEVICE, nullptr, false, &gu_filt)) {
                 L.gu_gated = true;
                 L.gu_token = true;
             }
         }
-        if (!L.gu_gated) {
+        const bool can_fuse_relu2 =
+            !L.gu_gated && L.parts_cnt == 1 && L.gu_dtype == "mxfp4a8" &&
+            L.q_op_name == "relu2_clamped_quant_fp8" &&
+            (L.wq0 % 32) == 0 && (L.wq1 % 32) == 0 && L.n_reg >= 2;
+        if (can_fuse_relu2) {
+            Geometry g = L.gu_op->base;
+            double lim = 0.0;
+            long long rnd = 0, ue8 = 0;
+            L.q_op->base.get_f("limit", &lim);
+            L.q_op->base.get_i("round", &rnd);
+            L.q_op->base.get_i("ue8m0", &ue8);
+            g.set_i("M", 1);
+            g.set_i("n_expert", std::max<int64_t>(2, L.min_ne));
+            g.set_s("a_order", "token");
+            g.set_f("limit", lim);
+            g.set_i("round", rnd);
+            g.set_i("out_group", L.q_group);
+            g.set_i("ue8m0", ue8);
+            if (tail_reg_->select("moe_gemm_q_relu2_fp8", g, RAD_DOMAIN_DEVICE, nullptr, false, &gu_filt)) {
+                L.gu_relu2_fp8 = true;
+                L.gu_token = true;
+            }
+        }
+        if (!L.gu_gated && !L.gu_relu2_fp8) {
             any_ungated_ = true;
             Geometry g = L.gu_op->base;
             g.set_i("M", 1);
-            g.set_i("n_expert", 1);
+            g.set_i("n_expert", L.min_ne);
             g.set_s("a_order", "token");
             if (tail_reg_->select("moe_gemm_q", g, RAD_DOMAIN_DEVICE, nullptr, false, &gu_filt))
                 L.gu_token = true;
         }
 
-        L.geom_key = fmt("%s|%s|%s|%lld|%lld|%lld|%lld|%d|%d", L.gu_dtype.c_str(),
-                         L.dn_dtype.c_str(), L.q_act.c_str(), (long long)L.n_embd,
-                         (long long)L.wq0, (long long)L.a_group, (long long)L.q_group,
-                         L.gu_gated ? 1 : 0, L.gu_token ? 1 : 0);
+        double qlim = 0.0, qgc = 0.0, quc = 0.0;
+        long long qrnd = 0, que8 = 0;
+        const bool has_gc = L.q_op->base.get_f("gate_cap", &qgc);
+        const bool has_uc = L.q_op->base.get_f("up_cap", &quc);
+        L.q_op->base.get_f("limit", &qlim);
+        L.q_op->base.get_i("round", &qrnd);
+        L.q_op->base.get_i("ue8m0", &que8);
+        L.geom_key = fmt("%s|%s|%s|%s|%lld|%lld|%lld|%lld|%lld|%lld|%d|%d|%d|%.6g|%lld|%lld|%d:%.6g|%d:%.6g",
+                         L.gu_dtype.c_str(), L.dn_dtype.c_str(), L.q_op_name.c_str(),
+                         L.q_act.c_str(), (long long)L.parts_cnt, (long long)L.n_embd,
+                         (long long)L.wq0, (long long)L.wq1, (long long)L.a_group,
+                         (long long)L.q_group, L.gu_gated ? 1 : 0, L.gu_relu2_fp8 ? 1 : 0,
+                         L.gu_token ? 1 : 0, qlim, qrnd, que8, has_gc ? 1 : 0, qgc,
+                         has_uc ? 1 : 0, quc);
         L.eligible = true;
         max_embd_ = std::max(max_embd_, L.n_embd);
         max_wmax_ = std::max(max_wmax_, L.wmax);
         max_nas_  = std::max(max_nas_, L.n_embd / L.a_group);
+        max_nqs_  = std::max(max_nqs_, L.wmax / L.q_group);
         ++n_bound_layers;
     }
 
@@ -759,7 +847,7 @@ bool GpuTail::open() {
             return fail_open("alloc d_egu");
     }
     if (!alloc_tail((int64_t)kGpuTailTileSlots * max_wmax_, &d_qq_)) return fail_open("alloc d_qq");
-    if (!alloc_tail((int64_t)kGpuTailTileSlots * (max_wmax_ / 128) * 4, &d_qs_))
+    if (!alloc_tail((int64_t)kGpuTailTileSlots * max_nqs_ * 4, &d_qs_))
         return fail_open("alloc d_qs");
     if (!alloc_tail((int64_t)kGpuTailTileSlots * max_embd_ * 2, &d_yout_))
         return fail_open("alloc d_yout");
@@ -833,14 +921,16 @@ int GpuTail::launch_inst(const GtKernelInst& k, RadTensor* t, int n_t) {
     return k.r.row->info->launch(&a, tail_stream_);
 }
 
+/* Single mutex serializing cold-path plugin kernel selection/init across both get_bucket() and
+ * get_quant() when multiple TP ranks share one tail GPU. */
+static std::mutex g_gt_tail_init_mu;
+
 GtBucketKernels* GpuTail::get_bucket(const GtLayer& L, int64_t ne_eff) {
     const std::string key = L.geom_key + "|ne=" + std::to_string(ne_eff);
     auto it = bucket_cache_.find(key);
     if (it != bucket_cache_.end()) return it->second.ready ? &it->second : nullptr;
 
-    /* Serialize cold-path plugin kernel selection/init when multiple TP ranks share one tail GPU. */
-    static std::mutex g_init_mu;
-    std::lock_guard<std::mutex> init_lk(g_init_mu);
+    std::lock_guard<std::mutex> init_lk(g_gt_tail_init_mu);
 
     GtBucketKernels& bk = bucket_cache_[key];
     const Program& P = *cfg_.program;
@@ -850,12 +940,26 @@ GtBucketKernels* GpuTail::get_bucket(const GtLayer& L, int64_t ne_eff) {
     Geometry gu_g = L.gu_op->base;
     gu_g.set_i("n_expert", ne_eff);
     gu_g.set_s("a_order", L.gu_token ? "token" : "sorted");
-    const char* gu_op_name = L.gu_gated ? "moe_gemm_q_gated" : "moe_gemm_q";
-    bk.gu_bands = tail_reg_->build_bands(gu_op_name, "M", 1, kGpuTailTileSlots, gu_g, &gu_filt);
+    const char* gu_op_name = "moe_gemm_q";
+    if (L.gu_gated) {
+        gu_op_name = "moe_gemm_q_gated";
+    } else if (L.gu_relu2_fp8) {
+        gu_op_name = "moe_gemm_q_relu2_fp8";
+        double lim = 0.0;
+        long long rnd = 0, ue8 = 0;
+        L.q_op->base.get_f("limit", &lim);
+        L.q_op->base.get_i("round", &rnd);
+        L.q_op->base.get_i("ue8m0", &ue8);
+        gu_g.set_f("limit", lim);
+        gu_g.set_i("round", rnd);
+        gu_g.set_i("out_group", L.q_group);
+        gu_g.set_i("ue8m0", ue8);
+    }
+    bk.gu_bands = tail_reg_->build_bands(gu_op_name, "M", 1, kGpuTailTileRows, gu_g, &gu_filt);
 
     Geometry dn_g = L.dn_op->base;
     dn_g.set_i("n_expert", ne_eff);
-    bk.dn_bands = tail_reg_->build_bands("moe_gemm_q", "M", 1, kGpuTailTileSlots, dn_g, &dn_filt);
+    bk.dn_bands = tail_reg_->build_bands("moe_gemm_q", "M", 1, kGpuTailTileRows, dn_g, &dn_filt);
 
     auto init_bands = [&](std::vector<Band>& bands, std::vector<GtKernelInst>& insts) -> bool {
         if (bands.empty()) return false;
@@ -879,15 +983,23 @@ GtBucketKernels* GpuTail::get_bucket(const GtLayer& L, int64_t ne_eff) {
 }
 
 GtKernelInst* GpuTail::get_quant(const GtLayer& L, int64_t T) {
-    const std::string key = fmt("%s|%lld|%lld", L.q_act.c_str(), (long long)L.wmax,
-                                (long long)L.q_group);
+    double lim = 0.0, gc = 0.0, uc = 0.0;
+    long long rnd = 0, ue8 = 0;
+    const bool has_gc = L.q_op->base.get_f("gate_cap", &gc);
+    const bool has_uc = L.q_op->base.get_f("up_cap", &uc);
+    L.q_op->base.get_f("limit", &lim);
+    L.q_op->base.get_i("round", &rnd);
+    L.q_op->base.get_i("ue8m0", &ue8);
+    const std::string key = fmt("%s|%s|%lld|%lld|%.6g|%lld|%lld|%d:%.6g|%d:%.6g",
+                                L.q_op_name.c_str(), L.q_act.c_str(), (long long)L.wmax,
+                                (long long)L.q_group, lim, rnd, ue8, has_gc ? 1 : 0, gc,
+                                has_uc ? 1 : 0, uc);
     auto& bands = q_bands_[key];
     auto& insts = q_inst_[key];
     if (bands.empty()) {
-        static std::mutex g_qinit_mu;
-        std::lock_guard<std::mutex> init_lk(g_qinit_mu);
+        std::lock_guard<std::mutex> init_lk(g_gt_tail_init_mu);
         Geometry qg = L.q_op->base;
-        bands = tail_reg_->build_bands("gated_had_quant_i8g", "M", 1, kGpuTailTileSlots, qg);
+        bands = tail_reg_->build_bands(L.q_op_name, "M", 1, kGpuTailTileSlots, qg);
         insts.resize(bands.size());
         for (size_t i = 0; i < bands.size(); ++i) {
             Resolved& res = bands[i].dom[RAD_DOMAIN_DEVICE];
@@ -911,9 +1023,15 @@ int GpuTail::post(Ctx& ctx, const RadCpuTail& d) {
     if (closed_ || d.layer < 0 || (size_t)d.layer >= layers_.size()) return 0;
     GtLayer& L = layers_[(size_t)d.layer];
     if (!L.eligible || !L.has_peer) return 0;
+    auto fail_post = [&](int rc, const char* why) -> int {
+        std::string msg = fmt("rank %d: gpu tail post failed at layer %d (%s)", rank_, d.layer, why);
+        RAD_ERR("%s", msg.c_str());
+        ctx.tail_fail_step(rc, std::move(msg));
+        return rc;
+    };
     if (d.rows <= 0 || d.rows > kGpuTailTileRows || d.rows * d.top_k > kGpuTailTileSlots ||
         d.n_reg != L.n_reg || d.n_embd != L.n_embd || d.a_group != L.a_group)
-        return 0;
+        return fail_post(RAD_E_SHAPE, "tile/geometry mismatch on PeerVRAM layer");
 
     RadStream s = ctx.tail_cur_stream();
 
@@ -961,25 +1079,27 @@ int GpuTail::post(Ctx& ctx, const RadCpuTail& d) {
 
     int32_t* eoff   = static_cast<int32_t*>(ctx.tail_buf_ptr(d.eoff));
     int32_t* sorted = static_cast<int32_t*>(ctx.tail_buf_ptr(d.sorted));
+    int32_t* inv    = d.inv ? static_cast<int32_t*>(ctx.tail_buf_ptr(d.inv)) : nullptr;
     const char* aq  = static_cast<const char*>(ctx.tail_buf_ptr(d.aq));
     const char* as  = static_cast<const char*>(ctx.tail_buf_ptr(d.as));
-    if (!eoff || !sorted || !aq || !as) return 0;
+    if (!eoff || !sorted || !aq || !as)
+        return fail_post(RAD_E_INVAL, "missing activation or routing buffer");
 
-    const int gmode = (d.gather_tail && d.ew) ? 1 : 0;
     const void* ew_ptr = nullptr;
-    if (gmode) {
+    if (d.gather_tail && d.ew) {
         const char* ew_base = static_cast<const char*>(ctx.tail_buf_ptr(d.ew));
         if (ew_base) ew_ptr = ew_base + d.r0 * d.top_k * (d.ew_f32 ? 4 : 2);
     }
+    const int gmode = ew_ptr ? 1 : 0;
     const int64_t n_as = d.n_embd / d.a_group;
     void* const* layer_map = L.bound_wtab ? L.map_dev : L.init_map_dev;
-    if (rad_gt_post_launch(eoff, sorted, (int)(d.rows * d.top_k), (int)d.n_reg, layer_map, pools_,
-                           (const int8_t*)(aq + d.r0 * d.n_embd),
+    if (rad_gt_post_launch(eoff, sorted, inv, (int)(d.rows * d.top_k), (int)d.n_reg, layer_map,
+                           pools_, (const int8_t*)(aq + d.r0 * d.n_embd),
                            (const float*)(as + d.r0 * n_as * 4), ew_ptr, d.ew_f32, (int)d.rows,
                            (int)d.n_embd, (int)n_as, (int)d.top_k, d.layer, (int)L.wq0,
                            (int)L.wq1, (int)L.wmax, gmode, box_dev_, gdone_dev_, ctl_, hst_dev_,
                            (void*)s) < 0)
-        return RAD_E_DEVICE;
+        return fail_post(RAD_E_DEVICE, "rad_gt_post_launch failed");
     return gmode ? 2 : 1;
 }
 
@@ -1095,10 +1215,24 @@ int GpuTail::run_pass() {
     std::memcpy(slot_l_.data(), b.slot, (size_t)ng * sizeof(int32_t));
     if (gmode > 0) std::memcpy(ew_l_.data(), b.ew, (size_t)ng * sizeof(float));
 
-    const int64_t ne_eff = gt_ne_bucket(nl, L.n_reg);
+    /* When even/odd experts have distinct widths (wq0 != wq1), preserve each job's parity class
+     * by inserting zero-row filler slots where consecutive jobs share a parity; this keeps row
+     * order identical to box->slot / ctl->list for both merge and partial-gather modes. */
+    const bool keep_parity = L.wq0 != L.wq1;
+    int64_t nl_slots = nl;
+    if (keep_parity) {
+        nl_slots = 0;
+        for (int64_t k = 0; k < nl; ++k) {
+            if ((nl_slots & 1) != jobs_l_[(size_t)k].cls) ++nl_slots;
+            ++nl_slots;
+        }
+    }
+    const int64_t ne_needed = std::max<int64_t>(L.min_ne, nl_slots);
+    const int64_t ne_eff = gt_ne_bucket(ne_needed, L.n_reg);
     const int64_t ccnt0 = (ne_eff + 1) / 2;
     const int64_t ccnt1 = ne_eff / 2;
-    const int64_t T = ng;
+    const int64_t T = L.pad_topk ? (((int64_t)ng + top_k - 1) / top_k) * top_k : (int64_t)ng;
+    if (T > kGpuTailTileSlots) return RAD_E_SHAPE;
     const int64_t nqs = L.wmax / L.q_group;
 
     GtBucketKernels* bk = get_bucket(L, ne_eff);
@@ -1130,7 +1264,8 @@ int GpuTail::run_pass() {
     }
 
     const bool compact_tok = L.gu_token && need_tok_scan && n_tok_g < rows;
-    const int64_t n_act_rows = L.gu_token ? (compact_tok ? n_tok_g : rows) : T;
+    int64_t n_act_rows = L.gu_token ? (compact_tok ? n_tok_g : (int64_t)rows) : T;
+    if (L.gu_token && L.pad_topk && n_act_rows < T / top_k) n_act_rows = T / top_k;
     const GtPack pk = gt_pack_layout(n_act_rows, n_embd, nas, ne_eff, T, n_tok_g, ng, gmode > 0);
     if (pk.total > stage_cap_) return RAD_E_SHAPE;
 
@@ -1140,23 +1275,55 @@ int GpuTail::run_pass() {
     int32_t* const sst = (int32_t*)(stage_host_ + pk.sorted);
 
     /* Build compact offsets and live peer weight pointer tables. */
-    int32_t off_acc = 0;
-    for (int64_t k = 0; k < nl; ++k) {
-        sof[k] = off_acc;
-        off_acc += jobs_l_[(size_t)k].n;
-    }
-    for (int64_t k = nl; k <= ne_eff; ++k) sof[k] = off_acc;
-
     void** tp[4];
     for (int p = 0; p < 4; ++p) tp[p] = (void**)(stage_host_ + pk.tab[p]);
     const gt::Job& hole = jobs_l_[0];
-    for (int64_t k = 0; k < ne_eff; ++k) {
-        const gt::Job& jb = k < nl ? jobs_l_[(size_t)k] : hole;
-        const int64_t idx = (k & 1) ? (ccnt0 + k / 2) : (k / 2);
-        tp[0][idx] = (void*)(uintptr_t)jb.w_gu;
-        tp[1][idx] = (void*)(uintptr_t)jb.w_gus;
-        tp[2][idx] = (void*)(uintptr_t)jb.w_dn;
-        tp[3][idx] = (void*)(uintptr_t)jb.w_dns;
+    int32_t off_acc = 0;
+    if (keep_parity) {
+        int64_t s = 0;
+        for (int64_t k = 0; k < nl; ++k) {
+            const gt::Job& jb = jobs_l_[(size_t)k];
+            if ((s & 1) != jb.cls) {
+                sof[s] = off_acc;
+                const int64_t idx = (s & 1) ? (ccnt0 + s / 2) : (s / 2);
+                tp[0][idx] = (void*)(uintptr_t)hole.w_gu;
+                tp[1][idx] = (void*)(uintptr_t)hole.w_gus;
+                tp[2][idx] = (void*)(uintptr_t)hole.w_dn;
+                tp[3][idx] = (void*)(uintptr_t)hole.w_dns;
+                ++s;
+            }
+            sof[s] = off_acc;
+            off_acc += jb.n;
+            const int64_t idx = (s & 1) ? (ccnt0 + s / 2) : (s / 2);
+            tp[0][idx] = (void*)(uintptr_t)jb.w_gu;
+            tp[1][idx] = (void*)(uintptr_t)jb.w_gus;
+            tp[2][idx] = (void*)(uintptr_t)jb.w_dn;
+            tp[3][idx] = (void*)(uintptr_t)jb.w_dns;
+            ++s;
+        }
+        for (; s < ne_eff; ++s) {
+            sof[s] = off_acc;
+            const int64_t idx = (s & 1) ? (ccnt0 + s / 2) : (s / 2);
+            tp[0][idx] = (void*)(uintptr_t)hole.w_gu;
+            tp[1][idx] = (void*)(uintptr_t)hole.w_gus;
+            tp[2][idx] = (void*)(uintptr_t)hole.w_dn;
+            tp[3][idx] = (void*)(uintptr_t)hole.w_dns;
+        }
+        sof[ne_eff] = off_acc;
+    } else {
+        for (int64_t k = 0; k < nl; ++k) {
+            sof[k] = off_acc;
+            off_acc += jobs_l_[(size_t)k].n;
+        }
+        for (int64_t k = nl; k <= ne_eff; ++k) sof[k] = off_acc;
+        for (int64_t k = 0; k < ne_eff; ++k) {
+            const gt::Job& jb = k < nl ? jobs_l_[(size_t)k] : hole;
+            const int64_t idx = (k & 1) ? (ccnt0 + k / 2) : (k / 2);
+            tp[0][idx] = (void*)(uintptr_t)jb.w_gu;
+            tp[1][idx] = (void*)(uintptr_t)jb.w_gus;
+            tp[2][idx] = (void*)(uintptr_t)jb.w_dn;
+            tp[3][idx] = (void*)(uintptr_t)jb.w_dns;
+        }
     }
 
     if (gmode > 0) {
@@ -1184,8 +1351,8 @@ int GpuTail::run_pass() {
 
     if (L.gu_token && !compact_tok) {
         if (gmode == 0) std::memcpy(sst, slot_l_.data(), (size_t)ng * sizeof(int32_t));
-        std::memcpy(sq, aq_host_, (size_t)n_act_rows * (size_t)n_embd);
-        std::memcpy(ss, as_host_, (size_t)n_act_rows * (size_t)nas * sizeof(float));
+        std::memcpy(sq, aq_host_, (size_t)rows * (size_t)n_embd);
+        std::memcpy(ss, as_host_, (size_t)rows * (size_t)nas * sizeof(float));
     } else if (L.gu_token && compact_tok) {
         for (int32_t t = 0; t < rows; ++t) {
             if (tok_seen_[(size_t)t] != gen) continue;
@@ -1212,6 +1379,7 @@ int GpuTail::run_pass() {
             sst[i] = sl;
         }
     }
+    for (int64_t i = ng; i < T; ++i) sst[i] = -1;
 
     /* Small-decode direct read from pinned host-mapped memory skips one H2D copy launch. */
     const bool use_direct_dec = rows <= 16 && ne_eff >= 10 && !compact_tok && gmode > 0 &&
@@ -1232,8 +1400,9 @@ int GpuTail::run_pass() {
             if (m <= bands[i].hi) return &insts[i];
         return insts.empty() ? nullptr : &insts.back();
     };
-    const GtKernelInst* gu_k = pick_inst(bk->gu_bands, bk->gu_inst, T);
-    const GtKernelInst* dn_k = pick_inst(bk->dn_bands, bk->dn_inst, T);
+    const int64_t m_eff = std::max<int64_t>(1, T / top_k);
+    const GtKernelInst* gu_k = pick_inst(bk->gu_bands, bk->gu_inst, m_eff);
+    const GtKernelInst* dn_k = pick_inst(bk->dn_bands, bk->dn_inst, m_eff);
     if (!gu_k || !dn_k) return RAD_E_STATE;
 
     /* Cork AQL doorbell across gate_up + down + gather_pub so all kernels ring once after H2D. */
@@ -1258,51 +1427,63 @@ int GpuTail::run_pass() {
     const uint64_t dn_tab  = dev_base + (uint64_t)pk.tab[2];
     const uint64_t dns_tab = dev_base + (uint64_t)pk.tab[3];
 
-    /* 1. Gate-up projection (fused moe_gemm_q_gated or moe_gemm_q + gated_had_quant_i8g). */
+    /* 1. Gate-up / w1 projection (fused moe_gemm_q_gated, fused moe_gemm_q_relu2_fp8, or
+     * unfused moe_gemm_q + activation quantizer). */
     {
         const int64_t a_rows = L.gu_token ? n_act_rows : T;
         RadTensor t[10];
-        t[0] = gt_t2(actq, RAD_I8, a_rows, n_embd);
+        t[0] = gt_t2(actq, L.act_dtype, a_rows, n_embd);
         t[1] = gt_t2(acts, RAD_F32, a_rows, nas);
-        t[2] = gt_wtab((void*)(uintptr_t)gu_tab,  L.dt4[0], ccnt0, L.sh4[0][0], L.sh4[0][1]);
-        t[3] = gt_wtab((void*)(uintptr_t)gus_tab, L.dt4[1], ccnt0, L.sh4[1][0], L.sh4[1][1]);
+        t[2] = gt_wtab((void*)(uintptr_t)gu_tab,  L.dt4[0], ccnt0, L.sh4[0][0][0], L.sh4[0][0][1]);
+        t[3] = gt_wtab((void*)(uintptr_t)gus_tab, L.dt4[1], ccnt0, L.sh4[0][1][0], L.sh4[0][1][1]);
         t[4] = gt_t1(st_dev, RAD_I32, T);
         t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
         t[6] = gt_wtab((void*)(uintptr_t)(gu_tab  + (uint64_t)ccnt0 * 8), L.dt4[0], ccnt1,
-                       L.sh4[0][0], L.sh4[0][1]);
+                       L.sh4[1][0][0], L.sh4[1][0][1]);
         t[7] = gt_wtab((void*)(uintptr_t)(gus_tab + (uint64_t)ccnt0 * 8), L.dt4[1], ccnt1,
-                       L.sh4[1][0], L.sh4[1][1]);
-        if (L.gu_gated) {
-            t[8] = gt_t2((void*)(uintptr_t)d_qq_, RAD_I8, T, L.wmax);
+                       L.sh4[1][1][0], L.sh4[1][1][1]);
+        if (L.gu_gated || L.gu_relu2_fp8) {
+            t[8] = gt_t2((void*)(uintptr_t)d_qq_, L.q_dtype, T, L.wmax);
             t[9] = gt_t2((void*)(uintptr_t)d_qs_, RAD_F32, T, nqs);
             RAD_TRY(launch_inst(*gu_k, t, 10));
         } else {
-            t[8] = gt_t2((void*)(uintptr_t)d_egu_, RAD_BF16, T, L.gu_N0);
+            const int64_t egu_cols = std::max(L.gu_N0, L.gu_N1);
+            t[8] = gt_t2((void*)(uintptr_t)d_egu_, RAD_BF16, T, egu_cols);
             RAD_TRY(launch_inst(*gu_k, t, 9));
             GtKernelInst* qk = get_quant(L, T);
             if (!qk) return RAD_E_UNSUPPORTED;
-            RadTensor qt[4];
-            qt[0] = gt_t2((void*)(uintptr_t)d_egu_, RAD_BF16, T, 2 * L.wmax);
-            qt[1] = gt_t2((void*)(uintptr_t)d_qq_, RAD_I8, T, L.wmax);
-            qt[2] = gt_t2((void*)(uintptr_t)d_qs_, RAD_F32, T, nqs);
-            qt[3] = RadTensor{};
-            RAD_TRY(launch_inst(*qk, qt, 4));
+            if (L.q_op_name == "relu2_clamped_quant_fp8") {
+                RadTensor qt[5];
+                qt[0] = gt_t2((void*)(uintptr_t)d_egu_, RAD_BF16, T, L.wmax);
+                qt[1] = gt_t2((void*)(uintptr_t)d_qq_, L.q_dtype, T, L.wmax);
+                qt[2] = gt_t2((void*)(uintptr_t)d_qs_, RAD_F32, T, nqs);
+                qt[3] = RadTensor{};
+                qt[4] = RadTensor{};
+                RAD_TRY(launch_inst(*qk, qt, 5));
+            } else {
+                RadTensor qt[4];
+                qt[0] = gt_t2((void*)(uintptr_t)d_egu_, RAD_BF16, T, 2 * L.wmax);
+                qt[1] = gt_t2((void*)(uintptr_t)d_qq_, L.q_dtype, T, L.wmax);
+                qt[2] = gt_t2((void*)(uintptr_t)d_qs_, RAD_F32, T, nqs);
+                qt[3] = RadTensor{};
+                RAD_TRY(launch_inst(*qk, qt, 4));
+            }
         }
     }
 
     /* 2. Down projection into tail VRAM `d_yout_`. */
     {
         RadTensor t[9];
-        t[0] = gt_t2((void*)(uintptr_t)d_qq_, RAD_I8, T, L.wmax);
+        t[0] = gt_t2((void*)(uintptr_t)d_qq_, L.q_dtype, T, L.wmax);
         t[1] = gt_t2((void*)(uintptr_t)d_qs_, RAD_F32, T, nqs);
-        t[2] = gt_wtab((void*)(uintptr_t)dn_tab,  L.dt4[2], ccnt0, L.sh4[2][0], L.sh4[2][1]);
-        t[3] = gt_wtab((void*)(uintptr_t)dns_tab, L.dt4[3], ccnt0, L.sh4[3][0], L.sh4[3][1]);
+        t[2] = gt_wtab((void*)(uintptr_t)dn_tab,  L.dt4[2], ccnt0, L.sh4[0][2][0], L.sh4[0][2][1]);
+        t[3] = gt_wtab((void*)(uintptr_t)dns_tab, L.dt4[3], ccnt0, L.sh4[0][3][0], L.sh4[0][3][1]);
         t[4] = gt_t1(st_dev, RAD_I32, T);
         t[5] = gt_t1(off_dev, RAD_I32, ne_eff + 1);
         t[6] = gt_wtab((void*)(uintptr_t)(dn_tab  + (uint64_t)ccnt0 * 8), L.dt4[2], ccnt1,
-                       L.sh4[2][0], L.sh4[2][1]);
+                       L.sh4[1][2][0], L.sh4[1][2][1]);
         t[7] = gt_wtab((void*)(uintptr_t)(dns_tab + (uint64_t)ccnt0 * 8), L.dt4[3], ccnt1,
-                       L.sh4[3][0], L.sh4[3][1]);
+                       L.sh4[1][3][0], L.sh4[1][3][1]);
         t[8] = gt_t2((void*)(uintptr_t)d_yout_, RAD_BF16, T, n_embd);
         RAD_TRY(launch_inst(*dn_k, t, 9));
     }
@@ -1371,6 +1552,7 @@ int GpuTail::run_pass() {
     live_.passes.fetch_add(1, std::memory_order_relaxed);
     live_.expert_runs.fetch_add((uint64_t)nl, std::memory_order_relaxed);
     live_.rows.fetch_add((uint64_t)ng, std::memory_order_relaxed);
+    if (T > ng) live_.pads.fetch_add((uint64_t)(T - ng), std::memory_order_relaxed);
     live_.bytes_read.fetch_add((uint64_t)nl * (uint64_t)L.bytes_per_expert,
                                std::memory_order_relaxed);
     live_.act_bytes.fetch_add(in_bytes + out_bytes, std::memory_order_relaxed);

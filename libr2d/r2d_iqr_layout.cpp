@@ -36,7 +36,7 @@
 
 #define RAD_IQR_PFX              r2d
 #define RAD_IQR_UPFX             R2D
-#define RAD_IQR_TAG_PFX          "r2d"
+#define RAD_IQR_TAG_PFX          "r4d"
 #define RAD_IQR_USE_HSIMD_PAR    0
 #define RAD_IQR_WITH_VOCAB       1
 #define RAD_IQR_HALO_EMBED_CHECK 0

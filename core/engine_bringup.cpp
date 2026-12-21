@@ -2380,10 +2380,11 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
 }
 
 /* Compute Tier::PeerVRAM layer eligibility for one rank via the existing kernel plugin ABI:
- * a trunk routed MoE layer is eligible when it has paired gate_up + down moe_gemm_q ops, a
- * supported gated_had_quant_i8g op, no moe_gather_inv or moe_bias_add ops, fits the tail tile's
- * geometry bounds, and the peer device's Registry selects layout-compatible device kernels for
- * gate_up, down, and gated_had_quant_i8g. Returns the number of eligible layers. */
+ * a trunk routed MoE layer is eligible when it has paired gate_up/w1 + down moe_gemm_q ops, a
+ * supported activation quantizer (gated_had_quant_i8g or relu2_clamped_quant_fp8), no moe_bias_add
+ * ops, fits the tail tile's geometry bounds, and the peer device's Registry selects
+ * layout-compatible device kernels for gate_up/w1, down, and the quantizer. Returns the number of
+ * eligible layers. */
 static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
                                   const std::shared_ptr<const ResolvedPluginOptions>& opts,
                                   int tail_device, std::vector<uint8_t>* out,
@@ -2409,8 +2410,7 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
     out->assign((size_t)n_layers, 0);
     std::vector<const OpInfo*> gu_op((size_t)n_layers, nullptr);
     std::vector<const OpInfo*> dn_op((size_t)n_layers, nullptr);
-    std::vector<int> gu_cnt((size_t)n_layers, 0);
-    std::vector<int> dn_cnt((size_t)n_layers, 0);
+    std::vector<int> q_cnt((size_t)n_layers, 0);
     std::vector<uint8_t> disqualified((size_t)n_layers, 0);
 
     for (const OpInfo& op : prog.ops) {
@@ -2427,15 +2427,10 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
             continue;
         }
         if (op.op != "moe_gemm_q" || wi.decl.access != RAD_ACCESS_CONDITIONAL) continue;
-        long long parts = 1;
-        op.base.get_i("parts", &parts);
-        if (parts > 1) {
-            ++gu_cnt[(size_t)l];
-            if (!gu_op[(size_t)l]) gu_op[(size_t)l] = &op;
-        } else if (parts == 1) {
-            ++dn_cnt[(size_t)l];
-            if (!dn_op[(size_t)l]) dn_op[(size_t)l] = &op;
-        }
+        const int idx = q_cnt[(size_t)l]++;
+        if (idx == 0) gu_op[(size_t)l] = &op;
+        else if (idx == 1) dn_op[(size_t)l] = &op;
+        else disqualified[(size_t)l] = 1;
     }
 
     std::unique_ptr<Registry> tail_reg = base_reg.share();
@@ -2474,8 +2469,9 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
         const Registry::RowFilter filt = check_layout ? make_layout_filter(op)
                                                       : Registry::RowFilter{};
         const Registry::RowFilter* fp = check_layout ? &filt : nullptr;
+        const int64_t m_hi = check_layout ? kGpuTailTileRows : kGpuTailTileSlots;
         const std::vector<Band> bands =
-            tail_reg->build_bands(op.op, "M", 1, kGpuTailTileSlots, g, fp);
+            tail_reg->build_bands(op.op, "M", 1, m_hi, g, fp);
         if (bands.empty()) return false;
         for (const Band& b : bands)
             if (!b.dom[RAD_DOMAIN_DEVICE].row) return false;
@@ -2487,25 +2483,32 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
     for (int32_t l = 0; l < n_layers; ++l) {
         const OpInfo* gu = gu_op[(size_t)l];
         const OpInfo* dn = dn_op[(size_t)l];
-        if (!gu || !dn || disqualified[(size_t)l] ||
-            gu_cnt[(size_t)l] != 1 || dn_cnt[(size_t)l] != 1)
+        if (!gu || !dn || disqualified[(size_t)l] || q_cnt[(size_t)l] != 2)
             continue;
-        long long parts = 0, N0 = 0, K0 = 0, N1 = 0, DN0 = 0, DK0 = 0, n_reg = 0, top_k = 0;
-        long long ag = 128, qg = 128;
-        if (!gu->base.get_i("parts", &parts) || parts != 2) continue;
+        long long parts = 1, dn_parts = 1;
+        long long N0 = 0, K0 = 0, N1 = 0, K1 = 0, DN0 = 0, DN1 = 0, DK0 = 0, DK1 = 0;
+        long long n_reg = 0, top_k = 0, ag = 128, qg = 128;
+        gu->base.get_i("parts", &parts);
+        dn->base.get_i("parts", &dn_parts);
+        if ((parts != 1 && parts != 2) || dn_parts != 1) continue;
         if (!gu->base.get_i("N", &N0) || !gu->base.get_i("K", &K0)) continue;
-        N1 = N0;
-        gu->base.get_i("N_odd", &N1);
+        N1 = N0; gu->base.get_i("N_odd", &N1);
+        K1 = K0; gu->base.get_i("K_odd", &K1);
         if (!dn->base.get_i("N", &DN0) || !dn->base.get_i("K", &DK0)) continue;
+        DN1 = DN0; dn->base.get_i("N_odd", &DN1);
+        DK1 = DK0; dn->base.get_i("K_odd", &DK1);
         if (!gu->base.get_i("n_expert", &n_reg) || !gu->base.get_i("top_k", &top_k)) continue;
         gu->base.get_i("a_group", &ag);
         dn->base.get_i("a_group", &qg);
         const int64_t wq0 = N0 / parts, wq1 = N1 / parts;
-        if (wq0 <= 0 || wq0 != wq1 || K0 <= 0 || K0 != DN0 || DK0 != wq0) continue;
-        if (ag <= 0 || (K0 % ag) != 0) continue;
+        const int64_t wmax = std::max(wq0, wq1);
+        if (wq0 <= 0 || wq1 <= 0 || K0 <= 0 || K0 != K1 || K0 != DN0 || DN0 != DN1 ||
+            DK0 != wq0 || DK1 != wq1)
+            continue;
+        if (ag <= 0 || (K0 % ag) != 0 || qg <= 0 || (wq0 % qg) != 0 || (wq1 % qg) != 0) continue;
         if (n_reg <= 0 || n_reg > kGpuTailMaxNe || top_k <= 0 || top_k > kGpuTailTileSlots) continue;
         if (K0 > kGpuTailMaxEmbd || (K0 % 128) != 0) continue;
-        if (wq0 > kGpuTailMaxFf || (wq0 % 128) != 0) continue;
+        if (wmax > kGpuTailMaxFf || (wq0 % 128) != 0 || (wq1 % 128) != 0) continue;
 
         /* Require single-cohort 2-parity weight operands ({2,3,6,7}) covering all n_reg experts. */
         auto op_2parity_ok = [&](const OpInfo& op) -> bool {
@@ -2522,37 +2525,58 @@ static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
         };
         if (!op_2parity_ok(*gu) || !op_2parity_ok(*dn)) continue;
 
-        /* Find the matching gated_had_quant_i8g between gu and dn. */
+        /* Find the matching quantizer between gu and dn (gated_had_quant_i8g for parts=2,
+         * relu2_clamped_quant_fp8 for ungated parts=1). */
         const OpInfo* qop = nullptr;
         for (size_t oi = (size_t)gu->index + 1; oi < (size_t)dn->index && oi < prog.ops.size(); ++oi) {
             const OpInfo& cand = prog.ops[oi];
-            if (cand.op != "gated_had_quant_i8g") continue;
-            long long qn = 0, grp = 0;
-            if (!cand.base.get_i("n", &qn) || qn != wq0) continue;
-            if (!cand.base.get_i("group", &grp) || (grp != 128 && grp != 256) || grp != qg) continue;
-            const char* act = cand.base.get_s("act");
-            const char* dt = cand.base.get_s("dtype");
-            if (!act || (strcmp(act, "silu") != 0 && strcmp(act, "sigmoid") != 0)) continue;
-            if (!dt || strcmp(dt, "bf16") != 0) continue;
-            qop = &cand;
-            break;
+            if (parts == 2 && cand.op == "gated_had_quant_i8g") {
+                long long qn = 0, grp = 0;
+                if (!cand.base.get_i("n", &qn) || qn != wmax) continue;
+                if (!cand.base.get_i("group", &grp) || (grp != 128 && grp != 256) || grp != qg) continue;
+                const char* act = cand.base.get_s("act");
+                const char* dt = cand.base.get_s("dtype");
+                if (!act || (strcmp(act, "silu") != 0 && strcmp(act, "sigmoid") != 0)) continue;
+                if (!dt || strcmp(dt, "bf16") != 0) continue;
+                qop = &cand;
+                break;
+            }
+            if (parts == 1 && cand.op == "relu2_clamped_quant_fp8") {
+                long long qn = 0, grp = 0;
+                double lim = 0.0;
+                if (!cand.base.get_i("n", &qn) || qn != wmax) continue;
+                if (!cand.base.get_i("group", &grp) || grp != 32 || grp != qg) continue;
+                if (!cand.base.get_f("limit", &lim) || !(lim > 0.0)) continue;
+                const char* dt = cand.base.get_s("dtype");
+                if (!dt || strcmp(dt, "bf16") != 0) continue;
+                qop = &cand;
+                break;
+            }
         }
         if (!qop) continue;
 
-        /* Refuse layers whose gather reads the inverse scatter map (moe_gather_inv). */
-        bool gather_inv = false;
-        for (size_t oi = (size_t)dn->index + 1; oi < prog.ops.size(); ++oi) {
-            const std::string& nm = prog.ops[oi].op;
-            if (nm == "moe_gather_inv") { gather_inv = true; break; }
-            if (nm == "moe_gather" || nm == "moe_gemm_q" || nm == "moe_gemm_q_gated") break;
-        }
-        if (gather_inv) continue;
+        /* Verify gu/dn weight dtypes match the quantizer's activation dtype. */
+        auto dtype_matches_act = [](const char* dt, bool fp8_act) -> bool {
+            if (!dt) return false;
+            if (!fp8_act) {
+                return strcmp(dt, "i8a8") == 0 || strcmp(dt, "i8a8h") == 0 ||
+                       strcmp(dt, "w4a8i8") == 0 || strcmp(dt, "w4a8i8h") == 0 ||
+                       strcmp(dt, "w4nl64a8i8h") == 0 || strcmp(dt, "w4nl32a8i8h") == 0;
+            }
+            return strcmp(dt, "mxfp4a8") == 0 || strcmp(dt, "fp8a8") == 0 ||
+                   strcmp(dt, "fp8a8f32") == 0 || strcmp(dt, "w4nl64a8h") == 0 ||
+                   strcmp(dt, "w4nl32a8h") == 0;
+        };
+        const bool fp8_act = (qop->op == "relu2_clamped_quant_fp8");
+        if (!dtype_matches_act(gu->base.get_s("dtype"), fp8_act) ||
+            !dtype_matches_act(dn->base.get_s("dtype"), fp8_act))
+            continue;
 
         if (!op_ok_on_tail(*gu, true) || !op_ok_on_tail(*dn, true) || !op_ok_on_tail(*qop, false))
             continue;
         (*out)[(size_t)l] = 1;
         max_embd = std::max<int64_t>(max_embd, K0);
-        max_ff   = std::max<int64_t>(max_ff, wq0);
+        max_ff   = std::max<int64_t>(max_ff, wmax);
         ++n_ok;
     }
     if (max_embd_out) *max_embd_out = max_embd;
@@ -2575,7 +2599,7 @@ static int64_t tail_vram_budget_for(int tail_device, const Config& cfg,
      * d_qs + d_yout plus 256 MiB for kernel scratch / AQL queue / driver drift, at least 512 MiB. */
     const int64_t work_b =
         (int64_t)kGpuTailTileSlots * (max_embd + (max_embd / 32) * 4 + 2 * max_ff * 2 +
-                                      max_ff + (max_ff / 128) * 4 + max_embd * 2) +
+                                      max_ff + (max_ff / 32) * 4 + max_embd * 2) +
         256LL * MiB;
     const int64_t per_rank_work = std::max<int64_t>(512LL * MiB, work_b);
     const int64_t reserve = cfg.gpu_tail_headroom_mib * MiB + n * per_rank_work;

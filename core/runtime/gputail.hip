@@ -80,11 +80,11 @@ __device__ __forceinline__ bool gt_try_claim(rad::gt::Ctl* ctl, const uint32_t* 
 }
 
 __device__ __forceinline__ void gt_post_body(
-    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
-    rad::gt::PeerPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as,
-    const void* ew, int ew_f32, int rows, int n_embd, int n_as, int top_k, int layer, int wq0,
-    int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box, const uint32_t* gdone,
-    rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int32_t* __restrict__ inv, int T,
+    int ne, void* const* map, rad::gt::PeerPools pools, const int8_t* __restrict__ aq,
+    const float* __restrict__ as, const void* ew, int ew_f32, int rows, int n_embd, int n_as,
+    int top_k, int layer, int wq0, int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box,
+    const uint32_t* gdone, rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
     constexpr int kPostLdsSlots = 2560;
     __shared__ int s_sorted[kPostLdsSlots];
     int32_t* const s_tmp = (T <= kPostLdsSlots) ? s_sorted : ctl->sorted_tmp;
@@ -136,11 +136,19 @@ __device__ __forceinline__ void gt_post_body(
             __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
         if (cnt > 0 && !peer)
-            for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_tmp[c0 + i];
+            for (int i = 0; i < cnt; ++i) {
+                const int f = s_tmp[c0 + i];
+                sorted[vpre + i] = f;
+                if (inv && f >= 0) inv[f] = vpre + i;
+            }
         int gt_tot = 0;
         const int gpre = gt_scan(peer ? cnt : 0, s_w, &gt_tot);
         if (peer) {
-            for (int i = 0; i < cnt; ++i) sorted[vt + gpre + i] = -1;
+            for (int i = 0; i < cnt; ++i) {
+                const int f = s_tmp[c0 + i];
+                sorted[vt + gpre + i] = -1;
+                if (inv && f >= 0) inv[f] = -1;
+            }
         }
         return;
     }
@@ -160,7 +168,11 @@ __device__ __forceinline__ void gt_post_body(
     if (tid < ne) eoff[tid] = vpre;
     if (tid == 0) eoff[ne] = vt;
     if (cnt > 0 && !peer)
-        for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_tmp[c0 + i];
+        for (int i = 0; i < cnt; ++i) {
+            const int f = s_tmp[c0 + i];
+            sorted[vpre + i] = f;
+            if (inv && f >= 0) inv[f] = vpre + i;
+        }
 
     const int grow0 = vt + gpre;
     if (peer) {
@@ -168,6 +180,7 @@ __device__ __forceinline__ void gt_post_body(
         for (int i = 0; i < cnt; ++i) {
             const int f = s_tmp[c0 + i];
             sorted[grow0 + i] = gather_mode ? -1 : f;
+            if (inv && f >= 0) inv[f] = gather_mode ? -1 : (grow0 + i);
             ctl->list[gpre + i] = grow0 + i;
             box->slot[gpre + i] = f;
             if (gather_mode && ew)
@@ -211,24 +224,24 @@ __device__ __forceinline__ void gt_post_body(
 }
 
 __global__ __launch_bounds__(kPostThreads) void gt_post_k(
-    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
-    rad::gt::PeerPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as,
-    const void* ew, int ew_f32, int rows, int n_embd, int n_as, int top_k, int layer, int wq0,
-    int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box, const uint32_t* gdone,
-    rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
-    gt_post_body(eoff, sorted, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as, top_k,
-                 layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int32_t* __restrict__ inv, int T,
+    int ne, void* const* map, rad::gt::PeerPools pools, const int8_t* __restrict__ aq,
+    const float* __restrict__ as, const void* ew, int ew_f32, int rows, int n_embd, int n_as,
+    int top_k, int layer, int wq0, int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box,
+    const uint32_t* gdone, rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
+    gt_post_body(eoff, sorted, inv, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as,
+                 top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
 }
 
 __global__ __launch_bounds__(kPostThreads) void r4dchain_gt_post_k(
-    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
-    rad::gt::PeerPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as,
-    const void* ew, int ew_f32, int rows, int n_embd, int n_as, int top_k, int layer, int wq0,
-    int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box, const uint32_t* gdone,
-    rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int32_t* __restrict__ inv, int T,
+    int ne, void* const* map, rad::gt::PeerPools pools, const int8_t* __restrict__ aq,
+    const float* __restrict__ as, const void* ew, int ew_f32, int rows, int n_embd, int n_as,
+    int top_k, int layer, int wq0, int wq1, int wmax, int gather_mode, rad::gt::Mailbox* box,
+    const uint32_t* gdone, rad::gt::Ctl* ctl, rad::gt::HostStats* host_st) {
     rad_chain_wait();
-    gt_post_body(eoff, sorted, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as, top_k,
-                 layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
+    gt_post_body(eoff, sorted, inv, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as,
+                 top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
     rad_chain_done();
 }
 
@@ -506,24 +519,27 @@ __global__ __launch_bounds__(128) void r4dchain_gt_gather_pub_k(
 
 }  /* namespace */
 
-extern "C" int rad_gt_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
-                                  rad::gt::PeerPools pools, const int8_t* aq, const float* as,
-                                  const void* ew, int ew_f32, int rows, int n_embd, int n_as,
-                                  int top_k, int layer, int wq0, int wq1, int wmax,
-                                  int gather_mode, rad::gt::Mailbox* box, const uint32_t* gdone,
-                                  rad::gt::Ctl* ctl, rad::gt::HostStats* host_st, void* stream) {
+extern "C" int rad_gt_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T, int ne,
+                                  void* const* map, rad::gt::PeerPools pools, const int8_t* aq,
+                                  const float* as, const void* ew, int ew_f32, int rows,
+                                  int n_embd, int n_as, int top_k, int layer, int wq0, int wq1,
+                                  int wmax, int gather_mode, rad::gt::Mailbox* box,
+                                  const uint32_t* gdone, rad::gt::Ctl* ctl,
+                                  rad::gt::HostStats* host_st, void* stream) {
     if (T <= 0 || T > rad::kGpuTailTileSlots || ne <= 0 || ne > rad::kGpuTailMaxNe ||
         rows <= 0 || rows > rad::kGpuTailTileRows || n_embd <= 0 || (n_embd % 16) != 0 ||
         n_embd > rad::kGpuTailMaxEmbd)
         return -1;
     if (rad_dev_chain_enabled())
         hipLaunchKernelGGL(r4dchain_gt_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream,
-                           eoff, sorted, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as,
-                           top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
+                           eoff, sorted, inv, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd,
+                           n_as, top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl,
+                           host_st);
     else
         hipLaunchKernelGGL(gt_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream,
-                           eoff, sorted, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd, n_as,
-                           top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl, host_st);
+                           eoff, sorted, inv, T, ne, map, pools, aq, as, ew, ew_f32, rows, n_embd,
+                           n_as, top_k, layer, wq0, wq1, wmax, gather_mode, box, gdone, ctl,
+                           host_st);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

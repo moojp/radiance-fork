@@ -2940,7 +2940,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool ext_tail = tail_on && rad_tail_serves(c_, (int)layer, &t_rows, &t_slots, &t_gmerge) > 0;
     const bool tile_ok = rows <= t_rows && rows * k <= t_slots;
     const bool run_gather = op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6);
-    if ((ct_ok || ext_tail) && tile_ok && !op_pgu && tail_on) {
+    if (ext_tail && !op_pgu && tail_on) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
@@ -2950,7 +2950,23 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         d.ew = w.ew;
         d.ew_f32 = (c.sigmoid_router || c.ext_router) ? 1 : 0;
-        d.gather_tail = (ext_tail && t_gmerge && !gather_inv && !op_dn_bias && run_gather) ? 1 : 0;
+        d.gather_tail = (t_gmerge && !op_dn_bias && run_gather) ? 1 : 0;
+        d.inv = scatter_inv ? w.inv : 0;
+        ct_mode = rad_cpu_tail_post(c_, &d);
+        /* Never fall through and dereference foreign PeerVRAM pointers on the rank GPU. */
+        if (ct_mode <= 0) return;
+    } else if (ct_ok && tile_ok && !op_pgu && tail_on) {
+        RadCpuTail d{};
+        d.layer = layer;
+        d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
+        d.n_embd = g.n_embd; d.a_group = gin_g;
+        d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
+        d.parts = ct_parts.data();
+        d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        d.ew = w.ew;
+        d.ew_f32 = (c.sigmoid_router || c.ext_router) ? 1 : 0;
+        d.gather_tail = 0;
+        d.inv = scatter_inv ? w.inv : 0;
         ct_mode = rad_cpu_tail_post(c_, &d);
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
@@ -2981,8 +2997,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }
     };
-    const bool use_gu_gated = op_gu_gated && (!ct_mode || ext_tail) && !split_on && !op_gu_bias;
-    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && (!ct_mode || ext_tail) &&
+    const bool use_gu_gated = op_gu_gated && (ct_mode <= 0 || ext_tail) && !split_on && !op_gu_bias;
+    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && (ct_mode <= 0 || ext_tail) &&
                                   !split_on && !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
     if (act_bf16())
@@ -3320,8 +3336,16 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
          * there passes them, and the rows after it as the next chunk would. */
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
-            for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+            int64_t step = c.rows;
+            if (rad_cpu_tail_on(c_) != 0) {
+                int tr = 0, ts = 0, tg = 0;
+                if (rad_tail_serves(c_, (int)layer, &tr, &ts, &tg) > 0) {
+                    const int64_t lim = std::min<int64_t>(tr, c.top_k > 0 ? ts / c.top_k : tr);
+                    if (lim > 0 && lim < step) step = lim;
+                }
+            }
+            for (int64_t r0 = a; r0 < b; r0 += step)
+                pass(c_, T, r0, b - r0 < step ? b - r0 : step);
         }
         route_report(c_);
         return;
@@ -3339,8 +3363,16 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
-    for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
-        const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
+    int64_t step = c.rows;
+    if (rad_cpu_tail_on(c_) != 0) {
+        int tr = 0, ts = 0, tg = 0;
+        if (rad_tail_serves(c_, (int)layer, &tr, &ts, &tg) > 0) {
+            const int64_t lim = std::min<int64_t>(tr, c.top_k > 0 ? ts / c.top_k : tr);
+            if (lim > 0 && lim < step) step = lim;
+        }
+    }
+    for (int64_t r0 = 0; r0 < T; r0 += step) {
+        const int64_t n = (T - r0 < step) ? (T - r0) : step;
         pass(c_, T, r0, n, true, beside, ext_scatter);
     }
     route_report(c_);

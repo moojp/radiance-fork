@@ -1132,10 +1132,12 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
-    /* Optional partial-gather fields (zero-initialised by callers that only use edn merge). */
+    /* Optional partial-gather and inverse-scatter fields (zero-initialised by callers that only
+     * use edn merge without moe_scatter_inv). */
     rad_buf           ew;
     int32_t           ew_f32;
     int32_t           gather_tail;
+    rad_buf           inv;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
 /* Query whether a modular off-rank tail backend serves `layer` and return its tile bounds.

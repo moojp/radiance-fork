@@ -88,10 +88,10 @@ struct alignas(64) HostStats {
 
 extern "C" {
 
-int rad_gt_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
-                       rad::gt::PeerPools pools, const int8_t* aq, const float* as,
-                       const void* ew, int ew_f32, int rows, int n_embd, int n_as, int top_k,
-                       int layer, int wq0, int wq1, int wmax, int gather_mode,
+int rad_gt_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T, int ne,
+                       void* const* map, rad::gt::PeerPools pools, const int8_t* aq,
+                       const float* as, const void* ew, int ew_f32, int rows, int n_embd, int n_as,
+                       int top_k, int layer, int wq0, int wq1, int wmax, int gather_mode,
                        rad::gt::Mailbox* box, const uint32_t* gdone, rad::gt::Ctl* ctl,
                        rad::gt::HostStats* host_st, void* stream);
 
