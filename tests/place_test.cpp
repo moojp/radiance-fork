@@ -295,6 +295,72 @@ TEST(planner_host_runs_are_contiguous) {
     }
 }
 
+TEST(layer_offload_spills_an_h3_shaped_kvless_generator) {
+    /* An H3-shaped program: a dense DiT trunk with no KV and no experts -- model-level units, 50
+     * DiT layers, then VAE layers, then audio layers, all run once each in that order. The budget
+     * clamps statics to claimable (11449 MiB pool for a 19.9 GiB arena on a 32 GiB card with
+     * 14.30 GiB of statics); this is what the planner must spill against, and the LayerStager
+     * must stage the spill. */
+    constexpr int kDiT = 50, kVAE = 12, kAud = 3;
+    Fixture f;
+    f.prog.generator.layout = 1;
+    const rad_weight patch = f.weight("patch_embed.weight", 64 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1);
+    f.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            f.weight("dit." + std::to_string(l) + ".weight", 192 * MiB, RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("dit" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kVAE; ++l) {
+        const rad_weight w = f.weight("vae." + std::to_string(l) + ".weight",
+                                      384 * MiB, RAD_ACCESS_RARE, kDiT + l, -1);
+        f.op("vae" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kAud; ++l) {
+        const rad_weight w = f.weight("aud." + std::to_string(l) + ".weight",
+                                      100 * MiB, RAD_ACCESS_RARE, 200 + l, -1);
+        f.op("aud" + std::to_string(l), {w}, false);
+    }
+
+    /* The on-card minimum for a fleet to grant: the model-level unit plus the two-slot staging
+     * ring of the three layer slab classes (192, 384 and 100 MiB a unit). */
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(wf.spill_floor,
+             (int64_t)(64 * MiB) + (int64_t)RAD_PLACE_STAGE_RING * (192 + 384 + 100) * MiB +
+                 3 * RAD_ALIGN_UNIT);
+
+    Config cfg = make_config("layer_offload", 11449, 8192);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, cfg, &p));
+    const int64_t vramb = p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead;
+    CHECK_EQ((int)p.strategy, (int)Strategy::LayerOffload);
+    /* The DiT trunk stays resident (it is what runs every step); the once-per-request VAE and
+     * audio tails spill. The spilled set is the execution-order suffix, and the cut lands inside
+     * the VAE because the ring reserve makes the pool keep the first VAE layer. */
+    int dit_hosted = 0, vae_hosted = 0, aud_hosted = 0;
+    for (size_t w = 1; w < f.prog.weights.size(); ++w) {
+        const int32_t u = p.unit_of_weight[w];
+        if (u < 0 || p.units[(size_t)u].tier != Tier::HostPinned) continue;
+        const std::string n = f.prog.weights[w].name;
+        if (n.rfind("dit.", 0) == 0) ++dit_hosted;
+        if (n.rfind("vae.", 0) == 0) ++vae_hosted;
+        if (n.rfind("aud.", 0) == 0) ++aud_hosted;
+    }
+    CHECK_EQ(dit_hosted, 0);
+    CHECK_EQ(aud_hosted, kAud);
+    CHECK_EQ(vae_hosted, kVAE - 1);
+    CHECK(vramb <= (int64_t)11449 * MiB);
+
+    /* The LayerStager binds over the same plan: the spilled layers prefetch two at a time. */
+    MoverRig rig;
+    CHECK_OK(rig.init(f.prog, p));
+    LayerStager lst;
+    CHECK_OK(lst.init(f.prog, p, &rig.m));
+    CHECK(lst.enabled());
+    CHECK_EQ(lst.n_layers(), (size_t)(kVAE - 1 + kAud));
+}
+
 TEST(planner_stages_when_no_host_kernel_resolved) {
     /* As above but with no RAD_DOMAIN_HOST kernel resolved, so the host site is unavailable and
      * the spilled bytes get a different site: tier and site are independent. */

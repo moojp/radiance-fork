@@ -393,6 +393,11 @@ struct WeightFootprint {
      * staging ring and tail pad (Planner::assign_expert_tiered). Same weight budget as residents. */
     int64_t expert_spare     = 0;
     int64_t layer_unit_max   = 0;   /* the widest per-layer unit's slot: the file tier's staging */
+    /* The on-card minimum of a layer-streaming placement (--placement layer_offload over a dense,
+     * KV-less program): the model-level units that are never spilled, plus the two-slot staging
+     * ring per layer slab class that assign_layer_offload reserves before its cut. Everything
+     * else spills to the host pool, so a fleet may grant less than the full statics. */
+    int64_t spill_floor = 0;
     bool    routed           = false;   /* a layer has experts: the file tier's read windows */
     int64_t mapped  = 0;   /* no device kernel can read them; they never enter a pool at all */
     int64_t hosted  = 0;   /* --embedding-placement ram: in the pinned host pool, off the card */

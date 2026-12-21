@@ -266,14 +266,37 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
 
     /* ---- the static weights come off the top, as a floor ------------------------------------ */
     const int64_t want_statics = b.statics;
+    /* A dense, KV-less generator (no KV groups at all: a video/image model in the joint layout)
+     * has no cache to feed and no cache floor to protect, so under any placement its weights pool
+     * ends up the whole claimable (see the split below). --placement layer_offload changes nothing
+     * about that; what it adds is that the planner streams the tail of the layers that no longer
+     * fit (assign_layer_offload), staged one layer at a time -- which is why the warning below
+     * words itself that way under that placement alone. */
+    const bool no_kv = b.kv_ceiling == 0 && kv_one == 0;
+    const bool streams_layers =
+        cfg.placement == "layer_offload" && no_kv && want_statics > b.claimable;
+    /* Clamped to the card. For a KV-less model the part that does not fit comes back as elastic and
+     * joins the weights pool below, so that pool ends up the whole claimable whatever this takes
+     * off (no_kv, and the division that follows). */
     b.statics = std::min(b.statics, b.claimable);
     if (want_statics >= b.claimable && b.claimable > 0) {
         /* Not fatal: the planner demotes what does not fit and the model serves slowly. Warn so
          * the slowdown is explained at startup. */
-        if (log) RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
-                          "give, so every expert streams from host memory and the KV cache gets "
-                          "nothing; use more cards or a smaller --max-num-batched-tokens",
-                          humanb(want_statics).c_str(), humanb(b.claimable).c_str());
+        if (log) {
+            if (streams_layers)
+                RAD_WARN("the static weights alone want %s of the %s this card can give: "
+                         "layer_offload keeps %s of them on the card and streams the tail of the "
+                         "layers that do not fit from the pinned host pool (--host-pool-mib), one "
+                         "layer at a time; a bigger --host-pool-mib, more cards, or a smaller "
+                         "--max-num-batched-tokens",
+                         humanb(want_statics).c_str(), humanb(b.claimable).c_str(),
+                         humanb(b.statics).c_str());
+            else
+                RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
+                         "give, so every expert streams from host memory and the KV cache gets "
+                         "nothing; use more cards or a smaller --max-num-batched-tokens",
+                         humanb(want_statics).c_str(), humanb(b.claimable).c_str());
+        }
     }
     /* An explicit --placement layer_offload keeps one --max-model-len sequence's cache ahead of the
      * static weights: the planner spills the layers that no longer fit to the pinned host pool and
@@ -298,10 +321,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     /* ---- the rest is divided ---------------------------------------------------------------- */
     {
         /* An unset cache ceiling (plan_groups failed) bounds nothing. An expert ceiling of zero is
-         * real: weight_footprint always measures it. */
-        const int64_t kv_cap = b.kv_ceiling > 0 ? b.kv_ceiling : b.elastic;
+         * real: weight_footprint always measures it. A model with no KV groups at all has no
+         * cache to feed: the elastic is the weights' -- under layer_offload whatever does not fit
+         * the pool streams less of the model per step, and the cache keeps its 1 MiB floor. */
+        const int64_t kv_cap = no_kv ? 0 : (b.kv_ceiling > 0 ? b.kv_ceiling : b.elastic);
         int64_t kv = 0, exp = 0;
-        if (kv_cap + b.expert_ceiling <= b.elastic) {
+        if (no_kv) {
+            kv  = 0;
+            exp = std::min(b.expert_ceiling, b.elastic);
+        } else if (kv_cap + b.expert_ceiling <= b.elastic) {
             /* Both fit: nothing trades. */
             kv  = kv_cap;
             exp = b.expert_ceiling;
@@ -334,7 +362,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.experts  = exp;
         b.kv       = kv;
         b.weights  = b.statics + exp;
-        b.unusable = std::max<int64_t>(b.elastic - kv - exp, 0);
+        /* No KV groups: the elastic the experts did not take joins the weights pool instead of
+         * sitting in an empty cache, so nothing is unusable. */
+        if (no_kv) b.weights += b.elastic - exp;
+        b.unusable = no_kv ? 0 : std::max<int64_t>(b.elastic - kv - exp, 0);
     }
     /* The weights pool must exist even when empty (every weight read from the container's
      * mapping on the host backend), since the pools treat a zero budget as an unresolved one. One
@@ -639,14 +670,22 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         humanb(b.statics).c_str(),
         "off the top: every rank's own shard, and not a share of anything",
         humanb(b.elastic).c_str(),
-        b.lends ? "the experts keep what the host pool cannot hold; the cache takes the rest\n"
-                  "                                  and lends what no live request holds to the "
-                  "expert slab"
-                : "no lender: the experts first, the cache at least one full-length sequence",
+        no_kv
+            ? "no KV groups: the weights take it all, and under layer_offload the part that\n"
+              "                                  does not fit the pool streams less of the model\n"
+              "                                  per step"
+            : b.lends
+            ? "the experts keep what the host pool cannot hold; the cache takes the rest\n"
+              "                                  and lends what no live request holds to the "
+              "expert slab"
+            : "no lender: the experts first, the cache at least one full-length sequence",
         humanb(b.experts).c_str(), 100.0 * (double)b.experts / ela,
         b.expert_ceiling == 0
-            ? " -- a dense model, so there is no expert plane for this share to fill and the\n"
-              "                                  cache took everything it could address"
+            ? (no_kv
+                   ? " -- a dense model with no KV groups, so this share is the weights' and\n"
+                     "                                  the cache keeps its 1 MiB floor"
+                   : " -- a dense model, so there is no expert plane for this share to fill and the\n"
+                     "                                  cache took everything it could address")
         : (b.experts >= b.expert_ceiling)
             ? " -- the whole expert plane is resident, so more would do nothing" : "",
         humanb(b.kv).c_str(), 100.0 * (double)b.kv / ela,

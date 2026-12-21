@@ -1175,6 +1175,74 @@ struct FleetSwapHoldTestAccess {
         CHECK(fleet.exclusive_partner_yields(*a));
         CHECK(!fleet.exclusive_partner_yields(*b));
     }
+
+    /* A dense, KV-less generator under an explicit --placement layer_offload streams the tail of
+     * its layers: its statics are not a hard floor, so when the full statics overrun the card the
+     * fleet caps the claim to the card's usable VRAM -- the same shape as the kv_one cap above,
+     * for a model with no cache at all (spill_floor set, kv_one zero). */
+    static void grant_caps_a_layer_offload_generator_to_the_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        /* Leave primary parked on card 0; a parked model holds no VRAM and must not block the
+         * cap when the generator's full statics push its claim past physical VRAM. */
+        f.primary->resident = false;
+        f.primary->parked = true;
+        f.primary->cards = { 0 };
+        f.secondary->warm.store(true);
+
+        /* The full statics of a generator whose arena and weights together overrun the card. */
+        const int64_t statics = p.vram_bytes + (8ll << 30);
+        const int64_t floor = (int64_t)(2ll << 30);   /* model-level weights + staging ring */
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.kv_fixed = 0;
+        ask.kv_one = 0;
+        ask.kv_ceiling = 0;
+        ask.need = statics + (2ll << 20);
+        ask.want = ask.need;
+        ask.spill_floor = floor;
+
+        VramGrant granted;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_OK);
+        CHECK(granted.common < ask.need);   /* capped below the full statics */
+        CHECK(granted.common >= floor);     /* the on-card minimum still fits */
+        CHECK(granted.common <= p.vram_bytes);
+        CHECK(!f.secondary->room_retry.load());
+    }
+
+    /* The same model with no spill_floor: its statics are a hard floor, and a claim past the
+     * card is refused instead of capped (the pre-change behaviour, unchanged for LLMs). */
+    static void grant_refuses_an_unspillable_generator_past_the_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        f.primary->starting.store(true);
+        f.secondary->warm.store(true);
+
+        const int64_t statics = p.vram_bytes + (8ll << 30);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = statics + (2ll << 20);
+        ask.want = ask.need;
+
+        VramGrant granted;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_E_NOMEM);
+    }
 };
 
 }  // namespace
@@ -1254,6 +1322,12 @@ TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
 }
 TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
     rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
+}
+TEST(grant_caps_a_layer_offload_generator_to_the_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_caps_a_layer_offload_generator_to_the_card();
+}
+TEST(grant_refuses_an_unspillable_generator_past_the_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_refuses_an_unspillable_generator_past_the_card();
 }
 
 TEST(asymmetric_reservation_and_park_accounting) {

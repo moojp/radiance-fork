@@ -2525,6 +2525,26 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
                 claim = usable;
             }
         }
+        /* The same cap for a model whose layers stream: a dense, KV-less generator under an
+         * explicit --placement layer_offload spills the tail of its layers to the host pool, so
+         * its statics are not a hard floor and the claim can be capped to the card's usable VRAM
+         * when the on-card minimum (spill_floor: model-level weights + staging ring) fits. The
+         * engine then streams whatever the grant does not hold (assign_layer_offload). An LLM
+         * (kv_one > 0) takes the cap above; spill_floor is 0 for every other model. Both caps sit in
+         * this branch, so neither runs for a claim pinned by --gpu-memory-mib: that is taken as
+         * given, and a pinned claim below the model's need is refused above rather than capped. */
+        if (ask.spill_floor > 0 && card_cap != INT64_MAX && claim > card_cap) {
+            int64_t max_hr = 0;
+            for (int c : ask.cards) max_hr = std::max(max_hr, headroom_on(c));
+            const int64_t usable = std::max<int64_t>(card_cap - max_hr - 1024 * kMiB, 0);
+            if (usable >= ask.spill_floor + kMiB) {
+                RAD_INFO("model %s: fleet claim capped from %s to %s for card(s) %s "
+                         "(a layer_offload model streams the layers the grant does not hold)",
+                         m.entry.name.c_str(), humanb(claim).c_str(), humanb(usable).c_str(),
+                         cards_str(ask.cards).c_str());
+                claim = usable;
+            }
+        }
     }
     /* The model now holds the lock itself, so it stops counting as a bring-up in progress and
      * its provisional reservation is dropped while it plans the exact claim. */
@@ -2590,12 +2610,14 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
     };
     /* A model whose one-sequence KV floor (kv_one) pushes its claim past an entire empty card
      * (e.g. an image generator with default max-model-len 33600 on a 32 GiB card) cannot satisfy
-     * make_room even after evicting every other model on its cards. Run this check inside
-     * make_room_waiting under the SAME room_mu_ hold as make_room() so no parked model can restore
-     * onto the newly emptied card during a 3-second unreserved wait gap. */
+     * make_room even after evicting every other model on its cards. The same holds for a model
+     * whose layers stream (spill_floor): its statics are not a hard floor, so its claim can be
+     * capped to the empty card's room. Run this check inside
+     * make_room_waiting under the SAME room_mu_ hold as make_room() so no parked model can
+     * restore onto the newly emptied card during a 3-second unreserved wait gap. */
     auto try_empty_card_cap = [&]() -> bool {
         if (g_stop.load() || cfg.given.count("--gpu-memory-mib") ||
-            ask.kv_one <= ask.kv_fixed || ask.cards.empty())
+            (ask.kv_one <= ask.kv_fixed && ask.spill_floor <= 0) || ask.cards.empty())
             return false;
         const auto excl = group_partners(m.entry.name, Group::Kind::Exclusive);
         bool others = false;
@@ -2644,7 +2666,9 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
             return true;
         }
         const int64_t hard_floor =
-            std::max<int64_t>(ask.need - ask.kv_one + ask.kv_fixed, 0);
+            ask.spill_floor > 0
+                ? std::min(ask.spill_floor, ask.need)
+                : std::max<int64_t>(ask.need - ask.kv_one + ask.kv_fixed, 0);
         if (avail < claim && avail >= hard_floor + kMiB) {
             /* Leave a small cushion for VRAM fragmentation when paging back in after park;
              * models that never park (park: unload) or tiered MoEs whose experts need every MiB
@@ -2652,10 +2676,12 @@ int Fleet::grant(Model& m, const VramAsk& ask, VramGrant* grant, std::string* wh
             const int64_t cushion =
                 (m.entry.park.ram == ParkSpec::Ram::Never || ask.expert_floor > 0) ? 0 : 256 * kMiB;
             const int64_t capped = std::max(avail - cushion, hard_floor + kMiB);
-            RAD_INFO("model %s: fleet claim capped from %s to %s on empty card(s) %s "
-                     "(below one full-length sequence's cache floor; cache will size to fit)",
+            RAD_INFO("model %s: fleet claim capped from %s to %s on empty card(s) %s %s",
                      m.entry.name.c_str(), humanb(claim).c_str(), humanb(capped).c_str(),
-                     cards_str(ask.cards).c_str());
+                     cards_str(ask.cards).c_str(),
+                     ask.spill_floor > 0
+                         ? "(a layer_offload model streams the layers the grant does not hold)"
+                         : "(below one full-length sequence's cache floor; cache will size to fit)");
             claim = capped;
             commit_claim(claim);
             return true;

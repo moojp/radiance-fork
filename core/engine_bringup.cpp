@@ -2726,6 +2726,20 @@ int Engine::plan() {
                 ask.experts = std::max(ask.experts, f.experts);
                 ask.expert_floor = std::max(ask.expert_floor, f.expert_floor);
             }
+            /* Any KV-less program -- a video or image generator in the joint layout, which is what
+             * sets it today -- under an explicit --placement layer_offload has no weights that must
+             * be resident: the planner streams the tail of the layers the grant does not hold
+             * (assign_layer_offload). Its ask is not a hard floor -- spill_floor is the on-card
+             * minimum that still has to fit (model-level weights + staging ring), and the fleet may
+             * cap the claim to the card's usable VRAM (fleet.cpp). An LLM (kv_one > 0) or a model
+             * with experts never sets it. */
+            if (cfg_.placement == "layer_offload") {
+                for (size_t i = 0; i < facts.size() && i < wfs.size(); ++i) {
+                    if (facts[i].kv_one > 0 || facts[i].kv_ceiling > 0 || facts[i].experts > 0)
+                        continue;
+                    ask.spill_floor = std::max(ask.spill_floor, wfs[i].spill_floor);
+                }
+            }
             ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
             ask.extra_expert_room = cfg_.placement == "expert_tiered" &&
                                     !cfg_.card_headroom_mib.empty() && cfg_.gpu_memory_mib <= 0;

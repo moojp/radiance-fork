@@ -265,6 +265,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
     std::map<int32_t, int64_t> layer_experts;
     std::set<int64_t> expert_strides;
+    std::set<int64_t> layer_strides;   /* the distinct dense layer-unit strides: the staging ring */
     bool ngram_host = true;
     for (const U& mu : units) if (mu.ngram && !mu.host) ngram_host = false;
     for (const U& mu : units) {
@@ -303,12 +304,28 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         }
         else                     out->statics += b;
         if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
+        /* build_classes makes one layer slab class per distinct dense layer-unit stride, and
+         * assign_layer_offload reserves two staging slots per class it stages. A tower unit gets a
+         * class of its own (kind 0, "model"), not a layer one, and assign_layer_offload only ever
+         * looks at units with mu.layer >= 0 -- so a model-level stride is in neither reserve. */
+        if (mu.layer >= 0 && !mu.mapped && mu.expert < 0) layer_strides.insert(b);
         if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }
     /* build_classes: one expert slab class a stride. */
     for (int64_t s : expert_strides)
         out->expert_spare += (int64_t)(RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING) * s +
                              RAD_ALIGN_UNIT;
+    /* The spill floor of a layer-streaming placement (see WeightFootprint::spill_floor): the
+     * model-level units that are never spilled -- an embedding left to host memory is not among
+     * them -- plus the two-slot staging ring per layer slab class. Unlike the reserve inside
+     * assign_layer_offload, which is taken only once some unit turns out to lack a host kernel
+     * (any_stage), the ring is reserved for every layer stride unconditionally: a floor that is too
+     * large only makes the fleet refuse to cap the claim, never to under-grant one. */
+    for (const U& mu : units)
+        if (mu.layer < 0 && !mu.mapped && !(mu.emb && embedding == TablePlacement::Ram))
+            out->spill_floor += align_up(mu.bytes, RAD_ALIGN_UNIT);
+    for (int64_t s : layer_strides)
+        out->spill_floor += (int64_t)RAD_PLACE_STAGE_RING * s + RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
     out->ngram_host = out->ngram > 0 && ngram_host;

@@ -8801,6 +8801,75 @@ TEST(the_vram_budget_never_grants_more_than_the_card) {
     CHECK(shared > 0);
 }
 
+TEST(kvless_generator_layer_offload_sizes_the_pool_for_the_spilled_footprint) {
+    /* MiniMax-H3's shape: a dense video generator with no KV groups at all (kv_one == 0,
+     * kv_ceiling == 0), 14.30 GiB of statics, and an activation arena so large the statics alone
+     * overrun what the card can give. Under an explicit --placement layer_offload the weights
+     * pool is sized for the SPILLED footprint -- the whole claimable -- and the planner streams
+     * the tail of the layers that no longer fit from the pinned host pool. The cache keeps its
+     * one-MiB descriptor floor, and startup says so. */
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    Config c = derive_config();
+    c.placement = "layer_offload";
+    VramFacts f{};
+    f.capacity    = 32 * GiB;
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(19.9 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = (int64_t)(14.30 * (double)GiB);
+    f.experts     = 0;
+    VramBudget b;
+    int rc = 0;
+    std::string err = stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
+    CHECK_EQ(rc, RAD_OK);
+    CHECK(b.statics < (int64_t)(14.30 * (double)GiB));          /* clamped to the claimable */
+    CHECK_EQ(c.vram_kv_mib, 1ll);                                 /* the descriptor floor */
+    CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);  /* the whole claimable */
+    CHECK(has(err, "layer_offload keeps"));                       /* startup says it streams */
+    CHECK(has(b.report, "the weights take it all"));
+
+    Pools p;
+    CHECK_OK(configure_pools(p, c, /*vram_capacity=*/0));
+}
+
+TEST(kvless_generator_elastic_joins_the_weights_pool_not_an_empty_cache) {
+    /* The small-geometry case: the statics FIT the claimable, so the clamp never fires. A model
+     * with no KV groups has no cache to feed: the leftover elastic joins the weights pool
+     * instead of sitting in a dead cache (the planner streams the layer tail under
+     * layer_offload, and the pool only grows with it). */
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    Config c = derive_config();
+    c.placement = "layer_offload";
+    VramFacts f{};
+    f.capacity    = 32 * GiB;
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(15.0 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = (int64_t)(14.30 * (double)GiB);
+    f.experts     = 0;
+    VramBudget b;
+    int rc = 0;
+    std::string err = stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
+    CHECK_EQ(rc, RAD_OK);
+    CHECK(b.statics >= (int64_t)(14.30 * (double)GiB) - MiB);     /* the clamp did not fire */
+    CHECK(b.elastic > 0);
+    CHECK_EQ(c.vram_kv_mib, 1ll);                                  /* no dead cache */
+    /* statics + elastic == claimable: every byte the card can give is the weights' */
+    CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);
+    CHECK_EQ(b.unusable, (int64_t)0);
+    CHECK(!has(err, "layer_offload keeps"));                       /* nothing spills: no warning */
+}
+
 TEST(vram_budget_kv_zero_dense_offload_gets_1mib_kv_pool) {
     constexpr int64_t MiB = 1 << 20;
     constexpr int64_t GiB = 1024 * MiB;

@@ -27,6 +27,13 @@ struct VramAsk {
     int64_t experts = 0;       /* the whole expert plane, 0 for a dense model */
     int64_t expert_floor = 0;  /* the experts the host pool cannot hold */
     bool extra_expert_room = false;  /* allow fixed expert budgets on the roomier ranks */
+
+    /* The on-card minimum of a model whose layers stream: a dense, KV-less generator under an
+     * explicit --placement layer_offload spills the tail of its layers to the host pool, so its
+     * `need` is not a hard floor and a broker may cap the claim to the card's usable VRAM when
+     * this floor fits (fleet.cpp). Model-level weights plus the staging ring. 0 for every other
+     * model, whose `need` is the floor. */
+    int64_t spill_floor = 0;
 };
 
 struct VramGrant {
