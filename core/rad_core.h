@@ -1220,6 +1220,11 @@ struct Config {
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
+     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
+    int64_t host_pool_total_mib_for_rank(int rank) const {
+        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request

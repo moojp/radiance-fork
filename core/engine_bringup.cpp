@@ -326,22 +326,25 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
+        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
+                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                       cfg.tower_host_mib * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -655,12 +658,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
+                    "rank(s)) cannot be held in host memory: %s. Use vram.",
+                    humanb(tower_max).c_str(), cfg_.tp, why.c_str());
             return RAD_E_NOMEM;
         }
     }
@@ -671,8 +674,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -3025,7 +3028,7 @@ int Engine::plan() {
         int s = RAD_OK;
         {
             TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
+            s = r->pools.configure(rc, props.vram_bytes, nullptr, nullptr, r->index);
         }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {
@@ -3067,6 +3070,7 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.rank = r->index;
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)

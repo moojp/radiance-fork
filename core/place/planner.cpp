@@ -76,7 +76,7 @@ int strategy_parse(const char* s, Strategy* out) {
 Budgets Budgets::from(const Config& c) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
-    b.host_pool    = c.host_pool_total_mib() * 1024 * 1024;
+    b.host_pool    = c.host_pool_total_mib_for_rank(0) * 1024 * 1024;
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -1176,42 +1176,67 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
  * requests never touch it. A tower unit is a non-expert unit with access RAD_ACCESS_PER_REQUEST,
  * the same test weight_footprint uses. It is tested by access class, not level, because a tower
  * has both model-level weights (a stem, a merger) and layer units (its blocks). */
-int Planner::pin_towers(const Config& cfg, Plan* p) const {
+int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
     auto tower = [](const MoveUnit& mu) {
         return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
                !mu.host_forced;
     };
-    int64_t need = 0, n = 0;
-    for (const MoveUnit& mu : p->units)
-        if (tower(mu)) { need += mu.slot_bytes; ++n; }
+    auto is_replicated = [&](const MoveUnit& mu) {
+        if (mu.weights.empty()) return false;
+        for (rad_weight wi : mu.weights) {
+            if (wi <= 0 || (size_t)wi >= prog.weights.size()) return false;
+            if (prog.weights[wi].decl.shard != RAD_SHARD_NONE) return false;
+        }
+        return true;
+    };
+    int64_t need = 0, need_own = 0, n = 0, n_shared = 0;
+    for (const MoveUnit& mu : p->units) {
+        if (!tower(mu)) continue;
+        ++n;
+        need += mu.slot_bytes;
+        const bool rep = cfg.tp > 1 && is_replicated(mu);
+        if (rep) ++n_shared;
+        if (!rep || in_.rank == 0) need_own += mu.slot_bytes;
+    }
     /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
     if (!n) {
         RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
         p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
         return RAD_E_STATE;
     }
-    if (need > p->host_budget) {
+    if (need_own > p->host_budget) {
         RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
-                "host pool and %s of it is left%s", humanb(need).c_str(),
+                "host pool and %s of it is left%s", humanb(need_own).c_str(),
                 humanb(p->host_budget).c_str(),
                 p->file_stage_reserve ? " after the file tier's staging" : "");
         p->notes.push_back(fmt("--vision-tower-placement ram: the encoder towers (%s) do not fit "
-                               "the host pool", humanb(need).c_str()));
+                               "the host pool", humanb(need_own).c_str()));
         return RAD_E_NOMEM;
     }
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
-        p->host_budget -= mu.slot_bytes;
-        p->tower_host_bytes += mu.slot_bytes;
+        const bool rep = cfg.tp > 1 && is_replicated(mu);
+        if (!rep || in_.rank == 0) {
+            p->host_budget -= mu.slot_bytes;
+            p->tower_host_bytes += mu.slot_bytes;
+        }
+        mu.shared_tower = rep;
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
         mu.host_forced = true;
-        mu.reason = "--vision-tower-placement ram; read over the link in place";
+        mu.reason = rep && in_.rank > 0
+                        ? "--vision-tower-placement ram; shared from rank 0's pinned host pool"
+                        : "--vision-tower-placement ram; read over the link in place";
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    if (n_shared == n && in_.rank > 0)
+        RAD_INFO("placement: the encoder towers, %lld units (%s), shared from rank 0's pinned "
+                 "host pool (--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    else
+        RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in "
+                 "place (--vision-tower-placement ram%s)", (long long)n, humanb(need).c_str(),
+                 n_shared ? ", shared across TP ranks" : "");
     return RAD_OK;
 }
 
@@ -1338,7 +1363,7 @@ int Planner::plan(Plan* out) {
      * the host pool that. Before it the charge would be zero and the pool would not hold them.
      * Not RAD_TRY: a refusal still leaves `out` filled in far enough to print. */
     int hrc = pin_embedding(prog, cfg, out);
-    const int trc = pin_towers(cfg, out);
+    const int trc = pin_towers(prog, cfg, out);
     if (hrc >= 0) hrc = trc;
     if (hrc >= 0) hrc = pin_draft_experts(prog, cfg, out);
 

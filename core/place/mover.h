@@ -42,6 +42,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -349,6 +351,12 @@ struct MoverConfig {
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
     bool copyless_residents = false;
+
+    /* Shared pinned host slots for replicated read-only encoder towers (populated by rank 0,
+     * reused by ranks 1..tp-1 without allocating duplicate host memory). Keyed by the unit's
+     * first weight name; values are {host_ptr, device_ptr}. Null disables sharing. */
+    std::unordered_map<std::string, std::pair<const void*, const void*>>* shared_towers = nullptr;
+    int  rank = 0;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */
@@ -886,6 +894,10 @@ private:
          * slab slot and left there. Eviction is bookkeeping (kind Evict): re-tier to SSD, free
          * the slot, publish null — the container is ground truth. */
         bool    hot = false;
+        /* Set on rank > 0 for replicated encoder-tower units pointing into rank 0's pinned
+         * host pool (zero-copy read across all GPUs in UVA, never moved or freed here). */
+        const void* shared_host = nullptr;
+        const void* shared_dev  = nullptr;
     };
 
     /* Two-frontier opposing-ends arena: two expert size classes pack inward from

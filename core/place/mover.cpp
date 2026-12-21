@@ -206,6 +206,15 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
         } else if (mu.tier == Tier::HostPinned) {
+            if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
+                const std::string& key = prog.weights[mu.weights[0]].name;
+                auto it = cfg_.shared_towers->find(key);
+                if (it != cfg_.shared_towers->end()) {
+                    us.shared_host = it->second.first;
+                    us.shared_dev  = it->second.second;
+                    continue;
+                }
+            }
             us.pool_slot = n_pool[(size_t)mu.slab_class]++;
             pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
         } else if (mu.tier == Tier::HostPageable) {
@@ -694,7 +703,18 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     /* ---- publish the initial addresses ------------------------------------------------------ */
     res_.init(prog);
     for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
-        unit_[(size_t)u].slab_slot = plan.units[(size_t)u].slab_slot;
+        const MoveUnit& mu = plan.units[(size_t)u];
+        UnitState& us = unit_[(size_t)u];
+        us.slab_slot = mu.slab_slot;
+        if (mu.shared_tower && cfg_.shared_towers && cfg_.rank == 0 && !mu.weights.empty() &&
+            us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.klass >= 0) {
+            const ClassPools& cp = pools_[(size_t)us.klass];
+            if (cp.has_pool() && cp.has_pool_dev()) {
+                const std::string& key = prog.weights[mu.weights[0]].name;
+                (*cfg_.shared_towers)[key] = { cp.pool_ptr(us.pool_slot),
+                                               cp.pool_dev_ptr(us.pool_slot) };
+            }
+        }
         republish(u);
     }
     publish_gap();
@@ -752,6 +772,7 @@ int Mover::bind_compute_stream(RadStream s, int device) {
 void* Mover::unit_base(int32_t unit) const {
     if (unit < 0 || (size_t)unit >= unit_.size()) return nullptr;
     const UnitState& us = unit_[(size_t)unit];
+    if (us.shared_dev) return const_cast<void*>(us.shared_dev);
     if (us.klass < 0) return nullptr;
     const ClassPools& cp = pools_[(size_t)us.klass];
     if (us.slab_slot >= 0 && (cp.is_flex(us.slab_slot) || cp.slab_base || cp.arena))
@@ -898,6 +919,7 @@ int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* ou
 
 int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
     const UnitState& us = unit_[(size_t)unit];
+    if (us.shared_host) { *src_out = us.shared_host; return RAD_OK; }
     const ClassPools& cp = pools_[(size_t)us.klass];
     const void* src = nullptr;
     if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.has_pool()) {
