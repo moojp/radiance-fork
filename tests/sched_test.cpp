@@ -2424,6 +2424,7 @@ TEST(async_vision_rechecks_the_cache_after_an_inflight_duplicate) {
     a->n_seg = a->seg_rows = 1;
     f.sch.step();
     REQUIRE(f.sch.encodes_pending());
+    CHECK(!f.sch.encode_due());
     CHECK(f.sch.wait_for_encoder());
     std::vector<std::shared_ptr<mm::Item>> jobs;
     f.sch.take_encodes(&jobs);
@@ -2433,6 +2434,9 @@ TEST(async_vision_rechecks_the_cache_after_an_inflight_duplicate) {
     b->n_seg = b->seg_rows = 1;
     f.sch.step();
     REQUIRE(f.sch.encodes_pending());
+    /* The worker owns a and b is queued. Neither requires the step thread to
+     * drain pending GPU work and release the card gate for an inline pass. */
+    CHECK(!f.sch.encode_due());
     a->embd = {1, 2, 3};
     f.sch.vision_cache_store(*a);
     f.sch.encodes_done(1, 1);
