@@ -1391,18 +1391,66 @@ extern "C" int RAD_AR_FN(rad_ar_gather_4rank)(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     /* One handshake, placement after it local: the release is the one-shot's. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    const long e = in->esize;
+    auto launch_win = [&](long inp, long out, long n, long wrow, long wdp, long wsp, bool last) -> int {
+        const long ew = last ? early : 0L;
 #if RAD_AR_EXTENDED
-    traffic_all(in, c.numel, kTrGather);
+        traffic_all(in, n, kTrGather);
 #endif
-    RAD_AR_TRY("ar_gather_4rank",
-        RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                            c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
-                            early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
-                            ar_chain(a, c.numel)));
-    return early ? RAD_LINK_ENDED : RAD_OK;
+        RAD_AR_TRY("ar_gather_4rank",
+            RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                inp, out, n, in->dtype, in->rank, wrow,
+                                (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
+                                ew, ew ? in->gate_ctr : 0L, wdp, wsp,
+                                ar_chain(a, n)));
+        return ew ? RAD_LINK_ENDED : RAD_OK;
+    };
+    if (c.numel <= wcap) {
+        return launch_win(c.inp, c.out, c.numel, (long)row, (long)dpitch, (long)spitch, true);
+    }
+    if (row <= 0) {
+        const long align_e = 16 / e;
+        const long step = wcap - (wcap % align_e);
+        if (step <= 0) return RAD_E_SHAPE;
+        for (long off = 0; off < c.numel; off += step) {
+            const long n = (c.numel - off < step) ? (c.numel - off) : step;
+            const bool last = (off + n >= c.numel);
+            const int ret = launch_win(c.inp + off * e, c.out + off * e, n, 0L, c.numel, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long sp = spitch > 0 ? (long)spitch : (long)row;
+    const long dp = dpitch > 0 ? (long)dpitch : 4L * (long)row;
+    const long M = c.numel / (long)row;
+    if (row <= wcap) {
+        const long rstep = wcap / (long)row;
+        for (long r0 = 0; r0 < M; r0 += rstep) {
+            const long rm = (M - r0 < rstep) ? (M - r0) : rstep;
+            const bool last = (r0 + rm >= M);
+            const int ret = launch_win(c.inp + r0 * sp * e, c.out + r0 * dp * e, rm * (long)row,
+                                       (long)row, (long)dpitch, (long)spitch, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long align_e = 16 / e;
+    const long cstep = wcap - (wcap % align_e);
+    if (cstep <= 0) return RAD_E_SHAPE;
+    for (long m = 0; m < M; ++m) {
+        for (long c0 = 0; c0 < (long)row; c0 += cstep) {
+            const long cw = ((long)row - c0 < cstep) ? ((long)row - c0) : cstep;
+            const bool last = (m + 1 == M) && (c0 + cw >= (long)row);
+            const int ret = launch_win(c.inp + (m * sp + c0) * e, c.out + (m * dp + c0) * e,
+                                       cw, 0L, (long)row, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+    }
+    return RAD_OK;
 }
 
 extern "C" int RAD_AR_FN(rad_ar_gather_8rank)(const RadArgs* a, RadStream s) {
@@ -3282,6 +3330,7 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_2rank_wht6) ||
            launch == RAD_AR_FN(rad_ar_gather_2rank) ||
+           launch == RAD_AR_FN(rad_ar_gather_4rank) ||
            launch == RAD_AR_FN(rad_ar_oneshot_3rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
