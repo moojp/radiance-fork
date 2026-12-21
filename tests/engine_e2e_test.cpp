@@ -1222,6 +1222,239 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     CHECK(worst < 0.5);
 }
 
+/* ------------------------------------------------------------------ runtime LoRA, rotated int8 */
+
+namespace {
+
+/* Text models whose linears are rotated int8 (gemm_nt_q at i8a8h over fwht128 codes, fed
+ * had_quant_act_i8g's or a fused _had_quant_i8g producer's codes) carry a runtime adapter on those
+ * GEMMs themselves, A rotated into the codes' basis when the slot is packed (core/lora/lora.cpp,
+ * accepts_fwht128_input). Here a tiny LLaMA (llama_fp8 over tiny::kLlamaI8Recipe) whose adapter
+ * targets all seven projections, three of them fused (attn_qkv) and two (ffn_gate_up), so module
+ * rows map onto column ranges of one GEMM.
+ *
+ * At one rank only: the host backend has no kernel for llama_fp8's all-reduce norm, and none for
+ * qwen35_w8a8's fused ops (gemm_nt_q_multi, the _had_quant_i8g norms, the head-128 delta net), so
+ * a rotated Qwen3.5 does not run here. The column slices at two and three ranks are lora_test's
+ * (a_rotated_site_column_slice_must_align_to_the_hadamard_blocks, text_rotated_slices_and_spans_
+ * must_start_on_a_hadamard_block); qwen35 and qwen4exp's sites over their real recipes are
+ * declare_matrix_test's (declare_matrix_runtime_lora_on_rotated_int8_trunks).
+ *
+ * `merged` is each checkpoint with B A folded in, served bf16 as the reference and converted with
+ * the same recipe as the control: what rounding the weights to int8 costs with the delta inside
+ * them. */
+struct RotatedLoraModel {
+    std::string name, ckpt, adapter, merged, base_i8, merged_i8;
+    std::vector<int> ranks;
+    bool ok = false;
+};
+
+bool make_rotated_lora_model(RotatedLoraModel* m, const std::string& dir, const std::string& recipe,
+                             const std::vector<std::string>& targets,
+                             const std::function<bool(const std::string&)>& write) {
+    m->ckpt = dir + "/ckpt";
+    m->adapter = dir + "/adapter";
+    m->merged = dir + "/merged";
+    m->base_i8 = dir + "/base_i8.rad";
+    m->merged_i8 = dir + "/merged_i8.rad";
+    const std::string rp = dir + "/i8.recipe";
+    if (mkdir(dir.c_str(), 0755) != 0 || mkdir(m->ckpt.c_str(), 0755) != 0 || !write(m->ckpt) ||
+        !tiny::write_text(rp, recipe) ||
+        !tiny::write_lora(m->adapter, m->ckpt, targets, 8, 16.0, 23, 0.25f, m->merged))
+        return false;
+    for (const auto& [from, to] : { std::make_pair(m->ckpt, m->base_i8),
+                                    std::make_pair(m->merged, m->merged_i8) }) {
+        std::string log;
+        const int st = tiny::run({ RAD_E2E_CONVERT, from, "-o", to, "--recipe", rp }, engine_env(),
+                                 &log);
+        if (st != 0) {
+            fprintf(stderr, "    %s: rad-convert %s exited %d:\n%s\n", m->name.c_str(),
+                    from.c_str(), st, tail(log).c_str());
+            return false;
+        }
+    }
+    return m->ok = true;
+}
+
+struct RotatedLoraWorld {
+    tiny::TempDir dir{ "e2e_rot_lora" };
+    RotatedLoraModel llama;
+    RotatedLoraWorld() {
+        if (!dir.ok() || !world().ok) return;
+        llama.name = "llama_fp8";
+        llama.ranks = { 1 };
+        make_rotated_lora_model(&llama, dir / "llama", tiny::kLlamaI8Recipe,
+                                { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                  "down_proj" },
+                                [](const std::string& d) {
+                                    tiny::Llama s;
+                                    s.hidden = 256; s.heads = 4; s.kv_heads = 2;
+                                    s.head_dim = 64; s.ffn = 512;
+                                    return tiny::write_llama(d, s);
+                                });
+    }
+};
+RotatedLoraWorld& rotated_lora_world() {
+    static RotatedLoraWorld l;
+    return l;
+}
+
+std::vector<std::string> tp_env(int ranks, std::vector<std::string>* args) {
+    if (ranks <= 1) return {};
+    args->insert(args->end(), { "--tp", std::to_string(ranks) });
+    return { "RADIANCE_HOST_DEVICES=" + std::to_string(ranks) };
+}
+
+/* KL mode's report of `model` against `ref`, or null if the run failed. */
+json kld_report(const std::string& model, const std::string& ref, std::vector<std::string> args,
+                int ranks) {
+    tiny::TempDir o("e2e_rot_lora_kld");
+    std::vector<std::string> a = { "--kld-ref", ref, "--kld-out", o / "kld.json",
+                                   "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    a.insert(a.end(), args.begin(), args.end());
+    const std::vector<std::string> env = tp_env(ranks, &a);
+    const Ran r = radiance(model, a, env);
+    if (r.status != 0) {
+        fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        return json();
+    }
+    return json::parse(tiny::read_text(o / "kld.json"), nullptr, false);
+}
+
+double mean_kl(const json& rep) {
+    return rep.is_object() && rep.contains("all") ? rep["all"]["kld"]["mean"].get<double>() : -1;
+}
+
+}  /* namespace */
+
+/* Against the merged checkpoint served bf16, the rotated int8 container with the adapter at
+ * runtime lands where the same container converted from the merged checkpoint lands: what is left
+ * is the weights' int8 rounding, which both pay. The base container is far outside that, so a
+ * delta that went missing, or one computed in the wrong basis (A not rotated, so the shrink reads
+ * H x against A), fails here. At every world size the model runs at on the host (`ranks`). */
+TEST(rotated_text_lora_scores_as_the_merged_checkpoint_does) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        tiny::TempDir d("e2e_rot_lora_ref");
+        const std::string ref = d / "merged";
+        const Ran r = radiance(m->merged, { "--kld-record", ref, "--kld-corpus",
+                                            world().corpus_short, "--max-num-batched-tokens",
+                                            "512", "--max-num-seqs", "1" });
+        REQUIRE_RAN(r);
+        const double control = mean_kl(kld_report(m->merged_i8, ref, {}, 1));
+        const double base = mean_kl(kld_report(m->base_i8, ref, {}, 1));
+        fprintf(stderr, "    %s: merged int8 container mean KL %.3g; base int8 container %.3g\n",
+                m->name.c_str(), control, base);
+        REQUIRE(control >= 0);
+        CHECK(base > 20 * control);
+        for (int ranks : m->ranks) {
+            const json rep = kld_report(m->base_i8, ref,
+                                        { "--lora", "ad=" + m->adapter, "--kld-lora", "ad" }, ranks);
+            const double kl = mean_kl(rep);
+            fprintf(stderr, "    %s: runtime adapter at %d rank(s): mean KL %.3g, top-1 %.4f\n",
+                    m->name.c_str(), ranks, kl,
+                    rep.is_object() && rep.contains("all")
+                        ? rep["all"]["top1_agreement"].get<double>() : -1.0);
+            CHECK(kl >= 0);
+            CHECK(kl < 2 * control + 1e-4);
+        }
+    }
+}
+
+/* Base rows are exact: a container with the adapter loaded serves base rows byte for byte as one
+ * without it. Mixed steps are exact: four documents, one through the adapter, batched four at a
+ * time in steps of 512 tokens (the corpus is 760, so a step holds rows of several documents) give
+ * every document the rows of the run that served all documents its way, at every world size in
+ * `ranks`. Then decode, through the server, at one rank: a greedy base reply is the same token
+ * for token with and without the adapter loaded, and a base and an adapter reply decoded side by
+ * side are each the reply decoded alone, while the adapter's differs from the base's. */
+TEST(rotated_text_lora_base_rows_mixed_steps_and_decode_are_exact) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        const std::string lora = "ad=" + m->adapter;
+        for (int ranks : m->ranks) {
+            tiny::TempDir d("e2e_rot_lora_mix");
+            auto record = [&](const char* name, const std::vector<std::string>& args) {
+                std::vector<std::string> a = { "--kld-record", d / name, "--kld-corpus",
+                                               world().corpus_short, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "4" };
+                a.insert(a.end(), args.begin(), args.end());
+                const std::vector<std::string> env = tp_env(ranks, &a);
+                const Ran r = radiance(m->base_i8, a, env);
+                if (r.status != 0) fprintf(stderr, "    %s %s at %d rank(s) exited %d:\n%s\n",
+                                           m->name.c_str(), name, ranks, r.status,
+                                           tail(r.log).c_str());
+                return r.status == 0;
+            };
+            REQUIRE(record("off", {}));
+            REQUIRE(record("base", { "--lora", lora }));
+            REQUIRE(record("adapter", { "--lora", lora, "--kld-lora", "ad" }));
+            REQUIRE(record("mixed", { "--lora", lora, "--kld-lora", "ad", "--kld-lora-sources",
+                                      "d1" }));
+            std::string why;
+            const bool base_exact = same_recording(d / "off", d / "base", &why);
+            if (!base_exact) fprintf(stderr, "    %s at %d rank(s), base with the adapter loaded: "
+                                     "%s\n", m->name.c_str(), ranks, why.c_str());
+            CHECK(base_exact);
+            CHECK(!same_recording(d / "off", d / "adapter", &why));
+            const bool mixed_exact = spliced_recording_matches(d / "mixed", d / "adapter",
+                                                               d / "off", "d1", &why);
+            if (!mixed_exact) fprintf(stderr, "    %s at %d rank(s), mixed steps: %s\n",
+                                      m->name.c_str(), ranks, why.c_str());
+            CHECK(mixed_exact);
+        }
+
+        const std::vector<std::string> plain = { "--num-speculative-tokens", "0",
+                                                 "--no-prefix-cache", "--served-model-name", "m",
+                                                 "--max-num-seqs", "2" };
+        const std::vector<int32_t> prompt = prompt_ids(31, 24);
+        auto ask = [&](int port, const char* model) {
+            json req = completion(prompt, 48);
+            req["model"] = model;
+            int status = 0;
+            const json r = post(port, "/completion", req, &status);
+            if (status != 200) fprintf(stderr, "    %s: status %d: %s\n", model, status,
+                                       r.dump().c_str());
+            return tokens_of(r);
+        };
+        Server off;
+        REQUIRE(off.start(m->base_i8, plain));
+        const std::vector<int32_t> base_off = ask(off.port, "m");
+        CHECK_EQ(off.stop(), 0);
+        std::vector<std::string> with = plain;
+        with.insert(with.end(), { "--lora", lora });
+        Server on;
+        REQUIRE(on.start(m->base_i8, with));
+        const std::vector<int32_t> base_on = ask(on.port, "m");
+        const std::vector<int32_t> ad_alone = ask(on.port, "m:ad");
+        /* Side by side: the two requests are sent together, so they usually decode in shared steps,
+         * but nothing here forces a shared step (thread timing decides). The proof that base and
+         * adapter rows in one step are exact is the KL mixed-step check above; this one adds the
+         * server's decode path. */
+        std::vector<int32_t> base_side, ad_side;
+        {
+            std::thread t([&] { ad_side = ask(on.port, "m:ad"); });
+            base_side = ask(on.port, "m");
+            t.join();
+        }
+        CHECK_EQ(on.stop(), 0);
+        CHECK_EQ(base_off.size(), (size_t)48);
+        if (base_on != base_off || base_side != base_off)
+            fprintf(stderr, "    %s base off  %s\n    %s base on   %s\n    %s base side %s\n",
+                    m->name.c_str(), show(base_off).c_str(), m->name.c_str(),
+                    show(base_on).c_str(), m->name.c_str(), show(base_side).c_str());
+        CHECK(base_on == base_off);
+        CHECK(base_side == base_off);
+        if (ad_side != ad_alone)
+            fprintf(stderr, "    %s adapter alone %s\n    %s side by side  %s\n", m->name.c_str(),
+                    show(ad_alone).c_str(), m->name.c_str(), show(ad_side).c_str());
+        CHECK(ad_side == ad_alone);
+        CHECK(ad_alone.size() == (size_t)48 && ad_alone != base_off);
+    }
+}
+
 /* ================================================================== against transformers */
 
 /* Each family's forward pass against transformers' own, run in float32 over the same weights

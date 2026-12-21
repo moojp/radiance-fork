@@ -296,9 +296,15 @@ constexpr int64_t kLoraTransformWidth = 128;
 
 /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
  * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
- * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
-bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
-    if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
+ * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis.
+ *
+ * The test is the op's and the weight's, not the model's: a text model's rotated linear is fed
+ * the same had_quant_act_i8g codes (or a fused `_had_quant_i8g` producer's) as a generator's, so
+ * both take A rotated into that basis at pack time (pack_fwht128_row) and need no rotation at run
+ * time. What a site needs of those codes beyond this -- a full row each, one f32 scale a code
+ * group -- lora_declare checks against the GEMM's read set, and refuses the site otherwise. */
+bool accepts_fwht128_input(const OpInfo& op, const WeightInfo& w) {
+    if (op.op != "gemm_nt_q" || !w.enc_known ||
         w.enc.n_planes == 0 ||
         std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) != 0)
         return false;
@@ -353,7 +359,7 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     s.weight = W.name;
     s.shard = W.decl.shard;
     s.max_rank = max_rank;
-    s.fwht128_input = accepts_fwht128_input(prog, op, W);
+    s.fwht128_input = accepts_fwht128_input(op, W);
 
     if (W.decl.rank != 2)
         return fail(err, RAD_E_SHAPE, fmt("weight '%s' is rank %u; a LoRA site needs a matrix",
@@ -636,7 +642,7 @@ bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::s
      * kernel with no such hook is refused at declare by its own layout, RAD_E_DTYPE). A resolved
      * plain GEMM over a transformed encoding is therefore basis-safe for the adapter epilogue. */
     if ((gq || gqb) && w.enc_known && w.enc.transform[0] &&
-        !accepts_fwht128_input(prog, op, w))
+        !accepts_fwht128_input(op, w))
         return no(fmt("weight '%s' is stored in the '%.*s' transform basis, so its GEMM is fed a "
                       "transformed activation", w.name.c_str(), (int)RAD_ENC_STR, w.enc.transform));
     return true;

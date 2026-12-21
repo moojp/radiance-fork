@@ -1121,6 +1121,255 @@ TEST(generator_iqr_trellis_i8a8h_gemm_is_fwht128_lora_site) {
     CHECK(s[0].fwht128_input);
 }
 
+/* A text model's (no rad_lora_root) gemm_nt_q at i8a8h over an fwht128 weight -- plain int8 or an
+ * IQR form -- is fed the same row-major H128(x) codes as a generator's, so it is a site that adapts
+ * in the rotated basis. What does not read those codes stays refused: the same weight at i8a8 (a
+ * plain int8 GEMM, which no rotated weight serves at), at a 64-wide group, or in the WMMA step
+ * order of w4a8. */
+TEST(text_i8a8h_gemm_over_an_fwht128_weight_is_a_rotated_input_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    REQUIRE(b.program().lora_roots.empty());
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        RadEncoding e{};
+        if (name == "blk.0.attn_q.weight" || name == "blk.0.attn_k.weight") {
+            /* IQR's scalar codebook (`affine`, u4 codes indexing an i8 table). */
+            rad_enc_copy_str(e.scheme, "affine");
+            e.n_planes = 2;
+            rad_enc_copy_str(e.plane[0].role, "codes");
+            e.plane[0].dtype = RAD_U4;
+            e.plane[0].kind = RAD_PLANE_TILED;
+            e.plane[0].block[0] = 1; e.plane[0].block[1] = 1;
+            rad_enc_copy_str(e.plane[1].role, "scale");
+            e.plane[1].dtype = RAD_BF16;
+            e.plane[1].kind = RAD_PLANE_TILED;
+            e.plane[1].block[0] = 1; e.plane[1].block[1] = 128;
+        } else if (name == "blk.0.attn_v.weight" || name == "blk.0.attn_o.weight" ||
+                   name == "blk.0.ffn_up.weight") {
+            e = rad_enc_plain(RAD_I8);
+        } else {
+            return (int)RAD_E_NOTFOUND;
+        }
+        rad_enc_copy_str(e.transform, "fwht128");
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    auto decl = [&](const char* name, const char* src, uint32_t dtype) {
+        AR::map_copy(&b, name, src);
+        RadWeightDecl d{};
+        d.dtype = dtype; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        return rad_decl_weight(&b, name, &d);
+    };
+    const rad_weight wq = decl("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", RAD_U4);
+    const rad_weight wk = decl("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", RAD_U4);
+    const rad_weight wv = decl("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", RAD_I8);
+    const rad_weight wo = decl("blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight", RAD_I8);
+    const rad_weight wu = decl("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight", RAD_I8);
+    REQUIRE(wq && wk && wv && wo && wu);
+    REQUIRE(b.program().weights[wq].enc_known && b.program().weights[wv].enc_known);
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq, wq }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wv, wv }, { 2, 3 }, true));
+    OpInfo narrow = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wk, wk }, { 2, 3 }, true);
+    narrow.base.set_i("group", 64);
+    push_op(b, narrow);
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8", 1, 64, { wo, wo }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w4a8", 1, 64, { wu, wu }, { 2, 3 }, true));
+    const lora::TargetSet t{ "q_proj", "k_proj", "v_proj", "o_proj", "up_proj" };
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 3);
+    CHECK_EQ(un[0].weight, std::string("blk.0.attn_k.weight"));
+    CHECK(has(un[0].why, "fwht128"));
+    CHECK_EQ(un[1].weight, std::string("blk.0.attn_o.weight"));
+    CHECK(has(un[1].why, "fwht128"));
+    CHECK_EQ(un[2].weight, std::string("blk.0.ffn_up.weight"));
+    CHECK(has(un[2].why, "step order"));
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)2);
+    CHECK_EQ(s[0].weight, std::string("blk.0.attn_q.weight"));
+    CHECK_EQ(s[1].weight, std::string("blk.0.attn_v.weight"));
+    CHECK(s[0].fwht128_input && s[1].fwht128_input);
+}
+
+/* A column slice of a rotated weight carries the adapter only in whole 128-column Hadamard
+ * blocks: A is rotated block by block, and a block cut between two ranks has no rotated form on
+ * either. Row-parallel at world 2 over 384 columns, or at world 3 over 576, gives each rank 192,
+ * so the site is refused; 512 at two ranks and 768 at three give whole blocks. */
+TEST(a_rotated_site_column_slice_must_align_to_the_hadamard_blocks) {
+    const RadModelMeta meta = llama_meta();
+    const struct { int world; int64_t K; } kCases[] = { { 2, 512 }, { 2, 384 }, { 3, 768 },
+                                                         { 3, 576 } };
+    for (const auto& c : kCases) {
+        const int64_t K = c.K, K_r = K / c.world;
+        const RadBuildCtx ctx = ctx_for(1, c.world);
+        Builder b(empty_registry(), meta, ctx);
+        b.set_sources([K](const std::string& name, const Program&, WeightSource* out) {
+            if (name != "blk.0.attn_o.weight") return (int)RAD_E_NOTFOUND;
+            out->enc = rad_enc_plain(RAD_I8);
+            rad_enc_copy_str(out->enc.transform, "fwht128");
+            out->rank = 2; out->shape[0] = 128; out->shape[1] = K;
+            return (int)RAD_OK;
+        });
+        AR::map_copy(&b, "blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight");
+        RadWeightDecl d{};
+        d.dtype = RAD_I8; d.rank = 2; d.shape[0] = 128; d.shape[1] = K_r;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_COL; d.group = AR::grp_layer(0);
+        const rad_weight wo = rad_decl_weight(&b, "blk.0.attn_o.weight", &d);
+        REQUIRE(wo);
+        push_op(b, gemm_op("gemm_nt_q", 128, K_r, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true));
+        const lora::TargetSet t{ "o_proj" };
+        std::vector<lora::Site> s;
+        std::string err;
+        const int st = lora::build_sites(b.program(), t, 16, &s, &err);
+        if (K_r % 128 == 0) {
+            REQUIRE_EQ(st, RAD_OK);
+            REQUIRE_EQ(s.size(), (size_t)1);
+            CHECK(s[0].fwht128_input);
+            CHECK_EQ(s[0].k_lo, K_r);
+            CHECK_EQ(s[0].K_r, K_r);
+        } else {
+            CHECK_EQ(st, RAD_E_SHAPE);
+            CHECK(has(err, "Hadamard"));
+        }
+    }
+}
+
+/* What reads a text model's rotated weight other than as a full row of H128(x) codes stays refused,
+ * each by its own reason: a GEMM over rotated parts (pb1, pb2), one that reads a widened input
+ * (K beyond the weight's columns), gemm_nt_q_bias (no rotated-input path), and a weight in another
+ * transform basis. The rotated asymmetric U4 GEMM (w4a8i8_asym over an affine fwht128 U4 weight
+ * with an f16 scale and a u8 zero per 128) is a site, as at i8a8h. */
+TEST(text_rotated_weight_readers_that_are_not_sites_say_why) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        RadEncoding e{};
+        if (name == "blk.0.ffn_down.weight") {
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+            rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+        } else if (name.rfind("blk.0.", 0) == 0) {
+            e = rad_enc_plain(RAD_I8);
+        } else {
+            return (int)RAD_E_NOTFOUND;
+        }
+        rad_enc_copy_str(e.transform, name == "blk.0.ffn_up.weight" ? "givens" : "fwht128");
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    auto decl = [&](const char* name, const char* src, uint32_t dtype) {
+        AR::map_copy(&b, name, src);
+        RadWeightDecl d{};
+        d.dtype = dtype; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        return rad_decl_weight(&b, name, &d);
+    };
+    const rad_weight wq = decl("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", RAD_I8);
+    const rad_weight wk = decl("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", RAD_I8);
+    const rad_weight wv = decl("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", RAD_I8);
+    const rad_weight wo = decl("blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight", RAD_I8);
+    const rad_weight wu = decl("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight", RAD_I8);
+    const rad_weight wd = decl("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight", RAD_U4);
+    REQUIRE(wq && wk && wv && wo && wu && wd);
+    REQUIRE(b.program().weights[wd].enc_known);
+    OpInfo p1 = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq, wq }, { 2, 3 }, true);
+    p1.base.set_i("group", 128);
+    p1.base.set_i("pb1", 64);
+    push_op(b, p1);
+    OpInfo p2 = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wk, wk }, { 2, 3 }, true);
+    p2.base.set_i("group", 128);
+    p2.base.set_i("pb2", 64);
+    push_op(b, p2);
+    OpInfo wide = gemm_op("gemm_nt_q", 128, 512, "i8a8h", 1, 64, { wv, wv }, { 2, 3 }, true);
+    wide.base.set_i("group", 128);
+    push_op(b, wide);
+    OpInfo bias = gemm_op("gemm_nt_q_bias", 128, 256, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true);
+    bias.base.set_i("group", 128);
+    push_op(b, bias);
+    OpInfo giv = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wu, wu }, { 2, 3 }, true);
+    giv.base.set_i("group", 128);
+    push_op(b, giv);
+    OpInfo asym = gemm_op("gemm_nt_q", 128, 256, "w4a8i8_asym", 1, 64, { wd, wd }, { 2, 3 }, true);
+    asym.base.set_i("group", 128);
+    push_op(b, asym);
+    const lora::TargetSet t{ "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj" };
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 5);
+    CHECK_EQ(un[0].weight, std::string("blk.0.attn_q.weight"));
+    CHECK(has(un[0].why, "pb1=64"));
+    CHECK_EQ(un[1].weight, std::string("blk.0.attn_k.weight"));
+    CHECK(has(un[1].why, "pb2=64"));
+    CHECK_EQ(un[2].weight, std::string("blk.0.attn_v.weight"));
+    CHECK(has(un[2].why, "K=512"));
+    CHECK_EQ(un[3].weight, std::string("blk.0.attn_o.weight"));
+    CHECK(has(un[3].why, "fwht128"));
+    CHECK_EQ(un[4].weight, std::string("blk.0.ffn_up.weight"));
+    CHECK(has(un[4].why, "givens"));
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK_EQ(s[0].weight, std::string("blk.0.ffn_down.weight"));
+    CHECK(s[0].fwht128_input);
+}
+
+/* A text model's rotated weight that is a column slice of its checkpoint tensor (RAD_MAP_COLS) or
+ * holds a column span of it (an uneven split) carries the adapter only from a 128-aligned first
+ * column: A is rotated in 128-column blocks counted from that column, and a block cut in two has
+ * no rotated form. A misaligned one is a startup error for a text model, by name. */
+TEST(text_rotated_slices_and_spans_must_start_on_a_hadamard_block) {
+    const RadModelMeta meta = llama_meta();
+    for (const bool span : { false, true })
+        for (const int64_t first : { (int64_t)128, (int64_t)64 }) {
+            const RadBuildCtx ctx = ctx_for(0, span ? 2 : 1);
+            Builder b(empty_registry(), meta, ctx);
+            /* A column slice is its own container tensor; a span is a rank's share of one. */
+            b.set_sources([span](const std::string& name, const Program&, WeightSource* out) {
+                if (name != "blk.0.attn_o.weight") return (int)RAD_E_NOTFOUND;
+                out->enc = rad_enc_plain(RAD_I8);
+                rad_enc_copy_str(out->enc.transform, "fwht128");
+                out->rank = 2; out->shape[0] = 128; out->shape[1] = span ? 512 : 256;
+                return (int)RAD_OK;
+            });
+            const char* src = "model.layers.0.self_attn.o_proj.weight";
+            if (span) AR::map_copy(&b, "blk.0.attn_o.weight", src);
+            else REQUIRE_EQ(AR::map_cols((RadBuilder*)&b, "blk.0.attn_o.weight", src, (int)first,
+                                         256), RAD_OK);
+            RadWeightDecl d{};
+            d.dtype = RAD_I8; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+            d.access = RAD_ACCESS_PER_TOKEN; d.group = AR::grp_layer(0);
+            d.shard = span ? RAD_SHARD_COL : RAD_SHARD_NONE;
+            const rad_weight wo = rad_decl_weight(&b, "blk.0.attn_o.weight", &d);
+            REQUIRE(wo);
+            if (span) REQUIRE_EQ(rad_weight_shard_span(&b, wo, first, first + 256), RAD_OK);
+            OpInfo op = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wo, wo }, { 2, 3 }, true);
+            op.base.set_i("group", 128);
+            push_op(b, op);
+            const lora::TargetSet t{ "o_proj" };
+            std::vector<lora::Site> s;
+            std::string err;
+            const int st = lora::build_sites(b.program(), t, 16, &s, &err);
+            if (first % 128 == 0) {
+                REQUIRE_EQ(st, RAD_OK);
+                REQUIRE_EQ(s.size(), (size_t)1);
+                CHECK(s[0].fwht128_input);
+                CHECK_EQ(span ? s[0].k_lo : s[0].col0, first);
+            } else {
+                if (st != RAD_E_SHAPE) fprintf(stderr, "    span %d first %lld: %s\n", (int)span,
+                                               (long long)first, err.c_str());
+                CHECK_EQ(st, RAD_E_SHAPE);
+                CHECK(has(err, "Hadamard"));
+            }
+        }
+}
+
 TEST(declare_refuses_a_model_that_does_not_generate_text) {
     const RadModelMeta meta = llama_meta();
     const RadBuildCtx ctx = ctx_for(0, 1);
