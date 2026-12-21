@@ -4093,6 +4093,43 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
     CHECK(chat_format_check(half, &why) < 0);
 }
 
+/* parallel_tool_calls false on a format with no grammar (Muse: no triggers) cannot stop the model
+ * writing a second call, so the server passes on only the first, in the stream and the message. */
+TEST(muse_parallel_tool_calls_false_passes_on_only_the_first_call) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const bool one : { true, false }) {
+        const server::ReplyParserBridge bridge(rp, one);
+        for (const size_t step : { reply.size(), (size_t)1, (size_t)7 }) {
+            std::unique_ptr<server::IReplyReader> rd = bridge.open();
+            std::vector<server::ReplyDelta> d;
+            for (size_t i = 0; i < reply.size(); i += step)
+                rd->feed(std::string_view(reply).substr(i, step), &d);
+            rd->finish(&d);
+            const server::ParsedMessage m = rd->message();
+            REQUIRE_EQ(m.tool_calls.size(), (size_t)(one ? 1 : 2));
+            CHECK(!m.open_call);
+            size_t begins = 0;
+            for (const server::ReplyDelta& x : d) {
+                if (x.kind == server::ReplyDelta::CallBegin) ++begins;
+                if (one && x.call > 0 &&
+                    (x.kind == server::ReplyDelta::CallBegin || x.kind == server::ReplyDelta::CallArgs ||
+                     x.kind == server::ReplyDelta::CallEnd))
+                    ::radtest::fail(__FILE__, __LINE__, "a second call was streamed");
+            }
+            CHECK_EQ(begins, (size_t)(one ? 1 : 2));
+        }
+    }
+}
+
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {

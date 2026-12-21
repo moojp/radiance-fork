@@ -445,9 +445,14 @@ private:
  */
 class ReplyReaderBridge final : public IReplyReader {
 public:
-    ReplyReaderBridge(std::unique_ptr<ReplyStream> s, const std::string* format_name)
+    /* `one_call`: the request set parallel_tool_calls false. A format whose grammar is on stops
+     * the reply at its first call; one that runs unconstrained (Muse Glimmer: no grammar triggers)
+     * can write several, and the client asked for at most one, so only the first is passed on,
+     * in the stream and in the message, as vLLM does. */
+    ReplyReaderBridge(std::unique_ptr<ReplyStream> s, const std::string* format_name,
+                      bool one_call = false)
         : s_(std::move(s)), name_(format_name),
-          keep_(log_level() >= Log::Trace) {}
+          keep_(log_level() >= Log::Trace), one_call_(one_call) {}
 
     void feed(std::string_view text, std::vector<ReplyDelta>* out) override {
         if (keep_) raw_.append(text);
@@ -475,8 +480,10 @@ public:
         m.content   = r.content;
         m.reasoning = r.reasoning;
         m.tool_calls.reserve(r.calls.size());
-        for (const ReplyCall& c : r.calls) m.tool_calls.push_back({ std::string(), c.name, c.arguments });
-        m.open_call = !r.calls.empty() && !r.calls.back().closed;
+        const size_t n = one_call_ ? std::min<size_t>(r.calls.size(), 1) : r.calls.size();
+        for (size_t i = 0; i < n; ++i)
+            m.tool_calls.push_back({ std::string(), r.calls[i].name, r.calls[i].arguments });
+        m.open_call = n > 0 && !r.calls[n - 1].closed;
         return m;
     }
 
@@ -488,6 +495,10 @@ private:
     void move_out(std::vector<ReplyDelta>* out) {
         if (!out) return;
         for (ReplyEvent& e : ev_) {
+            if (one_call_ && e.call > 0 &&
+                (e.kind == ReplyEvent::CallBegin || e.kind == ReplyEvent::CallArgs ||
+                 e.kind == ReplyEvent::CallEnd))
+                continue;
             ReplyDelta d;
             switch (e.kind) {
             case ReplyEvent::Reasoning: d.kind = ReplyDelta::Reasoning; break;
@@ -507,17 +518,21 @@ private:
     const std::string*           name_;
     std::vector<ReplyEvent>      ev_;
     bool                         keep_ = false, warned_ = false;
+    bool                         one_call_ = false;
     std::string                  raw_;   /* the reply, kept only when trace logging is on */
 };
 
 class ReplyParserBridge final : public IReplyParser {
 public:
-    explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p) : p_(std::move(p)) {}
+    explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p, bool one_call = false)
+        : p_(std::move(p)), one_call_(one_call) {}
     std::unique_ptr<IReplyReader> open() const override {
-        return std::unique_ptr<IReplyReader>(new ReplyReaderBridge(p_->open(), &p_->format().name));
+        return std::unique_ptr<IReplyReader>(
+            new ReplyReaderBridge(p_->open(), &p_->format().name, one_call_));
     }
 private:
     std::shared_ptr<const ReplyParser> p_;
+    bool                               one_call_ = false;
 };
 
 class ChatTemplateBridge final : public IChatTemplate {
@@ -789,7 +804,8 @@ public:
         out->think_frame       = rm.frame;
         out->think_starts_open = rm.starts_open;
         out->grammar_after_reasoning = rp->holds_calls_in_reasoning();
-        out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
+        out->parser = std::make_shared<ReplyParserBridge>(std::move(rp),
+                                                          calls && !opt.parallel_tool_calls);
         if (!built_key.empty()) {
             BuiltCall b;
             b.grammar           = out->grammar;
