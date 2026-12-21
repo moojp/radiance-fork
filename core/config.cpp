@@ -1215,6 +1215,23 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--draft-hybrid-match", "N",
                 "the lookup match --draft-hybrid needs, in tokens (default 8,\n1 to 256)",
                 &Config::draft_hybrid_match, 1, 256),
+        opt_bool("--sculpt", "MODE",
+                "off (default) | on -- Sculpt-E sparse prefill on full (window 0) layers:\n"
+                "prefill steps with q_len > 8 select hot keys and expansion pages instead of\n"
+                "attending densely. Decode, sliding-window layers and draft verify stay dense.\n"
+                "Quality at the default budget is not lossless; see --sculpt-x",
+                &Config::sculpt, "on", "off", "off or on"),
+        opt_int("--sculpt-x", "N",
+                "expansion budget x in permille (default 60, 1 to 1000): the fraction of\n"
+                "far pages kept per query page. Denser (e.g. 200) restores retrieval quality\n"
+                "at a smaller speedup",
+                &Config::sculpt_x_permille, 1, 1000),
+        opt_int("--sculpt-f", "N",
+                "fraction of units drawing expansion pages, per 1024 (default 512, 1 to 1024)",
+                &Config::sculpt_f_per1024, 1, 1024),
+        opt_int("--sculpt-dense-threshold", "N",
+                "dense fallback below this many KV tokens (default 16384, 1 to 1048576)",
+                &Config::sculpt_dense_threshold, 1, 1048576),
         opt_bool("--dspark-walk", "MODE",
                 "off (default) | on -- DeepSeek-V4.1's DSpark drafter walks its\n"
                 "Markov tables over the whole vocabulary, as the reference\n"

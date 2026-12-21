@@ -231,7 +231,17 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    /* Sculpt-E's fields append past the 240-byte end (see the sculpt test below). */
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)272);
+}
+
+/* Sculpt-E sparse prefill: --sculpt and its budgets append past the build context's
+ * 240-byte end, so a plugin built against the older struct is unchanged. */
+TEST(the_sculpt_fields_are_appended_past_the_build_contexts_end) {
+    CHECK_EQ(offsetof(RadBuildCtx, sculpt_on), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, sculpt_x_permille), (size_t)248);
+    CHECK_EQ(offsetof(RadBuildCtx, sculpt_f_per1024), (size_t)256);
+    CHECK_EQ(offsetof(RadBuildCtx, sculpt_dense_threshold), (size_t)264);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;

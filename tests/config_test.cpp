@@ -729,6 +729,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
         { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
+        { "--sculpt", { "on" } }, { "--sculpt-x", { "60" } },
+        { "--sculpt-f", { "512" } }, { "--sculpt-dense-threshold", { "16384" } },
         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },

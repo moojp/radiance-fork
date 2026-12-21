@@ -1232,6 +1232,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
+    bc.sculpt_on = cfg_.sculpt ? 1 : 0;
+    bc.sculpt_x_permille = cfg_.sculpt_x_permille;
+    bc.sculpt_f_per1024 = cfg_.sculpt_f_per1024;
+    bc.sculpt_dense_threshold = cfg_.sculpt_dense_threshold;
     bc.expert_file_tier = cfg_.weights_disk_tier ? 1 : 0;
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;

@@ -32,6 +32,7 @@
 #include <arch/rad_calib_full.h>
 #include "rad_museglimmer_chat.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -156,6 +157,16 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    /* Sculpt-E sparse prefill (full layers only, --sculpt): declared only when the
+     * build enables Sculpt; step() uses them for q_len > 8, dense otherwise. */
+    rad_op op_sculpt_select = 0, op_sculpt_attn_sel = 0;
+    /* Phase C per-layer selection caches (--sculpt, full layers only):
+     * hot_cache mirrors the shared hot scratch; hot_done [max_seqs,
+     * kv_heads, max_seg]; rep_cache holds the 3x128 f32 page reps;
+     * rep_done [max_seqs, kv_heads, max_page]; prev_ctx [max_seqs]
+     * drives the q_start==0 / ctx<prev reset. */
+    rad_buf b_sculpt_hot_cache = 0, b_sculpt_hot_done = 0, b_sculpt_rep_cache = 0,
+            b_sculpt_rep_done = 0, b_sculpt_prev_ctx = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -179,6 +190,16 @@ struct Model {
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gu = 0, b_ffn = 0;
+
+    /* Sculpt-E selection scratch (--sculpt, full layers only): shared by every layer,
+     * overwritten per step. hot [max_seqs, kv_heads, max_seg, 128],
+     * pages [max_seqs, kv_heads, max_page, 256], count [max_seqs, kv_heads, max_page]. */
+    rad_buf b_sculpt_hot = 0, b_sculpt_pages = 0, b_sculpt_count = 0;
+    /* Phase C per-layer selection caches live on Layer (see above):
+     * one set per full layer, since the shared hot scratch above is
+     * overwritten by the next layer before this layer's next chunk. */
+    bool    sculpt_on = false;
+    int64_t sculpt_x_permille = 60, sculpt_f_per1024 = 512, sculpt_dense_thr = 16384;
 
     /* A rotated-int8 trunk, its family read from the first rotated trunk linear (layer 0's q in a
      * whole rotated trunk). `iq8r` is the wide-group (256) case; IQR-V4 is computed trellis/MAD
@@ -436,6 +457,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_attn = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
     m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
+    /* Sculpt-E selection scratch, sized at max_ctx/max_seqs and shared by every full
+     * layer (one step's selection is consumed before the next layer runs). */
+    m.sculpt_on = ctx->sculpt_on != 0;
+    if (ctx->sculpt_x_permille > 0) m.sculpt_x_permille = ctx->sculpt_x_permille;
+    if (ctx->sculpt_f_per1024 > 0) m.sculpt_f_per1024 = ctx->sculpt_f_per1024;
+    if (ctx->sculpt_dense_threshold > 0) m.sculpt_dense_thr = ctx->sculpt_dense_threshold;
+    if (m.sculpt_on) {
+        const int64_t max_seg = std::max<int64_t>(g.max_ctx / (128 * 32), 1);
+        const int64_t max_page = (g.max_ctx - 1) / 128 + 1;
+        m.b_sculpt_hot   = decl_b(b, nm.f("sculpt_hot"),   RAD_I32,
+                                  {g.max_seqs, g.n_head_kv, max_seg, 128});
+        m.b_sculpt_pages = decl_b(b, nm.f("sculpt_pages"), RAD_I32,
+                                  {g.max_seqs, g.n_head_kv, max_page, 256});
+        m.b_sculpt_count = decl_b(b, nm.f("sculpt_count"), RAD_I32,
+                                  {g.max_seqs, g.n_head_kv, max_page});
+    }
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
      * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
      * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
@@ -760,6 +797,69 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           RAD_STR("kv_dtype", g.kv_dtype)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
+
+        /* Sculpt-E sparse prefill for full layers only (window 0): selection then
+         * attention over the selection, for prefill steps with q_len > 8. Sliding
+         * layers never declare these; step() keeps dense attention for the decode
+         * band and for every layer when --sculpt is off. */
+        if (glob && m.sculpt_on) {
+            /* Phase C per-layer caches, sized at max_ctx/max_seqs. */
+            const int64_t max_seg_l = std::max<int64_t>(g.max_ctx / (128 * 32), 1);
+            const int64_t max_page_l = (g.max_ctx - 1) / 128 + 1;
+            /* PERSIST: cache state must survive across steps/chunks and
+             * never share storage with another transient. */
+            lay.b_sculpt_hot_cache = decl_b(b, nm.f("sculpt_hot_cache.%d", (int)l), RAD_I32,
+                                            {g.max_seqs, g.n_head_kv, max_seg_l, 128},
+                                            RAD_BUF_PERSIST);
+            lay.b_sculpt_hot_done  = decl_b(b, nm.f("sculpt_hot_done.%d", (int)l), RAD_I32,
+                                            {g.max_seqs, g.n_head_kv, max_seg_l},
+                                            RAD_BUF_PERSIST);
+            lay.b_sculpt_rep_cache = decl_b(b, nm.f("sculpt_rep_cache.%d", (int)l), RAD_F32,
+                                            {g.max_seqs, g.n_head_kv, max_page_l, 3 * g.head_dim},
+                                            RAD_BUF_PERSIST);
+            lay.b_sculpt_rep_done  = decl_b(b, nm.f("sculpt_rep_done.%d", (int)l), RAD_I32,
+                                            {g.max_seqs, g.n_head_kv, max_page_l},
+                                            RAD_BUF_PERSIST);
+            lay.b_sculpt_prev_ctx  = decl_b(b, nm.f("sculpt_prev_ctx.%d", (int)l), RAD_I32,
+                                            {g.max_seqs}, RAD_BUF_PERSIST);
+            lay.op_sculpt_select = rw(b, rad_decl_op(b, "sculpt_select",
+                                     RAD_PARAMS(RAD_RANGE("q_len", 9, g.max_tok),
+                                                RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                                RAD_INT("block_size", RAD_KV_BLOCK),
+                                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype),
+                                                RAD_INT("n_head", g.n_head),
+                                                RAD_INT("max_ctx", g.max_ctx), RAD_INT("max_seqs", g.max_seqs),
+                                                RAD_INT("page_size", 128), RAD_INT("seg_pages", 32),
+                                                RAD_INT("hot_pages", 1), RAD_INT("local_pages", 8),
+                                                RAD_INT("x_permille", m.sculpt_x_permille),
+                                                RAD_INT("f_per1024", m.sculpt_f_per1024),
+                                                RAD_INT("seed", (int64_t)l),
+                                                RAD_INT("dense_kv_threshold", m.sculpt_dense_thr),
+                                                RAD_INT("dense_from", -1)),
+                                     RAD_NOWEIGHTS),
+                                 {m.b_q, lay.b_sculpt_hot_cache, lay.b_sculpt_hot_done,
+                                  lay.b_sculpt_rep_cache, lay.b_sculpt_rep_done,
+                                  lay.b_sculpt_prev_ctx},
+                                 {m.b_sculpt_hot, m.b_sculpt_pages, m.b_sculpt_count,
+                                  lay.b_sculpt_hot_cache, lay.b_sculpt_hot_done,
+                                  lay.b_sculpt_rep_cache, lay.b_sculpt_rep_done,
+                                  lay.b_sculpt_prev_ctx});
+            lay.op_sculpt_attn_sel = rw(b, rad_decl_op(b, "sculpt_attn_sel",
+                                     RAD_PARAMS(RAD_RANGE("q_len", 9, g.max_tok),
+                                                RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                                RAD_INT("block_size", RAD_KV_BLOCK),
+                                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype),
+                                                RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim)),
+                                                RAD_INT("n_head", g.n_head),
+                                                RAD_INT("max_ctx", g.max_ctx), RAD_INT("max_seqs", g.max_seqs),
+                                                RAD_INT("page_size", 128), RAD_INT("seg_pages", 32),
+                                                RAD_INT("hot_pages", 1), RAD_INT("local_pages", 8),
+                                                RAD_INT("dense_kv_threshold", m.sculpt_dense_thr),
+                                                RAD_INT("dense_from", -1)),
+                                     RAD_NOWEIGHTS),
+                                 {m.b_q, m.b_sculpt_hot, m.b_sculpt_pages, m.b_sculpt_count},
+                                 {m.b_attn});
+        }
 
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
         if (rad_op_declared(b, "act_mul")) {
@@ -1152,14 +1252,43 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
                       kv_cache(kg, (int)li));
         }
-        /* The longest query length, not the token count, selects the attention band. */
-        RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
-                    brows(m.b_q, T), kv_cache(kg, (int)li),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                    praw(used, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(m.b_attn, T));
+        /* The longest query length, not the token count, selects the attention band.
+         * Sculpt-E (full layers, --sculpt, q_len > 8): select hot keys and expansion
+         * pages, then attend over the selection. Every other step stays dense. */
+        if (l.op_sculpt_select && batch->max_q_len > 8) {
+            RAD_ISSUE_N(c, l.op_sculpt_select, batch->max_q_len,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(m.b_sculpt_hot, batch->n_seq),
+                        brows(m.b_sculpt_pages, batch->n_seq),
+                        brows(m.b_sculpt_count, batch->n_seq),
+                        brows(l.b_sculpt_hot_cache, batch->n_seq),
+                        brows(l.b_sculpt_hot_done, batch->n_seq),
+                        brows(l.b_sculpt_rep_cache, batch->n_seq),
+                        brows(l.b_sculpt_rep_done, batch->n_seq),
+                        brows(l.b_sculpt_prev_ctx, batch->n_seq));
+            RAD_ISSUE_N(c, l.op_sculpt_attn_sel, batch->max_q_len,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(m.b_sculpt_hot, batch->n_seq),
+                        brows(m.b_sculpt_pages, batch->n_seq),
+                        brows(m.b_sculpt_count, batch->n_seq),
+                        brows(m.b_attn, T));
+        } else {
+            RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
+                        brows(m.b_q, T), kv_cache(kg, (int)li),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(m.b_attn, T));
+        }
         if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {

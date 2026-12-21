@@ -356,6 +356,19 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+
+    /* ---- appended (Sculpt-E sparse prefill) */
+    /* --sculpt on|off (default off): a plugin serving full (window 0) layers may declare
+     * sculpt_select + sculpt_attn_sel for them and use them for prefill steps with
+     * q_len > 8, keeping dense attention for decode, sliding-window layers and draft
+     * verify. 0 (the zero-initialised default) keeps every layer dense. */
+    int      sculpt_on;
+    /* Expansion budget x in permille (default 60) and the fraction f of units that draw
+     * expansion pages, per 1024 (default 512); 0 means the plugin's default. */
+    int64_t  sculpt_x_permille;
+    int64_t  sculpt_f_per1024;
+    /* Dense fallback below this many KV tokens (default 16384); 0 means the plugin's default. */
+    int64_t  sculpt_dense_threshold;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

@@ -403,7 +403,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small|r4d_sculpt)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -853,6 +853,11 @@ rad_plugin_device_test(l2clip_device_test USE_GENERIC GEN_ARGS gen_rad_l2_clip H
 rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
   R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
   HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
+
+# Sculpt-E HIP rows (sculpt_select / sculpt_attn_sel) against libref's split
+# oracles at head_dim 128 / gqa 16, bf16 and i8 caches, sparse and dense.
+rad_plugin_device_test(r4d_sculpt_device_test NEEDS_LIBREF
+  R4D_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so)
 
 # v20_attn_dense_device_test: live gfx906 (MI50/MI60) parity & guard check against libref.
 if(RAD_HIP_FOUND AND TARGET libv20 AND TARGET libref)
