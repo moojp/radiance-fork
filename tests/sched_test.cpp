@@ -2767,6 +2767,33 @@ TEST(a_preempted_prefill_reclaims_cache_blocks_with_no_running_request) {
     f.commit_plain();
 }
 
+TEST(overdue_recompute_does_not_charge_a_new_waiter_for_an_old_admission) {
+    Fixture f(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t b = f.submit(287, 64, /*priority=*/0);
+    const uint64_t a = f.submit(128, 64, /*priority=*/5);
+    f.step_commit();
+    f.step_commit();  /* preempts B and skips the admission walk */
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+
+    /* Positions 0 and 1 were admitted together. Both indices are in range
+     * again, but now name B and a picture still waiting for its encoder.
+     * B fits alone. Charging the picture too would needlessly evict cache. */
+    std::shared_ptr<mm::Item> image;
+    REQUIRE(f.submit_unencoded(160, 8, &image) != 0);
+    const auto before = f.pc.evict_calls;
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.pc.evict_calls, before);
+    CHECK(f.sch.encodes_pending());
+    f.commit_plain();
+}
+
 /* A leaked state slot (held by nobody, missing from the free list) would make can_grow false
  * forever once nothing was running. The overdue pass puts the slot back and admits. */
 TEST(an_idle_overdue_prefill_reclaims_a_leaked_state_slot) {

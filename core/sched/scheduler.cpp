@@ -3280,7 +3280,6 @@ const RadBatch* Scheduler::step(int* status) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
-        took_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
@@ -3447,6 +3446,9 @@ const RadBatch* Scheduler::step(int* status) {
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+            /* Overdue preemptions check fit before the next admission walk.
+             * These indices belong to the queue before compaction. */
+            took_.clear();
         }
     }
 
