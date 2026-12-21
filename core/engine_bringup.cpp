@@ -1266,6 +1266,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.calib_tokens   = calib_ ? calib_->n_tokens() : calib_tokens_;
     bc.gen_max_pixels = cfg_.image_gen_max_pixels;
     bc.gen_max_frames = cfg_.video_gen_max_frames;
+    bc.gen_max_steps  = cfg_.video_gen_max_steps;
     bc.gen_max_refs   = cfg_.image_gen_max_refs;
     bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
@@ -1518,7 +1519,7 @@ int Engine::declare() {
     {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs,
-                              cfg_.video_gen_max_frames);
+                              cfg_.video_gen_max_frames, cfg_.video_gen_max_steps);
         /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
         if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
             cfg_.max_tok = pb.step_rows;

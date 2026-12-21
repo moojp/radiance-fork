@@ -93,12 +93,12 @@ int rad_tools_scan_plugin_options(const std::string& radiance_home,
                                   std::vector<PluginOptionSchema>* out);
 
 /* The architecture plugin's rad_arch_probe answers, given before declare. */
-/* `gen_max_pixels`, `gen_max_refs`, `gen_max_frames`: the probe's inputs (RadArchProbe), the
- * deployment's --image-gen-max-pixels, --image-gen-max-refs and --video-gen-max-frames; 0 the
- * model's own. */
+/* `gen_max_pixels`, `gen_max_refs`, `gen_max_frames`, `gen_max_steps`: the probe's inputs
+ * (RadArchProbe), the deployment's --image-gen-max-pixels, --image-gen-max-refs,
+ * --video-gen-max-frames and --video-gen-max-steps; 0 the model's own. */
 int rad_tools_probe(const LoadedPlugins& plugins, const RadModelMeta& meta, RadArchProbe* out,
                     int64_t gen_max_pixels = 0, int64_t gen_max_refs = 0,
-                    int64_t gen_max_frames = 0);
+                    int64_t gen_max_frames = 0, int64_t gen_max_steps = 0);
 
 /* The architecture plugin's declared reply format (rad_arch_chat_format), or null when it
  * declares none and the format is to be derived from the chat template. */

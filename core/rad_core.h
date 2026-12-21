@@ -1589,6 +1589,11 @@ struct Config {
      * generator may run; the step-sized activation buffers, and the arena with them, are sized for
      * it. 0: the model's own (its longest video). */
     int64_t video_gen_max_frames = 0;
+    /* --video-gen-max-steps (RadBuildCtx::gen_max_steps): the most denoising steps one video of a
+     * video generator may run; the step-sized persistent buffers (the modulation table above all),
+     * and the arena with them, are sized for it. 0: the model's own (its trained schedule, else
+     * the plugin's maximum). A request asking for more steps than the bound is refused. */
+    int64_t video_gen_max_steps = 0;
     /* The audio encoder's pass in frames, resolved at bring-up from the plugin's probe when the
      * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
     int64_t mm_audio_frames = -1;

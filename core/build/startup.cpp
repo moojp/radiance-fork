@@ -361,12 +361,14 @@ int rad_tools_scan_plugin_options(const std::string& home, const std::vector<std
  * defaults. A failed probe is not an error: the plugin can still refuse in declare, where it has
  * the whole configuration and can say why. */
 int rad_tools_probe(const LoadedPlugins& lp, const RadModelMeta& meta, RadArchProbe* out,
-                    int64_t gen_max_pixels, int64_t gen_max_refs, int64_t gen_max_frames) {
+                    int64_t gen_max_pixels, int64_t gen_max_refs, int64_t gen_max_frames,
+                    int64_t gen_max_steps) {
     if (!out) return RAD_E_INVAL;
     *out = RadArchProbe{};
     out->gen_max_pixels = gen_max_pixels;
     out->gen_max_refs = gen_max_refs;
     out->gen_max_frames = gen_max_frames;
+    out->gen_max_steps = gen_max_steps;
     const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
     if (!ap || !ap->arch_probe) return RAD_E_UNSUPPORTED;
     const int s = ap->arch_probe(&meta, out);
@@ -377,6 +379,7 @@ int rad_tools_probe(const LoadedPlugins& lp, const RadModelMeta& meta, RadArchPr
         out->gen_max_pixels = gen_max_pixels;
         out->gen_max_refs = gen_max_refs;
         out->gen_max_frames = gen_max_frames;
+        out->gen_max_steps = gen_max_steps;
         return s;
     }
     return RAD_OK;

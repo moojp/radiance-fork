@@ -233,7 +233,9 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_frames), (size_t)240);   /* after ABI 53 */
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_steps), (size_t)248);    /* after ABI 53 */
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -244,7 +246,9 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
     CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)200);   /* after ABI 52 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_frames), (size_t)208);   /* after ABI 53 (video length bound) */
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_steps), (size_t)216);    /* after ABI 53 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)224);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);

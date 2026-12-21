@@ -365,6 +365,15 @@ typedef struct RadBuildCtx {
      * geometry cannot serve the bound refuses in declare. Trailing and zero-defaulted, so a plugin
      * built against the older struct is unchanged. */
     int64_t  gen_max_frames;
+
+    /* ---- appended in ABI 52 (a video generator's step bound) */
+    /* --video-gen-max-steps as RadArchProbe::gen_max_steps carries it to declare: the most
+     * denoising steps one video may run, which bounds the step dimension of the precomputed
+     * modulation table and the other step-sized persistent buffers with it. 0 is the model's own
+     * (its trained schedule, else the plugin's maximum); a request asking for more steps than the
+     * bound is refused. Trailing and zero-defaulted, so a plugin built against the older struct
+     * is unchanged. */
+    int64_t  gen_max_steps;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -2394,6 +2403,12 @@ typedef struct RadArchProbe {
      * declare (0: the model's own). A video generator's gen_rows answers for it, and its declare
      * bounds the longest video with it. */
     int64_t gen_max_frames;
+
+    /* ---- appended in ABI 52 (a video generator's step bound) */
+    /* Set by the core before the call: --video-gen-max-steps, as RadBuildCtx carries it to
+     * declare (0: the model's own). A video generator's declare caps its step-sized persistent
+     * buffers with it, and a bound past the model's own maximum is refused here. */
+    int64_t gen_max_steps;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

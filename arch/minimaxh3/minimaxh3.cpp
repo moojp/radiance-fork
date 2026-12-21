@@ -3252,6 +3252,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         m.S = (int64_t)m.rungs.size();
     }
+    /* The deployment's --video-gen-max-steps bound: the modulation table (lane.ada) and the
+     * norm-out table (lane.nout) carry a row a step per lane, the rotated projection (tmb.ada) one
+     * row a step, and the timestep MLP's buffers (tmb.emb/proj/h1/h1s/act) four rows a step (TT =
+     * 4 * S), so the bound only ever shrinks the step dimension. A trained schedule runs exactly
+     * its own number of steps, so a bound below it cannot be served. */
+    if (ctx->gen_max_steps > 0 && m.S > ctx->gen_max_steps) {
+        if (!m.rungs.empty() && (int64_t)m.rungs.size() > ctx->gen_max_steps) {
+            fprintf(stderr, "radiance: minimaxh3: --video-gen-max-steps %lld is below this model's "
+                            "trained schedule of %d steps, and it runs that schedule and no other\n",
+                    (long long)ctx->gen_max_steps, (int)m.rungs.size());
+            return RAD_E_INVAL;
+        }
+        m.S = ctx->gen_max_steps;
+    }
     for (const char* k : { "video", "audio" }) {
         const double want = rad_meta_getf(meta, m.nm.f("fastvideo_inference.%s_scheduler_shift", k),
                                           0.0);
@@ -3391,6 +3405,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.n_rungs = (int32_t)m.rungs.size();
             d.rungs = m.rungs.data();
             d.default_steps = d.max_steps = d.n_rungs + 1;
+        }
+        /* The --video-gen-max-steps bound, as it capped m.S above: the table holds one row a step,
+         * so the request's schedule (and the default when it names none) may not run more. The
+         * server and the driver then refuse a longer request with the bound in the error, and no
+         * step indexes past the table's rows. */
+        if (ctx->gen_max_steps > 0 && m.S < kMaxSteps) {
+            d.max_steps = std::min<int64_t>(d.max_steps, m.S + 1);
+            d.default_steps = std::min<int64_t>(d.default_steps, m.S + 1);
         }
         d.shift_video = rad_meta_getf(meta, "scheduler.shift", 12.0);
         d.shift_audio = rad_meta_getf(meta, "audio_scheduler.shift", 3.0);
@@ -4816,6 +4838,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     const int64_t area = video_area(out->gen_max_pixels);
     if (area < kMinSide * kMinSide) return RAD_E_INVAL;
     const int64_t chunks = chunks_of_frames(out->gen_max_frames);
+    if (out->gen_max_steps > kMaxSteps) {
+        fprintf(stderr,
+                "radiance: minimaxh3: --video-gen-max-steps %lld is past this model's %d, the most "
+                "steps it runs\n",
+                (long long)out->gen_max_steps, kMaxSteps);
+        return RAD_E_UNSUPPORTED;
+    }
     if (chunks < kMinChunks) {
         fprintf(stderr,
                 "radiance: minimaxh3: --video-gen-max-frames %lld allows %lld chunks; the "

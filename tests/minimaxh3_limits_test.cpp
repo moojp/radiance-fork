@@ -258,6 +258,48 @@ TEST(h3_declaration_applies_the_frame_bound_to_max_chunks) {
         CHECK_EQ(recorded_video.max_chunks, 20);
     }
 }
+
+/* --video-gen-max-steps: the step bound caps the declared schedule, so the server and the driver
+ * refuse a longer request (no step indexes past the modulation table's rows), and a bound past the
+ * model's own maximum changes nothing. */
+TEST(h3_declaration_applies_the_step_bound_to_the_schedule) {
+    auto meta = h3_fixture();
+    /* The bound alone: 24 steps cap the schedule at 24 evaluations (25 grid points). */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        ctx.gen_max_steps = 24;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_steps, 25);
+        CHECK_EQ(recorded_video.default_steps, 25);
+    }
+    /* A bound past the model's own maximum changes nothing. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        ctx.gen_max_steps = 1000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_steps, 65);
+        CHECK_EQ(recorded_video.default_steps, 50);
+    }
+}
+
+/* The probe side of --video-gen-max-steps: a bound past the model's 64 steps cannot be served. */
+TEST(h3_probe_rejects_a_step_bound_past_the_model) {
+    RadModelMeta meta{};
+    RadArchProbe at_max{};
+    at_max.gen_max_steps = minimaxh3::kMaxSteps;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &at_max), RAD_OK);
+    for (const int64_t steps : {int64_t(65), int64_t(128), INT64_MAX}) {
+        RadArchProbe past{};
+        past.gen_max_steps = steps;
+        CHECK_EQ(minimaxh3::probe(&meta, &past), RAD_E_UNSUPPORTED);
+    }
+}
 /* A song guide is a keyframe of the soundtrack alone, after the first and last frames: the plugin
  * lays it out, reads it from the guide's own soundtrack slot, and takes one. */
 TEST(h3_a_song_guide_keyframe_reads_its_own_soundtrack_slot) {

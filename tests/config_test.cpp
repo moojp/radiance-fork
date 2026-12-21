@@ -801,6 +801,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--image-gen-max-pixels", { "1048576" } },
         { "--image-gen-max-refs", { "2" } },
         { "--video-gen-max-frames", { "207" } },
+        { "--video-gen-max-steps", { "24" } },
         { "--lora", { "a=/adapters/a" } },
         { "--lora-dir", { "/" } },
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },

@@ -1426,6 +1426,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                              chunks of 17 after a 5-frame tail; the model's own bound is 345 (14.375 s\n"
                 "                              at 24 fps)",
                 &Config::video_gen_max_frames, 1, INT64_MAX, "the model's"),
+        opt_int_z("--video-gen-max-steps", "N",
+                "a video generator's longest schedule, in denoising steps. Default: the\n"
+                "                              model's (its trained schedule, else the plugin's maximum). Its\n"
+                "                              precomputed modulation table and the other step-sized buffers,\n"
+                "                              and the activation arena with them, are sized for it; a longer\n"
+                "                              request is refused",
+                &Config::video_gen_max_steps, 1, INT64_MAX, "the model's"),
         opt_str("--generation-config", "PATH",
                 "a generation_config.json whose sampler settings become the default\n"
                 "                                    for requests that send none. Without it a <model>.generation.json\n"
