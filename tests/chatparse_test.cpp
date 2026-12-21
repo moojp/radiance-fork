@@ -3500,6 +3500,143 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+/* A tool call whose channel header is framing in every shape the model writes it: with or
+ * without the eom marker, with or without the start-assistant prefix, repeated while it
+ * hesitates, and after reasoning longer than the hold window. The header must never reach
+ * reasoning or content, in one shot or at any streaming cut. */
+static void muse_call(const std::shared_ptr<const ReplyParser>& rp, const std::string& reply,
+                      const std::string& name, const std::string& args,
+                      const std::string& reasoning) {
+    REQUIRE(rp);
+    const ReplyMessage m = reply_parse(*rp, reply);
+    if (m.content != "" || m.reasoning != reasoning || m.calls.size() != 1 ||
+        m.calls[0].name != name || m.calls[0].arguments != args)
+        ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + " read as content " +
+                        quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                        std::to_string(m.calls.size()) + " calls" +
+                        (m.calls.empty() ? "" : " (" + quote(m.calls[0].name) + " " +
+                         quote(m.calls[0].arguments) + ")"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
+    ++::radtest::checks();
+}
+
+
+
+TEST(a_muse_tool_call_header_without_eom_is_dropped) {
+    const auto rp = muse_parser(true);
+    const std::string section =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    muse_call(rp, " to=self<|message|>Look at it.<|start|>assistant to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+    muse_call(rp, " to=self<|message|>Look at it. to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it. ");
+    muse_call(rp, " to=self<|message|>Look at it.<|start|>assistant to=read<|message|>"
+              "<|start|>assistant to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+}
+
+TEST(a_muse_tool_call_header_after_long_reasoning_is_dropped) {
+    const auto rp = muse_parser(true);
+    const std::string reasoning(200, 'x');
+    muse_call(rp, " to=self<|message|>" + reasoning +
+              "<|eom|><|start|>assistant to=bash<|message|>"
+              "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+              "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+              "</atem:function_calls>",
+              "bash", "{\"command\":\"ls\"}", reasoning);
+}
+
+/* A namespaced name for a declared bare tool (`to=read.read`, `name="read.read"`, as the
+ * template's namespace rendering primes) is the declared tool, not a new one. */
+TEST(a_muse_namespaced_tool_name_reads_as_the_declared_tool) {
+    const auto rp = muse_parser(true);
+    muse_call(rp, " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read.read<|message|>"
+              "<atem:function_calls>\n<atem:invoke name=\"read.read\">\n"
+              "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+              "</atem:function_calls>",
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+}/* A tool header after the reasoning close -- in St::Text, not St::Think -- is framing too:
+ * the answer text stays, the header does not. */
+TEST(a_muse_tool_header_after_the_reasoning_close_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=user<|message|>"
+        "The file is a.txt.<|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.reasoning, std::string("Look at it."));
+    CHECK_EQ(m.content, std::string("The file is a.txt."));
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* The second call of a turn opens on a fresh channel header; it is framing, not content. */
+TEST(a_muse_second_call_header_between_calls_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>"
+        "<|eom|><|start|>assistant to=bash<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.reasoning, std::string("Look at it."));
+    CHECK_EQ(m.content, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    CHECK_EQ(m.calls[1].name, std::string("bash"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"command\":\"ls\"}"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* A bare `to=` header between calls, with no eom or start marker. */
+TEST(a_muse_bare_header_between_calls_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>"
+        " to=bash<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.content, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[1].name, std::string("bash"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* Only declared tools are dropped in Text: a commentary header is the answer's own text. */
+TEST(a_muse_commentary_header_in_text_stays_content) {
+    const auto rp = muse_parser(true);
+    muse_reads(rp,
+               " to=self<|message|>Look at it.<|eom|><|start|>assistant to=user<|message|>"
+               "Working on it.<|start|>assistant to=commentary<|message|>Still working.",
+               "Working on it.Still working.",
+               "Look at it.");
+}
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {
@@ -3574,19 +3711,19 @@ TEST(deepseek41_loose_dsml_mixed_closers_and_typed_fallback) {
     REQUIRE(chat != nullptr);
     const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
 
-    /* Arg 1 closed by </|DSML| parameter>, arg 2 closed by </parameter>, arg 3 invalid JSON
+    /* Arg 1 closed by </|DSML| parameter>, arg 2 closed by </atem:parameter>, arg 3 invalid JSON
      * with string="false" falls back to JSON string quoting. */
     const std::string reply =
         "<" + D + " invoke name=\"edit\">\n"
         "<" + D + " parameter name=\"a\" string=\"true\">first</" + D + " parameter>\n"
-        "<parameter name=\"b\" string=\"false\">[1,2]</parameter>\n"
-        "<parameter name=\"c\" string=\"false\">not-json</parameter>\n"
+        "<parameter name=\"b\" string=\"false\">[1,2]</atem:parameter>\n"
+        "<parameter name=\"c\" string=\"false\">not-json</atem:parameter>\n"
         "</invoke>\n"
         "<" + D + " invoke name=\"edit\">\n"
         "<" + D + " parameter name=\"a\" string=\"true\">second</" + D + " parameter>\n"
         "</invoke>\n"
         "<" + D + " invoke name=\"edit\">\n"
-        "<parameter name=\"a\" string=\"true\">third</parameter>\n"
+        "<parameter name=\"a\" string=\"true\">third</atem:parameter>\n"
         "</invoke>\n"
         "</calls>";
     const ReplyMessage m = reply_parse(*chat, reply);
@@ -3618,7 +3755,7 @@ TEST(reply_stream_finish_is_idempotent_and_ignores_post_finish_feed) {
 
 TEST(leading_whitespace_value_suffix_preserves_json_typed_arguments) {
     RadChatFormat abi = qwen_abi();
-    abi.arg_value_suffix = "\n</parameter>\n";
+    abi.arg_value_suffix = "\n</atem:parameter>\n";
     const ChatFormat format = abi_format(&abi);
     const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
         "parameters":{"type":"object","properties":{
@@ -3632,9 +3769,9 @@ TEST(leading_whitespace_value_suffix_preserves_json_typed_arguments) {
     REQUIRE(parser);
     const std::string reply =
         "<tool_call>\n<function=f>\n"
-        "<parameter=n>\n42\n</parameter>\n"
-        "<parameter=flag>\ntrue\n</parameter>\n"
-        "<parameter=arr>\n[1, 2]\n</parameter>\n"
+        "<parameter=n>\n42\n</atem:parameter>\n"
+        "<parameter=flag>\ntrue\n</atem:parameter>\n"
+        "<parameter=arr>\n[1, 2]\n</atem:parameter>\n"
         "</function>\n</tool_call>";
     const auto parsed = reply_parse(*parser, reply);
     REQUIRE_EQ(parsed.calls.size(), size_t(1));
@@ -3656,7 +3793,7 @@ TEST(loose_dsml_stays_within_single_tag_and_preserves_prose) {
     const std::string reply =
         "<invoke >prose before call\n"
         "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke name=\"read\">"
-        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter name=\"path\">a.txt</parameter></invoke>";
+        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter name=\"path\">a.txt</atem:parameter></invoke>";
     const auto parsed = reply_parse(*parser, reply);
     REQUIRE_EQ(parsed.calls.size(), size_t(1));
     CHECK_EQ(parsed.calls[0].name, std::string("read"));
@@ -3855,9 +3992,9 @@ TEST(mixed_union_parameters_parse_allowed_json_types_and_keep_strings) {
     const std::string loose_reply =
         "Thinking.\n</think>\n\n"
         "<function=homeassistant__GetLiveContext>\n"
-        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
-        "<parameter=label>\nnull\n</parameter>\n"
-        "<parameter=name>\n[\"literal\"]\n</parameter>\n"
+        "<parameter=domain>\n[\"light\"]\n</atem:parameter>\n"
+        "<parameter=label>\nnull\n</atem:parameter>\n"
+        "<parameter=name>\n[\"literal\"]\n</atem:parameter>\n"
         "</function>";
     const ReplyMessage loose_parsed = qb->new_parse(loose_reply);
     REQUIRE_EQ(loose_parsed.calls.size(), size_t(1));
@@ -3865,18 +4002,18 @@ TEST(mixed_union_parameters_parse_allowed_json_types_and_keep_strings) {
              std::string("{\"domain\":[\"light\"],\"label\":null,\"name\":\"[\\\"literal\\\"]\"}"));
     check_stream_ok(qb->parser(), loose_reply);
 
-    /* Leading-whitespace value_suffix (e.g. "\n</parameter>\n") also preserves mixed unions. */
+    /* Leading-whitespace value_suffix (e.g. "\n</atem:parameter>\n") also preserves mixed unions. */
     RadChatFormat ws_abi = qwen_abi();
-    ws_abi.arg_value_suffix = "\n</parameter>\n";
+    ws_abi.arg_value_suffix = "\n</atem:parameter>\n";
     ReplyOptions ws_opt;
     ws_opt.tools = &tools;
     const auto ws_parser = parser_of(abi_format(&ws_abi), ws_opt);
     REQUIRE(ws_parser != nullptr);
     const std::string ws_reply =
         "<tool_call>\n<function=homeassistant__GetLiveContext>\n"
-        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
-        "<parameter=label>\nnull\n</parameter>\n"
-        "<parameter=count>\n1.5\n</parameter>\n"
+        "<parameter=domain>\n[\"light\"]\n</atem:parameter>\n"
+        "<parameter=label>\nnull\n</atem:parameter>\n"
+        "<parameter=count>\n1.5\n</atem:parameter>\n"
         "</function>\n</tool_call>";
     const ReplyMessage ws_parsed = reply_parse(*ws_parser, ws_reply);
     REQUIRE_EQ(ws_parsed.calls.size(), size_t(1));
@@ -4024,7 +4161,7 @@ TEST(unconstrained_parameters_preserve_pure_json_behavior) {
 TEST(leading_newline_json_values_stream_byte_by_byte) {
     RadChatFormat c = qwen_abi();
     c.arg_name_suffix = ">";
-    c.arg_value_suffix = "</parameter>";
+    c.arg_value_suffix = "</atem:parameter>";
     const ChatFormat f = abi_format(&c);
     const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
       "parameters":{"type":"object","properties":{
@@ -4055,7 +4192,7 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
     for (const Case& k : cases) {
         const std::string reply = std::string("<tool_call>\n<function=f>\n<parameter=") +
                                   k.param + ">" + k.raw_val +
-                                  "</parameter>\n</function>\n</tool_call>";
+                                  "</atem:parameter>\n</function>\n</tool_call>";
         bool strict = false;
         const ReplyMessage m = reply_parse(*p, reply, &strict);
         CHECK(strict);
