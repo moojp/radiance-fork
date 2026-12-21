@@ -392,30 +392,33 @@ TEST(lora_snapshot_asks_broker_to_reclaim_host_room_when_headroom_is_short) {
     } broker;
 
     constexpr int64_t huge_headroom_mib = (int64_t)1 << 30;
-    rad::Config config;
-    config.model = model;
-    config.radiance_home = home;
-    config.kernel_hierarchy = {"libref"};
-    config.accept_reference_kernels = true;
-    config.max_seqs = 2;
-    config.max_ctx = 2048;
-    config.image_gen_max_pixels = 64 * 64;
-    config.prefix_cache = false;
-    config.lora.dir = library;
-    config.lora.max_rank = 2;
-    config.lora.max_loras = 1;
-    config.host_headroom_mib = 0;
-    rad::Engine engine(std::move(config));
-    engine.set_broker(&broker);
-    REQUIRE_EQ(engine.start(), RAD_OK);
+    std::string why;
+    {
+        rad::Config config;
+        config.model = model;
+        config.radiance_home = home;
+        config.kernel_hierarchy = {"libref"};
+        config.accept_reference_kernels = true;
+        config.max_seqs = 2;
+        config.max_ctx = 2048;
+        config.image_gen_max_pixels = 64 * 64;
+        config.prefix_cache = false;
+        config.lora.dir = library;
+        config.lora.max_rank = 2;
+        config.lora.max_loras = 1;
+        config.host_headroom_mib = 0;
+        rad::Engine engine(std::move(config));
+        engine.set_broker(&broker);
+        REQUIRE_EQ(engine.start(), RAD_OK);
 
-    /* With normal headroom, lockable_room passes without asking the broker to reclaim. */
-    int32_t slot = -1;
-    std::shared_ptr<void> hold;
-    std::string note, why;
-    REQUIRE_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
-    CHECK_EQ(broker.calls, 0);
-    hold.reset();
+        /* With normal headroom, lockable_room passes without asking the broker to reclaim. */
+        int32_t slot = -1;
+        std::shared_ptr<void> hold;
+        std::string note;
+        REQUIRE_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
+        CHECK_EQ(broker.calls, 0);
+        hold.reset();
+    } // Stop this engine so the next one's grant fits the emulated card.
 
     /* With headroom above available RAM, snapshot_gen_adapter asks the broker before refusing. */
     rad::Config tight;
