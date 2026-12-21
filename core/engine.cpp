@@ -111,6 +111,32 @@ std::vector<int> sorted_unique_cards(const std::vector<int>& cards) {
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
     return sorted;
 }
+
+/* kvstream park persistence (PrefixCache::ParkSnapshot / Engine::park_kv_snapshot_*). The kill
+ * switch restores the pre-feature behaviour -- park drops the whole prefix cache. The cap bounds
+ * the host snapshot of the non-streamed groups' blocks; a bigger cache drops the mixed entries
+ * (the old keep-nothing outcome) rather than pin unbounded host memory. The indexer-key group a
+ * multi-group model adds beside a streamed one is small beside it -- qwen4: kv_qsa_bkey is ~1/8 of
+ * kv_attn, 208 MiB against 1.67 GiB at 262 144 tokens (docs/KV-STREAMING.md §2) -- so the default
+ * holds the indexer keys of about ten full-length contexts. The cap is per rank. */
+bool kv_persist_off() {
+    static const bool off = [] {
+        const char* v = std::getenv("RADIANCE_KV_PERSIST_OFF");
+        return v != nullptr && v[0] && v[0] != '0';
+    }();
+    return off;
+}
+int64_t kv_persist_cap_bytes() {
+    static const int64_t mib = [] {
+        const char* v = std::getenv("RADIANCE_KV_PERSIST_MIB");
+        if (v == nullptr || !v[0]) return (int64_t)2048;
+        return (int64_t)atoll(v);
+    }();
+    return mib > 0 ? mib << 20 : 0;
+}
+/* Segments per rad_memcpy_list_async submission: the list runs on the card's DMA engine and is
+ * read at the call, so a huge one would pin it; a few thousand small fragments is ample. */
+constexpr int kParkKvSegChunk = 4096;
 }
 
 bool tp_step_lock_held() { return t_tp_step_lock_depth > 0; }
@@ -474,6 +500,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (fence_failed) memory_fence_status_.store(status, std::memory_order_release);
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
+        /* A park refused after its snapshot was taken would hold up to cap-per-rank of page-locked
+         * host memory for the engine's whole life: parked_ is still false, so nothing would ever
+         * restore it or free it but the destructor. */
+        if (!parked_.load(std::memory_order_acquire)) park_kv_snapshot_free();
         hold_release();
         reattach();
         return status;
@@ -529,13 +559,35 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     if (cfg_.prefix_cache) {
         /* Finish any in-flight or waiting VRAM->host writebacks while the VRAM KV blocks are
          * still intact, then drop only VRAM residency so host-tiered entries and reachable
-         * linear-state snapshots survive across park/unpark. */
+         * linear-state snapshots survive across park/unpark. Without a demotable host tier (the
+         * kvstream case), the persistence pass below keeps the prefix cache's entries across the
+         * park: a streamed group's blocks live in its pinned mirror (which the elastic page-out
+         * never touches), and the non-streamed groups' blocks are snapshotted to pinned host
+         * memory here, before the page-out, and scattered back at unpark
+         * (PrefixCache::ParkSnapshot). A multi-group model (qwen4: kv_attn streamed +
+         * kv_qsa_bkey resident) indexes every entry with every paged group, so keeping only
+         * streamed-only entries kept nothing -- the snapshot is what makes the mixed entries
+         * survivable. */
         if (pump_ && !ranks_.empty() && ranks_[0]->tierx.enabled() &&
             rad_dev_set(ranks_[0]->device) >= 0) {
             const auto lk = sched_.hold();
             while ((!pump_->copy.empty() || ranks_[0]->tiers.writeback_waiting()) && flush_copies()) {}
         }
-        (void)sched_.drop_vram_prefix_cache();
+        if (kv_persist_on()) {
+            PrefixCache::ParkSnapshot snap;
+            const int64_t planned = sched_.park_snapshot_plan(&snap, kv_persist_cap_bytes());
+            if (planned < 0) {
+                (void)sched_.drop_vram_prefix_cache();
+            } else if (snap.bytes > 0 && park_kv_snapshot_take(snap) < 0) {
+                /* The copy could not be taken: commit as if nothing could survive, so no entry
+                 * is kept with garbage blocks behind it. */
+                (void)sched_.park_snapshot_commit(false, nullptr);
+            } else {
+                (void)sched_.park_snapshot_commit(true, &snap);
+            }
+        } else {
+            (void)sched_.drop_vram_prefix_cache();
+        }
     }
     {
         std::string merge_err;
@@ -964,7 +1016,190 @@ int Engine::page_back_in(int64_t* left) {
     }
     (void)rad_dev_set(prev_dev);
     stream_prev_.clear();
+    /* The park's snapshot of the prefix cache's non-streamed groups' blocks: scatter it back into
+     * the same block ids before anything can read them -- a hit adopts them as they are. Runs on
+     * both the unpark and the failed-park rollback path (page_out failed after the cache was
+     * committed): both re-back the pool, and the snapshot is still held until it has landed. */
+    if (!park_kv_.empty()) {
+        if (rad_dev_set(ranks_.empty() ? -1 : ranks_[0].get()->device) < 0) {
+            device_set_error("park kv snapshot restore: rank device unavailable");
+            return RAD_E_DEVICE;
+        }
+        const int src = park_kv_snapshot_restore();
+        (void)rad_dev_set(prev_dev);
+        if (src < 0) return src;
+    }
     return RAD_OK;
+}
+
+/* ---- kvstream park persistence: the engine half of PrefixCache::ParkSnapshot --------------- */
+
+bool Engine::kv_persist_on() {
+    if (kv_persist_off()) return false;
+    if (ranks_.empty()) return false;
+    /* A flex-backed pool backs only the stripes under the live mark: whether a cached block's
+     * device copy is even there to snapshot is a question this path does not answer. */
+    if (ranks_[0]->kv.flex()) return false;
+    return sched_.prefix_kv_persist_supported();
+}
+
+/* Park: copy every block the kept entries reference in a non-streamed group into pinned host
+ * memory (RAD_MEM_HOST_MAPPED, one buffer per rank). The loop is at rest -- park drained it -- so
+ * a synchronous copy on a fresh stream is safe, and the data must be landed before the page-out
+ * below discards the pool. On any failure everything held is released and the caller commits the
+ * drop-everything path: an entry kept without its snapshot would be a hit on garbage. */
+int Engine::park_kv_snapshot_take(const PrefixCache::ParkSnapshot& plan) {
+    park_kv_snapshot_free();
+    if (ranks_.empty()) return RAD_E_STATE;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank* r = ranks_[ri].get();
+        const std::vector<KVGroupPlan>& plans = r->kv.plans();
+        /* This rank's shard geometry, one entry per planned group and null where this rank holds
+         * nothing for it: rad_kv_group_zero leaves a rank no cache for the group (nothing carved,
+         * nothing to copy or scatter back). Any other plan this rank cannot describe is an anomaly,
+         * not a zero group: the commit would keep entries whose blocks this rank never snapshotted
+         * and a hit adopts them as they are. Fail loudly instead, so Engine::park commits the
+         * drop-everything path. */
+        std::vector<const KVGroupPlan*> gs;
+        gs.reserve(plan.groups.size());
+        int64_t total = 0;
+        for (const auto& g : plan.groups) {
+            const KVGroupPlan* p =
+                (g.group >= 0 && (size_t)g.group < plans.size()) ? &plans[g.group] : nullptr;
+            if (p == nullptr) {
+                RAD_ERR("park kv snapshot: rank %d has no plan for group %d the planning rank "
+                        "described", r->index, g.group);
+                park_kv_snapshot_free();
+                return RAD_E_STATE;
+            }
+            if (p->zero) { gs.push_back(nullptr); continue; }
+            if (p->n_layers <= 0 || p->layer_bytes_per_block() <= 0 || p->block_size <= 0 ||
+                !p->base) {
+                RAD_ERR("park kv snapshot: rank %d group %d is not a zero group and carries no "
+                        "geometry of its own (n_layers %lld, block_size %lld, base %p)",
+                        r->index, g.group, (long long)p->n_layers, (long long)p->block_size,
+                        p->base);
+                park_kv_snapshot_free();
+                return RAD_E_STATE;
+            }
+            /* The shard is laid out as n_layers fragments of layer_bytes_per_block(), so a block
+             * whose bytes do not divide by the layer count would leave the remainder unrestored. */
+            if (p->bytes_per_block % p->n_layers != 0) {
+                RAD_ERR("park kv snapshot: rank %d group %d: %lld bytes per block is not a whole "
+                        "number of %lld layers",
+                        r->index, g.group, (long long)p->bytes_per_block, (long long)p->n_layers);
+                park_kv_snapshot_free();
+                return RAD_E_STATE;
+            }
+            gs.push_back(p);
+            total += (int64_t)g.blocks.size() * p->bytes_per_block;
+        }
+        if (total <= 0) continue;   /* every planned group is zero on this rank: nothing of it */
+        void* buf = rad_dev_alloc(total, RAD_MEM_HOST_MAPPED);
+        if (buf == nullptr) {
+            RAD_ERR("park kv snapshot: rank %d host allocation of %lld MiB failed: %s", r->index,
+                    (long long)(total >> 20), rad_dev_last_error());
+            park_kv_snapshot_free();
+            return RAD_E_NOMEM;
+        }
+        ParkKvSnap::Rank sr;
+        sr.device = r->device;
+        sr.buf = buf;
+        sr.bytes = total;
+        int64_t off = 0;
+        for (size_t gi = 0; gi < plan.groups.size(); ++gi) {
+            const PrefixCache::ParkSnapshot::Group& g = plan.groups[gi];
+            const KVGroupPlan* p = gs[gi];
+            if (p == nullptr) continue;   /* a zero group on this rank: no rows of it to copy */
+            for (const int32_t b : g.blocks) {
+                for (int32_t l = 0; l < p->n_layers; ++l) {
+                    char* dev = static_cast<char*>(p->base) + (int64_t)l * p->layer_stride() +
+                               (int64_t)b * p->layer_bytes_per_block();
+                    sr.chunks.push_back({dev, off, p->layer_bytes_per_block()});
+                    off += p->layer_bytes_per_block();
+                }
+            }
+        }
+        park_kv_.ranks.push_back(std::move(sr));
+        park_kv_.bytes += total;
+    }
+    /* A plan with bytes to copy that no rank produced a shard for: the commit would keep entries
+     * naming blocks nothing copied. */
+    if (!plan.groups.empty() && park_kv_.ranks.empty() && plan.bytes > 0) {
+        RAD_ERR("park kv snapshot: %lld MiB planned, no rank holds a shard for it",
+                (long long)(plan.bytes >> 20));
+        park_kv_snapshot_free();
+        return RAD_E_STATE;
+    }
+    /* Device -> host, per rank. rad_memcpy_list_async runs the fragments on the card's DMA
+     * engine; the list is read at the call, so it is submitted in chunks. */
+    for (auto& sr : park_kv_.ranks) {
+        if (sr.chunks.empty()) continue;
+        int rc = rad_dev_set(sr.device);
+        RadStream st = nullptr;
+        if (rc >= 0) rc = rad_stream_create(&st, /*high_priority=*/0);
+        if (rc >= 0) {
+            std::vector<RadCopySeg> segs;
+            segs.reserve(sr.chunks.size());
+            for (const auto& c : sr.chunks)
+                segs.push_back({c.dev, static_cast<char*>(sr.buf) + c.host_off, c.bytes});
+            for (size_t i = 0; i < segs.size() && rc >= 0; i += kParkKvSegChunk) {
+                const int n = (int)std::min<size_t>(segs.size() - i, (size_t)kParkKvSegChunk);
+                rc = rad_memcpy_list_async(segs.data() + i, n, /*flags=*/0, st);
+            }
+            if (rc >= 0) rc = rad_stream_sync(st);
+        }
+        if (st) rad_stream_destroy(st);
+        if (rc < 0) {
+            RAD_ERR("park kv snapshot: device->host copy failed: %s", rad_strerror(rc));
+            park_kv_snapshot_free();
+            return rc;
+        }
+    }
+    RAD_INFO("park kv snapshot: %lld MiB of non-streamed cache blocks copied to pinned host "
+             "memory (%zu rank shard(s))",
+             (long long)(park_kv_.bytes >> 20), park_kv_.ranks.size());
+    return RAD_OK;
+}
+
+/* Unpark (or the failed-park rollback): the inverse copy, into the same block ids -- the cache
+ * kept its references, the pool re-carves identically, so the ids name the same blocks. Frees the
+ * snapshot on success; on failure the caller fails the unpark rather than serve entries whose
+ * blocks were never restored. */
+int Engine::park_kv_snapshot_restore() {
+    for (auto& sr : park_kv_.ranks) {
+        if (sr.chunks.empty()) continue;
+        int rc = rad_dev_set(sr.device);
+        RadStream st = nullptr;
+        if (rc >= 0) rc = rad_stream_create(&st, /*high_priority=*/0);
+        if (rc >= 0) {
+            std::vector<RadCopySeg> segs;
+            segs.reserve(sr.chunks.size());
+            for (const auto& c : sr.chunks)
+                segs.push_back({static_cast<char*>(sr.buf) + c.host_off, c.dev, c.bytes});
+            for (size_t i = 0; i < segs.size() && rc >= 0; i += kParkKvSegChunk) {
+                const int n = (int)std::min<size_t>(segs.size() - i, (size_t)kParkKvSegChunk);
+                rc = rad_memcpy_list_async(segs.data() + i, n, /*flags=*/0, st);
+            }
+            if (rc >= 0) rc = rad_stream_sync(st);
+        }
+        if (st) rad_stream_destroy(st);
+        if (rc < 0) {
+            RAD_ERR("park kv snapshot: host->device restore failed: %s", rad_strerror(rc));
+            return rc;
+        }
+    }
+    RAD_INFO("park kv snapshot: restored %lld MiB into the prefix cache's blocks",
+             (long long)(park_kv_.bytes >> 20));
+    park_kv_snapshot_free();
+    return RAD_OK;
+}
+
+void Engine::park_kv_snapshot_free() {
+    for (auto& sr : park_kv_.ranks)
+        if (sr.buf) rad_dev_free(sr.buf, RAD_MEM_HOST_MAPPED);
+    park_kv_.ranks.clear();
+    park_kv_.bytes = 0;
 }
 
 int Engine::unpark_live(std::string* why, int64_t* left) {
@@ -1254,6 +1489,8 @@ Engine::~Engine() {
         table_files_.clear();
         for (void* p : card_copies_) rad_dev_free(p, RAD_MEM_HOST_MAPPED);
         card_copies_.clear();
+        /* A park that never got an unpark: the snapshot goes with the engine. */
+        park_kv_snapshot_free();
     }
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();

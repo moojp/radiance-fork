@@ -944,11 +944,40 @@ int64_t Scheduler::drop_vram_prefix_cache() {
     const int64_t dropped = pc_->drop_vram();
     const int64_t kept = pc_->entry_count();
     if (kept > 0)
-        RAD_INFO("prefix cache: parked, %lld VRAM entries released (%lld kept in host tier)",
+        RAD_INFO("prefix cache: parked, %lld VRAM entries released (%lld kept: host tier)",
                  (long long)dropped, (long long)kept);
     else
         RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
+}
+
+int64_t Scheduler::park_snapshot_plan(PrefixCache::ParkSnapshot* out, int64_t cap_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!pc_ || !cfg_.prefix_cache) return -1;
+    return pc_->park_snapshot_plan(out, cap_bytes);
+}
+
+int64_t Scheduler::park_snapshot_commit(bool landed, const PrefixCache::ParkSnapshot* plan) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    if (!landed || !plan) {
+        /* The engine could not snapshot the non-streamed groups' blocks (or persistence is off):
+         * the pre-feature behaviour, so no entry survives with garbage blocks behind it. */
+        const int64_t dropped = pc_->drop_vram();
+        RAD_INFO("prefix cache: parked, %lld entries dropped (no host snapshot)",
+                 (long long)dropped);
+        return dropped;
+    }
+    const int64_t dropped = pc_->park_snapshot_commit(*plan);
+    RAD_INFO("prefix cache: parked, %lld entries dropped, %lld kept (%lld MiB of non-streamed "
+             "blocks snapshotted to host per rank)",
+             (long long)dropped, (long long)pc_->entry_count(), (long long)(plan->bytes >> 20));
+    return dropped;
+}
+
+bool Scheduler::prefix_kv_persist_supported() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pc_ != nullptr && cfg_.prefix_cache && pc_->kv_persist_supported();
 }
 
 int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {

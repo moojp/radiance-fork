@@ -281,6 +281,23 @@ struct IPrefixCache {
     /* Release only VRAM-resident entries' KV blocks, preserving host-tiered entries and their
      * reachable checkpoints when an idle host tier is active (used by Engine::park). */
     virtual int64_t drop_vram() { return reset(); }
+    /* kvstream park persistence (PrefixCache::ParkSnapshot, core/mem/prefix.h): the planning half
+     * -- which entries survive the park and the non-streamed groups' blocks the engine must first
+     * snapshot to pinned host memory -- then the commit half, once the copy has landed (or with
+     * the plan the engine could not copy: then it drops everything, the pre-feature behaviour).
+     * `cap_bytes` <= 0 is no budget. Default: no persistence -- the engine falls back to
+     * drop_vram(). Returns the entries to drop, or -1 when the cache cannot describe a plan (no
+     * KV manager, or an implementation without persistence). */
+    virtual int64_t park_snapshot_plan(PrefixCache::ParkSnapshot* /*out*/, int64_t /*cap_bytes*/) {
+        return -1;
+    }
+    virtual int64_t park_snapshot_commit(const PrefixCache::ParkSnapshot& /*plan*/) {
+        return -1;
+    }
+    /* Whether drop_vram() takes its no-host-tier branch -- the case park persistence is for:
+     * a host tier (demotable) already keeps entries off-device and restorable, so persisting
+     * them through a snapshot would be both wrong and unnecessary. */
+    virtual bool kv_persist_supported() const { return false; }
     virtual int64_t entry_count() const { return 0; }
 
     /* Entries evicted, cumulative. Once the pool fills past the scheduler's reserve (a quarter of
@@ -669,6 +686,13 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    int64_t park_snapshot_plan(PrefixCache::ParkSnapshot* out, int64_t cap_bytes) override {
+        return m->park_snapshot_plan(out, cap_bytes);
+    }
+    int64_t park_snapshot_commit(const PrefixCache::ParkSnapshot& plan) override {
+        return m->park_snapshot_commit(plan);
+    }
+    bool kv_persist_supported() const override { return m->kv_persist_supported(); }
     void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);

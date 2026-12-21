@@ -349,8 +349,61 @@ public:
      * VRAM). With an active, demotable host tier, entries whose host copy has landed move to
      * off-device status and stay restorable, and their reachable linear-state checkpoints stay in
      * the host snapshot store; VRAM-only entries are forgotten and any unreachable checkpoints
-     * swept. Without a host tier, drops everything like clear(). Returns entries that left VRAM. */
+     * swept. Without a host tier every entry is dropped: persistence across the park is
+     * park_snapshot_plan()/park_snapshot_commit(), which the engine drives around its device
+     * copy of the non-streamed groups' blocks. Returns entries that left VRAM. */
     int64_t drop_vram();
+
+    /* ---- kvstream park persistence (Engine::park, see docs/KV-STREAMING.md §4.2) -----------
+     *
+     * A park pages the elastic KV pool out and unpark re-backs it with fresh pages, so every
+     * block's VRAM copy is gone. Two kinds of block survive or can be made to:
+     *   - a STREAMED group's rows live in its pinned host mirror (host memory the page-out never
+     *     touches) and are addressed by block id, so they outlive the park as they are;
+     *   - a resident (non-streamed) group's rows are gone unless copied out first. A multi-group
+     *     model (e.g. qwen4's kv_attn + kv_qsa_bkey) indexes EVERY cached block list with every
+     *     paged group, so requiring all of an entry's blocks to be streamed (the first attempt)
+     *     keeps nothing. Instead the engine snapshots exactly the non-streamed groups' blocks the
+     *     kept entries reference into pinned host memory at park, and scatters them back into the
+     *     same block ids at unpark (Engine::park_kv_snapshot_restore), before anything can read
+     *     them. A hit then adopts block ids whose contents are valid in every group.
+     *
+     * The split is the engine's (core/mem has no device): park_snapshot_plan() decides and
+     * describes without mutating, the engine copies, park_snapshot_commit() applies the decision.
+     * If the copy cannot be taken (allocation, transfer) the engine commits with the old
+     * behaviour -- drop everything -- rather than keep entries whose blocks would be garbage. A
+     * budget overrun is not one of those: the plan resolves it itself, by dropping the mixed
+     * entries, and reports bytes == 0. */
+    struct ParkSnapshot {
+        /* One non-streamed cached group: the blocks to snapshot, deduped and ascending, and the
+         * group's per-block byte count as the planning rank's geometry reports it. The engine
+         * charges and lays out from each rank's own plan; this is the planning rank's figure, kept
+         * so a caller can see what the plan cost without a KV manager. */
+        struct Group {
+            int32_t group = -1;
+            std::vector<int32_t> blocks;
+            int64_t bytes_per_block = 0;
+        };
+        std::vector<Group> groups;   /* per rank shard; every rank copies the same block ids */
+        std::vector<BlockHash> drop; /* entries the commit drops (off-device / over budget) */
+        int64_t bytes = 0;           /* the planning rank's total; the engine recomputes per rank */
+        int64_t kept  = 0;           /* entries the plan keeps */
+    };
+    /* The planning half of park persistence, WITHOUT mutating the cache: classify every entry --
+     * one whose blocks all live in streamed groups needs no copy; one holding a resident group's
+     * blocks is kept only while the snapshot of those blocks fits `cap_bytes` (<= 0: no cap).
+     * Over budget, or a group the plan cannot describe, takes the old behaviour for the mixed
+     * entries: they drop, the streamed-only entries stay. Returns the entries to drop, or -1
+     * with no KV manager. */
+    int64_t park_snapshot_plan(ParkSnapshot* out, int64_t cap_bytes) const;
+    /* The commit half: apply the plan's decision -- drop `plan.drop`, keep the rest -- and record
+     * what is left in kvstream_park_kept(). Returns the entries dropped. */
+    int64_t park_snapshot_commit(const ParkSnapshot& plan);
+    /* Whether drop_vram() takes its no-host-tier branch: the case park persistence is for. A
+     * demotable host tier already keeps entries off-device and restorable. */
+    bool kv_persist_supported() const;
+    /* Entries the last park kept across it (diagnostic). */
+    int64_t kvstream_park_kept() const { return kvstream_park_kept_; }
     /* Diagnostic: the LRU order, oldest first. */
     std::vector<BlockHash> lru_order() const;
     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
@@ -679,6 +732,11 @@ private:
     bool same_tokens(const Entry& e, const int32_t* src) const;
     /* Gives the entry's blocks in every group back to the KV manager. */
     void release_blocks(const Entry& e);
+    /* park_snapshot_commit's drop pass: clear()'s per-entry bookkeeping for one entry (release,
+     * LRU, tier forget, drop_wait, dead-root sweep). Unlike an eviction it never skips an entry a
+     * waiting request holds or a live sequence shares: the park has ended every stream already, and
+     * an entry kept here would outlive the VRAM its blocks name. */
+    int64_t park_snapshot_drop(const ParkSnapshot& plan);
     /* Takes the cache's reference on the blocks of entry `b` of a sequence's tables `bt` (one per
      * cached group) into `out`, entry_groups_ order; on a refusal releases exactly what it took
      * and returns false. */
@@ -727,6 +785,7 @@ private:
     int64_t     interval_ = 0;
     std::vector<int32_t> groups_;         /* paged groups this cache indexes */
     bool demotable_ = false;              /* the host tier can hold every group in an entry */
+    int64_t kvstream_park_kept_ = 0;      /* entries the last park's commit kept */
     std::vector<int32_t> per_;            /* blocks of groups_[i] an entry holds */
     std::vector<int32_t> entry_groups_;   /* the group of each of an entry's blocks */
     bool        has_linear_ = false;

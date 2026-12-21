@@ -325,4 +325,303 @@ TEST(prefix_cache_save_reload_avoids_session_id_collision_with_fresh_sid_1) {
     CHECK_EQ(b.kv.pool_bytes_used(G_FULL), 0ll);
 }
 
+/* ------------------------------------------------------------------ kvstream park persistence
+ *
+ * Engine::park pages the elastic KV pool out (dev_page_out, discard_elastic) and unpark re-backs
+ * it with fresh pages, resetting the residency maps (kvstream_fill -> KVStreamStore::init). A
+ * streamed group's pinned host mirror (KVStreamStore::alloc, RAD_MEM_HOST_MAPPED) is host memory
+ * the elastic page-out never touches, so its block rows outlive the park; a resident group's rows
+ * do not, so the engine snapshots exactly the non-streamed groups' blocks the kept entries
+ * reference into pinned host memory at park and scatters them back into the same block ids at
+ * unpark (PrefixCache::ParkSnapshot, Engine::park_kv_snapshot_*). A multi-group model (qwen4:
+ * kv_attn streamed + kv_qsa_bkey resident) indexes EVERY entry with EVERY paged group, so the
+ * first attempt -- keep an entry only if all of its blocks stream -- kept nothing. These tests pin
+ * the plan/commit split on REAL Pools + KVManager + PrefixCache; the device copy itself is engine
+ * code the host backend cannot run, so the tests commit the plan as landed. */
+namespace {
+
+enum : int32_t { S_NULL = 0, S_FULL = 1, S_FULL2 = 2, S_GDN = 3 };
+
+/* A rig whose S_FULL group streams (a --kv-resident ring plus a pinned host mirror), like
+ * qwen4-35B-A3B's trunk on the production box. `extra_full` adds a second, resident FULL group --
+ * qwen4's kv_qsa_bkey -- so every entry's block list spans a streamed AND a resident group, the
+ * shape that defeated the first attempt. */
+struct StreamRig {
+    Pools pools;
+    CheckpointStore ck;
+    KVManager kv;
+    PrefixCache pc;
+    Config cfg;
+
+    int init(int64_t kv_mib = 16, bool extra_full = false) {
+        cfg = Config{};
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = kv_mib;
+        cfg.gpu_headroom_mib = 1;
+        cfg.host_pool_mib = 0;
+        cfg.max_seqs = 4;
+        cfg.max_ctx = 512;                 /* the streamed group's context: 4 * 32 = 128 blocks */
+        cfg.checkpoint_interval = 32;
+        cfg.checkpoint_slots = 12;
+        cfg.prefix_cache = true;
+
+        std::vector<KVGroupInfo> groups;
+        groups.push_back(KVGroupInfo{});
+        {
+            KVGroupInfo full;
+            full.name = "full";
+            full.decl.kind = RAD_KV_FULL;
+            full.decl.dtype = RAD_BF16;
+            full.decl.n_head_kv = 2;
+            full.decl.head_dim = 8;
+            full.block_size = 16;
+            full.layers = { 0, 1 };
+            groups.push_back(full);
+        }
+        if (extra_full) {
+            KVGroupInfo full2;
+            full2.name = "full2";
+            full2.decl.kind = RAD_KV_FULL;
+            full2.decl.dtype = RAD_BF16;
+            full2.decl.n_head_kv = 2;
+            full2.decl.head_dim = 8;
+            full2.block_size = 16;
+            full2.layers = { 4, 5 };
+            groups.push_back(full2);
+        }
+        {
+            KVGroupInfo gdn;
+            gdn.name = "gdn";
+            gdn.decl.kind = RAD_KV_LINEAR;
+            gdn.decl.dtype = RAD_F32;
+            gdn.decl.n_head_kv = 2;
+            gdn.decl.state_dim[0] = 8;
+            gdn.decl.state_dim[1] = 8;
+            gdn.layers = { 2, 3 };
+            groups.push_back(gdn);
+        }
+
+        int rc = pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator());
+        if (rc < 0) return rc;
+        /* Stream S_FULL: cap it to a ring well below its context so it is a streamed group. The
+         * order mirrors the engine (core/engine_kv.cpp): cap -> plan -> mirror+maps -> carve ->
+         * reset the maps. */
+        kv.cap_resident_tokens(S_FULL, 256);          /* 16 resident blocks of a 128-block context */
+        rc = kv.plan_groups(groups, cfg);
+        if (rc < 0) return rc;
+        rc = kv.alloc_stream(rad_malloc_allocator(), pools.kv());
+        if (rc < 0) return rc;
+        rc = kv.carve(pools.kv());
+        if (rc < 0) return rc;
+        RadStream st = nullptr;
+        rc = rad_stream_create(&st, 0);
+        if (rc == RAD_OK) rc = kv.init_stream(st);
+        if (rc == RAD_OK) rc = rad_stream_sync(st);
+        if (st) rad_stream_destroy(st);
+        if (rc < 0) return rc;
+        if (kv.checkpoint_bytes() > 0 && cfg.checkpoint_slots > 0) {
+            rc = ck.open(kv.checkpoint_bytes(), kv.checkpoint_bytes() * cfg.checkpoint_slots);
+            if (rc < 0) return rc;
+            kv.set_checkpoint_store(&ck, 0);
+        }
+        return pc.configure(cfg, &kv, cfg.checkpoint_interval);
+    }
+
+    /* Publish one conversation as a cache-only entry: fill a sequence, insert, free it. */
+    int publish(uint64_t sid, const std::vector<int32_t>& prompt) {
+        int rc = kv.add_sequence(sid);
+        if (rc < 0) return rc;
+        rc = kv.ensure(sid, (int64_t)prompt.size());
+        if (rc < 0) { kv.free_sequence(sid); return rc; }
+        std::vector<std::vector<int32_t>> blks;
+        for (int32_t g : pc.cached_groups()) blks.push_back(kv.block_table(sid, g));
+        rc = pc.insert(sid, prompt, {}, blks, (int64_t)prompt.size());
+        kv.free_sequence(sid);
+        return rc;
+    }
+
+    /* Engine::park's persistence pass minus the device copy: plan, then commit as if the snapshot
+     * landed -- or, `landed == false`, the pre-feature drop-everything path a failed copy takes
+     * (Scheduler::park_snapshot_commit's !landed branch is PrefixCache::drop_vram). */
+    int64_t park(bool landed = true, int64_t cap = 0, PrefixCache::ParkSnapshot* snap = nullptr) {
+        PrefixCache::ParkSnapshot plan;
+        const int64_t dropped = pc.park_snapshot_plan(&plan, cap);
+        if (dropped < 0) return dropped;
+        if (snap) *snap = plan;
+        if (landed) return pc.park_snapshot_commit(plan);
+        return pc.drop_vram();
+    }
+};
+
+std::vector<int32_t> make_prompt(int base, int n_tokens) {
+    std::vector<int32_t> t((size_t)n_tokens);
+    for (int i = 0; i < n_tokens; ++i) t[(size_t)i] = base + i;
+    return t;
+}
+
+}  // namespace
+
+TEST(prefix_cache_park_keeps_a_streamed_groups_entries_and_they_still_hit) {
+    StreamRig rig;
+    REQUIRE_OK(rig.init());
+    REQUIRE(rig.kv.plan(S_FULL)->streamed());        /* the group really streams */
+    CHECK(!rig.pc.demotable());                     /* a streamed group blocks host-tier demotion */
+    CHECK(rig.pc.kv_persist_supported());           /* ...so drop_vram takes the no-tier branch */
+    const int64_t baseline = rig.kv.live_blocks(S_FULL);  /* a streamed group keeps a live-block floor */
+
+    const std::vector<int32_t> promptA = make_prompt(1000, 64);   /* 4 blocks */
+    const std::vector<int32_t> promptB = make_prompt(2000, 64);
+    REQUIRE_OK(rig.publish(1, promptA));
+    REQUIRE_OK(rig.publish(2, promptB));
+    /* The cache indexes one entry per 16-token block: a 64-token prompt is 4 entries. */
+    REQUIRE_EQ(rig.pc.size(), 8);
+    const int64_t held_before = rig.kv.live_blocks(S_FULL);
+    REQUIRE(held_before > 0);
+
+    /* Park: every block belongs to the streamed group, so no snapshot is needed -- the plan keeps
+     * all 8 (returns 0 dropped, 0 bytes) and the commit keeps their block references, because the
+     * pinned mirror outlives the elastic page-out. */
+    PrefixCache::ParkSnapshot snap;
+    CHECK_EQ(rig.park(true, 0, &snap), 0);
+    CHECK_EQ(snap.kept, 8);
+    CHECK_EQ(snap.bytes, 0);
+    CHECK_EQ(snap.groups.size(), (size_t)0);
+    CHECK_EQ(rig.pc.size(), 8);
+    CHECK_EQ(rig.pc.kvstream_park_kept(), 8);
+    CHECK_EQ(rig.kv.live_blocks(S_FULL), held_before);
+
+    /* Unpark: the engine re-backs the pool and resets the residency maps to "absent". The cache is
+     * untouched by that, so both conversations still hit at full length. */
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    REQUIRE_OK(rig.kv.init_stream(st));
+    REQUIRE_OK(rad_stream_sync(st));
+    rad_stream_destroy(st);
+
+    /* A continuing turn -- the cached prefix plus one new token -- reuses the whole cached prefix.
+     * (probe_hit deliberately backs one block off when the query exactly equals a cached entry, so
+     * the continuation query is what a resume actually sends.) */
+    std::vector<int32_t> qA = promptA; qA.push_back(7);
+    std::vector<int32_t> qB = promptB; qB.push_back(9);
+    const CacheHit hitA = rig.pc.probe_hit(qA, {});
+    const CacheHit hitB = rig.pc.probe_hit(qB, {});
+    CHECK(hitA.n_attn_tokens >= 64);
+    CHECK(hitB.n_attn_tokens >= 64);
+    /* And a fresh prompt sharing neither head misses, so the kept entries are not a blanket hit. */
+    const CacheHit miss = rig.pc.probe_hit(make_prompt(9000, 64), {});
+    CHECK_EQ(miss.n_attn_tokens, 0);
+
+    rig.pc.clear();
+    CHECK_EQ(rig.kv.live_blocks(S_FULL), baseline);   /* clear() hands every block back */
+}
+
+TEST(prefix_cache_park_keeps_a_multi_group_conversation_and_snapshots_the_resident_group) {
+    /* The qwen4 shape: TWO paged groups, only one streaming, so every entry's block list spans
+     * both. This is exactly what the first attempt dropped entirely (0 of 512 kept); the plan must
+     * keep the mixed entries and describe exactly the resident group's blocks for the snapshot. */
+    StreamRig rig;
+    REQUIRE_OK(rig.init(/*kv_mib=*/16, /*extra_full=*/true));
+    REQUIRE(rig.kv.plan(S_FULL)->streamed());
+    CHECK(!rig.kv.plan(S_FULL2)->streamed());       /* the second group stays resident */
+    const int64_t baseline = rig.kv.live_blocks(S_FULL);
+
+    const std::vector<int32_t> promptA = make_prompt(1000, 64);
+    REQUIRE_OK(rig.publish(1, promptA));
+    REQUIRE_EQ(rig.pc.size(), 4);               /* 64-token prompt = 4 block entries */
+
+    /* The plan: nothing dropped, all 4 kept, and the snapshot describes exactly S_FULL2's blocks
+     * -- deduped, ascending, one block per entry. Planning does not mutate the cache. */
+    PrefixCache::ParkSnapshot snap;
+    REQUIRE_EQ(rig.park(true, 0, &snap), 0);
+    CHECK_EQ(rig.pc.size(), 4);
+    CHECK_EQ(snap.kept, 4);
+    REQUIRE_EQ(snap.groups.size(), (size_t)1);
+    CHECK_EQ(snap.groups[0].group, (int32_t)S_FULL2);
+    CHECK_EQ(snap.groups[0].blocks.size(), (size_t)4);
+    CHECK_EQ(snap.groups[0].bytes_per_block, rig.kv.plan(S_FULL2)->bytes_per_block);
+    CHECK_EQ(snap.bytes, 4 * rig.kv.plan(S_FULL2)->bytes_per_block);
+    for (size_t i = 1; i < snap.groups[0].blocks.size(); ++i)
+        CHECK(snap.groups[0].blocks[i - 1] < snap.groups[0].blocks[i]);
+    /* The snapshot's blocks are the ones the entries hold: the plan kept their references. */
+    for (const int32_t b : snap.groups[0].blocks)
+        CHECK_EQ(rig.kv.block_refcount(S_FULL2, b), 1);
+
+    /* Commit (the copy "landed"): entries and references stay. */
+    CHECK_EQ(rig.pc.size(), 4);
+    CHECK_EQ(rig.pc.kvstream_park_kept(), 4);
+    for (const int32_t b : snap.groups[0].blocks)
+        CHECK_EQ(rig.kv.block_refcount(S_FULL2, b), 1);
+
+    /* Unpark: the maps come back absent; the conversations still hit at full length. */
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    REQUIRE_OK(rig.kv.init_stream(st));
+    REQUIRE_OK(rad_stream_sync(st));
+    rad_stream_destroy(st);
+    std::vector<int32_t> qA = promptA; qA.push_back(7);
+    const CacheHit hitA = rig.pc.probe_hit(qA, {});
+    CHECK(hitA.n_attn_tokens >= 64);
+    CHECK_EQ(rig.pc.probe_hit(make_prompt(9000, 64), {}).n_attn_tokens, 0);
+
+    rig.pc.clear();
+    CHECK_EQ(rig.kv.live_blocks(S_FULL), baseline);   /* clear() hands every block back */
+}
+
+TEST(prefix_cache_park_without_the_snapshot_drops_everything) {
+    /* A plan the engine could not copy (allocation, transfer): the commit takes the pre-feature
+     * path -- every entry out, blocks back -- rather than keep entries whose resident blocks
+     * would be garbage after the park. */
+    StreamRig rig;
+    REQUIRE_OK(rig.init(/*kv_mib=*/16, /*extra_full=*/true));
+    REQUIRE(rig.kv.plan(S_FULL)->streamed());
+    const int64_t baseline = rig.kv.live_blocks(S_FULL);
+
+    const std::vector<int32_t> promptA = make_prompt(1000, 64);
+    REQUIRE_OK(rig.publish(1, promptA));
+    REQUIRE_EQ(rig.pc.size(), 4);
+    PrefixCache::ParkSnapshot snap;
+    CHECK_EQ(rig.park(/*landed=*/false, 0, &snap), 4);
+    CHECK_EQ(rig.pc.size(), 0);
+    /* The diagnostic counter follows the cache: a park that kept nothing did not keep 4. */
+    CHECK_EQ(rig.pc.kvstream_park_kept(), 0);
+    CHECK_EQ(rig.kv.live_blocks(S_FULL), baseline);
+    /* Every snapshot block's reference went back: nothing is held for a group that is gone. */
+    for (const int32_t b : snap.groups.empty() ? std::vector<int32_t>{} : snap.groups[0].blocks)
+        CHECK_EQ(rig.kv.block_refcount(S_FULL2, b), 0);
+
+    rig.pc.clear();
+}
+
+TEST(prefix_cache_park_over_budget_drops_the_mixed_entries) {
+    /* The budget: over it, the mixed entries take the old behaviour (drop). Streamed-only entries
+     * need no snapshot, so the cap never touches them -- the single-group rig keeps all 8 even at
+     * a 1-byte cap. */
+    StreamRig rig;
+    REQUIRE_OK(rig.init(/*kv_mib=*/16, /*extra_full=*/true));
+    const std::vector<int32_t> promptA = make_prompt(1000, 64);
+    REQUIRE_OK(rig.publish(1, promptA));
+    REQUIRE_EQ(rig.pc.size(), 4);
+
+    PrefixCache::ParkSnapshot snap;
+    CHECK_EQ(rig.park(true, /*cap=*/1, &snap), 4);
+    CHECK_EQ(snap.groups.size(), (size_t)0);
+    CHECK_EQ(snap.bytes, 0);
+    CHECK_EQ(snap.kept, 0);
+    CHECK_EQ(rig.pc.size(), 0);
+    rig.pc.clear();
+
+    StreamRig one;
+    REQUIRE_OK(one.init());
+    REQUIRE_OK(one.publish(1, make_prompt(1000, 64)));
+    REQUIRE_OK(one.publish(2, make_prompt(2000, 64)));
+    REQUIRE_EQ(one.pc.size(), 8);
+    PrefixCache::ParkSnapshot snap1;
+    CHECK_EQ(one.park(true, /*cap=*/1, &snap1), 0);
+    CHECK_EQ(snap1.kept, 8);
+    CHECK_EQ(snap1.bytes, 0);
+    CHECK_EQ(snap1.groups.size(), (size_t)0);
+    CHECK_EQ(one.pc.size(), 8);
+    one.pc.clear();
+}
+
 RAD_TEST_MAIN()

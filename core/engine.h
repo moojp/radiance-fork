@@ -712,6 +712,37 @@ private:
                        RefillDestination destination = RefillDestination::Device);
     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
     int page_back_in(int64_t* left);
+    /* kvstream park persistence: the engine half of PrefixCache::ParkSnapshot (core/mem/prefix.h).
+     * At park, Engine::park asks the prefix cache what it kept; the non-streamed groups' blocks
+     * those entries reference are copied to pinned host memory here (the pool is about to be
+     * paged out). At unpark -- or on the failed-park rollback, which also re-backs the pool --
+     * page_back_in scatters them back into the same block ids before anything can read them, so
+     * a hit that adopts them is valid in every group. park_kv_snapshot_free releases whatever is
+     * held (also on the stop path). */
+    struct ParkKvSnap {
+        /* `dev` is captured at park and reused verbatim by the restore: the elastic pool re-backs
+         * at the addresses it had (dev_page_in_elastic) and a resident group's block->address is
+         * arithmetic over the plan's `base`, with no residency indirection, so the addresses hold
+         * across the park. */
+        struct Chunk { void* dev = nullptr; int64_t host_off = 0; int64_t bytes = 0; };
+        struct Rank {
+            int device = -1;
+            void* buf = nullptr;          /* RAD_MEM_HOST_MAPPED; chunks name buf + host_off */
+            std::vector<Chunk> chunks;    /* one per (group, block, layer) fragment */
+            int64_t bytes = 0;
+        };
+        std::vector<Rank> ranks;
+        int64_t bytes = 0;
+        bool empty() const { return ranks.empty(); }
+    };
+    ParkKvSnap park_kv_;
+    int  park_kv_snapshot_take(const PrefixCache::ParkSnapshot& plan);
+    int  park_kv_snapshot_restore();
+    void park_kv_snapshot_free();
+    /* Whether Engine::park may take the persistence path at all: not off by
+     * RADIANCE_KV_PERSIST_OFF=1, and no flex pool (a flex-backed pool's unbacked stripes make
+     * "which blocks hold data" a question this path does not answer). */
+    bool kv_persist_on();
     int configure_kv();
     /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
      * `stored`, appended to the line, what --checkpoint-dtype narrowed). */

@@ -4,8 +4,10 @@
 #include "mem/kvtier.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1405,9 +1407,119 @@ void PrefixCache::retire_doomed() {
     }
 }
 
+/* The planning half of kvstream park persistence -- the struct's doc comment in prefix.h
+ * explains why the engine, not this class, does the copying. Const and non-mutating: Engine::park
+ * holds the decision between the plan and the device copy, and a copy that cannot be taken is
+ * committed as if the plan had said "drop everything". Returns the entries to drop, or -1 with no
+ * KV manager. */
+int64_t PrefixCache::park_snapshot_plan(ParkSnapshot* out, int64_t cap_bytes) const {
+    out->groups.clear();
+    out->drop.clear();
+    out->bytes = 0;
+    out->kept = 0;
+    if (!kv_) return -1;
+
+    /* Classify every entry, collecting the resident-group blocks the mixed entries reference,
+     * deduped per group: a block two entries share is one copy. An off-device entry (in_lru false:
+     * released by an eviction or a demotion, its blocks no longer its own) has nothing to keep. */
+    std::map<int32_t, std::set<int32_t>> want;
+    std::vector<BlockHash> mixed;
+    int64_t mirror_only = 0;
+    for (const auto& [h, e] : map_) {
+        if (!e.in_lru) { out->drop.push_back(h); continue; }
+        bool mirror = !e.blocks.empty();   /* an in-LRU entry with no blocks holds nothing in VRAM,
+                                            * so there is nothing to copy: it counts as mirror-only
+                                            * and stays. Unreachable while kv_persist_supported()
+                                            * holds -- nothing demotes on this path. */
+        for (size_t k = 0; k < e.blocks.size() && k < entry_groups_.size(); ++k) {
+            const KVGroupPlan* p = kv_->plan(entry_groups_[k]);
+            if (p && p->paged() && p->streamed()) continue;
+            mirror = false;
+            want[entry_groups_[k]].insert(e.blocks[k]);
+        }
+        if (mirror) ++mirror_only;
+        else mixed.push_back(h);
+    }
+
+    /* The mixed entries are worth keeping only while the snapshot of their resident blocks can be
+     * described at all: a group with no geometry (the zero group's rank) makes it impossible, a
+     * cache with nothing mixed has nothing to describe, and a budget the blocks do not fit rules it
+     * out. Any of the three takes the old behaviour for the mixed entries: they drop, the
+     * streamed-only entries stay. */
+    bool mixed_keepable = !want.empty();
+    int64_t total = 0;
+    for (const auto& [g, ids] : want) {
+        const KVGroupPlan* p = kv_->plan(g);
+        if (!p || p->bytes_per_block <= 0 || p->block_size <= 0) { mixed_keepable = false; break; }
+        total += (int64_t)ids.size() * p->bytes_per_block;
+    }
+    if (!mixed_keepable || (cap_bytes > 0 && total > cap_bytes)) {
+        out->drop.insert(out->drop.end(), mixed.begin(), mixed.end());
+        out->kept = mirror_only;
+        return (int64_t)out->drop.size();
+    }
+    for (const auto& [g, ids] : want) {
+        ParkSnapshot::Group gr;
+        gr.group = g;
+        gr.blocks.assign(ids.begin(), ids.end());   /* std::set: ascending and unique */
+        gr.bytes_per_block = kv_->plan(g)->bytes_per_block;
+        out->groups.push_back(std::move(gr));
+    }
+    out->bytes = total;
+    out->kept = mirror_only + (int64_t)mixed.size();
+    return (int64_t)out->drop.size();
+}
+
+int64_t PrefixCache::park_snapshot_commit(const ParkSnapshot& plan) {
+    const int64_t dropped = park_snapshot_drop(plan);
+    kvstream_park_kept_ = (int64_t)map_.size();
+    return dropped;
+}
+
+/* The commit's drop pass: clear()'s per-entry bookkeeping for one entry, and unlike clear() the
+ * dropped entries' checkpoints stay indexed (pinned host memory, only reachable through a hit on a
+ * live entry): a dropped entry's prefix is no longer reachable by a hit at all, and re-creating
+ * that hash reuses the slot content-correctly for the same prefix (take_over covers the session
+ * change), so reserve_checkpoint's own LRU reclaims it when the store fills. */
+int64_t PrefixCache::park_snapshot_drop(const ParkSnapshot& plan) {
+    int64_t dropped = 0;
+    for (BlockHash h : plan.drop) {
+        auto it = map_.find(h);
+        if (it == map_.end()) continue;   /* an eviction took it since the plan */
+        const Entry& e = it->second;
+        if (e.in_lru) { release_blocks(e); lru_.erase(e.lru); }
+        if (tiers_) tiers_->forget(h);
+        ++stats_.evictions;
+        ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropReset];
+        map_.erase(it);
+        ++dropped;
+        /* The dropped root may be one a host tier's session still names: recompute the dead roots
+         * rather than leave them pointing at an entry the park removed. */
+        dead_pending_ = true;
+    }
+    /* A dropped entry's drop_wait membership goes with it: the flag only means something while
+     * the entry is in map_. */
+    if (dropped > 0) {
+        drop_wait_.erase(std::remove_if(drop_wait_.begin(), drop_wait_.end(),
+                        [this](const BlockHash& h) { return map_.find(h) == map_.end(); }),
+                        drop_wait_.end());
+    }
+    return dropped;
+}
+
+bool PrefixCache::kv_persist_supported() const {
+    return !tiers_ || !tiers_->host_on() || !demotable_;
+}
+
 int64_t PrefixCache::drop_vram() {
     if (!tiers_ || !tiers_->host_on() || !demotable_) {
+        /* Without a demotable host tier there is nothing drop_vram can keep: a park's entries
+         * survive only through Engine::park's snapshot pass, and only when Engine::kv_persist_on()
+         * allows it (the kill switch off, no flex pool, the cache able to persist) --
+         * park_snapshot_plan/commit above. This path is the pre-feature behaviour: park drops the
+         * whole cache, so the diagnostic counter must not keep the previous park's figure. */
         const int64_t n = size();
+        kvstream_park_kept_ = 0;
         clear();
         return n;
     }

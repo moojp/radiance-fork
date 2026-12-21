@@ -454,6 +454,17 @@ public:
     /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
      * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
     int64_t  drop_vram_prefix_cache();
+    /* kvstream park persistence (Engine::park): plan which entries survive the park and what the
+     * engine must snapshot to pinned host memory first (PrefixCache::ParkSnapshot), then commit
+     * the decision once the copy has landed -- `landed == false` takes the pre-feature
+     * drop-everything path. `cap_bytes` <= 0 is no budget. Both return a COUNT of entries dropped,
+     * or RAD_E_UNSUPPORTED / -1 without a prefix cache: read them as counts only after checking for
+     * the negative. */
+    int64_t  park_snapshot_plan(PrefixCache::ParkSnapshot* out, int64_t cap_bytes);
+    int64_t  park_snapshot_commit(bool landed, const PrefixCache::ParkSnapshot* plan);
+    /* Whether the prefix cache takes drop_vram()'s no-host-tier branch -- the case Engine::park's
+     * snapshot persistence is for (PrefixCache::kv_persist_supported). */
+    bool     prefix_kv_persist_supported();
     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
      * gives enough room. Returns how many went.

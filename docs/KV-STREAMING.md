@@ -335,6 +335,19 @@ times; the mirror is the tier); the prefix cache's host tier (§3.8); the expert
 3. **The maps**: device `res`, `slot_block`, `slot_state` per layer and a control block, from the KV
    pool, carried in the batch.
 4. **Report, key, metrics** (§3.7).
+5. **Park persistence** (`core/mem/prefix.cpp`, `core/engine.cpp`): a park pages the elastic KV pool out,
+   and a resident (non-streamed) group's block rows go with it. A streamed group's rows live in its own
+   pinned host mirror (§3.2) and are addressed by block id, so they need no copy. A multi-group model
+   indexes every cached block list with every paged group, so the engine instead snapshots the blocks the
+   kept entries reference in the *other* groups into pinned host memory at park
+   (`PrefixCache::ParkSnapshot`: planned in `core/mem`, copied by `Engine::park_kv_snapshot_take`) and
+   scatters them back into the same ids at unpark, inside `page_back_in` after the pool is re-backed and
+   the residency maps reset and before the engine reattaches — so a hit adopts block ids whose contents
+   are valid in every group. A copy that cannot be taken drops the whole cache, the pre-feature
+   behaviour. The path is the one `drop_vram()` serves a cache with: any cache the host tier cannot hold
+   off-device, which includes the default configuration (no host tier at all). `RADIANCE_KV_PERSIST_OFF=1`
+   restores the pre-feature behaviour; `RADIANCE_KV_PERSIST_MIB` (default 2048, charged per rank) bounds
+   the pinned host memory, and over that budget the mixed entries drop while streamed-only ones stay.
 
 ### 4.3 Device changes
 
