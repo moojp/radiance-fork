@@ -1334,6 +1334,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * it; a serial head runs at any depth, so it is not fixed. Without the head, `auto` is 0. */
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
+    out->ar_slots_bounded = 1;
     if (dflash2_named(meta)) {
         Shape s{};
         int taps[Model::MAX_TAPS] = {};

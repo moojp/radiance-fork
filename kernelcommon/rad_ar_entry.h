@@ -533,8 +533,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * see. The declared bound is untouched - it is the acceptance bound, checked at every entry - and
      * a whole-message instance gets a slot that holds it, as before. my_stage and locpack scale with
      * the slot, so they shrink with it. */
-    const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
-                                    ? max_numel : kSlotCapBytes / in->esize;
+    const long long slot_cap = (!host && world == 4) ? (16LL << 20) : kSlotCapBytes;
+    const long long cap_numel = whole || max_numel * in->esize <= slot_cap
+                                    ? max_numel : slot_cap / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
     /* The window is what the slot was sized for, fixed here: the slot itself may grow below (the
      * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
