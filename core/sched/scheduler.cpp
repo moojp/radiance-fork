@@ -1215,7 +1215,23 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
     if (kv_->has_runtime_window(r.id)) return;
-    if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
+    PrefixCache::QueueProbe queued;
+    if (cfg_.checkpoint_protect_queued && cfg_.prefix_cache && !waiting_.empty()) {
+        queued = [this](std::unordered_set<int32_t>& wanted) {
+            /* During admission the queue still contains requests already moved to Running.
+             * Only probe fresh text waiters, with the same refill cap as admit_one. */
+            for (int32_t slot : waiting_) {
+                const auto& req = reqs_[(size_t)slot]->req;
+                if (!req || req->state != ReqState::Waiting || req->n_computed || req->media)
+                    continue;
+                HitCap cap;
+                const auto hit = pc_->probe_cached(*req, refill_cap(*req, &cap) ? &cap : nullptr);
+                if (hit.checkpoint_slot >= 0 && hit.n_linear_tokens > 0)
+                    wanted.insert(hit.checkpoint_slot);
+            }
+        };
+    }
+    if (pc_->reserve_checkpoint(r, pos, &cs, queued) < 0 || cs < 0) return;
     e.ckpt_tok = tok;
     e.ckpt_slot = cs;
     ++m_.checkpoints_written;

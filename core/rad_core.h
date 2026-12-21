@@ -1290,6 +1290,7 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    bool    checkpoint_protect_queued = false;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per

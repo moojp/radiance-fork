@@ -1117,6 +1117,11 @@ const std::vector<ConfigOpt>& config_opts() {
                     return parse_int(f, v, 0, INT64_MAX, &c->checkpoint_slots);
                 },
                 [](const Config& c) { return c.checkpoint_slots < 0 ? std::string("auto") : num_s(c.checkpoint_slots); }),
+        opt_flag("--checkpoint-protect-queued",
+                "on checkpoint store overflow, evict other eligible snapshots before\n"
+                "                                    ones queued text requests could resume from. Probes waiting\n"
+                "                                    prefixes on overflow. Falls back to LRU if all are needed",
+                &Config::checkpoint_protect_queued),
         opt_custom("--checkpoint-dtype", "T",
                 "f32 (default) | bf16 | f16 -- the precision a snapshot\n"
                 "                                    stores an f32 recurrent state in. bf16 and f16 about\n"

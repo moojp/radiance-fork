@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -237,6 +238,10 @@ struct SessionRelease {
 /* ------------------------------------------------------------------ the cache */
 class PrefixCache {
 public:
+    /* Called synchronously only on store overflow. Slot identities are valid for this
+     * reservation only. The callback may probe but must not mutate the cache. */
+    using QueueProbe = std::function<void(std::unordered_set<int32_t>&)>;
+
     /* `kv` must already be configured. The cache holds a KV reference on every block it indexes,
      * so an indexed block is never on the free list and cannot be handed to another sequence.
      *
@@ -577,7 +582,7 @@ public:
      * retention over a save target (a second request reserving a snapshot a first session holds
      * below its tip). RAD_E_FULL when nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
-                            int32_t* slot_out);
+                            int32_t* slot_out, const QueueProbe& queued = {});
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing

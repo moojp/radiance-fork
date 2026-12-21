@@ -325,7 +325,8 @@ struct IPrefixCache {
      * Qwen3.5-27B a snapshot is 144 MiB, and a 128K session at the default interval is 64 of them,
      * about 9 GiB), so RAD_E_FULL is ordinary: no checkpoint is written at that boundary and a
      * later hit replays from the previous one. */
-    virtual int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) = 0;
+    virtual int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out,
+                                   const PrefixCache::QueueProbe& queued = {}) = 0;
 
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
@@ -763,12 +764,13 @@ struct PCBinding final : IPrefixCache {
     int64_t held_tokens() const override { return m->unshared_tokens(); }
 
     int64_t next_checkpoint_after(int64_t p) const override { return m->next_checkpoint_after(p); }
-    int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
+    int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out,
+                           const PrefixCache::QueueProbe& queued = {}) override {
         /* A snapshot is keyed by the chained hash of the prefix it covers, built here because the
          * cache does not hold the tokens. It must match the chain lookup() walks, or the linear
          * cache never hits. The prefix is prompt ++ output, so continuations of one prompt do not
          * share a snapshot; whole blocks only, since a partial block's key would change. */
-        return m->reserve_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out);
+        return m->reserve_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out, queued);
     }
 
     void commit_checkpoint(const Request& r, int64_t pos) override {

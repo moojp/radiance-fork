@@ -1510,7 +1510,7 @@ int64_t PrefixCache::retain(uint64_t session) {
 }
 
 int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
-                                    int32_t* slot_out) {
+                                    int32_t* slot_out, const QueueProbe& queued) {
     if (!enabled_ || !has_linear_) return RAD_E_UNSUPPORTED;
     if (!slot_out) return RAD_E_INVAL;
     /* The key is the chained hash of whole blocks, so `pos` must be on a block boundary. The
@@ -1552,17 +1552,26 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         if (kv_->alloc_checkpoint(&slot) < 0) {
             /* Evict the least recently used snapshot, where a use is its reservation or a lookup
              * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). A tip gets
-             * no protection beyond its recency: sessions are request ids, and a client that
-             * rewrites its last message leaves one tip per turn that no later turn reaches, while
-             * the anchor every turn resumes from is used each turn. */
+             * restores from the slot ahead of the step; the save lands in it after). Session
+             * tips alone do not imply future reuse. If requested, prefer preserving actual
+             * queue hits, recomputed after retention since it may have removed a deeper hit. */
+            std::unordered_set<int32_t> wanted;
+            if (queued) queued(wanted);
             const Ckpt* victim = nullptr;
+            const Ckpt* fallback = nullptr;
             for (const auto& kvp : ck_by_prefix_) {
                 if (handed(kvp.first) || reserved(kvp.first) ||
                     kv_->checkpoint_pinned(kvp.second.slot))
                     continue;
-                if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
+                const auto& c = kvp.second;
+                if (wanted.count(c.slot)) {
+                    if (!fallback || c.used < fallback->used) fallback = &c;
+                } else if (!victim || c.used < victim->used) {
+                    victim = &c;
+                }
             }
+            /* A preference, never a pin. Even a fully wanted pool must make progress. */
+            if (!victim) victim = fallback;
             if (!victim) {
                 ++stats_.ckpt_refused;
                 RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "

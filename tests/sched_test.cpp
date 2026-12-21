@@ -625,6 +625,32 @@ TEST(tip_only_window_prefill_writes_only_the_tail_snapshot) {
     CHECK_EQ(f.sch.metrics().checkpoints_written, 1ll);
 }
 
+TEST(queued_checkpoint_probe_tracks_live_waiters_only) {
+    for (bool enabled : { false, true }) {
+        Fixture f;
+        f.cfg.max_seqs = 1;
+        f.cfg.checkpoint_protect_queued = enabled;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        f.submit(1600, 1);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const auto a = f.submit(800, 1);
+        const auto b = f.submit(800, 1);
+        REQUIRE(a && b);
+        f.pc.attn = f.pc.lin = 256;
+        f.pc.src = 19;
+        for (int remaining : { 2, 1, 0 }) {
+            if (remaining == 1) CHECK_OK(f.sch.cancel(a));
+            if (!remaining) CHECK_OK(f.sch.cancel(b));
+            const auto before = f.pc.reserved;
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK(f.pc.reserved > before);
+            CHECK_EQ(f.pc.wanted.count(19), enabled && remaining ? 1u : 0u);
+            f.commit_plain();
+        }
+    }
+}
+
 /* A hit that ends at a head other prompts share (CacheHit::branch_at) and resumes nothing there:
  * the request takes a snapshot at that point (Request::checkpoint_at), so the requests after it
  * skip the head. TranslateGemma's chunks: the same instructions, then a different text each. Not

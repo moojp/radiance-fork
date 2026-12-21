@@ -1588,6 +1588,14 @@ TEST(prefix_resume_is_exact_unless_nearest_is_asked_for) {
 
 /* --checkpoint-slots is auto by default, resolved by the engine once a snapshot's size is known;
  * a count is taken as given, 0 included, and the report shows which. */
+TEST(queued_checkpoint_protection_is_opt_in) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(!c.checkpoint_protect_queued);
+    CHECK_EQ(parse({ "--checkpoint-protect-queued" }, &c), RAD_OK);
+    CHECK(c.checkpoint_protect_queued);
+}
+
 TEST(the_checkpoint_slots_are_auto_or_a_count) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);

@@ -3416,6 +3416,75 @@ TEST(a_reservation_this_step_is_not_evicted) {
     CHECK_EQ(s2, s1);
 }
 
+TEST(queued_checkpoint_preference_is_lazy_soft_and_scoped_to_one_reservation) {
+    for (int mode : { 0, 1, 2 }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto a = tok_run(701, 144);
+        const auto b = tok_run(702, 144);
+        publish(f, 1, a, 128);
+        publish(f, 2, b, 128);
+        const auto ha = chain_of(a), hb = chain_of(b);
+        const int32_t first = ckpt_at(f, 1, ha, 64);
+        int calls = 0;
+        PrefixCache::QueueProbe probe = [&](std::unordered_set<int32_t>& slots) {
+            ++calls;
+            if (mode) slots.insert(f.pc.probe_hit(a, {}).checkpoint_slot);
+            if (mode == 2) slots.insert(f.pc.probe_hit(b, {}).checkpoint_slot);
+        };
+        int32_t second = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(2, 64, hb[3], &second, probe));
+        CHECK_EQ(calls, 0);
+        f.pc.commit_checkpoint(hb[3]);
+        f.pc.begin_step();
+        int32_t next = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(3, 128, ha[7], &next, probe));
+        CHECK_EQ(calls, 1);
+        /* No preference or both wanted falls back to LRU. A probe never pins. */
+        CHECK_EQ(next, mode == 1 ? second : first);
+        f.pc.commit_checkpoint(ha[7]);
+        f.pc.begin_step();
+        CHECK_OK(f.pc.reserve_checkpoint(4, 128, hb[7], &next));
+        CHECK_EQ(next, mode == 1 ? first : second);
+        CHECK_EQ(calls, 1);
+    }
+}
+
+TEST(queued_checkpoint_preference_never_displaces_a_pinned_snapshot) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+    const auto a = chain_of(tok_run(704, 144));
+    const auto b = chain_of(tok_run(705, 144));
+    const int32_t pinned = ckpt_at(f, 1, a, 64);
+    const int32_t wanted = ckpt_at(f, 2, b, 64);
+    f.pc.begin_step();
+    REQUIRE(f.ck.mem_arena()->pin(pinned));
+    int32_t next = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(3, 128, a[7], &next,
+        [&](std::unordered_set<int32_t>& slots) { slots.insert(wanted); }));
+    CHECK_EQ(next, wanted);
+    CHECK(f.kv.checkpoint_pinned(pinned));
+    f.ck.mem_arena()->unpin(pinned);
+}
+
+TEST(queued_checkpoint_fallback_cannot_take_a_handed_or_reserved_slot) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+    const auto a = tok_run(703, 144);
+    publish(f, 1, a, 128);
+    const auto hs = chain_of(a);
+    const auto s = ckpt_at(f, 1, hs, 64);
+    f.pc.begin_step();
+    std::vector<std::vector<int32_t>> blocks;
+    REQUIRE_EQ(f.pc.lookup(a, {}, &blocks).checkpoint_slot, s);
+    int32_t pending = -1, other = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(2, 128, hs[7], &pending));
+    CHECK_EQ(f.pc.reserve_checkpoint(3, 96, hs[5], &other,
+        [&](std::unordered_set<int32_t>& slots) { slots.insert(s); slots.insert(pending); }),
+        RAD_E_FULL);
+    CHECK_EQ(f.pc.stats().ckpt_evictions, 0ll);
+    f.pc.abort_checkpoint(hs[7]);
+    CHECK_OK(f.pc.reserve_checkpoint(3, 96, hs[5], &other));
+    CHECK_EQ(other, pending);
+}
+
 TEST(a_dead_sessions_tip_is_evictable_so_the_slot_pool_cannot_wedge) {
     /* One checkpoint each from more distinct sessions than slots, each its session's tip. If tips
      * were unevictable the pool would wedge and every later request get RAD_E_FULL. A session is a
