@@ -367,6 +367,8 @@ An audio model's card states what a request may carry: `audio_kind` (`"speech"`,
 whose `input` is the lyrics), `audio_max_seconds` (the longest `duration`, a piece's on a model
 that cuts its input; without one the model ends the audio itself), `audio_instructions` and
 `audio_instructions_required`, `audio_voice` (a `voice` names one of the model's own),
+`audio_voices` (the model's own voices it declares, `[]` when it lists none), `audio_voice_free`
+(it takes names beyond that list: Ming-3.0-TTS voices any built-in `ip` name, such as `US_Emma`),
 `audio_voice_library` (`GET /v1/audio/voices` lists voices for it), `audio_max_references` and
 `audio_response_formats`.
 
@@ -383,9 +385,10 @@ A request's `"voice": "narrator"` then clones `narrator.wav` with its transcript
 sending them in `references` would. Instructions still direct it on a model that takes both. A
 request's own `references` win, and a name the library doesn't hold is the model's own voice
 (a library name shadows a built-in voice of the same name). `GET /v1/audio/voices` lists the
-library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
-built-in voices are not listed; their names are in the model's documentation. There is no
-default folder.
+library's voices that have both a clip and a transcript, as `{"voices": [...]}`, and the
+model's built-in voices apart, as `"builtin": [...]` (its card's `audio_voices`). A model whose
+voices are open-ended (`audio_voice_free`) lists none there; their names are in its
+documentation. On a multi-model server, `?model=` picks the model. There is no default folder.
 
 **Word times (`/v1/audio/align`):** a forced aligner (Qwen3-ForcedAligner-0.6B) answers where each
 word of a known transcript is spoken. It takes the recording and its text as a form, and an

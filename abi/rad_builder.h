@@ -1717,6 +1717,14 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
 enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
 int rad_audio_kind(RadBuilder* b, int32_t kind);
 
+/* The audio generator's own voices a request's `voice` may name, which its card and GET
+ * /v1/audio/voices list: `n_voices` distinct non-empty names (copied), NULL for none. `voice_free`
+ * 1: other names are taken too (a model that voices any name it is given). Either needs `{voice}`
+ * in a template. Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free);
+
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
  * denoiser steps a packed sequence holding the prompt's rows, the soundtrack's latents and the

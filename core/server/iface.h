@@ -795,6 +795,9 @@ struct AudioGenInfo {
     bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
     /* RadAudioGenDecl::split_words: the most words a piece of a long input, 0 for none. */
     int64_t split_words = 0;
+    /* rad_audio_voices: the model's own voices, and whether it takes other names too. */
+    std::vector<std::string> voices;
+    bool    voice_free = false;
     /* What it makes (rad_audio_kind): "speech", "music", or "" when the plugin does not say. */
     std::string kind;
 };

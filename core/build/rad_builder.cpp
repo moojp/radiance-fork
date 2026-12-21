@@ -2055,6 +2055,36 @@ int Builder::audio_kind(int32_t kind) {
     return RAD_OK;
 }
 
+int Builder::audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free) {
+    if (finished_) { err(RAD_E_STATE, "audio_voices after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_voices before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    /* A `voice` reaches the prompt only through a {voice} slot. */
+    const auto& s = prog_.agen_str;
+    bool voice_slot = false;
+    for (const std::string* t : { &s.tmpl, &s.tmpl_plain, &s.tmpl_ref, &s.tmpl_ref_instruct })
+        voice_slot = voice_slot || t->find("{voice}") != std::string::npos;
+    std::vector<std::string> names;
+    bool ok = n_voices >= 0 && (n_voices == 0 || voices) && (voice_free == 0 || voice_free == 1) &&
+              voice_slot;
+    for (int32_t i = 0; ok && i < n_voices; ++i) {
+        const char* v = voices[i];
+        ok = v && *v && std::find(names.begin(), names.end(), v) == names.end();
+        if (ok) names.emplace_back(v);
+    }
+    if (!ok) {
+        err(RAD_E_INVAL, "audio_voices (%d named, voice_free %d): needs a {voice} slot in a "
+                         "template, distinct non-empty names and voice_free 0 or 1",
+            (int)n_voices, (int)voice_free);
+        return RAD_E_INVAL;
+    }
+    prog_.agen_str.voices = std::move(names);
+    prog_.audio_voice_free = voice_free;
+    return RAD_OK;
+}
+
 /* Validated at declare for the reasons the other generators are: an output buffer too small for
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
@@ -3494,6 +3524,12 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
 int rad_audio_kind(RadBuilder* b, int32_t kind) {
     if (!b) return RAD_E_INVAL;
     return B(b)->audio_kind(kind);
+}
+
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_voices(voices, n_voices, voice_free);
 }
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {

@@ -449,23 +449,34 @@ TEST(a_voice_of_the_library_is_its_clip_and_transcript) {
 }
 
 /* GET /v1/audio/voices lists the library's voices, as audio.cpp does: each clip with a transcript,
- * sorted. None without a library or on a model that clones no voice; a text model answers 501. */
+ * sorted. None without a library or on a model that clones no voice; a text model answers 501.
+ * The model's own voices come apart, as `builtin`, whether or not it has a library. */
 TEST(the_voice_library_lists_its_voices) {
     radtest::TempDir dir("voices", false, true);
     REQUIRE(dir.ok());
     write_library(dir);
     Speech s(dir.path);
     cloning_model(&s.gen.inf);
-    auto voices = [](const HttpResponse& r) {
+    auto list = [](const HttpResponse& r) {
         CHECK_EQ(r.status, 200);
-        return json::parse(r.body, nullptr, false)["voices"];
+        return json::parse(r.body, nullptr, false);
     };
-    CHECK(voices(s.f->get("/v1/audio/voices")) == json::array({ "a", "b" }));
+    auto voices = [&](const HttpResponse& r) { return list(r)["voices"]; };
+    json l = list(s.f->get("/v1/audio/voices"));
+    CHECK(l["voices"] == json::array({ "a", "b" }));
+    CHECK(l["builtin"] == json::array());
+    s.gen.inf.voices = { "Emma", "George" };
+    l = list(s.f->get("/v1/audio/voices"));
+    CHECK(l["voices"] == json::array({ "a", "b" }));
+    CHECK(l["builtin"] == json::array({ "Emma", "George" }));
     Speech m;
     cloning_model(&m.gen.inf);
     CHECK(voices(m.f->get("/v1/audio/voices")) == json::array());
     Speech n(dir.path);
-    CHECK(voices(n.f->get("/v1/audio/voices")) == json::array());
+    n.gen.inf.voices = { "Emma" };
+    l = list(n.f->get("/v1/audio/voices"));
+    CHECK(l["voices"] == json::array());
+    CHECK(l["builtin"] == json::array({ "Emma" }));
     Fixture t;
     CHECK_EQ(t.get("/v1/audio/voices").status, 501);
 }
@@ -488,6 +499,8 @@ TEST(an_audio_models_card_states_what_a_request_may_carry) {
     CHECK_EQ(c["audio_instructions"], true);
     CHECK_EQ(c["audio_instructions_required"], true);
     CHECK_EQ(c["audio_voice"], false);
+    CHECK(c["audio_voices"] == json::array());
+    CHECK_EQ(c["audio_voice_free"], false);
     CHECK_EQ(c["audio_voice_library"], false);
     CHECK_EQ(c["audio_max_references"], 0);
     CHECK(c["audio_response_formats"] == json::array({ "wav", "pcm" }));
@@ -499,12 +512,16 @@ TEST(an_audio_models_card_states_what_a_request_may_carry) {
     s.gen.inf.kind = "speech";
     s.gen.inf.frame_rate_num = 25;
     s.gen.inf.frame_rate_den = 2;
+    s.gen.inf.voices = { "Emma", "George" };
+    s.gen.inf.voice_free = true;
     c = caps(s);
     CHECK_EQ(c["audio_kind"], "speech");
     CHECK_EQ(c["audio_max_seconds"], 8.0);
     CHECK_EQ(c["audio_instructions"], true);
     CHECK_EQ(c["audio_instructions_required"], false);
     CHECK_EQ(c["audio_voice"], true);
+    CHECK(c["audio_voices"] == json::array({ "Emma", "George" }));
+    CHECK_EQ(c["audio_voice_free"], true);
     CHECK_EQ(c["audio_voice_library"], true);
     CHECK_EQ(c["audio_max_references"], 2);
 

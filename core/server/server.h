@@ -489,7 +489,7 @@ private:
     HttpResponse handle_speech(const HttpRequest& req);
     /* An audio model's capabilities. */
     void audio_caps(json& caps) const;
-    /* GET /v1/audio/voices: the voice library's names. */
+    /* GET /v1/audio/voices: the voice library's names and the model's own. */
     HttpResponse handle_voices(const HttpRequest& req);
     /* The library's clip a request's `voice` names, for a model that clones a voice and a request
      * without references of its own; empty when it names none. */

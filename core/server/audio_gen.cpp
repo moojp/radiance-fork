@@ -25,7 +25,7 @@
  * clips, on a model that clones a voice and a request without references of its own, is that clip
  * and the transcript its `<name>|<transcript>` line of `prompt_text` gives, the request's one
  * reference; the model's own voice of that name is not asked for. GET /v1/audio/voices lists the
- * library's voices that have both.
+ * library's voices that have both, and the model's own apart.
  *
  * Pieces: a model that reads a passage best a few clauses at a time (RadAudioGenDecl::split_words)
  * has its input cut at its clauses, packed into pieces of at most that many words, each piece its
@@ -519,7 +519,8 @@ std::string Server::library_voice(const json& body) const {
 
 /* An audio model's capabilities on /v1/models and /server_info: what it makes, the longest audio a
  * request (each piece of a cut input) may ask for, whether instructions are taken or required, the
- * voices a `voice` may name (the model's own, or the library's that GET /v1/audio/voices lists),
+ * voices a `voice` may name (the model's own, which it lists or takes by any name, or the
+ * library's that GET /v1/audio/voices lists),
  * the references it clones a voice from and the formats a response comes in. Without `duration`
  * the model ends the piece itself, at most the longest. */
 void Server::audio_caps(json& caps) const {
@@ -534,14 +535,16 @@ void Server::audio_caps(json& caps) const {
                                   &info.tmpl_ref_instruct })
         voice = voice || t->find("{voice}") != std::string::npos;
     caps["audio_voice"] = voice;
+    caps["audio_voices"] = info.voices;
+    caps["audio_voice_free"] = info.voice_free;
     caps["audio_voice_library"] = !opt_.voice_dir.empty() && !info.tmpl_ref.empty();
     caps["audio_max_references"] = info.tmpl_ref.empty() ? 0 : info.ref_max;
     caps["audio_response_formats"] = kSpeechFormats;
 }
 
 /* The library's voices, as audio.cpp lists its own: `{"voices": [names]}`, each a `<name>.wav`
- * with a transcript, sorted. A model's own voices are its names, not listed; a model that clones
- * no voice takes none from the library. */
+ * with a transcript, sorted; a model that clones no voice takes none from the library. Beside
+ * them, `"builtin"`: the model's own voices as it declares them (rad_audio_voices). */
 HttpResponse Server::handle_voices(const HttpRequest& req) {
     if (!deps_.audio)
         return error_response(err_not_implemented(
@@ -564,7 +567,8 @@ HttpResponse Server::handle_voices(const HttpRequest& req) {
         }
         std::sort(names.begin(), names.end());
     }
-    return HttpResponse::json_body(200, json{ { "voices", names } }.dump());
+    return HttpResponse::json_body(
+        200, json{ { "voices", names }, { "builtin", deps_.audio->info().voices } }.dump());
 }
 
 HttpResponse Server::handle_speech(const HttpRequest& req) {
