@@ -314,6 +314,12 @@ curl -s localhost:8000/v1/images/generations -H 'Content-Type: application/json'
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
+A model that declares samplers also takes `"sampler"` and `"scheduler"` on a generation request,
+by ComfyUI's names: `euler`, `euler_ancestral` (which `euler_a` is also accepted as) and `er_sde`,
+with the sigma schedules `simple` and `beta`. A model that declares none answers either field with an
+error, and so does one that does not serve the name asked for -- the sampler's error lists what it
+does serve.
+
 **Video generation (async job):**
 ```sh
 ID=$(curl -s localhost:8000/v1/videos -H 'Content-Type: application/json' \

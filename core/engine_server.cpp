@@ -1217,7 +1217,7 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
+        in.samplers = gd.samplers;
         in.default_sampler = gd.default_sampler;
         in.default_scheduler = gd.default_scheduler;
         in.chunk_tokens = gd.chunk_tokens;

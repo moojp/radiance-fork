@@ -554,6 +554,14 @@ typedef struct RadGenBatch {
     /* DENOISE: three timesteps a sequence, one per text/reference/target span.
      * Registered outfill leaves the source reference at timestep zero. */
     const float*   mode_sigma;
+    /* ---- appended for the flow sampler's er_sde (Anima)
+     * DENOISE: the schedule's sigma two steps back (`sigma_prev` is one step back; 0 on an
+     * image's first two steps), for er_sde's third-order correction (`sigma_prev` serves the
+     * second). Appended last, so no field above moves; a plugin compiled against a header without
+     * it is still refused at load, by the layout fingerprint rather than the version
+     * (rad_abi_layout.h) -- the append is safe because the mismatch is detected, not because
+     * nothing changed. */
+    const float*   sigma_prev2;
 } RadGenBatch;
 
 /* A request's conditioning options on a COND pass (RadGenBatch::cond_opts). */

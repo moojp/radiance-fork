@@ -150,6 +150,7 @@ int gen_rad_lane_gather(const RadArgs* a, RadStream stream);
 int gen_rad_lane_store(const RadArgs* a, RadStream stream);
 int gen_rad_randn_lanes(const RadArgs* a, RadStream stream);
 int gen_rad_flow_euler(const RadArgs* a, RadStream stream);
+int gen_rad_flow_sampler(const RadArgs* a, RadStream stream);
 int gen_rad_kd_input(const RadArgs* a, RadStream stream);
 int gen_rad_kd_step(const RadArgs* a, RadStream stream);
 int gen_rad_chan_affine(const RadArgs* a, RadStream stream);

@@ -623,6 +623,151 @@ __global__ __launch_bounds__(kT) void kd_step_kernel(
     hist[row * h_ld + c] = D;
 }
 
+// ---------------------------------------------------------------------------- flow_sampler
+// libgeneric's flow_sampler: libref's ref_flow_sampler's arithmetic, the roundings pinned with the
+// _rn intrinsics as chan_stats takes them (this backend contracts a multiply into the add it
+// feeds by default). The er_sde constants are computed by every thread of the entry, sequentially
+// in the same order, so every element of an entry sees the same f64 sums; powf and expf are the
+// backend's (a ulp or so from glibc's, absorbed by the bf16 state -- euler_ancestral, which has
+// neither, matches libref bit for bit). The _rn macros stand where libref and libavx round in
+// their sources -- the one product that could fuse into its add, which libref's
+// -ffp-contract=off refuses and libavx pins with kd_keep -- so all three form the same summands;
+// what is left apart is the noise_scaler above.
+#define FSM(a, b) __fmul_rn((a), (b))
+#define FSA(a, b) __fadd_rn((a), (b))
+#define FSS(a, b) __fsub_rn((a), (b))
+#define FSD(a, b) __fdiv_rn((a), (b))
+
+__device__ __forceinline__ float fs_ld(const uint16_t* p) { return bf2f(*p); }
+__device__ __forceinline__ float fs_ld(const float* p) { return *p; }
+__device__ __forceinline__ float fs_rd(const uint16_t*, float v) { return bfr(v); }
+__device__ __forceinline__ float fs_rd(const float*, float v) { return v; }
+__device__ __forceinline__ void fs_st(uint16_t* p, float v) { *p = f32_to_bf16(v); }
+__device__ __forceinline__ void fs_st(float* p, float v) { *p = v; }
+
+__device__ __forceinline__ float fs_noise_scaler(float x) {
+    return FSM(x, FSA(expf(powf(x, 0.3f)), 10.0f));
+}
+
+struct FsConst {
+    float l0, l1, dt, lss, a_t, r_alpha, r, ns_t, s, s_u, lm1, lm2;
+    int stage;
+};
+
+__device__ __forceinline__ FsConst fs_const(float s, float sn, float sp, float spp, int step) {
+    FsConst k{};
+    k.l0 = FSD(s, FSS(1.0f, s));
+    k.l1 = FSD(sn, FSS(1.0f, sn));
+    k.dt = FSS(k.l1, k.l0);
+    k.lss = FSD(FSS(0.0f, k.dt), 200.0f);
+    k.a_t = FSD(sn, k.l1);
+    k.r_alpha = FSD(k.a_t, FSD(s, k.l0));
+    k.ns_t = fs_noise_scaler(k.l1);
+    k.r = FSD(k.ns_t, fs_noise_scaler(k.l0));
+    double acc_s = 0.0, acc_su = 0.0;
+    for (int j = 0; j < 200; ++j) {
+        const float lp = FSA(k.l1, FSM((float)j, k.lss));
+        const float nsp = fs_noise_scaler(lp);
+        acc_s += 1.0f / nsp;
+        acc_su += (lp - k.l0) / nsp;
+    }
+    k.s = (float)(acc_s * (double)k.lss);
+    k.s_u = (float)(acc_su * (double)k.lss);
+    k.stage = step < 2 ? step + 1 : 3;
+    k.lm1 = sp > 0.0f ? FSD(sp, FSS(1.0f, sp)) : 0.0f;
+    k.lm2 = spp > 0.0f ? FSD(spp, FSS(1.0f, spp)) : 0.0f;
+    return k;
+}
+
+template <typename T>
+__global__ __launch_bounds__(kT) void flow_sampler_kernel(
+    const T* __restrict__ v, const float* __restrict__ sg, const float* __restrict__ sgn,
+    const float* __restrict__ sgp, const float* __restrict__ spp, const float* __restrict__ cfg,
+    const int* __restrict__ pair, const int* __restrict__ lane, const int* __restrict__ flags,
+    const uint32_t* __restrict__ seed, const int* __restrict__ sampler, const int* __restrict__ step,
+    const int* __restrict__ cu, T* __restrict__ st, float* __restrict__ hist, T* __restrict__ pv,
+    int n, int stride, int v_ld, int st_ld, int h_ld, int pv_ld, int st_rows) {
+    const int e = blockIdx.y;
+    const int pr = pair[e];
+    if (pr == -2) return;
+    const int b0 = cu[e];
+    const int64_t len = cu[e + 1] - b0;
+    const int64_t i = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (i >= len * n) return;
+    const int64_t k = i / n, c = i % n;
+    const int f = flags[e], sm = sampler[e], stp = step[e];
+    if (sm != 0 && sm != 1 && sm != 3) return; /* an entry's sampler the op does not serve: the
+                                                * lane is left alone, as kd_step leaves it */
+    const float s = sg[e], sn = sgn[e], w = cfg[e];
+    const uint64_t sd = seed_of(seed, e);
+    const uint64_t stream = (uint64_t)(uint32_t)(1 + stp);
+    const size_t row = (size_t)lane[e] * stride + k;
+    const float x = fs_ld(st + row * st_ld + c);
+    if (sm == 0) {
+        /* ref_flow_euler's step, rounding for rounding. */
+        float vv = fs_ld(v + (size_t)(b0 + k) * v_ld + c);
+        if (pr >= 0) {
+            const float vn = fs_ld(v + (size_t)(cu[pr] + k) * v_ld + c);
+            vv = fs_rd(v, FSA(vn, fs_rd(v, FSM(w, fs_rd(v, FSS(vv, vn))))));
+        }
+        if ((f & 4) && pv) fs_st(pv + row * pv_ld + c, FSS(x, FSM(s, vv)));
+        const float dts = fs_rd(st, FSS(sn, s));
+        fs_st(st + row * st_ld + c, fs_rd(st, FSA(x, fs_rd(st, FSM(dts, vv)))));
+        return;
+    }
+    /* The clean estimate, guided in f32 as kd_step takes it. */
+    float D = FSS(x, FSM(s, fs_ld(v + (size_t)(b0 + k) * v_ld + c)));
+    if (pr >= 0) {
+        const float Du = FSS(x, FSM(s, fs_ld(v + (size_t)(cu[pr] + k) * v_ld + c)));
+        D = FSA(Du, FSM(w, FSS(D, Du)));
+    }
+    if ((f & 4) && pv) fs_st(pv + row * pv_ld + c, D);
+    float xn;
+    float Dd = 0.0f;
+    bool dd_valid = false;
+    if (sn == 0.0f) {
+        xn = D;
+    } else if (sm == 1) {
+        const float dr = FSA(1.0f, FSS(FSD(sn, s), 1.0f));
+        const float sdown = FSM(sn, dr);
+        const float a_ip1 = FSS(1.0f, sn);
+        const float a_down = FSS(1.0f, sdown);
+        const float rc = sqrtf(FSS(FSM(sn, sn), FSD(FSM(FSM(sdown, sdown), FSM(a_ip1, a_ip1)),
+                                                 FSM(a_down, a_down))));
+        const float ratio = FSD(sdown, s);
+        const float x1 = FSA(FSM(ratio, x), FSM(FSS(1.0f, ratio), D));
+        const float nz = rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c));
+        xn = FSA(FSM(FSD(a_ip1, a_down), x1), FSM(nz, rc));
+    } else {
+        const FsConst K = fs_const(s, sn, sgp[e], spp[e], stp);
+        float xk = FSA(FSM(FSM(K.r_alpha, K.r), x),
+                       FSM(FSM(K.a_t, FSS(1.0f, K.r)), D));
+        if (K.stage >= 2) {
+            Dd = FSS(D, hist[row * h_ld + c]);
+            Dd = FSD(Dd, FSS(K.l0, K.lm1));
+            dd_valid = true;
+            xk = FSA(xk, FSM(FSM(K.a_t, FSA(K.dt, FSM(K.s, K.ns_t))), Dd));
+            if (K.stage >= 3) {
+                const float Du = FSS(Dd, hist[(size_t)st_rows * h_ld + row * h_ld + c]);
+                const float ddu = FSD(FSS(K.l0, K.lm2), 2.0f);
+                const float dt2 = FSD(FSM(K.dt, K.dt), 2.0f);
+                xk = FSA(xk, FSM(FSM(K.a_t, FSA(dt2, FSM(K.s_u, K.ns_t))), FSD(Du, ddu)));
+            }
+        }
+        const float nz = rad_philox_normal_s(sd, stream, (uint64_t)(k * n + c));
+        const float q = FSS(FSM(K.l1, K.l1), FSM(FSM(K.l0, K.l0), FSM(K.r, K.r)));
+        const float sq = q > 0.0f ? sqrtf(q) : 0.0f;
+        xn = FSA(xk, FSM(FSM(K.a_t, nz), sq));
+    }
+    fs_st(st + row * st_ld + c, xn);
+    hist[row * h_ld + c] = D;
+    if (dd_valid) hist[(size_t)st_rows * h_ld + row * h_ld + c] = Dd;
+}
+#undef FSM
+#undef FSA
+#undef FSS
+#undef FSD
+
 // ---------------------------------------------------------------------------- per-channel ops
 // The two lists ride in the kernel arguments, whose segment the backend caps at 768 bytes; two
 // lists of 64 channels (a latent's) take 512.
@@ -1335,6 +1480,48 @@ extern "C" int gen_rad_kd_step(const RadArgs* a, RadStream s) {
                     (const int*)smp->data, (const int*)stp->data, (const int*)cu->data,
                     (float*)st->data, (float*)hs->data, pv ? (float*)pv->data : nullptr, (int)n,
                     (int)stride, (int)ol, (int)sl, (int)hl, (int)pl, v_pred);
+}
+
+extern "C" int gen_rad_flow_sampler(const RadArgs* a, RadStream s) {
+    const RadTensor *v = gen_opt(a, 0), *sg = gen_opt(a, 1), *sgn = gen_opt(a, 2);
+    const RadTensor *sgp = gen_opt(a, 3), *spp = gen_opt(a, 4), *cfg = gen_opt(a, 5);
+    const RadTensor *pair = gen_opt(a, 6), *lane = gen_opt(a, 7), *fl = gen_opt(a, 8);
+    const RadTensor *seed = gen_opt(a, 9), *smp = gen_opt(a, 10), *stp = gen_opt(a, 11);
+    const RadTensor *cu = gen_opt(a, 12), *st = gen_opt(a, 13), *hs = gen_opt(a, 14);
+    const RadTensor *pv = gen_opt(a, 15);
+    if (!v || !sg || !sgn || !sgp || !spp || !cfg || !pair || !lane || !fl || !seed || !smp ||
+        !stp || !cu || !st || !hs)
+        return GEN_NO(RAD_E_INVAL);
+    /* The lane, its model outputs and its preview one dtype (bf16 or f32); the history f32. */
+    const bool stf = st->dtype == RAD_F32;
+    if ((!stf && !is_bf16(st)) || v->dtype != st->dtype || hs->dtype != RAD_F32 ||
+        (pv && pv->dtype != st->dtype))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), stride = gen_geti_or(a, "stride", 0);
+    long long rv = 0, rs = 0, rh = 0, rp = 0, n_seq = 0;
+    const long long vl = gen_rows_pitch(v, n, &rv), sl = gen_rows_pitch(st, n, &rs);
+    const long long hl = gen_rows_pitch(hs, n, &rh), pl = pv ? gen_rows_pitch(pv, n, &rp) : 0;
+    if (vl < 0 || sl < 0 || hl < 0 || pl < 0) return GEN_NO(RAD_E_STRIDE);
+    IMG_NEED(check_seq_scalars(n, stride, cu, seed, &n_seq,
+                               { sg, sgn, sgp, spp, cfg, pair, lane, fl, smp, stp }));
+    if (rs < stride || rh < 2 * rs || (pv && rp < rs)) return GEN_NO(RAD_E_SHAPE);
+    const dim3 grid(blocks_for(stride * n), (unsigned)n_seq);
+    return stf
+        ? gen_emit(s, flow_sampler_kernel<float>, grid, dim3(kT), 0, (const float*)v->data,
+                   (const float*)sg->data, (const float*)sgn->data, (const float*)sgp->data,
+                   (const float*)spp->data, (const float*)cfg->data, (const int*)pair->data,
+                   (const int*)lane->data, (const int*)fl->data, (const uint32_t*)seed->data,
+                   (const int*)smp->data, (const int*)stp->data, (const int*)cu->data,
+                   (float*)st->data, (float*)hs->data, pv ? (float*)pv->data : nullptr, (int)n,
+                   (int)stride, (int)vl, (int)sl, (int)hl, (int)pl, (int)rs)
+        : gen_emit(s, flow_sampler_kernel<uint16_t>, grid, dim3(kT), 0,
+                   (const uint16_t*)v->data, (const float*)sg->data, (const float*)sgn->data,
+                   (const float*)sgp->data, (const float*)spp->data, (const float*)cfg->data,
+                   (const int*)pair->data, (const int*)lane->data, (const int*)fl->data,
+                   (const uint32_t*)seed->data, (const int*)smp->data, (const int*)stp->data,
+                   (const int*)cu->data, (uint16_t*)st->data, (float*)hs->data,
+                   pv ? (uint16_t*)pv->data : nullptr, (int)n, (int)stride, (int)vl, (int)sl,
+                   (int)hl, (int)pl, (int)rs);
 }
 
 extern "C" int gen_rad_chan_affine(const RadArgs* a, RadStream s) {

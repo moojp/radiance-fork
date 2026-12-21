@@ -351,6 +351,20 @@ TEST(a_discrete_step_carries_its_sampler_and_each_entrys_geometry) {
     r2->pos.tokens.assign(77, 5);
     r2->ticket = std::make_shared<gen::Ticket>();
     CHECK_EQ(drv2.submit(std::move(r2), &why), (int)RAD_E_INVAL);
+    /* So is `beta`, a flow-matching schedule a discrete table has no case for: taking it would
+     * fall through to schedule_discrete's `normal` and render a normal-schedule image the caller
+     * did not ask for. */
+    d.samplers = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+    gen::Driver drv3;
+    REQUIRE_EQ(drv3.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r3 = std::make_unique<gen::Request>();
+    r3->width = 64;
+    r3->height = 32;
+    r3->sampler = RAD_GEN_SAMPLER_EULER;
+    r3->scheduler = RAD_GEN_SCHED_BETA;
+    r3->pos.tokens.assign(77, 5);
+    r3->ticket = std::make_shared<gen::Ticket>();
+    CHECK_EQ(drv3.submit(std::move(r3), &why), (int)RAD_E_INVAL);
 }
 
 /* ================================================================== the sequence */

@@ -29,6 +29,7 @@
 #include "rad_yarn.h"
 #include "gdp_golden.h"
 #include "sdsa_golden.h"   /* tests/gen/mk_sdsa_golden.py */
+#include "anima_er_golden.h"   /* ComfyUI-derived beta schedule + er_sde / euler_ancestral goldens */
 
 #include <algorithm>
 #include <cmath>
@@ -3421,7 +3422,7 @@ TEST(op_vocabulary) {
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
-        "randn_lanes", "flow_euler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
+        "randn_lanes", "flow_euler", "flow_sampler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
         "d2s_add", "s2d_avg_add", "to_rgba8", "gelu_tanh", "scatter_add_rows", "attn_prefix_self",
         /* SDXL's (arch/sdxl): CLIP-L's activation and the k-diffusion sampler over a
          * discrete-time denoiser. */
@@ -16097,6 +16098,7 @@ std::vector<Geo> geometries() {
         G("randn_lanes", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16").i("renorm", 1)),
+        G("flow_sampler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("kd_input", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("dtype", "bf16")),
         G("kd_step", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("pred", "eps")
                              .s("dtype", "bf16")),
@@ -16372,7 +16374,13 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in
             * avx_check_hand.cpp build them. */
-           !std::strcmp(op, "window_order");
+           !std::strcmp(op, "window_order") ||
+           /* flow_sampler refuses sampler id 2 and the inpaint flag, both of which a random
+            * draw of its sampler / flags operands would produce; the hand-built er_sde and
+            * euler_ancestral parity cases build its operands. The exclusion is not free: it
+            * leaves the op's shape and geometry checks to those same hand-built cases plus the
+            * one fixed entry in geometries(). */
+           !std::strcmp(op, "flow_sampler");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
@@ -17518,6 +17526,173 @@ TEST(op_moe_gemm_q_relu2_fp8_is_the_pair) {
                 }
             }
         }
+    }
+}
+
+/* ================================================================== anima sampler parity
+ *
+ * The beta schedule is checked against a golden computed from ComfyUI's own code, and the er_sde /
+ * euler_ancestral update rules against goldens computed from transcriptions of its inner loops
+ * (tests/gen/mkanimaer_golden.py -> tests/anima_er_golden.h, with the noise sequence dumped by
+ * tests/gen/animaer_noise_dump.cpp). The schedule must match ComfyUI bit for bit; the trajectories
+ * match within a small tolerance because radiance computes in f32 where the golden computes in f64
+ * -- the noise is radiance's own Philox stream, so the update rule is exercised with identical
+ * noise. Euler is checked bit for bit against flow_euler, so routing the default path through
+ * flow_sampler provably changes nothing. */
+
+/* gen.cpp's beta schedule and er_sde first-sigma offset. ref_test links rad_core, which defines
+ * these; the declarations are repeated here so the case does not pull in all of core/gen/gen.h. */
+namespace rad { namespace gen {
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+float flow_percent_to_sigma(double shift, double percent);
+int32_t sampler_id(const std::string& name);
+}}
+
+/* The beta schedule, for every step count the golden covers, is bit for bit ComfyUI's
+ * beta_scheduler: the same rint indices (the bisection beta_ppf reaches adjacent f64 values of
+ * scipy's, and none of these products lands on a .5 boundary) and the same f32 table reads. */
+TEST(flow_sampler_beta_schedule_matches_comfyui) {
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    const int nrows = (int)(sizeof(anima_er_golden::kSchedSteps) /
+                           sizeof(anima_er_golden::kSchedSteps[0]));
+    int off = 0;
+    for (int r = 0; r < nrows; ++r) {
+        const int steps = anima_er_golden::kSchedSteps[r];
+        const int len = anima_er_golden::kSchedLen[r];
+        std::vector<float> sig = rad::gen::schedule_flow_beta(decl, steps);
+        REQUIRE_EQ((int)sig.size(), len);
+        for (int i = 0; i < len; ++i)
+            CHECK_EQ(sig[i], anima_er_golden::kSchedules[off + i]);
+        off += len;
+    }
+}
+
+/* ComfyUI spells euler_ancestral both ways; the API accepts both, and an unknown
+ * name still resolves to no sampler. */
+TEST(sampler_id_accepts_euler_a_alias) {
+    REQUIRE(rad::gen::sampler_id("euler_ancestral") >= 0);
+    REQUIRE_EQ(rad::gen::sampler_id("euler_a"), rad::gen::sampler_id("euler_ancestral"));
+    REQUIRE_EQ(rad::gen::sampler_id("dpmpp_2m_sde"), -1);
+}
+
+/* Sampler 0 (Euler) is flow_euler's arithmetic bit for bit, so the default path is unchanged:
+ * the same inputs give the same state and preview through either op. */
+TEST(flow_sampler_euler_is_bit_identical_to_flow_euler) {
+    const int64_t n = 2, len = 2, st = len;
+    T v(RAD_BF16, {2 * len, n});
+    v.f({1.0f, -0.5f, 0.25f, 0.5f, -0.5f, 0.25f, 0.75f, -0.25f});
+    T sg(RAD_F32, {2});  sg.f({0.8f, 0.8f});
+    T sgn(RAD_F32, {2}); sgn.f({0.4f, 0.4f});
+    T sgp(RAD_F32, {2}); sgp.f({0.0f, 0.0f});
+    T spp(RAD_F32, {2}); spp.f({0.0f, 0.0f});
+    T cfg(RAD_F32, {2}); cfg.f({4.0f, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({4, 0});
+    T seed(RAD_U32, {4}); seed.n({0x1234ABCD, 0x5678EF01, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({0, 0});
+    T stp(RAD_I32, {2}); stp.n({0, 0});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    T hist(RAD_F32, {2 * len, n});
+    T state_e(RAD_BF16, {len, n}); state_e.f({0.5f, -0.5f, 0.25f, 0.75f});
+    T prev_e(RAD_BF16, {len, n});
+    CHECK_OK(run("flow_euler", A().t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(seed).t(cu)
+                 .tnull().tnull().t(state_e).t(prev_e)
+                 .i("M", 2).i("n", n).i("stride", st).s("dtype", "bf16")));
+    T state_s(RAD_BF16, {len, n}); state_s.f({0.5f, -0.5f, 0.25f, 0.75f});
+    T prev_s(RAD_BF16, {len, n});
+    CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                 .t(fl).t(seed).t(smp).t(stp).t(cu).t(state_s).t(hist).t(prev_s)
+                 .i("M", 2).i("n", n).i("stride", st).s("dtype", "bf16")));
+    for (int64_t i = 0; i < len * n; ++i) {
+        CHECK_EQ(state_s.at(i), state_e.at(i));
+        CHECK_EQ(prev_s.at(i), prev_e.at(i));
+    }
+}
+
+/* er_sde over the four golden steps, with the first-sigma offset the driver applies, matching
+ * ComfyUI's sample_er_sde given the dumped noise. f32 against f64 leaves the state within 1e-3. */
+TEST(flow_sampler_er_sde_matches_comfyui) {
+    const int64_t n = anima_er_golden::kN, len = anima_er_golden::kLen, st = len;
+    const int N = anima_er_golden::kSteps;
+    T v(RAD_F32, {2 * len, n});
+    T state(RAD_F32, {len, n});
+    for (int64_t i = 0; i < len * n; ++i) {
+        v.set(i, anima_er_golden::kVc[i]);
+        v.set(len * n + i, anima_er_golden::kVn[i]);
+        state.set(i, anima_er_golden::kX0[i]);
+    }
+    T hist(RAD_F32, {2 * len, n});
+    T sg(RAD_F32, {2}), sgn(RAD_F32, {2}), sgp(RAD_F32, {2}), spp(RAD_F32, {2});
+    T cfg(RAD_F32, {2}); cfg.f({(float)anima_er_golden::kCfg, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({0, 0});
+    T seed(RAD_U32, {4});
+    seed.n({(int64_t)anima_er_golden::kSeedLo, (int64_t)anima_er_golden::kSeedHi, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({3, 3});
+    T stp(RAD_I32, {2});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    std::vector<float> sig = rad::gen::schedule_flow_beta(decl, N);
+    /* The driver's er_sde offset: a schedule starting at 1 steps from percent_to_sigma(1e-4). */
+    if (sig[0] >= 1.0f) sig[0] = rad::gen::flow_percent_to_sigma(decl.shift, 1.0e-4);
+    for (int i = 0; i < N; ++i) {
+        sg.f({sig[i], sig[i]});
+        sgn.f({sig[i + 1], sig[i + 1]});
+        sgp.f({i > 0 ? sig[i - 1] : 0.0f, 0.0f});
+        spp.f({i > 1 ? sig[i - 2] : 0.0f, 0.0f});
+        stp.n({i, i});
+        CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                     .t(fl).t(seed).t(smp).t(stp).t(cu).t(state).t(hist).tnull()
+                     .i("M", 2).i("n", n).i("stride", st).s("dtype", "f32")));
+        for (int64_t j = 0; j < len * n; ++j)
+            CHECK_NEAR(state.at(j), anima_er_golden::kErSde[i * len * n + j], 1e-3);
+    }
+}
+
+/* euler_ancestral over the same four steps, on the raw (unoffset) beta schedule -- its ComfyUI
+ * sampler never offsets -- matching ComfyUI's sample_euler_ancestral_RF given the same noise. */
+TEST(flow_sampler_euler_ancestral_matches_comfyui) {
+    const int64_t n = anima_er_golden::kN, len = anima_er_golden::kLen, st = len;
+    const int N = anima_er_golden::kSteps;
+    T v(RAD_F32, {2 * len, n});
+    T state(RAD_F32, {len, n});
+    for (int64_t i = 0; i < len * n; ++i) {
+        v.set(i, anima_er_golden::kVc[i]);
+        v.set(len * n + i, anima_er_golden::kVn[i]);
+        state.set(i, anima_er_golden::kX0[i]);
+    }
+    T hist(RAD_F32, {2 * len, n});
+    T sg(RAD_F32, {2}), sgn(RAD_F32, {2}), sgp(RAD_F32, {2}), spp(RAD_F32, {2});
+    T cfg(RAD_F32, {2}); cfg.f({(float)anima_er_golden::kCfg, 0.0f});
+    T pair(RAD_I32, {2}); pair.n({1, -2});
+    T lane(RAD_I32, {2}); lane.n({0, 0});
+    T fl(RAD_I32, {2}); fl.n({0, 0});
+    T seed(RAD_U32, {4});
+    seed.n({(int64_t)anima_er_golden::kSeedLo, (int64_t)anima_er_golden::kSeedHi, 0, 0});
+    T smp(RAD_I32, {2}); smp.n({1, 1});
+    T stp(RAD_I32, {2});
+    T cu(RAD_I32, {3}); cu.n({0, len, 2 * len});
+    RadGeneratorDecl decl{};
+    decl.shift = 3.0;
+    decl.sigma_grid = 1000;
+    std::vector<float> sig = rad::gen::schedule_flow_beta(decl, N);   /* no offset */
+    for (int i = 0; i < N; ++i) {
+        sg.f({sig[i], sig[i]});
+        sgn.f({sig[i + 1], sig[i + 1]});
+        sgp.f({i > 0 ? sig[i - 1] : 0.0f, 0.0f});
+        spp.f({i > 1 ? sig[i - 2] : 0.0f, 0.0f});
+        stp.n({i, i});
+        CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(sgp).t(spp).t(cfg).t(pair).t(lane)
+                     .t(fl).t(seed).t(smp).t(stp).t(cu).t(state).t(hist).tnull()
+                     .i("M", 2).i("n", n).i("stride", st).s("dtype", "f32")));
+        for (int64_t j = 0; j < len * n; ++j)
+            CHECK_NEAR(state.at(j), anima_er_golden::kEulerAnc[i * len * n + j], 1e-3);
     }
 }
 

@@ -116,6 +116,19 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
  * `steps` steps. */
 double empirical_mu(int64_t tokens, int32_t steps);
 
+/* ================================================================== the beta schedule */
+/* The n + 1 sigmas of a flow-matching model's `beta` scheduler, the last 0: ComfyUI's
+ * beta_scheduler over the decl's sigma_grid table (timestep k at time_snr_shift(shift, (k + 1) /
+ * sigma_grid), as ModelSamplingDiscreteFlow builds it): ts_i = rint(ppf_beta(1 - i / steps,
+ * 0.6, 0.6) * (sigma_grid - 1)) in f64, consecutive repeats dropped, the table read at each.
+ * `steps` 0 takes the decl's default. */
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+/* ComfyUI's percent_to_sigma for a flow model: time_snr_shift(shift, 1 - percent) in f64, then
+ * f32, with ComfyUI's guards at percent <= 0 (1.0) and percent >= 1 (0.0) -- er_sde offsets its
+ * first sigma to percent_to_sigma(1e-4) when the schedule starts at 1
+ * (offset_first_sigma_for_snr; a flow model's model_sampling composes with CONST). */
+float flow_percent_to_sigma(double shift, double percent);
+
 /* ================================================================== a discrete-time schedule */
 /* The sigma table of a model trained on discrete timesteps (RadGeneratorDecl::train_steps), as
  * ComfyUI's ModelSamplingDiscrete builds it: betas in f64, their cumulative product, sigma_t =

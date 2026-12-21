@@ -422,6 +422,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 return error_response(e, req.peer);
             }
         }
+        /* Membership in the global table only. Which schedulers a model serves is the driver's
+         * policy (a flow-matching model that declares samplers takes `simple` or `beta` alone, and
+         * a discrete model never `beta`; core/gen/driver.cpp), so a name in the table but not
+         * served by this model passes here and is refused at submit, without this list. */
         if (!kname.empty()) {
             r.scheduler = gen::scheduler_id(kname);
             if (r.scheduler < 0) {

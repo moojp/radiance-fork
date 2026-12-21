@@ -262,6 +262,7 @@ REF_OP_DECL(ref_lane_gather);
 REF_OP_DECL(ref_lane_store);
 REF_OP_DECL(ref_randn_lanes);
 REF_OP_DECL(ref_flow_euler);
+REF_OP_DECL(ref_flow_sampler);
 REF_OP_DECL(ref_kd_input);
 REF_OP_DECL(ref_kd_step);
 REF_OP_DECL(ref_rms_mod);

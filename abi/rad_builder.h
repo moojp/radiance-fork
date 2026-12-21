@@ -1343,6 +1343,10 @@ typedef struct RadGeneratorDecl {
     int32_t     train_steps;
     int32_t     beta_schedule;
     int32_t     zero_snr;
+    /* The three below are shared with a flow-matching model (train_steps 0), which may declare
+     * `samplers` and the two defaults too: its step op then reads the request's sampler and step
+     * per entry the same way, and the request's scheduler places the steps on the flow schedule
+     * (RAD_GEN_SCHED_SIMPLE or RAD_GEN_SCHED_BETA; see schedule_flow_beta). */
     uint32_t    samplers;
     int32_t     default_sampler;
     int32_t     default_scheduler;
@@ -1445,23 +1449,34 @@ enum { RAD_GEN_ROPE_GRID = 0, RAD_GEN_ROPE_QWEN = 1 };
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
  * "scaled_linear"), or linear in beta. */
 enum { RAD_GEN_BETAS_SCALED_LINEAR = 0, RAD_GEN_BETAS_LINEAR = 1 };
-/* A discrete-time model's samplers, as k-diffusion (and ComfyUI) name and define them. */
+/* A model's samplers, as k-diffusion (and ComfyUI) name and define them. A discrete-time model
+ * serves the first three; a flow-matching model (train_steps 0) may declare any of them through
+ * RadGeneratorDecl::samplers -- its step op (flow_sampler) then takes the request's sampler and
+ * step per entry (RadGenBatch), and euler runs the plain flow Euler step, euler_ancestral
+ * ComfyUI's sample_euler_ancestral_RF (eta 1) and er_sde ComfyUI's sample_er_sde (max_stage 3,
+ * s_noise 1). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SAMPLER_EULER           = 0,   /* "euler" */
     RAD_GEN_SAMPLER_EULER_ANCESTRAL = 1,   /* "euler_ancestral", eta 1 */
     RAD_GEN_SAMPLER_DPMPP_2M        = 2,   /* "dpmpp_2m" */
-    RAD_GEN_SAMPLER_COUNT           = 3
+    RAD_GEN_SAMPLER_ER_SDE          = 3,   /* "er_sde": ComfyUI has no per-model default, but the
+                                            * Anima model card recommends it (arch/anima) */
+    RAD_GEN_SAMPLER_COUNT           = 4
 };
 /* ... and its schedulers, ComfyUI's: "normal" (timesteps evenly spaced, the last at the smallest
- * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point) and
- * "simple" (the table read at even strides). */
+ * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point),
+ * "simple" (the table read at even strides) and "beta" (ComfyUI's beta_scheduler: rint of the
+ * beta(0.6, 0.6) quantile times the table's length, so its steps are indices into the model's
+ * sigma_grid table, generally not among "simple"'s points; a flow-matching model serves "simple"
+ * and "beta" alone). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SCHED_NORMAL      = 0,
     RAD_GEN_SCHED_KARRAS      = 1,
     RAD_GEN_SCHED_EXPONENTIAL = 2,
     RAD_GEN_SCHED_SGM_UNIFORM = 3,
     RAD_GEN_SCHED_SIMPLE      = 4,
-    RAD_GEN_SCHED_COUNT       = 5
+    RAD_GEN_SCHED_BETA        = 5,
+    RAD_GEN_SCHED_COUNT       = 6
 };
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);

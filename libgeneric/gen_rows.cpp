@@ -175,6 +175,9 @@ static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
 static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
 static const RadConstraint cPoolRows[] = { C_IN("dtype", "bf16 f32") };
 static const RadConstraint cBlockSparse[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
+/* The flow sampler: a bf16 lane as the DiT plugins declare, or an f32 one (a latent kept in f32). */
+static const RadConstraint cFlowSampler[]    = { C_IN("dtype", "bf16") };
+static const RadConstraint cFlowSamplerF32[] = { C_IN("dtype", "f32") };
 static const RadConstraint cMoeBiasAdd[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
@@ -1348,6 +1351,16 @@ ROW_DEV_NOTUNE("flow_euler_bf16", "flow_euler", "elem",
     "any M, row pitches honoured",
     "bf16",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_flow_euler),
+ROW_DEV_NOTUNE("flow_sampler_bf16", "flow_sampler", "elem",
+    "a flow-matching sampler step: Euler, Euler ancestral or er_sde",
+    "any M, row pitches honoured; a thread an element of an entry",
+    "bf16",
+    GEN_PRIO_ONLY, cFlowSampler, gen_rad_flow_sampler),
+ROW_DEV_NOTUNE("flow_sampler_f32", "flow_sampler", "elem",
+    "a flow-matching sampler step over f32 lanes",
+    "any M, row pitches honoured; a thread an element of an entry",
+    "f32",
+    GEN_PRIO_ONLY, cFlowSamplerF32, gen_rad_flow_sampler),
 ROW_DEV_NOTUNE("kd_input_bf16", "kd_input", "elem",
     "a k-diffusion sampler's model input: a first step's noise into the f32 lane, c_in x out",
     "any M, row pitches honoured; a thread an element of an entry",
