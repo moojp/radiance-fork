@@ -1062,7 +1062,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
              * suffix could take in a call to another tool, prose, or the answer's channel,
              * and end at a later call's closer, so the grammar would admit what it exists to
              * refuse and the parser would read it back as such. */
-            const bool widen = f.value_newlines && req.parallel_tool_calls && !req.require_call;
+            /* A named function is one call, as the harmony grammar above makes every forced
+             * call: the client asked for that call, and a model steered off the tool it meant
+             * to call otherwise repeats the named one (Muse Glimmer, named get_time and asked
+             * for the weather, called it for up to a dozen made-up time zones). */
+            const bool parallel = req.parallel_tool_calls && req.only_tool.empty();
+            const bool widen = f.value_newlines && parallel && !req.require_call;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
             std::vector<std::string> names;   /* the tools a call may name, in order */
@@ -1220,7 +1225,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             G calls;
             if (!f.call_open.empty()) {
                 G wrapped = seq({ lit(f.call_open), space(), choice, space(), lit(f.call_close) });
-                calls = req.parallel_tool_calls
+                calls = parallel
                             ? seq({ wrapped, rep(seq({ space(), wrapped }), 0, -1), space() })
                             : seq({ wrapped, space() });
             } else {
@@ -1229,7 +1234,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G next = f.section_open.empty()
                              ? seq({ space(), opt(wrap(leaf(until_pattern({ opener })))), choice })
                              : seq({ space(), choice });
-                calls = req.parallel_tool_calls
+                calls = parallel
                             ? seq({ choice, rep(next, 0, -1), space() })
                             : seq({ choice, space() });
             }
@@ -1250,7 +1255,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     heads.push_back(lit(f.call_channel_open + n + f.call_channel_close));
                 const G head = alt(heads);
                 const G section = calls;
-                calls = req.parallel_tool_calls
+                calls = parallel
                             ? seq({ head, space(), section,
                                     rep(seq({ space(), lit(boundary), head, space(), section }),
                                         0, -1) })

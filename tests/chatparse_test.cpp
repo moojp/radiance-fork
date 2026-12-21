@@ -1306,6 +1306,8 @@ TEST(a_required_call_grammar_is_the_whole_reply) {
         CHECK_EQ(admits(read, T + bash), 0);
         /* nor after it: a value cannot run on over its closer into another tool's call */
         CHECK_EQ(admits(read, T + rd + "\n" + bash), 0);
+        /* and a named function is one call */
+        CHECK_EQ(admits(read, T + rd + "\n" + rd), 0);
 
         ChatGrammarRequest gq;
         gq.tools = &agent_tools();
@@ -4089,9 +4091,10 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
     CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
                                      "\n<|eom|><|start|>assistant to=read<|message|>" + read_a, gp),
              0);
+    /* and a named function is one call */
     CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
                                      "<|eom|><|start|>assistant to=write<|message|>" + write_c, gp),
-             1);
+             0);
 
     /* parallel_tool_calls off: one message. */
     const ChatGrammar one = make_grammar(f, tools, gp, false, true);
