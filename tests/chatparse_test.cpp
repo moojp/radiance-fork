@@ -3436,6 +3436,41 @@ static void muse_reads(const std::shared_ptr<const ReplyParser>& rp, const std::
     ++::radtest::checks();
 }
 
+TEST(muse_spaced_ascii_tool_message_delimiter_is_not_content) {
+    json tools = agent_tools();
+    for (auto& tool : tools)
+        if (tool["function"]["name"] == "read") tool["function"]["name"] = "terminal";
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::string header = "to=terminal< |message|>";
+    const std::string section = "<atem:function_calls>\n<atem:invoke name=\"terminal\">\n"
+        "<atem:parameter name=\"path\">fixture</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const auto& lead : {std::string(" "), std::string(" to=user<|message|>Checking."
+                                      "<|eom|><|start|>assistant ")}) {
+        const std::string reply = lead + header + "\n" + section;
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, lead == " " ? std::string() : std::string("Checking."));
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("terminal"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"fixture\"}"));
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    const std::string literal = header + " is documented here.";
+    muse_reads(rp, literal + "<|eot|>", literal);
+    muse_reads(rp, header + "<|eot|>", header);
+    const auto disabled = muse_parser(false);
+    muse_reads(disabled, literal + "<|eot|>", literal);
+}
+
 /* A reply with no reasoning opens on the user channel, and the header is not content. */
 TEST(a_muse_reply_that_opens_on_the_content_channel_drops_its_header) {
     for (bool tools : { false, true }) {
