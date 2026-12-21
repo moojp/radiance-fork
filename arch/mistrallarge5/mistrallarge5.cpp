@@ -881,11 +881,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
-    if ((s.n_gdp && s.gdp.n_head_all % world) ||
-        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
-        fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads or %lld routed experts do not "
-                        "split over %d ranks\n", (long long)s.gdp.n_head_all,
-                (long long)s.moe.experts, world);
+    if (s.n_gdp && s.gdp.n_head_all % world) {
+        fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads do not split over %d ranks\n",
+                (long long)s.gdp.n_head_all, world);
         return RAD_E_UNSUPPORTED;
     }
     /* Calibration output (6de746c5): the MTP layer joins the calibrated tail when its index sits
@@ -950,8 +948,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
                         "serving with --kv-cache-dtype bf16 (pass --kv-cache-dtype fp8 for the "
                         "528-byte native cache)\n");
-    if (s.n_moe || m.want_mtp)
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
+    if (s.n_moe || m.want_mtp) {
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg,
+                                                 ctx->expert_split));
+        if (world > 1 && m.moe_cfg.n_expert * world != s.moe.experts)
+            rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld "
+                        "a layer, from %lld", ctx->rank, (long long)m.moe_cfg.n_expert,
+                     (long long)s.moe.experts, (long long)m.moe_cfg.expert_base);
+    }
     /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE. */
     m.moe_cfg.combine = false;
 

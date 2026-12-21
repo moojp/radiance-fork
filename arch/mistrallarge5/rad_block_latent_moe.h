@@ -85,6 +85,7 @@
 
 #include <arch/rad_linear.h>
 #include <arch/rad_block_moe_q.h>
+#include <rad_expert_split.h>
 
 #include <cmath>
 #include <cstdio>
@@ -471,16 +472,26 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
-    /* This rank's even share of whole experts at `world` ranks, or an error naming why not. */
-    static int expert_window(const NemoChonkFfnShape& s, int world, int rank, Config* c) {
-        if (!c || world < 1 || rank < 0 || rank >= world) return RAD_E_INVAL;
-        if (s.experts % world) {
-            fprintf(stderr, "radiance: mistrallarge5: %lld experts do not split evenly over %d ranks\n",
-                    (long long)s.experts, world);
+    /* This rank's whole experts [expert_base, expert_base + n_expert) of the model's: an even
+     * split over `world` ranks, or `split` (RadBuildCtx::expert_split, rad_expert_split.h) when
+     * it names one. Even counts: the quantised grouped GEMM takes two tables by parity. */
+    static int expert_window(const NemoChonkFfnShape& s, int world, int rank, Config* c,
+                             const char* split = nullptr) {
+        if (!c || world < 1 || rank < 0) return RAD_E_INVAL;
+        bool given = false;
+        if (!rad_expert_split(s.experts, world, rank, 2, split, &c->n_expert, &c->expert_base,
+                              &given)) {
+            if (given)
+                fprintf(stderr, "radiance: mistrallarge5: expert-split %s does not split %lld "
+                                "experts over %d ranks (one even count a rank, comma-separated, "
+                                "summing to the model's)\n",
+                        split ? split : "", (long long)s.experts, world);
+            else
+                fprintf(stderr, "radiance: mistrallarge5: %lld experts do not split over %d ranks "
+                                "(an even count of whole experts each)\n",
+                        (long long)s.experts, world);
             return RAD_E_UNSUPPORTED;
         }
-        c->n_expert = s.experts / world;
-        c->expert_base = (int64_t)rank * c->n_expert;
         return RAD_OK;
     }
 

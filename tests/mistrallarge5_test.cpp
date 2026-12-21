@@ -258,6 +258,95 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* `expert-split` gives each rank its own run of whole routed experts, on the trunk and the MTP
+ * head's MoE: the router's scatter carries the rank's window and first global expert, the rank's
+ * weights are named from its window, and a list that does not fit the model is refused. */
+TEST(mistrallarge5_expert_split_splits_experts_and_rejects_invalid_lists) {
+    Chonk f;
+    const int64_t want_n[2] = { 416, 96 };
+    int64_t next = 0;
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.expert_split = "416,96";
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        int n_scatter = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "moe_scatter_inv" && o.op != "moe_scatter") continue;
+            CHECK_EQ(pint(&o, "n_expert"), want_n[rank]);
+            CHECK_EQ(pint(&o, "expert_base"), next);
+            ++n_scatter;
+        }
+        CHECK(n_scatter > 0);
+        const RecOp* rss = find_op(b, "router_sigmoid_topk_scatter");
+        REQUIRE(rss != nullptr);
+        CHECK_EQ(pint(rss, "n_expert"), 512);
+        CHECK_EQ(pint(rss, "n_local"), want_n[rank]);
+        CHECK_EQ(pint(rss, "expert_base"), next);
+        /* Both shortcut MoE blocks of the cut schedule (mixer indices 3 and 5). */
+        for (int l : { 3, 5 }) {
+            auto exp_name = [&](long long e) {
+                return "blk." + std::to_string(l) + ".ffn_gate_up_exps." +
+                       std::to_string(e) + ".weight";
+            };
+            CHECK(find_w(b, exp_name(next)) != nullptr);
+            CHECK(find_w(b, exp_name(next + want_n[rank] - 1)) != nullptr);
+            if (next > 0) CHECK(find_w(b, exp_name(next - 1)) == nullptr);
+            if (next + want_n[rank] < 512)
+                CHECK(find_w(b, exp_name(next + want_n[rank])) == nullptr);
+            const RecMap* mp = find_map(b, exp_name(next));
+            REQUIRE(mp != nullptr);
+            CHECK_EQ(join(mp->src), "layers." + std::to_string(l) + ".experts." +
+                                          std::to_string(next) + ".w1.weight");
+        }
+        if (rank == 0) {
+            RadBuilder bm;
+            native_encs(bm);
+            RadBuildCtx ctxm = build_ctx(rank, 2);
+            ctxm.expert_split = "416,96";
+            ctxm.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&bm, f.meta(), &ctxm), RAD_OK);
+            auto mtp_name = [&](long long e) {
+                return "mtp.blk.9.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            };
+            CHECK(find_w(bm, mtp_name(next)) != nullptr);
+            CHECK(find_w(bm, mtp_name(next + want_n[rank] - 1)) != nullptr);
+            if (next + want_n[rank] < 512)
+                CHECK(find_w(bm, mtp_name(next + want_n[rank])) == nullptr);
+            const RecMap* mp = find_map(bm, mtp_name(next));
+            REQUIRE(mp != nullptr);
+            CHECK_EQ(join(mp->src), "mtp_layers.0.experts." + std::to_string(next) +
+                                          ".w1.weight");
+        }
+        next += want_n[rank];
+    }
+    CHECK_EQ(next, 512);
+
+    /* An explicit even split declares the same graph as no list. */
+    for (int rank = 0; rank < 2; ++rank) {
+        uint64_t h[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            if (i) ctx.expert_split = "256,256";
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            h[i] = graph_hash(b);
+        }
+        CHECK_EQ(h[0], h[1]);
+    }
+
+    for (const char* bad : { "415,97", "300,200", "512", "416,,96" }) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.expert_split = bad;
+        CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
+                 (int)RAD_E_UNSUPPORTED);
+    }
+}
+
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
  * index, a dense FFN's under the `-` index, every MoE tensor of a shortcut block under the MIXER's
  * index and nothing under the `E` index; the top-level embedding, readout, norm and untied head. */
