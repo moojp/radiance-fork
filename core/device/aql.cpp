@@ -5489,24 +5489,54 @@ int pinned_host_numa_node() {
     return env_node;
 }
 
-/* MPOL_PREFERRED | MPOL_F_STATIC_NODES, the policy ROCr's host allocations use. On refusal (seccomp
- * blocking mbind, a node without memory) pages land on the first-touching node, a placement cost
- * only: warn once and continue. */
+/* Policy for pinned host allocations: `memory.pinned-numa-policy` sets dev_pinned_numa_bind
+ * (false = MPOL_PREFERRED, true = MPOL_BIND); RADIANCE_PINNED_NUMA_POLICY answers for tools and
+ * standalone runs. MPOL_BIND forces the kernel to reclaim clean page cache on the target node
+ * instead of spilling pinned DMA pages onto a remote socket when vm.zone_reclaim_mode is 0. */
+std::atomic<int> g_mbind_errno{0};
+
+bool pinned_host_numa_bind() {
+    static const int env_bind = [] {
+        const char* e = std::getenv("RADIANCE_PINNED_NUMA_POLICY");
+        if (!e || !*e) return -1;
+        if (std::strcmp(e, "bind") == 0) return 1;
+        if (std::strcmp(e, "prefer") == 0) return 0;
+        RAD_WARN("device: RADIANCE_PINNED_NUMA_POLICY='%s' is not prefer or bind; keeping prefer", e);
+        return -1;
+    }();
+    if (dev_pinned_numa_bind.load(std::memory_order_relaxed)) return true;
+    if (env_bind == 1) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_INFO("device: pinned host memory binds to its target NUMA node "
+                     "(RADIANCE_PINNED_NUMA_POLICY=bind)");
+        return true;
+    }
+    return false;
+}
+
+/* MPOL_PREFERRED or MPOL_BIND with MPOL_F_STATIC_NODES. On refusal (seccomp blocking mbind, a
+ * node without memory) pages land on the first-touching node, a placement cost only: record errno
+ * for the startup report, warn once and continue. */
 void prefer_numa_node(void* p, int64_t len, int node) {
     constexpr int kMaxNodes = 1024;
     constexpr int kBits = 8 * (int)sizeof(unsigned long);
     if (node < 0 || node >= kMaxNodes) return;
     unsigned long mask[kMaxNodes / kBits] = {};
     mask[node / kBits] |= 1ul << (node % kBits);
-    constexpr int kMpolPreferred = 1, kMpolStaticNodes = 1 << 15;
-    if (::syscall(SYS_mbind, p, (unsigned long)len, kMpolPreferred | kMpolStaticNodes, mask,
+    const bool bind = pinned_host_numa_bind();
+    constexpr int kMpolPreferred = 1, kMpolBind = 2, kMpolStaticNodes = 1 << 15;
+    const int mode = (bind ? kMpolBind : kMpolPreferred) | kMpolStaticNodes;
+    if (::syscall(SYS_mbind, p, (unsigned long)len, mode, mask,
                   (unsigned long)kMaxNodes + 1, 0u) == 0)
         return;
+    const int err = errno;
+    g_mbind_errno.store(err, std::memory_order_relaxed);
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
-        RAD_WARN("device: pinned host memory could not prefer NUMA node %d, the one nearest the "
-                 "card (mbind: %s); its pages land on whichever node touches them first", node,
-                 std::strerror(errno));
+        RAD_WARN("device: pinned host memory could not %s NUMA node %d (mbind: %s); its pages "
+                 "land on whichever node touches them first",
+                 bind ? "bind to" : "prefer", node, std::strerror(err));
 }
 
 /* With transparent huge pages off, pinned ranges get 4 KiB pages whatever they advise. Warned
@@ -5914,6 +5944,78 @@ const char* chain_blocked_why() {
     return nullptr;
 }
 
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno) {
+    if (target_node) *target_node = -1;
+    if (spilled_node) *spilled_node = -1;
+    if (total_bytes) *total_bytes = 0;
+    if (spilled_bytes) *spilled_bytes = 0;
+    if (mbind_errno) *mbind_errno = g_mbind_errno.load(std::memory_order_relaxed);
+    if (!G().ok) return;
+
+    const int target = pinned_host_numa_node();
+    if (target_node) *target_node = target;
+
+    std::vector<std::pair<uintptr_t, int64_t>> ranges;
+    {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        ranges.reserve(g_pinned.size());
+        for (const auto& [addr, rec] : g_pinned) {
+            if (!rec.pool && rec.len > 0) ranges.emplace_back(addr, rec.len);
+        }
+    }
+    if (target < 0 || ranges.empty()) return;
+
+    constexpr size_t kBatch = 4096;
+    constexpr int64_t kStep = (int64_t)RAD_ALIGN_POOL;
+    std::vector<void*> ptrs;
+    std::vector<int64_t> spans;
+    std::vector<int> nodes;
+    ptrs.reserve(kBatch);
+    spans.reserve(kBatch);
+    nodes.reserve(kBatch);
+
+    int64_t total = 0;
+    int64_t spilled = 0;
+    std::map<int, int64_t> by_node;
+
+    auto flush = [&]() {
+        if (ptrs.empty()) return;
+        nodes.assign(ptrs.size(), -1);
+        if (::syscall(SYS_move_pages, 0, (unsigned long)ptrs.size(), ptrs.data(),
+                      nullptr, nodes.data(), 0) == 0) {
+            for (size_t i = 0; i < ptrs.size(); ++i) {
+                total += spans[i];
+                if (nodes[i] >= 0 && nodes[i] != target) {
+                    spilled += spans[i];
+                    by_node[nodes[i]] += spans[i];
+                }
+            }
+        }
+        ptrs.clear();
+        spans.clear();
+    };
+
+    for (const auto& [addr, len] : ranges) {
+        const int64_t step = len >= kStep ? kStep : 4096;
+        for (int64_t off = 0; off < len; off += step) {
+            ptrs.push_back(reinterpret_cast<void*>(addr + (uintptr_t)off));
+            spans.push_back(std::min(step, len - off));
+            if (ptrs.size() == kBatch) flush();
+        }
+    }
+    flush();
+
+    int worst_node = -1;
+    int64_t worst_bytes = 0;
+    for (const auto& [nd, b] : by_node) {
+        if (b > worst_bytes) { worst_bytes = b; worst_node = nd; }
+    }
+    if (total_bytes) *total_bytes = total;
+    if (spilled_bytes) *spilled_bytes = spilled;
+    if (spilled_node) *spilled_node = worst_node;
+}
+
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n) {
     Stream* s = ours(stream);
     if (!s || !src || !dst || !seen || !s->chain_ctr || bytes == 0 || (bytes & 15)) return RAD_E_INVAL;
@@ -6303,6 +6405,14 @@ bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 bool copy_lists_on_engine(int) { return false; }
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno) {
+    if (target_node) *target_node = -1;
+    if (spilled_node) *spilled_node = -1;
+    if (total_bytes) *total_bytes = 0;
+    if (spilled_bytes) *spilled_bytes = 0;
+    if (mbind_errno) *mbind_errno = 0;
+}
 }  // namespace aql
 }  // namespace rad
 

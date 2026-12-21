@@ -811,10 +811,15 @@ Fleet::Fleet(FleetConfig fc)
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    dev_pinned_numa_bind.store(fc_.pinned_numa_bind, std::memory_order_relaxed);
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     if (fc_.pinned_numa_node >= 0)
-        RAD_INFO("memory: pinned host memory prefers NUMA node %d (memory.pinned-numa-node), "
-                 "not the node nearest each card", fc_.pinned_numa_node);
+        RAD_INFO("memory: pinned host memory %s NUMA node %d (memory.pinned-numa-node), "
+                 "not the node nearest each card",
+                 fc_.pinned_numa_bind ? "binds to" : "prefers", fc_.pinned_numa_node);
+    else if (fc_.pinned_numa_bind)
+        RAD_INFO("memory: pinned host memory binds to each card's NUMA node "
+                 "(memory.pinned-numa-policy: bind)");
     bool any = false;
     int64_t head = 0;
     for (const ModelEntry& e : fc_.models) {
@@ -3939,6 +3944,7 @@ std::string Fleet::reload() {
     }
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    dev_pinned_numa_bind.store(fc_.pinned_numa_bind, std::memory_order_relaxed);
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     for (const ModelEntry& e : fc_.models)
         if (e.pin || e.preload == ModelEntry::Preload::Yes) demand(e.name);

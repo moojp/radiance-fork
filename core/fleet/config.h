@@ -159,9 +159,13 @@ struct FleetConfig {
      * host-headroom-mib and the floor plus what loads in flight will pin. */
     int64_t     host_floor_mib = kDefaultHostFloorMib;
     std::string disk_tier;
-    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
-     * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
+    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers (or binds
+     * to when pinned-numa-policy is bind) in place of the node nearest each card
+     * (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;
+    /* memory.pinned-numa-policy: false = prefer (MPOL_PREFERRED, default), true = bind
+     * (MPOL_BIND, forces local page-cache reclaim instead of remote-socket spill). */
+    bool        pinned_numa_bind = false;
     /* memory.keep-sweep-buffers: whether to retain the ~1.5 GiB pinned weight-loader sweep
      * staging pool (`g_sweep_kept`) between model loads for faster hot-swapping. Unset
      * (`std::nullopt`, default): enabled when the fleet declares more than one model, disabled

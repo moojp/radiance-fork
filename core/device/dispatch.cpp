@@ -944,6 +944,13 @@ std::string dev_pci_address(int device) {
 std::atomic<int64_t> dev_stuck_exit_ms{60000};
 std::atomic<bool> dev_engine_ready{false};
 std::atomic<int> dev_pinned_numa_node{-1};
+std::atomic<bool> dev_pinned_numa_bind{false};
+PinnedNumaStats dev_pinned_numa_stats() {
+    PinnedNumaStats s;
+    aql::pinned_numa_stats(&s.target_node, &s.spilled_node, &s.total_bytes, &s.spilled_bytes,
+                           &s.mbind_errno);
+    return s;
+}
 int64_t dev_stuck_ms() {
     const auto f = dev()->stuck_ms;
     return f ? f() : 0;

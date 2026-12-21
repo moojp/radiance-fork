@@ -112,7 +112,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |
 | `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
 | `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
-| `pinned-numa-node` | nearest card | NUMA node preference for pinned host pools |
+| `pinned-numa-node` | nearest card | NUMA node preference (or binding) for pinned host pools |
+| `pinned-numa-policy` | `prefer` | `prefer` (`MPOL_PREFERRED`) or `bind` (`MPOL_BIND` to reclaim clean local page cache instead of spilling to a remote NUMA node) |
 
 #### `scheduler:` (fleet & concurrency)
 | Key | Default | Purpose |

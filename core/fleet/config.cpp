@@ -344,7 +344,7 @@ private:
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "host-floor-mib" || key == "disk-tier" ||
                                   key == "card-headroom-mib" || key == "pinned-numa-node" ||
-                                  key == "keep-sweep-buffers"))
+                                  key == "pinned-numa-policy" || key == "keep-sweep-buffers"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -444,6 +444,14 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             out->pinned_numa_node = (int)node;
             continue;
         }
+        if (k == "pinned-numa-policy") {
+            std::string pol;
+            if (int s = scalar_text(it, &pol); s < 0) return s;
+            if (pol == "prefer") out->pinned_numa_bind = false;
+            else if (pol == "bind") out->pinned_numa_bind = true;
+            else return fail(it.node, it.path + ": expected prefer or bind");
+            continue;
+        }
         /* The upper bound is the device's own ceiling on queues a card holds ahead of its streams
          * (fleet.cpp kMaxQueuesAhead); a card holds no more whatever this says. */
         if (k == "queue-reserve") {
@@ -479,6 +487,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             valid.push_back("disk-tier");
             valid.push_back("card-headroom-mib");
             valid.push_back("pinned-numa-node");
+            valid.push_back("pinned-numa-policy");
             valid.push_back("queue-reserve");
             valid.push_back("keep-sweep-buffers");
             return refuse_key(it, "memory", "memory", valid);
@@ -1351,6 +1360,9 @@ void print_reference(FILE* to) {
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
         "                                       (default: the node nearest each card)\n"
+        "  pinned-numa-policy: prefer|bind      mbind policy for pinned host memory (prefer): bind\n"
+        "                                       uses MPOL_BIND so clean page cache is reclaimed on\n"
+        "                                       the target node instead of spilling to a remote node\n"
         "  keep-sweep-buffers: true|false       retain the ~1.5 GiB pinned loader staging pool between\n"
         "                                       model loads for faster hot-swaps (default: true when\n"
         "                                       more than one model is declared, false for one model)\n");
