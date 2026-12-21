@@ -241,7 +241,7 @@ struct WideWrite {
     bool       fused_ar = false;
 
     static bool can_fuse_ar(RadBuilder* b, const Geom& g, const WideResid::Config& c) {
-        return g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
+        return (g.world == 2 || g.world == 8) && g.wire_exact && (g.n_embd & 7) == 0 &&
                c.streams >= 1 && c.streams <= 8 && rad_op_declared(b, "ar_wres_write") != 0;
     }
 
@@ -291,8 +291,13 @@ struct WideWrite {
                                     RAD_STR("dtype", "bf16") };
             op = rad_decl_op(b, "wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
         }
-        if (u2) op = rw(b, op, { u, u2, S }, { S });
-        else    op = rw(b, op, { u, S }, { S });
+        if (fused_ar && g.world == 8) {
+            if (u2) op = rw(b, op, { u, u2, S }, { S, u });
+            else    op = rw(b, op, { u, S }, { S, u });
+        } else {
+            if (u2) op = rw(b, op, { u, u2, S }, { S });
+            else    op = rw(b, op, { u, S }, { S });
+        }
         return op ? RAD_OK : RAD_E_INVAL;
     }
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
@@ -369,9 +374,10 @@ struct WideJunction {
                 ins[nin++] = wr->u;
                 if (wr->u2) ins[nin++] = wr->u2;
                 ins[nin++] = rd0->S;
-                rad_buf outs[7];
+                rad_buf outs[8];
                 int nout = 0;
                 outs[nout++] = rd0->S;
+                if (g.world == 8) outs[nout++] = wr->u;
                 outs[nout++] = rd0->out_act.cq();
                 outs[nout++] = rd0->out_act.cs();
                 if (rd0->out_act.x) outs[nout++] = rd0->out_act.x;

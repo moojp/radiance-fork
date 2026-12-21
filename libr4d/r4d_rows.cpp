@@ -2300,6 +2300,22 @@ static const RadConstraint cArWresWriteReadHadQuantIq8r[] = {
     C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+static const RadConstraint cArWresWrite8[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 8),
+    C_P2P,
+};
+static const RadConstraint cArWresWriteReadHadQuantI8g8[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_LE("n", 24576),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"), C_EQ("world_size", 8),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormHadQuantI8g8[] = {
+    C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_LE("n", 4096),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 8),
+    C_P2P,
+};
 /* The same at four ranks, with the wide family's handshake (r4d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
@@ -6002,6 +6018,24 @@ ROW_DEV("ar_wres_write_read_had_quant_iq8r", "ar_wres_write_read_had_quant_i8g",
     "bf16 streams and branch inputs, f32 or bf16 logits and gains, int8 codes + f32 scales per (row, 256 columns) + optional unrotated bf16 out for 1 or 2 read ports",
     R4D_PRIO_ONLY, cArWresWriteReadHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_wres_write_read_had_quant_i8g),
 
+ROW_DEV("ar_wres_write_8rank", "ar_wres_write", "norm",
+    "eight-rank exact P2P all-reduce fused with NemoChonk wide-residual write (M <= 32 single chained kernel; M > 32 coded two-shot + wres_write)",
+    "exactly 8 ranks, peer-accessible; exact wire; n a multiple of 8, streams 1..8",
+    "bf16 streams and branch inputs, f32 or bf16 logits; ascending-rank fp32 fold",
+    R4D_PRIO_ONLY, cArWresWrite8, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_8rank, nullptr, nullptr, nullptr, r4d_shape_wres_write),
+
+ROW_DEV("ar_wres_write_read_had_quant_i8g_8rank", "ar_wres_write_read_had_quant_i8g", "quant",
+    "eight-rank exact P2P all-reduce fused with NemoChonk wide-residual write and 1- or 2-port read + RMSNorm + FWHT128 + group-128 int8 quantisation (M <= 32 single chained kernel; M > 32 coded two-shot + wres_write + wres_read)",
+    "exactly 8 ranks, peer-accessible; exact wire; n a multiple of 128 (<= 24576), streams 1..8, group 128",
+    "bf16 streams and branch inputs, f32 or bf16 logits and gains, int8 codes + f32 scales + optional bf16 out for 1 or 2 ports",
+    R4D_PRIO_ONLY, cArWresWriteReadHadQuantI8g8, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_had_quant_i8g_8rank, nullptr, nullptr, nullptr, r4d_shape_ar_wres_write_read_had_quant_i8g),
+
+ROW_DEV("ar_rmsnorm_had_quant_i8g_8rank", "ar_rmsnorm_had_quant_i8g", "quant",
+    "eight-rank exact P2P all-reduce fused with RMSNorm + FWHT128 + group-128 int8 quantisation (M <= 32 single chained kernel; M > 32 coded two-shot + rmsnorm_had_quant_i8g)",
+    "exactly 8 ranks, peer-accessible; exact wire; n a multiple of 128 (<= 4096), group 128; x unpitched; residual null",
+    "bf16 in, int8 codes + f32 scales + optional unrotated bf16 out; ascending-rank fp32 fold",
+    R4D_PRIO_ONLY, cArRmsNormHadQuantI8g8, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g_8rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g),
+
 ROW_DEV("ar_gather_hc_write", "ar_gather_hc_write", "norm",
     "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message, and then reduces and writes exactly as ar_hc_write does",
     "exactly 2 ranks; n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream pitch a multiple of 8; hc 2..8; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs M*n to be a multiple of 64 and builds its slot table in LDS, widening the grid until a block's table fits",
@@ -6845,6 +6879,7 @@ extern "C" int rad_kernel_chain(int i) {
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write", "ar_wres_write",
         "ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_iq8r",
+        "ar_wres_write_8rank", "ar_wres_write_read_had_quant_i8g_8rank", "ar_rmsnorm_had_quant_i8g_8rank",
         "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
          * one-shot and register forms chain; the gather's inverse-table form stays plain */

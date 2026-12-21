@@ -49,3 +49,27 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     long stage, long gate, long gate_ctr,
     int ports, int group, int chain, int coded,
     long stream);
+
+extern "C" int r4d_ar_wres_8rank_bf16_add_inplace(void* u, const void* u2, long n_elem,
+                                                  long stream);
+
+extern "C" int r4d_ar_wres_write_read_had_quant_i8g_8rank(
+    const R4dArWresI8gArgs* args, const long* peer_scratch, const long* peer_flags,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16, int rank, int nblocks,
+    int drain, int acq, int pub, int ports, int chain, long stream);
+
+extern "C" int r4d_ar_wres_write_8rank(
+    const void* u, const void* u2, const void* wl, const void* rl, uint16_t* s_buf, int M, int n,
+    int ns, long sld, int wbf16, long wst, int rbf16, long rst, float mf, const long* peer_scratch,
+    const long* peer_flags, long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    int rank, int nblocks, int drain, int acq, int pub, int chain, long stream);
+
+extern "C" int r4d_ar_rmsnorm_had_quant_i8g_8rank(
+    uint16_t* x_buf, const void* w_gain, uint8_t* q_out, float* sc_out, uint16_t* y_out, int M,
+    int n, long qld, long scld, long yld, int yvec, int wf32, float eps, float wadd,
+    const long* peer_scratch, const long* peer_flags, long my_scratch, long my_flags, long seq_ctrs,
+    long slot_stride16, int rank, int nblocks, int drain, int acq, int pub, int chain,
+    long stream);
+
+extern "C" int r4d_wres_write_read_had_quant_i8g_local(const R4dArWresI8gArgs* args, int ports,
+                                                       int chain, long stream);

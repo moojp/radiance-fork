@@ -735,7 +735,7 @@ struct NemoChonkMoe {
         const char* fc2_src = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out, { fc2_src }));
         const bool ln_bf16 = cfg.ln_probed && !fc2.probed_i8;
-        const bool fuse_ar_ln = !ln_bf16 && g.world == 2 && w.ln.q8_fed && w.ln.q8_rot &&
+        const bool fuse_ar_ln = !ln_bf16 && (g.world == 2 || g.world == 8) && w.ln.q8_fed && w.ln.q8_rot &&
                                 w.ln.cq() && w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
         if (fuse_ar_ln) ms.cfg.no_reduce = 1;
@@ -761,7 +761,7 @@ struct NemoChonkMoe {
             if (!w_lnorm) return RAD_E_INVAL;
             if (fuse_ar_ln) {
                 const int64_t gmax = std::min<int64_t>(pass_rows(g, cfg), 64);
-                if (rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
+                if (g.world == 2 && rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
                     const rad_buf idx_buf = moe.scatter_inv ? w.moe.inv : w.moe.sorted;
                     const RadParam gps[] = {
                         RAD_RANGE("M", 1, gmax),

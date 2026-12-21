@@ -153,6 +153,7 @@ set(R4D_UNITS
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
   "r4d_ar_wres_i8g|"
+  "r4d_ar_wres_8rank|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
