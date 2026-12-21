@@ -1320,6 +1320,7 @@ struct Config {
     /* geometric-backoff | tip-only | keep-all. §19.1 records the default as unmeasured;
      * core/mem/prefix.h ships the two extremes so they can be compared. */
     std::string checkpoint_policy = "geometric-backoff";
+    int64_t checkpoint_protect_from = 0;  /* full-store preference in tokens, 0 for plain LRU */
 
     /* ---------------- IDLE SESSION TIERS (spec §7.3) ----------------
      *

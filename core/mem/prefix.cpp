@@ -276,6 +276,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     }
 
     interval_ = checkpoint_interval;
+    protect_from_ = cfg.checkpoint_protect_from;
     /* A window snapshot is state too: a hit is reusable only at a checkpoint, whose slot carries
      * the window behind it (KVManager::has_window_snapshot). */
     if (kv->has_window_snapshot() && interval_ > 0) has_linear_ = true;
@@ -1552,17 +1553,34 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         if (kv_->alloc_checkpoint(&slot) < 0) {
             /* Evict the least recently used snapshot, where a use is its reservation or a lookup
              * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). A tip gets
+             * restores from the slot ahead of the step; the save lands in it after). By default a tip gets
              * no protection beyond its recency: sessions are request ids, and a client that
              * rewrites its last message leaves one tip per turn that no later turn reaches, while
              * the anchor every turn resumes from is used each turn. */
+            /* An outstanding save cannot replace the last usable tip. Find committed
+             * tips once, including those held this step, before filtering victims. */
+            std::unordered_map<uint64_t, int64_t> tips;
+            if (protect_from_ > 0) {
+                for (const auto& entry : ck_by_prefix_) {
+                    const Ckpt& c = entry.second;
+                    if (!c.valid || c.slot < 0 || c.pos < protect_from_) continue;
+                    auto& tip = tips[c.session];
+                    tip = std::max(tip, c.pos);
+                }
+            }
             const Ckpt* victim = nullptr;
+            const Ckpt* fallback = nullptr;
             for (const auto& kvp : ck_by_prefix_) {
                 if (handed(kvp.first) || reserved(kvp.first) ||
                     kv_->checkpoint_pinned(kvp.second.slot))
                     continue;
-                if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
+                const Ckpt& c = kvp.second;
+                const bool prefer = protect_from_ > 0 && c.valid && c.slot >= 0 &&
+                    c.pos >= protect_from_ && (c.resumed || c.pos == tips.at(c.session));
+                const Ckpt*& oldest = prefer ? fallback : victim;
+                if (!oldest || c.used < oldest->used) oldest = &c;
             }
+            if (!victim) victim = fallback;
             if (!victim) {
                 ++stats_.ckpt_refused;
                 RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "
@@ -1571,7 +1589,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
                 return RAD_E_FULL;
             }
             RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
-                      "as the least recently used, unused for %.1f s", (long long)victim->pos,
+                      "by overflow policy, unused for %.1f s", (long long)victim->pos,
                       (unsigned long long)victim->session,
                       is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
             const BlockHash vh = victim->prefix;

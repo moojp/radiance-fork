@@ -715,6 +715,7 @@ private:
     bool        enabled_ = false;
     int64_t     block_size_ = 0;
     int64_t     interval_ = 0;
+    int64_t     protect_from_ = 0;
     std::vector<int32_t> groups_;         /* paged groups this cache indexes */
     bool demotable_ = false;              /* the host tier can hold every group in an entry */
     std::vector<int32_t> per_;            /* blocks of groups_[i] an entry holds */

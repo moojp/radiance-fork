@@ -1148,6 +1148,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    nearest at the deepest snapshot, up to a chunk less to\n"
                 "                                    re-prefill",
                 &Config::prefix_exact, "exact", "nearest"),
+        opt_int("--checkpoint-protect-from", "N",
+                "prefer keeping tips and resumed checkpoints at or beyond N tokens on overflow (0 disables)",
+                &Config::checkpoint_protect_from, 0, INT64_MAX),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
                 &Config::checkpoint_policy, { "geometric-backoff", "tip-only", "keep-all" },

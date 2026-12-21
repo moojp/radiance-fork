@@ -3288,6 +3288,50 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
     CHECK_EQ(f.pc.stats().ckpt_evictions, 2ll);
 }
 
+TEST(checkpoint_overflow_can_prefer_a_long_committed_tip) {
+    for (int floor : { 0, 128, 129 }) {
+        Fixture f;
+        f.cfg.checkpoint_protect_from = floor;
+        CHECK_OK(f.build(true, 3));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        const auto a = tok_run(5151, 208);
+        const auto hs = chain_of(a);
+        publish(f, 1, a, 192);
+        ckpt_at(f, 1, hs, 128);
+        ckpt_at(f, 2, chain_of(tok_run(8000, 64)), 64);
+        f.pc.begin_step();
+        int32_t pending = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 192, hs[11], &pending));
+        ckpt_at(f, 3, chain_of(tok_run(9000, 64)), 64);
+        const auto hit = f.pc.probe_hit(a, {});
+        CHECK_EQ(hit.n_attn_tokens, 192);
+        CHECK_EQ(hit.n_linear_tokens, floor == 128 ? 128 : 0);
+        CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+    }
+}
+
+TEST(checkpoint_overflow_prefers_a_resumed_anchor_but_falls_back_to_lru) {
+    Fixture f;
+    f.cfg.checkpoint_protect_from = 64;
+    CHECK_OK(f.build(true, 3));
+    f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto a = tok_run(5151, 208);
+    const auto hs = chain_of(a);
+    publish(f, 1, a, 192);
+    ckpt_at(f, 1, hs, 64);
+    f.pc.begin_step();
+    REQUIRE_EQ(f.pc.lookup(a, {}).n_linear_tokens, 64);
+    f.pc.begin_step();
+    ckpt_at(f, 1, hs, 128);
+    ckpt_at(f, 1, hs, 192);
+    f.pc.begin_step();
+    ckpt_at(f, 2, chain_of(tok_run(8000, 64)), 64);
+    CHECK(f.pc.checkpoints(1) == (std::vector<int64_t>{ 64, 192 }));
+    f.pc.begin_step();
+    ckpt_at(f, 3, chain_of(tok_run(9000, 64)), 64);
+    CHECK(f.pc.checkpoints(1) == (std::vector<int64_t>{ 192 }));
+}
+
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);

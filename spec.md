@@ -1211,6 +1211,13 @@ reservation or a lookup resuming from it. A tip has no further protection: a rew
 leaves one tip per turn that no later turn reaches, while the snapshot every turn resumes from is
 used every turn.
 
+For workloads that return to long, append-only histories after short requests churn the store,
+`checkpoint-protect-from: N` changes only this overflow decision. At or beyond token position
+N it prefers keeping the deepest committed checkpoint per session and any checkpoint previously
+used to resume. It evicts in LRU order within each group, trying other eligible snapshots first.
+This preference never pins a slot or overrides normal retention. It can keep stale tips at the
+expense of useful shorter histories on rewrite-heavy workloads. The default is 0 (disabled).
+
 ### Idle session tiers
 
 A finished turn's prefix stays in the cache, which makes the next turn cheap; its blocks are dead

@@ -713,6 +713,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
         { "--checkpoint-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
+        { "--checkpoint-protect-from", { "32768" } },
         { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
@@ -1550,6 +1551,15 @@ TEST(the_checkpoint_policy_is_one_of_the_three_that_exist) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.checkpoint_policy, std::string("geometric-backoff"));
+}
+
+TEST(checkpoint_overflow_preference_is_opt_in) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK_EQ(c.checkpoint_protect_from, 0);
+    CHECK_EQ(parse({ "--checkpoint-protect-from", "32768" }, &c), RAD_OK);
+    CHECK_EQ(c.checkpoint_protect_from, 32768);
+    CHECK_EQ(parse({ "--checkpoint-protect-from", "-1" }, &c), RAD_E_INVAL);
 }
 
 /* --expert-stats is off until it names a file, and needs one. */
