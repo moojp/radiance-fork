@@ -1739,8 +1739,51 @@ struct ReplyStream::Impl {
                c == '_' || c == '.' || c == '-';
     }
 
+    /* Muse writes a fresh ATEM envelope for each tool, so the text between two
+     * envelopes may be the next assistant channel header. Hold a bounded candidate
+     * until the section opener confirms the transition. Never touch tool arguments
+     * or discard text that is not exactly one header (plus surrounding whitespace). */
+    bool muse_between_sections = false;
+    std::string muse_interstitial;
+
+    static bool muse_tool_header(std::string_view s) {
+        auto skip_ws = [&] { while (!s.empty() && is_ws((unsigned char)s.front())) s.remove_prefix(1); };
+        skip_ws();
+        if (s.starts_with("<|eom|>")) { s.remove_prefix(7); skip_ws(); }
+        constexpr std::string_view ascii = "<|start|>assistant to=";
+        constexpr std::string_view wide = "<｜start｜>assistant to=";
+        if (s.starts_with(ascii)) s.remove_prefix(ascii.size());
+        else if (s.starts_with(wide)) s.remove_prefix(wide.size());
+        else return false;
+        size_t name = 0;
+        while (name < s.size() && is_name_byte((unsigned char)s[name])) ++name;
+        if (!name || s.substr(0, name) == "user" || s.substr(0, name) == "self") return false;
+        s.remove_prefix(name);
+        constexpr std::string_view ascii_msg = "<|message|>";
+        constexpr std::string_view wide_msg = "<｜message｜>";
+        if (s.starts_with(ascii_msg)) s.remove_prefix(ascii_msg.size());
+        else if (s.starts_with(wide_msg)) s.remove_prefix(wide_msg.size());
+        else return false;
+        skip_ws();
+        return s.empty();
+    }
+
+    void muse_end_interstitial(bool next_section) {
+        muse_between_sections = false;
+        if (!muse_interstitial.empty() && !(next_section && muse_tool_header(muse_interstitial)))
+            text_out(muse_interstitial.data(), muse_interstitial.size());
+        muse_interstitial.clear();
+    }
+
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
+        if (muse_between_sections) {
+            if (n <= kHoldWindow - muse_interstitial.size()) {
+                muse_interstitial.append(p, n);
+                return;
+            }
+            muse_end_interstitial(false);
+        }
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
@@ -1899,6 +1942,7 @@ struct ReplyStream::Impl {
     }
 
     void open_section() {
+        if (muse_between_sections) muse_end_interstitial(true);
         if (section_active) { lenient(); return; }
         section_active = true;
         section_calls_at_open = calls;
@@ -1909,6 +1953,7 @@ struct ReplyStream::Impl {
         if (calls == section_calls_at_open) lenient();
         complete_section_call();
         section_active = false;
+        muse_between_sections = F.f.name == "plugin:museglimmer" && calls > section_calls_at_open;
     }
 
     /* A section close before call_end leaves the last call incomplete: it must never be exposed
@@ -2830,10 +2875,12 @@ struct ReplyStream::Impl {
                     close_section();
                 }
             } else if ((size_t)hit == F.think_open_hit) {
+                if (muse_between_sections) muse_end_interstitial(false);
                 /* A reasoning block opens again, later in the reply. */
                 trail = 0;
                 st = St::ThinkOpenWs;
             } else if ((size_t)hit == F.think_close_hit) {
+                if (muse_between_sections) muse_end_interstitial(false);
                 /* Its close with no block open: not part of the answer. */
                 close_with_no_block();
             }
@@ -4137,6 +4184,7 @@ struct ReplyStream::Impl {
         ds = 0;
         if (think_hold_on) flush_think_hold(true);
         if (!think_text) think_pend.clear();
+        if (muse_between_sections) muse_end_interstitial(false);
         content.finish(msg.content);
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
          * the typed tags without it. Recover that reply here, after content has been read, so a
@@ -4532,7 +4580,7 @@ ReplyHeld ReplyStream::held() const {
                   m.jhi.size() + m.hhdr.size() +
                   (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail
                        ? m.fh.size() : 0) +
-                  m.held.size();
+                  m.held.size() + m.muse_interstitial.size();
     return h;
 }
 

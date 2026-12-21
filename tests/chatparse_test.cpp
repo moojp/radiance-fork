@@ -3500,6 +3500,38 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+TEST(muse_separate_tool_sections_do_not_leak_channel_headers) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    auto section = [](const char* path) {
+        return std::string("<atem:function_calls>\n<atem:invoke name=\"read\">\n") +
+               "<atem:parameter name=\"path\">" + path +
+               "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string wide_header = "<|eom|><｜start｜>assistant to=read<｜message｜>";
+    const std::string header = "<|eom|><|start|>assistant to=read<|message|>";
+    const std::string first = " to=self<|message|>Look at it." + header + section("a.txt");
+    const std::string second = section("b.txt");
+    for (const auto& framing : {header, header.substr(7), wide_header}) {
+        const auto reply = first + "\n" + framing + "\n" + second;
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, std::string());
+        CHECK_EQ(m.reasoning, std::string("Look at it."));
+        REQUIRE_EQ(m.calls.size(), (size_t)2);
+        for (const auto& call : m.calls) {
+            CHECK_EQ(call.name, std::string("read"));
+            CHECK(call.closed);
+        }
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+        CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"b.txt\"}"));
+        CHECK(stream_all(*rp, reply).empty());
+    }
+    for (const auto& tail : {std::string("Keep this text."), header + " as literal text"}) {
+        CHECK_EQ(reply_parse(*rp, first + tail).content, std::string("\n") + tail);
+        CHECK(stream_all(*rp, first + tail).empty());
+    }
+}
+
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {
