@@ -3394,7 +3394,7 @@ TEST(op_vocabulary) {
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
-        "attn_paged", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "attn_paged", "sculpt_attn", "sculpt_select", "sculpt_attn_sel", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
         "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
@@ -3533,7 +3533,7 @@ TEST(op_vocabulary) {
     CHECK_EQ(kern("gdn_chunk_scan")->n_constraints, 0);
     int constrained = 0;
     for (int i = 0; i < api().kernel_count(); ++i) constrained += api().kernel_at(i)->n_constraints > 0;
-    CHECK_EQ(constrained, 6);   /* the paged-block rows (attn_paged_rel among them) and kv_store */
+    CHECK_EQ(constrained, 9);   /* the paged-block rows (attn_paged_rel, sculpt_* among them) and kv_store */
 }
 
 TEST(rope_offset_and_inverse_rotate_subband_and_recover_input) {
@@ -15915,6 +15915,28 @@ std::vector<Geo> geometries() {
         G("attn_paged", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2).i("block_size", 4)
                                     .i("causal", 1).i("window", 0).s("q_dtype", "f32")
                                     .s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)),
+        /* Sculpt-E sparse prefill: same paged layout as attn_paged, small
+         * page/segment geometry so the sweep exercises selection. */
+        G("sculpt_attn", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                     .i("block_size", 4).i("causal", 1).i("window", 0)
+                                     .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
+                                     .i("ctx", 9).i("page_size", 4).i("seg_pages", 4)
+                                     .i("hot_pages", 1).i("local_pages", 2).i("x_permille", 60)
+                                     .i("f_per1024", 512).i("seed", 0)
+                                     .i("dense_kv_threshold", 32).i("dense_from", -1)),
+        G("sculpt_select", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                       .i("block_size", 4).s("q_dtype", "f32")
+                                       .s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)
+                                       .i("page_size", 4).i("seg_pages", 4).i("hot_pages", 1)
+                                       .i("local_pages", 2).i("x_permille", 60)
+                                       .i("f_per1024", 512).i("seed", 0)
+                                       .i("dense_kv_threshold", 32).i("dense_from", -1)),
+        G("sculpt_attn_sel", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                         .i("block_size", 4).s("q_dtype", "f32")
+                                         .s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)
+                                         .i("page_size", 4).i("seg_pages", 4).i("hot_pages", 1)
+                                         .i("local_pages", 2).i("dense_kv_threshold", 32)
+                                         .i("dense_from", -1)),
         G("attn_paged_anchor_window", "q_len", 3,
           a.i("q_len", R).i("head_dim", 8).i("gqa", 2).i("block_size", 4).i("causal", 1)
            .i("window", 4).s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)),

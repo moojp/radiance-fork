@@ -1636,6 +1636,74 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
 }
 
 SHAPE_FN(attn_paged) { return ref_attn_paged_shape_impl(p, n_p, operand, out, "attn_paged"); }
+/* Same operand layout as attn_paged; the Sculpt parameters do not change
+ * any extent. (The i8 cache is likewise undescribed here, as for
+ * attn_paged: a row's two f16 scales cannot be drawn at random.) */
+SHAPE_FN(sculpt_attn) { return ref_attn_paged_shape_impl(p, n_p, operand, out, "sculpt_attn"); }
+
+/* sculpt_select's outputs are selection tables, not activations: hot
+ * positions within a segment and expansion page ids per query page.
+ * The geometry uses the same q/kv/block-table description as
+ * attn_paged, then the three tables sized from ctx. */
+SHAPE_FN(sculpt_select) {
+    const int64_t M = G("q_len"), hd = G("head_dim"), bs = GD("block_size", 16);
+    const int64_t gqa = GD("gqa", 1), nh = GD("n_head", gqa);
+    const int64_t BN = GD("page_size", 128), Gp = GD("seg_pages", 32), hp = GD("hot_pages", 1);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa || BN <= 0 || Gp <= 0 ||
+        hp < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S = 1;
+    int64_t ctx = G("ctx");
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int64_t max_seg = std::max<int64_t>(ctx / (BN * Gp), 1);
+    const int64_t max_page = (ctx - 1) / BN + 1;
+    const uint32_t Q = act_dt(p, n_p);
+    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
+    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+        return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(Q, { S * M, nh, hd }).t(KV, { max_blocks, kvh, bs, 2 * hd })
+     .idx({ S, max_blocks }, max_blocks)
+     .idx_c({ S }, ctx).skip(2)
+     .i32({ S, kvh, max_seg, BN * hp })
+     .i32({ S, kvh, max_page, 256 })
+     .i32({ S, kvh, max_page })
+     .skip(5);  /* Phase C per-layer caches: optional, ignored by the oracle */
+    return o.finish("sculpt_select", operand, out);
+}
+
+/* sculpt_attn_sel: attn_paged's operands, then the selection tables
+ * sculpt_select writes, then out. */
+SHAPE_FN(sculpt_attn_sel) {
+    const int64_t M = G("q_len"), hd = G("head_dim"), bs = GD("block_size", 16);
+    const int64_t gqa = GD("gqa", 1), nh = GD("n_head", gqa);
+    const int64_t BN = GD("page_size", 128), Gp = GD("seg_pages", 32), hp = GD("hot_pages", 1);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa || BN <= 0 || Gp <= 0 ||
+        hp < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S = 1;
+    int64_t ctx = G("ctx");
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int64_t max_seg = std::max<int64_t>(ctx / (BN * Gp), 1);
+    const int64_t max_page = (ctx - 1) / BN + 1;
+    const uint32_t Q = act_dt(p, n_p);
+    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
+    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+        return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(Q, { S * M, nh, hd }).t(KV, { max_blocks, kvh, bs, 2 * hd })
+     .idx({ S, max_blocks }, max_blocks)
+     .idx_c({ S }, ctx).skip(3)
+     .i32({ S, kvh, max_seg, BN * hp })
+     .i32({ S, kvh, max_page, 256 })
+     .i32({ S, kvh, max_page })
+     .t(Q, { S * M, nh, hd });
+    return o.finish("sculpt_attn_sel", operand, out);
+}
 SHAPE_ALIAS(attn_paged_anchor_window, attn_paged)
 
 /* attn_paged's operands and its tree's parents, each row an ordinary causal one (-2): a drawn

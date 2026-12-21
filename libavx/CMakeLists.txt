@@ -52,6 +52,7 @@ set(AVX_KERNEL_SRC
   avx_sparse_kv.cpp
   avx_ggml.cpp
   avx_attn.cpp
+  avx_sculpt.cpp
   avx_kvstream.cpp
   avx_pixtral.cpp
   avx_ds41.cpp

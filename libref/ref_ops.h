@@ -206,6 +206,9 @@ REF_OP_DECL(ref_logits_gemm);
 
 /* ---- attention */
 REF_OP_DECL(ref_attn_paged);
+REF_OP_DECL(ref_sculpt_attn);
+REF_OP_DECL(ref_sculpt_select);
+REF_OP_DECL(ref_sculpt_attn_sel);
 REF_OP_DECL(ref_attn_paged_anchor_window);
 REF_OP_DECL(ref_attn_paged_tree);
 REF_OP_DECL(ref_attn_paged_sink);
