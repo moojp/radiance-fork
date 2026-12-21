@@ -337,7 +337,7 @@ typedef struct RadBuildCtx {
     int      draft_head_off;
     /* --expert-split: the routed experts a layer each rank holds, comma-separated counts in rank
      * order ("104,88,104,88"), for a plugin that gives each rank whole experts
-     * (arch/common/rad_expert_split.h). Null or empty: the even split. A plugin without expert
+     * (rad_expert_split.h). Null or empty: the even split. A plugin without expert
      * parallelism ignores it. */
     const char* expert_split;
     /* --dspark-walk: nonzero asks a DSpark drafter to walk its Markov tables over the whole

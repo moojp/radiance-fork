@@ -1723,7 +1723,7 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */

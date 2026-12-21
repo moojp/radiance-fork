@@ -28,7 +28,7 @@
 #include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 #include <cstdio>
 #include <memory>
 

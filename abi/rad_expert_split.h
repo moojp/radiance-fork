@@ -1,6 +1,11 @@
 /* rad_expert_split.h -- how many routed experts each rank holds, for a model that gives each rank
  * whole experts (expert parallelism: MoeQ::Config::n_expert and expert_base).
  *
+ * Header-only C++ shared by the core and the architecture plugins (both see abi/ through
+ * radiance::abi), not one of the C ABI struct headers: the core must agree with the plugins on the
+ * split, and abi/ is the one interface directory they share. (It lived in arch/common/, which the
+ * core may not reach into.)
+ *
  * By default every rank holds n_expert / world. `list` (RadBuildCtx::expert_split, the
  * `expert-split` setting) gives every rank's count instead, comma-separated in rank order
  * ("108,84,108,84"): whole experts, in steps of `step` (2 where the block's quantised GEMM takes two
