@@ -362,6 +362,8 @@
 { "RadChatFormat", "object_args_key", 216, 8 },
 { "RadChatFormat", "message_open", 224, 8 },
 { "RadChatFormat", "content_close", 232, 8 },
+{ "RadChatFormat", "call_channel_open", 240, 8 },
+{ "RadChatFormat", "call_channel_close", 248, 8 },
 { "RadConstraint", "", 0, 32 },
 { "RadConstraint", "key", 0, 8 },
 { "RadConstraint", "op", 8, 4 },

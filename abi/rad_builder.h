@@ -2496,6 +2496,18 @@ typedef struct RadChatFormat {
      * reasoning_anywhere set; anything else is refused. NULL or "": the answer has no close of its
      * own. */
     const char* content_close;
+
+    /* A format whose calls are messages of their own (Muse Glimmer's channels): a call section
+     * follows a header call_channel_open NAME call_channel_close ("to=", "<|message|>"), and a
+     * message after the first opens behind the boundary reasoning_close holds before content_open
+     * ("<|eom|><|start|>assistant "). Read by the grammar of a reply that must call (tool_choice
+     * "required" or a named function): reasoning, if any, runs to the boundary, then a declared
+     * tool's header and its section; parallel calls repeat boundary, header and section. So the
+     * reply can neither answer nor write commentary. Both set, with section_open, content_open
+     * and a reasoning_close that ends in content_open. NULL or "": calls share the reply's
+     * message. */
+    const char* call_channel_open;
+    const char* call_channel_close;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */
