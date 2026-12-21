@@ -2,6 +2,7 @@
 #include "rad_test.h"
 #include "tiny_model.h"
 #include "engine.h"
+#include "fleet/broker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -345,6 +346,99 @@ TEST(merge_auto_slots_what_fits_and_gates_what_merges) {
     CHECK(!refused);
     REQUIRE_EQ(acquire({}, &base), RAD_OK);                           /* the base still serves */
     REQUIRE_EQ(acquire_slot({{"one", 1.0}}, &one, &slot), RAD_OK);
+}
+
+TEST(lora_snapshot_asks_broker_to_reclaim_host_room_when_headroom_is_short) {
+    tiny::TempDir dir("generator-lora-reclaim");
+    REQUIRE(dir.ok());
+    const std::string pipeline = dir / "pipeline", library = dir / "loras";
+    REQUIRE_EQ(::mkdir(pipeline.c_str(), 0700), 0);
+    REQUIRE_EQ(::mkdir(library.c_str(), 0700), 0);
+    const std::string home = generator_test_home();
+    REQUIRE(!home.empty());
+    tiny::QwenImage shape;
+    shape.te_hidden = 128;
+    shape.te_head_dim = 32;
+    shape.te_ffn = 256;
+    REQUIRE(tiny::write_qwen_image(pipeline, shape));
+    const std::string model = dir / "tiny.rad";
+    std::string conversion_log;
+    const int conversion_status = tiny::run({RAD_E2E_CONVERT, pipeline, "-o", model, "--kernels", "libref"},
+        {std::string("RADIANCE_HOME=") + home, "ROCR_VISIBLE_DEVICES=99"},
+        &conversion_log, 60);
+    if (conversion_status != 0) std::fprintf(stderr, "conversion failed (%d):\n%s\n", conversion_status, conversion_log.c_str());
+    REQUIRE_EQ(conversion_status, 0);
+    const std::string path = library + "/local.safetensors";
+    tiny::Rng random(1);
+    const std::string key = "transformer.transformer_blocks.0.attn.to_q";
+    REQUIRE(tiny::write_safetensors(path, {
+        tiny::noise(key + ".lora_A.weight", {1, 128}, random, 0, 1, "F32"),
+        tiny::noise(key + ".lora_B.weight", {128, 1}, random, 0, 1, "F32")}));
+
+    struct RecordingBroker final : rad::VramBroker {
+        int calls = 0;
+        int64_t last_bytes = 0;
+        int64_t last_margin = 0;
+        int grant(const rad::VramAsk&, rad::VramGrant* g, std::string*) override {
+            g->common = (int64_t)2048 << 20;
+            return RAD_OK;
+        }
+        bool reclaim_host_room(int64_t bytes, int64_t margin) override {
+            ++calls;
+            last_bytes = bytes;
+            last_margin = margin;
+            return false;
+        }
+    } broker;
+
+    constexpr int64_t huge_headroom_mib = (int64_t)1 << 30;
+    rad::Config config;
+    config.model = model;
+    config.radiance_home = home;
+    config.kernel_hierarchy = {"libref"};
+    config.accept_reference_kernels = true;
+    config.max_seqs = 2;
+    config.max_ctx = 2048;
+    config.image_gen_max_pixels = 64 * 64;
+    config.prefix_cache = false;
+    config.lora.dir = library;
+    config.lora.max_rank = 2;
+    config.lora.max_loras = 1;
+    config.host_headroom_mib = 0;
+    rad::Engine engine(std::move(config));
+    engine.set_broker(&broker);
+    REQUIRE_EQ(engine.start(), RAD_OK);
+
+    /* With normal headroom, lockable_room passes without asking the broker to reclaim. */
+    int32_t slot = -1;
+    std::shared_ptr<void> hold;
+    std::string note, why;
+    REQUIRE_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(broker.calls, 0);
+    hold.reset();
+
+    /* With headroom above available RAM, snapshot_gen_adapter asks the broker before refusing. */
+    rad::Config tight;
+    tight.model = model;
+    tight.radiance_home = home;
+    tight.kernel_hierarchy = {"libref"};
+    tight.accept_reference_kernels = true;
+    tight.max_seqs = 2;
+    tight.max_ctx = 2048;
+    tight.image_gen_max_pixels = 64 * 64;
+    tight.prefix_cache = false;
+    tight.lora.dir = library;
+    tight.lora.max_rank = 2;
+    tight.lora.max_loras = 1;
+    tight.embedding_placement = rad::TablePlacement::Vram;
+    tight.host_headroom_mib = huge_headroom_mib;
+    rad::Engine tight_engine(std::move(tight));
+    tight_engine.set_broker(&broker);
+    REQUIRE_EQ(tight_engine.start(), RAD_OK);
+    CHECK_EQ(tight_engine.lora_load("explicit", path, &why), RAD_E_NOMEM);
+    CHECK_EQ(broker.calls, 1);
+    CHECK(broker.last_bytes > 0);
+    CHECK_EQ(broker.last_margin, huge_headroom_mib << 20);
 }
 
 int main(int argc, char** argv) {

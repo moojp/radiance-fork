@@ -413,6 +413,9 @@ private:
         int64_t host_margin() override {
             return f->host_floor_ + std::max<int64_t>(f->host_reserve_.load() - m->pools_held.load(), 0);
         }
+        bool reclaim_host_room(int64_t bytes, int64_t margin) override {
+            return f->reclaim_host_room(*m, bytes, margin);
+        }
         int64_t flex_kv_max_tokens() override {
             return m->entry.flex.kv_max_tokens >= 0 ? m->entry.flex.kv_max_tokens : -1;
         }
@@ -608,7 +611,9 @@ private:
      * or their models unload without a disk tier. */
     /* `own` is what `need` may draw on of the reservation that counts it already. */
     bool   make_host_room(int64_t need, const Model* keep, bool force = false, bool unload_parked = false,
-                          bool take_busy = false, int64_t own = 0, bool evict = true);
+                          bool take_busy = false, int64_t own = 0, bool evict = true,
+                          int64_t floor_override = -1);
+    bool   reclaim_host_room(Model& m, int64_t bytes, int64_t margin);
     /* Parked models give back their snapshot stores, in `parked` order, until `need` is free. */
     bool   release_spares(const std::vector<Model*>& parked, int64_t need);
     bool   load_host_room(Model& m, int64_t need, int64_t own = 0, bool reserve = false);
@@ -2329,13 +2334,19 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     return ok;
 }
 
+bool Fleet::reclaim_host_room(Model& m, int64_t bytes, int64_t margin) {
+    return make_host_room(bytes, &m, /*force=*/true, /*unload_parked=*/true, /*take_busy=*/false,
+                          /*own=*/0, /*evict=*/true, std::max<int64_t>(margin, 0));
+}
+
 bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unload_parked, bool take_busy,
-                           int64_t own, bool evict) {
+                           int64_t own, bool evict, int64_t floor_override) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     /* A load is held to the host's floor alone; the budget (--host-mib) is what parks' copies may
      * fill, and pinned tables past it are no reason to clear out the other models. */
+    const int64_t floor = floor_override >= 0 ? floor_override : host_floor_;
     auto fits = [&] {
-        return force ? host_available() - host_reserve_.load() + own - host_floor_ >= need
+        return force ? host_available() - host_reserve_.load() + own - floor >= need
                      : host_room() >= need;
     };
     if (fits()) return true;

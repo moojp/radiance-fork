@@ -627,7 +627,14 @@ int Engine::snapshot_gen_adapter(const std::string& path,
     }
     /* A pageable copy read while the model serves: it keeps this engine's headroom, not the fleet's
      * floor for loads, which the fleet fills host memory down to when it places a large model. */
-    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_headroom_bytes(), false, err)) return RAD_E_NOMEM;
+    const int64_t need = static_cast<int64_t>(revision.bytes);
+    const int64_t margin = host_headroom_bytes();
+    if (!lockable_room(need, 0, margin, false, err)) {
+        if (!broker_) return RAD_E_NOMEM;
+        const bool reclaimed = broker_->reclaim_host_room(need, margin);
+        if (!lockable_room(need, 0, margin, false, err) || !reclaimed) return RAD_E_NOMEM;
+        if (err) err->clear();
+    }
     auto source = std::make_shared<lora::AdapterFile>();
     const int status = source->open_snapshot(path, revision.bytes, err, expected);
     if (status == RAD_E_FULL) return RAD_E_STATE; // File grew after stat, no slot wait can help.

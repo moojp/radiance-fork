@@ -124,6 +124,51 @@ struct FleetHostFloorTestAccess {
         Fleet none(huge);
         CHECK_EQ(none.host_room(), 0);
     }
+
+    static void reclaim_host_room_evicts_parked_without_reserving() {
+        const std::string yaml =
+            "models:\n"
+            "  primary:\n    model: /m/primary.rad\n"
+            "  secondary:\n    model: /m/secondary.rad\n"
+            "  pinned:\n    model: /m/pinned.rad\n    pin: true\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "reclaim-host-room.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, {}, cfg.load_timeout_ms, false);
+
+        Fleet::Model* primary = fleet.find("primary");
+        Fleet::Model* secondary = fleet.find("secondary");
+        Fleet::Model* pinned = fleet.find("pinned");
+        REQUIRE(primary != nullptr && secondary != nullptr && pinned != nullptr);
+        primary->engine = std::make_shared<Engine>(primary->entry.cfg);
+        primary->resident = true;
+        secondary->engine = std::make_shared<Engine>(secondary->entry.cfg);
+        secondary->parked = true;
+        secondary->parked_ns = 10;
+        pinned->engine = std::make_shared<Engine>(pinned->entry.cfg);
+        pinned->parked = true;
+        pinned->parked_ns = 20;
+        pinned->pinned.store(true, std::memory_order_release);
+
+        Fleet::LoadBroker broker;
+        broker.f = &fleet;
+        broker.m = primary;
+
+        /* Already fits with zero margin: returns true without touching parked models. */
+        CHECK(broker.reclaim_host_room(1, 0));
+        CHECK(secondary->engine != nullptr);
+
+        /* Room past what the host has forces eviction of expendable parked models, while keeping
+         * the caller, pinned models and load reservations untouched. */
+        const int64_t huge = (int64_t)1 << 48;
+        CHECK(!broker.reclaim_host_room(huge, (int64_t)4 << 30));
+        CHECK(primary->engine != nullptr);
+        CHECK(pinned->engine != nullptr);
+        CHECK(secondary->engine == nullptr);
+        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        CHECK_EQ(primary->pools_held.load(), 0);
+    }
 };
 
 struct FleetHostFillTestAccess {
@@ -1075,6 +1120,9 @@ TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
 }
 TEST(host_floor_is_the_host_margin) {
     rad::fleet::FleetHostFloorTestAccess::floor_is_the_host_margin();
+}
+TEST(reclaim_host_room_evicts_parked_without_reserving) {
+    rad::fleet::FleetHostFloorTestAccess::reclaim_host_room_evicts_parked_without_reserving();
 }
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();
