@@ -182,11 +182,31 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in |
+| `per-card-budget` | `off` | Under an uneven `expert-split` on cards of different capacity, `on` sizes each card by its own memory; `off` (the default) keeps the smallest card's budget for every rank |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
 | `reasoning-effort-budgets` | `{}` | Per-effective-effort thinking ranges, e.g. `{low: {min-tokens: 64, max-tokens: 1024}}` |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
 | `autodiagnose` | `false` | Run automated self-verification (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exit ([`docs/DIAGNOSE.md`](DIAGNOSE.md)) |
+
+**Per-card budget known limits.** `per-card-budget` re-sizes cards only under
+`placement: expert_tiered`, the one placement that already re-splits per rank; under
+`placement: auto` a per-card world stays on the common (smallest-card) split, because a rank that now fits could pick
+`all_vram` while its peer streams. Three limits are accepted rather than hidden:
+
+- The common weights pool charges the expert slab's spare slots (shadow slots, staging ring, tail
+  pad) on every rank. On a card whose whole expert plane fits, that reserve is not needed by the
+  mover and sits unused inside `vram_weights` (a few hundred MiB); it never blocks an expert from
+  fitting, since the same reserve is what the all-resident cap includes.
+- `gpu-memory-mib` caps the *smallest* card from above (it becomes a common headroom), so under a
+  per-card budget a larger card is sized `its own capacity - that headroom`, not capped at the named
+  figure. Use `gpu-headroom-mib` (or a per-card `card-headroom-mib`) for per-card control.
+- Only the first card of least capacity gets the suggestion line, so a three-card world with two
+  tied smallest cards names one of them. The drafter's own `top_k` is not checked against the split:
+  a model whose draft head routes to more experts than the trunk is refused by the block, not here.
+
+Prefix-cache tier staging and the DSpark KV buffers are charged per card by the same arithmetic
+and have no known defect under a per-card budget.
 
 ### Plugin options
 

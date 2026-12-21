@@ -786,6 +786,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
+        { "--per-card-budget", { "on" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
@@ -1634,6 +1635,37 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         if (st != RAD_E_INVAL) std::fprintf(stderr, "    '%s' was not refused\n", bad);
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
+    }
+}
+
+/* --per-card-budget takes on (opt in: size each card by its own memory under an uneven
+ * --expert-split) or off (the default: the smallest card's budget for every rank); another value is
+ * refused. */
+TEST(the_per_card_budget_flag_accepts_on_or_off_and_refuses_others) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.per_card_budget, std::string("off"));
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--per-card-budget") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).value, std::string("off"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    for (const char* ok : { "on", "off" }) {
+        Config c;
+        CHECK_EQ(parse({ "--per-card-budget", ok }, &c), RAD_OK);
+        CHECK_EQ(c.per_card_budget, std::string(ok));
+        CHECK_EQ(row(c).value, std::string(ok));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "auto", "ON", "smallest", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--per-card-budget", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--per-card-budget"));
     }
 }
 

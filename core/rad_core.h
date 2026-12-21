@@ -1725,6 +1725,11 @@ struct Config {
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
      * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;

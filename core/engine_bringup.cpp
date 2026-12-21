@@ -7,6 +7,10 @@
 #include "engine_priv.h"
 #include <dlfcn.h>
 #include "rad_internal.h"
+/* The expert-split grammar and the routed-expert kernels' contract on a per-rank count
+ * (rad_expert_split_kernel_refusal): a split no kernel can serve is refused at startup, not at the
+ * first request. Shared by the core and the architecture plugins as an ABI header. */
+#include <rad_expert_split.h>
 #include "engine_hostmem.h"
 #include "gpu_family.h"
 #include "hf_model.h"
@@ -1013,6 +1017,24 @@ int Engine::read_metadata() {
     meta_.n_expert        = geti("n_expert", 0);
     meta_.n_expert_used   = geti("n_expert_used", 0);
     meta_.n_expert_shared = geti("n_expert_shared", 0);
+    /* A configured expert-split whose per-rank count no routed-expert kernel accepts is refused
+     * here, at startup, naming the rank, its count and the rule -- not on the first request, where
+     * a rank that refuses mid-step leaves its peers waiting in the all-reduce (a 2-rank world hung
+     * until the 60 s watchdog exited: 506,6 gave rank 1 six experts against top_k 10, and
+     * moe_gemm_mxfp4a8 refuses `top > ne`). A list that does not parse is the block's own refusal
+     * at declare (the block names it); this adds the kernel's floor, which the block does not
+     * check. It runs before load_plugins(), so whether this model's architecture plugin honours
+     * RadBuildCtx::expert_split is not known here; the check therefore applies to every model
+     * with routed experts (n_expert > 0), whether or not its plugin reads the key. */
+    if (meta_.n_expert > 0 && !cfg_.expert_split.empty()) {
+        const std::string why = rad_expert_split_kernel_refusal(
+            meta_.n_expert, cfg_.tp, meta_.n_expert_used, 2, cfg_.expert_split.c_str(),
+            kRadExpertLimitsGroupedGemm);
+        if (!why.empty()) {
+            RAD_ERR("%s: %s", cfg_.model.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
     /* 1 (abi/rad_builder.h): rotary scaling and its type come from the free-form keys. A
@@ -2454,6 +2476,23 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.expert_spare;
+            /* This rank's routed experts under --expert-split, and the least a routed-expert
+             * kernel accepts (2, or the model's top_k: the grouped MXFP4 GEMM refuses top_k >
+             * n_expert). The per-card report names the smaller card's count and suggests the most
+             * it could hold; both stay 0 for an even split, whose division is the block's. */
+            if (wf.routed && meta_.n_expert > 0) {
+                int64_t ne = 0, ne_base = 0;
+                bool given = false;
+                const bool ok = rad_expert_split(
+                    meta_.n_expert, cfg_.tp, r->index, 2,
+                    cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str(),
+                    &ne, &ne_base, &given);
+                /* A configured list's count, not an even split's: the even division is the
+                 * block's own, and the core would be guessing at it. */
+                if (ok && given) f.expert_count = ne;
+                f.expert_least = std::max<int64_t>(2, meta_.n_expert_used);
+            }
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
@@ -2802,6 +2841,28 @@ int Engine::plan() {
         rank_cfg_.assign(ranks_.size(), cfg_);
         kv_planned_tokens_ = 0;
         /* kMiB is shared in core/rad_internal.h. */
+        /* Each card sized by its own memory (core/mem/vram_budget.cpp): on cards of different
+         * capacity under an uneven --expert-split, the larger card's surplus is already in its own
+         * weights pool, so it keeps more experts resident. The cache stays common. This subsume the
+         * arena and named-headroom re-splits below (per_card used each card's own arena and
+         * headroom), so those are skipped; the cheaper-rank KV re-split still layers on top, since
+         * it only shrinks this rank's cache and frees more for its weights. */
+        const bool per_card = !vb.per_card.empty();
+        if (per_card) {
+            for (size_t i = 0; i < ranks_.size() && i < vb.per_card.size(); ++i) {
+                const RankBudget& rb = vb.per_card[i];
+                rank_cfg_[i].vram_weights_mib = rb.weights_mib;
+                rank_cfg_[i].vram_kv_mib      = rb.kv_mib;
+                RAD_INFO("vram: card %d sized by its own memory: weights %lld MiB (the common split "
+                         "gave %lld), kv %lld MiB (common); %s of its experts resident%s",
+                         ranks_[i]->device, (long long)rb.weights_mib,
+                         (long long)cfg_.vram_weights_mib, (long long)rb.kv_mib,
+                         humanb(rb.experts).c_str(),
+                         rb.expert_off > 0
+                             ? fmt(", %s off the card", humanb(rb.expert_off).c_str()).c_str()
+                             : ", all of them");
+            }
+        }
         int64_t kv_max = 0;
         for (const VramFacts& f : facts) kv_max = std::max(kv_max, f.kv_ceiling);
         std::vector<size_t> cheaper;
@@ -2855,8 +2916,9 @@ int Engine::plan() {
                 continue;
             }
             const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+            const int64_t from_mib = rank_cfg_[i].vram_weights_mib;
             const RankSplit rs =
-                vram_budget_rank_split(cfg_.vram_weights_mib, cfg_.vram_kv_mib, need, cap);
+                vram_budget_rank_split(from_mib, cfg_.vram_kv_mib, need, cap);
             if (!rs.resplit) {
                 RAD_INFO("%s; its pools stay the common split: it needs all %lld MiB of the common "
                          "pool to page the common %lld tokens", costs.c_str(),
@@ -2869,7 +2931,7 @@ int Engine::plan() {
             RAD_INFO("%s, so its KV pool pages the common %lld tokens in %lld MiB instead of %lld; "
                      "its weights pool grows %lld -> %lld MiB (every weight resident wants %s)%s",
                      costs.c_str(), (long long)T, (long long)rs.kv_mib, (long long)cfg_.vram_kv_mib,
-                     (long long)cfg_.vram_weights_mib, (long long)rs.weights_mib,
+                     (long long)from_mib, (long long)rs.weights_mib,
                      humanb(cap).c_str(),
                      rs.unusable_mib > 0
                          ? fmt(", and %lld MiB stay unclaimed", (long long)rs.unusable_mib).c_str()
@@ -2877,7 +2939,7 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!per_card && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
                 const int64_t spare = broker_
                     ? (grant.expert_extra.empty() ? 0 : grant.expert_extra[i] / kMiB)
@@ -2916,7 +2978,7 @@ int Engine::plan() {
          * plans no attention buffers) was charged the larger one by the common split. The
          * difference is program arithmetic, not a reading, and goes to its weights pool, up to all
          * of its weights resident: the same move as the KV re-split above. */
-        for (size_t i = 0; i < facts.size() && cfg_.placement == "expert_tiered"; ++i) {
+        for (size_t i = 0; i < facts.size() && !per_card && cfg_.placement == "expert_tiered"; ++i) {
             const int64_t saved = std::max<int64_t>(vb.arena - facts[i].arena, 0) / kMiB;
             const int64_t cap =
                 (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;

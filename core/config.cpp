@@ -1758,6 +1758,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "glm5next). A rank given few enough to hold them all in VRAM\n"
                 "streams none over its link. The ranks with the most take the\n"
                 "cards with the widest links. Empty (default): the even split", &Config::expert_split, "even"),
+        opt_str_enum("--per-card-budget", "MODE",
+                "under an uneven --expert-split on cards of different capacity,\n"
+                "                                    `on` sizes each card by its own memory: a larger card's surplus moves\n"
+                "                                    to its weights pool, so it keeps more experts resident. `off` (the\n"
+                "                                    default) keeps the smallest card's budget for every rank. Equal cards are\n"
+                "                                    unaffected either way",
+                &Config::per_card_budget, { "on", "off" }, "on or off"),
         opt_str("--weight-sidecar", "FILE",
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
