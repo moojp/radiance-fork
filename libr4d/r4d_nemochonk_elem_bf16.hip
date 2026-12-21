@@ -527,10 +527,10 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     };
 
     float ss = 0.0f;
-    uint16_t hx[4][4];
+    uint16_t hx[6][4];
     if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 6; ++t) {
             const long kb = (long)wave + (long)t * kNW;
             if (kb < ng) {
                 read_collapsed(kb * 128 + (long)lane * 4, hx[t]);
@@ -598,7 +598,7 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
 
     if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 6; ++t) {
             const long kb = (long)wave + (long)t * kNW;
             if (kb < ng) emit_group(kb, hx[t]);
         }
@@ -672,10 +672,10 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     };
 
     float ss0 = 0.0f, ss1 = 0.0f;
-    uint16_t hx0[4][4], hx1[4][4];
+    uint16_t hx0[6][4], hx1[6][4];
     if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 6; ++t) {
             const long kb = (long)wave + (long)t * kNW;
             if (kb < ng) {
                 read_both(kb * 128 + (long)lane * 4, hx0[t], hx1[t]);
@@ -761,7 +761,7 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
 
     if constexpr (REG_CACHE) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 6; ++t) {
             const long kb = (long)wave + (long)t * kNW;
             if (kb < ng) {
                 emit_port(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
@@ -1347,7 +1347,7 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream strea
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const bool wf32 = w->dtype == RAD_F32;
-    const bool reg = ng <= 32;
+    const bool reg = ng <= 48;
     const bool chain = nm_chain_ok(a, rows);
     const unsigned grid = nm_grid_blks(rows, chain);
 #define R4D_WRH(WF, REG, CH)                                                                       \
@@ -1420,7 +1420,7 @@ extern "C" int r4d_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream 
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const bool wf32 = w0->dtype == RAD_F32;
-    const bool reg = ng <= 32;
+    const bool reg = ng <= 48;
     const bool chain = nm_chain_ok(a, rows);
     const unsigned grid = nm_grid_blks(rows, chain);
 #define R4D_WRHD(WF, REG, CH)                                                                      \

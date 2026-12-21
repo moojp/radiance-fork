@@ -104,10 +104,11 @@ bool router_valid(const RadTensor& lg, const RadTensor& bias, const RadTensor& i
 }
 
 void router_sigmoid_scores(const RadTensor& lg, const RadTensor& bias, int64_t r, int64_t ne,
-                           float* prob, float* ranked) {
+                           float* prob, float* ranked, bool logit_bias = false) {
     for (int64_t e = 0; e < ne; ++e) {
-        prob[e] = 1.0f / (1.0f + std::exp(-ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg))));
-        ranked[e] = prob[e] + ldt(&bias, e * laststride(&bias));
+        const float lv = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+        prob[e] = 1.0f / (1.0f + std::exp(-lv));
+        ranked[e] = (logit_bias ? lv : prob[e]) + ldt(&bias, e * laststride(&bias));
     }
 }
 
@@ -174,10 +175,11 @@ AVX_KERNEL(router_sigmoid_topk) {
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
     const float factor = p_f32(a, "route_scale", 0);
     const bool norm = p_int(a, "norm", 0) != 0;
+    const bool logit_bias = p_int(a, "logit_bias", 0) != 0;
     if (!router_valid(lg, bias, ids, w, ne, k, factor)) return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         float prob[512], ranked[512];
-        router_sigmoid_scores(lg, bias, r, ne, prob, ranked);
+        router_sigmoid_scores(lg, bias, r, ne, prob, ranked, logit_bias);
         if (!router_select_emit(prob, ranked, nullptr, ne, k, norm, factor, ids, w, r))
             return RAD_E_SHAPE;
     }

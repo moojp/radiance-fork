@@ -2613,7 +2613,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
-    if (c.sigmoid_router && c.router_fuse && (!c.router_score || !*c.router_score)) {
+    const bool router_logit_bias =
+        c.router_score && std::strcmp(c.router_score, "sigmoid_logit") == 0;
+    if (c.sigmoid_router && c.router_fuse &&
+        (!c.router_score || !*c.router_score || (router_logit_bias && c.n_group <= 1))) {
         const bool grouped = c.n_group > 1;
         const char* const op_name = grouped ? "router_sigmoid_group_topk_scatter"
                                             : "router_sigmoid_topk_scatter";
@@ -2633,7 +2636,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            RadParam sp[11];
+            RadParam sp[12];
             int n_sp = 0;
             sp[n_sp++] = RAD_RANGE("M", 1, sigmoid_scatter_rows);
             sp[n_sp++] = RAD_INT("n_expert", c.n_expert_all);
@@ -2648,6 +2651,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sp[n_sp++] = RAD_STR("dtype", "f32");
             sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
             if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
+            if (router_logit_bias) sp[n_sp++] = RAD_INT("logit_bias", 1);
             op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
@@ -2662,7 +2666,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    if (op_sigmoid_scatter && !sigmoid_scatter_gate && glm_router.w_bf16 && !c.router_score &&
+    if (op_sigmoid_scatter && !sigmoid_scatter_gate && glm_router.w_bf16 &&
+        (!c.router_score || !*c.router_score || router_logit_bias) &&
         c.n_group <= 1 && !glm_router.masked() && (glm_router.g.n_embd % 16 == 0) &&
         rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")) {
         /* Fused BF16 router GEMM + sigmoid top-k + scatter across the decode band (M <= 64):
@@ -2671,19 +2676,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const int64_t cap = kMoeRouterFusedRows < 64 ? kMoeRouterFusedRows : 64;
         sigmoid_gemm_scatter_rows = sigmoid_scatter_rows < cap ? sigmoid_scatter_rows : cap;
         if (sigmoid_gemm_scatter_rows > 0) {
-            const RadParam sgp[] = {
-                RAD_RANGE("M", 1, sigmoid_gemm_scatter_rows),
-                RAD_INT("K", glm_router.g.n_embd),
-                RAD_INT("n_expert", c.n_expert_all),
-                RAD_INT("n_local", c.n_expert),
-                RAD_INT("top_k", c.top_k),
-                RAD_INT("norm", c.norm_topk),
-                RAD_F64("route_scale", c.route_scale),
-                RAD_STR("dtype", "bf16"),
-                RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
-            };
-            const int n_sgp = (int)(sizeof(sgp) / sizeof(sgp[0])) - (prot_list ? 0 : 1);
+            RadParam sgp[11];
+            int n_sgp = 0;
+            sgp[n_sgp++] = RAD_RANGE("M", 1, sigmoid_gemm_scatter_rows);
+            sgp[n_sgp++] = RAD_INT("K", glm_router.g.n_embd);
+            sgp[n_sgp++] = RAD_INT("n_expert", c.n_expert_all);
+            sgp[n_sgp++] = RAD_INT("n_local", c.n_expert);
+            sgp[n_sgp++] = RAD_INT("top_k", c.top_k);
+            sgp[n_sgp++] = RAD_INT("norm", c.norm_topk);
+            sgp[n_sgp++] = RAD_F64("route_scale", c.route_scale);
+            sgp[n_sgp++] = RAD_STR("dtype", "bf16");
+            sgp[n_sgp++] = RAD_INT("expert_base", c.expert_base);
+            if (prot_list) sgp[n_sgp++] = RAD_STR("protect", prot_list);
+            if (router_logit_bias) sgp[n_sgp++] = RAD_INT("logit_bias", 1);
             const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
             /* Optional: rad_op_declared also says yes for libref's row, and a card without the
              * fused kernel (gfx11) runs the pair. */

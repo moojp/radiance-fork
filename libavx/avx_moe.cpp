@@ -1711,12 +1711,13 @@ AVX_KERNEL(router_sigmoid_gemm_topk_scatter) {
         bias_t.shape[0] = ne;
         bias_t.stride[0] = 1;
     }
+    const int64_t logit_bias = p_int(a, "logit_bias", 0);
     const RadTensor st[] = { lg, bias_t, ids, ew };
     const RadParam  sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
                              RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
-                             RAD_STR("dtype", "f32") };
-    const RadArgs   sa{ st, 4, sp, 5, a->scratch, a->scratch_bytes, a->instance, a->rank,
-                        a->world_size };
+                             RAD_STR("dtype", "f32"), RAD_INT("logit_bias", logit_bias) };
+    const RadArgs   sa{ st, 4, sp, logit_bias ? 6 : 5, a->scratch, a->scratch_bytes, a->instance,
+                        a->rank, a->world_size };
     const int rc = AVX_FN(avx_router_sigmoid_topk)(&sa, stream);
     if (rc != RAD_OK) return rc;
 

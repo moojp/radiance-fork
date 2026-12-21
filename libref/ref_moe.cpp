@@ -289,12 +289,22 @@ int ref_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         bias_t.shape[0] = ne;
         bias_t.stride[0] = 1;
     }
+    const int64_t logit_bias = p_int(a, "logit_bias", 0);
     const RadTensor st[] = { lg, bias_t, ids, ew };
-    const RadParam  sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
-                             RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
-                             RAD_STR("dtype", "f32") };
-    const RadArgs   sa{ st, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
-    const int rc = ref_router_sigmoid_topk(&sa, s);
+    int rc = RAD_OK;
+    if (logit_bias) {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("score", "sigmoid_logit"), RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 6, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_scored_topk(&sa, s);
+    } else {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_sigmoid_topk(&sa, s);
+    }
     if (rc != RAD_OK) return rc;
 
     const RadTensor sc_t[] = { ids, sorted, off, cnt };

@@ -550,7 +550,7 @@ template <int OWN>
 __device__ __forceinline__ int r4d_router_sigmoid_row_bias_s32(
     const float* logits, const float (&b)[OWN], int* __restrict__ ids,
     float* __restrict__ weights, long lp, long ip, long wp, int r, int ne, int k, int norm,
-    float factor, int lane) {
+    float factor, int lane, int logit_bias = 0) {
     const float* row_lg = logits + (long)r * lp;
     float p[OWN];
     uint32_t rk[OWN];
@@ -562,8 +562,9 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_bias_s32(
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i;
-        p[i] = r4d_fast_sigmoid(p[i]);
-        rk[i] = (e < ne) ? router_rank_u32(p[i] + b[i]) : 0u;
+        const float lv = p[i];
+        p[i] = r4d_fast_sigmoid(lv);
+        rk[i] = (e < ne) ? router_rank_u32((logit_bias ? lv : p[i]) + b[i]) : 0u;
     }
     return r4d_router_select_tree_store<OWN, true>(rk, p, ids, weights, ip, wp, r, k, norm, factor,
                                                    lane);
@@ -574,7 +575,7 @@ template <int OWN>
 __device__ __forceinline__ int r4d_router_sigmoid_row_lds(
     const float* logits, const float* __restrict__ s_bias, int* __restrict__ ids,
     float* __restrict__ weights, long lp, long ip, long wp, int r, int ne, int k, int norm,
-    float factor, int lane) {
+    float factor, int lane, int logit_bias = 0) {
     const float* row_lg = logits + (long)r * lp;
     float p[OWN];
     uint32_t rk[OWN];
@@ -606,18 +607,20 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_lds(
         for (int c = 0; c < 4; ++c) {
             const int e0 = c * 128 + lane * 4;
             const float4 bv = *(const float4*)(s_bias + e0);
-            const float p0 = r4d_fast_sigmoid(p[c * 4 + 0]);
-            const float p1 = r4d_fast_sigmoid(p[c * 4 + 1]);
-            const float p2 = r4d_fast_sigmoid(p[c * 4 + 2]);
-            const float p3 = r4d_fast_sigmoid(p[c * 4 + 3]);
+            const float l0 = p[c * 4 + 0], l1 = p[c * 4 + 1];
+            const float l2 = p[c * 4 + 2], l3 = p[c * 4 + 3];
+            const float p0 = r4d_fast_sigmoid(l0);
+            const float p1 = r4d_fast_sigmoid(l1);
+            const float p2 = r4d_fast_sigmoid(l2);
+            const float p3 = r4d_fast_sigmoid(l3);
             p[c * 4 + 0] = p0;
             p[c * 4 + 1] = p1;
             p[c * 4 + 2] = p2;
             p[c * 4 + 3] = p3;
-            rk[c * 4 + 0] = (e0 + 0 < ne) ? router_rank_u32(p0 + bv.x) : 0u;
-            rk[c * 4 + 1] = (e0 + 1 < ne) ? router_rank_u32(p1 + bv.y) : 0u;
-            rk[c * 4 + 2] = (e0 + 2 < ne) ? router_rank_u32(p2 + bv.z) : 0u;
-            rk[c * 4 + 3] = (e0 + 3 < ne) ? router_rank_u32(p3 + bv.w) : 0u;
+            rk[c * 4 + 0] = (e0 + 0 < ne) ? router_rank_u32((logit_bias ? l0 : p0) + bv.x) : 0u;
+            rk[c * 4 + 1] = (e0 + 1 < ne) ? router_rank_u32((logit_bias ? l1 : p1) + bv.y) : 0u;
+            rk[c * 4 + 2] = (e0 + 2 < ne) ? router_rank_u32((logit_bias ? l2 : p2) + bv.z) : 0u;
+            rk[c * 4 + 3] = (e0 + 3 < ne) ? router_rank_u32((logit_bias ? l3 : p3) + bv.w) : 0u;
         }
     } else {
 #pragma unroll
@@ -628,8 +631,9 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_lds(
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
             const int e = lane + 32 * i;
-            p[i] = r4d_fast_sigmoid(p[i]);
-            rk[i] = (e < ne) ? router_rank_u32(p[i] + s_bias[e]) : 0u;
+            const float lv = p[i];
+            p[i] = r4d_fast_sigmoid(lv);
+            rk[i] = (e < ne) ? router_rank_u32((logit_bias ? lv : p[i]) + s_bias[e]) : 0u;
         }
     }
     return r4d_router_select_tree_store<OWN>(rk, p, ids, weights, ip, wp, r, k, norm, factor, lane);
@@ -640,7 +644,7 @@ template <int OWN>
 __device__ __forceinline__ int r4d_router_sigmoid_row_bitonic(
     const float* logits, const float* __restrict__ s_bias, uint32_t* __restrict__ cand_rk,
     uint32_t* __restrict__ cand_e, int* __restrict__ ids, float* __restrict__ weights, long lp,
-    long ip, long wp, int r, int ne, int k, int norm, float factor, int lane) {
+    long ip, long wp, int r, int ne, int k, int norm, float factor, int lane, int logit_bias = 0) {
     const float* row_lg = logits + (long)r * lp;
     uint32_t rk[OWN];
     if constexpr (OWN == 16) {
@@ -668,14 +672,14 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_bitonic(
         for (int c = 0; c < 4; ++c) {
             const int e0 = c * 128 + lane * 4;
             const float4 bv = *(const float4*)(s_bias + e0);
-            const float p0 = r4d_fast_sigmoid(lv[c].x);
-            const float p1 = r4d_fast_sigmoid(lv[c].y);
-            const float p2 = r4d_fast_sigmoid(lv[c].z);
-            const float p3 = r4d_fast_sigmoid(lv[c].w);
-            rk[c * 4 + 0] = (e0 + 0 < ne) ? router_rank_u32(p0 + bv.x) : 0u;
-            rk[c * 4 + 1] = (e0 + 1 < ne) ? router_rank_u32(p1 + bv.y) : 0u;
-            rk[c * 4 + 2] = (e0 + 2 < ne) ? router_rank_u32(p2 + bv.z) : 0u;
-            rk[c * 4 + 3] = (e0 + 3 < ne) ? router_rank_u32(p3 + bv.w) : 0u;
+            const float r0 = logit_bias ? lv[c].x : r4d_fast_sigmoid(lv[c].x);
+            const float r1 = logit_bias ? lv[c].y : r4d_fast_sigmoid(lv[c].y);
+            const float r2 = logit_bias ? lv[c].z : r4d_fast_sigmoid(lv[c].z);
+            const float r3 = logit_bias ? lv[c].w : r4d_fast_sigmoid(lv[c].w);
+            rk[c * 4 + 0] = (e0 + 0 < ne) ? router_rank_u32(r0 + bv.x) : 0u;
+            rk[c * 4 + 1] = (e0 + 1 < ne) ? router_rank_u32(r1 + bv.y) : 0u;
+            rk[c * 4 + 2] = (e0 + 2 < ne) ? router_rank_u32(r2 + bv.z) : 0u;
+            rk[c * 4 + 3] = (e0 + 3 < ne) ? router_rank_u32(r3 + bv.w) : 0u;
         }
     } else {
         float lv[OWN];
@@ -687,7 +691,8 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_bitonic(
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
             const int e = lane + 32 * i;
-            rk[i] = (e < ne) ? router_rank_u32(r4d_fast_sigmoid(lv[i]) + s_bias[e]) : 0u;
+            const float rv = logit_bias ? lv[i] : r4d_fast_sigmoid(lv[i]);
+            rk[i] = (e < ne) ? router_rank_u32(rv + s_bias[e]) : 0u;
         }
     }
 
@@ -706,7 +711,7 @@ template <int OWN, class CH = R4dUnchained>
 __global__ void __launch_bounds__(128) router_sigmoid_wave_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
     float* __restrict__ weights, long lp, long bp, long ip, long wp, int m, int ne, int k,
-    int norm, float factor) {
+    int norm, float factor, int logit_bias) {
     const int lane = (int)(threadIdx.x & 31u);
     const int r = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
     float b[OWN];
@@ -714,7 +719,7 @@ __global__ void __launch_bounds__(128) router_sigmoid_wave_kernel(
     if (CH::on) r4d_chain_wait_vec();
     if (r < m)
         (void)r4d_router_sigmoid_row_bias_s32<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k,
-                                                   norm, factor, lane);
+                                                   norm, factor, lane, logit_bias);
     if (CH::on) r4d_chain_done();
 }
 
@@ -767,7 +772,7 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv, long bp,
     int ne, int n_local, int k, int norm, float factor, int base, Protect prot, uint32_t tid,
-    uint32_t lane, uint32_t wave) {
+    uint32_t lane, uint32_t wave, int logit_bias = 0) {
     constexpr uint32_t kStride = NW * 32u;
     if constexpr (NW == 8u) {
         const uint32_t e0 = tid, e1 = tid + 256u;
@@ -797,8 +802,8 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
         const float pv1 = (e1 < (uint32_t)ne) ? r4d_fast_sigmoid(lv1) : 0.0f;
         sl.work.m1.p[e0]  = pv0;
         sl.work.m1.p[e1]  = pv1;
-        sl.work.m1.rk[e0] = (e0 < (uint32_t)ne) ? router_rank_u32(pv0 + bv0) : 0u;
-        sl.work.m1.rk[e1] = (e1 < (uint32_t)ne) ? router_rank_u32(pv1 + bv1) : 0u;
+        sl.work.m1.rk[e0] = (e0 < (uint32_t)ne) ? router_rank_u32((logit_bias ? lv0 : pv0) + bv0) : 0u;
+        sl.work.m1.rk[e1] = (e1 < (uint32_t)ne) ? router_rank_u32((logit_bias ? lv1 : pv1) + bv1) : 0u;
     } else {
 #pragma unroll
         for (uint32_t e = tid; e < kMaxExpert; e += kStride) {
@@ -812,7 +817,7 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
                 }
                 const float pv = r4d_fast_sigmoid(lv);
                 sl.work.m1.p[e]  = pv;
-                sl.work.m1.rk[e] = router_rank_u32(pv + bv);
+                sl.work.m1.rk[e] = router_rank_u32((logit_bias ? lv : pv) + bv);
             } else {
                 sl.work.m1.p[e]  = 0.0f;
                 sl.work.m1.rk[e] = 0u;
@@ -888,7 +893,7 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_body(
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv,
     long lp, long ip, long wp, long gp, int m, int ne, int n_local, int k, int norm, float factor,
-    int base, Protect prot, uint32_t tid, uint32_t lane, uint32_t wave) {
+    int base, Protect prot, uint32_t tid, uint32_t lane, uint32_t wave, int logit_bias = 0) {
     static_assert(!USE_BITONIC || !MULTI, "bitonic scatter uses per-wave candidate scratch (!MULTI)");
     const bool single = (!ONLY_MULTI) && ((!MULTI) || (m <= (int)NW));
     [[maybe_unused]] int32_t my_pe = -1;
@@ -900,11 +905,12 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_body(
                 if constexpr (USE_BITONIC) {
                     sel = r4d_router_sigmoid_row_bitonic<OWN>(
                         logits, sl.bias, sl.work.gen.u.cand.rk[wave], sl.work.gen.u.cand.e[wave],
-                        ids, weights, lp, ip, wp, (int)wave, ne, k, norm, factor, (int)lane);
+                        ids, weights, lp, ip, wp, (int)wave, ne, k, norm, factor, (int)lane,
+                        logit_bias);
                 } else {
                     sel = r4d_router_sigmoid_row_lds<OWN>(
                         logits, sl.bias, ids, weights, lp, ip, wp, (int)wave, ne, k, norm, factor,
-                        (int)lane);
+                        (int)lane, logit_bias);
                 }
                 const int e = sel - base;
                 if ((int)lane < k) {
@@ -919,7 +925,8 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_body(
         if (ONLY_MULTI || !single) {
             for (int r = (int)wave; r < m; r += (int)NW) {
                 const int e = r4d_router_sigmoid_row_lds<OWN>(
-                    logits, sl.bias, ids, weights, lp, ip, wp, r, ne, k, norm, factor, (int)lane) -
+                    logits, sl.bias, ids, weights, lp, ip, wp, r, ne, k, norm, factor, (int)lane,
+                    logit_bias) -
                     base;
                 if ((int)lane < k) {
                     const int32_t pe =
@@ -1043,7 +1050,7 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv,
     long lp, long bp, long ip, long wp, long gp, int m, int ne, int n_local, int k, int norm,
-    float factor, int base, Protect prot) {
+    float factor, int base, Protect prot, int logit_bias) {
     __shared__ RouterScatterLds<NW> sl;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     if constexpr (NW == 8u) {
@@ -1051,7 +1058,7 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
             if (CH::on) r4d_chain_wait_vec();
             r4d_router_sigmoid_scatter_m1<NW, INV, false, false>(
                 sl, logits, bias, ids, weights, sorted, off, cnt, gate, inv, bp, ne, n_local, k,
-                norm, factor, base, prot, tid, lane, wave);
+                norm, factor, base, prot, tid, lane, wave, logit_bias);
             if (CH::on) r4d_chain_done();
             return;
         }
@@ -1063,7 +1070,7 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
     if (CH::on) r4d_chain_wait_vec();
     r4d_router_sigmoid_scatter_body<OWN, NW, INV>(sl, logits, ids, weights, sorted, off, cnt, gate,
                                                   inv, lp, ip, wp, gp, m, ne, n_local, k, norm,
-                                                  factor, base, prot, tid, lane, wave);
+                                                  factor, base, prot, tid, lane, wave, logit_bias);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1438,7 +1445,7 @@ __device__ __forceinline__ void rsg_reduce_phase(
 
 struct RsgGeom {
     uint32_t M, K, n_expert, n_local, top_k;
-    int32_t  norm, base;
+    int32_t  norm, base, logit_bias;
     float    factor;
     uint32_t sk;
 };
@@ -1475,14 +1482,14 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
             r4d_router_sigmoid_scatter_m1<NW, INV, MULTI, true>(
                 sl, lg, bias, ids, weights, sorted, off, cnt, (uint16_t*)nullptr, inv, bp,
                 (int)g.n_expert, (int)g.n_local, (int)g.top_k, g.norm, g.factor, g.base, prot, tid,
-                lane, wave);
+                lane, wave, g.logit_bias);
         } else {
             if constexpr (!MULTI) {
                 if (g.M == 1u) {
                     r4d_router_sigmoid_scatter_m1<NW, INV, MULTI, true>(
                         sl, lg, bias, ids, weights, sorted, off, cnt, (uint16_t*)nullptr, inv, bp,
                         (int)g.n_expert, (int)g.n_local, (int)g.top_k, g.norm, g.factor, g.base,
-                        prot, tid, lane, wave);
+                        prot, tid, lane, wave, g.logit_bias);
                     return;
                 }
             }
@@ -1494,7 +1501,7 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
             r4d_router_sigmoid_scatter_body<OWN, NW, INV, MULTI, MULTI, USE_BITONIC>(
                 sl, lg, ids, weights, sorted, off, cnt, (uint16_t*)nullptr, inv, lp, ip, wp, 0,
                 (int)g.M, (int)g.n_expert, (int)g.n_local, (int)g.top_k, g.norm, g.factor, g.base,
-                prot, tid, lane, wave);
+                prot, tid, lane, wave, g.logit_bias);
         }
     }
 }
@@ -1931,6 +1938,7 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
         bias.stride[0] < 1)
         return R4D_NO(RAD_E_SHAPE);
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const int logit_bias = (int)(r4d_geti_or(a, "logit_bias", 0) != 0);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const long m = lg.shape[0];
     const uint32_t blocks = r4d_cliff_rows((uint32_t)((m + 3) / 4), 1u, 4u);
@@ -1941,13 +1949,14 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
                                : router_sigmoid_wave_kernel<9, R4dUnchained>),
                         grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
                         (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0],
-                        ids.stride[0], w.stride[0], (int)m, (int)ne, (int)k, norm, factor);
+                        ids.stride[0], w.stride[0], (int)m, (int)ne, (int)k, norm, factor,
+                        logit_bias);
     return R4D_EMIT(stream,
                     (chain ? router_sigmoid_wave_kernel<16, r4dchain>
                            : router_sigmoid_wave_kernel<16, R4dUnchained>),
                     grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
                     (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0],
-                    w.stride[0], (int)m, (int)ne, (int)k, norm, factor);
+                    w.stride[0], (int)m, (int)ne, (int)k, norm, factor, logit_bias);
 }
 
 extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
@@ -1985,6 +1994,7 @@ extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     const int prc = protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const int logit_bias = (int)(r4d_geti_or(a, "logit_bias", 0) != 0);
     const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
 #define R4D_RSS_I(OWN, NW, INV)                                                                    \
@@ -1996,7 +2006,7 @@ extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
                     (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,        \
                     inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
                     ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne, (int)nl, (int)k, norm,  \
-                    factor, (int)base, prot)
+                    factor, (int)base, prot, logit_bias)
 #define R4D_RSS(OWN, NW)                                                                           \
     do {                                                                                           \
         if (inv) R4D_RSS_I(OWN, NW, true);                                                         \
@@ -2127,6 +2137,7 @@ extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
     g.top_k = (uint32_t)k;
     g.norm = (int32_t)norm;
     g.base = (int32_t)base;
+    g.logit_bias = (int32_t)(r4d_geti_or(a, "logit_bias", 0) != 0);
     g.factor = factor;
 
     /* Skinny-M (`M <= 8`, `K >= 256`, `K % 256 == 0`): 8-wave coalesced K-contiguous GEMV
