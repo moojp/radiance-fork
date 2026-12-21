@@ -356,6 +356,15 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+
+    /* ---- appended in ABI 52 (a video generator's length bound) */
+    /* --video-gen-max-frames as RadArchProbe::gen_max_frames carries it to declare: the most
+     * frames one video may run, which bounds the longest a packed step carries and sizes the
+     * step-sized activation buffers with it. 0 is the model's own (its longest video); the engine
+     * sizes max_tok from the plugin's probe, which reads the same bound. A video generator whose
+     * geometry cannot serve the bound refuses in declare. Trailing and zero-defaulted, so a plugin
+     * built against the older struct is unchanged. */
+    int64_t  gen_max_frames;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -2379,6 +2388,12 @@ typedef struct RadArchProbe {
      * to the format's reader rules (core/cvec.h). Null: the llama.cpp `controlvector` format,
      * projected after each layer's write. */
     const char* control_vector_glp;
+
+    /* ---- appended after ABI 53 (a video generator's length bound) */
+    /* Set by the core before the call: --video-gen-max-frames, as RadBuildCtx carries it to
+     * declare (0: the model's own). A video generator's gen_rows answers for it, and its declare
+     * bounds the longest video with it. */
+    int64_t gen_max_frames;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

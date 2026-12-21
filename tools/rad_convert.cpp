@@ -353,6 +353,10 @@ void usage() {
         "                       thread. Default 33554432 (32 MiB)\n"
         "      --plan-only      declare, plan every weight's encoding, print the plan, and stop\n"
         "                       before writing anything\n"
+        "      --gen-max-pixels N  a generator container's pixel bound (--image-gen-max-pixels),\n"
+        "                       which sizes the generator's step rows and so its activation arena\n"
+        "      --gen-max-frames N  a video generator's frame bound (--video-gen-max-frames),\n"
+        "                       which shortens the longest video the arena is sized for\n"
         "      --sources FILE   one JSON line a planned weight: its logical shape, the encoding\n"
         "                       planned, how it is stored, and the checkpoint tensors (and rows\n"
         "                       of them) its pieces and scales read -- the name map as resolved\n"
@@ -412,6 +416,8 @@ int main(int argc, char** argv) {
     int      report_n = 20;
     bool     no_error = false;
     bool     verbose = false, plan_only = false, list_quant = false;
+    int64_t  gen_max_pixels = 0;     /* --gen-max-pixels: a generator's pixel bound (declare) */
+    int64_t  gen_max_frames = 0;     /* --gen-max-frames: a video generator's frame bound */
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
     std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
@@ -487,6 +493,8 @@ int main(int argc, char** argv) {
             replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
+        else if (a == "--gen-max-pixels") gen_max_pixels = num("--gen-max-pixels", 0, INT64_MAX);
+        else if (a == "--gen-max-frames") gen_max_frames = num("--gen-max-frames", 0, INT64_MAX);
         else if (a == "--resume")    resume_mode = 1;
         else if (a == "--no-resume") resume_mode = -1;
         else if (a == "--checkpoint-at") checkpoint_at = num("--checkpoint-at", 1, INT64_MAX);
@@ -1016,9 +1024,11 @@ int main(int argc, char** argv) {
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
     ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
+    ctx.gen_max_pixels = gen_max_pixels;
+    ctx.gen_max_frames = gen_max_frames;
     ctx.scope = "";
     RadArchProbe probe{};
-    (void)rad_tools_probe(plugins, meta.m, &probe);
+    (void)rad_tools_probe(plugins, meta.m, &probe, gen_max_pixels, 0, gen_max_frames);
     /* Non-zero on purpose: the container carries every weight any deployment may need, including
      * the draft head. A drafter trained for one fixed depth reports it via rad_arch_probe, which
      * replaces the default but not a depth the command line states. */
@@ -1221,6 +1231,17 @@ int main(int argc, char** argv) {
                      width_name(widths[k]), width_name(widths[0]), dead);
         if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
         if (dead == 0) break;
+    }
+    if (plan_only) {
+        /* What a card must hold at this bound: the arena a step-sized buffer plan asks for, its
+         * fixed part (the buffers every step carries at one size), and the largest kernel scratch.
+         * Printed before the dead-op check below: the arena does not depend on which kernels
+         * resolve, and a host-only build may resolve fewer of them than a card's libraries. */
+        printf("declared at max_tok %lld: activation arena %.2f GiB (%.2f GiB fixed), scratch "
+               "%.2f GiB\n",
+               (long long)prog.ctx.max_tok, (double)prog.arena_bytes / (1LL << 30),
+               (double)prog.arena_fixed_bytes / (1LL << 30),
+               (double)prog.scratch_bytes / (1LL << 30));
     }
     if (dead) {
         RAD_ERR("%zu op(s) resolved to no kernel in any domain at --kv-cache-dtype %s, so nothing "

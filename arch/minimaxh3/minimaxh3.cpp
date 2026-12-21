@@ -251,6 +251,14 @@ static int64_t video_area(int64_t requested) {
     return requested > 0 ? std::min<int64_t>(requested, kMaxArea) : (int64_t)kMaxArea;
 }
 
+/* The chunks a --video-gen-max-frames bound (RadBuildCtx::gen_max_frames, RadArchProbe::
+ * gen_max_frames) allows: a video is a 5-frame tail plus 17 frames a chunk, so the bound's chunks
+ * are (frames - tail) / chunk, floored. 0 or less is the model's own longest video. */
+static int64_t chunks_of_frames(int64_t frames) {
+    if (frames <= 0) return kMaxChunks;
+    return std::min<int64_t>(kMaxChunks, (frames - kFtail) / kFpc);
+}
+
 static bool size_ok(int64_t w, int64_t h, int64_t area) {
     return w % kMult == 0 && h % kMult == 0 && w >= kMinSide && h >= kMinSide &&
            w * h <= area && std::max(w, h) <= kMaxAspect * std::min(w, h);
@@ -3291,6 +3299,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * Keep the original bounds for codecs and reference buffers. References consume the
          * remaining step rows and the driver checks the complete packed sequence per request. */
         while (max_step_rows(m.max_area, max_chunks) > ctx->max_tok) --max_chunks;
+        /* The deployment's --video-gen-max-frames bound: an explicit longer request is refused (the
+         * driver checks the chunk count against the declared max_chunks, and the server the seconds
+         * it converts to), and a predicted duration is held to the bound, so it only ever shortens
+         * what the row cap already allows, and the step-sized buffers (which the engine sized
+         * max_tok from) cover it. */
+        if (ctx->gen_max_frames > 0) {
+            const int64_t frame_chunks = chunks_of_frames(ctx->gen_max_frames);
+            if (frame_chunks < max_chunks) max_chunks = frame_chunks;
+        }
     }
 
     /* The vision tower, when the checkpoint or container has its weights: every MiniMax-H3 config
@@ -4781,7 +4798,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 /* ================================================================== the probe */
 /* The rows of the largest pass: a step of the longest video at the largest size, or a decode of
  * the most tiles; an image's step at its largest size with every reference picture, and the
- * tower's patches for them. */
+ * tower's patches for them. The length bound (--video-gen-max-frames) shortens the longest video,
+ * which is what sizes the step-sized buffers and so the arena on one card. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* MiniMax-H3's widest all-reduce tuples reach 93.8M bf16 elements, so whole-message AR slots
@@ -4797,7 +4815,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     }
     const int64_t area = video_area(out->gen_max_pixels);
     if (area < kMinSide * kMinSide) return RAD_E_INVAL;
-    out->gen_rows = std::max<int64_t>(max_step_rows(area), max_tiles(area) * kPeriod);
+    const int64_t chunks = chunks_of_frames(out->gen_max_frames);
+    if (chunks < kMinChunks) {
+        fprintf(stderr,
+                "radiance: minimaxh3: --video-gen-max-frames %lld allows %lld chunks; the "
+                "shortest video is %lld frames (%d chunks)\n",
+                (long long)out->gen_max_frames, (long long)chunks,
+                (long long)(kFpc * (int64_t)kMinChunks + kFtail), kMinChunks);
+        return RAD_E_INVAL;
+    }
+    out->gen_rows = std::max<int64_t>(max_step_rows(area, chunks), max_tiles(area) * kPeriod);
     if (VisionTower::present(meta)) out->gen_patches = 20480;
     out->gen_video = 1;
     return RAD_OK;

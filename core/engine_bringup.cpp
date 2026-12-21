@@ -1265,6 +1265,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.calib_layer_hi = cfg_.calib_layer_hi;
     bc.calib_tokens   = calib_ ? calib_->n_tokens() : calib_tokens_;
     bc.gen_max_pixels = cfg_.image_gen_max_pixels;
+    bc.gen_max_frames = cfg_.video_gen_max_frames;
     bc.gen_max_refs   = cfg_.image_gen_max_refs;
     bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
@@ -1516,7 +1517,8 @@ int Engine::declare() {
      * no prefix cache (a conditioning is read only by its own request). */
     {
         RadArchProbe pb{};
-        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs,
+                              cfg_.video_gen_max_frames);
         /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
         if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
             cfg_.max_tok = pb.step_rows;
@@ -1584,8 +1586,12 @@ int Engine::declare() {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
                 decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
-                       "a video generator: a denoising step carries the prompt, the soundtrack "
-                       "and every patch of the largest, longest video");
+                       cfg_.video_gen_max_frames > 0
+                           ? "a video generator: a denoising step carries the prompt, the "
+                             "soundtrack and every patch of the largest video the "
+                             "--video-gen-max-frames bound allows"
+                           : "a video generator: a denoising step carries the prompt, the "
+                             "soundtrack and every patch of the largest, longest video");
             }
             if (!cfg_.given.count("--max-num-seqs")) {
                 cfg_.max_seqs = 1;

@@ -57,6 +57,39 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
     CHECK_EQ(minimaxh3::probe(nullptr, &baseline), RAD_E_INVAL);
     CHECK_EQ(minimaxh3::probe(&meta, nullptr), RAD_E_INVAL);
 }
+
+/* --video-gen-max-frames: the length bound sizes the longest video the step rows (and so the
+ * arena) cover, the way --image-gen-max-pixels does for its size. */
+TEST(h3_probe_reports_the_frame_bound_and_rejects_videos_it_cannot_serve) {
+    using namespace minimaxh3;
+    RadModelMeta meta{};
+    RadArchProbe baseline{};
+    REQUIRE_EQ(minimaxh3::probe(&meta, &baseline), RAD_OK);
+    /* The model's own bound: 345 frames, 20 chunks. */
+    CHECK_EQ(chunks_of_frames(0), kMaxChunks);
+    CHECK_EQ(chunks_of_frames(345), kMaxChunks);
+    CHECK_EQ(chunks_of_frames(362), kMaxChunks);          /* past the model's own: clamped */
+    CHECK_EQ(chunks_of_frames(207), 11);
+    CHECK_EQ(chunks_of_frames(124), kMinChunks);
+    RadArchProbe half{};
+    half.gen_max_frames = 207;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &half), RAD_OK);
+    CHECK_EQ(half.gen_rows, std::max<int64_t>(max_step_rows(kMaxArea, 11),
+                                              max_tiles(kMaxArea) * kPeriod));
+    CHECK(half.gen_rows < baseline.gen_rows);
+    RadArchProbe short_clip{};
+    short_clip.gen_max_pixels = 864 * 480;
+    short_clip.gen_max_frames = 124;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &short_clip), RAD_OK);
+    CHECK_EQ(short_clip.gen_rows, std::max<int64_t>(max_step_rows(864 * 480, kMinChunks),
+                                                    max_tiles(864 * 480) * kPeriod));
+    /* A bound below the shortest video (124 frames) cannot be served. */
+    for (const int64_t frames : {int64_t(123), int64_t(100), int64_t(1)}) {
+        RadArchProbe too_short{};
+        too_short.gen_max_frames = frames;
+        CHECK_EQ(minimaxh3::probe(&meta, &too_short), RAD_E_INVAL);
+    }
+}
 namespace {
 RadVideoGenDecl recorded_video{};
 int recorded_video_calls = 0;
@@ -181,6 +214,49 @@ TEST(h3_declaration_obeys_chunk_thresholds_on_both_tensor_parallel_ranks) {
     ctx.max_tok = minimaxh3::max_tiles(area) * minimaxh3::kPeriod - 1;
     REQUIRE(ctx.max_tok >= minimaxh3::max_step_rows(area, minimaxh3::kMinChunks));
     CHECK_EQ(minimaxh3::declare(&insufficient, meta.meta(), &ctx), RAD_E_INVAL);
+}
+
+/* The declare side of --video-gen-max-frames: the bound cuts the declared max_chunks (an explicit
+ * longer request is refused by the driver and the server; a predicted duration is held to it), it
+ * never raises what the row budget already allows, and a bound below the shortest video is
+ * refused. */
+TEST(h3_declaration_applies_the_frame_bound_to_max_chunks) {
+    auto meta = h3_fixture();
+    const int64_t area = 864 * 480;
+    /* The bound alone, with rows to spare: 207 frames -> 11 chunks. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = 1000000;
+        ctx.gen_max_frames = 207;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, 11);
+        CHECK_EQ(recorded_video.default_chunks, 7);
+    }
+    /* The row budget is tighter than the bound: the budget wins. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = minimaxh3::max_step_rows(area, 10);
+        ctx.gen_max_frames = 207;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, 10);
+    }
+    /* A bound past the model's own video changes nothing. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = 1000000;
+        ctx.gen_max_frames = 1000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, 20);
+    }
 }
 /* A song guide is a keyframe of the soundtrack alone, after the first and last frames: the plugin
  * lays it out, reads it from the guide's own soundtrack slot, and takes one. */

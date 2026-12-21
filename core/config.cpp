@@ -1419,6 +1419,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the reference pictures an image generator takes a request. Default: the\n"
                 "                              model's; its conditioning buffers are sized for them",
                 &Config::image_gen_max_refs, 1, INT64_MAX, "the model's"),
+        opt_int_z("--video-gen-max-frames", "N",
+                "a video generator's longest video, in frames. Default: the model's.\n"
+                "                              Its step-sized activation buffers, and the activation arena with them, are\n"
+                "                              sized for it; a longer request is refused. Frames run in\n"
+                "                              chunks of 17 after a 5-frame tail; the model's own bound is 345 (14.375 s\n"
+                "                              at 24 fps)",
+                &Config::video_gen_max_frames, 1, INT64_MAX, "the model's"),
         opt_str("--generation-config", "PATH",
                 "a generation_config.json whose sampler settings become the default\n"
                 "                                    for requests that send none. Without it a <model>.generation.json\n"
