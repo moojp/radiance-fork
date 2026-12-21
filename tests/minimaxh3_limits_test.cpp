@@ -1274,4 +1274,59 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
 }
 
+/* Capacity Phase 1: the video VAE and the audio codec are read once per chunk at the end of the
+ * decode, never by a denoising step, so they declare RAD_ACCESS_PER_REQUEST and
+ * --vision-tower-placement ram keeps them in the pinned host pool while the DiT alone holds the
+ * card's static weights. A movement unit takes its strongest class, so every weight of both
+ * groups must carry the class -- biases and SnakeBeta filters included -- and the DiT trunk must
+ * stay per-token. */
+TEST(h3_declaration_marks_the_vae_and_audio_codecs_read_once_per_request) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    int vae = 0, aud = 0, trunk = 0, ada = 0, wrong = 0;
+    for (const auto& w : builder.weights) {
+        if (w.name.rfind("vae.", 0) == 0) {
+            ++vae;
+            if (w.d.access != RAD_ACCESS_PER_REQUEST || w.d.group.layer != kGrpVae) ++wrong;
+        } else if (w.name.rfind("aud.", 0) == 0) {
+            ++aud;
+            if (w.d.access != RAD_ACCESS_PER_REQUEST || w.d.group.layer != kGrpAudio) ++wrong;
+        } else if (w.name.rfind("dit.blk.", 0) == 0) {
+            /* A block's modulation projections live in their own group (kGrpAda) and were already
+             * read once per request; the block's trunk (attention, FFN, norms) is read every step
+             * and must stay per-token. */
+            if (w.d.group.layer == kGrpAda) {
+                ++ada;
+                if (w.d.access != RAD_ACCESS_PER_REQUEST) ++wrong;
+            } else {
+                ++trunk;
+                if (w.d.access != RAD_ACCESS_PER_TOKEN) ++wrong;
+            }
+        }
+    }
+    CHECK(vae > 0);
+    CHECK(aud > 0);
+    CHECK(trunk > 0);
+    CHECK(ada > 0);
+    CHECK_EQ(wrong, 0);
+    /* The DiT's model-level weights stay per-token: the input side in kGrpDit, the output side
+     * split into its own group (kGrpDitOut) so a future layer_offload cut can spill either end
+     * without dragging the other in. */
+    for (const auto& w : builder.weights) {
+        const bool in = w.name == "dit.audio_in.weight" || w.name == "dit.audio_in.bias" ||
+                        w.name == "dit.video_in.weight" || w.name == "dit.video_in.bias";
+        const bool out = w.name == "dit.nout.norm.weight" || w.name == "dit.video_out.weight" ||
+                         w.name == "dit.video_out.bias" || w.name == "dit.audio_out.weight" ||
+                         w.name == "dit.audio_out.bias";
+        if (!in && !out) continue;
+        CHECK_EQ(w.d.access, (int)RAD_ACCESS_PER_TOKEN);
+        CHECK_EQ(w.d.group.layer, in ? kGrpDit : kGrpDitOut);
+    }
+}
+
 RAD_TEST_MAIN()

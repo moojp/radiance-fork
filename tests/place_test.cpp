@@ -296,12 +296,16 @@ TEST(planner_host_runs_are_contiguous) {
 }
 
 TEST(layer_offload_h3_full_chain_from_budget_to_stager) {
-    /* The Phase-1 chain end to end, with the H3 shape: a 32 GiB card, the 992^2@14ch@24-step
-     * activation arena (19.9 GiB), 14.30 GiB of statics and no KV groups. The budget clamps the
-     * statics to the claimable and hands the planner the resolved pool; the planner keeps the
-     * DiT trunk resident and streams the once-per-request VAE/audio tail into the host pool;
-     * the LayerStager binds over the spilled layers. The numbers are the ones the startup
-     * report prints (see TODO-H3-ARENA.md). */
+    /* The layer_offload mechanism end to end -- the Phase-2 path, which the branch keeps but the
+     * Phase-1 capacity fix does not take: a synthetic program with the H3's old shape (a 32 GiB
+     * card, the 992^2@14ch@24-step activation arena at 19.9 GiB, 14.30 GiB of statics, no KV
+     * groups). The budget clamps the statics to the claimable and hands the planner the resolved
+     * pool; the planner keeps the DiT trunk resident and streams the once-per-request VAE/audio
+     * tail into the host pool; the LayerStager binds over the spilled layers. The Phase-1 shape
+     * -- the decoders host-pinned as PER_REQUEST towers, the DiT alone in the statics, nothing
+     * staged -- is h3_phase1_host_pinned_decoders_fit_the_992_14ch_arena below, whose
+     * 992^2@14ch@24-step arena is the 17.89 GiB the failed run measured rather than the 19.9 GiB
+     * this test uses for the old shape. */
     constexpr int64_t MiB = 1 << 20;
     constexpr int64_t GiB = 1024 * MiB;
     constexpr int kDiT = 50, kVAE = 12, kAud = 3;
@@ -379,6 +383,122 @@ TEST(layer_offload_h3_full_chain_from_budget_to_stager) {
     CHECK_OK(lst.init(fx.prog, p, &rig.m));
     CHECK(lst.enabled());
     CHECK_EQ(lst.n_layers(), (size_t)(kVAE - 1 + kAud));
+}
+
+TEST(h3_phase1_host_pinned_decoders_fit_the_992_14ch_arena) {
+    /* The Phase-1 capacity fix end to end. The video VAE and the audio codec declare every weight
+     * RAD_ACCESS_PER_REQUEST (the arch's declare marks them so -- see
+     * minimaxh3_limits_test.cpp), so --vision-tower-placement ram pins them in the host pool and
+     * the card's statics are the DiT alone. At the geometry the failed run measured -- a 31.86
+     * GiB card, the 992^2@14ch@24-step arena (17.89 GiB), no KV groups -- the DiT statics fit
+     * the claimable with room to spare: no clamp, no layer_offload cut, zero staged layers.
+     * The budget's statics lose the tower bytes exactly as Engine::plan does (it subtracts
+     * tower_pin_bytes from the facts when the towers resolve Ram). */
+    constexpr int64_t GiB = 1024 * MiB;
+    constexpr int kDiT = 50;
+    /* The real container's per-group byte counts (rad-info -v, aggregated by name): the DiT trunk
+     * + model-level weights (the PER_TOKEN statics) sum to 9.453 GiB, the video VAE is one 4.517
+     * GiB unit (441 weights, all in kGrpVae), the audio codec 0.242 GiB. The fixture models the
+     * DiT as 50 blocks of hs11's 192.4 MiB PER_TOKEN trunk + a model-level unit, and the two
+     * decoders as their real single-unit sizes. */
+    constexpr int64_t kPatch = 64 * MiB;        /* the model-level unit */
+    constexpr int64_t kLayer = 192 * MiB;       /* hs11: 50 blocks x 192.4 MiB */
+    constexpr int64_t kVAE = 4625 * MiB;        /* 4.517 GiB, one unit (rad-info) */
+    constexpr int64_t kAud = 248 * MiB;         /* 0.242 GiB, one unit (rad-info) */
+
+    Fixture fx;
+    fx.prog.generator.layout = 1;
+    const rad_weight patch =
+        fx.weight("dit.patch_embed.weight", kPatch, RAD_ACCESS_PER_TOKEN, -1, -1);
+    fx.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            fx.weight("dit." + std::to_string(l) + ".weight", kLayer, RAD_ACCESS_PER_TOKEN, l, -1);
+        fx.op("dit" + std::to_string(l), {w}, false);
+    }
+    /* The decoders: one unit each, read once per chunk at the end of the decode. */
+    const rad_weight vae = fx.weight("vae.decoder.weight", kVAE, RAD_ACCESS_PER_REQUEST, 3000, -1);
+    fx.op("vae_decode", {vae}, false);
+    const rad_weight aud = fx.weight("aud.codec.weight", kAud, RAD_ACCESS_PER_REQUEST, 3100, -1);
+    fx.op("aud_decode", {aud}, false);
+
+    /* The footprint splits the way the engine reads it: the decoders are tower bytes, and the
+     * budget's statics -- the DiT -- are what is left after tower_pin_bytes comes off. */
+    WeightFootprint wf;
+    weight_footprint(fx.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(wf.tower, kVAE + kAud);
+    const int64_t statics = wf.statics - tower_pin_bytes(wf, TablePlacement::Ram);
+    CHECK_EQ(statics, kPatch + (int64_t)kDiT * kLayer);
+
+    /* The budget at the real geometry: nothing clamped (the statics fit the claimable), the
+     * weights pool holds the DiT with the elastic to spare, and no W-style warning fires. */
+    Config c = base_config();
+    c.gpu_headroom_mib = 96;
+    c.host_pool_mib = 16384;
+    c.tower_placement = TablePlacement::Ram;
+    c.tower_resolved = TablePlacement::Ram;
+    c.tower_host_mib = (kVAE + kAud) / MiB;     /* the resolver's room beside the pool */
+    VramFacts f{};
+    f.capacity    = (int64_t)(31.86 * (double)GiB);
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(17.89 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = statics;
+    f.experts     = 0;
+    VramBudget b;
+    CHECK_EQ(vram_budget_resolve(c, { f }, &b), (int)RAD_OK);
+    CHECK_EQ(b.statics, statics);               /* nothing clamped */
+    CHECK(b.weights >= statics);
+    /* The arithmetic the fix is for: statics + the fixed terms + the arena fit the card, with
+     * the headroom to spare. */
+    const int64_t fixed = b.already_held + b.drift + b.headroom + b.staging + b.queues;
+    CHECK(fixed + f.arena + statics <= f.capacity);
+    CHECK(f.capacity - fixed - f.arena - statics >= (int64_t)(3.0 * (double)GiB));
+
+    /* The plan at the target arena: the DiT resident, the decoders pinned, nothing staged --
+     * with no placement flag (Phase 1's config) and, just as safely, with layer_offload left in
+     * the config (its early return: the unpinned total fits the pool). */
+    for (const char* placement : { "auto", "layer_offload" }) {
+        c.placement = placement;
+        Plan p;
+        CHECK_OK(run_plan(fx.prog, c, &p));
+        CHECK_EQ((int)p.strategy,
+                 placement[0] == 'a' ? (int)Strategy::AllVram : (int)Strategy::LayerOffload);
+        int dit = 0, pinned = 0, staged = 0;
+        for (size_t w = 1; w < fx.prog.weights.size(); ++w) {
+            const int32_t u = p.unit_of_weight[w];
+            REQUIRE(u >= 0);
+            const MoveUnit& mu = p.units[(size_t)u];
+            const std::string n = fx.prog.weights[w].name;
+            if (mu.site == Site::DeviceStaged) ++staged;
+            if (n.rfind("dit.", 0) == 0) {
+                CHECK_EQ((int)mu.tier, (int)Tier::VRAM);
+                ++dit;
+            }
+            if (n.rfind("vae.", 0) == 0 || n.rfind("aud.", 0) == 0) {
+                CHECK_EQ((int)mu.tier, (int)Tier::HostPinned);
+                CHECK_EQ((int)mu.site, (int)Site::DeviceZeroCopy);
+                ++pinned;
+            }
+        }
+        CHECK_EQ(dit, kDiT + 1);
+        CHECK_EQ(pinned, 2);
+        CHECK_EQ(staged, 0);
+        CHECK_EQ(p.tower_host_bytes, kVAE + kAud);
+        CHECK_EQ(p.forced_host_used, kVAE + kAud);
+        CHECK(p.totals.bytes[(int)Tier::HostPinned] <= (int64_t)16384 * MiB);
+
+        MoverRig rig;
+        CHECK_OK(rig.init(fx.prog, p));
+        LayerStager lst;
+        CHECK_OK(lst.init(fx.prog, p, &rig.m));
+        CHECK(!lst.enabled());
+        CHECK_EQ(lst.n_layers(), (size_t)0);
+    }
 }
 
 TEST(layer_offload_spills_an_h3_shaped_kvless_generator) {

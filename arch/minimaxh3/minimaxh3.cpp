@@ -414,13 +414,21 @@ struct UpsBlock {
 /* Weight groups (movement units) by network: the text encoder's layers 0.., the refiner, the
  * timestep MLP with norm_out's projection, the DiT's model-level weights and its blocks after
  * them, each block's modulation projections, the decoders. A unit takes the strongest access class
- * of its weights, so what is read once a request (the modulation, the timestep MLP) is never
- * grouped with what a step reads: that would keep it off the tower placement. */
+ * of its weights, so what is read once a request (the modulation, the timestep MLP, the video VAE
+ * and the audio codec at the end of each chunk) is never grouped with what a step reads: that
+ * would keep it off the tower placement. */
 enum : int {
     kGrpRefiner = 1000,
     kGrpTemb    = 1010,
     kGrpDit     = 2000,
     kGrpAda     = 2200,
+    /* The DiT's output-side model-level weights (norm_out's norm, the two output heads), apart
+     * from its input-side ones (audio_in, video_in, still kGrpDit) and the per-step PDD heads
+     * (dit.pdd.%d), which are output-side too and stay in kGrpDit with them: the blocks between
+     * them take kGrpDit + 1 .., so every DiT unit's op span is disjoint from every other's and a
+     * future layer_offload cut can spill either end without dragging the other in. The depth check
+     * in declare() keeps n_layer < kGrpAda - kGrpDit - 1, so the blocks never reach this group. */
+    kGrpDitOut  = kGrpAda - 1,
     kGrpVae     = 3000,
     kGrpAudio   = 3100,
     kGrpUps     = 3200,
@@ -1309,7 +1317,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const double qk_eps = tf_getf(meta, m.tf_cfg, "qk_norm_eps", 1e-5);
     const double theta = tf_getf(meta, m.tf_cfg, "rope_theta", 10000.0);
     const int64_t rf = tf_geti(meta, m.tf_cfg, "rope_freq_dim", 16);
+    /* The input side stays in kGrpDit; the output side gets its own group (kGrpDitOut) so the
+     * two ends of the trunk never share a movement unit. */
     const int gx = kGrpDit;
+    const int go = kGrpDitOut;
     const int64_t La = m.lanes;
     const bool video = !m.image;
 
@@ -1619,7 +1630,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.w_no_n = wcopy(b, nm.f("dit.nout.norm.weight"),
                      nm.ckpt(m.comfy ? "%sfinal_layer.norm.weight" : "%snorm_out.norm.weight",
                              m.tf_pre.c_str()),
-                     RAD_BF16, { D }, RAD_ACCESS_PER_TOKEN, gx);
+                     RAD_BF16, { D }, RAD_ACCESS_PER_TOKEN, go);
     if (!m.w_no_n) return RAD_E_INVAL;
     {
         rad_op op = RAD_OP(b, "rms_mod",
@@ -1688,10 +1699,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const std::string aout_src = m.tf_pre + (m.comfy ? "final_layer.audio_out" : "audio_proj_out");
     m.op_vout = dense_bias(b, nm, "dit.video_out", vout_src.c_str(), RAD_F32, "f32",
                            kPatchVals, D, kHeadRows, m.b_hf, m.b_vel, &m.w_vout, &m.b_vout,
-                           RAD_ACCESS_PER_TOKEN, gx);
+                           RAD_ACCESS_PER_TOKEN, go);
     m.op_aout = dense_bias(b, nm, "dit.audio_out", aout_src.c_str(), RAD_F32, "f32",
                            kAudioC, D, kHeadRows, m.b_hf, m.b_avel, &m.w_aout, &m.b_aout,
-                           RAD_ACCESS_PER_TOKEN, gx);
+                           RAD_ACCESS_PER_TOKEN, go);
     /* The cast and the two heads are issued in a loop over parts of the rows, the cast again after
      * a head has run, so the normed rows outlive both heads: declared as read by them, their
      * storage is never the velocities'. */
@@ -1805,11 +1816,16 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         if (!m.op_acu[s]) return RAD_E_INVAL;
         if (s < 7) mult *= rates[(size_t)s];
     }
+    /* The audio decoder reads once per chunk at the end of the decode, never by a denoising step:
+     * the whole group is declared RAD_ACCESS_PER_REQUEST so --vision-tower-placement ram keeps it
+     * in the pinned host pool and off the card's statics. A unit takes its strongest class, so the
+     * codec's helpers thread the class through every weight of the group. */
     m.b_ain0 = decl_b(b, nm.f("aud.in"), RAD_F32, { m.maxA, ld });
     RAD_ARCH_TRY(audio_codec::declare_bigvgan_conv(b, nm, m.a_in, "aud.in_proj",
                                                    "audio_vae.dec_in_proj", kAudioC, ld, 1, 1,
                                                    false, true, m.maxA, m.b_aden, acu[0], 0,
-                                                   m.b_ain0, kGrpAudio));
+                                                   m.b_ain0, kGrpAudio, "none",
+                                                   RAD_ACCESS_PER_REQUEST));
 
     audio_codec::BigVganLayout lay{};
     lay.wnorm            = true;
@@ -1824,7 +1840,8 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     lay.res_src_fmt      = "%s.resblocks.%d";
     lay.interleaved_acts = true;
     RAD_ARCH_TRY(m.abv.declare(b, nm, lay, "aud", "audio_vae.decoder", ld, dd, 1, m.maxA,
-                               rates, ks, rk, m.b_ain0, acu, kGrpAudio));
+                               rates, ks, rk, m.b_ain0, acu, kGrpAudio,
+                               RAD_ACCESS_PER_REQUEST));
 
     const int64_t R7 = m.maxA * hop;
     m.b_audio = decl_b(b, nm.f("audio_out"), RAD_F32, { R7 / kAudioCh + 1, kAudioCh },
@@ -1878,7 +1895,11 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* The rows the blocks run at once: a rank's tiles, or an image's kImgDecTiles of them. */
     const int64_t RB = m.image ? std::min<int64_t>(m.tpr, kImgDecTiles) * period : R;
     const int gv = kGrpVae;
-    const int acc = RAD_ACCESS_PER_TOKEN;
+    /* The VAE reads once per chunk at the end of the decode, never by a denoising step: the whole
+     * group is declared RAD_ACCESS_PER_REQUEST so --vision-tower-placement ram keeps it in the
+     * pinned host pool (a unit takes its strongest class, so every weight must carry it) and the
+     * DiT keeps the card. */
+    const int acc = RAD_ACCESS_PER_REQUEST;
 
     m.b_vox = decl_b(b, nm.f("vae.vox"), RAD_F32, { vox, kC });
     m.op_unfold = rw(b, RAD_OP(b, "patch_unfold",
@@ -2150,7 +2171,9 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * never larger than the full one. */
     const int64_t V = max_lat_frames() * (m.max_area / (kScale * kScale));
     const int64_t P = m.maxV;
-    const int acc = RAD_ACCESS_PER_TOKEN;
+    /* The latent upsampler reads once per chunk, right before the VAE decode: the same class, so
+     * it joins the towers instead of the card's statics. */
+    const int acc = RAD_ACCESS_PER_REQUEST;
     auto wt = [&](const char* name, uint32_t dt, std::initializer_list<int64_t> shape) {
         return wcopy(b, nm.f("ups.%s", name), nm.ckpt("latent_upscaler.%s", name), dt, shape, acc,
                      kGrpUps);
