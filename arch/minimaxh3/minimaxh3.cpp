@@ -2015,6 +2015,11 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         if (!m.op_vgather) return RAD_E_INVAL;
     }
     if (m.image) {
+        /* The blocks run again after a run's proj_out, so the tiles, their positions and the
+         * pixels of earlier runs stay live across all of them. */
+        const rad_buf held[3] = { m.b_vx, m.b_dpos, m.b_dcu };
+        RAD_ARCH_TRY(rad_op_reads(b, m.op_vproj, held, 3));
+        RAD_ARCH_TRY(rad_op_writes(b, m.op_tiles, &m.b_vpix, 1));
         /* One frame, its tiles' seams blended; the decode pass's image (image_out). Nothing is
          * blended across chunks, so the stitch's carried frames are a token row. */
         m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { 1, 3 }, RAD_BUF_PERSIST);

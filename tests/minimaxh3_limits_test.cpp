@@ -775,6 +775,13 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance_and_long_prompts) {
         CHECK(c3.step_fail.empty());
         CHECK_EQ(issue_of(builder, c3, "patch_unfold")->opd[0].handle, model.b_lprev);
         CHECK_LINT(builder, &c0, &c1, &c3);
+        /* 1152 x 864's canvas: 108 tiles, more than one run of the decoder a rank. */
+        dec.dec_preview = 0;
+        dec.dec_height = 1760; dec.dec_width = 2368;
+        RadCtx c4; c4.b = &builder; c4.batch = &xb; c4.rank = rank; c4.world = world;
+        minimaxh3::step(&c4, &xb);
+        CHECK(c4.step_fail.empty());
+        CHECK_LINT(builder, &c4);
 
         cond.branch = 1;
         RadCtx guided; guided.b = &builder; guided.batch = &cb; guided.rank = rank; guided.world = world;
