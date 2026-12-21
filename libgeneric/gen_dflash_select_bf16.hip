@@ -234,12 +234,15 @@ extern "C" int gen_rad_dflash_select(const RadArgs* a, RadStream s) {
     const long long M = out->shape[0];
     if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || V <= 0) return GEN_NO(RAD_E_INVAL);
 
-    /* The input planes are read at row s*steps+l and must hold M*steps rows; a short plane would
-     * silently draft from another request's candidates. */
-    const long long rows    = M * steps;
+    /* The input planes are read at row s*live_steps+l; live_steps may be truncated below `steps`
+     * when --draft-depth-max caps the post-backbone head rows while out retains pitch `steps`. */
+    const long long live_steps =
+        (cand->rank == 2 && (cand->shape[0] % M) == 0) ? (cand->shape[0] / M) : 0;
+    if (live_steps <= 0 || live_steps > steps) return GEN_NO(RAD_E_SHAPE);
+    const long long rows    = M * live_steps;
     const long long cand_ld = ds_plane(cand, RAD_I32,  K, rows);
     const long long un_ld   = ds_plane(un,   RAD_F32,  K, rows);
-    const long long out_ld  = ds_plane(out,  RAD_I32,  steps, M);
+    const long long out_ld  = ds_plane(out,  RAD_I32,  live_steps, M);
     /* Absent hp may arrive as a missing operand or as an empty one with null data (operands are
      * positional); both mean the bigram form. */
     const bool     has_hp = hp && hp->data;
@@ -265,6 +268,6 @@ extern "C" int gen_rad_dflash_select(const RadArgs* a, RadStream s) {
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return GEN_RAW(dflash_select_emit(cand->data, un->data, has_hp ? hp->data : nullptr,
                                       anc->data, pr->data, sc->data,
-                                      out->data, (int)M, (int)steps, (int)K, (int)R, (int)V,
+                                      out->data, (int)M, (int)live_steps, (int)K, (int)R, (int)V,
                                       (int)cand_ld, (int)hp_ld, (int)out_ld, (int)astr, s, ch));
 }

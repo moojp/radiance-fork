@@ -1170,13 +1170,24 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * the step issued ahead verifies that many (issue_ahead). */
     int block = 0, steps = 0;
     block_shape(&block, &steps);
+    /* DSpark prefix-anchor block (block == drafter_.depth): when --draft-depth-max caps the
+     * verified depth below the drafter's trained block, truncate the post-backbone LM head,
+     * top-k, all-gather, walk, and readback to k_max rows while the drafter transformer still
+     * executes the full `block`-row bidirectional pass. */
+    const bool dspark_prefix = !tree_ && (int)drafter_.block == (int)drafter_.depth &&
+                               drafter_.block > 0 && meta_.arch_id &&
+                               std::strcmp(meta_.arch_id, "deepseek41") == 0;
+    if (dspark_prefix && depth_cfg_.on && depth_cfg_.max > 0 && depth_cfg_.max < steps) {
+        steps = depth_cfg_.max;
+    }
     block_steps_ = steps;
     block_row_.resize((size_t)cfg_.max_seqs);
     /* The head reads the block's draft rows. A tree (rad_drafter_tree; DFlash2's convention, the
      * anchor predicts nothing) reads all block - 1 of them whatever its node count. */
     const int head = tree_ ? block - 1 : steps;
     const int n = sched_.block_begin(block, head, (int)drafter_.window, drafter_.mask_token,
-                                     block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
+                                     block_row_.data(), (int)block_row_.size(), /*on_card=*/true,
+                                     /*prefix_head=*/dspark_prefix);
 
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's

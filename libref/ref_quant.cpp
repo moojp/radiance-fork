@@ -997,8 +997,21 @@ static int dflash_cand_setup(const RadArgs* a, bool tree, DflashCandCtx* C) {
 
     C->steps = p_int(a, "steps", 0);
     C->K     = p_int(a, "top_k", 0);
-    C->M     = C->steps > 0 && C->K > 0
+    if (!tree && C->K > 0 && C->out->rank == 2 && C->out->shape[0] > 0 && C->cand->rank == 2 &&
+        C->cand->shape[0] > 0 && C->cand->shape[1] >= C->K &&
+        (C->cand->shape[0] % C->out->shape[0]) == 0) {
+        const int64_t live_m = band_rows(C->out->shape[0], p_int(a, "M", 0));
+        const int64_t live_s = C->cand->shape[0] / C->out->shape[0];
+        if (live_m > 0 && live_s > 0 && live_s <= C->steps && C->out->shape[1] >= live_s) {
+            C->M = live_m;
+            C->steps = live_s;
+        } else {
+            C->M = 0;
+        }
+    } else {
+        C->M = C->steps > 0 && C->K > 0
              ? band_rows(numel(C->cand) / (C->steps * C->K), p_int(a, "M", 0)) : 0;
+    }
     C->R     = p_int(a, "rank", C->pred->rank >= 2 ? C->pred->shape[C->pred->rank - 1] : 0);
     C->nv    = p_int(a, "n_vocab", C->pred->rank >= 2 ? C->pred->shape[C->pred->rank - 2] : 0);
     C->astr  = p_int(a, "anchor_stride", 1);
@@ -1006,7 +1019,8 @@ static int dflash_cand_setup(const RadArgs* a, bool tree, DflashCandCtx* C) {
     if (C->M <= 0 || C->steps <= 0 || C->K <= 0 || C->R <= 0 || C->nv <= 0 || C->astr <= 0 ||
         C->N <= 0)
         return RAD_E_SHAPE;
-    if (numel(C->un) < C->M * C->steps * C->K || numel(C->anc) < (C->M - 1) * C->astr + 1 ||
+    if (numel(C->cand) < C->M * C->steps * C->K || numel(C->un) < C->M * C->steps * C->K ||
+        numel(C->anc) < (C->M - 1) * C->astr + 1 ||
         numel(C->out) < C->M * C->N || (tree && numel(C->par) < C->M * C->N) ||
         numel(C->pred) < C->nv * C->R || numel(C->succ) < C->nv * C->R ||
         (C->hp && numel(C->hp) < C->M * C->steps * C->R))
@@ -1041,7 +1055,8 @@ int ref_dflash_select(const RadArgs* a, RadStream) {
                 if (sc > best_s) { best_s = sc; best_c = c; }
             }
             pid = ld_int(C.cand->dtype, C.cand->data, cb + best_c * C.cs);
-            st_int(C.out->dtype, C.out->data, rowoff(C.out, m, C.steps) + l * C.os, pid);
+            const int64_t out_cols = C.out->rank >= 2 ? C.out->shape[C.out->rank - 1] : C.steps;
+            st_int(C.out->dtype, C.out->data, rowoff(C.out, m, out_cols) + l * C.os, pid);
         }
     }
     return RAD_OK;

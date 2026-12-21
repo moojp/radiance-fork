@@ -444,21 +444,24 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
     const int64_t live = t[8].rank == 2 ? t[8].shape[0] : 0;
     if (live < 1 || live > M) return RAD_E_SHAPE;
     M = live;
+    const int64_t live_steps =
+        (t[0].rank == 2 && (t[0].shape[0] % M) == 0) ? (t[0].shape[0] / M) : 0;
+    if (live_steps < 1 || live_steps > steps) return RAD_E_SHAPE;
     RadDflashCoupleCall c{};
-    c.M = M; c.steps = steps; c.K = K; c.R = R; c.vocab = v; c.anchor_stride = astr;
+    c.M = M; c.steps = live_steps; c.K = K; c.R = R; c.vocab = v; c.anchor_stride = astr;
     c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
     if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
-    if ((c.ld_cand  = plane2(t[0], RAD_I32, M * steps, K)) < 0) return RAD_E_SHAPE;
-    if ((c.ld_unary = plane2(t[1], RAD_F32, M * steps, K)) < 0) return RAD_E_SHAPE;
-    if (t[2].data && (c.ld_hp = plane2(t[2], RAD_BF16, M * steps, R)) < 0) return RAD_E_SHAPE;
+    if ((c.ld_cand  = plane2(t[0], RAD_I32, M * live_steps, K)) < 0) return RAD_E_SHAPE;
+    if ((c.ld_unary = plane2(t[1], RAD_F32, M * live_steps, K)) < 0) return RAD_E_SHAPE;
+    if (t[2].data && (c.ld_hp = plane2(t[2], RAD_BF16, M * live_steps, R)) < 0) return RAD_E_SHAPE;
     if (!dense_at_least(t[3], RAD_I32, (M - 1) * astr + 1)) return RAD_E_SHAPE;
     if (!dense_at_least(t[4], RAD_BF16, v * R) || !dense_at_least(t[5], RAD_BF16, v * R))
         return RAD_E_SHAPE;
     if (!dense_at_least(t[6], RAD_I32, M)) return RAD_E_SHAPE;
     if ((c.ld_draw = plane2(t[7], RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS)) < 0) return RAD_E_SHAPE;
-    if ((c.ld_tok  = plane2(t[8], RAD_I32, M, steps)) < 0) return RAD_E_SHAPE;
+    if ((c.ld_tok  = plane2(t[8], RAD_I32, M, live_steps)) < 0) return RAD_E_SHAPE;
     const RadTensor& st = t[9];
-    if (!st.data || st.dtype != RAD_U32 || st.rank != 3 || st.shape[0] < steps ||
+    if (!st.data || st.dtype != RAD_U32 || st.rank != 3 || st.shape[0] < live_steps ||
         st.shape[1] < M || st.shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[2] != 1 ||
         st.stride[1] < (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[0] < st.stride[1] * M)
         return RAD_E_SHAPE;

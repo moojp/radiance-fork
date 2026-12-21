@@ -4835,15 +4835,17 @@ void Scheduler::serial_end(int rounds_done) {
  * reads it), and the anchor lands somewhere in [that + n_tokens - n_spec, that + n_tokens]
  * depending on acceptance: the gates take the end that binds them, the query rows the furthest. */
 int Scheduler::block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
-                           bool on_card) {
+                           bool on_card, bool prefix_head) {
     std::lock_guard<std::mutex> lk(mu_);
     block_.clear();
     block_len_ = 0;
     block_depth_ = 0;
+    block_prefix_head_ = false;
     block_win_ = 0;
     if (block < 2 || depth <= 0 || depth > block || !out || max <= 0) return 0;
     block_len_   = (int32_t)block;
     block_depth_ = (int32_t)depth;
+    block_prefix_head_ = prefix_head;
     block_win_   = window > 0 ? (int32_t)window : 0;
     block_mask_.assign((size_t)(block - 1), mask);
 
@@ -5073,7 +5075,7 @@ const RadBatch* Scheduler::block_query(int step) {
          * chose (the anchor) and everything past it falls into the mask array. */
         e.draft      = block_mask_.data();
         e.n_draft    = steps;
-        e.hidden_row = row + block - depth;
+        e.hidden_row = block_prefix_head_ ? row : (row + block - depth);
         e.hidden_n   = depth;
         /* On the card the anchor, its position and every mask come from the card (ADV_BLOCK),
          * which reads the mask id here; the host staged them at the furthest position. */
