@@ -2123,6 +2123,52 @@ void gen_cases(std::vector<Hand>& hs) {
              .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
             hs.push_back(std::move(h));
         }
+
+        /* ---- flow_sampler: the flow step, each entry by its own sampler. Four entries of four rows:
+         * Euler, Euler ancestral on its last step (sigma_next 0, the step lands on the clean
+         * estimate), and er_sde at its third and at its second stage, each over two earlier sigmas.
+         * Entries 0 and 2 are guided against entries 1 and 3, which are parked. The two refusals the
+         * schema names run over the same operands. */
+        {
+            const int64_t S = 4, st = 24;
+            static const uint32_t kSeeds[8] = { 11u, 1u, 12u, 0u, 13u, 3u, 7u, 0x55u };
+            const std::vector<float> sg  = { 0.8f, 0.1f, 0.6f, 0.5f };
+            const std::vector<float> sgn = { 0.55f, 0.0f, 0.35f, 0.25f };
+            const std::vector<float> sgp = { 0.9f, 0.2f, 0.7f, 0.6f };
+            const std::vector<float> spp = { 0.95f, 0.3f, 0.8f, 0.7f };
+            /* Entry 0's sampler id and flag are what varies; the rest is the same operands. A case
+             * the op refuses must leave every buffer untouched, which is what refuses() checks. */
+            const auto one = [&](const char* name, int64_t n, int32_t s0, int32_t f0, int rc) {
+                Hand h(name, "flow_sampler", 0.0);
+                h.df(dt, { 16, n }, 221)
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sg[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sgn[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return sgp[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [&](int64_t i) { return spp[(size_t)i]; })
+                 .dense(RAD_F32, { S }, [](int64_t) { return 3.5f; })
+                 .idx({ 1, -2, 3, -2 })
+                 .idx({ 0, 1, 2, 3 })
+                 .idx({ f0, 0, 4, 4 })
+                 .raw(RAD_U32, { 8 }, kSeeds)
+                 .idx({ s0, 1, 3, 3 })
+                 .idx({ 0, 0, 2, 1 })
+                 .idx({ 0, 4, 8, 12, 16 })
+                 .df(dt, { st, n }, 222, true)
+                 .df(RAD_F32, { 2 * st, n }, 225, true)
+                 .df(dt, { st, n }, 223, true)
+                 .pi("n", n)
+                 .pi("stride", 6)
+                 .ps("dtype", dn);
+                if (rc != RAD_OK) h.refuses(rc);
+                hs.push_back(std::move(h));
+            };
+            one(("euler/euler_ancestral/er_sde x2, every entry previewed, n 64" + sfx).c_str(), 64,
+                0, 5, RAD_OK);
+            one(("euler_ancestral last step, entries 0 and 1 unpreviewed, n 37" + sfx).c_str(), 37,
+                1, 0, RAD_OK);
+            one(("dpmpp_2m refused" + sfx).c_str(), 64, 2, 0, RAD_E_UNSUPPORTED);
+            one(("repaint refused" + sfx).c_str(), 64, 0, 2, RAD_E_UNSUPPORTED);
+        }
         {
             Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
             h.none().none()
