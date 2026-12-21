@@ -22,8 +22,11 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "r4d_args.h"
@@ -903,11 +906,25 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
 
 }  /* namespace */
 
+static bool qsa_pair_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("RADIANCE_QSA_PAIR");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    return off;
+}
+
 extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) {
     QsaAttnArgs r;
     const int rc = parse_qsa_args(a, &r);
     if (rc != RAD_OK) return RAD_E_UNSUPPORTED;
     if (r.num_seqs < kPairMinSeqs) return RAD_E_UNSUPPORTED;
+    static std::atomic<bool> noted{false};
+    if (!noted.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "r4d: attn qsa pair i8 (gqa %d, %d rows): %s\n", r.gqa, r.num_seqs,
+                     qsa_pair_off() ? "off by RADIANCE_QSA_PAIR=0, split-KV path" : "in use");
+    }
+    if (qsa_pair_off()) return RAD_E_UNSUPPORTED;
 
     if (r.gqa == 4) {
         const unsigned quads = (unsigned)((r.num_seqs + 3) / 4);
