@@ -2818,8 +2818,7 @@ int Engine::plan() {
          * VRAM weight budget cleanly across sharers. */
         const char* p2p_env = getenv("RADIANCE_GPU_TAIL_P2P");
         const char* chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
-        const bool want_gt_p2p = !(chk_env && atoi(chk_env) > 0) &&
-                                 (!p2p_env || atoi(p2p_env) != 0);
+        const bool chk_on = chk_env && atoi(chk_env) > 0;
         std::vector<int> peer_n_ok(ranks_.size(), 0);
         std::map<int, int> tail_sharers;
         for (size_t i = 0; i < ranks_.size(); ++i) {
@@ -2837,6 +2836,11 @@ int Engine::plan() {
                 ranks_[i]->tail_vram_budget =
                     tail_vram_budget_for(td, cfg_, peer_embd[i], peer_ff[i], sh);
                 peer_budget[i] = ranks_[i]->tail_vram_budget;
+                RadDeviceProps rp{}, tp{};
+                const bool same_arch = rad_dev_props(ranks_[i]->device, &rp) >= 0 &&
+                                       rad_dev_props(td, &tp) >= 0 &&
+                                       std::strcmp(rp.arch, tp.arch) == 0;
+                const bool want_gt_p2p = !chk_on && (p2p_env ? atoi(p2p_env) != 0 : same_arch);
                 if (peer_budget[i] > 0 && want_gt_p2p && peer_embd[i] > 0 &&
                     rad_dev_peer_access(td, ranks_[i]->device) == 1) {
                     /* Budget rank-side P2P output plane + control word ahead of VRAM split. */

@@ -467,8 +467,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             total_pool += n_pool[c];
             cp.pool.init(n_pool[c], sc.stride, cp.pool_own_cap);
             if (har) har->used[side] = n_pool[c] * sc.stride;
-            continue;
-        }
+        } else {
 
         /* Shadow slots follow the resident ones, so resident indices do not depend on the engine;
          * a static plan has none. Use the plan's count, which the planner budgeted. */
@@ -548,7 +547,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             }
         }
         for (int64_t g = n_pool[c]; g < pool_slots; ++g) cp.pool.add_free(g);
-        /* Peer VRAM slab on peer_device_ (standard pageable VMem under Engine::owner()). */
+        }
+
+        /* Peer VRAM slab on peer_device_ (standard pageable VMem under Engine::owner()). Applies
+         * to both pooled two-frontier classes and standalone classes. */
         cp.peer.init(n_peer[c], sc.stride);
         if (n_peer[c] > 0) {
             const int64_t pbytes = n_peer[c] * sc.stride + RAD_ALIGN_UNIT;
@@ -2484,7 +2486,9 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
 
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
-    struct Cand { float h; int32_t layer; int32_t unit; };
+    /* Promote slow HostPinned units into lent VRAM before PeerVRAM units (which already execute
+     * at tail GDDR6 bandwidth with zero PCIe weight streaming). */
+    struct Cand { bool host; float h; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
@@ -2493,9 +2497,13 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
         if (us.klass != (int32_t)klass || !off_backed) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
+        cand.push_back(Cand{ us.tier == Tier::HostPinned, heat ? heat->heat(u) : 0.0f,
+                             plan_->units[(size_t)u].layer, u });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.h > b.h; });
+    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        if (a.host != b.host) return a.host > b.host;
+        return a.h > b.h;
+    });
 
     /* Hottest first; on an exact tie, the layer with the fewest resident units. Every promotion
      * here is issued before any retires, so the heat engine's resident count does not move during
@@ -2505,7 +2513,7 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     int64_t issued = 0;
     for (size_t i = 0; i < cand.size() && issued < room;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
+        while (j < cand.size() && cand[j].host == cand[i].host && cand[j].h == cand[i].h) ++j;
         std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
         for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
         using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
@@ -2864,7 +2872,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                 left = true;
                 continue;
             }
-            if (us.pool_slot >= 0) {
+            if (us.pool_slot >= 0 || us.peer_slot >= 0) {
                 if (drop(u, heat) < 0) { left = true; break; }
                 drained = true;
             } else {
@@ -2962,7 +2970,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
             if ((us.klass != k0 && us.klass != k1) || us.slab_slot < 0) continue;
             const ClassPools& cp = pools_[(size_t)us.klass];
             if (!cp.is_flex(us.slab_slot) || us.tier != Tier::VRAM || us.site != Site::Device ||
-                us.pool_slot < 0)
+                (us.pool_slot < 0 && us.peer_slot < 0))
                 continue;
             if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
             drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
@@ -2970,6 +2978,11 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
         auto hband = [](float h) { return (int64_t)std::floor((double)h * 20.0); };
         std::sort(drop_cand_.begin(), drop_cand_.end(),
                   [&](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                      /* Drop PeerVRAM-backed lent units first (back to fast tail GDDR6) so
+                       * HostPinned-backed units stay in VRAM and avoid PCIe RAM streaming. */
+                      const bool pa = unit_[(size_t)a.second].peer_slot >= 0;
+                      const bool pb = unit_[(size_t)b.second].peer_slot >= 0;
+                      if (pa != pb) return pa > pb;
                       const int64_t ba = hband(a.first), bb = hband(b.first);
                       if (ba != bb) return ba < bb;
                       /* Within coldness band, drop highest flex slot first (nearest recall edge). */
@@ -3041,26 +3054,31 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
     const int64_t fill_budget = std::max(total_fill, own_fill);
     if (fill_budget < cp0.stride) return RAD_OK;
 
-    struct Cand { float h; int32_t layer; int32_t unit; };
+    struct Cand { bool host; float h; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
-        if ((us.klass != k0 && us.klass != k1) || us.tier != Tier::HostPinned || us.pool_slot < 0)
+        const bool off_backed = (us.tier == Tier::HostPinned && us.pool_slot >= 0) ||
+                                (us.tier == Tier::PeerVRAM && us.peer_slot >= 0);
+        if ((us.klass != k0 && us.klass != k1) || !off_backed)
             continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
+        cand.push_back(Cand{ us.tier == Tier::HostPinned, heat ? heat->heat(u) : 0.0f,
+                             plan_->units[(size_t)u].layer, u });
     }
     if (cand.empty()) return RAD_OK;
-    std::stable_sort(cand.begin(), cand.end(),
-                     [](const Cand& a, const Cand& b) { return a.h > b.h; });
+    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        if (a.host != b.host) return a.host > b.host;
+        return a.h > b.h;
+    });
 
     std::unordered_map<int32_t, int32_t> added;
     int64_t bytes_left = fill_budget;
     int64_t flex_left = total_fill;
     for (size_t i = 0; i < cand.size() && bytes_left >= cp0.stride;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
+        while (j < cand.size() && cand[j].host == cand[i].host && cand[j].h == cand[i].h) ++j;
         std::map<int32_t, std::vector<int32_t>> by_layer;
         for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
         using Key = std::pair<int32_t, int32_t>;
@@ -3192,8 +3210,12 @@ int Mover::balance(HeatEngine* heat) {
                 if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
             }
-            /* The coldest first, and on a tie the lower unit, so the choice is the same every run. */
-            auto colder = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            /* Drop PeerVRAM-backed lent units first (back to fast tail GDDR6), then coldest
+             * HostPinned-backed units, breaking ties by lower unit. */
+            auto colder = [&](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                const bool pa = unit_[(size_t)a.second].peer_slot >= 0;
+                const bool pb = unit_[(size_t)b.second].peer_slot >= 0;
+                if (pa != pb) return pa > pb;
                 return a.first != b.first ? a.first < b.first : a.second < b.second;
             };
             const size_t k = std::min(drop_cand_.size(), (size_t)short_by);
@@ -3303,8 +3325,44 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         if (!recalled(cp, us.slab_slot)) continue;
         if (us.pool_slot < 0 && us.peer_slot < 0) {
             const int64_t from = us.slab_slot;
-            const int64_t to = slab_take(cp, /*allow_shadow=*/true, /*allow_flex=*/false);
+            int64_t to = slab_take(cp, /*allow_shadow=*/true, /*allow_flex=*/false);
             const int64_t g = to < 0 ? pool_take(cp) : -1;
+            if (to < 0 && g < 0) {
+                /* A PeerVRAM (or copyless) unit promoted into a budgeted slot keeps its off-card
+                 * backup without freeing a host pool slot, which can leave free budgeted + pool
+                 * slots below n_donated. Compute and transfers are drained above, so copylessly
+                 * dropping the coldest backed budgeted resident immediately restores a budgeted
+                 * slot for this donor with zero extra D2H traffic. */
+                int32_t victim = -1;
+                float coldest = 0.0f;
+                for (int32_t v = 0; v < (int32_t)unit_.size(); ++v) {
+                    const UnitState& vs = unit_[(size_t)v];
+                    if (vs.klass != us.klass || vs.slab_slot < 0 || cp.is_flex(vs.slab_slot))
+                        continue;
+                    if (vs.tier != Tier::VRAM || vs.site != Site::Device) continue;
+                    if (vs.peer_slot < 0 && vs.pool_slot < 0) continue;
+                    const float h = heat ? heat->heat(v) : 0.0f;
+                    if (victim < 0 || h < coldest) {
+                        victim = v;
+                        coldest = h;
+                    }
+                }
+                if (victim >= 0) {
+                    UnitState& vs = unit_[(size_t)victim];
+                    const Tier vback = vs.peer_slot >= 0 ? Tier::PeerVRAM : Tier::HostPinned;
+                    to = vs.slab_slot;
+                    vs.slab_slot = -1;
+                    vs.tier = vback;
+                    vs.site = vback == Tier::PeerVRAM ? Site::Device : Site::DeviceZeroCopy;
+                    republish(victim);
+                    ++stats_.demotions;
+                    ++stats_.dropped;
+                    if (heat) {
+                        heat->set_tier(victim, vback);
+                        heat->set_busy(victim, false);
+                    }
+                }
+            }
             if (to >= 0) {
                 note_write(cp.slot_ptr(to), us.bytes);
                 if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);

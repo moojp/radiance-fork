@@ -615,7 +615,7 @@ bool GpuTail::open() {
             return reject_layer("activation/weight dtype mismatch");
         const bool is_mxfp4 = L.gu_dtype == "mxfp4a8" || L.dn_dtype == "mxfp4a8";
         L.min_ne = is_mxfp4 ? 2 : 1;
-        L.pad_topk = is_mxfp4;
+        L.pad_topk = true;
 
         L.parts.resize((size_t)n_reg * 4);
         for (int64_t e = 0; e < n_reg; ++e) {
@@ -808,9 +808,14 @@ bool GpuTail::open() {
     stage_dev_  = static_cast<uint8_t*>(d);
 
     /* Optional P2P direct D2H: allocate cached non-pageable plane + gdone on rank card so tail
-     * GPU writes reduced outputs directly into rank VRAM (RADIANCE_GPU_TAIL_P2P=0 disables). */
+     * GPU writes reduced outputs directly into rank VRAM. Default on for same-arch peers; off by
+     * default across heterogeneous GPU architectures (where cross-generation / chipset P2P writes
+     * can stall or lose ordering); RADIANCE_GPU_TAIL_P2P=0|1 overrides explicitly. */
+    RadDeviceProps rp{};
+    const bool same_arch = rad_dev_props(rank_dev_, &rp) >= 0 &&
+                           std::string(rp.arch) == tail_arch_;
     const char* p2p_env = getenv("RADIANCE_GPU_TAIL_P2P");
-    const bool want_p2p = !check_ && (!p2p_env || atoi(p2p_env) != 0);
+    const bool want_p2p = !check_ && (p2p_env ? atoi(p2p_env) != 0 : same_arch);
     if (want_p2p && rad_dev_peer_access(tail_dev_, rank_dev_) == 1 &&
         rad_dev_enable_peer(tail_dev_, rank_dev_) >= 0) {
         if (rad_dev_set(rank_dev_) >= 0) {

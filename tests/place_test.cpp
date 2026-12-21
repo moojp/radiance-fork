@@ -6855,4 +6855,338 @@ TEST(peer_vram_tier_planning_heat_and_mover_integration) {
     CHECK_EQ(sw.promote, peer_u);
 }
 
+/* Two-frontier pooled classes (sc.pooled == true, two expert widths) with Tier::PeerVRAM:
+ * Mover::init allocates peer_base for both sides, balance_arena() promotes PeerVRAM units into
+ * lent KV strips (Step 5), and copylessly drops them back to PeerVRAM on loan recall (Step 1). */
+TEST(peer_vram_two_frontier_pooled_mover_lifecycle) {
+    Fixture f;
+    /* 1 routed layer with 12 experts of alternating widths (1 MiB odd, 1.5 MiB even -> 2 pooled classes). */
+    for (int e = 0; e < 12; ++e) {
+        const int64_t bytes = (e & 1) ? (1 * MiB) : (3 * MiB / 2);
+        const rad_weight w = f.weight("blk.0.exps." + std::to_string(e) + ".w", bytes,
+                                      RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe_gemm_q", { w }, /*host_kernel=*/false);
+    }
+
+    const std::vector<uint8_t> peer_layers(1, 1);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 8;
+    cfg.host_pool_mib = 8;
+
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    in.peer_vram_bytes = 16 * MiB;
+    in.peer_layers = &peer_layers;
+    in.peer_movable = true;
+
+    Plan plan;
+    REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK);
+    REQUIRE(plan.fits());
+    int n_pooled = 0;
+    for (const SlabClass& sc : plan.classes) if (sc.pooled) ++n_pooled;
+    REQUIRE_EQ(n_pooled, 2);
+
+    std::vector<int32_t> peer_units;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        if (plan.units[(size_t)u].tier == Tier::PeerVRAM) peer_units.push_back(u);
+    }
+    REQUIRE(peer_units.size() >= 4);
+
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    HeatEngine heat;
+    REQUIRE_EQ(heat.init(plan, hp), RAD_OK);
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 0;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    uint64_t plo[4]{}, phi[4]{}, pst[4]{};
+    CHECK_EQ(m.peer_ranges(plo, phi, pst, 4), 2);
+    for (int32_t u : peer_units) CHECK(m.unit_base(u) != nullptr);
+
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    Loan loan;
+    REQUIRE_EQ(m.lend_from(Mover::kLendKV, loan.strips), RAD_OK);
+    REQUIRE_EQ(m.set_loan(Mover::kLendKV, Loan::kAll), RAD_OK);
+
+    /* Step 5: balance_arena promotes PeerVRAM units into lent strips. */
+    REQUIRE_EQ(m.begin_dispatch(1, &heat), RAD_OK);
+    REQUIRE_EQ(m.balance(&heat), RAD_OK);
+    for (int d = 2; d <= 6; ++d) {
+        REQUIRE_EQ(rad_stream_sync(compute), RAD_OK);
+        REQUIRE_EQ(m.sync_transfers(), RAD_OK);
+        REQUIRE_EQ(m.begin_dispatch(d, &heat), RAD_OK);
+    }
+    CHECK(m.stats().promotions > 0);
+    CHECK(m.flex_used_bytes() > 0);
+
+    /* Step 1: lowering loan to 0 lets balance_arena copylessly drop PeerVRAM-backed flex units
+     * back to Tier::PeerVRAM (zero host-pool copy). */
+    REQUIRE_EQ(m.set_loan(Mover::kLendKV, 0), RAD_OK);
+    for (int d = 7; d <= 12; ++d) {
+        REQUIRE_EQ(rad_stream_sync(compute), RAD_OK);
+        REQUIRE_EQ(m.sync_transfers(), RAD_OK);
+        REQUIRE_EQ(m.begin_dispatch(d, &heat), RAD_OK);
+        REQUIRE_EQ(m.balance(&heat), RAD_OK);
+    }
+    CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
+    CHECK(m.stats().dropped > 0);
+    for (int32_t u : peer_units) CHECK(m.unit_base(u) != nullptr);
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+}
+
+/* Donor relocation on KV recall when PeerVRAM units occupy all free budgeted slots:
+ * Promoting a PeerVRAM unit into a budgeted VRAM slot consumes a budgeted slot without freeing
+ * a host pool slot, so an earlier donor_slot() can leave free_budgeted == 0 && free_pool == 0.
+ * Mover::reclaim() must copylessly drop a backed budgeted resident to relocate the donor instead
+ * of stranding it with RAD_E_FULL. */
+TEST(peer_vram_reclaim_relocates_donor_by_dropping_backed_budgeted_unit) {
+    Fixture f;
+    for (int e = 0; e < 12; ++e) {
+        const rad_weight w = f.weight("blk.0.exps." + std::to_string(e) + ".w", 1 * MiB,
+                                      RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe_gemm_q", { w }, /*host_kernel=*/false);
+    }
+
+    const std::vector<uint8_t> peer_layers(1, 1);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 5;
+    cfg.host_pool_mib = 3;
+
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    in.peer_vram_bytes = 6 * MiB;
+    in.peer_layers = &peer_layers;
+    in.peer_movable = true;
+
+    Plan plan;
+    REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK);
+    REQUIRE(plan.fits());
+
+    std::vector<int32_t> vram_u, host_u, peer_u;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        const Tier t = plan.units[(size_t)u].tier;
+        if (t == Tier::VRAM) vram_u.push_back(u);
+        else if (t == Tier::HostPinned) host_u.push_back(u);
+        else if (t == Tier::PeerVRAM) peer_u.push_back(u);
+    }
+    REQUIRE(vram_u.size() >= 2);
+    REQUIRE(host_u.size() >= 2);
+    REQUIRE(peer_u.size() >= 4);
+
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    HeatEngine heat;
+    REQUIRE_EQ(heat.init(plan, hp), RAD_OK);
+
+    /* Observe heat only on host_u so balance() promotes HostPinned units into the lent KV range
+     * first (making them eligible donors for donor_slot()). */
+    std::vector<int32_t> counts(12, 0);
+    for (int32_t u : host_u) counts[(size_t)plan.units[(size_t)u].expert] = 100;
+    heat.observe(0, counts.data(), (int32_t)counts.size());
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 2;
+    mc.turnover_adaptive = false;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    /* Lend 5 MiB (5 slots; with turnover_slots=2, balance() fills 3 lent slots with host_u,
+     * leaving peer_u in PeerVRAM for the budgeted-slot promotions below). */
+    const int64_t lend_bytes = 5 * MiB;
+    char* backing = (char*)rad_dev_alloc(lend_bytes, RAD_MEM_DEVICE);
+    REQUIRE(backing != nullptr);
+    LoanStrip strip{ backing + lend_bytes, lend_bytes, 1 * MiB, 1 };
+    REQUIRE_EQ(m.lend_from(Mover::kLendKV, { strip }), RAD_OK);
+    REQUIRE_EQ(m.set_loan(Mover::kLendKV, 5), RAD_OK);
+
+    int disp = 1;
+    auto settle = [&]() {
+        for (int k = 0; k < 5; ++k) {
+            REQUIRE_EQ(rad_stream_sync(compute), RAD_OK);
+            REQUIRE_EQ(m.sync_transfers(), RAD_OK);
+            REQUIRE_EQ(m.begin_dispatch(disp++, &heat), RAD_OK);
+        }
+    };
+
+    REQUIRE_EQ(m.begin_dispatch(disp++, &heat), RAD_OK);
+    REQUIRE_EQ(m.balance(&heat), RAD_OK);
+    settle();
+    REQUIRE(m.flex_used_bytes() > 0);
+
+    /* Step 1: swap a PeerVRAM unit in and an unfunded budgeted VRAM unit out -> demotion takes a
+     * lent HostPinned unit's pool slot via donor_slot(). */
+    Swap sw1;
+    sw1.promote = peer_u[0];
+    sw1.demote = vram_u[0];
+    heat.set_busy(sw1.promote, true);
+    heat.set_busy(sw1.demote, true);
+    REQUIRE_EQ(m.issue(sw1, &heat), RAD_OK);
+    settle();
+    REQUIRE(m.stats().donated > 0);
+
+    /* Step 2: promote another PeerVRAM unit into the vacated budgeted slot so zero budgeted and
+     * zero host pool slots remain free while the donor still sits in the lent KV range. */
+    Swap sw2;
+    sw2.promote = peer_u[1];
+    sw2.demote = -1;
+    heat.set_busy(sw2.promote, true);
+    REQUIRE_EQ(m.issue(sw2, &heat), RAD_OK);
+    settle();
+
+    /* Recall the entire KV loan: reclaim() must drop a backed budgeted PeerVRAM unit copylessly
+     * and relocate the donor into its budgeted slot with zero stranded units. */
+    REQUIRE_EQ(m.reclaim(Mover::kLendKV, 0, &heat), RAD_OK);
+    CHECK_EQ(m.stats().stranded, (uint64_t)0);
+    CHECK_EQ(m.loan_held(Mover::kLendKV), (int64_t)0);
+    CHECK_EQ(m.flex_used_bytes(), (int64_t)0);
+    CHECK(m.stats().relocated > 0);
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) CHECK(m.unit_base(u) != nullptr);
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+    rad_dev_free(backing, RAD_MEM_DEVICE);
+}
+
+/* Tier priority between HostPinned (slow PCIe RAM streaming) and PeerVRAM (fast tail GDDR6):
+ *  1. Mover::fill() promotes HostPinned units into lent VRAM ahead of PeerVRAM units, even when
+ *     PeerVRAM units have lower unit IDs or higher heat.
+ *  2. HeatEngine::step() suppresses PeerVRAM -> VRAM swaps while HostPinned units remain off-card,
+ *     and re-enables them once all HostPinned units are resident in VRAM.
+ *  3. On reserve drop (balance() Step 4), PeerVRAM-backed lent units drop back to PeerVRAM first,
+ *     keeping HostPinned-backed units in VRAM. */
+TEST(peer_vram_tier_priority_promotes_host_first_and_drops_peer_first) {
+    Fixture f;
+    for (int e = 0; e < 12; ++e) {
+        const rad_weight w = f.weight("blk.0.exps." + std::to_string(e) + ".w", 1 * MiB,
+                                      RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe_gemm_q", { w }, /*host_kernel=*/false);
+    }
+
+    const std::vector<uint8_t> peer_layers(1, 1);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 5;
+    cfg.host_pool_mib = 4;
+
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    in.peer_vram_bytes = 5 * MiB;
+    in.peer_layers = &peer_layers;
+    in.peer_movable = true;
+
+    Plan plan;
+    REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK);
+    REQUIRE(plan.fits());
+
+    std::vector<int32_t> host_u, peer_u;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        if (plan.units[(size_t)u].tier == Tier::HostPinned) host_u.push_back(u);
+        else if (plan.units[(size_t)u].tier == Tier::PeerVRAM) peer_u.push_back(u);
+    }
+    REQUIRE(host_u.size() >= 3);
+    REQUIRE(peer_u.size() >= 3);
+
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    hp.min_gain = 1.0f;
+    HeatEngine heat;
+    REQUIRE_EQ(heat.init(plan, hp), RAD_OK);
+
+    /* Make PeerVRAM units much hotter than HostPinned units; while HostPinned units remain
+     * off-card, HeatEngine::step() must NOT propose a PeerVRAM swap (which would demote a VRAM
+     * unit into slow HostPinned RAM). */
+    std::vector<int32_t> counts(12, 0);
+    for (int32_t u : peer_u) counts[(size_t)plan.units[(size_t)u].expert] = 100;
+    heat.observe(0, counts.data(), (int32_t)counts.size());
+    std::vector<Swap> swaps;
+    REQUIRE_EQ(heat.step(&swaps), RAD_OK);
+    CHECK(swaps.empty());
+
+    /* Also make one HostPinned unit hot: both pick() and step() must propose the HostPinned unit,
+     * never a PeerVRAM unit. */
+    counts[(size_t)plan.units[(size_t)host_u[0]].expert] = 50;
+    heat.observe(0, counts.data(), (int32_t)counts.size());
+    Swap picked;
+    CHECK(heat.pick(&picked));
+    CHECK_EQ(picked.promote, host_u[0]);
+    REQUIRE_EQ(heat.step(&swaps), RAD_OK);
+    REQUIRE(!swaps.empty());
+    for (const Swap& sw : swaps) {
+        CHECK_EQ(heat.tier(sw.promote), Tier::HostPinned);
+        heat.abandon(sw);
+    }
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 0;
+    mc.turnover_adaptive = false;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    /* Lend exactly host_u.size() usable slots (1 strip unit of alignment margin at the top):
+     * Mover::fill() must promote ALL HostPinned units first and leave ALL PeerVRAM units in
+     * Tier::PeerVRAM (despite PeerVRAM being hotter!). */
+    const int64_t n_host = (int64_t)host_u.size();
+    const int64_t lend_bytes = (n_host + 4) * MiB;
+    char* backing = (char*)rad_dev_alloc(lend_bytes, RAD_MEM_DEVICE);
+    REQUIRE(backing != nullptr);
+    LoanStrip strip{ backing + lend_bytes, lend_bytes, 1 * MiB, 1 };
+    REQUIRE_EQ(m.lend_from(Mover::kLendKV, { strip }), RAD_OK);
+    int64_t tok = n_host;
+    while (m.flex_offered_bytes() < n_host * MiB && tok <= n_host + 4) {
+        REQUIRE_EQ(m.set_loan(Mover::kLendKV, tok++), RAD_OK);
+    }
+    REQUIRE_EQ(m.flex_offered_bytes(), n_host * MiB);
+
+    int disp = 1;
+    auto settle = [&]() {
+        for (int k = 0; k < 5; ++k) {
+            REQUIRE_EQ(rad_stream_sync(compute), RAD_OK);
+            REQUIRE_EQ(m.sync_transfers(), RAD_OK);
+            REQUIRE_EQ(m.begin_dispatch(disp++, &heat), RAD_OK);
+        }
+    };
+    REQUIRE_EQ(m.begin_dispatch(disp++, &heat), RAD_OK);
+    REQUIRE_EQ(m.balance(&heat), RAD_OK);
+    settle();
+
+    for (int32_t u : host_u) CHECK_EQ(heat.tier(u), Tier::VRAM);
+    for (int32_t u : peer_u) CHECK_EQ(heat.tier(u), Tier::PeerVRAM);
+
+    /* Now zero HostPinned units remain off-card -> HeatEngine::step() allows PeerVRAM promotion. */
+    REQUIRE_EQ(heat.step(&swaps), RAD_OK);
+    CHECK(!swaps.empty());
+    for (const Swap& sw : swaps) {
+        CHECK_EQ(heat.tier(sw.promote), Tier::PeerVRAM);
+        heat.abandon(sw);
+    }
+
+    /* Expand loan by +2 usable slots -> 2 PeerVRAM units promote into lent VRAM too. */
+    while (m.flex_offered_bytes() < (n_host + 2) * MiB && tok <= n_host + 6) {
+        REQUIRE_EQ(m.set_loan(Mover::kLendKV, tok++), RAD_OK);
+    }
+    REQUIRE_EQ(m.flex_offered_bytes(), (n_host + 2) * MiB);
+    REQUIRE_EQ(m.balance(&heat), RAD_OK);
+    settle();
+    int peer_in_vram = 0;
+    for (int32_t u : peer_u) if (heat.tier(u) == Tier::VRAM) ++peer_in_vram;
+    CHECK_EQ(peer_in_vram, 2);
+
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+    rad_dev_free(backing, RAD_MEM_DEVICE);
+}
+
 RAD_TEST_MAIN()
