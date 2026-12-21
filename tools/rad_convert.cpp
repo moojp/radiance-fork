@@ -174,6 +174,9 @@ struct Logical {
     RadEncoding     enc{};
     int             status = RAD_OK;
     std::string     why;
+    /* from a --reuse container when its source shard was skipped (not on disk) */
+    bool                reused_stub = false;
+    const RadFileEntry* reuse_entry = nullptr;
     /* from the declarations that take it */
     bool    declared = false;
     int32_t layer = -1, expert = -1, slot = 0;
@@ -746,7 +749,11 @@ int main(int argc, char** argv) {
     /* The metadata keys the plugin reads, for the report of a GGUF's unread keys below. */
     static std::set<std::string> meta_reads;
     meta_record_reads(&meta_reads);
+    if (!reuse_path.empty() && !in_place) ck.set_allow_missing_shards(true);
     if (ck.open(in) < 0) return 1;
+    if (!ck.missing_shards().empty())
+        RAD_INFO("--reuse: %zu shard(s) absent from %s; untouched weights will be copied from %s",
+                 ck.missing_shards().size(), in.c_str(), reuse_path.c_str());
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
@@ -1029,9 +1036,26 @@ int main(int argc, char** argv) {
     ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
 
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
-     * when a rule matches, else the checkpoint's own when trivial. Answers are memoised, except
-     * not-found names, which declare may map later. */
+     * when a rule matches, else the checkpoint's own when trivial, or a --reuse container's entry
+     * when its checkpoint shard was skipped. Answers are memoised, except not-found names, which
+     * declare may map later. */
     std::map<std::string, Logical> logical;
+    auto norm_calib_opts = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string_view tok =
+                comma == std::string_view::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!out.empty()) out.push_back(',');
+            if (tok.size() > 6 && tok.substr(0, 6) == "calib=") out += "calib=*";
+            else out.append(tok.data(), tok.size());
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
     auto plan_weight = [&](const std::string& name, const Program& prog, bool optional,
                            Logical** out) -> int {
         auto it = logical.find(name);
@@ -1039,6 +1063,48 @@ int main(int argc, char** argv) {
         CkptWeight cw;
         std::string why;
         const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        if (rc == RAD_E_NOTFOUND && reuse.is_open() && !ck.missing_shards().empty()) {
+            const RadNameMap* nm_hit = nullptr;
+            for (const auto& nm : prog.name_map)
+                if (nm.declared && name == nm.declared) { nm_hit = &nm; break; }
+            const RadFileEntry* re = nm_hit ? reuse.find(name) : nullptr;
+            if (re) {
+                bool is_changed = false;
+                if (!changed.empty())
+                    for (int k = 0; k < nm_hit->n_src; ++k)
+                        if (nm_hit->src[k] && changed.count(nm_hit->src[k])) {
+                            changed_read.insert(nm_hit->src[k]);
+                            is_changed = true;
+                        }
+                if (!is_changed) {
+                    Logical L;
+                    L.reused_stub = true;
+                    L.reuse_entry = re;
+                    L.enc = reuse.encoding(*re);
+                    L.src.name = name;
+                    L.src.rank = re->rank;
+                    for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) L.src.shape[i] = re->shape[i];
+                    rad_enc_view(L.src.rank, L.src.shape, &L.src.rows, &L.src.cols);
+                    L.src.imported = true;
+                    if (const RecipeRule* r = recipe.match(name)) {
+                        const std::string rq = reuse.str(re->quantizer);
+                        const std::string ro = reuse.str(re->options);
+                        if (r->quantizer != rq ||
+                            norm_calib_opts(r->options_text()) != norm_calib_opts(ro)) {
+                            L.status = RAD_E_NOTFOUND;
+                            L.why = "checkpoint shard is absent, and recipe rule '" + r->quantizer +
+                                    " " + r->options_text() + "' does not match --reuse entry '" +
+                                    rq + " " + ro + "'";
+                        } else {
+                            L.rule = by_rule[r];
+                        }
+                    }
+                    auto ins = logical.emplace(name, std::move(L)).first;
+                    *out = &ins->second;
+                    return ins->second.status;
+                }
+            }
+        }
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
@@ -1547,12 +1613,17 @@ int main(int argc, char** argv) {
     int64_t n_replaced = 0, replaced_dead = 0;
 
     /* What the writer is told of a logical weight. */
-    auto weight_of = [](const Logical& L) {
+    auto weight_of = [&](const Logical& L) {
         RadWriter::Weight ww;
         ww.name = L.src.name;
         const RecipeRule* rr = L.rule ? L.rule->rule : L.import_rule;
-        ww.quantizer = rr ? rr->quantizer : "";
-        ww.options = rr ? rr->options_text() : "";
+        if (rr) {
+            ww.quantizer = rr->quantizer;
+            ww.options = rr->options_text();
+        } else if (L.reused_stub && L.reuse_entry) {
+            ww.quantizer = reuse.str(L.reuse_entry->quantizer);
+            ww.options = reuse.str(L.reuse_entry->options);
+        }
         ww.enc = L.enc;
         ww.rank = L.src.rank;
         for (uint32_t i = 0; i < RAD_MAX_RANK; ++i) ww.shape[i] = L.src.shape[i];
@@ -1560,25 +1631,6 @@ int main(int argc, char** argv) {
         ww.expert = L.expert;
         ww.slot = L.slot;
         return ww;
-    };
-    /* Replace any non-empty `calib=<path>` token with `calib=*` so host-local calibration paths
-     * do not break reuse when extending a container built on another host, while still keeping
-     * calibrated and uncalibrated rules distinct. */
-    auto norm_calib_opts = [](std::string_view s) {
-        std::string out;
-        out.reserve(s.size());
-        size_t pos = 0;
-        while (pos <= s.size()) {
-            const size_t comma = s.find(',', pos);
-            const std::string_view tok =
-                comma == std::string_view::npos ? s.substr(pos) : s.substr(pos, comma - pos);
-            if (!out.empty()) out.push_back(',');
-            if (tok.size() > 6 && tok.substr(0, 6) == "calib=") out += "calib=*";
-            else out.append(tok.data(), tok.size());
-            if (comma == std::string_view::npos) break;
-            pos = comma + 1;
-        }
-        return out;
     };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
      * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
@@ -1665,12 +1717,19 @@ int main(int argc, char** argv) {
         /* --- Reused: the same encoding, quantiser, options and shape in the --reuse container give
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
-        const RadFileEntry* re = reuse.is_open() ? reuse.find(ww.name) : nullptr;
+        const RadFileEntry* re =
+            L.reused_stub ? L.reuse_entry : (reuse.is_open() ? reuse.find(ww.name) : nullptr);
         const bool reads_changed =
-            !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
+            !L.reused_stub && !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
             re = nullptr;
             ++n_changed;
+        }
+        if (L.reused_stub && (!re || !held_same(reuse, *re, ww, true))) {
+            RAD_ERR("'%s': source shard is absent and --reuse entry does not match declared "
+                    "shape/encoding/group", ww.name.c_str());
+            w.abort();
+            return 1;
         }
         if (re) {
             bool rep = false;
@@ -1823,6 +1882,12 @@ int main(int argc, char** argv) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
         if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+    } else if (reuse.is_open() && reuse.vocab()) {
+        RAD_INFO("vocab    copied from %s", reuse_path.c_str());
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), reuse.vocab().h, vb) < 0) {
+            w.abort();
+            return 1;
+        }
     } else {
         RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
                 "it. Pass --tokenizer tokenizer.json.");
@@ -1848,6 +1913,15 @@ int main(int argc, char** argv) {
         if (parse_tokenizer_json(tokjson2.c_str(), vb2) < 0) { w.abort(); return 1; }
         std::vector<uint8_t> blob2;
         if (vocab_serialize(vb2, sink, 0, blob2) < 0 ||
+            w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {
+            w.abort();
+            return 1;
+        }
+    } else if (reuse.is_open() && reuse.aux_vocab()) {
+        VocabBuild vb2;
+        std::vector<uint8_t> blob2;
+        if (vocab_deserialize(reuse.base(), (uint64_t)reuse.size(), reuse.aux_vocab().h, vb2) < 0 ||
+            vocab_serialize(vb2, sink, 0, blob2) < 0 ||
             w.set_aux_vocab_section(blob2.data(), (int64_t)blob2.size()) < 0) {
             w.abort();
             return 1;

@@ -560,10 +560,55 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
-    /* The scratch, once for every MoE layer (the routed planes are sized by the shape and Config,
-     * which every layer shares); `shortcut`, `in` and `out` are the caller's. */
+    /* Declare the routed intermediates (`egu` and `eff` + its activation pair) for one local
+     * expert width `eff_w`. Models with per-layer expert widths call this once per unique `eff_w`
+     * so `brows()` keeps the exact trailing stride for every layer (and the arena aliases them).
+     * When `tag` is null or empty, uses the legacy buffer names (`mistrallarge5_moe.{egu,eff}`). */
+    static int declare_expert_wire(RadBuilder* b, Names& nm, const Geom& g,
+                                   const NemoChonkFfnShape& s, const Config& c, int64_t eff_w,
+                                   const char* tag, MoeQ::Wire* m) {
+        if (!b || !m || eff_w <= 0) return RAD_E_INVAL;
+        const int64_t slots = pass_rows(g, c) * s.top_k;
+        auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
+            if (c.expert_a8) {
+                a.q8_fed = a.q8_rot = true;
+                return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
+                                    true, false, RAD_SCALE_GROUP);
+            }
+            a.group = RAD_MX_GROUP;
+            a.ue8m0 = true;
+            return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows);
+        };
+        char egu_name[96], eff_name[96];
+        if (tag && *tag) {
+            std::snprintf(egu_name, sizeof egu_name, "mistrallarge5_moe.egu%s", tag);
+            std::snprintf(eff_name, sizeof eff_name, "mistrallarge5_moe.eff%s", tag);
+        } else {
+            std::snprintf(egu_name, sizeof egu_name, "mistrallarge5_moe.egu");
+            std::snprintf(eff_name, sizeof eff_name, "mistrallarge5_moe.eff");
+        }
+        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
+         * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
+         * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
+        m->egu = decl_b(b, nm.f("%s", egu_name), RAD_BF16, { slots, eff_w });
+        m->eff = ActQ{};
+        const bool need_eff_x = c.calib || c.expert_a8 ||
+                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
+                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
+        if (need_eff_x) {
+            m->eff.x = decl_b(b, nm.f("%s", eff_name), RAD_BF16, { slots, eff_w });
+            if (!m->eff.x) return RAD_E_INVAL;
+        }
+        if (!m->egu) return RAD_E_INVAL;
+        return decl_exp_act(m->eff, eff_name, eff_w, slots);
+    }
+
+    /* The scratch, once for every MoE layer (with `with_expert_wire=false`, the caller declares
+     * `egu`/`eff` per unique local expert width via declare_expert_wire); `shortcut`, `in` and
+     * `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            const Config& c, Wire* w, int64_t route_layers = 0) {
+                            const Config& c, Wire* w, int64_t route_layers = 0,
+                            bool with_expert_wire = true) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
@@ -627,22 +672,11 @@ struct NemoChonkMoe {
         }
         m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted"), RAD_I32, { slots });
         m.inv = decl_b(b, nm.f("mistrallarge5_moe.inv"), RAD_I32, { slots });
-        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
-         * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
-         * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
-        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, eff_w });
-        const bool need_eff_x = c.calib || c.expert_a8 ||
-                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
-                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
-        if (need_eff_x) {
-            m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, eff_w });
-            if (!m.eff.x) return RAD_E_INVAL;
-        }
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
-        if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.inv || !m.egu ||
-            !m.edn)
+        if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.inv || !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", eff_w, slots);
+        if (!with_expert_wire) return RAD_OK;
+        return declare_expert_wire(b, nm, g, s, c, eff_w, nullptr, &m);
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are

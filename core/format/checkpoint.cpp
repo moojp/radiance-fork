@@ -509,6 +509,30 @@ int meta_from_params_json(const std::string& dir, MetaOwn* out) {
     m.n_expert        = gi("moe.num_experts", 0);
     m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
     m.n_expert_shared = m.n_expert ? gi("moe.num_shared_experts", 0) : 0;
+    /* Validate optional per-layer routed expert width overrides (`moe.expert_hidden_dim_per_layer.<L>`).
+     * The scalar `moe.expert_hidden_dim` stays intact for uniform containers and for shared_ff. */
+    {
+        static constexpr std::string_view kPfx = "moe.expert_hidden_dim_per_layer.";
+        for (size_t i = 0; i < out->keys.size(); ++i) {
+            const std::string& k = out->keys[i];
+            if (!k.starts_with(kPfx)) continue;
+            const char* sfx = k.c_str() + kPfx.size();
+            char* ke = nullptr;
+            const long long lay = std::strtoll(sfx, &ke, 10);
+            if (!*sfx || !ke || *ke || lay < 0) {
+                RAD_ERR("%s: invalid per-layer expert width key '%s'", path.c_str(), k.c_str());
+                return RAD_E_FORMAT;
+            }
+            const char* vs = out->vals[i].c_str();
+            char* ve = nullptr;
+            const long long w = std::strtoll(vs, &ve, 10);
+            if (!*vs || !ve || *ve || w <= 0) {
+                RAD_ERR("%s: '%s' is '%s'; expected a positive integer", path.c_str(), k.c_str(),
+                        vs);
+                return RAD_E_FORMAT;
+            }
+        }
+    }
     m.n_ff            = gi("hidden_dim", 0);
     m.n_vocab     = gi("vocab_size", 0);
     m.n_ctx_train = gi("max_position_embeddings", 0);
@@ -1245,7 +1269,13 @@ int Checkpoint::open_diffusers() {
         std::unordered_map<std::string, std::string> owner;
         RAD_TRY(shard_list(lm_dir, lm_dir + "/model.safetensors.index.json", false, &shards,
                            &owner));
-        for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        for (const auto& sh : shards) {
+            if (allow_missing_shards_ && !path_exists(sh)) {
+                missing_shards_.push_back(sh);
+                continue;
+            }
+            RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        }
         RAD_TRY(meta_from_config_json(lm_dir, &meta_));
         RAD_TRY(meta_merge_generation_config(lm_dir, &meta_));
     }
@@ -3309,7 +3339,13 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
     }
-    for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    for (const auto& sh : shards) {
+        if (allow_missing_shards_ && !path_exists(sh)) {
+            missing_shards_.push_back(sh);
+            continue;
+        }
+        RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    }
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
     /* A Mistral-native release states its geometry in params.json and ships no config.json; a

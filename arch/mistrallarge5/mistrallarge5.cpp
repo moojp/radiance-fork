@@ -77,8 +77,11 @@
 #include <cstring>
 #include <algorithm>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mistrallarge5 {
@@ -104,7 +107,19 @@ struct Shape {
     std::vector<Block> blocks;
     WideResid::Config wr{};
     GdpQ::Config      gdp{};          /* the checkpoint's heads (n_head = n_head_all); a rank splits */
-    NemoChonkFfnShape moe{};          /* the routed and shared geometry (dense_ff = the `-` width) */
+    NemoChonkFfnShape moe{};          /* base routed and shared geometry (dense_ff = the `-` width) */
+    /* Optional per-layer routed expert width overrides (`moe.expert_hidden_dim_per_layer.<L>`),
+     * keyed by sublayer index (or n_sub for the MTP layer). shared_ff stays at base moe.shared_ff. */
+    std::unordered_map<int64_t, int64_t> expert_ff_by_layer;
+    int64_t moe_ff_at(int l) const {
+        auto it = expert_ff_by_layer.find(l);
+        return it != expert_ff_by_layer.end() ? it->second : moe.expert_ff;
+    }
+    NemoChonkFfnShape moe_shape_for(int l) const {
+        NemoChonkFfnShape ls = moe;
+        ls.expert_ff = moe_ff_at(l);
+        return ls;
+    }
     int n_gdp = 0, n_sdsa = 0, n_dense = 0, n_moe = 0;
     int n_mtp = 0;                    /* mtp.n_layers: 1 when the checkpoint carries the head */
     int64_t idx_heads = Sdsa::kIdxHeads; /* dsa.n_heads: 4 on Nano, 8 on Flash */
@@ -208,6 +223,42 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.moe.clamp = s.clamp;
     s.moe.eps = meta->rms_eps;
     s.moe.router_bias_logit = is(meta, "moe.router_bias_space", "logit");
+
+    /* Optional per-layer routed expert widths (`moe.expert_hidden_dim_per_layer.<L>`). Uniform
+     * containers omit these keys and inherit `moe.expert_hidden_dim` on every layer. */
+    {
+        static const char* const kPfx = "moe.expert_hidden_dim_per_layer.";
+        const size_t pn = std::strlen(kPfx);
+        for (int i = 0; i < meta->n_kv; ++i) {
+            const char* key = meta->kv_key[i];
+            if (!key || std::strncmp(key, kPfx, pn) != 0) continue;
+            const char* sfx = key + pn;
+            char* ke = nullptr;
+            const long long lay = std::strtoll(sfx, &ke, 10);
+            if (!*sfx || !ke || *ke || lay < 0) {
+                fprintf(stderr, "radiance: mistrallarge5: invalid per-layer expert width key '%s'\n",
+                        key);
+                return RAD_E_UNSUPPORTED;
+            }
+            const char* vs = rad_meta_gets(meta, key, "");
+            char* ve = nullptr;
+            const long long w = std::strtoll(vs, &ve, 10);
+            if (!*vs || !ve || *ve || w <= 0 || w % 128 != 0) {
+                fprintf(stderr, "radiance: mistrallarge5: %s is '%s'; expected a positive "
+                                "multiple of 128\n", key, vs);
+                return RAD_E_UNSUPPORTED;
+            }
+            bool valid_lay = (s.n_mtp > 0 && lay == s.n_sub);
+            for (const Block& bl : s.blocks)
+                if (bl.ffn == 'E' && bl.ffn_at == lay) valid_lay = true;
+            if (!valid_lay) {
+                fprintf(stderr, "radiance: mistrallarge5: %s targets sublayer %lld, which is not "
+                                "a MoE layer\n", key, lay);
+                return RAD_E_UNSUPPORTED;
+            }
+            s.expert_ff_by_layer[lay] = (int64_t)w;
+        }
+    }
 
     /* dsa.sharing: one entry a sublayer, `full` exactly at the `*` sublayers (each SDSA layer has
      * its own indexer, skeleton.md §2.3). Absent is the same reading. */
@@ -377,9 +428,18 @@ struct Layer {
     Sdsa           sdsa{};
     NemoChonkDense dense{};
     NemoChonkMoe   moe{};
+    NemoChonkFfnShape    moe_shape{};
+    NemoChonkMoe::Config moe_cfg{};
+    MoeQ::Src            probed_moe{};
+    bool                 has_probed_moe = false;
+    int64_t              local_eff_w = 0;
 };
 
 struct Model {
+    struct ExpertWire {
+        rad_buf egu = 0;
+        ActQ    eff{};
+    };
     Names nm{};
     Geom  g{};
     Shape s{};
@@ -395,6 +455,7 @@ struct Model {
     NemoChonkMoe::Config moe_cfg{};
     NemoChonkMoe::Wire   moe_wire{};
     NemoChonkFfnShape    moe_shape{};
+    std::map<int64_t, ExpertWire> moe_exp_wires; /* keyed by local expert width (exact stride) */
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
@@ -416,9 +477,11 @@ struct Model {
     int       probed_moe0_at = -1;
     MoeQ::Src probed_mtp_moe{};
     bool      have_probed_mtp_moe = false;
+    NemoChonkFfnShape    mtp_moe_shape{};
     NemoChonkMoe::Config mtp_moe_cfg{};
     NemoChonkMoe::Wire   mtp_moe_wire{};
     bool                 own_mtp_moe_wire = false;
+    int64_t              mtp_local_eff_w = 0;
     const char*          calib_out_dir = nullptr;
     int64_t              calib_layer_lo = 0, calib_layer_hi = 0, calib_tokens = 0;
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
@@ -530,7 +593,7 @@ static thread_local std::unique_ptr<Model> probe_model;
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
 static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx,
-                       int world) {
+                       int world, bool force_experts = false) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
@@ -570,53 +633,139 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     const char* exp_split_opt =
         rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
     const bool want_width_split = !std::strcmp(exp_split_opt, "width");
-    const bool can_width_split =
-        world > 1 && !ctx->expert_file_tier &&
-        (NemoChonkMoe::can_split_width(m.s.moe.expert_ff, world, RAD_SCALE_GROUP) ||
-         NemoChonkMoe::can_split_width(m.s.moe.expert_ff, world, 512));
+    auto width_ok_for = [&](int64_t w) {
+        return NemoChonkMoe::can_split_width(w, world, RAD_SCALE_GROUP) ||
+               NemoChonkMoe::can_split_width(w, world, 512);
+    };
+    bool can_width_split = world > 1 && !ctx->expert_file_tier;
+    int64_t bad_width = 0;
+    int bad_layer = -1;
+    if (can_width_split) {
+        for (const Layer& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            const int64_t lw = m.s.moe_ff_at(lay.bl.ffn_at);
+            if (!width_ok_for(lw)) {
+                can_width_split = false;
+                bad_width = lw;
+                bad_layer = lay.bl.ffn_at;
+                break;
+            }
+        }
+        if (can_width_split && m.want_mtp) {
+            const int ml = (int)m.s.n_sub;
+            const int64_t mw = m.s.moe_ff_at(ml);
+            if (!width_ok_for(mw)) {
+                can_width_split = false;
+                bad_width = mw;
+                bad_layer = ml;
+            }
+        }
+    }
+    bool use_width_split = !force_experts && can_width_split && want_width_split;
     if (want_width_split && !can_width_split && world > 1) {
         fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
-                        "experts across %d ranks under this configuration\n",
-                (long long)m.s.moe.expert_ff, world);
+                        "experts (layer %d) across %d ranks under this configuration\n",
+                (long long)(bad_layer >= 0 ? bad_width : m.s.moe.expert_ff), bad_layer, world);
         return RAD_E_UNSUPPORTED;
     }
-    if (want_width_split && can_width_split && (m.s.n_moe || m.want_mtp)) {
+    if (use_width_split && (m.s.n_moe || m.want_mtp)) {
         m.moe_cfg.n_expert = m.s.moe.experts;
         m.moe_cfg.expert_base = 0;
         m.moe_cfg.width_split = true;
     }
+    bool probed_first_moe = false;
+    auto probe_moe_layer = [&](int j, const char* pre, Names& lnm, NemoChonkFfnShape& ls,
+                               NemoChonkMoe::Config& lc, MoeQ::Src& out_ms, bool& has_out,
+                               int64_t& out_eff_w, bool first, bool* split_failed) -> int {
+        *split_failed = false;
+        ls = m.s.moe_shape_for(j);
+        lc = m.moe_cfg;
+        if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
+            lc.calib = true;
+            lc.calib_dir = m.calib_out_dir;
+            lc.calib_tokens = m.calib_tokens;
+        }
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, lnm, m.g, j, ls, lc, pre, &out_ms));
+        has_out = true;
+        if (first) {
+            m.probed_moe0 = out_ms;
+            m.probed_moe0_at = j;
+            m.moe_cfg.expert_a8 = out_ms.cfg.expert_iqr || out_ms.cfg.expert_i8;
+            lc.expert_a8 = m.moe_cfg.expert_a8;
+        }
+        if (lc.width_split) {
+            const int64_t unit = NemoChonkMoe::probed_width_unit(b, lnm, j, ls, out_ms.cfg);
+            const int ws_rc =
+                NemoChonkMoe::configure_width_split(m.g, ls, unit, &lc, &out_ms.cfg);
+            if (ws_rc != RAD_OK) {
+                *split_failed = true;
+                return ws_rc;
+            }
+        }
+        out_eff_w = NemoChonkMoe::local_expert_ff(m.g, ls, lc);
+        return RAD_OK;
+    };
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != 'E') continue;
         const int j = lay.bl.ffn_at;
         const char* pre = m.nm.ckpt("layers.%d", j);
-        RAD_ARCH_TRY(lay.moe.fc2.probe(
-            b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
-            { m.nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
-        RAD_ARCH_TRY(lay.moe.shared.down.probe(
-            b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
-            { m.nm.ckpt("%s.shared_experts.w2.weight", pre) }));
-        m.moe_cfg.ln_probed = true;
-        m.moe_cfg.ln_i8 = lay.moe.fc2.probed_i8;
-        m.moe_cfg.ln_g8 = lay.moe.fc2.probed_g8;
-        m.moe_cfg.sff_probed = true;
-        m.moe_cfg.sff_i8 = lay.moe.shared.down.probed_i8;
-        m.moe_cfg.sff_g8 = lay.moe.shared.down.probed_g8;
-        NemoChonkMoe::Config pc = m.moe_cfg;
-        if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
-            pc.calib = true;
-            pc.calib_dir = m.calib_out_dir;
-            pc.calib_tokens = m.calib_tokens;
+        if (!probed_first_moe) {
+            RAD_ARCH_TRY(lay.moe.fc2.probe(
+                b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
+                { m.nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
+            RAD_ARCH_TRY(lay.moe.shared.down.probe(
+                b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
+                { m.nm.ckpt("%s.shared_experts.w2.weight", pre) }));
+            m.moe_cfg.ln_probed = true;
+            m.moe_cfg.ln_i8 = lay.moe.fc2.probed_i8;
+            m.moe_cfg.ln_g8 = lay.moe.fc2.probed_g8;
+            m.moe_cfg.sff_probed = true;
+            m.moe_cfg.sff_i8 = lay.moe.shared.down.probed_i8;
+            m.moe_cfg.sff_g8 = lay.moe.shared.down.probed_g8;
         }
-        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.nm, m.g, j, m.moe_shape, pc, pre, &m.probed_moe0));
-        m.probed_moe0_at = j;
-        m.moe_cfg.expert_a8 = m.probed_moe0.cfg.expert_iqr || m.probed_moe0.cfg.expert_i8;
-        if (m.moe_cfg.width_split) {
-            const int64_t unit =
-                NemoChonkMoe::probed_width_unit(b, m.nm, j, m.moe_shape, m.probed_moe0.cfg);
-            RAD_ARCH_TRY(NemoChonkMoe::configure_width_split(
-                m.g, m.moe_shape, unit, &m.moe_cfg, &m.probed_moe0.cfg));
+        bool split_failed = false;
+        const int rc = probe_moe_layer(j, pre, m.nm, lay.moe_shape, lay.moe_cfg, lay.probed_moe,
+                                       lay.has_probed_moe, lay.local_eff_w, !probed_first_moe,
+                                       &split_failed);
+        if (rc != RAD_OK) {
+            if (!split_failed || !want_width_split) return rc;
+            m.moe_cfg.width_split = false;
+            RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, ctx->rank, &m.moe_cfg));
+            return probe_trunk(b, m, meta, ctx, world, /*force_experts=*/true);
         }
-        break;
+        probed_first_moe = true;
+    }
+    if (m.want_mtp) {
+        const int ml = (int)m.s.n_sub;
+        m.mtp.scope(ctx->scope);
+        Names& mnm = m.mtp.nm;
+        RadEncoding me{};
+        const char* ep0 = mnm.f("blk.%d.ffn_gate_up_exps.0.weight", ml);
+        const char* mpre = Ml5Mtp::kPre;
+        m.mtp_moe_shape = m.s.moe_shape_for(ml);
+        m.mtp_moe_cfg = m.moe_cfg;
+        if (weight_enc(b, ep0, &me) || !probed_first_moe) {
+            bool split_failed = false;
+            const int rc = probe_moe_layer(ml, mpre, mnm, m.mtp_moe_shape, m.mtp_moe_cfg,
+                                           m.probed_mtp_moe, m.have_probed_mtp_moe,
+                                           m.mtp_local_eff_w, !probed_first_moe, &split_failed);
+            if (rc != RAD_OK) {
+                if (!split_failed || !want_width_split) return rc;
+                m.moe_cfg.width_split = false;
+                RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, ctx->rank, &m.moe_cfg));
+                return probe_trunk(b, m, meta, ctx, world, /*force_experts=*/true);
+            }
+        } else {
+            m.mtp_local_eff_w = NemoChonkMoe::local_expert_ff(m.g, m.mtp_moe_shape, m.mtp_moe_cfg);
+            if (m.mtp_moe_cfg.width_split) {
+                const int64_t unit = (m.mtp_moe_shape.expert_ff % 512 == 0) ? 512 : 128;
+                const int ws_rc =
+                    NemoChonkMoe::configure_width_split(m.g, m.mtp_moe_shape, unit, &m.mtp_moe_cfg);
+                if (ws_rc != RAD_OK) return ws_rc;
+                m.mtp_local_eff_w =
+                    NemoChonkMoe::local_expert_ff(m.g, m.mtp_moe_shape, m.mtp_moe_cfg);
+            }
+        }
     }
     return RAD_OK;
 }
@@ -698,7 +847,28 @@ static int buffers(RadBuilder* b, Model& m) {
         NemoChonkMoe::Config wcfg = m.moe_cfg;
         if (m.calib_out_dir) wcfg.calib = true;
         RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, wcfg, &m.moe_wire,
-                                                route_layers));
+                                                route_layers, /*with_expert_wire=*/false));
+        /* One egu/eff scratch pair per unique local expert width so `brows()` keeps the exact
+         * trailing row stride for every layer (Radiance's arena aliases them automatically). */
+        std::set<int64_t> uniq_eff_w;
+        for (const Layer& lay : m.layers)
+            if (lay.bl.ffn == 'E') uniq_eff_w.insert(lay.local_eff_w);
+        if (m.want_mtp) uniq_eff_w.insert(m.mtp_local_eff_w);
+        if (uniq_eff_w.empty())
+            uniq_eff_w.insert(NemoChonkMoe::local_expert_ff(g, m.moe_shape, wcfg));
+        const bool multi_w = uniq_eff_w.size() > 1;
+        m.moe_exp_wires.clear();
+        for (int64_t ew : uniq_eff_w) {
+            char tag[32] = {};
+            if (multi_w) std::snprintf(tag, sizeof tag, ".w%lld", (long long)ew);
+            MoeQ::Wire tmp = m.moe_wire.moe;
+            RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, nm, g, m.moe_shape, wcfg, ew,
+                                                           multi_w ? tag : nullptr, &tmp));
+            m.moe_exp_wires[ew] = Model::ExpertWire{ tmp.egu, tmp.eff };
+        }
+        const auto& first = m.moe_exp_wires.begin()->second;
+        m.moe_wire.moe.egu = first.egu;
+        m.moe_wire.moe.eff = first.eff;
     }
     if (m.own_mtp_moe_wire) {
         m.mtp_moe_wire.shortcut = s.mtp_shortcut_moe ? m.route : m.act;
@@ -854,8 +1024,14 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     mc.combine = true;
     mc.own_reduce = !can_ar_head;
     NemoChonkMoe::Wire mw = m.own_mtp_moe_wire ? m.mtp_moe_wire : m.moe_wire;
+    if (!m.own_mtp_moe_wire) {
+        const auto ewit = m.moe_exp_wires.find(m.mtp_local_eff_w);
+        if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
+        mw.moe.egu = ewit->second.egu;
+        mw.moe.eff = ewit->second.eff;
+    }
     if (!w.shortcut_moe) mw.shortcut = m.act;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, mw,
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, mw,
                                    Ml5Mtp::kPre,
                                    m.have_probed_mtp_moe ? &m.probed_mtp_moe : nullptr));
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.needs_reduce(),
@@ -963,7 +1139,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * so this is a speculative serve: refused by name rather than left to the missing weight.
      * Asked through mtp_linear's name map, which the head's declare reuses. */
     if (m.want_mtp) {
-        m.mtp.scope(ctx->scope);
         RAD_ARCH_TRY(m.mtp.map_eh(b));
         RadEncoding e{};
         if (!weight_enc(b, m.mtp.nm.f("eh_proj.weight"), &e)) {
@@ -996,9 +1171,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.mtp_moe_cfg.calib_dir = m.calib_out_dir;
             m.mtp_moe_cfg.calib_tokens = m.calib_tokens;
         }
-        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, ml, m.moe_shape, m.mtp_moe_cfg,
-                                         Ml5Mtp::kPre, &m.probed_mtp_moe));
-        m.have_probed_mtp_moe = true;
+        if (!m.have_probed_mtp_moe) {
+            RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, ml, m.mtp_moe_shape, m.mtp_moe_cfg,
+                                             Ml5Mtp::kPre, &m.probed_mtp_moe));
+            m.have_probed_mtp_moe = true;
+        }
         m.mtp_moe_cfg.expert_a8 = m.probed_mtp_moe.cfg.expert_iqr || m.probed_mtp_moe.cfg.expert_i8;
         if (s.n_moe == 0) {
             m.moe_cfg = m.mtp_moe_cfg;
@@ -1068,10 +1245,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool fuse_ar_wres = WideWrite::can_fuse_ar(b, g, s.wr);
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
-    NemoChonkMoe::Config trunk_moe_cfg = m.moe_cfg;
-    trunk_moe_cfg.own_reduce = !fuse_ar_wres;
     const bool lane1_win = g.world > 1 && s.n_moe > 0;
-    trunk_moe_cfg.overlap_lane = lane1_win && fuse_ar_wres;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
@@ -1125,15 +1299,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            nm.ckpt("layers.%d", j)));
             ffn_reduce = lay.dense.needs_reduce();
         } else {
-            NemoChonkMoe::Config lc = trunk_moe_cfg;
+            NemoChonkMoe::Config lc = lay.moe_cfg;
+            lc.own_reduce = !fuse_ar_wres;
+            lc.overlap_lane = lane1_win && fuse_ar_wres;
             if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
                 lc.calib = true;
                 lc.calib_dir = m.calib_out_dir;
                 lc.calib_tokens = m.calib_tokens;
             }
-            RAD_ARCH_TRY(lay.moe.declare(
-                b, nm, g, j, m.moe_shape, lc, m.moe_wire, nm.ckpt("layers.%d", j),
-                j == m.probed_moe0_at ? &m.probed_moe0 : nullptr));
+            NemoChonkMoe::Wire mw = m.moe_wire;
+            const auto ewit = m.moe_exp_wires.find(lay.local_eff_w);
+            if (ewit == m.moe_exp_wires.end()) return RAD_E_INVAL;
+            mw.moe.egu = ewit->second.egu;
+            mw.moe.eff = ewit->second.eff;
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, lay.moe_shape, lc, mw,
+                                         nm.ckpt("layers.%d", j),
+                                         lay.has_probed_moe ? &lay.probed_moe : nullptr));
             u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
             ffn_reduce = lay.moe.needs_reduce();
             if (lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
@@ -1200,11 +1381,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk; "
-             "MTP draft head %s; Pixtral tower %s",
+             "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
+             "expert width scratch pair(s)); a %lld-stream wide residual; %s trunk; MTP draft head "
+             "%s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
-             (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
-             m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
+             s.expert_ff_by_layer.size(), m.moe_exp_wires.size(), (long long)s.wr.streams,
+             g.w_bf16 ? "bf16" : "int8", m.have_mtp ? "enabled" : "disabled",
+             m.vision.on ? "on" : "off");
     return RAD_OK;
 }
 
