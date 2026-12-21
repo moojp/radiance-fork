@@ -219,9 +219,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             mistrallarge5::Shape s9;
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
             CHECK_EQ(count_ops(b, "wres_read"), 12);
-            /* At TP2 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
+            /* At TP2 or TP4 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
              * ar_wres_write (7), while MoE's unsharded BF16 fc2 keeps wres_write (2) with u2. */
-            const int want_ar_wres = world == 2 ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
+            const int want_ar_wres = (world == 2 || world == 4) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
             const int want_wres = 9 - want_ar_wres;
             CHECK_EQ(count_ops(b, "wres_write"), want_wres);
             CHECK_EQ(count_ops(b, "ar_wres_write"), want_ar_wres);
@@ -243,7 +243,7 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
              * dense when not fused into ar_wres_write. */
             const int want_ar = world > 1
-                ? 1 + 2 * s9.n_moe + (world == 2 ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
+                ? 1 + 2 * s9.n_moe + ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
                 : 0;
             CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
             auto trunk = kit(b, { 1, 1 }, { 8 });

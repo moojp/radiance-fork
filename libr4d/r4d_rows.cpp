@@ -2247,6 +2247,11 @@ static const RadConstraint cArWresWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+static const RadConstraint cArWresWrite4[] = {
+    C_GE("M", 1), C_DIV("n", 64), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4),
+    C_P2P,
+};
 static const RadConstraint cArWresWriteReadHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_LE("n", 24576),
     C_GE("streams", 1), C_LE("streams", 8),
@@ -5860,6 +5865,12 @@ ROW_DEV("ar_wres_write", "ar_wres_write", "norm",
     "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact all_reduce and wres_write",
     R4D_PRIO_ONLY, cArWresWrite, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write, nullptr, nullptr, nullptr, r4d_shape_wres_write),
 
+ROW_DEV("ar_wres_write_4rank", "ar_wres_write", "norm",
+    "four-rank exact coded two-shot all-reduce of u (after optional local bf16 add u2) fused with NemoChonk's wide-residual write port in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 64 and u/u2 unpitched, stream pitch a multiple of 8; streams 1..8; windowed 16 MiB coded two-shot; cudagraph-safe",
+    "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact all_reduce and wres_write",
+    R4D_PRIO_ONLY, cArWresWrite4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_4rank, nullptr, nullptr, nullptr, r4d_shape_wres_write),
+
 ROW_DEV("ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_i8g", "quant",
     "two-rank exact all-reduce of u (after optional local bf16 add u2) fused with NemoChonk's wide-residual write port and 1- or 2-port read + RMSNorm + width-128 FWHT + per-128 int8 quantisation in one launch",
     "exactly 2 ranks, peer-accessible; exact wire only; n a multiple of 128 (<= 24576), u/u2 unpitched 16-byte aligned, stream pitch a multiple of 8; streams 1..8, group 128; register-preloaded decode/verify path (n <= 4096) and row-staged coded prefill (n % 256 == 0); cudagraph-safe",
@@ -6710,7 +6721,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
-        "ar_hc_write", "ar_gather_hc_write", "ar_wres_write",
+        "ar_hc_write", "ar_gather_hc_write", "ar_wres_write", "ar_wres_write_4rank",
         "ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_iq8r",
         "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
@@ -6917,6 +6928,7 @@ extern "C" int rad_kernel_collective(int i) {
      * 1, but for the mHC collapse at three ranks, which is the four-rank launch. */
     static const RadLaunchFn kReleasing[] = {
         r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write, r4d_rad_ar_wres_write,
+        r4d_rad_ar_wres_write_4rank,
         r4d_rad_ar_wres_write_read_had_quant_i8g,
         r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,

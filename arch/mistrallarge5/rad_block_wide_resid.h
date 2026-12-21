@@ -241,8 +241,13 @@ struct WideWrite {
     bool       fused_ar = false;
 
     static bool can_fuse_ar(RadBuilder* b, const Geom& g, const WideResid::Config& c) {
-        return g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
-               c.streams >= 1 && c.streams <= 8 && rad_op_declared(b, "ar_wres_write") != 0;
+        if (g.world == 2)
+            return g.wire_exact && (g.n_embd & 7) == 0 && c.streams >= 1 && c.streams <= 8 &&
+                   rad_op_declared(b, "ar_wres_write") != 0;
+        if (g.world == 4)
+            return g.wire_exact && (g.n_embd & 63) == 0 && c.streams >= 1 && c.streams <= 8 &&
+                   rad_op_declared(b, "ar_wres_write") != 0;
+        return false;
     }
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its shared expert's output there.
