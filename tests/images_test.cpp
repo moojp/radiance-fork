@@ -324,7 +324,8 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
 
 /* A model that cuts its prompt (RadGeneratorDecl::max_text_tokens) has it cut after the fixed
  * prefix before the deployment's length check reads it, so a prompt longer than that limit is
- * truncated as the reference tokenizer does, not refused. */
+ * truncated as the reference tokenizer does, not refused, and the response says how many tokens
+ * the model did not read. */
 TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
     Images s;
     s.img.inf.max_cond_tokens = 6;
@@ -332,13 +333,17 @@ TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
     CHECK_EQ(str_at(longp["error"], "param"), std::string("prompt"));
     CHECK(s.img.got.empty());
     s.img.inf.max_text_tokens = 2;
-    s.gen({ { "prompt", "abcdefghij" } });
+    const json cut = s.gen({ { "prompt", "abcdefghij" }, { "negative_prompt", "abc" },
+                             { "true_cfg_scale", 4.0 } });
     REQUIRE(!s.img.got.empty());
     CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a', 'b' }));
     CHECK_EQ(s.last().pos.n_drop, (int32_t)3);
+    CHECK_EQ(cut.value("prompt_truncated_tokens", (int64_t)0), (int64_t)8);
+    CHECK_EQ(cut.value("negative_prompt_truncated_tokens", (int64_t)0), (int64_t)1);
     /* A prompt within the limit is left whole. */
-    s.gen({ { "prompt", "a" } });
+    const json whole = s.gen({ { "prompt", "a" } });
     CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a' }));
+    CHECK(!whole.contains("prompt_truncated_tokens"));
 }
 
 /* An image card states the recommended ranges the plugin gave, and the values `rebalance` takes

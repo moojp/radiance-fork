@@ -801,8 +801,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         src_px = std::move(src.rgba);
     }
 
+    /* `cut`: the tokens the model's max_text_tokens drops from the end of the prompt. */
     auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,
-                      ApiError* err) -> int {
+                      int64_t* cut, ApiError* err) -> int {
         /* A prompt spelling the media marker would be scanned for pictures this request never
          * uploaded, and the scan would walk off the item list: refuse the text, as the chat and
          * embeddings paths refuse marker text (oai.cpp). */
@@ -900,8 +901,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         /* The reference tokenizer's truncation, before any length check reads the prompt (the
          * generator cuts again at submit, for a request that does not come through here). */
         if (info.max_text_tokens > 0 &&
-            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens)
+            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens) {
+            *cut = (int64_t)out->tokens.size() - out->n_drop - info.max_text_tokens;
             out->tokens.resize((size_t)out->n_drop + (size_t)info.max_text_tokens);
+        }
         if (info.aux_tokens) {
             if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
                 *err = err_internal("the prompt could not be read by the model's second "
@@ -942,10 +945,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         return RAD_OK;
     };
+    int64_t cut_pos = 0, cut_neg = 0;
     {
         ApiError err;
-        if (render(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
-        if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &err) < 0)
+        if (render(r.prompt, "prompt", &g->pos, &cut_pos, &err) < 0)
+            return error_response(err, req.peer);
+        if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &cut_neg, &err) < 0)
             return error_response(err, req.peer);
     }
 
@@ -1090,6 +1095,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                           { "image_tokens", image_tok } };
         return u;
     };
+    /* A prompt the model read only the start of says how many tokens it did not read. */
+    auto truncated = [cut_pos, cut_neg](json& j) {
+        if (cut_pos > 0) j["prompt_truncated_tokens"] = cut_pos;
+        if (cut_neg > 0) j["negative_prompt_truncated_tokens"] = cut_neg;
+    };
     const int64_t created = (int64_t)std::time(nullptr);
 
     auto log_stages = [ticket, edit, w = r.w, h = r.h, n = r.n, steps = r.steps > 0 ? r.steps : (int)info.default_steps]() {
@@ -1168,6 +1178,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         out["quality"] = r.quality;
         out["size"] = size_s;
         out["usage"] = usage();
+        truncated(out);
         log_stages();
         metrics_.observe_http(200);
         return HttpResponse::json_body(200, json_dump(out));
@@ -1181,8 +1192,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
     auto closed = req.closed;
-    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
-                finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
+    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, truncated,
+                log_stages, finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
         if (*finished) return false;
         if (pending->g) {
             chunk.clear();
@@ -1224,7 +1235,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 ev["output_format"] = fmt;
                 ev["index"] = im.index;
                 if (im.preview) ev["partial_image_index"] = im.preview_no;
-                else { ev["usage"] = usage(); ev["seed"] = im.seed; }
+                else { ev["usage"] = usage(); ev["seed"] = im.seed; truncated(ev); }
             }
             chunk = sse_typed_event(ev);
             return true;
