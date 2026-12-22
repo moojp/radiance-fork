@@ -219,7 +219,15 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = D::GROW;
 
-    __shared__ uint16_t sK[(KLDS || KST) ? TILE * KSTR : 1];
+    // Each verify wave needs the same K. Share the decoded fragments at the existing
+    // V staging barrier, keeping the tile size, split count and accumulation order.
+#if defined(__gfx1100__)
+    constexpr bool QAD_SK = QAD && V4 && !KLDS && !WIN && HEAD_DIM == 128 &&
+                            GQA == 16 && TILE == 16 && BS == 16 && NWARPS >= 4;
+#else
+    constexpr bool QAD_SK = false;
+#endif
+    __shared__ uint16_t sK[(KLDS || KST || QAD_SK) ? TILE * KSTR : 1];
     // V4 at TILE 16: dim octet o's 8 rows start S(o) = 16 (o & 3) + 8 ((o >> 2) & 1) + 128 (o >> 2)
     // halfwords later, so the 4 (8) octets of a storeV4 store land on distinct banks. The skew is an
     // LDS bank offset, identical on both architectures.
@@ -373,7 +381,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
 
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as libr4d stages them: a key pair's
     // 8 dims a thread, two code words and the pair's scale, widened with packed f16 into one dword a
-    // dim, fetched in the tile: no prefetch.
+    // dim. QAD_SK prefetches the next pair alongside K.
     constexpr int NP4 = (TILE / 2) * (HEAD_DIM / 8);
     constexpr int U4  = V4 ? (NP4 + NTHR - 1) / NTHR : 1;
     // The pair's two scales stay apart until storeV4 packs them: packed here, the fetch is waited
@@ -531,6 +539,48 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
         }
     };
 
+    // ---- Cooperative QAD32 K staging into sK ([key][dim]) with software pipelining ----
+    constexpr int NKQ = TILE * (HEAD_DIM / 8);
+    constexpr int UKQ = QAD_SK ? (NKQ + NTHR - 1) / NTHR : 1;
+    static_assert(!QAD_SK || (U4 <= 2 && UKQ <= 2), "keep at most two fragments in flight");
+    uint32_t kq_c[UKQ], kq_s[UKQ], kq_z[UKQ];
+    auto fetchK_QAD = [&](int k0, const int* blks) {
+        if constexpr (QAD_SK) {
+#pragma unroll
+            for (int r = 0; r < UKQ; ++r) {
+                const int u = tid + r * NTHR;
+                if (NKQ % NTHR == 0 || u < NKQ) {
+                    const int o = u % (HEAD_DIM / 8), key = u / (HEAD_DIM / 8);
+                    const int kk = min(k0 + key, ctx - 1);
+                    const int bk = BTS ? blks[0] : bt[kk / BS];
+                    const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
+                                        + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+                    kq_c[r] = *(const uint32_t*)(base + o * 4);
+                    kq_s[r] = *(const uint16_t*)(base + KSOFF + (o >> 2) * 2);
+                    kq_z[r] = *(const uint16_t*)(base + KZOFF + (o >> 2) * 2);
+                }
+            }
+        }
+    };
+    auto storeK_QAD = [&]() {
+        if constexpr (QAD_SK) {
+#pragma unroll
+            for (int r = 0; r < UKQ; ++r) {
+                const int u = tid + r * NTHR;
+                if (NKQ % NTHR == 0 || u < NKQ) {
+                    const int o = u % (HEAD_DIM / 8), key = u / (HEAD_DIM / 8);
+                    uint32_t w4[4];
+                    const uint32_t sb = kq_s[r];
+                    const __fp16 zh = (__fp16)(0.5f - (float)__builtin_bit_cast(__fp16, (uint16_t)kq_z[r]));
+                    const uint32_t zsp = (uint32_t)__builtin_bit_cast(uint16_t, zh) * 0x10001u;
+                    qad32_x8_to_f16(kq_c[r], sb | (sb << 16), zsp, w4);
+                    uint16_t* dst = &sK[key * KSTR + o * 8];
+                    *(uint4*)dst = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+                }
+            }
+        }
+    };
+
     // ---- V into sV16 ([dim][key]): unit u is keys 4 kq .. 4 kq + 3 at dims DPU dq .., kq the fast
     // index, so a wave's 8-byte stores cover 16 of the 32 banks (twice the minimum cycles). fetchV
     // leaves the four dwords raw, a prefetch that does not wait on itself; storeV transposes them to
@@ -650,6 +700,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     if (BTS) load_bt(t_lo * NB, blk);
     if (GPREV) fetchV(t_lo * TILE, blk);
     if (KST) fetchK(t_lo * TILE, blk);
+    if constexpr (QAD_SK) { fetchK_QAD(t_lo * TILE, blk); fetchV4(t_lo * TILE, blk); }
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -682,16 +733,25 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
             }
         }
         if (KST) storeK();
-        if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
+        if constexpr (QAD_SK) {
+            storeK_QAD();
+            storeV4();
+        } else if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
         else { if (!GPREV) fetchV(k0, blk); storeV(); }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
         if (KST && ti + 1 < t_hi) fetchK(k0 + TILE, blkn);
+        if constexpr (QAD_SK) {
+            if (ti + 1 < t_hi) {
+                fetchK_QAD(k0 + TILE, blkn);
+                fetchV4(k0 + TILE, blkn);
+            }
+        }
 
 #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
             const uint8_t* grow = nullptr;
-            if (!KLDS && !KST) {
+            if (!KLDS && !KST && !QAD_SK) {
                 int kk = min(k0 + mt * 16 + c, ctx - 1);
                 if (WIN && kk < wlo0) kk = wlo0;
                 const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
@@ -709,7 +769,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
 #pragma unroll
                 for (int j = 0; j < PF; ++j) {
                     const int t = dh * NKD + g + j;
-                    if (KLDS || KST) {
+                    if (KLDS || KST || QAD_SK) {
                         // A lane's whole 16-dim run of key (mt*16 + c): two uint4, no lane-half.
                         const uint16_t* kp = &sK[(mt * 16 + c) * KSTR + 16 * t];
                         const uint4 u0 = *(const uint4*)(kp);
@@ -901,7 +961,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                 }
             }
         }
-        if (BTS) {
+        if (BTS && (!QAD_SK || ti + 1 < t_hi)) {
 #pragma unroll
             for (int i = 0; i < NB; ++i) blk[i] = blkn[i];
         }
