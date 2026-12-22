@@ -413,6 +413,20 @@ bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
             *H = t.H; *R = t.R > 0 ? t.R : 1; *cap = t.MT; *WN = t.WN;
             return true;
         }
+    /* Past 16 rows the bench measured only M = 20, 24, 32 and 48, so a verify pass of 17-19, 21-23, 25-31 or
+     * 33-47 rows (three sequences of six rows: 18; five: 30) had no entry and ran the stock kernel. Such a call
+     * takes the form of the next measured M above it: the form's bytes do not depend on M (see "exactness"). */
+    if (c.M > 16) {
+        const MrTab* up = nullptr;
+        for (const MrTab& t : kMrForms)
+            if (t.H > 0 && t.ty == c.ty && t.f32 == (c.f32out ? 1 : 0) && t.N == c.N && t.K == c.K && t.m_lo > c.M &&
+                (!up || t.m_lo < up->m_lo))
+                up = &t;
+        if (up) {
+            *H = up->H; *R = up->R > 0 ? up->R : 1; *cap = up->MT; *WN = up->WN;
+            return true;
+        }
+    }
     return false;
 }
 
