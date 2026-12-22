@@ -1458,6 +1458,22 @@ public:
             return "";
         }
 
+        /* GBNF cannot express uniqueness between repeated items. Refuse true when this schema is
+         * otherwise array-shaped; accepting it without the constraint would admit duplicates.
+         * Unconstrained pure-JSON tool parameters keep their existing path. */
+        const bool array_keyword = schema.contains("items") || schema.contains("prefixItems") ||
+                                   schema.contains("minItems") || schema.contains("maxItems") ||
+                                   schema.contains("contains");
+        const bool constrained_array = schema_type == "array" ||
+                                       (schema_type.is_null() && array_keyword);
+        if (constrained_array && schema.contains("uniqueItems") &&
+            schema["uniqueItems"].is_boolean() && schema["uniqueItems"].get<bool>()) {
+            _errors.push_back("Unsupported schema keyword \"uniqueItems\": this converter cannot "
+                              "enforce uniqueness, and accepting the schema without it would "
+                              "silently drop the constraint");
+            return "";
+        }
+
         if (schema.contains("$ref")) {
             return _add_rule(rule_name, _resolve_ref(schema["$ref"]));
         }

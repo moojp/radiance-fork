@@ -1113,6 +1113,30 @@ TEST(json_schema_refuses_what_it_cannot_actually_enforce) {
     CHECK(gbnf.find("root ::=") != std::string::npos);
 }
 
+TEST(json_schema_refuses_unique_items_it_cannot_enforce) {
+    for (const char* bad : {
+             R"({"type":"array","items":{"type":"string"},"uniqueItems":true})",
+             R"({"items":{"type":"string"},"uniqueItems":true})",
+             R"({"type":"array","uniqueItems":true})",
+             R"({"minItems":1,"uniqueItems":true})",
+             R"({"type":"object","properties":{"values":{"type":"array","items":{"type":"string"},"uniqueItems":true}}})",
+         }) {
+        std::string gbnf, err;
+        CHECK(grammar_from_json_schema(bad, "root", &gbnf, &err) < 0);
+        CHECK(err.find("uniqueItems") != std::string::npos);
+    }
+
+    /* false and an omitted keyword have identical semantics and must not be rejected. */
+    std::string with_false, without, err;
+    CHECK_OK(grammar_from_json_schema(
+        R"({"type":"array","items":{"enum":["a","b"]},"minItems":2,"maxItems":2})",
+        "root", &without, &err));
+    CHECK_OK(grammar_from_json_schema(
+        R"({"type":"array","items":{"enum":["a","b"]},"minItems":2,"maxItems":2,"uniqueItems":false})",
+        "root", &with_false, &err));
+    CHECK_EQ(with_false, without);
+}
+
 /* ================================================================== speculative acceptance */
 
 TEST(greedy_acceptance_stops_at_the_first_disagreement) {
