@@ -1209,6 +1209,11 @@ static const RadConstraint cGemmQW4A8M16[]  = { C_IN("dtype", "w4a8"),
 static const RadConstraint cGemmQW8A8M16[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 1), C_LE("M", 16),
                                                 C_DIV("K", 128), C_GE("N", 1) };
+/* The w4a8 decode band again, for the bandwidth kernel (r3d_gemm_w4a8_skinny.hip): the same
+ * constraints as cGemmQW4A8M16, ranked above it. */
+static const RadConstraint cGemmQW4A8Skinny[] = { C_IN("dtype", "w4a8"),
+                                                  C_GE("M", 1), C_LE("M", 16),
+                                                  C_DIV("K", 128), C_GE("N", 1) };
 
 /* The w8a8 wave-matrix arm at prefill heights. 17 <= M <= 127 complements cGemmQW8A8M16's
  * M <= 16, so the two rows never compete for a band. K % 128 is the scale group. */
@@ -3718,6 +3723,12 @@ ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from two 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
     "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
     R3D_PRIO_GEMM_FP8, cGemmQW4A8M16, r3d_rad_gemm_nt_q_w4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
+
+ROW_DEV_NOTUNE("gemm_nt_q_w4a8_skinny", "gemm_nt_q", "gemm",
+    "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
+    "M <= 16, K a multiple of 128; a wave two weight columns, 32 codes a lane from one 16-byte load, the weight read once for all M rows, x staged in LDS 512 codes a step; the group sub-sum an exact i32 (sudot4), each lane adds its group terms in K-step order (one f32 fma a step), the 16 lanes of a half are summed by a fixed xor tree, and a split-K launch adds its slices in slice order",
+    "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
+    R3D_PRIO_GEMM_FP8 + 5, cGemmQW4A8Skinny, r3d_rad_gemm_nt_q_w4a8_skinny, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
 
 ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at decode: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",

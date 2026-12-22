@@ -890,6 +890,8 @@ int r3d_rad_gemm_nt_q_mxfp4a8_tiled(const RadArgs* a, RadStream s);
  * point and no a_sum, so both planes are read in place and the rows have no layout hook. */
 int r3d_rad_gemm_nt_q_w4a8_m16(const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s);
+/* r3d_gemm_w4a8_skinny.hip: the w4a8 decode band at memory bandwidth (wave-a-column, the weight read once for all M rows). */
+int r3d_rad_gemm_nt_q_w4a8_skinny(const RadArgs* a, RadStream s);
 int r3d_shape_gemm_nt_q_w4a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q_w8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q_i8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
