@@ -37,6 +37,9 @@
 #include <string>
 #include <vector>
 
+/* Older ABI-52 hosts lack this optional query. Keep the private head there. */
+#pragma weak rad_same_bf16_matrix
+
 namespace museglimmer {
 
 using namespace rad::arch;
@@ -1017,6 +1020,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.short_block  = true;
             o.allow_escale = true;
             o.allow_logits = true;
+            /* Share the target logits kernel only for an identical, unsharded BF16 head.
+             * Leave quantised drafts and paths with a separate logit transform alone. */
+            auto equal = rad_same_bf16_matrix;
+            if (equal && m.w_lm_head && g.world == 1 && g.act_dtype == RAD_BF16 &&
+                rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0) == 0.0 &&
+                equal(b, "output.weight", "dflash.draft_head.weight", g.n_vocab_all, g.n_embd)) {
+                m.df2.w_thead = m.w_lm_head;
+                rad_note(b, "DFlash2 shares the identical BF16 target head (F32 logits)");
+            }
             o.allow_couple = true;
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));

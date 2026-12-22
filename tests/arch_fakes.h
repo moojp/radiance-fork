@@ -93,6 +93,7 @@ struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
 using namespace rad_fake;
 
 struct RadBuilder {
+    bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
@@ -222,6 +223,11 @@ struct RadCtx {
 extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     b->weights.push_back({name, *d});
     return (rad_weight)b->weights.size();
+}
+
+extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs,
+                                    int64_t rows, int64_t cols) {
+    return b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
 }
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,

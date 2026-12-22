@@ -2269,6 +2269,29 @@ TEST(muse_dflash_reduces_the_sharded_embedding_before_the_block) {
     }
 }
 
+TEST(muse_dflash2_shares_only_an_identical_bf16_head) {
+    for (bool identical : {false, true}) for (bool softcap : {false, true}) {
+        const bool share = identical && !softcap;
+        MetaKV mk = muse_dflash2_meta();
+        if (!softcap) mk.set("draft.dflash_config.final_logit_softcapping", "0");
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(false);
+        if (identical) b.same_bf16 = [](const char* a, const char* b, int64_t rows, int64_t cols) {
+            return std::strcmp(a, "output.weight") == 0 &&
+                   std::strcmp(b, "dflash.draft_head.weight") == 0 && rows == 512 && cols == 256;
+        };
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = museglimmer::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.df2.w_thead, share ? m.w_lm_head : 0u);
+        CHECK_EQ(find_w(b, "dflash.draft_head.weight") == nullptr, share);
+        REQUIRE(find_b(b, "df_dlog"));
+        CHECK_EQ(find_b(b, "df_dlog")->d.dtype, (uint32_t)(share ? RAD_F32 : RAD_BF16));
+        auto v = run_draft_step(b, 1, 0, 1);
+        for (const auto& pass : v) CHECK(pass->step_fail.empty());
+    }
+}
+
 /* DFlash2 recognizes its own config fields, probes the IQR fc before declaring activation pairs,
  * and serves its U3/U4 linears on the same 128-wide rotated grid. Its 202048-row production head
  * is unsupported by tiled 2-bit/int8 head kernels, so retain a BF16 head and apply Muse's own

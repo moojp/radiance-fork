@@ -537,6 +537,10 @@ typedef struct RadWeightDecl {
 
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d);
 
+/* True only for two byte-identical, plain BF16 matrices of this shape in mapped containers.
+ * Compares the full payload at declare. Unknown sources and runtime adapters return false. */
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols);
+
 /* A stored weight's encoding, its logical extents in `shape` (RAD_MAX_RANK entries, may be null)
  * and its rank in `rank` (may be null). RAD_OK, or RAD_E_NOTFOUND when the model has no such
  * weight.

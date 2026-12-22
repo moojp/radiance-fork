@@ -184,6 +184,35 @@ int try_declare_video(RadVideoGenDecl decl, bool with_audio = false, int64_t fra
     if (load(reg) < 0) ARTIFACT_MISSING("the test plugins in " + kernels_dir());
 
 /* ================================================================== the bucket table */
+TEST(builder_shares_only_proven_equal_bf16_matrices) {
+    Registry reg;
+    Builder b(reg, make_meta(), make_ctx());
+    const uint8_t a[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint8_t copy[sizeof a];
+    std::memcpy(copy, a, sizeof a);
+    b.set_sources([&](const std::string& name, const Program&, WeightSource* out) {
+        if (name == "missing") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_plain(name == "wrong_dtype" ? RAD_F16 : RAD_BF16);
+        out->rank = 2;
+        out->shape[0] = name == "wrong_shape" ? 1 : 2;
+        out->shape[1] = name == "wrong_shape" ? 4 : 2;
+        out->data = name == "unknown" ? nullptr : name == "target" ? a : copy;
+        out->bytes = name == "short" ? 7 : sizeof a;
+        return RAD_OK;
+    });
+    auto same = [&](const char* name) { return rad_same_bf16_matrix(&b, "target", name, 2, 2); };
+    CHECK(same("draft"));
+    for (const char* name : {"missing", "unknown", "short", "wrong_shape", "wrong_dtype"})
+        CHECK(!same(name));
+    CHECK(!rad_same_bf16_matrix(&b, "target", "draft", INT64_MAX, 2));
+    copy[7] ^= 1;
+    CHECK(!same("draft"));
+    copy[7] ^= 1;
+    const std::set<std::string> adapters{"target"};
+    b.set_lora_targets(&adapters);
+    CHECK(!same("draft"));
+}
+
 TEST(bucket_table_resolves_per_band) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());

@@ -386,6 +386,20 @@ int Builder::lookup_source(const std::string& name, WeightSource* out) {
     return st;
 }
 
+bool Builder::same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols) {
+    if (!a || !b || rows <= 0 || cols <= 0 || rows > INT64_MAX / 2 / cols ||
+        (lora_targets_ && !lora_targets_->empty())) return false;
+    const uint64_t bytes = (uint64_t)rows * cols * 2;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto matrix = [&](const char* name, WeightSource& w) {
+        return lookup_source(scoped(name), &w) == RAD_OK && w.data && w.bytes == bytes &&
+               w.rank == 2 && w.shape[0] == rows && w.shape[1] == cols &&
+               rad_enc_equal(&w.enc, &plain);
+    };
+    WeightSource x, y;
+    return matrix(a, x) && matrix(b, y) && !std::memcmp(x.data, y.data, bytes);
+}
+
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                              uint32_t* rank) {
     if (!source || !*source || !out) return RAD_E_INVAL;
@@ -3268,6 +3282,10 @@ static rad::Builder* B(RadBuilder* b) { return static_cast<rad::Builder*>(b); }
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     if (!b) return RAD_NULL_HANDLE;
     return B(b)->decl_weight(name, d);
+}
+
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols) {
+    return b && B(b)->same_bf16_matrix(lhs, rhs, rows, cols);
 }
 
 int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,

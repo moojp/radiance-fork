@@ -93,6 +93,9 @@ struct WeightSource {
     RadEncoding enc{};
     uint32_t    rank = 0;
     int64_t     shape[RAD_MAX_RANK] = {0};
+    /* Optional immutable single plane, valid for the duration of declare. */
+    const uint8_t* data = nullptr;
+    uint64_t       bytes = 0;
 };
 using WeightSourceFn = std::function<int(const std::string& name, const Program& prog,
                                          WeightSource* out)>;
@@ -111,6 +114,7 @@ public:
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
     rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
                               int64_t row_off);
+    bool        same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
