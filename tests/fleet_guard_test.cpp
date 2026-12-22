@@ -330,6 +330,40 @@ struct FleetLoadRetryTestAccess {
 };
 
 struct FleetMemoryTestAccess {
+    /* A load on another card can temporarily prevent the last unload from trimming. Its
+     * eventual placement must not cause a retry to tear down a new resident's card. */
+    static void deferred_reclaim() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
+                         "reclaim.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* a = fleet.find("a");
+        auto* b = fleet.find("b");
+        REQUIRE(a && b);
+        b->op.store(Fleet::kLoad);
+        a->engine = std::make_shared<Engine>(a->entry.cfg);
+        a->cards = {0};
+        REQUIRE(fleet.unload(*a, 0, "last engine leaves during another load"));
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.count(0));
+        b->engine = std::make_shared<Engine>(b->entry.cfg);
+        b->cards = {0};
+        b->op.store(Fleet::kIdle);
+        CHECK(!fleet.card_quiet(0, nullptr));
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.empty());
+        b->parked = true;
+        CHECK(fleet.card_quiet(0, nullptr));
+        CHECK(!fleet.card_empty(0, nullptr));
+        a->op.store(Fleet::kUnload);
+        REQUIRE(fleet.unload(*b, 0, "concurrent unload"));
+        CHECK(fleet.pending_reclaim_.count(0));
+        a->op.store(Fleet::kIdle);
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.empty());
+        CHECK(fleet.card_empty(0, nullptr));
+    }
+
     static void exercise() {
         const std::string original = "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
         FleetConfig config;
@@ -1093,6 +1127,9 @@ TEST(load_that_starts_again_is_asked_for_once_idle) {
 }
 TEST(exclusive_partner_waits_its_turn) {
     rad::fleet::FleetLoadRetryTestAccess::exclusive_partner_waits_its_turn();
+}
+TEST(deferred_card_reclaim_rechecks_ownership_after_concurrent_operations) {
+    rad::fleet::FleetMemoryTestAccess::deferred_reclaim();
 }
 TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
     rad::fleet::FleetMemoryTestAccess::exercise();

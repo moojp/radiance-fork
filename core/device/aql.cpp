@@ -209,6 +209,7 @@ struct Module {
     std::unordered_map<std::string, ModuleImage> image;   /* by isa, guarded by meta_mu */
     std::mutex  dev_mu[kMaxDevices];
     hsa_executable_t exec[kMaxDevices] = {};              /* guarded by dev_mu[ord] */
+    hsa_code_object_reader_t reader[kMaxDevices] = {};    /* must outlive its executable */
     bool        loaded[kMaxDevices] = {};
     std::string load_err[kMaxDevices];
 };
@@ -230,7 +231,7 @@ struct Registry {
     std::vector<Module*> order;
 };
 
-/* Moves when a stub comes to name another kernel, which empties every thread's stub cache. */
+/* Invalidate every thread's stub cache when a stub changes or a card releases its code. */
 std::atomic<uint64_t> g_stub_epoch{0};
 
 Registry& reg() {
@@ -533,18 +534,20 @@ bool module_load(Module* m, int ord, const void* co, size_t size, std::string* w
     }
     m->loaded[ord] = true;
     const Dev& d = G().dev[(size_t)ord];
-    hsa_code_object_reader_t rd;
-    hsa_executable_t ex;
-    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS ||
-        hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, nullptr,
-                                  &ex) != HSA_STATUS_SUCCESS) {
+    auto& rd = m->reader[ord];
+    auto& ex = m->exec[ord];
+    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS) {
+        m->load_err[ord] = "could not create a code object reader";
+    } else if (hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                         nullptr, &ex) != HSA_STATUS_SUCCESS) {
+        hsa_code_object_reader_destroy(rd);
         m->load_err[ord] = "could not create an executable for the code object";
     } else if (hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr) !=
                    HSA_STATUS_SUCCESS ||
                hsa_executable_freeze(ex, nullptr) != HSA_STATUS_SUCCESS) {
+        hsa_executable_destroy(ex);
+        hsa_code_object_reader_destroy(rd);
         m->load_err[ord] = "the code object did not load on " + d.isa;
-    } else {
-        m->exec[ord] = ex;
     }
     if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
     return true;
@@ -648,6 +651,36 @@ KernelRec* kernel_for(const void* stub, int ord, std::string* why) {
     if (!k) { *why = fn->name + ": " + fn->err[ord]; return nullptr; }
     c = { stub, ord, k, epoch };
     return k;
+}
+
+/* No engine, tape or stream can use this card until the fleet admits another load. A launch
+ * on another card may still resolve a stub: touch only this ordinal and do not hold the
+ * registry lock across driver calls. The bundles and parsed metadata stay for the next load. */
+void release_code(int ord) {
+    std::vector<Module*> loaded;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (Module* m : r.order) {
+            if (!m->loaded[ord]) continue;
+            m->loaded[ord] = false;
+            if (m->load_err[ord].empty()) loaded.push_back(m);
+            else m->load_err[ord].clear();
+        }
+        std::lock_guard<std::mutex> nl(g_names_mu);
+        for (const auto& [stub, fn] : r.by_stub) {
+            fn->err[ord].clear();
+            if (KernelRec* k = fn->rec[ord].exchange(nullptr)) {
+                g_names.erase(k->object);
+                delete k;
+            }
+        }
+        if (!loaded.empty()) g_stub_epoch.fetch_add(1, std::memory_order_release);
+    }
+    for (Module* m : loaded) {
+        hsa_executable_destroy(m->exec[ord]);
+        hsa_code_object_reader_destroy(m->reader[ord]);
+    }
 }
 
 /* ------------------------------------------------------------------ streams */
@@ -3704,14 +3737,13 @@ void dma_close(int ord, DmaQueue* q) {
     const volatile uint32_t* fp = __atomic_load_n(&q->fin, __ATOMIC_ACQUIRE);
     if (fp && *fp != q->lists) return;
     if (!fp && q->rptr && *q->rptr != q->w) return;
+    /* Queue id zero is valid. Keep the ring mapped if the driver did not release it. */
+    kfd_ioctl_destroy_queue_args d{};
+    d.queue_id = q->qid;
+    if (ioctl(G().kfd, AMDKFD_IOC_DESTROY_QUEUE, &d) < 0) return;
     q->ok.store(false, std::memory_order_release);
     __atomic_store_n(&q->fin, (volatile uint32_t*)nullptr, __ATOMIC_RELEASE);
-    if (q->qid) {
-        kfd_ioctl_destroy_queue_args d{};
-        d.queue_id = q->qid;
-        ioctl(G().kfd, AMDKFD_IOC_DESTROY_QUEUE, &d);
-        q->qid = 0;
-    }
+    q->qid = 0;
     if (q->db_map) {
         munmap(q->db_map, kDoorbellPage);
         q->db_map = nullptr;
@@ -5372,6 +5404,22 @@ int64_t a_vmem_trim(int ord) {
     return n;
 }
 
+/* Unlike a stream trim for a tight grant, this is the last engine leaving. A reference to
+ * that engine may still be draining, and an SDMA list can outlive the last compute queue. */
+bool a_trim_idle(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return false;
+    if (g_card_claims[ord].load() != 0) return false;
+    int open = 0, idle = 0;
+    a_stream_counts(ord, &open, &idle);
+    if (open != idle || a_stream_trim(ord, 0) != open) return false;
+    if (g_dma[ord].ok.load() || g_dma_xp[ord].ok.load()) return false;
+    const int64_t bytes = a_vmem_trim(ord);
+    release_code(ord);
+    RAD_INFO("device: card %d idle, closed %d queue(s), released %s of cached mappings",
+             ord, open, humanb(bytes).c_str());
+    return true;
+}
+
 /* The runtime's figures, with the spares counted as free: they are this process's to map again,
  * and any allocation that needs them gives them back first (card_has_room). Free memory is the
  * lower of the card's counter and what the driver will still give (card_available), which every
@@ -6097,6 +6145,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
+        g_aql.trim_idle = a_trim_idle;
         g_aql.alloc = a_alloc;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;
@@ -6294,8 +6343,8 @@ void __hipRegisterTexture(void** modules, void* var, char* host_var, char* devic
 }
 
 void __hipUnregisterFatBinary(void** modules) {
-    /* The module's executables and records stay: a process unloading a kernel plugin is exiting,
-     * and a late launch would dereference them. Never forward a synthetic handle to HIP. */
+    /* Unregistration cannot prove that launches have drained. Only idle-card cleanup can
+     * release executables and kernel records. Never forward a synthetic handle to HIP. */
     if (!is_synthetic_handle(modules) && real().unreg_fat) real().unreg_fat(modules);
 }
 

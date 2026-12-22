@@ -638,8 +638,16 @@ private:
     void   refresh_out(Model& m);
     void   wait_pages(const std::map<int, int64_t>& before, const std::map<int, int64_t>& expect);
     void   trim_spares(const std::vector<int>& cards);
-    bool   card_quiet(int card, const Model* but);
-    bool   card_empty(int card, const Model* but) const;
+    enum class CardUse { Empty, Parked, Resident, InFlight };
+    CardUse card_use(int card, const Model* but) const;
+    bool   card_quiet(int card, const Model* but) const {
+        const auto use = card_use(card, but);
+        return use == CardUse::Empty || use == CardUse::Parked;
+    }
+    bool   card_empty(int card, const Model* but) const { return card_use(card, but) == CardUse::Empty; }
+    bool   reclaim_card(int card, const Model* departing);
+    void   reclaim_cards(const Model& departing, const std::vector<int>& cards);
+    void   reclaim_tick();
     /* Whether an op can put work on a card the model is not already on. */
     static bool op_may_place(int op);
     int    close_idle_queues(const Model& m, const std::map<int, int64_t>& need);
@@ -791,6 +799,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::recursive_mutex room_mu_;
+    std::set<int>       pending_reclaim_;   /* under room_mu_; independent of model lifetime */
     std::mutex          flex_mu_;
     std::atomic<int>    flex_landing_{0};   /* flex_grow grants not yet backed (flex_done) */
     std::map<int, int64_t> flex_pending_;   /* under flex_mu_: bytes granted since flex_landing_>0 */
@@ -1351,45 +1360,56 @@ bool Fleet::op_may_place(int op) {
     return op == kLoad || op == kRestore;
 }
 
-/* Whether a queue of card `c` may be destroyed now, model `but` (null: no model) aside: which is
- * what the two queue trims ask, and nothing else. Under room_mu_, which a load or a return needs
- * before it takes room.
- *
- * Deliberately narrow: an op on another card (a park, unload, yield or fill elsewhere) must not
- * hold this card's kept queues closed, or a full-card claim loses its queue reserve. A parked
- * model does not answer either: it holds no streams, and no trim goes below kKeepQueues, which is
- * more than its restore's streams take.
- *
- * What does answer for the card: a model in bring-up, which opens its streams there now; a load or
- * a restore in flight, whose cards are not yet known; and a resident engine with a rank there. The
- * device answers for the rest - a_stream_trim destroys nothing while any queue of the card holds a
- * packet (core/device/aql.cpp). */
-bool Fleet::card_quiet(int c, const Model* but) {
+/* Placements in flight answer for every card until their ranks are known. Other operations
+ * block only their own cards. A parked engine can spare excess queues, but still owns its
+ * recorded passes and needs a reserve to restore. */
+Fleet::CardUse Fleet::card_use(int c, const Model* but) const {
     std::lock_guard<std::mutex> lk(mu_);
+    CardUse use = CardUse::Empty;
     for (const auto& o : models_) {
         if (o.get() == but) continue;
-        if (o->starting.load()) return false;
+        if (o->starting.load()) return CardUse::InFlight;
         const bool near = o->cards.empty() ||
                           std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end();
-        if (const int op = o->op.load(); op != kIdle && (op_may_place(op) || near)) return false;
-        if (o->engine && !o->parked && near) return false;
+        if (const int op = o->op.load(); op != kIdle && (op_may_place(op) || near))
+            return CardUse::InFlight;
+        if (o->engine && near) {
+            if (!o->parked) return CardUse::Resident;
+            use = CardUse::Parked;
+        }
     }
-    return true;
+    return use;
 }
 
-/* True when no model other than `but` holds an engine (resident or parked) or an in-flight op on
- * card `c`: releasing VRAM spares and closing all kept queues lets the card runtime-suspend. */
-bool Fleet::card_empty(int c, const Model* but) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& o : models_) {
-        if (o.get() == but) continue;
-        if (o->starting.load()) return false;
-        const bool near = o->cards.empty() ||
-                          std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end();
-        if (const int op = o->op.load(); op != kIdle && (op_may_place(op) || near)) return false;
-        if (o->engine && near) return false;
+/* Under room_mu_ from the ownership check through the trim. A new resident takes over the
+ * reserve and will reclaim it on its own departure. Only transient blockers need a retry. */
+bool Fleet::reclaim_card(int c, const Model* departing) {
+    switch (card_use(c, departing)) {
+    case CardUse::InFlight: return false;
+    case CardUse::Resident: return true;
+    case CardUse::Parked:
+        (void)dev_stream_trim(c, queue_keep_);
+        return true;
+    case CardUse::Empty: return dev_trim_idle(c);
     }
-    return true;
+    return false;
+}
+
+void Fleet::reclaim_cards(const Model& departing, const std::vector<int>& cards) {
+    std::lock_guard<std::recursive_mutex> room(room_mu_);
+    for (int c : cards) {
+        if (reclaim_card(c, &departing)) pending_reclaim_.erase(c);
+        else pending_reclaim_.insert(c);
+    }
+}
+
+void Fleet::reclaim_tick() {
+    std::unique_lock<std::recursive_mutex> room(room_mu_, std::try_to_lock);
+    if (!room.owns_lock()) return;
+    for (auto it = pending_reclaim_.begin(); it != pending_reclaim_.end();) {
+        if (reclaim_card(*it, nullptr)) it = pending_reclaim_.erase(it);
+        else ++it;
+    }
 }
 
 /* The last thing `m` can be given on the cards it is short on: their kept queues, closed down to
@@ -1982,33 +2002,20 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     front_.detach(m.entry.name, 0);
     front_.set_parked(m.entry.name, false);
     wait_pages(before, expect);
-    const std::vector<int> was_on = m.cards;
+    std::vector<int> was_on;
     bool any_engine = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         m.resident = false;
         m.parked = false;
         m.out.clear();
-        m.cards.clear();
+        was_on.swap(m.cards);
         ++m.unloads;
         for (const auto& o : models_)
             if (o->engine) { any_engine = true; break; }
     }
     trim_host_caches(/*drop_pinned_pools=*/!any_engine);
-    /* A card left completely empty of engines gives back its cached VRAM spares and closes every
-     * kept queue so the driver can runtime-suspend (BACO) while idle. Cards with a parked engine
-     * keep `queue_keep_` queues for its restore. */
-    std::vector<int> empty_cards, parked_cards;
-    for (int c : was_on) {
-        if (card_empty(c, &m)) empty_cards.push_back(c);
-        else parked_cards.push_back(c);
-    }
-    if (!empty_cards.empty()) {
-        trim_spares(empty_cards);
-        (void)trim_quiet_queues(m, empty_cards, 0, "unloaded");
-    }
-    if (!parked_cards.empty())
-        (void)trim_quiet_queues(m, parked_cards, queue_keep_, "unloaded");
+    reclaim_cards(m, was_on);
     /* Available memory that rose by less than the pinned memory let go is host memory the
      * process still holds outside its own accounting (driver-side buffers, say). */
     RAD_INFO("model %s: unloaded in %.2f s; host: %.2f GiB pinned let go, %.2f GiB more available",
@@ -3297,16 +3304,7 @@ void Fleet::load_op(Model& m) {
         e.reset();
         wait_pages(start_free, held);
         trim_host_caches(/*drop_pinned_pools=*/!any_engine);
-        {
-            std::lock_guard<std::recursive_mutex> room(room_mu_);
-            std::vector<int> empty_cards;
-            for (int c : chosen)
-                if (card_empty(c, &m)) empty_cards.push_back(c);
-            if (!empty_cards.empty()) {
-                trim_spares(empty_cards);
-                (void)trim_quiet_queues(m, empty_cards, 0, "failed load");
-            }
-        }
+        reclaim_cards(m, chosen);
         if (stop) return;
         if (retry) {
             ++m.room_retries;
@@ -3369,6 +3367,7 @@ void Fleet::load_op(Model& m) {
         }
         e.reset();
         front_.detach(name, 0);
+        reclaim_cards(m, chosen);
         if (stop_here(m)) return;
         fail(m, "it stopped before it served (see the log)", "load_failed");
         return;
@@ -3735,6 +3734,7 @@ void Fleet::reap() {
                 m.in_place = false;
             }
             front_.detach(m.entry.name, 0);
+            reclaim_cards(m, m.cards);
             fail(m, "it stopped while serving (see the log)", "load_failed");
         }
         m.op.store(kIdle);
@@ -4729,6 +4729,7 @@ void Fleet::loop() {
                 m->spill.join();
         }
         reap();
+        reclaim_tick();
         prefix_ttl_tick();
         ttl_tick();
         /* A request for a warm model makes it an ordinary one. */

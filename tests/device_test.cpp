@@ -155,6 +155,31 @@ TEST(chained_launches_follow_the_plugins_ask_on_the_aql_backend_only) {
     CHECK_EQ(rad_dev_chain_unfenced(), 0);
 }
 
+/* A thread that launched before the last unload must resolve fresh kernel objects on reuse. */
+TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
+    if (rad::device_is_host()) SKIP("requires hardware queues");
+    REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+    for (int pass = 0; pass < 2; ++pass) {
+        {
+            Stream st;
+            REQUIRE(st.s != nullptr);
+            CHECK(!rad::dev_trim_idle(0));
+            DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+            DevBuf<unsigned> seen(sizeof(unsigned), RAD_MEM_DEVICE);
+            REQUIRE(x && seen);
+            CHECK_OK(rad::aql::chain_probe(st.s, x, seen, 1, 1));
+            unsigned got = 0;
+            CHECK_OK(rad_memcpy_async(&got, seen, sizeof(got), st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            CHECK_EQ(got, 1u);
+        }
+        REQUIRE(rad::dev_trim_idle(0));
+        int open = -1;
+        rad::dev_stream_counts(0, &open, nullptr);
+        CHECK_EQ(open, 0);
+    }
+}
+
 /* A chained kernel reads behind its wait what the launch in front of it wrote, a value all its
  * lanes share included. The compiler loads such a value through the scalar data cache, which no
  * fence it emits empties: only the packet processor's acquire did, when the kernel was launched,

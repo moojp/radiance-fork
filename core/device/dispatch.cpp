@@ -616,6 +616,11 @@ int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
 
+bool dev_trim_idle(int device) {
+    const auto trim = dev()->trim_idle;
+    return !trim || trim(device);
+}
+
 std::string dev_page_where(uintptr_t a);
 
 std::string dev_fault_where(const void* p) {
