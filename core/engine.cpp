@@ -1834,8 +1834,9 @@ int Engine::step_loop() {
         /* Release tp_lock before host/fleet boundary operations that acquire their own TpStepLock
          * (run_encodes) or TpCardPause (flex_service, quiet_service, KV flex grow), or when
          * another thread is waiting to pause the card for VMem remaps. */
+        const bool inline_encode = !ahead && sched_.encode_due();
         if (!ahead && tp_lock &&
-            ((!cfg_.vision_async && sched_.encode_due()) ||
+            (inline_encode ||
              flex_pending_.load(std::memory_order_acquire) ||
              quiet_pending_.load(std::memory_order_acquire) ||
              tp_gate_contended(tp_cards) ||
@@ -1851,7 +1852,7 @@ int Engine::step_loop() {
         }
         /* Encode at most one pass of media for waiting requests while nothing is in flight and
          * decode interleave is not holding prefill/encode work back. */
-        if (!ahead && !cfg_.vision_async && sched_.encode_due()) {
+        if (inline_encode) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {

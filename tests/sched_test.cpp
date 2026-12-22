@@ -2621,6 +2621,46 @@ TEST(cpu_vision_stages_the_selected_segment_without_device_input_storage) {
     }
 }
 
+TEST(async_vision_keeps_decoding_with_an_active_and_a_queued_image) {
+    Fixture f(4096, 64, 64);
+    f.cfg.vision_cpu = f.cfg.vision_async = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    f.submit(4, 16);
+    REQUIRE(f.sch.step());
+    f.commit_plain(10);
+
+    std::shared_ptr<mm::Item> a, b;
+    f.submit_unencoded(160, 8, &a);
+    REQUIRE(f.sch.step());
+    f.commit_plain(11);
+    REQUIRE(f.sch.encodes_pending());
+    CHECK(!f.sch.encode_due());
+    std::vector<std::shared_ptr<mm::Item>> jobs;
+    f.sch.take_encodes(&jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs.front() == a);
+
+    // Leave a in flight and queue b. The stepper must never claim either pass.
+    f.submit_unencoded(160, 8, &b);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step());
+        CHECK_EQ(f.sch.plan().n_seq_decode, 1);
+        f.commit_plain(12 + i);
+        CHECK(f.sch.encodes_pending());
+        CHECK(!f.sch.encode_due());
+    }
+    a->cancelled.store(true);
+    f.sch.publish_encoded(*a);
+    CHECK(!a->encoded);
+    f.sch.encodes_done(0, 0);
+    f.sch.take_encodes(&jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs.front() == b);
+    f.sch.publish_encoded(*b);
+    CHECK(b->encoded);
+    f.sch.encodes_done(1, 1);
+}
+
 TEST(async_vision_preserves_a_live_text_batch_and_wakes_on_stop) {
     Fixture f(4096, 64, 64);
     f.cfg.vision_async = f.cfg.vision_cpu = true;

@@ -3860,6 +3860,9 @@ bool Scheduler::encodes_pending() const {
 }
 
 bool Scheduler::encode_due() const {
+    /* Only the inline encoder needs a device drain. The async worker owns
+     * its queue even while another item is waiting behind an active one. */
+    if (cfg_.vision_async) return false;
     std::lock_guard<std::mutex> lk(mu_);
     if (enc_want_.empty()) return false;
     if (cfg_.prefill_interleave != 0 && interleave_left_ > 0 && has_decoding_locked()) return false;
