@@ -595,7 +595,12 @@ TEST(a_client_closing_its_socket_cancels_its_request) {
 
     const int bf = s.open(post("/v1/completions", R"({"prompt":"hi"})"));
     REQUIRE(bf >= 0);
-    CHECK(eventually([&] { return s.srv->in_flight() == 1; }));
+    /* Not in_flight(), which rises at admission: a client gone before its request is submitted
+     * has nothing to cancel. */
+    CHECK(eventually([&] {
+        std::lock_guard<std::mutex> lk(s.sched.mu);
+        return s.sched.submitted.size() == 2;
+    }));
     ::close(bf);
     s.fds.erase(std::find(s.fds.begin(), s.fds.end(), bf));
     CHECK(eventually([&] { return s.srv->in_flight() == 0; }));
