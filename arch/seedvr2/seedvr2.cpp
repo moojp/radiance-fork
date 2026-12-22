@@ -57,6 +57,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int rows = axis * axis;
     if (ctx->max_tok < rows) return RAD_E_SHAPE;
     auto& m = models[slot];
+    m.copy_rgb = 0;  // Set below for a clip-capable file only; the slot may have held one.
     const auto frames = rad_meta_geti(meta, "restoration.clip_frames", 1);
     if (frames < 1 || frames > INT32_MAX) return RAD_E_INVAL;
     m.max_frames = frames;
