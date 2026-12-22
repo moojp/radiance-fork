@@ -254,7 +254,15 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     if (valid) {
         const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
         const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales);
-        const auto* qrow = a.q + m * a.qr;
+        /* q and w are the same for the whole wave, and the plain form loads them as scalars. Behind
+         * the chained wait the compiler no longer does so by itself, and every lane fetched every
+         * head's q: 1.5 x the time. There the constant address space brings the scalar loads back.
+         * The wait emptied the scalar cache, and the asm keeps the loads behind it. */
+        typedef const __attribute__((address_space(4))) ds_gv4u cq4;
+        typedef const __attribute__((address_space(4))) uint16_t cu16;
+        const uint16_t* qrow = a.q + m * a.qr;
+        const uint16_t* wrow = a.w + m * a.wr;
+        if constexpr (CH::on) asm volatile("" : "+s"(qrow), "+s"(wrow));
         float dots[N] = {};
 #pragma unroll 1
         for (int d = 0; d < 128; d += 8) {
@@ -266,7 +274,14 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
                                  lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
             uint4 q[N];
 #pragma unroll
-            for (int h = 0; h < N; ++h) q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+            for (int h = 0; h < N; ++h) {
+                if constexpr (CH::on) {
+                    const ds_gv4u v4 = *(cq4*)(qrow + (h0 + h) * 128 + d);
+                    q[h] = make_uint4(v4.x, v4.y, v4.z, v4.w);
+                } else {
+                    q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+                }
+            }
 #pragma unroll
             for (int h = 0; h < N; ++h) {
                 const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
@@ -280,7 +295,10 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
 #pragma unroll
         for (int h = 0; h < N; ++h) {
             const float dot = ds_round_bf16(dots[h]);
-            const float wh = ds_round_bf16(ds_bf(a.w[m * a.wr + h0 + h]) * a.wscale);
+            uint16_t wv;
+            if constexpr (CH::on) wv = ((cu16*)wrow)[h0 + h];
+            else wv = wrow[h0 + h];
+            const float wh = ds_round_bf16(ds_bf(wv) * a.wscale);
             part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
         }
     }
