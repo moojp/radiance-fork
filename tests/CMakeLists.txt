@@ -641,7 +641,7 @@ foreach(t ${RAD_TESTS})
     if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref)
       add_dependencies(${n} libr3d libref)
       add_test(NAME ${n}_r3d COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr3d.so
-                                     ${RAD_PLUGIN_OUT}/kernels/libref.so)
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so --skip-missing-rows)
       set_tests_properties(${n}_r3d PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77

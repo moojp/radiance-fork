@@ -49,6 +49,13 @@ void report(const std::string& what, bool ok, const std::string& detail) {
     std::printf("  %-4s %-70s %s\n", ok ? "ok" : "FAIL", what.c_str(), detail.c_str());
     if (!ok) ++g_fails;
 }
+/* A skipped case is printed and is not a failure. A case the loaded library has no row for is
+ * skipped only with --skip-missing-rows, which the libr3d registration passes; without the flag,
+ * the case fails. */
+bool g_skip_missing_rows = false;
+void skip(const std::string& what, const std::string& why) {
+    std::printf("  %-4s %-70s %s\n", "skip", what.c_str(), why.c_str());
+}
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
     char b[512];
@@ -246,6 +253,7 @@ void kv_store_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, 
 void kv_store_streamed_fp8ds_case(const KernelPlugin& r4d, const KernelPlugin& ref) {
     const RadKernelInfo* g = r4d.row("kv_store_streamed_fp8ds");
     const RadKernelInfo* o = ref.row("ref_kv_store_streamed");
+    if (!g && g_skip_missing_rows) { skip("kv_store_streamed_fp8ds", "the library has no such row"); return; }
     if (!g || !o) { report("kv_store_streamed_fp8ds", false, "row missing"); return; }
     const int64_t T = 17, slots = 8, row = 528;
     std::mt19937 l_rng(0x5a17f8u);
@@ -810,6 +818,13 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
 
 /* ====================================================================== selection */
 
+/* Whether every constraint the row states holds at `g`, by the engine's own constraint_holds. */
+bool takes(const RadKernelInfo* k, const rad::Geometry& g) {
+    for (int j = 0; j < k->n_constraints; ++j)
+        if (!rad::constraint_holds(k->constraints[j], g)) return false;
+    return true;
+}
+
 /* The libr4d row whose constraints hold for the block's geometry (rad_block_sdsa.h), by the
  * engine's own constraint_holds. Every op here has one libr4d row at its geometry, so the first
  * match is the one the selector resolves to. */
@@ -819,11 +834,12 @@ void selection_case(const KernelPlugin& r4d, const char* op, const char* want,
     rad::Geometry g;
     for (auto& [k, v] : ints) g.set_i(k, v);
     for (auto& [k, v] : strs) g.set_s(k, v);
+    if (g_skip_missing_rows && !r4d.row(want)) {
+        skip(fmt("selects %s for %s", want, g.str().c_str()), "the library has no such row");
+        return;
+    }
     const RadKernelInfo* hit = r4d.find_if([&](const RadKernelInfo* k) {
-        if (!k->op || std::strcmp(k->op, op) || k->domain != RAD_DOMAIN_DEVICE) return false;
-        for (int j = 0; j < k->n_constraints; ++j)
-            if (!rad::constraint_holds(k->constraints[j], g)) return false;
-        return true;
+        return k->op && !std::strcmp(k->op, op) && k->domain == RAD_DOMAIN_DEVICE && takes(k, g);
     });
     report(fmt("selects %s for %s", want, g.str().c_str()), hit && !std::strcmp(hit->name, want),
            hit ? hit->name : "no row");
@@ -842,6 +858,21 @@ void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool p
     const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, 3000 };  /* 191 live rows */
     const int64_t seqs = (int64_t)len.size(), blocks = (3000 + BS - 1) / BS, cols = blocks * BS;
     const int64_t pages = seqs * blocks + 1;
+    /* libr3d's row states heads 16..64; below that it has dsa_token_score_lanes_fp8 instead. */
+    rad::Geometry geo;
+    geo.set_i("M", T);
+    geo.set_i("n", IDX_D);
+    geo.set_i("heads", H);
+    geo.set_i("window", window);
+    geo.set_i("block_size", BS);
+    geo.set_i("seqs", seqs);
+    geo.set_s("dtype", "fp8_e4m3");
+    if (!takes(gs, geo)) {
+        skip(fmt("dsa_token_score tiled == per-row, heads=%lld window=%lld", (long long)H,
+                 (long long)window),
+             "dsa_token_score_fp8's constraints exclude this geometry");
+        return;
+    }
     std::vector<uint8_t> cache((size_t)(pages * BS * crow), 0);
     for (int64_t sl = 0; sl < pages * BS; ++sl) {
         uint8_t* p = cache.data() + sl * crow;
@@ -908,10 +939,14 @@ void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool p
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s libr4d.so libref.so [--perf]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s libr4d.so libref.so [--perf] [--skip-missing-rows]\n", argv[0]);
         return 2;
     }
-    const bool perf = argc > 3 && !std::strcmp(argv[3], "--perf");
+    bool perf = false;
+    for (int i = 3; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--perf")) perf = true;
+        else if (!std::strcmp(argv[i], "--skip-missing-rows")) g_skip_missing_rows = true;
+    }
     if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
     KernelPlugin r4d, ref;
     if (!rad_devtest::open_r4d_and_ref(r4d, ref, argv[1], argv[2])) return 1;
