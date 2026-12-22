@@ -75,9 +75,10 @@ const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "bala
 
 /* The request fields `request-defaults:` may hold, under the image and video APIs' names, and the
  * recommended ranges its card states in place of the model's own. */
-const char* const kRequestDefaults[] = { "num_inference_steps", "guidance_scale", "size", "loras",
-                                         "rebalance", "latent_upscale", "upscale_refine_steps",
-                                         "recommended_steps", "recommended_guidance" };
+const char* const kRequestDefaults[] = { "num_inference_steps", "guidance_scale", "negative_prompt",
+                                         "size", "loras", "rebalance", "latent_upscale",
+                                         "upscale_refine_steps", "recommended_steps",
+                                         "recommended_guidance" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models",
                                  "groups", "plugin-options" };
@@ -715,6 +716,10 @@ int Reader::read_request_defaults(const Item& it, std::string* out) {
                 return fail(f.node, f.path + (k == "guidance_scale" ? " must be in [0, 100]"
                                                                     : " must be in [1, 16]"));
             j[k] = d;
+        } else if (k == "negative_prompt") {
+            std::string v;
+            if (int s = scalar_text(f, &v); s < 0) return s;
+            j[k] = v;
         } else if (k == "size") {
             std::string v;
             if (int s = scalar_text(f, &v); s < 0) return s;

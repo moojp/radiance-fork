@@ -1962,7 +1962,7 @@ TEST(a_pool_card_states_the_widest_lora_slots_and_rank) {
 TEST(request_defaults_fill_what_a_request_leaves_out) {
     const std::string d = R"({"num_inference_steps":4,"guidance_scale":1.0,"size":"768x1024",)"
                           R"("loras":[{"name":"fast","weight":0.8}],"rebalance":"balanced",)"
-                          R"("latent_upscale":2.0,"upscale_refine_steps":3})";
+                          R"("latent_upscale":2.0,"upscale_refine_steps":3,"negative_prompt":"blurry"})";
     auto filled = [&](const char* path, const std::string& body) {
         HttpRequest q;
         q.method = "POST";
@@ -1977,6 +1977,7 @@ TEST(request_defaults_fill_what_a_request_leaves_out) {
     CHECK_EQ(b.value("size", ""), "768x1024");
     CHECK_EQ(b["loras"][0].value("name", ""), "fast");
     CHECK_EQ(b.value("rebalance", ""), "balanced");
+    CHECK_EQ(b.value("negative_prompt", ""), "blurry");
     CHECK(!b.contains("latent_upscale"));
     CHECK(!b.contains("upscale_refine_steps"));
 
@@ -1986,6 +1987,8 @@ TEST(request_defaults_fill_what_a_request_leaves_out) {
     CHECK(!b.contains("guidance_scale"));
     CHECK(!b.contains("size"));
     CHECK(!b.contains("loras"));
+    CHECK_EQ(filled("/v1/images/generations", R"({"prompt":"x","negative_prompt":""})")
+                 .value("negative_prompt", "?"), "");
     CHECK_EQ(filled("/v1/images/generations", R"({"prompt":"x","loras":[]})")["loras"].size(), 0u);
     b = filled("/v1/images/edits", R"({"prompt":"x"})");
     CHECK(!b.contains("size"));

@@ -492,6 +492,17 @@ TEST(request_defaults_are_checked_and_carried_as_json) {
     CHECK_EQ(r.models[0].request_defaults,
              "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
     CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+
+    /* A negative prompt is text, the empty one included; a bare key names none. */
+    fleet::FleetConfig n;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {guidance_scale: 3, "
+                   "negative_prompt: 'blurry, low quality'}}\n"
+                   "  e: {model: /m/e.rad, request-defaults: {negative_prompt: \"\"}}\n", &n), RAD_OK);
+    CHECK_EQ(n.models[0].request_defaults,
+             "{\"guidance_scale\":3.0,\"negative_prompt\":\"blurry, low quality\"}");
+    CHECK_EQ(n.models[1].request_defaults, "{\"negative_prompt\":\"\"}");
+    CHECK(refused(m + "{negative_prompt: }}\n"));
+    CHECK(refused(m + "{negative_prompt: [a, b]}}\n"));
 }
 
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
