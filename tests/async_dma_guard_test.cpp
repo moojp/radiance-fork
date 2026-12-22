@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -290,6 +291,42 @@ TEST(tp_step_lock_fair_between_two_tp1_engines) {
     eng_a.join();
     CHECK_EQ(b_turns.load(), 30);
     CHECK(saw_contended.load());
+}
+
+/* 7. A pause taken inside another on the same thread returns at once and leaves the outer one held.
+ *    Engine::start() pauses around load_weights(), whose copy_table() pauses again to pin the
+ *    n-gram table, with a co-resident engine active on the card. Detached with a deadline, so a
+ *    regression is reported here rather than blocking before any result. */
+TEST(nested_card_pause_on_one_thread_does_not_deadlock) {
+    struct State {
+        std::atomic<bool> inner_done{ false }, finish{ false }, stepped{ false }, done{ false };
+        TpGateActive      resident{ { 0 } };
+    };
+    auto st = std::make_shared<State>();
+    auto wait_for = [](const std::atomic<bool>& f, int ms) {
+        for (int i = 0; i < ms && !f.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return f.load();
+    };
+    std::thread([st] {
+        {
+            TpCardPause outer({ 0 });
+            { TpCardPause inner({}); }
+            st->inner_done.store(true);
+            while (!st->finish.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        st->done.store(true);
+    }).detach();
+    REQUIRE(wait_for(st->inner_done, 5000));
+
+    std::thread([st] {
+        TpStepLock lk({ 0 }, /*acquire=*/true);
+        st->stepped.store(true);
+    }).detach();
+    CHECK(!wait_for(st->stepped, 50));   /* the inner pause's end did not release the card */
+    st->finish.store(true);
+    CHECK(wait_for(st->stepped, 5000));
+    CHECK(wait_for(st->done, 5000));
 }
 
 RAD_TEST_MAIN()

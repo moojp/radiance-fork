@@ -94,6 +94,7 @@ std::map<int, int>                          g_tp_active;
 std::map<int, int>                          g_tp_pause;
 std::map<int, std::unique_ptr<CardGate>>    g_tp_card_gate;
 thread_local int                            t_tp_step_lock_depth = 0;
+thread_local int                            t_tp_card_pause_depth = 0;
 
 std::vector<int> sorted_unique_cards(const std::vector<int>& cards) {
     std::vector<int> sorted = cards;
@@ -188,6 +189,11 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
                 "skipping pause to avoid self-deadlock");
         return;
     }
+    /* CardGate is a FIFO ticket lock and not recursive. Engine::start() holds a pause around
+     * load_weights(), whose copy_table() pauses again around pinning the n-gram table, so with any
+     * co-resident engine active on a card the thread waited for its own ticket. The outer pause
+     * already covers every active card. */
+    if (t_tp_card_pause_depth > 0) return;
     /* Pause every active card in the process (not just `c`), because dev_settle_maps() and
      * pinned host alloc/free (hsa_amd_memory_lock_to_pool / unlock) modify KFD page tables and
      * flush TLBs across all cards in G().dev. Empty `c` explicitly requests pausing all active
@@ -206,9 +212,12 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
     }
     (void)c;
     for (CardGate* g : gates) g->lock();
+    /* With no active card nothing is locked, and a nested pause may find one by then. */
+    if (!gates.empty()) ++t_tp_card_pause_depth;
 }
 
 TpCardPause::~TpCardPause() {
+    if (!gates.empty()) --t_tp_card_pause_depth;
     for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock();
     gates.clear();
     if (cards.empty()) return;
