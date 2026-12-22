@@ -104,6 +104,10 @@ struct Sdsa {
          * pass with one proposal row per sequence runs scoring, selection, attention and wo on S
          * rows instead of T. Used by the MTP head's SDSA layer when max_seqs > 1. */
         bool prune_history = false;
+        /* Core-only Decode Context Parallelism: shard core FP8-DS KV blocks across TP ranks. */
+        bool kv_dcp = false;
+        /* Sharding factor: 8 (full TP8) or 2 (pair-sharded {0,1},{2,3},{4,5},{6,7}). 0 = g.world. */
+        int  kv_dcp_world = 0;
         /* Indexer head count (dsa.n_heads: 4 on Nano, 8 on Flash). */
         int64_t idx_heads = kIdxHeads;
     };
@@ -124,6 +128,8 @@ struct Sdsa {
         rad_buf length = 0;  /* [T] */
         rad_buf cu_step = 0, cu_part = 0;   /* the sliced scoring's shifted cu_seqlens */
         ActQ    attn{};      /* [T, local_q] attention output */
+        rad_buf dcp_q_all = 0;   /* [T, world, local_q] bf16 (shared across DCP layers) */
+        rad_buf dcp_part  = 0;   /* [T, heads_all, kHeadDim + 4] f32 (shared across DCP layers) */
     };
 
     struct Caches {
@@ -145,7 +151,9 @@ struct Sdsa {
     QuantAct   qin_quant{}, attn_quant{};
     rad_weight w_qn_w = 0, w_qn_b = 0, w_kn_w = 0, w_kn_b = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
-    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
+    rad_op op_gate = 0, op_score = 0, op_select = 0, op_dcp_q_ag = 0, op_attn = 0, op_dcp_combine = 0, op_ar = 0;
+
+    bool dcp_core_on = false;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
@@ -192,7 +200,7 @@ struct Sdsa {
 
     /* The shared scratch. `w->in` and `w->out` are the caller's and must be set first. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w,
-                            int64_t idx_heads = kIdxHeads) {
+                            int64_t idx_heads = kIdxHeads, bool kv_dcp = false, int kv_dcp_world = 0) {
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
         if (!b || !w || g.n_embd < 1 || g.n_embd % RAD_MX_GROUP || hdim != kHeadDim ||
@@ -222,6 +230,13 @@ struct Sdsa {
             if (!w->cu_step || !w->cu_part) return RAD_E_INVAL;
         }
         RAD_ARCH_TRY(declare_act(b, nm, g, &w->attn, "sdsa.attn", lq));
+        if (kv_dcp && g.world > 1) {
+            const int64_t dw = (kv_dcp_world > 0) ? kv_dcp_world : g.world;
+            const int64_t dcp_h = (heads_all / g.world) * dw;
+            w->dcp_q_all = decl_b(b, nm.f("sdsa.dcp_q_all"), RAD_BF16, { T, dw, lq });
+            w->dcp_part  = decl_b(b, nm.f("sdsa.dcp_part"),  RAD_F32,  { T, dcp_h, kHeadDim + 4 });
+            if (!w->dcp_q_all || !w->dcp_part) return RAD_E_INVAL;
+        }
         if (!w->qkv || !w->iq || !w->iqq || !w->iqs || !w->kw ||
             !w->gate || !w->scores || !w->slots || !w->length)
             return RAD_E_INVAL;
@@ -313,7 +328,13 @@ struct Sdsa {
             }
             out_caches->core = rad_decl_kv_group(b, nm.f("kv_sdsa_core"), &d);
             if (!out_caches->core) return RAD_E_INVAL;
-            if (rep) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
+            if (cfg.kv_dcp && g.world > 1) {
+                const int dw = (cfg.kv_dcp_world > 0) ? cfg.kv_dcp_world : (int)g.world;
+                const int dr = (int)(g.rank % dw);
+                RAD_ARCH_TRY(rad_kv_group_seq_shard(b, out_caches->core, dr, dw));
+            } else if (rep) {
+                RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
+            }
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->core));
         /* The streamed core path exists only when a ring was asked for (Geom::kv_resident, which
@@ -324,24 +345,40 @@ struct Sdsa {
         const bool stream_core =
             g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
         core_bs = stream_core ? kCoreBlockStream : kKvBlock;
+        const bool dcp_core = cfg.kv_dcp && g.world > 1 && !stream_core;
+        const int dcp_w = (cfg.kv_dcp_world > 0) ? cfg.kv_dcp_world : (int)g.world;
+        const int dcp_r = (int)(g.rank % dcp_w);
+        const int64_t dcp_heads_all = (heads_all / g.world) * dcp_w;
         op_kv_store = cfg.fp8_kv
-            ? rw(b, RAD_OP(b, "kv_store_fp8ds",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("block_size", core_bs)),
-                           RAD_NOWEIGHTS),
-                 { w.qkv }, {})
-            : rw(b, RAD_OP(b, "kv_store",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
-                                      RAD_STR("kv_dtype", "bf16")),
-                           RAD_NOWEIGHTS),
-                 { w.qkv }, {});
+            ? (dcp_core
+                ? rw(b, RAD_OP(b, "kv_store_fp8ds",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                          RAD_INT("block_size", core_bs),
+                                          RAD_INT("dcp_rank", dcp_r),
+                                          RAD_INT("dcp_world", dcp_w)),
+                               RAD_NOWEIGHTS),
+                     { w.qkv }, {})
+                : rw(b, RAD_OP(b, "kv_store_fp8ds",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                          RAD_INT("block_size", core_bs)),
+                               RAD_NOWEIGHTS),
+                     { w.qkv }, {}))
+            : (dcp_core
+                ? rw(b, RAD_OP(b, "kv_store",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                          RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
+                                          RAD_STR("kv_dtype", "bf16"),
+                                          RAD_INT("dcp_rank", dcp_r),
+                                          RAD_INT("dcp_world", dcp_w)),
+                               RAD_NOWEIGHTS),
+                     { w.qkv }, {})
+                : rw(b, RAD_OP(b, "kv_store",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
+                                          RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
+                                          RAD_STR("kv_dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.qkv }, {}));
         if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != core_bs) return RAD_E_INVAL;
-        /* The streamed store and the resolve (rad_block_ernie_dsa.h is the precedent). The
-         * store's row format follows the cache: BF16 writes [K | V], while FP8-DS writes the exact
-         * 528-byte row consumed by mqa_attn_sparse_h256_fp8ds. The resolve's sel_pitch is the
-         * selection row pitch kTopk: with one-token pages a selected token's block IS its slot, so
-         * the resolve rewrites each entry as `ring_slot * 1 + 0`. */
         if (stream_core) {
             op_kv_store_stream = rw(b, RAD_OP(b, "kv_store_streamed",
                                               RAD_PARAMS(RAD_RANGE("M", 1, T),
@@ -506,19 +543,63 @@ struct Sdsa {
                           { w.qkv }, { q_pruned });
             if (!op_sel_q) return RAD_E_INVAL;
         }
+        dcp_core_on = dcp_core;
         fuse_attn_q = !g.w_bf16 && w.attn.q8_fed && w.attn.q8_rot &&
                       w.attn.cq() && w.attn.cs() &&
                       (w.attn.cg() == RAD_SCALE_GROUP || w.attn.cg() == RAD_I8_GROUP_WIDE);
-        op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / g.world),
-                                          RAD_INT("head_dim", kHeadDim),
-                                          RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
-                                          RAD_STR("dtype", "bf16"),
-                                          RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
-                               RAD_NOWEIGHTS),
-                     { w.qkv, w.slots, w.length }, { w.attn.x });
-        if (!op_attn) return RAD_E_INVAL;
-        if (fuse_attn_q) RAD_ARCH_TRY(rad_op_writes(b, op_attn, RAD_BUFS(w.attn.cq(), w.attn.cs())));
+        if (dcp_core_on) {
+            if (g.world != 8) return RAD_E_INVAL;
+            if (!w.dcp_q_all || !w.dcp_part) return RAD_E_INVAL;
+            if (dcp_w == 2) {
+                op_dcp_q_ag = rw(b, RAD_OP(b, "dcp_q_gather2",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                      RAD_INT("row", local_q),
+                                                      RAD_INT("world_size", g.world)),
+                                           RAD_NOWEIGHTS),
+                                 { w.qkv }, { w.dcp_q_all });
+            } else {
+                op_dcp_q_ag = rw(b, RAD_OP(b, "all_gather",
+                                           RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                      RAD_RANGE("numel", local_q, T * local_q),
+                                                      RAD_STR("dtype", "bf16"),
+                                                      RAD_INT("row", local_q)),
+                                           RAD_NOWEIGHTS),
+                                 { w.qkv }, { w.dcp_q_all });
+            }
+            if (!op_dcp_q_ag) return RAD_E_INVAL;
+            op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", dcp_heads_all),
+                                              RAD_INT("head_dim", kHeadDim),
+                                              RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
+                                              RAD_STR("dtype", "bf16"),
+                                              RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16"),
+                                              RAD_INT("dcp_rank", dcp_r),
+                                              RAD_INT("dcp_world", dcp_w)),
+                                   RAD_NOWEIGHTS),
+                         { w.dcp_q_all, w.slots, w.length }, { w.attn.x, w.dcp_part });
+            if (!op_attn) return RAD_E_INVAL;
+            op_dcp_combine = rw(b, RAD_OP(b, "dcp_lse_combine",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                     RAD_INT("heads", heads_all / g.world),
+                                                     RAD_INT("world_size", g.world),
+                                                     RAD_INT("qgroup", w.attn.cg() == RAD_I8_GROUP_WIDE ? 256 : 128),
+                                                     RAD_INT("dcp_world", dcp_w)),
+                                          RAD_NOWEIGHTS),
+                                { w.dcp_part }, { w.attn.x });
+            if (!op_dcp_combine) return RAD_E_INVAL;
+            if (fuse_attn_q) RAD_ARCH_TRY(rad_op_writes(b, op_dcp_combine, RAD_BUFS(w.attn.cq(), w.attn.cs())));
+        } else {
+            op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / g.world),
+                                              RAD_INT("head_dim", kHeadDim),
+                                              RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
+                                              RAD_STR("dtype", "bf16"),
+                                              RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
+                                   RAD_NOWEIGHTS),
+                         { w.qkv, w.slots, w.length }, { w.attn.x });
+            if (!op_attn) return RAD_E_INVAL;
+            if (fuse_attn_q) RAD_ARCH_TRY(rad_op_writes(b, op_attn, RAD_BUFS(w.attn.cq(), w.attn.cs())));
+        }
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(q_pruned)));
         /* The sliced scoring loop reuses the plane; keep the query codes and weights live to it. */
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
@@ -711,7 +792,19 @@ struct Sdsa {
         if (!resolve_core(ctx, cb, T)) return;
 
         /* 6. Attention, wo, and the reduction. */
-        if (fuse_attn_q) {
+        if (dcp_core_on) {
+            RAD_ISSUE_N(ctx, op_dcp_q_ag, (cfg.kv_dcp_world == 2) ? T : (T * local_q), bcol(w.qkv, 0, local_q, T), brows(w.dcp_q_all, T));
+            RAD_ISSUE_N(ctx, op_attn, T, brows(w.dcp_q_all, T), kv_cache(caches.core, layer),
+                        brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T),
+                        RAD_NONE, RAD_NONE, brows(w.dcp_part, T));
+            if (fuse_attn_q) {
+                RAD_ISSUE_N(ctx, op_dcp_combine, T, brows(w.dcp_part, T), brows(w.attn.x, T),
+                            brows(w.attn.cq(), T), brows(w.attn.cs(), T));
+            } else {
+                RAD_ISSUE_N(ctx, op_dcp_combine, T, brows(w.dcp_part, T), brows(w.attn.x, T));
+                attn_quant.step(ctx, T);
+            }
+        } else if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, T, bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
                         brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T),
                         brows(w.attn.cq(), T), brows(w.attn.cs(), T));
@@ -811,7 +904,21 @@ struct Sdsa {
                         pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
         }
         if (!resolve_core(ctx, cb, 1)) return;
-        if (fuse_attn_q) {
+        if (dcp_core_on) {
+            RAD_ISSUE_N(ctx, op_dcp_q_ag, (cfg.kv_dcp_world == 2) ? 1 : local_q,
+                        bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1),
+                        brows(w.dcp_q_all, 1));
+            RAD_ISSUE_N(ctx, op_attn, 1, brows(w.dcp_q_all, 1),
+                        kv_cache(caches.core, layer), brows(w.slots, 1), brows(w.length, 1),
+                        brows(w.attn.x, 1), RAD_NONE, RAD_NONE, brows(w.dcp_part, 1));
+            if (fuse_attn_q) {
+                RAD_ISSUE_N(ctx, op_dcp_combine, 1, brows(w.dcp_part, 1), brows(w.attn.x, 1),
+                            brows(w.attn.cq(), 1), brows(w.attn.cs(), 1));
+            } else {
+                RAD_ISSUE_N(ctx, op_dcp_combine, 1, brows(w.dcp_part, 1), brows(w.attn.x, 1));
+                attn_quant.step(ctx, 1);
+            }
+        } else if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, 1,
                         bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1),
                         kv_cache(caches.core, layer), brows(w.slots, 1), brows(w.length, 1),
@@ -924,7 +1031,19 @@ struct Sdsa {
         }
         if (!resolve_core(ctx, cb, S)) return;
         RAD_ISSUE_N(ctx, op_sel_q, S, bcol(w.qkv, 0, local_q, T), ids, brows(q_pruned, S));
-        if (fuse_attn_q) {
+        if (dcp_core_on) {
+            RAD_ISSUE_N(ctx, op_dcp_q_ag, (cfg.kv_dcp_world == 2) ? S : (S * local_q), brows(q_pruned, S), brows(w.dcp_q_all, S));
+            RAD_ISSUE_N(ctx, op_attn, S, brows(w.dcp_q_all, S), kv_cache(caches.core, layer),
+                        brows(w.slots, S), brows(w.length, S), brows(w.attn.x, S),
+                        RAD_NONE, RAD_NONE, brows(w.dcp_part, S));
+            if (fuse_attn_q) {
+                RAD_ISSUE_N(ctx, op_dcp_combine, S, brows(w.dcp_part, S), brows(w.attn.x, S),
+                            brows(w.attn.cq(), S), brows(w.attn.cs(), S));
+            } else {
+                RAD_ISSUE_N(ctx, op_dcp_combine, S, brows(w.dcp_part, S), brows(w.attn.x, S));
+                attn_quant.step(ctx, S);
+            }
+        } else if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, S, brows(q_pruned, S), kv_cache(caches.core, layer),
                         brows(w.slots, S), brows(w.length, S), brows(w.attn.x, S),
                         brows(w.attn.cq(), S), brows(w.attn.cs(), S));

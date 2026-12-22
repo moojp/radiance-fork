@@ -681,7 +681,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
-        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
+        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads, m.sdsa_cfg.kv_dcp, m.sdsa_cfg.kv_dcp_world));
     }
     if (s.n_dense) {
         m.dense_wire.in = m.act;
@@ -932,6 +932,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.kv_dtype = kv_dt == RAD_F8E4M3 ? "fp8_e4m3" : "bf16";
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
     m.sdsa_cfg.idx_heads = s.idx_heads;
+    {
+        const char* kv_dcp_opt = rad_param_gets(meta->options, meta->n_options, "kv-dcp", "off");
+        if (!std::strcmp(kv_dcp_opt, "on") && g.world > 1 && m.sdsa_cfg.fp8_kv) {
+            m.sdsa_cfg.kv_dcp = true;
+            m.sdsa_cfg.kv_dcp_world = g.world;
+        } else if (!std::strcmp(kv_dcp_opt, "2") && g.world == 8 && m.sdsa_cfg.fp8_kv) {
+            m.sdsa_cfg.kv_dcp = true;
+            m.sdsa_cfg.kv_dcp_world = 2;
+        }
+    }
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
     if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
@@ -1373,6 +1383,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(mistrallarge5)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
 static const char* const kExpertSplit[] = { "experts", "width" };
+static const char* const kKvDcp[] = { "off", "on", "2" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
@@ -1385,10 +1396,13 @@ static const RadOptionSpec kOptions[] = {
     { "expert-split", RAD_OPT_ENUM, "experts", kExpertSplit, 2,
       "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
       "width slices every expert across ranks (faster Flash decode)" },
+    { "kv-dcp", RAD_OPT_ENUM, "off", kKvDcp, 3,
+      "Core-only Decode Context Parallelism: shard SDSA core KV blocks across TP ranks "
+      "(on = all 8 ranks, 2 = rank pairs) while keeping the indexer cache replicated" },
 };
-extern "C" int rad_plugin_option_count(void) { return 4; }
+extern "C" int rad_plugin_option_count(void) { return 5; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i >= 0 && i < 4 ? &kOptions[i] : nullptr;
+    return i >= 0 && i < 5 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
