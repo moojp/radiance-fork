@@ -270,9 +270,9 @@ void card_telemetry(int card, json& o) {
  * cards fill up, and its restores open streams, so a queue opened late is opened on a full card.
  *
  * Closing a drained stream keeps its queue for the card's next stream, so a stream opens a queue
- * only when none is kept. A card therefore holds kReserveQueues kept ones whenever room was to be
- * had: at the start, and again before every load, when the room made for the model is still free
- * (Fleet::reopen_queues). The model's own streams take from them as it starts (two a rank, a
+ * only when none is kept. Before each load, while the room made for the model is still free,
+ * Fleet::reopen_queues reserves up to kReserveQueues on the chosen cards only. A cold fleet
+ * opens none. The model's own streams take from them as it starts (two a rank, a
  * third where it runs a second lane), and what is left serves the streams of a restore and its
  * fills, which live for seconds. Each queue takes about 41 MiB of VRAM for as long as it is open
  * (24 of them 0.99 GiB of a card, measured), so no more are opened ahead once a card has
@@ -657,20 +657,6 @@ private:
     }
     const std::vector<int>& cards_of(const Model& m) const {
         return m.entry.cards.empty() ? default_cards() : m.entry.cards;
-    }
-    /* Cards eligible for pre-opened queues at startup: the auto-placement pool plus any card
-     * explicitly pinned by a configured model, preserving `cards_` order. */
-    std::vector<int> startup_queue_cards() const {
-        std::vector<int> out;
-        auto want = [&](int c) {
-            if (std::find(auto_cards_.begin(), auto_cards_.end(), c) != auto_cards_.end()) return true;
-            for (const ModelEntry& e : fc_.models)
-                if (std::find(e.cards.begin(), e.cards.end(), c) != e.cards.end()) return true;
-            return false;
-        };
-        for (int c : cards_)
-            if (want(c)) out.push_back(c);
-        return out;
     }
     std::string arch_of(int card) const {
         auto it = card_arch_.find(card);
@@ -1340,8 +1326,8 @@ void Fleet::trim_spares(const std::vector<int>& cards) {
     if (!gave.empty()) wait_pages(before, gave);
 }
 
-/* Card `c` holds the fleet's queue reserve again, as far as its free room goes; under room_mu_.
- * Before a load, whose room is made and not yet taken, and at the start. */
+/* Top up the chosen cards' queue reserves under room_mu_, after making room for the load
+ * and before the engine takes it. */
 void Fleet::reopen_queues(const std::vector<int>& cards) {
     if (fc_.models.size() < 2) return;
     for (int c : cards) {
@@ -4934,25 +4920,19 @@ int Fleet::run() {
     front_.set_counter([this](const std::string& n) { return counter(n); });
     front_.set_metrics([this] { return metrics(); });
     add_routes();
-    const std::vector<int> qcards = startup_queue_cards();
     const std::string load_mode =
         preload.empty() ? "each loads when a request first names it"
                         : (std::to_string(preload.size()) + " load now, the rest on demand");
     if (fc_.models.size() >= 2) {
-        RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
-                 "offload leaves %d) on card(s) %s; %s",
+        RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve up to %d hardware queue(s) "
+                 "(%s) per selected card at load time; %s",
                  fc_.models.size(), cards_str(cards_).c_str(), queue_reserve_,
-                 humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), queue_keep_,
-                 cards_str(qcards).c_str(), load_mode.c_str());
+                 humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), load_mode.c_str());
     } else {
         RAD_INFO("fleet: %zu model(s) on card(s) %s; %s",
                  fc_.models.size(), cards_str(cards_).c_str(), load_mode.c_str());
     }
 
-    {
-        std::lock_guard<std::recursive_mutex> room(room_mu_);
-        reopen_queues(qcards);
-    }
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
 
     size_t up = 0;
