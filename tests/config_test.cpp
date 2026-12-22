@@ -67,18 +67,32 @@ TEST(help_is_reported_separately_from_an_error) {
     CHECK_EQ(config_parse(d.argc(), d.argv.data(), &c), 1);
 }
 
-/* An unknown flag is an error naming it, not a warning: a typo in a budget flag would otherwise
- * yield a plan the operator did not ask for. */
 TEST(vision_compute_defaults_to_gpu_and_rejects_unknown_devices) {
     Config c;
     CHECK(!c.vision_cpu);
     CHECK_OK(parse({ "--vision-device", "cpu" }, &c));
     CHECK(c.vision_cpu);
+    CHECK(c.vision_async);
     CHECK_OK(parse({ "--vision-device", "gpu" }, &c));
     CHECK(!c.vision_cpu);
     CHECK_EQ(parse({ "--vision-device", "cuda" }, &c), RAD_E_INVAL);
 }
 
+TEST(vision_async_requires_cpu_and_respects_explicit_off) {
+    Config a, b, c, d, e;
+    CHECK_OK(parse({"--vision-async", "off", "--vision-device", "cpu"}, &a));
+    CHECK(!a.vision_async);
+    CHECK_OK(parse({"--vision-device", "cpu", "--vision-async", "off"}, &b));
+    CHECK(!b.vision_async);
+    CHECK_OK(parse({"--vision-async", "on", "--vision-device", "cpu"}, &c));
+    CHECK(c.vision_async);
+    CHECK_EQ(parse({"--vision-device", "gpu", "--vision-async", "on"}, &d), RAD_E_INVAL);
+    CHECK_OK(parse({}, &e));
+    CHECK(!e.vision_async);
+}
+
+/* An unknown flag is an error naming it, not a warning: a typo in a budget flag would otherwise
+ * yield a plan the operator did not ask for. */
 TEST(an_unknown_option_is_refused) {
     Config c;
     CHECK_EQ(parse({ "--not-a-flag" }, &c), RAD_E_INVAL);
@@ -713,6 +727,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
+        { "--vision-async", { "off" } },
         { "--vision-device", { "cpu" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },

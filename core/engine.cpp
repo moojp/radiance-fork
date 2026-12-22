@@ -1835,7 +1835,7 @@ int Engine::step_loop() {
          * (run_encodes) or TpCardPause (flex_service, quiet_service, KV flex grow), or when
          * another thread is waiting to pause the card for VMem remaps. */
         if (!ahead && tp_lock &&
-            (sched_.encode_due() ||
+            ((!cfg_.vision_async && sched_.encode_due()) ||
              flex_pending_.load(std::memory_order_acquire) ||
              quiet_pending_.load(std::memory_order_acquire) ||
              tp_gate_contended(tp_cards) ||
@@ -1851,7 +1851,7 @@ int Engine::step_loop() {
         }
         /* Encode at most one pass of media for waiting requests while nothing is in flight and
          * decode interleave is not holding prefill/encode work back. */
-        if (!ahead && sched_.encode_due()) {
+        if (!ahead && !cfg_.vision_async && sched_.encode_due()) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {
@@ -1885,7 +1885,7 @@ int Engine::step_loop() {
             sched_.publish(/*idle=*/true);
             for (auto& rk : ranks_) rk->ctx.ct_idle();   /* the CPU tail's workers may sleep */
             /* Work is waiting only on the encoder: loop immediately. */
-            if (sched_.encodes_pending()) { idle = 0; continue; }
+            if (!cfg_.vision_async && sched_.encodes_pending()) { idle = 0; continue; }
             /* Release deferred by the last step. A request cancelled while a drafter pass was being
              * built keeps its blocks until the passes naming them run (Scheduler::cancel), and
              * commit() normally releases them; an idle engine makes no commit, and those blocks
@@ -4418,6 +4418,45 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     loop_status_.store(RAD_OK, std::memory_order_release);
     done_.reserve((size_t)cfg_.max_seqs);
 
+    std::unique_ptr<Ctx> vision;
+    std::thread encoder;
+    if (cfg_.vision_async && !gen_) {
+        Rank& r0 = *ranks_[0];
+        vision = std::make_unique<Ctx>();
+        CtxDesc d{};
+        d.program       = &r0.program;
+        d.rank          = 0;
+        d.slot          = slot_base_;
+        d.world_size    = 1;
+        d.device        = r0.device;
+        d.residency     = nullptr;   /* the host-only pass never runs the mover */
+        d.arch_step     = arch_step_;
+        d.arch_pass_key = arch_pass_key_;
+        d.profile_ops   = false;
+        d.record_passes = false;
+        d.encoder_only  = true;
+        d.registry      = reg_.get();
+        /* kv stays empty: an encoder pass runs no sequence's KV. */
+        RAD_TRY(vision->init(d));
+        encoder = std::thread([this, &vision] {
+            EngineScope es(owner_, cfg_.served_model_name.c_str());
+            const int bound = vision->bind_thread();
+            while (!stopping() && sched_.wait_for_encoder()) {
+                if (bound < 0) {
+                    std::vector<std::shared_ptr<mm::Item>> failed;
+                    sched_.take_encodes(&failed);
+                    for (auto& ip : failed)
+                        sched_.fail_media_item(ip.get(), bound, "CPU encoder binding failed");
+                    if (!failed.empty()) sched_.encodes_done(0, 0);
+                } else {
+                    const int rc = run_encodes(vision.get());
+                    if (rc < 0) RAD_ERR("CPU encoder pass failed: %s", rad_strerror(rc));
+                }
+                sched_.wake();
+            }
+        });
+    }
+
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);
     for (int i = 0; i < cfg_.tp; ++i)
@@ -4463,6 +4502,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             fatal("model %s: the step loop has not come back five minutes after it was stopped; "
                   "exiting so a restart can bring the server back", cfg_.served_model_name.c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (encoder.joinable()) {
+        sched_.stop_encoder();
+        encoder.join();
     }
     if (stepper.joinable()) stepper.join();
     for (auto& t : rank_threads_) if (t.joinable()) t.join();

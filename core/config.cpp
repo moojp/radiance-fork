@@ -830,8 +830,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    table, or a host without the memory, keeps it on the card",
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
+        opt_bool("--vision-async", "MODE",
+                "on|off: overlap CPU image encoding with text generation.\n"
+                "                                    Defaults to on with --vision-device cpu and off otherwise",
+                &Config::vision_async, "on", "off"),
         opt_custom("--vision-device", "DEVICE",
-                "gpu (default) | cpu: synchronous vision tower execution. cpu uses pinned RAM",
+                "gpu (default) | cpu: vision tower execution. cpu uses pinned RAM",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     if (std::strcmp(v, "cpu") && std::strcmp(v, "gpu")) {
                         RAD_ERR("--vision-device takes gpu or cpu, not '%s'", v);
@@ -1889,6 +1893,13 @@ int config_parse(int argc, char** argv, Config* c) {
         /* Record the option's source for the startup report (core/diag/diag.h), under the
          * table's spelling so aliases report as their option. */
         c->given[o->name] = "command line";
+    }
+
+    // Resolve after parsing both options so an explicit off wins in either order.
+    if (!c->given.count("--vision-async")) c->vision_async = c->vision_cpu;
+    if (c->vision_async && !c->vision_cpu) {
+        RAD_ERR("--vision-async on requires --vision-device cpu");
+        return RAD_E_INVAL;
     }
 
     /* Both variables are read as the tools read them (rad_home() and rad_hierarchy_from_env() in

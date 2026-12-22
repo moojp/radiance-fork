@@ -1879,6 +1879,23 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         return nullptr;
     }
     const uint32_t enc_mod = pass_mod ? pass_mod : enc.modalities;
+    // The async host pass has no KV and owns its staging until it returns.
+    if (cfg_.vision_async) {
+        auto& b = encoder_batch_;
+        b = RadBatch{};
+        b.phase = RAD_PHASE_PREFILL;
+        b.step = step;
+        b.enc = (int32_t)enc_mod;
+        b.enc_n_patch = n_patch;
+        b.enc_pixels = enc_pix_host_;
+        b.enc_coord = enc_coord_host_;
+        b.enc_n_seg = n_seg;
+        b.enc_cu = enc_cu_host_;
+        b.enc_max_seg = (int32_t)max_seg;
+        b.enc_seg_h = enc_seg_h_host_.data();
+        b.enc_seg_w = enc_seg_w_host_.data();
+        return &b;
+    }
     Out& o = out_[out_next_];
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;

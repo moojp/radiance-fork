@@ -1,10 +1,9 @@
 /* engine_mm.cpp -- the encoder driver (spec §11).
  *
  * The scheduler holds back a request whose media is not encoded (Scheduler::media_ready) and hands
- * its items here. They are encoded between steps, never inside one: a pass runs with no step in
- * flight, is read back, and the item is marked done, so admission finds its rows in host memory and
- * the batch builder copies them in with the chunk that reaches them. The step path never waits on
- * the tower.
+ * its items here. Synchronous passes run between steps. An async host pass has its own
+ * context and batch. Admission sees the completed rows in host memory only after publication.
+ * The batch builder copies them in with the chunk that reaches them.
  *
  * A pass holds whole segments: an image is one segment, a video one per temporal group, and the
  * encoder attends within a segment (the processor keeps each within a pass). Several items share a
@@ -42,10 +41,19 @@ Engine::PinnedBytes::~PinnedBytes() {
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
 
-int Engine::run_encodes() {
+int Engine::run_encodes(Ctx* worker) {
     std::vector<std::shared_ptr<mm::Item>> items;
     sched_.take_encodes(&items);
     if (items.empty()) return RAD_OK;
+    const int rc = encode_pass(worker, items);
+    if (worker && rc < 0)
+        for (auto& ip : items)
+            if (ip && !ip->encoded && !ip->cancelled.load())
+                sched_.fail_media_item(ip.get(), rc, "CPU encoder pass failed");
+    return rc;
+}
+
+int Engine::encode_pass(Ctx* worker, std::vector<std::shared_ptr<mm::Item>>& items) {
     const auto t0 = std::chrono::steady_clock::now();
 
     /* Diagnostic: RADIANCE_DEBUG_MM_DUMP=<dir> writes each item's patches (`.pix.bf16`, processor
@@ -65,6 +73,7 @@ int Engine::run_encodes() {
     };
 
     Rank& r0 = *ranks_[0];
+    Ctx& ctx = worker ? *worker : r0.ctx;
     const Program& prog = r0.program;
 
     /* Diagnostic: RADIANCE_DEBUG_MM_BUFFERS names encoder buffers (comma separated, with an
@@ -123,7 +132,7 @@ int Engine::run_encodes() {
     }
     mm::Item* first_unencoded = nullptr;
     for (auto& ip : items) {
-        if (!ip->encoded) { first_unencoded = ip.get(); break; }
+        if (!ip->encoded && !ip->cancelled.load()) { first_unencoded = ip.get(); break; }
     }
     if (!first_unencoded) return RAD_OK;
 
@@ -189,9 +198,9 @@ int Engine::run_encodes() {
             if (dump_dir && *dump_dir) dump(it, ".pix.bf16", it.pixels.data(), it.pixels.size());
         }
         if (it.seg_done >= it.n_seg) {
-            it.encoded = true;
             it.pixels.clear();
             it.pixels.shrink_to_fit();
+            sched_.publish_encoded(it);
             ++n_items;
             continue;
         }
@@ -238,11 +247,11 @@ int Engine::run_encodes() {
         if (!b) return RAD_E_STATE;
         /* Hold the per-card step gate across encoder passes (exclusive for TP>=2, shared for
          * TP=1) so TpCardPause waits for encoder GPU work to drain before remapping VMem. */
-        const std::vector<int> tp_cards = rank_devices();
-        TpStepLock tp_lock(tp_cards, !tp_cards.empty());
-        RAD_TRY(prepare_release(b));
+        const auto cards = worker ? std::vector<int>{} : rank_devices();
+        TpStepLock tp_lock(cards, !cards.empty());
+        if (!worker) RAD_TRY(prepare_release(b));
         auto read_plane = [&](void* dst, const void* src, int64_t bytes) -> int {
-            if (!cfg_.vision_cpu) return rad_memcpy_async(dst, src, bytes, r0.ctx.stream());
+            if (!cfg_.vision_cpu) return rad_memcpy_async(dst, src, bytes, ctx.stream());
             std::memcpy(dst, src, (size_t)bytes);
             return RAD_OK;
         };
@@ -253,7 +262,7 @@ int Engine::run_encodes() {
                                    (int64_t)sizeof(uint16_t);
             std::vector<char> pix((size_t)nbytes);
             if (read_plane(pix.data(), b->enc_pixels, nbytes) >= 0) {
-                rad_stream_sync(r0.ctx.stream());
+                rad_stream_sync(ctx.stream());
                 char path[512];
                 std::snprintf(path, sizeof path, "%s/mm_pix.%016llx%016llx.raw", dump_dir,
                               (unsigned long long)parts.front().item->key_hi,
@@ -268,20 +277,36 @@ int Engine::run_encodes() {
         }
         /* Read the output address after prepare_release: a pass runs at the arena's full plan
          * (Engine::arena_step), and a buffer's offset differs per level. */
-        void* out = r0.ctx.buf_ptr(enc.out);
+        void* out = ctx.buf_ptr(enc.out);
         if (!out) {
             RAD_ERR("encoder '%s': its output buffer was declared but never planned",
                     enc_name.c_str());
             return RAD_E_STATE;
         }
-        /* kIssueModel: the pass only, with no sampler and no tiering tick. */
-        issue_what_.store(kIssueModel, std::memory_order_release);
-        step_batch_.store(b, std::memory_order_release);
-        barrier_->arrive_and_wait();
-        barrier_->arrive_and_wait();
+        int st;
+        if (!worker) {
+            issue_what_.store(kIssueModel, std::memory_order_release);
+            step_batch_.store(b, std::memory_order_release);
+            barrier_->arrive_and_wait();
+            barrier_->arrive_and_wait();
+            st = step_status_.load(std::memory_order_acquire);
+        } else {
+            auto cancelled = [&]() {
+                if (stopping()) return true;
+                for (const auto& part : parts)
+                    if (!part.item->cancelled.load(std::memory_order_acquire)) return false;
+                return true;
+            };
+            st = ctx.run_step(b);
+            if (cancelled()) {
+                if (!stopping()) sched_.requeue_encodes(&items);
+                return RAD_OK;
+            }
+        }
         auto finish_copies = [&](int first_error) {
             /* Never release a request's destinations or tp_lock while GPU work from this pass can
              * still be running, even after an error. */
+            if (worker) return first_error;
             int fence_error = RAD_OK;
             for (auto& rk : ranks_) {
                 const int status = rad_stream_sync(rk->ctx.stream());
@@ -290,20 +315,19 @@ int Engine::run_encodes() {
             if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");
             return first_error;
         };
-        const int st = step_status_.load(std::memory_order_acquire);
         if (st < 0) {
-            RAD_ERR("encoder pass failed: %s -- the engine cannot continue", rad_strerror(st));
+            RAD_ERR("encoder pass failed: %s", rad_strerror(st));
             return finish_copies(st);
         }
         const char* aux[RAD_ENCODER_MAX_AUX]{};
         for (int tap = 0; tap < enc.n_aux; ++tap) {
-            aux[tap] = static_cast<const char*>(r0.ctx.buf_ptr(enc.aux_out[tap]));
+            aux[tap] = static_cast<const char*>(ctx.buf_ptr(enc.aux_out[tap]));
             if (!aux[tap]) return finish_copies(RAD_E_STATE);
         }
         const char* align = enc.align_dim > 0
-            ? static_cast<const char*>(r0.ctx.buf_ptr(enc.align_out)) : nullptr;
+            ? static_cast<const char*>(ctx.buf_ptr(enc.align_out)) : nullptr;
         const char* bound = enc.bound_dim > 0
-            ? static_cast<const char*>(r0.ctx.buf_ptr(enc.bound_out)) : nullptr;
+            ? static_cast<const char*>(ctx.buf_ptr(enc.bound_out)) : nullptr;
         if (enc.align_dim > 0 && (!align || !bound)) return finish_copies(RAD_E_STATE);
         /* The rows, in pass order: each part's segments are consecutive rows of its item. A
          * typed span (Item::types) covers every span position: its image rows are copied in
@@ -323,19 +347,19 @@ int Engine::run_encodes() {
             /* The word-timestamp head's logits, in the order of the rows. */
             if (align) {
                 const int64_t ab = rows * enc.align_dim * (int64_t)sizeof(uint16_t);
-                const int as = rad_memcpy_async(it.align.data() + first * enc.align_dim,
+                const int as = read_plane(it.align.data() + first * enc.align_dim,
                                          align + row * enc.align_dim * (int64_t)sizeof(uint16_t),
-                                         ab, r0.ctx.stream());
+                                         ab);
                 if (as < 0) return finish_copies(as);
             }
             /* ...and the word-boundary head's, per staged frame: the pass's frames are the item's
              * patches, whose count is its rows times the merge. */
             if (bound) {
                 const int64_t bb = rows * enc.merge * enc.bound_dim * (int64_t)sizeof(uint16_t);
-                const int bs = rad_memcpy_async(it.bound.data() + first * enc.merge * enc.bound_dim,
+                const int bs = read_plane(it.bound.data() + first * enc.merge * enc.bound_dim,
                                          bound + row * enc.merge * enc.bound_dim *
                                              (int64_t)sizeof(uint16_t),
-                                         bb, r0.ctx.stream());
+                                         bb);
                 if (bs < 0) return finish_copies(bs);
             }
             row += rows;
@@ -347,7 +371,7 @@ int Engine::run_encodes() {
          * there into the items; the buffer is reused and grows to the largest pass. */
         const int64_t plane_bytes = total_rows * n_embd * (int64_t)sizeof(uint16_t);
         void* span_ptr = (!typed.empty() && enc.span_rows)
-            ? r0.ctx.buf_ptr(enc.span_rows) : nullptr;
+            ? ctx.buf_ptr(enc.span_rows) : nullptr;
         if (!typed.empty()) {
             bool need_span = false;
             for (const TypedPart& t : typed)
@@ -434,12 +458,12 @@ int Engine::run_encodes() {
                     const int64_t nrow = info.decl.rank >= 1 ? info.decl.shape[0] : 1;
                     const int64_t rowb = nrow > 0 ? info.bytes / nrow : info.bytes;
                     const int64_t rows = d.rows > 0 ? std::min<int64_t>(d.rows, nrow) : nrow;
-                    void* ptr = r0.ctx.buf_ptr((rad_buf)bi);
+                    void* ptr = ctx.buf_ptr((rad_buf)bi);
                     std::vector<char> raw((size_t)(rows * rowb));
                     if (!ptr || rad_memcpy_async(raw.data(), ptr, raw.size(),
-                                                 r0.ctx.stream()) < 0)
+                                                 ctx.stream()) < 0)
                         continue;
-                    rad_stream_sync(r0.ctx.stream());
+                    rad_stream_sync(ctx.stream());
                     char path[512];
                     std::snprintf(path, sizeof path, "%s/mm_%016llx%016llx_buf.%s.raw",
                                   dump_dir, (unsigned long long)parts.front().item->key_hi,
@@ -458,6 +482,7 @@ int Engine::run_encodes() {
         n_patches = np;
         for (const BatchBuilder::EncoderPart& p : parts) {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
+            if (it.cancelled.load()) continue;
             if (reuse && vision_cache_ && !audio && p.seg0 == 0 && p.n_seg == 1) {
                 for (const auto& ip : items) {
                     if (ip.get() == &it) {
@@ -468,9 +493,9 @@ int Engine::run_encodes() {
             }
             it.seg_done = p.seg0 + p.n_seg;
             if (it.seg_done >= it.n_seg && !it.encoded) {
-                it.encoded = true;
                 it.pixels.clear();
                 it.pixels.shrink_to_fit();
+                sched_.publish_encoded(it);
                 ++n_items;
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }

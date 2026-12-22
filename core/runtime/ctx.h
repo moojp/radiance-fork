@@ -216,6 +216,7 @@ struct CtxDesc {
     ResidencyTable* residency   = nullptr;  /* null in the all-in-VRAM case */
     ArchStepFn      arch_step   = nullptr;  /* the architecture plugin's rad_arch_step */
     uint64_t        (*arch_pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
+    bool            encoder_only = false;
     bool            profile_ops = false;    /* spec §16, and it changes what you measure */
     /* --row-prefetch: a host gather's rows on the mapped tier are read ahead of (or beside) its
      * kernel (runtime/rowprefetch.h). */
@@ -738,6 +739,7 @@ private:
     std::vector<uint64_t> tape_refused_;       /* keys whose pass could not be recorded */
     uint64_t              tape_told_ = 0;      /* draft passes whose first recording was logged */
     bool                  tape_on_ = false;    /* the backend can, and nothing needs every issue */
+    bool                  encoder_only_ = false;
     bool                  record_passes_ = true;   /* CtxDesc::record_passes */
     PassTape*             rec_ = nullptr;      /* the tape being recorded, while one is */
     int                   rec_mark_ = 0;       /* the backend record its current play step starts at */

@@ -24,6 +24,7 @@ Ctx::~Ctx() { shutdown(); }
 
 int Ctx::init(const CtxDesc& d) {
     if (!d.program) return RAD_E_INVAL;
+    encoder_only_ = d.encoder_only;
     program_   = d.program;
     rank_      = d.rank;
     slot_      = d.slot >= 0 ? d.slot : d.rank;
@@ -136,9 +137,9 @@ int Ctx::prepare() {
     RAD_TRY(bind_arena());
     RAD_TRY(bind_buffers());
     RAD_TRY(bind_weights());
-    RAD_TRY(bind_weight_tables());
+    if (!encoder_only_) RAD_TRY(bind_weight_tables());
     RAD_TRY(bind_ops());
-    RAD_TRY(bind_routing());
+    if (!encoder_only_) RAD_TRY(bind_routing());
     RAD_TRY(bind_profiling());
     /* Recorded passes need a recording backend, and are off whenever every issue must be seen:
      * per-op profile, oracle, and a calibration tap. A `gram_accum` sums across passes while its
@@ -181,20 +182,22 @@ int Ctx::bind_arena() {
     int64_t dev_bytes = 0, total = 0;
     arena_plan_bytes(P, &dev_bytes, &total);
 
-    RAD_TRY(arena_.init(dev_bytes, P.scratch_bytes, RAD_MEM_DEVICE, std::max(P.scratch_regions, 1),
-                        P.scratch_bytes_lane1));
-    /* The arena is in no pool and scales with max_tok, so core/mem/vram_budget.cpp charges it by
-     * name rather than leaving it to --gpu-headroom-mib. This log line must agree with that
-     * charge. */
-    if (arena_.scratch_regions() > 1)
-        RAD_INFO("arena: %s device + %s scratch + %s for the second lane = %s, charged to the VRAM "
-                 "budget before it was split", humanb(dev_bytes).c_str(),
-                 humanb(P.scratch_bytes).c_str(), humanb(arena_.scratch_bytes(1)).c_str(),
-                 humanb(total).c_str());
-    else
-        RAD_INFO("arena: %s device + %s scratch = %s, charged to the VRAM budget before it was "
-                 "split", humanb(dev_bytes).c_str(), humanb(P.scratch_bytes).c_str(),
-                 humanb(total).c_str());
+    if (!encoder_only_) {
+        RAD_TRY(arena_.init(dev_bytes, P.scratch_bytes, RAD_MEM_DEVICE, std::max(P.scratch_regions, 1),
+                            P.scratch_bytes_lane1));
+        /* The arena is in no pool and scales with max_tok, so core/mem/vram_budget.cpp charges it by
+         * name rather than leaving it to --gpu-headroom-mib. This log line must agree with that
+         * charge. */
+        if (arena_.scratch_regions() > 1)
+            RAD_INFO("arena: %s device + %s scratch + %s for the second lane = %s, charged to the VRAM "
+                     "budget before it was split", humanb(dev_bytes).c_str(),
+                     humanb(P.scratch_bytes).c_str(), humanb(arena_.scratch_bytes(1)).c_str(),
+                     humanb(total).c_str());
+        else
+            RAD_INFO("arena: %s device + %s scratch = %s, charged to the VRAM budget before it was "
+                     "split", humanb(dev_bytes).c_str(), humanb(P.scratch_bytes).c_str(),
+                     humanb(total).c_str());
+    }
 
     if (host_hw > 0) {
         /* RAD_MEM_HOST_MAPPED, not RAD_MEM_HOST: nothing copies between the two arenas, so device
@@ -242,6 +245,7 @@ int Ctx::bind_buffers() {
         for (uint32_t d = 0; d < bi.decl.rank && d < RAD_MAX_RANK; ++d) t.shape[d] = bi.decl.shape[d];
         rad_tensor_pack(&t);
 
+        if (encoder_only_ && bi.decl.domain != RAD_DOMAIN_HOST) continue;
         Arena& a = (bi.decl.domain == RAD_DOMAIN_HOST) ? host_arena_ : arena_;
         if (!a.live()) {
             RAD_ERR("buffer '%s' wants the %s arena, which was not allocated",
@@ -390,6 +394,10 @@ int Ctx::bind_ops() {
         for (const Band& b : oi.bands) {
             for (int d = 0; d < RAD_N_DOMAINS; ++d) {
                 IssuePlan ip{};
+                if (encoder_only_ && (d == RAD_DOMAIN_DEVICE || !oi.host_only_bufs)) {
+                    issue_table_.push_back(ip);
+                    continue;
+                }
                 const Resolved& r = b.dom[d];
                 if (r && r.row && r.row->info && r.row->info->launch) {
                     ip.row     = r.row;
@@ -444,6 +452,7 @@ int Ctx::bind_ops() {
          *
          * On the host backend (CPU-only), an op with no device kernel in any band runs its host
          * kernel (libavx or libref). Device rows there come from tests registering fakes. */
+        if (encoder_only_ && !oi.host_only_bufs) continue;
         int dom = RAD_DOMAIN_DEVICE;
         if (device_is_host()) {
             bool any_device = false;

@@ -251,10 +251,13 @@ struct Fixture {
         return (rad_op)(P.ops.size() - 1);
     }
 
+    bool encoder_only = false;
     bool row_prefetch = true;   /* CtxDesc::row_prefetch */
 
     int start(rad::ResidencyTable* res = nullptr, bool profile = false, bool record = false,
-              uint64_t (*pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr) {        CtxDesc d;
+              uint64_t (*pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr) {
+        CtxDesc d;
+        d.encoder_only = encoder_only;
         d.program     = &P;
         d.rank        = 1;
         d.world_size  = 2;
@@ -2450,6 +2453,47 @@ int32_t dev_get(Fixture& f, const void* src) {
     return *g_ord_stage;
 }
 }  /* namespace */
+
+// A small, deterministic host projection exercises both context layouts without a model.
+TEST(encoder_worker_and_inline_host_projection_match) {
+    int32_t result[2][4]{};
+    for (int worker = 0; worker < 2; ++worker) {
+        Fixture f;
+        f.encoder_only = worker;
+        f.P.ctx.vision_host = 1;
+        rad_buf x = f.add_buffer("patches", RAD_I32, 4, 2, 0);
+        rad_buf y = f.add_buffer("rows", RAD_I32, 4, 1, 64);
+        f.P.buffers[x].decl.domain = f.P.buffers[y].decl.domain = RAD_DOMAIN_HOST;
+        auto project = [](const RadArgs* a, RadStream) -> int {
+            const auto* in = static_cast<const int32_t*>(a->t[0].data);
+            auto* out = static_cast<int32_t*>(a->t[1].data);
+            for (int i = 0; i < 4; ++i) out[i] = 3 * in[2*i] - in[2*i+1];
+            return RAD_OK;
+        };
+        rad_op op = host_op(f, project, "patch_projection");
+        f.P.ops[op].host_only_bufs = true;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        const int32_t pixels[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::memcpy(f.ctx.buf_ptr(x), pixels, sizeof pixels);
+        f.batch.enc = RAD_MM_IMAGE;
+        int status = RAD_E_STATE, issued = RAD_E_STATE;
+        auto run = [&] {
+            status = f.ctx.bind_thread();
+            if (status < 0) return;
+            status = f.step(4, 1, [&](Ctx& c) {
+                const RadOperand operands[] = { RAD_B(x), RAD_B(y) };
+                issued = c.issue(op, operands, 2, 4);
+            });
+        };
+        if (worker) std::thread(run).join();
+        else run();
+        REQUIRE_EQ(status, RAD_OK);
+        REQUIRE_EQ(issued, RAD_OK);
+        std::memcpy(result[worker], f.ctx.buf_ptr(y), sizeof result[worker]);
+        for (int i = 0; i < 4; ++i) CHECK_EQ(result[worker][i], 4*i + 1);
+    }
+    CHECK_EQ(std::memcmp(result[0], result[1], sizeof result[0]), 0);
+}
 
 /* A host-site op reads what device ops issued before it wrote into the host arena: it waits on
  * the last device op that touched the host arena, without draining the stream. Unordered, a host

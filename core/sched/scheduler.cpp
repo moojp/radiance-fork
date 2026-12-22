@@ -179,6 +179,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (!kv || !pc) return RAD_E_INVAL;
     prog_ = &prog;
     cfg_ = cfg;
+    encoder_stop_ = false;
     kv_ = kv;
     pc_ = pc;
     /* THE STEP RECORD EXISTS ONLY FOR --diagnose. Sized here, once, and never on the serving
@@ -2568,6 +2569,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     it.prefix_covered = false;
                     it.queued = true;
                     enc_want_.push_back(p.item);
+                    if (cfg_.vision_async) encoder_cv_.notify_one();
                 }
             }
             return kAdmitWait;
@@ -3793,6 +3795,23 @@ bool Scheduler::media_item_covered(const Request& r, const mm::Item& it, int64_t
     return found && any_positive;
 }
 
+void Scheduler::publish_encoded(mm::Item& it) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!it.cancelled.load(std::memory_order_acquire)) it.encoded = true;
+}
+
+bool Scheduler::wait_for_encoder() {
+    std::unique_lock<std::mutex> lk(mu_);
+    encoder_cv_.wait(lk, [this] { return encoder_stop_ || !enc_want_.empty(); });
+    return !encoder_stop_;
+}
+
+void Scheduler::stop_encoder() {
+    std::lock_guard<std::mutex> lk(mu_);
+    encoder_stop_ = true;
+    encoder_cv_.notify_all();
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
     Request& r = *s.req;
     bool ready = true;
@@ -3815,6 +3834,7 @@ bool Scheduler::media_ready(SchedReq& s) {
         if (!it.queued) {
             it.queued = true;
             enc_want_.push_back(p.item);
+            if (cfg_.vision_async) encoder_cv_.notify_one();
         }
     }
     if (can_probe) s.media_skip_checked = true;
@@ -3868,7 +3888,7 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
         enc_active_ = (int64_t)out->size();
         enc_started_ns_ = (int64_t)rad_mono_ns();
     }
-    publish_held();
+    if (!cfg_.vision_async) publish_held();  // only the step thread owns publication scratch
 }
 
 void Scheduler::requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
@@ -3900,12 +3920,12 @@ void Scheduler::encodes_done(int64_t items, int64_t patches, double wall_s) {
         m_.encode_ns += elapsed_ns;
         enc_started_ns_ = 0;
         enc_active_ = 0;
-        if (cfg_.prefill_interleave != 0 && has_decoding_locked()) {
+        if (!cfg_.vision_async && cfg_.prefill_interleave != 0 && has_decoding_locked()) {
             const double pass_s = wall_s >= 0.0 ? wall_s : (double)elapsed_ns * 1e-9;
             interleave_left_ = std::max(interleave_left_, interleave_steps_for(pass_s));
         }
     }
-    publish_held();
+    if (!cfg_.vision_async) publish_held();  // only the step thread owns publication scratch
 }
 
 /* ------------------------------------------------------------------ the step's head depth */
