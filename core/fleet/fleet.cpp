@@ -219,24 +219,16 @@ double dpm_current_mhz(const std::string& path) {
  * not report adds no key: mem_busy_percent is missing on some amdgpu and kernel pairs, and a card
  * with no fan of its own (a passive one) has no pwm1. The clocks are the hwmon averages, else the
  * current DPM level, which is coarser: a level is a ceiling the firmware may run under. */
-bool card_suspended(int card) {
-    const std::string bdf = dev_pci_address(card);
-    if (bdf.empty()) return false;
-    std::ifstream in("/sys/bus/pci/devices/" + bdf + "/power/runtime_status");
+bool card_suspended(const std::string& dev) {
+    if (dev.empty()) return false;
+    std::ifstream in(dev + "/power/runtime_status");
     std::string st;
-    return (in >> st) && st == "suspended";
+    return (in >> st) && (st == "suspended" || st == "suspending");
 }
 
-void card_telemetry(int card, json& o) {
-    if (card_suspended(card)) {
-        o["suspended"] = true;
-        o["busy"] = 0.0;
-        return;
-    }
+void card_telemetry(const std::string& dev, json& o) {
     namespace fs = std::filesystem;
-    const std::string bdf = dev_pci_address(card);
-    if (bdf.empty()) return;
-    const std::string dev = "/sys/bus/pci/devices/" + bdf;
+    if (dev.empty()) return;
     if (const double busy = sysfs_number(dev + "/gpu_busy_percent"); busy >= 0) o["busy"] = busy / 100.0;
     if (const double busy = sysfs_number(dev + "/mem_busy_percent"); busy >= 0) o["mem_busy"] = busy / 100.0;
     double sclk_hz = -1, mclk_hz = -1;
@@ -351,6 +343,9 @@ struct WaitClock {
 std::string unsupported(const FleetConfig& fc) {
     std::string out;
     auto add = [&](const std::string& k) { out += (out.empty() ? "" : ", ") + k; };
+#if !defined(RAD_HAVE_HIP) || !RAD_HAVE_HIP
+    if (fc.low_idle_vram) add("memory.low-idle-vram");
+#endif
     for (const ModelEntry& m : fc.models) {
         if (m.flex.kv_weight != 1.0) add("models." + m.name + ".flex.kv.weight");
         if (m.park.vram != ParkSpec::Vram::None) add("models." + m.name + ".park.vram");
@@ -667,8 +662,8 @@ private:
         return m.entry.cards.empty() ? default_cards() : m.entry.cards;
     }
     std::string arch_of(int card) const {
-        auto it = card_arch_.find(card);
-        return it == card_arch_.end() ? std::string() : it->second;
+        auto it = inventory_.find(card);
+        return it == inventory_.end() ? std::string() : it->second.arch;
     }
     /* Group `cards` by GPU family (gpu_family.h: gfx1200 and gfx1201 are one family) in first-seen
      * order; each engine's TP ranks must share one family, and each rank then runs the code objects
@@ -775,9 +770,12 @@ private:
     server::Front     front_;
     std::vector<int>  cards_;                /* all usable cards in the fleet (incl. iGPU for pinning) */
     std::vector<int>  auto_cards_;           /* default pool for unpinned models (discrete-only when any dGPU exists) */
-    std::map<int, std::string> card_arch_;   /* card ordinal -> RadDeviceProps::arch */
-    std::map<int, std::string> card_name_;   /* card ordinal -> RadDeviceProps::name */
-    std::map<int, int64_t>     card_vram_;   /* card ordinal -> RadDeviceProps::vram_bytes */
+    /* Immutable after discovery. Even resolving an ordinal to a PCI address enters HIP. */
+    struct CardInfo {
+        std::string arch, name, sysfs;
+        int64_t vram = 0;
+    };
+    std::map<int, CardInfo> inventory_;
     int64_t           headroom_ = 96 * kMiB;
     /* memory.queue-reserve: what each card holds ready, and the most an offload or a last-resort
      * trim leaves behind (never more than the reserve, so a small reserve means small standing
@@ -3861,6 +3859,8 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
+    if (nf.low_idle_vram != fc_.low_idle_vram)
+        return "memory.low-idle-vram changes need a restart";
     if (nf.host_mib != fc_.host_mib || nf.host_floor_mib != fc_.host_floor_mib ||
         nf.queue_reserve != fc_.queue_reserve)
         return "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart";
@@ -4368,36 +4368,32 @@ json Fleet::status(bool probe_idle_cards) {
     }
     json cards = json::array();
     for (int c : cards_) {
-        const bool suspended = card_suspended(c);
+        const CardInfo& info = inventory_.at(c);
+        const bool suspended = card_suspended(info.sysfs);
         const bool empty = card_empty(c, nullptr);
-        const bool skip_probe = suspended || (!probe_idle_cards && empty);
-        json o = { { "card", c } };
-        if (skip_probe) {
-            const auto vit = card_vram_.find(c);
-            const int64_t total = vit != card_vram_.end() ? vit->second : 0;
-            o["free_bytes"] = total;
-            if (total > 0) o["vram_bytes"] = total;
-            if (const auto nit = card_name_.find(c); nit != card_name_.end() && !nit->second.empty())
-                o["name"] = nit->second;
-            if (suspended) {
-                o["suspended"] = true;
-                o["busy"] = 0.0;
-            }
+        const bool probe = !suspended && (!empty || probe_idle_cards);
+        json o = { { "card", c }, { "vram_bytes", info.vram }, { "name", info.name } };
+        /* The driver's pre-opened counter is passive. Even unwatched history sees other
+         * processes' VRAM instead of reporting an empty card as entirely free. Keep the
+         * runtime's allocation limit and spare accounting for cards with a model. */
+        int64_t used = 0;
+        if ((empty || suspended) && dev_vram_used(c, &used) == RAD_OK) {
+            o["free_bytes"] = std::max<int64_t>(info.vram - used, 0);
+        } else if (probe) {
+            o["free_bytes"] = free_on(c);
         } else {
-            RadDeviceProps p{};
-            const bool known = rad_dev_props(c, &p) == RAD_OK;
-            o["free_bytes"] = known ? p.vram_free : 0;
-            if (known) {
-                o["vram_bytes"] = p.vram_bytes;
-                o["name"] = p.name;
-            }
+            o["free_bytes"] = info.vram;
+        }
+        if (suspended) {
+            o["suspended"] = true;
+            o["busy"] = 0.0;
         }
         int q_open = 0, q_idle = 0;
         dev_stream_counts(c, &q_open, &q_idle);
         o["queues"] = q_open;
         o["queues_idle"] = q_idle;
         o["queue_bytes"] = (int64_t)q_open * kQueueBytes;
-        if (!skip_probe) card_telemetry(c, o);
+        if (probe && !card_suspended(info.sysfs)) card_telemetry(info.sysfs, o);
         cards.push_back(std::move(o));
     }
     const View v = view();
@@ -4790,16 +4786,15 @@ int Fleet::run() {
         RAD_ERR("no usable card");
         return 1;
     }
-    card_arch_.clear();
-    card_name_.clear();
-    card_vram_.clear();
     for (int c : usable) {
         RadDeviceProps p{};
-        if (rad_dev_props(c, &p) == RAD_OK) {
-            card_arch_[c] = p.arch;
-            card_name_[c] = p.name;
-            card_vram_[c] = p.vram_bytes;
+        if (rad_dev_props(c, &p) != RAD_OK) {
+            RAD_ERR("could not read properties of card %d", c);
+            return 1;
         }
+        const std::string bdf = dev_pci_address(c);
+        inventory_[c] = { p.arch, p.name, bdf.empty() ? "" : "/sys/bus/pci/devices/" + bdf,
+                          p.vram_bytes };
     }
     cards_ = usable;
     if (!fc_.cards.empty()) {

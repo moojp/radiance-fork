@@ -139,6 +139,17 @@ TEST(queue_reserve_key) {
     CHECK(refused("memory:\n  queue-reserve: eight\nmodels:\n  a:\n    model: /m/a.rad\n"));
 }
 
+TEST(low_idle_vram_is_a_fleet_policy) {
+    fleet::FleetConfig fc;
+    const std::string models = "models:\n  a: {model: /m/a.rad}\n";
+    CHECK_EQ(yload("memory:\n  low-idle-vram: true\n" + models, &fc), RAD_OK);
+    CHECK(fc.low_idle_vram);
+    CHECK_EQ(yload(models, &fc), RAD_OK);
+    CHECK(!fc.low_idle_vram);
+    CHECK(refused("memory:\n  low-idle-vram: 1\n" + models));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, low-idle-vram: true}\n"));
+}
+
 /* memory.card-headroom-mib: one card's reserve by ordinal, the others keep gpu-headroom-mib. */
 TEST(a_card_keeps_its_own_headroom) {
     fleet::FleetConfig fc;

@@ -68,6 +68,8 @@ struct FleetConfigCheckTestAccess {
                  "server: and cards: changes need a restart");
         CHECK(!fleet.check("memory:\n  host-mib: 4096\n" + original, path, &nf).empty());
         CHECK(!fleet.check("memory:\n  queue-reserve: 4\n" + original, path, &nf).empty());
+        CHECK(!fleet.check("memory:\n  low-idle-vram: true\n" + original, path, &nf).empty());
+        CHECK(fleet.check("memory:\n  low-idle-vram: false\n" + original, path, &nf).empty());
         CHECK_EQ(fleet.check("memory:\n  host-floor-mib: 4096\n" + original, path, &nf),
                  "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart");
         /* The default spelled out is no change. */
@@ -330,6 +332,40 @@ struct FleetLoadRetryTestAccess {
 };
 
 struct FleetMemoryTestAccess {
+    static void passive_card_status() {
+        if (!device_is_host()) SKIP("needs deterministic host VRAM accounting");
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a: {model: /m/a.rad}\n", "idle.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        const std::string dev = radtest::make_tmp_dir("idle-card");
+        std::filesystem::create_directory(dev + "/power");
+        ::write_file(dev + "/gpu_busy_percent", "75\n");
+        RadDeviceProps p{};
+        CHECK_OK(rad_dev_set(0));
+        CHECK_OK(rad_dev_props(0, &p));
+        fleet.cards_ = {0};
+        fleet.inventory_[0] = {p.arch, p.name, dev, p.vram_bytes};
+
+        /* Even with no model, a different user of the device changes history's free bytes. */
+        const auto before = fleet.status(false)["cards"][0]["free_bytes"].get<int64_t>();
+        constexpr int64_t bytes = 1 << 20;
+        void* page = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+        REQUIRE(page);
+        const auto after = fleet.status(false)["cards"][0]["free_bytes"].get<int64_t>();
+        rad_dev_free(page, RAD_MEM_DEVICE);
+        CHECK_EQ(before - after, bytes);
+
+        for (const char* state : {"suspending", "suspended"}) {
+            ::write_file(dev + "/power/runtime_status", state);
+            const json card = fleet.status()["cards"][0];
+            CHECK(card["suspended"].get<bool>());
+            CHECK_EQ(card["busy"].get<double>(), 0.0);
+            CHECK_EQ(card["free_bytes"].get<int64_t>(), before);
+        }
+        ::write_file(dev + "/power/runtime_status", "active");
+        CHECK_EQ(fleet.status()["cards"][0]["busy"].get<double>(), 0.75);
+    }
+
     /* A load on another card can temporarily prevent the last unload from trimming. Its
      * eventual placement must not cause a retry to tear down a new resident's card. */
     static void deferred_reclaim() {
@@ -1127,6 +1163,9 @@ TEST(load_that_starts_again_is_asked_for_once_idle) {
 }
 TEST(exclusive_partner_waits_its_turn) {
     rad::fleet::FleetLoadRetryTestAccess::exclusive_partner_waits_its_turn();
+}
+TEST(idle_history_tracks_vram_and_skips_sensors_during_suspend) {
+    rad::fleet::FleetMemoryTestAccess::passive_card_status();
 }
 TEST(deferred_card_reclaim_rechecks_ownership_after_concurrent_operations) {
     rad::fleet::FleetMemoryTestAccess::deferred_reclaim();

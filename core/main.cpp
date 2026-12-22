@@ -69,6 +69,22 @@ int main(int argc, char** argv) {
     for (const rad::fleet::ModelEntry& m : fleet.models)
         offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
     if (!offline) {
+        /* ROCr samples this at initialization, not at queue creation. Set it before discovery,
+         * while single-threaded. The same threshold controls single-use scratch for dispatches
+         * on GPUs without asynchronous reclaim, so leave the runtime default alone unless asked. */
+        if (fleet.low_idle_vram) {
+            if (const char* v = std::getenv("HSA_SCRATCH_SINGLE_LIMIT"); v && std::strcmp(v, "0")) {
+                RAD_WARN("memory.low-idle-vram: keeping the explicit HSA_SCRATCH_SINGLE_LIMIT "
+                         "instead of disabling the ROCr scratch reserve");
+            } else {
+                if (::setenv("HSA_SCRATCH_SINGLE_LIMIT", "0", 0) != 0) {
+                    RAD_ERR("memory.low-idle-vram: could not set HSA_SCRATCH_SINGLE_LIMIT");
+                    return 2;
+                }
+                RAD_INFO("memory.low-idle-vram: ROCr scratch reserve disabled; kernels using "
+                         "private memory may run slower");
+            }
+        }
         const int rc = rad::fleet::run(fleet);
         /* See the note at the end of main: leave the device runtime no exit to enter. */
         rad::rad_dev_flush_stamps();

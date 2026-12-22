@@ -187,38 +187,32 @@ int d_props(int device, RadDeviceProps* out) {
     out->is_host_backend = 0;
     out->unified    = d_integrated(device);
 
-    /* hipMemGetInfo reports the current device, so switch to `device` and back. props is not
-     * called per step. Only read hipMemGetInfo when we are actually on `device`, so a failed
-     * hipGetDevice/hipSetDevice never overwrites this card's VRAM total with card 0's. */
-    int prev = -1;
-    const bool got_prev = hipGetDevice(&prev) == hipSuccess;
-    bool moved = false;
-    bool on_dev = got_prev && prev == device;
-    if (!on_dev && hipSetDevice(device) == hipSuccess) {
-        moved = got_prev;
-        on_dev = true;
-    }
-    size_t freeb = 0, totalb = 0;
-    if (on_dev && hipMemGetInfo(&freeb, &totalb) == hipSuccess) {
-        out->vram_free = (int64_t)freeb;
-        if (totalb) out->vram_bytes = (int64_t)totalb;
-    }
-    /* Prefer the driver's counter where readable (see sysfs_vram_free). */
-    {
-        const int64_t sf = sysfs_vram_free(device, out->vram_bytes);
-        if (sf >= 0) {
-            out->vram_free = sf;
-        } else if (d_integrated(device)) {
-            /* Integrated GPU whose reported memory exceeds the driver's carve-out: the rest is
-             * system RAM, and the runtime's free figure ignores other processes using it. Bound
-             * it by MemAvailable. (A carve-out reported as-is is answered by sysfs above.) */
+    /* Discovery asks about every visible card. A matching driver counter already has the
+     * answer, without selecting that card or entering hipMemGetInfo on it. */
+    const int64_t sf = sysfs_vram_free(device, out->vram_bytes);
+    if (sf >= 0) {
+        out->vram_free = sf;
+    } else {
+        /* hipMemGetInfo reports the current device. Never use another card's figures when
+         * the switch fails, and restore the calling TP rank's selection afterwards. */
+        int prev = -1;
+        const bool got_prev = hipGetDevice(&prev) == hipSuccess;
+        const bool selected = got_prev && prev == device;
+        if (selected || hipSetDevice(device) == hipSuccess) {
+            size_t freeb = 0, totalb = 0;
+            if (hipMemGetInfo(&freeb, &totalb) == hipSuccess) {
+                out->vram_free = (int64_t)freeb;
+                if (totalb) out->vram_bytes = (int64_t)totalb;
+            }
+            if (got_prev && !selected) HIP_NOTE(hipSetDevice(prev));
+        }
+        if (out->unified) {
+            /* An integrated GPU can report more than the driver's carve-out. Its system
+             * memory is shared with other processes, so bound it by MemAvailable. */
             const int64_t avail = host_mem_available();
             if (avail >= 0 && avail < out->vram_free) out->vram_free = avail;
         }
     }
-    /* A failed restore leaves this thread on the wrong card; under TP that is a rank working on
-     * its neighbour's memory, so it is logged. */
-    if (moved) HIP_NOTE(hipSetDevice(prev));
 
     /* Whether any peer is reachable, for the report; pairs go through rad_dev_enable_peer. */
     int n = d_count();

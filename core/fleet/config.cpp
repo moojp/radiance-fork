@@ -344,7 +344,8 @@ private:
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "host-floor-mib" || key == "disk-tier" ||
                                   key == "card-headroom-mib" || key == "pinned-numa-node" ||
-                                  key == "pinned-numa-policy" || key == "keep-sweep-buffers"))
+                                  key == "pinned-numa-policy" || key == "keep-sweep-buffers" ||
+                                  key == "low-idle-vram"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -458,6 +459,10 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             if (int s = integer(it, 1, 24, &out->queue_reserve); s < 0) return s;
             continue;
         }
+        if (k == "low-idle-vram") {
+            if (int s = boolean(it, &out->low_idle_vram); s < 0) return s;
+            continue;
+        }
         if (k == "keep-sweep-buffers") {
             bool b = false;
             if (int s = boolean(it, &b); s < 0) return s;
@@ -489,6 +494,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             valid.push_back("pinned-numa-node");
             valid.push_back("pinned-numa-policy");
             valid.push_back("queue-reserve");
+            valid.push_back("low-idle-vram");
             valid.push_back("keep-sweep-buffers");
             return refuse_key(it, "memory", "memory", valid);
         }
@@ -1361,6 +1367,8 @@ void print_reference(FILE* to) {
         "                                       load time, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
+        "  low-idle-vram: true|false            skip ROCr's per-card scratch reserve (false). May\n"
+        "                                       slow inference; requires a restart\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
         "                                       (default: the node nearest each card)\n"
