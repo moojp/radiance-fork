@@ -29,6 +29,7 @@
 #include "rad_row_macros.h"
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstdio>
 /* The four-rank mHC collectives' shared init / host_init (r4d_ar_entry.hip): ar_mhc_post_collapse_rmsnorm
@@ -6566,6 +6567,10 @@ extern "C" int rad_plugin_open(void) {
         return RAD_E_INVAL;
     }
 
+    /* KFD hides a card's node from a process its device cgroup denies, but a container with no
+     * device cgroup (rootless podman) and no /dev/kfd still reads the host's cards there: without
+     * /dev/kfd no card can be opened, so none is listed. */
+    if (access("/dev/kfd", F_OK) != 0) return RAD_OK;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_OK;

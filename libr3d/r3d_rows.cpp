@@ -55,6 +55,7 @@
 #endif
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -5875,6 +5876,8 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
+    /* No /dev/kfd lists no card, whatever the topology shows (r4d_rows.cpp, rad_plugin_open). */
+    if (access("/dev/kfd", F_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

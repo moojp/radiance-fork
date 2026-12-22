@@ -14,6 +14,7 @@
 #include "rad_abi_layout.h"
 
 #include <dirent.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -83,6 +84,8 @@ extern "C" int rad_glm_machine_check(const char* root) {
 }
 
 extern "C" int rad_plugin_open(void) {
+    /* No /dev/kfd lists no card, whatever the topology shows (r4d_rows.cpp, rad_plugin_open). */
+    if (access("/dev/kfd", F_OK) != 0) return RAD_OK;
     return rad_glm_machine_check("/sys/class/kfd/kfd/topology/nodes");
 }
 
