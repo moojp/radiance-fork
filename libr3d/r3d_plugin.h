@@ -153,6 +153,7 @@ int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s);
 /* --- r3dh_vsa.hip (libhalo's halo_vsa.hip) --- */
 int64_t r3dh_rad_vsa_select_scratch(const RadArgs* a);
 int r3dh_rad_gemm_w4a8i8_asym_g256(const RadArgs* a, RadStream s);
+int64_t r3dh_rad_gemm_w4a8i8_asym_g256_scratch(const RadArgs* a);
 int r3dh_rad_layout_w4a8i8_asym(const RadParam* p, int n_p, int operand,
                                 const RadEncoding* enc, const int* sel,
                                 const RadTensor* planes, int n, RadLayout* out);

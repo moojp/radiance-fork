@@ -3730,7 +3730,7 @@ ROW_DEV_NOTUNE("gemm_nt_q_w4a8i8_asym_g256", "gemm_nt_q", "gemm",
     "group 256, N divisible by 16, K divisible by 256",
     "row-major i8 codes, f32 scales and group-major sums; U4 weights with joined scale and offset",
     R3D_PRIO_GEMM_FP8, cGemmW4A8I8AsymG256,
-    r3dh_rad_gemm_w4a8i8_asym_g256, nullptr,
+    r3dh_rad_gemm_w4a8i8_asym_g256, r3dh_rad_gemm_w4a8i8_asym_g256_scratch,
     r3dh_rad_layout_w4a8i8_asym, r3dh_rad_relayout_w4a8i8_asym, r3d_shape_gemm_nt_q, nullptr),
 
 ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
