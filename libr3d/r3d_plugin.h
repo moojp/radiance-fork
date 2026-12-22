@@ -191,6 +191,9 @@ int halo_rad_lora_expand_tiled(const RadArgs* a, RadStream s);
 int halo_rad_lora_expand_mm(const RadArgs* a, RadStream s);
 extern "C" int halo_rad_attn_vit(const RadArgs* a, RadStream s);   /* ../libhalo/halo_attn_vit_h72_bf16.hip */
 
+int r3d_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream s);
+int r3d_rad_silu_mul_quant_i8g(const RadArgs* a, RadStream s);
+int r3d_rad_sigmoid_mul_quant_i8g(const RadArgs* a, RadStream s);
 /* --- r3d_quant_fp8.hip --- */
 int r3d_rad_quant_act_fp8   (const RadArgs* a, RadStream s);
 int r3d_rad_quant_act_i8g   (const RadArgs* a, RadStream s);

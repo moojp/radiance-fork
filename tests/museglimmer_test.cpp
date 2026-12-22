@@ -2511,7 +2511,6 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
 }
 
-RAD_TEST_MAIN()
 
 TEST(museglimmer_fractional_q4_uses_group_sums_at_all_heights) {
     RadEncoding e = rad_enc_affine(RAD_U4, RAD_F16, 1, 256);
@@ -2537,3 +2536,39 @@ TEST(museglimmer_fractional_q4_uses_group_sums_at_all_heights) {
     CHECK_EQ(n, 56);
     CHECK_EQ(count_op(b, "cast"), 0);
 }
+
+TEST(museglimmer_native_g256_declares_four_fused_producers_per_layer) {
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_F16, 1, 256);
+    rad_enc_add_plane(&e, "zero", RAD_F16, 1, 256);
+    RadBuilder b;
+    b.encs = muse_linears(e);
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    auto metadata = muse_meta_quant();
+    RadModelMeta m = *metadata.meta();
+    m.n_embd = 6656;
+    m.n_ff = 19968;
+    m.head_dim = 128;
+    m.n_head_kv = 2;
+    MetaKV meta(m);
+    set_layer_sched(meta);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "rmsnorm_quant_g256"), 16);
+    CHECK_EQ(count_op(b, "silu_mul_quant_g256"), 8);
+    CHECK_EQ(count_op(b, "sigmoid_mul_quant_g256"), 8);
+
+    for (int pass : {0, 1}) {
+        auto k = pass == 0 ? kit(b, {1, 1, 1, 1}, {}) : kit(b, {}, {200});
+        auto v = run_passes(b, museglimmer_ct::step, {k.get()}, 0, 1);
+        CHECK_PASSES(b, v);
+        auto ops = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(ops, "rmsnorm_quant_g256"), 16);
+        CHECK_EQ(count_issued(ops, "silu_mul_quant_g256"), 8);
+        CHECK_EQ(count_issued(ops, "sigmoid_mul_quant_g256"), 8);
+        CHECK_EQ(count_issued(ops, "gemm_nt_q"), 56);
+        CHECK_EQ(count_issued(ops, "quant_act_i8g"), 0);
+        CHECK_EQ(count_issued(ops, "silu_mul"), 0);
+        CHECK_EQ(count_issued(ops, "act_mul"), 0);
+    }
+}
+
+RAD_TEST_MAIN()

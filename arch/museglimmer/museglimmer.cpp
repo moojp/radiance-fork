@@ -157,6 +157,7 @@ struct Layer {
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
+    rad_op q_norm = 0, q_ffn = 0, q_gate = 0, q_silu = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
@@ -872,6 +873,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
 
         /* -- calibration taps, the same four a dense family records. */
+        // Only fuse the native fractional-Q4 trunk. Calibration taps need the BF16 intermediates.
+        if (!m.calib.records(l) && g.world == 1 && !m.rotated_i8 && !lay.rot &&
+            g.act_dtype == RAD_BF16 && g.n_embd == 6656 && q_dim == 4096 && g.n_ff == 19968 &&
+            lay.lq.s_sum && lay.lq.s_sum == lay.lgate.s_sum && lay.lq.s_sum == lay.lk.s_sum &&
+            lay.lq.s_sum == lay.lv.s_sum && lay.lo.s_sum && lay.lgu.s_sum && lay.ldown.s_sum) {
+            auto norm = [&](auto& proj, auto weight) {
+                return rw(b, RAD_OP(b, "rmsnorm_quant_g256",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_F64("eps", g.eps), RAD_F64("wadd", 1.0),
+                                         RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(weight)),
+                          {m.b_x}, {proj.q8, proj.s8, proj.s_sum});
+            };
+            lay.q_norm = norm(lay.lq, lay.w_norm);
+            lay.q_ffn = norm(lay.lgu, lay.w_fnorm);
+            lay.q_gate = rw(b, RAD_OP(b, "sigmoid_mul_quant_g256",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                         RAD_INT("group", 256), RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
+                          {m.b_attn, m.b_gate}, {lay.lo.q8, lay.lo.s8, lay.lo.s_sum});
+            lay.q_silu = rw(b, RAD_OP(b, "silu_mul_quant_g256",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
+                                         RAD_INT("group", 256), RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
+                          {m.b_gu}, {lay.ldown.q8, lay.ldown.s8, lay.ldown.s_sum});
+            if (!lay.q_norm || !lay.q_ffn || !lay.q_gate || !lay.q_silu) return RAD_E_INVAL;
+        }
+
         if (m.calib.records(l)) {
             const std::string L = std::string(pre) + "." + std::to_string(l);
             lay.cs_in = (int)m.calib.sites.size();
@@ -1127,11 +1153,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * declared a quantiser (op_q) issues it first, over the pair's bf16 plane. */
         if (!skip_attn_norm) {
             if (l.nq_attn.op) l.nq_attn.step(c, T);
+            else if (l.q_norm)
+                RAD_ISSUE_N(c, l.q_norm, T, brows(m.b_x, T), RAD_W(l.w_norm),
+                            brows(l.lq.q8, T), brows(l.lq.s8, T), RAD_B(l.lq.s_sum));
             else RAD_ISSUE(c, l.op_norm, brows(m.b_x, T), RAD_W(l.w_norm), brows(m.b_h, T));
         }
         skip_attn_norm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);          else l.lq.step(c, m.b_h, m.b_q, T);
+        if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);
+        else if (l.q_norm) l.lq.gemm(c, m.b_q, T);
+        else l.lq.step(c, m.b_h, m.b_q, T);
         if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
         if (l.rot & kRotK) l.rk.step(c, m.a_h, m.b_k, T);          else l.lk.step(c, m.b_h, m.b_k, T);
         if (l.rot & kRotV) l.rv.step(c, m.a_h, m.b_v, T);          else l.lv.step(c, m.b_h, m.b_v, T);
@@ -1160,7 +1191,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        if (l.q_gate) {
+            RAD_ISSUE_N(c, l.q_gate, T, brows(m.b_attn, T), brows(m.b_gate, T),
+                        brows(l.lo.q8, T), brows(l.lo.s8, T), RAD_B(l.lo.s_sum));
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
@@ -1168,6 +1202,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
+        else if (l.q_gate) l.lo.gemm(c, m.b_h, T);
         else               l.lo.step(c, m.b_attn, m.b_h, T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
@@ -1178,14 +1213,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
             /* -- feed-forward pre-norm. */
             if (l.nq_ffn.op) l.nq_ffn.step(c, T);
+            else if (l.q_ffn)
+                RAD_ISSUE_N(c, l.q_ffn, T, brows(m.b_x, T), RAD_W(l.w_fnorm),
+                            brows(l.lgu.q8, T), brows(l.lgu.s8, T), RAD_B(l.lgu.s_sum));
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
         if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
-        else                l.lgu.step(c, m.b_h, m.b_gu, T);
-        if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+        else if (l.q_ffn) l.lgu.gemm(c, m.b_gu, T);
+        else l.lgu.step(c, m.b_h, m.b_gu, T);
+        if (l.q_silu)
+            RAD_ISSUE_N(c, l.q_silu, T, brows(m.b_gu, T), brows(l.ldown.q8, T),
+                        brows(l.ldown.s8, T), RAD_B(l.ldown.s_sum));
+        else if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
         else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
+        else if (l.q_silu)    l.ldown.gemm(c, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {

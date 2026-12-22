@@ -943,6 +943,9 @@ static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 12
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
+static const RadConstraint c_rmsnorm_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 6656) };
+static const RadConstraint c_silu_mul_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 19968), C_EQ("group", 256) };
+static const RadConstraint c_sigmoid_mul_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 4096), C_EQ("group", 256) };
 static const RadConstraint cQuantI8gWide[] = { C_IN("dtype", "bf16"), C_EQ("group", 256),
                                                C_DIV("n", 256) };
 static const RadConstraint cGemmW4A8I8AsymG256[] = {
@@ -3153,6 +3156,18 @@ ROW_DEV_NOTUNE("gate_quant_fp8", "gate_quant_fp8", "quant",
     "n a multiple of 4; gate and x are both [M][n] and may have different pitches; no reduction across the row, so no barrier; group 128; strides in elements",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R3D_PRIO_ONLY, cQuantFp8, halo_rad_gate_quant_fp8, nullptr, nullptr, nullptr, r3d_shape_gate_quant_fp8, nullptr, r3d_fuse_gate_quant_fp8),
+ROW_DEV_NOTUNE("rmsnorm_quant_g256", "rmsnorm_quant_g256", "quant",
+     "rmsnorm and grouped quantization", "n=6656", "BF16 to I8, FP32 scales and group sums",
+     R3D_PRIO_ONLY, c_rmsnorm_quant_g256, r3d_rad_rmsnorm_quant_i8g, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("silu_mul_quant_g256", "silu_mul_quant_g256", "quant",
+     "silu_mul and grouped quantization", "n=19968", "BF16 to I8, FP32 scales and group sums",
+     R3D_PRIO_ONLY, c_silu_mul_quant_g256, r3d_rad_silu_mul_quant_i8g, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("sigmoid_mul_quant_g256", "sigmoid_mul_quant_g256", "quant",
+     "sigmoid_mul and grouped quantization", "n=4096", "BF16 to I8, FP32 scales and group sums",
+     R3D_PRIO_ONLY, c_sigmoid_mul_quant_g256, r3d_rad_sigmoid_mul_quant_i8g, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("quant_act_i8g_g256", "quant_act_i8g", "quant",
      "symmetric per-(row, group) int8 at QAD's group: scale = amax / 127, 1 for an all-zero group, ties to even",
      "group 256; n a multiple of 256; a wave covers the group as two 128-column sub-blocks, the amax over the whole wave",
