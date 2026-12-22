@@ -205,9 +205,9 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     if (dyn && !gptq_dynamic_ok(g, sc))
         return refuse(w, "dyn=1 chooses a 128-column group's scale as GPTQ reaches it, which needs "
                          "one scale level per row and 128 columns");
-    if (tord && (dyn || sc.bc < K || g.lv2 || g.tcq_rb))
+    if (tord && (dyn || sc.bc < K || g.lv2 || g.tcq_rb || g.tcq_colf))
         return refuse(w, "tcq_order=1 runs the columns out of order, so it takes one static scale a "
-                         "row (block=1x*, no dyn, scale2 or row blocks)");
+                         "row (block=1x*, no dyn, scale2, row blocks or tcq_colf)");
 
     if (!tord) uf = gptq_factor(dir, w->name, K, g.fwht, damp, act ? perm.data() : nullptr);
     const float* u = uf ? uf->data() : nullptr;

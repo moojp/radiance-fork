@@ -1057,6 +1057,32 @@ TEST(a_trellis_grid_decodes_through_its_states_and_beats_the_scalar_grid) {
     CHECK_EQ(quantise(quantizer("gptq"), i, "x", R, C, w).status, RAD_E_INVAL);
 }
 
+TEST(trellis_tcq_order_refuses_tcq_colf) {
+    NEED_LIBQUANT();
+    const int64_t R = 256, C = 256;
+    const std::vector<float> w = draw(R * C, 23, 6.0f);
+    Opts base;
+    base.s("codes", "u4").i("tcq", 16).s("tcq_code", "mad").i("tcq_rows", 128)
+        .s("block", "1x*").s("scale", "f32").s("transform", "fwht128").i("tcq_colf", 1);
+
+    Opts bad = base;
+    bad.i("tcq_order", 1);
+    Quantised qbad;
+    const std::string err = stderr_of([&] {
+        qbad = quantise(quantizer("gptq"), bad, "x", R, C, w);
+    });
+    CHECK_EQ(qbad.status, (int)RAD_E_INVAL);
+    CHECK(has(err, "tcq_colf"));
+
+    Opts ok = base;
+    ok.i("tcq_order", 0);
+    const Quantised qok = quantise(quantizer("gptq"), ok, "x", R, C, w);
+    REQUIRE_EQ(qok.status, RAD_OK);
+    const std::vector<float> d = decode(qok, R, C);
+    REQUIRE_EQ((int64_t)d.size(), R * C);
+    CHECK(std::all_of(d.begin(), d.end(), [](float v) { return std::isfinite(v); }));
+}
+
 /* The trellis search's step has a baseline form, a generic one and hand AVX2 and AVX-512 forms; the
  * same weights must give the same planes under every form the host has (RADIANCE_LQ_TCQ_ISA picks
  * the highest allowed): codes, scales and tables byte for byte. Widths B = 2^k of 2 to 32 (the
