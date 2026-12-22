@@ -784,6 +784,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.sigmas = sig.empty() ? nullptr : sig.data();
         dit_fill_scheduler(d, meta, 1.0, 0, 0.5, 1.15, 256, 4096);
         d.default_cfg = 1.0;
+        /* A guided request that names no negative prompt gets the empty one, as ComfyUI's
+         * workflows and Qwen-Image Edit Plus run it (an empty prompt is " "), not a refusal. */
+        d.default_negative = " ";
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));

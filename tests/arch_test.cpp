@@ -14756,6 +14756,7 @@ TEST(qwenimage21_declares_a_generator_with_one_shared_modulation) {
     CHECK_EQ(b.generator.layout, (int32_t)RAD_GEN_LAYOUT_JOINT_GRID);
     CHECK_EQ(b.generator.latent_channels, 64);
     CHECK_EQ(b.generator.n_sigmas, 0);
+    CHECK_EQ(std::string(b.generator.default_negative), std::string(" "));
     CHECK(b.generator.image_out != 0);
     int mods = 0;
     for (const auto& w : b.weights) mods += has(w.name, "dit.mod.weight");
