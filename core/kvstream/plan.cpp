@@ -14,6 +14,7 @@ int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_block
 }
 
 int64_t kv_pool_bytes(const KVGroupPlan& p) {
+    if (p.seq_sharded()) return p.pool_blocks() * p.bytes_per_block;
     return kv_pool_bytes(p, p.pool_blocks(), p.n_blocks);
 }
 

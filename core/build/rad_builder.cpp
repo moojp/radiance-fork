@@ -1237,6 +1237,40 @@ int Builder::kv_group_replicated(rad_kvgroup h) {
     return RAD_OK;
 }
 
+int Builder::kv_group_seq_shard(rad_kvgroup h, int32_t rank, int32_t world) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_seq_shard after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_seq_shard: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (world < 1 || rank < 0 || rank >= world) {
+        err(RAD_E_INVAL, "kv_group_seq_shard: invalid rank %d / world %d", rank, world);
+        return RAD_E_INVAL;
+    }
+    const int kind = prog_.kv_groups[h].decl.kind;
+    if (kind != RAD_KV_FULL && kind != RAD_KV_WINDOW) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_seq_shard on a group that is not paged",
+            prog_.kv_groups[h].name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (world > 1 && prog_.kv_groups[h].zero) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_seq_shard on a group declared zero",
+            prog_.kv_groups[h].name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (world > 1 && prog_.kv_groups[h].replicated) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_seq_shard conflicts with kv_group_replicated",
+            prog_.kv_groups[h].name.c_str());
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].seq_shard_rank = rank;
+    prog_.kv_groups[h].seq_shard_world = world;
+    return RAD_OK;
+}
+
 int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_all) {
     if (finished_) {
         err(RAD_E_STATE, "kv_group_head_span after declare finished");
@@ -3388,6 +3422,11 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_replicated(g);
+}
+
+int rad_kv_group_seq_shard(RadBuilder* b, rad_kvgroup g, int32_t rank, int32_t world) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_seq_shard(g, rank, world);
 }
 
 int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all) {

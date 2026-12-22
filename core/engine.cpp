@@ -3967,6 +3967,13 @@ void Engine::prefix_file_load() {
  * is copied first, so the last turns served are in the file too. */
 void Engine::prefix_file_save() {
     if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    for (const auto& kvp : ranks_[0]->kv.plans()) {
+        if (kvp.seq_sharded()) {
+            RAD_WARN("prefix cache: save disabled while KV group '%s' is sequence-sharded (DCP)",
+                     kvp.name.c_str());
+            return;
+        }
+    }
     const std::string id = prefix_file_identity();
     if (id.empty()) return;
     std::lock_guard<std::mutex> save_lk(prefix_save_mu_);

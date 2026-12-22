@@ -272,7 +272,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     demotable_ = true;
     for (int32_t g : groups_) {
         const KVGroupPlan* p = kv->plan(g);
-        if (p && p->streamed()) demotable_ = false;
+        if (p && (p->streamed() || p->seq_sharded())) demotable_ = false;
     }
 
     interval_ = checkpoint_interval;

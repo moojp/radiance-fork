@@ -163,7 +163,7 @@ static const RadParamSpec kRadSp_115[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_116[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_F("threshold"), RAD_SP_F("eps"), RAD_SP_S("kv_dtype") };
 static const RadParamSpec kRadSp_117[] = { RAD_SP_I("trim"), RAD_SP_I("max_seqs") };
 static const RadParamSpec kRadSp_118[] = { RAD_SP_I("M"), RAD_SP_I("blocks"), RAD_SP_I("slots"), RAD_SP_I("sel_pitch"), RAD_SP_I("block_bytes") };
-static const RadParamSpec kRadSp_119[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale"), RAD_SP_IO("rope_dim") };
+static const RadParamSpec kRadSp_119[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_I("block_size"), RAD_SP_S("kv_dtype"), RAD_SP_FO("k_scale"), RAD_SP_FO("v_scale"), RAD_SP_IO("rope_dim"), RAD_SP_IO("dcp_rank"), RAD_SP_IO("dcp_world") };
 static const RadParamSpec kRadSp_120[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_F("threshold"), RAD_SP_S("dtype"), RAD_SP_FO("floor"), RAD_SP_FO("alpha") };
 static const RadParamSpec kRadSp_121[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("act"), RAD_SP_S("dtype"), RAD_SP_IO("round_length") };
 static const RadParamSpec kRadSp_122[] = { RAD_SP_I("M"), RAD_SP_I("steps"), RAD_SP_I("k"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_S("dtype"), RAD_SP_FO("scale") };
@@ -722,9 +722,13 @@ static const RadOperandSpec kRadSo_relu2c_hi8[] = { RAD_SO_IN("x"), RAD_SO_OUT("
 
 /* NemoChonk sparse attention (`*` layers): libref/ref_sdsa.cpp. */
 static const RadParamSpec kRadSp_dsa_quant[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("dtype"), RAD_SP_FO("floor") };
-static const RadParamSpec kRadSp_kv_fp8ds[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("block_size") };
-static const RadParamSpec kRadSp_mqa_sparse[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_SO("kv_dtype") };
-static const RadOperandSpec kRadSo_mqa_sparse[] = { RAD_SO_IN("q"), RAD_SO_IN("kv"), RAD_SO_IN("slots"), RAD_SO_IN("length"), RAD_SO_OUT("out"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale") };
+static const RadParamSpec kRadSp_kv_fp8ds[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"), RAD_SP_IO("dcp_rank"), RAD_SP_IO("dcp_world") };
+static const RadParamSpec kRadSp_mqa_sparse[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"), RAD_SP_F("scale"), RAD_SP_S("dtype"), RAD_SP_SO("kv_dtype"), RAD_SP_IO("dcp_rank"), RAD_SP_IO("dcp_world") };
+static const RadOperandSpec kRadSo_mqa_sparse[] = { RAD_SO_IN("q"), RAD_SO_IN("kv"), RAD_SO_IN("slots"), RAD_SO_IN("length"), RAD_SO_OUT("out"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale"), RAD_SO_OUTO("dcp_out") };
+static const RadParamSpec kRadSp_dcp_lse_combine[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("world_size"), RAD_SP_IO("qgroup"), RAD_SP_IO("dcp_world") };
+static const RadParamSpec kRadSp_dcp_q_gather2[] = { RAD_SP_I("M"), RAD_SP_I("row"), RAD_SP_I("world_size") };
+static const RadOperandSpec kRadSo_dcp_q_gather2[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_dcp_lse_combine[] = { RAD_SO_IN("part"), RAD_SO_OUT("out"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale") };
 /* NemoChonk's wide residual (wres_read, wres_read_had_quant_i8g, wres_write) and GDP output gate-norm-quant. */
 static const RadParamSpec kRadSp_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_ar_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_I("world_size"), RAD_SP_S("dtype") };
@@ -817,6 +821,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "cu_repeat", RAD_SCH_ARR(kRadSp_40), RAD_SCH_ARR(kRadSo_43), "bounds of equal sequences, y[j] = j * len[0] * mult over y's elements." },
     { "d2s3d", RAD_SCH_ARR(kRadSp_41), RAD_SCH_ARR(kRadSo_44), "depth to space over voxel rows: packed channel ((c st + a) sh + b) sw + d of x's row (t, i, j) to y's (t st + a - (st - 1), i sh + b, j sw + d), the first st - 1 frames dropped." },
     { "d2s_add", RAD_SCH_ARR(kRadSp_42), RAD_SCH_ARR(kRadSo_45), "y [2H, 2W * cout] += x [H, W * cin] repeated and dealt into 2x2 blocks: an upsampling shortcut (Wan's DupUp3D on one frame; ft 2 keeps the second frame)." },
+    { "dcp_lse_combine", RAD_SCH_ARR(kRadSp_dcp_lse_combine), RAD_SCH_ARR(kRadSo_dcp_lse_combine), "Eight-rank P2P online-softmax / LSE combine over mqa_attn_sparse_h256 (O[256], m, l) FP32 partials into BF16 output." },
+    { "dcp_q_gather2", RAD_SCH_ARR(kRadSp_dcp_q_gather2), RAD_SCH_ARR(kRadSo_dcp_q_gather2), "Two-rank pair P2P Q gather inside an 8-rank world ({0,1},{2,3},{4,5},{6,7}) for DCP-2." },
     { "dequant", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_46), "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
     { "dequant_w4", RAD_SCH_ARR(kRadSp_44), RAD_SCH_ARR(kRadSo_47), "Packed int4 weight to row-major bf16. Each 32-bit word holds 8 codes; the scale is f16 in the low 16 bits, the zero point -(1024+zero) as f16 in the high 16 bits." },
     { "dflash_conv", RAD_SCH_ARR(kRadSp_45), RAD_SCH_ARR(kRadSo_48), "DFlash2's grouped dynamic depthwise convolution: out[t][h] = sum over taps j, j == 0 or t % block_size >= j, of (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]." },

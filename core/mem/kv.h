@@ -155,6 +155,10 @@ struct KVGroupPlan {
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
+    /* rad_kv_group_seq_shard: sequence-sharded across `seq_shard_world` ranks (> 1 enables DCP);
+     * rank owns logical blocks where `(block_id % seq_shard_world) == seq_shard_rank`. */
+    int32_t     seq_shard_rank = 0;
+    int32_t     seq_shard_world = 1;
     int64_t     head_off = -1;         /* rad_kv_group_head_span; -1 when unset */
     int64_t     n_head_all = -1;       /* global head count across all ranks; -1 when unset */
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
@@ -172,10 +176,14 @@ struct KVGroupPlan {
 
     bool paged() const { return kind == RAD_KV_FULL || kind == RAD_KV_WINDOW; }
     bool stateful() const { return kind == RAD_KV_LINEAR || kind == RAD_KV_CONV; }
-    /* Blocks of device pool this group owns: `n_slots`, which is `n_blocks` unless the group
-     * streams. Every carve and stride goes through here; every allocation and guard uses
-     * `n_blocks`. */
-    int64_t     pool_blocks() const { return n_slots > 0 ? n_slots : n_blocks; }
+    /* Blocks of device pool this group owns: `n_slots` when streamed, `ceil(n_blocks / world)`
+     * when sequence-sharded (DCP), otherwise `n_blocks`. Every carve and stride goes through here;
+     * every allocation and guard uses `n_blocks`. */
+    int64_t     pool_blocks() const {
+        if (seq_shard_world > 1) return (n_blocks + seq_shard_world - 1) / seq_shard_world;
+        return n_slots > 0 ? n_slots : n_blocks;
+    }
+    bool        seq_sharded() const { return paged() && seq_shard_world > 1; }
     /* The pool holds fewer blocks than the group addresses; a residency map says which. */
     bool        streamed() const { return paged() && n_slots > 0 && n_slots < n_blocks; }
 

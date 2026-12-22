@@ -776,6 +776,13 @@ int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
 
+/* Sequence-shard this paged group across `world` TP ranks (Decode Context Parallelism): each rank
+ * keeps only the blocks where `(logical_block_id % world) == rank` at local index
+ * `logical_block_id / world`. `n_blocks` stays the shared logical block count so one block table
+ * still serves every rank; physical carving allocates `ceil(n_blocks / world)` blocks per rank.
+ * Mutually exclusive with `rad_kv_group_replicated` and `rad_kv_group_zero`. Additive export. */
+int rad_kv_group_seq_shard(RadBuilder* b, rad_kvgroup g, int32_t rank, int32_t world);
+
 /* Record the logical head range [head_off, head_off + n_head_kv) out of `n_head_all` global
  * heads that this rank owns for KV/recurrent group `g`. Used by heterogeneous TP handoff slicing
  * (arbitrary M -> N and uneven remainder_place splits) so each rank's true logical offset is

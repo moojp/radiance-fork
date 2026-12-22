@@ -247,6 +247,11 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
             p.bytes_per_state = 0;
         }
         p.replicated = g.replicated && p.paged() && !g.zero;
+        if (p.paged() && !g.zero && g.seq_shard_world > 1) {
+            p.seq_shard_rank = g.seq_shard_rank;
+            p.seq_shard_world = g.seq_shard_world;
+            p.replicated = false;
+        }
         p.head_off = g.head_off;
         p.n_head_all = g.n_head_all;
         plans_.push_back(std::move(p));
@@ -367,6 +372,8 @@ int64_t KVManager::ceiling(int64_t ctx) const {
          * --kv-host-tokens may hold under every sequence's context (kvstream_id_blocks). */
         if (stream_.windowed(p.index) || kvstream_dense(p, plans_, stream_))
             blocks = std::min(blocks, stream_.context_blocks(p, ctx, max_seqs_));
+        if (p.seq_shard_world > 1)
+            blocks = (blocks + p.seq_shard_world - 1) / p.seq_shard_world;
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));
     }
     /* The streamed groups' maps come out of this pool too (kvstream/carve.h). */
@@ -503,10 +510,16 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     int64_t tokens = 0;
     while (!open.empty() && remaining > 0) {
         double cost = 0;
-        for (int32_t i : open)
-            cost += (double)plans_[i].bytes_per_block / (double)plans_[i].block_size;
+        for (int32_t i : open) {
+            const double w = plans_[i].seq_shard_world > 1 ? (double)plans_[i].seq_shard_world : 1.0;
+            cost += (double)plans_[i].bytes_per_block / ((double)plans_[i].block_size * w);
+        }
         if (cost <= 0) break;
-        tokens = (int64_t)((double)remaining / cost);
+        int64_t adj_rem = remaining;
+        bool any_dcp = false;
+        for (int32_t i : open) if (plans_[i].seq_shard_world > 1) any_dcp = true;
+        if (any_dcp) adj_rem = std::max<int64_t>(0, remaining - (int64_t)64 * 1024 * 1024);
+        tokens = (int64_t)((double)adj_rem / cost);
         /* One block table serves every rank (Engine::serve checks it), so no rank carves more
          * than the least of them. */
         if (tokens_cap_ > 0 && tokens > tokens_cap_) tokens = tokens_cap_;
@@ -659,6 +672,11 @@ int KVManager::carve_into(Pool& kv_pool) {
         p.base = ptr;
         p.pool_offset = off;
         p.pool_bytes = bytes;
+        if (p.seq_sharded()) {
+            RAD_INFO("KV group '%s': sequence-sharded DCP rank %d/%d -- %lld logical / %lld "
+                     "physical blocks (%s)", p.name.c_str(), p.seq_shard_rank, p.seq_shard_world,
+                     (long long)p.n_blocks, (long long)p.pool_blocks(), humanb(bytes).c_str());
+        }
     }
     /* The checkpoint stage, after the groups (its bytes are in fixed_). */
     if (stage_bytes_ > 0) {
@@ -971,6 +989,13 @@ bool KVManager::lendable(int32_t g) const {
 int64_t KVManager::lent_blocks(size_t i, int64_t tokens) const {
     const KVGroupPlan& p = plans_[i];
     if (!lendable(p.index) || tokens <= 0) return 0;
+    if (p.seq_sharded()) {
+        const int64_t W = p.seq_shard_world;
+        const int64_t phys_lent = tokens / (p.block_size * W);
+        const int64_t live_phys = std::max<int64_t>(0, p.pool_blocks() - phys_lent);
+        const int64_t live_log  = std::min<int64_t>(p.n_blocks, live_phys * W);
+        return p.n_blocks - live_log;
+    }
     const int64_t b = tokens / p.block_size;
     return b < p.n_blocks ? b : p.n_blocks;
 }
@@ -1069,8 +1094,11 @@ int KVManager::flex_span(int64_t lo_loan, int64_t hi_loan, bool back) {
         const KVGroupPlan& p = plans_[i];
         if (!lendable(p.index) || p.zero || !p.base) continue;
         /* The larger loan leaves the lower mark: stripes run [low mark, high mark). */
-        const int64_t lo = p.n_blocks - lent_blocks(i, hi_loan);
-        const int64_t hi = p.n_blocks - lent_blocks(i, lo_loan);
+        const int64_t lo_log = p.n_blocks - lent_blocks(i, hi_loan);
+        const int64_t hi_log = p.n_blocks - lent_blocks(i, lo_loan);
+        const int64_t W = p.seq_sharded() ? p.seq_shard_world : 1;
+        const int64_t lo = p.seq_sharded() ? (lo_log / W) : lo_log;
+        const int64_t hi = p.seq_sharded() ? std::min<int64_t>(p.pool_blocks(), (hi_log + W - 1) / W) : hi_log;
         if (hi <= lo) continue;
         const int64_t lb = p.layer_bytes_per_block(), stride = p.layer_stride();
         const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
@@ -1096,7 +1124,7 @@ int KVManager::flex_unback_above(int64_t loan) {
 int64_t KVManager::flex_token_bytes() const {
     double b = 0;
     for (const auto& p : plans_)
-        if (lendable(p.index)) b += (double)p.bytes_per_block / (double)p.block_size;
+        if (lendable(p.index)) b += (double)p.bytes_per_block / (double)(p.block_size * (p.seq_sharded() ? p.seq_shard_world : 1));
     return (int64_t)std::ceil(b);
 }
 

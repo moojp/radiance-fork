@@ -3634,7 +3634,7 @@ int Engine::start() {
                 st.top = (char*)p.base + L * stripe + p.pool_blocks() * lbpb;
                 st.bytes = p.pool_blocks() * lbpb;
                 st.unit_bytes = lbpb;
-                st.unit_tokens = p.block_size;
+                st.unit_tokens = p.block_size * (p.seq_sharded() ? p.seq_shard_world : 1);
                 strips.push_back(st);
             }
         }
