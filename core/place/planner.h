@@ -395,8 +395,11 @@ struct WeightFootprint {
     int64_t layer_unit_max   = 0;   /* the widest per-layer unit's slot: the file tier's staging */
     /* The on-card minimum of a layer-streaming placement (--placement layer_offload over a dense,
      * KV-less program): the model-level units that are never spilled, plus the two-slot staging
-     * ring per layer slab class that assign_layer_offload reserves before its cut. Everything
-     * else spills to the host pool, so a fleet may grant less than the full statics. */
+     * ring per layer slab class -- reserved for every layer stride unconditionally, where
+     * assign_layer_offload takes its reserve only once some unit lacks a host kernel (any_stage).
+     * The over-estimate is deliberate: a floor that is too large only makes the fleet refuse to
+     * cap the claim, never to under-grant one. Everything else spills to the host pool, so a
+     * fleet may grant less than the full statics. */
     int64_t spill_floor = 0;
     bool    routed           = false;   /* a layer has experts: the file tier's read windows */
     int64_t mapped  = 0;   /* no device kernel can read them; they never enter a pool at all */

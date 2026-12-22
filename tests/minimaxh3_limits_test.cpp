@@ -301,6 +301,55 @@ TEST(h3_probe_rejects_a_step_bound_past_the_model) {
         CHECK_EQ(minimaxh3::probe(&meta, &past), RAD_E_UNSUPPORTED);
     }
 }
+
+/* The deployment's target geometry, pinned: 992^2 @ 14 chunks @ 24 steps is the shape the Phase-1
+ * capacity fix was measured at (a 32 GiB card, the ~9.45 GiB DiT statics, the 17.89 GiB arena,
+ * +3.3 GiB of headroom -- see place_test.cpp's h3_phase1 test). What the plugin declares at it is
+ * pinned here, so a change to the geometry's constants or to the sizing moves this test: the
+ * arena's row count, the declared schedule, and the step dimension of the step-sized tables. */
+TEST(h3_the_992_14chunk_24step_geometry_declares_the_phase1_sizes) {
+    using namespace minimaxh3;
+    constexpr int64_t area = 992 * 992;      /* 984064, under the 1344x768 canvas */
+    /* The frame bound: 243 = 17*14+5 frames is exactly 14 chunks. */
+    CHECK_EQ(chunks_of_frames(243), 14);
+    /* The probe: the arena covers the longest step at the bound. The step rows are the binding
+     * term: 8192 text + 2 * 406 soundtrack + 72 latent frames * 961 patch columns = 78196, past
+     * the 25 decode tiles' 25 * 1797 = 44925 rows. */
+    RadModelMeta meta{};
+    RadArchProbe p{};
+    p.gen_max_pixels = area;
+    p.gen_max_frames = 243;
+    p.gen_max_steps = 24;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &p), RAD_OK);
+    CHECK_EQ(p.gen_rows, (int64_t)78196);
+    /* The declare at the same bounds: the schedule the server and the driver serve, and the
+     * step-sized tables' row count at the capped S = 24. */
+    auto fx = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.gen_max_pixels = area;
+    ctx.gen_max_frames = 243;
+    ctx.gen_max_steps = 24;
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, fx.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video.max_chunks, 14);
+    CHECK_EQ(recorded_video.max_area, area);
+    CHECK_EQ(recorded_video.max_steps, 25);        /* 24 evaluations + the terminal 0 */
+    CHECK_EQ(recorded_video.default_steps, 25);
+    /* The timestep MLP's buffers: four rows a step (the video's and the soundtrack's schedules,
+     * each at its own and at the pinned timestep); the lane's tables a row a step per lane. */
+    for (const char* name : { "tmb.proj", "tmb.h1", "tmb.h1s", "tmb.emb", "tmb.act" }) {
+        const RecBuf* buf = named_buffer(builder, name);
+        REQUIRE(buf);
+        CHECK_EQ(buf->d.shape[0], (int64_t)96);    /* TT = 4 * 24 */
+    }
+    for (const char* name : { "lane.ada", "lane.nout" }) {
+        const RecBuf* buf = named_buffer(builder, name);
+        REQUIRE(buf);
+        CHECK_EQ(buf->d.shape[0], (int64_t)(kMaxLanes * 24));
+    }
+}
 /* A song guide is a keyframe of the soundtrack alone, after the first and last frames: the plugin
  * lays it out, reads it from the guide's own soundtrack slot, and takes one. */
 TEST(h3_a_song_guide_keyframe_reads_its_own_soundtrack_slot) {

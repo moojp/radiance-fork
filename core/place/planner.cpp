@@ -304,10 +304,11 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         }
         else                     out->statics += b;
         if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
-        /* build_classes makes one layer slab class per distinct dense layer-unit stride, and
-         * assign_layer_offload reserves two staging slots per class it stages. A tower unit gets a
-         * class of its own (kind 0, "model"), not a layer one, and assign_layer_offload only ever
-         * looks at units with mu.layer >= 0 -- so a model-level stride is in neither reserve. */
+        /* build_classes keys a slab class by (kind, stride) -- kind 2 expert, 1 layer, 0 model --
+         * so a model-level unit (an encoder tower, an embedding) lands in the model class shared
+         * by its stride, not a layer one. assign_layer_offload's staging reserve and expert_spare
+         * cover only layer/expert strides, so a model-level stride enters neither; layer_strides
+         * below likewise takes only dense layer-unit strides (mu.layer >= 0, expert < 0). */
         if (mu.layer >= 0 && !mu.mapped && mu.expert < 0) layer_strides.insert(b);
         if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }

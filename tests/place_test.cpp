@@ -454,10 +454,15 @@ TEST(h3_phase1_host_pinned_decoders_fit_the_992_14ch_arena) {
     CHECK_EQ(b.statics, statics);               /* nothing clamped */
     CHECK(b.weights >= statics);
     /* The arithmetic the fix is for: statics + the fixed terms + the arena fit the card, with
-     * the headroom to spare. */
+     * the headroom to spare. The exact remainder is pinned -- 3878976225 bytes (~3.61 GiB), the
+     * synthetic recomputation of the PR's measured "+3.3 GiB of headroom" from these same
+     * constants: a 31.86 GiB card, 700 MiB held, 16 MiB drift, 96 headroom, 64 staging,
+     * 2 x 33 MiB queues, the 17.89 GiB arena and the 9664 MiB DiT. The real run measured the
+     * real held and arena; the constants stand in for them, and any change to the arithmetic or
+     * to a constant moves the pin. */
     const int64_t fixed = b.already_held + b.drift + b.headroom + b.staging + b.queues;
     CHECK(fixed + f.arena + statics <= f.capacity);
-    CHECK(f.capacity - fixed - f.arena - statics >= (int64_t)(3.0 * (double)GiB));
+    CHECK_EQ(f.capacity - fixed - f.arena - statics, (int64_t)3878976225);
 
     /* The plan at the target arena: the DiT resident, the decoders pinned, nothing staged --
      * with no placement flag (Phase 1's config) and, just as safely, with layer_offload left in

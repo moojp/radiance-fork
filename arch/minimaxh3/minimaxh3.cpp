@@ -3431,8 +3431,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         /* The --video-gen-max-steps bound, as it capped m.S above: the table holds one row a step,
          * so the request's schedule (and the default when it names none) may not run more. The
-         * server and the driver then refuse a longer request with the bound in the error, and no
-         * step indexes past the table's rows. */
+         * server and the driver then refuse a longer request with the bound in the error. No step
+         * indexes past the table's rows for this model, which declares no upscaling refine rungs
+         * (d.n_refine_rungs stays 0): carve_video sizes a schedule for max_steps + n_refine_rungs
+         * (core/gen/video_driver.cpp), so a model that appended rungs past this cap would need
+         * the bound to account for them. */
         if (ctx->gen_max_steps > 0 && m.S < kMaxSteps) {
             d.max_steps = std::min<int64_t>(d.max_steps, m.S + 1);
             d.default_steps = std::min<int64_t>(d.default_steps, m.S + 1);
