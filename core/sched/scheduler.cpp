@@ -2872,6 +2872,7 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
+    const auto plan_start = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
@@ -3657,7 +3658,10 @@ const RadBatch* Scheduler::step(int* status) {
         lost_restore = true;
     }
 
-    step_start_ = std::chrono::steady_clock::now();
+    /* Start the step clock from entry to step() so any synchronous KV-loan reclaim inside
+     * kv_->ensure_from() (which drains in-flight GPU work from earlier non-waiting steps) is
+     * charged to step_ns instead of disappearing into PH_PLAN. */
+    step_start_ = plan_start;
     BatchBuilder::BuildFault fault;
     const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
     if (!b) {
