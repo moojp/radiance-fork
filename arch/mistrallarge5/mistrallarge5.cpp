@@ -1255,7 +1255,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
             rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
             return;
         }
-        m.vision.step(c, batch);
+        /* PixtralNative is replicated with no collectives, and core/engine_mm.cpp only reads back
+         * enc_rank() (rank 0, or stage 0's rank 0 under --pp). Skip redundant peer passes so
+         * --vision-tower-placement ram reads the pinned tower over PCIe once instead of per rank. */
+        if (m.g.rank == 0) m.vision.step(c, batch);
         return;
     }
     if (m.have_mtp) m.mtp.upload_vocab(c);
