@@ -9,6 +9,7 @@
  * wait, not a host sync" is checked through Ctx::stream_waits() and the device layer's count of
  * host blocks (rad_dev_host_blocks).
  */
+#include "runtime/encoder_cancel.h"
 #include "rad_test.h"
 #include "host_kargs_main.h"
 #include "rad_prefill_split.h"
@@ -2493,6 +2494,32 @@ TEST(encoder_worker_and_inline_host_projection_match) {
         for (int i = 0; i < 4; ++i) CHECK_EQ(result[worker][i], 4*i + 1);
     }
     CHECK_EQ(std::memcmp(result[0], result[1], sizeof result[0]), 0);
+}
+
+TEST(encoder_worker_uses_private_host_storage_and_cancels_between_ops) {
+    ord_setup();
+    Fixture f;
+    f.encoder_only = true;
+    f.P.ctx.vision_host = 1;
+    rad_buf hb = f.add_buffer("pixels", RAD_I32, 4, 1, 0);
+    f.P.buffers[hb].decl.domain = RAD_DOMAIN_HOST;
+    rad_buf db = f.add_buffer("text", RAD_I32, 4, 1, 0);
+    rad_op hst = host_op(f, k_host_read, "host_read");
+    f.P.ops[hst].host_only_bufs = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    REQUIRE(f.ctx.buf_ptr(hb));
+    CHECK(!f.ctx.buf_ptr(db));
+    *static_cast<int32_t*>(f.ctx.buf_ptr(hb)) = 42;
+    f.batch.enc = RAD_MM_IMAGE;
+    bool cancelled = false;
+    rad::EncoderCancel guard(&cancelled, [](const void* p) { return *static_cast<const bool*>(p); });
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
+        const RadOperand o[] = { RAD_B(hb) };
+        CHECK_OK(c.issue(hst, o, 1, 4));
+        CHECK_EQ(g_ord_seen, 42);
+        cancelled = true;
+        CHECK_EQ(c.issue(hst, o, 1, 4), RAD_E_CANCELLED);
+    }));
 }
 
 /* A host-site op reads what device ops issued before it wrote into the host arena: it waits on

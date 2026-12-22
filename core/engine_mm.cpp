@@ -13,6 +13,7 @@
  * so this costs compute per card instead of a transfer between them.
  */
 #include "engine_priv.h"
+#include "runtime/encoder_cancel.h"
 
 #include "mm/processor.h"
 
@@ -297,8 +298,11 @@ int Engine::encode_pass(Ctx* worker, std::vector<std::shared_ptr<mm::Item>>& ite
                     if (!part.item->cancelled.load(std::memory_order_acquire)) return false;
                 return true;
             };
+            EncoderCancel guard(&cancelled, [](const void* p) {
+                return (*static_cast<const decltype(cancelled)*>(p))();
+            });
             st = ctx.run_step(b);
-            if (cancelled()) {
+            if (guard.stop()) {
                 if (!stopping()) sched_.requeue_encodes(&items);
                 return RAD_OK;
             }
