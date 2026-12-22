@@ -94,6 +94,9 @@ struct Server::VideoJob {
      * ns, which the per-step log line measures its rate from. */
     int         steps_done = 0, steps_total = 0;
     int64_t     step_ns0 = 0;
+    /* What an in-progress job is doing: "sampling" its steps, "decoding" the frames after the
+     * last (each is encoded as it arrives), or "encoding" the file once all are in. */
+    std::string phase;
     int64_t     completed_at = 0, expires_at = 0;
     bool        failed = false;
     std::string err_code, err_message;
@@ -1172,6 +1175,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             j->progress = steps_total > 0 ? (int)(90LL * e.steps_done / steps_total) : 0;
             j->steps_done = e.steps_done;
             j->steps_total = steps_total;
+            j->phase = e.steps_done < steps_total ? "sampling" : "decoding";
             if (!j->step_ns0) j->step_ns0 = now;
             /* A line a step, its rate the mean since the first step, so the eta of an upscaled
              * video, whose small steps are faster, is an estimate. */
@@ -1204,12 +1208,18 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
     }
     if (st < 0) t.cancel.store(true);
     std::string file;
-    if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames)
+    if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames) {
+        {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->phase = "encoding";
+        }
         st = mp4.finish(&file, &why);
+    }
     release(1);
 
     std::lock_guard<std::mutex> lk(videos_m_);
     const int64_t now = unix_now();
+    j->phase.clear();
     if (st >= 0 && !aborted && t.status() >= 0 && frames == t.frames) {
         j->status = "completed";
         j->progress = 100;
@@ -1324,6 +1334,7 @@ json Server::video_json(const VideoJob& j) {
         o["steps_done"] = j.steps_done;
         o["steps_total"] = j.steps_total;
     }
+    if (!j.phase.empty()) o["phase"] = j.phase;
     o["created_at"] = j.created_at;
     o["completed_at"] = j.completed_at ? json(j.completed_at) : json(nullptr);
     o["expires_at"] = j.expires_at ? json(j.expires_at) : json(nullptr);
@@ -1644,6 +1655,7 @@ void Server::restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, in
             j->progress = int(90LL * e.steps_done / t.steps);
             j->steps_done = e.steps_done;
             j->steps_total = t.steps;
+            j->phase = e.steps_done < t.steps ? "sampling" : "decoding";
             continue;
         }
         if (got || !timed_out || stopping_.load()) break;
@@ -1654,6 +1666,10 @@ void Server::restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, in
     const bool whole = got && t.status() >= 0 && e.kind == gen::VideoEvent::FRAMES && e.first == 0 &&
                        e.n == t.frames && e.rgb.size() == size_t(3) * t.width * t.height * t.frames;
     if (whole) {
+        {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->phase = "encoding";
+        }
         mm::Mp4Writer mp4(std::move(audio));
         st = mp4.open(t.width, t.height, fps_num, fps_den, 0, 0, &why);
         if (st >= 0) st = mp4.add_frames(e.rgb.data(), e.n, &why);
@@ -1664,6 +1680,7 @@ void Server::restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, in
     std::lock_guard<std::mutex> lk(videos_m_);
     const int64_t now = unix_now();
     j->completed_at = now;
+    j->phase.clear();
     if (whole && st >= 0) {
         j->status = "completed";
         j->progress = 100;

@@ -539,6 +539,7 @@ TEST(a_video_job_completes_and_serves_its_file) {
      * reads steps_done/steps_total while in_progress, and they survive into the finished object. */
     CHECK_EQ(o["steps_done"].get<int>(), 2);
     CHECK_EQ(o["steps_total"].get<int>(), 2);
+    CHECK(!o.contains("phase"));   /* only an in-progress job has one */
     CHECK(o["completed_at"].is_number());
     CHECK(o["expires_at"].get<int64_t>() > o["completed_at"].get<int64_t>());
     CHECK(o["error"].is_null());
