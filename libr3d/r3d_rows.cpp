@@ -2711,6 +2711,13 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
 
 /* DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.inc): the launch checks of
  * r3d_ds41_sparse.hip. */
+/* The 512-wide latent, at most 1024 window and 2048 selected keys a row (the scalar form keeps
+ * every key in LDS; wider geometries fall to the next smaller head group or are refused). */
+static const RadConstraint cDs41AttnSparseSink[] = {
+    C_GE("M", 1),       C_GE("heads", 1), C_EQ("dim", 512), C_GE("window", 1), C_LE("window", 1024),
+    C_GE("ratio", 0),   C_LE("ratio", 64), C_GE("topk", 0),  C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
+};
 /* 128-wide index keys held in registers, a slot dim/ratio wide read 16 bytes at a time. */
 static const RadConstraint cDs41IndexScore[] = {
     C_GE("M", 1),     C_GE("heads", 1), C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
@@ -5486,6 +5493,17 @@ ROW_DEV_NOTUNE("dspark_walk_step_f32", "dspark_walk_step", "dflash",
 /* ---------------------------------- DeepSeek-V4.1's sparse indexer (r3d_ds41_sparse.hip) -------
  * R3D_PRIO_ONLY. The rows' r4d prose names the WMMA prefill form for index_score; r3d runs the
  * scalar kernel at every height (libref's bits everywhere -- see r3d_ds41_sparse.hip). */
+{ "ds41_attn_sparse_sink_d512_bf16", "attn_sparse_sink", "attn",
+  "latent attention (key = value) over the window keys and selected compressed entries, per-head "
+  "sinks; libref's key order and roundings, so libref's bits at every height",
+  "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; the scalar workgroup form, "
+  "head group 1/2/4/8 by row count, one or two d halves",
+  "bf16 q, caches and out, or an E4M3 compressed cache (latent_format e4m3_e4m3_16: widened as "
+  "read to the bf16 cache's words, its bits in every form); f32 sinks; i32 tables, positions, "
+  "selections",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
+  r3d_shape_attn_sparse_sink },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order",
   "dim 128, any heads, ratio 1..16, row_part; a thread an entry (1, 2, 4 or 8 waves an entry "

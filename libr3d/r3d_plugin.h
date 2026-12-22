@@ -1010,9 +1010,11 @@ int r3d_rad_ds41_index_score   (const RadArgs* a, RadStream s);
 int r3d_rad_ds41_index_candidates(const RadArgs* a, RadStream s);
 int r3d_rad_ds41_index_topk    (const RadArgs* a, RadStream s);
 int64_t r3d_rad_ds41_index_topk_scratch(const RadArgs* a);
+int r3d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream s);
 int r3d_shape_index_score      (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_index_candidates (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_index_topk       (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_attn_sparse_sink (const RadParam*, int, int, RadOpdDesc*);
 /* --- r3d_ds41_elem_g.hip: DeepSeek-V4.1's elem ops, worker G-tail's ledger (libr4d's
  * r4d_ds41_elem.hip). A distinct file from port2/h-mla-ds41's r3d_ds41_elem.hip (worker H's eight
  * other bodies) so the two branches merge additively; the naming decision is in the unit's header.

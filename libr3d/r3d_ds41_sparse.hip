@@ -9,7 +9,9 @@
 //    scalar kernel serves every height. r4d documents the WMMA form's only semantic difference as
 //    the dot's summation order (kbench tolerance); the scalar kernel IS libref's order, so every
 //    geometry now returns libref's bits. A perf follow-up at prefill heights, not a correctness gap.
-//  * attn_sparse_sink (the op's attention kernel) is NOT in this worker's ledger and is not ported.
+//  * attn_sparse_sink runs the scalar kernel at every height: the WMMA prefill and decode forms
+//    are dropped. The scalar body keeps libref's key order and roundings, so every height returns
+//    libref's bits. A perf follow-up, not a correctness gap.
 //
 // Block-scaled E4M3 caches (index_score key_format e4m3_ue8m0_32; rad_kv_fp8.h) are widened as
 // they are read to the very bf16 words a bf16 cache holds for an exact entry (code x scale is
@@ -92,6 +94,309 @@ __device__ __forceinline__ float2 ds_e4m3x2(uint32_t c) {
 #endif
 }
 __device__ __forceinline__ float ds_ue8m0s(uint32_t b) { return __uint_as_float((b & 0xffu) << 23); }
+
+constexpr int kDsLatScales = 512;                    /* the latent entry's scale bytes start here */
+
+__device__ __forceinline__ float ds_e4m3s(uint32_t b) {
+    return rad_kvf_e4m3((uint8_t)b);
+}
+
+/* Two codes x sc as a bf16 pair word (lo = the first). The products are exact; their low halves
+ * are zero, so the high halves are the bf16 values. */
+template <bool HI>
+__device__ __forceinline__ uint32_t ds_f8w(uint32_t c, float sc) {
+    const float2 v = ds_e4m3x2<HI>(c);
+    return __builtin_amdgcn_perm(__float_as_uint(v.y * sc), __float_as_uint(v.x * sc), 0x07060302u);
+}
+
+/* Eight codes (c0: values 0-3, c1: 4-7) x sc as the 16 bytes a bf16 row holds for them. */
+__device__ __forceinline__ uint4 ds_f8x8(uint32_t c0, uint32_t c1, float sc) {
+    return make_uint4(ds_f8w<false>(c0, sc), ds_f8w<true>(c0, sc), ds_f8w<false>(c1, sc),
+                      ds_f8w<true>(c1, sc));
+}
+
+/* A latent key's 16-byte piece pc (columns 8 pc .. 8 pc + 7) as bf16 words: the row's own bytes,
+ * or (LF8, an E4M3 entry at p) widened. */
+template <bool LF8>
+__device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8) {
+    if (!LF8 || !f8) return *(const uint4*)(p + pc * 8);
+    const unsigned char* b = (const unsigned char*)p;
+    const uint2 c = *(const uint2*)(b + pc * 8);
+    return ds_f8x8(c.x, c.y, ds_e4m3s(b[kDsLatScales + (pc >> 1)]));
+}
+
+/* A latent key's DPT (1 or 2) columns at dcol (even when 2) as a word, the first in the low half. */
+template <int DPT, bool LF8>
+__device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8) {
+    if (!LF8 || !f8) return DPT == 2 ? *(const uint32_t*)(p + dcol) : (uint32_t)p[dcol];
+    const unsigned char* b = (const unsigned char*)p;
+    const float sc = ds_e4m3s(b[kDsLatScales + dcol / 16]);
+    const uint32_t c = DPT == 2 ? (uint32_t)*(const uint16_t*)(b + dcol) : (uint32_t)b[dcol];
+    return ds_f8w<false>(c, sc) & (DPT == 2 ? 0xffffffffu : 0xffffu);
+}
+
+/* glibc's expf (EXP2F_TABLE_BITS 5), matching libr4d's ds_expf and libref's key order. gfx11 has
+ * a low FP64 rate, but correctness comes first; the table avoids a libdevice implementation
+ * difference and is bit-for-bit identical to the reference. */
+__constant__ unsigned long long kDsAttnExp2fTab[32] = {
+    0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull,
+    0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull,
+    0x3fef06fe0a31b715ull, 0x3feef1a7373aa9cbull, 0x3feedea64c123422ull, 0x3feece086061892dull,
+    0x3feebfdad5362a27ull, 0x3feeb42b569d4f82ull, 0x3feeab07dd485429ull, 0x3feea47eb03a5585ull,
+    0x3feea09e667f3bcdull, 0x3fee9f75e8ec5f74ull, 0x3feea11473eb0187ull, 0x3feea589994cce13ull,
+    0x3feeace5422aa0dbull, 0x3feeb737b0cdc5e5ull, 0x3feec49182a3f090ull, 0x3feed503b23e255dull,
+    0x3feee89f995ad3adull, 0x3feeff76f2fb5e47ull, 0x3fef199bdd85529cull, 0x3fef3720dcef9069ull,
+    0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull,
+};
+__device__ __forceinline__ float ds_attn_expf(float x) {
+    const uint32_t ux = __float_as_uint(x);
+    const uint32_t abstop = (ux >> 20) & 0x7ffu;
+    if (abstop >= 0x42bu) {
+        if (ux == 0xff800000u) return 0.0f;
+        if (abstop >= 0x7f8u) return x + x;
+        if (x > 0x1.62e42ep6f) return kDsInf;
+        if (x < -0x1.9fe368p6f) return 0.0f;
+    }
+    const double xd = (double)x;
+    double z = 0x1.71547652b82fep+5 * xd;
+    double kd = z + 0x1.8p+52;
+    const unsigned long long ki = (unsigned long long)__double_as_longlong(kd);
+    kd -= 0x1.8p+52;
+    const double r = z - kd;
+    unsigned long long t = kDsAttnExp2fTab[ki % 32];
+    t += ki << 47;
+    const double s = __longlong_as_double((long long)t);
+    z = 0x1.c6af84b912394p-20 * r + 0x1.ebfce50fac4f3p-13;
+    const double r2 = r * r;
+    double y = 0x1.62e42ff0c52d6p-6 * r + 1.0;
+    y = z * r2 + y;
+    y = y * s;
+    return (float)y;
+}
+
+__device__ __forceinline__ void ds_wave_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+}
+
+/* ================================================================== attn_sparse_sink */
+
+struct DsAttnArgs {
+    const uint16_t* q;
+    const uint16_t* wc;
+    const int* wbt;
+    const int* wused;
+    const uint16_t* cc;
+    const int* cbt;
+    const int* sel;
+    const int* pos;
+    const int* cu;
+    const float* sink;
+    uint16_t* out;
+    long qr, outr, wbtr, wbtc, nwblk, cbtr, cbtc, ncblk, selr, selc, wus, ps, cs, sks;
+    int nwbt, bs, ncbt, cbs, ratio, S, M, H, win, nk, nkp;
+    int cslot;                                       /* compressed cache elements (LF8: bytes) a slot */
+    float scale;
+};
+
+/* Selected entry c at block blk: bf16 elements, or (LF8) the E4M3 entry's bytes. */
+template <bool LF8>
+__device__ __forceinline__ const uint16_t* ds_cptr(const DsAttnArgs& a, long blk, long c) {
+    const long off = (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+    return LF8 ? (const uint16_t*)((const unsigned char*)a.cc + off) : a.cc + off;
+}
+
+constexpr int kDsAttnD = 512;
+constexpr int kDsTileRow = 80;                       /* 32 bf16 of a key + 16 bytes of padding */
+constexpr int kDsTileBytes = 8 * 32 * kDsTileRow;    /* one 32-key tile a wave */
+
+__host__ __device__ constexpr long ds_attn_tile_off(int nkp, int hg) {
+    return ((long)nkp * 8 + (long)hg * nkp * 4 + (long)hg * 8 + 15) / 16 * 16;
+}
+
+/* Workgroup (d half, head group, row). LDS: the row's key pointers (null = no key), scores then p
+ * [HG][nkp], max and den [HG], and the waves' transpose tiles. */
+template <int HG, int DS, bool LF8>
+__global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a) {
+    constexpr int D = kDsAttnD, NW = 8, DPT = D / DS / 256;
+    static_assert(DPT == 1 || DPT == 2, "one or two columns a thread");
+    const uint16_t** kp = (const uint16_t**)r3d_ds41_sparse_dyn;
+    float* sp = (float*)(r3d_ds41_sparse_dyn + (long)a.nkp * 8);
+    float* smx = sp + (long)HG * a.nkp;
+    float* sden = smx + HG;
+    unsigned char* tile = r3d_ds41_sparse_dyn + ds_attn_tile_off(a.nkp, HG);
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const int hg0 = blockIdx.y * HG;
+    const int hmax = min(HG, a.H - hg0);
+    const int dcol = blockIdx.x * (D / DS) + tid * DPT;
+    for (long m = blockIdx.z; m < a.M; m += gridDim.z) {
+        /* ---- the row's keys, in libref's order: the window, then the selections */
+        const int s = ds_seq_of_row(a.cu, a.cs, a.S, m);
+        const long p = a.pos[m * a.ps];
+        long lr = (long)a.cu[(long)(s + 1) * a.cs] - 1;
+        lr = lr < 0 ? 0 : (lr >= a.M ? a.M - 1 : lr);
+        const long last = a.pos[lr * a.ps];
+        const long first = last + 1 - (long)a.wused[(long)s * a.wus];
+        for (int k = tid; k < a.nkp; k += 256) {
+            const uint16_t* ptr = nullptr;
+            if (k < a.win) {
+                const long j = p - a.win + 1 + k, r = j - first;
+                if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) {
+                    const long blk = a.wbt[(long)s * a.wbtr + (r / a.bs) * a.wbtc];
+                    if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * a.bs + r % a.bs) * (long)D;
+                }
+            } else if (k < a.nk) {
+                const long c = a.sel[m * a.selr + (long)(k - a.win) * a.selc];
+                if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
+                    const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
+                    if (blk >= 0 && blk < a.ncblk)
+                        ptr = ds_cptr<LF8>(a, blk, c);
+                }
+            }
+            kp[k] = ptr;
+        }
+        __syncthreads();
+
+        /* ---- scores: a lane a key, each dot in d order. A wave loads its 32 keys 32 columns at a
+         * time (four lanes a key, 16 bytes each), transposes them through its tile and reads its own
+         * key's row back; q is uniform, so it comes through scalar loads. */
+        {
+            const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr) + (long)hg0 * (D / 2);
+            unsigned char* tb = tile + wave * (32 * kDsTileRow);
+            for (int kb = wave * 32; kb < a.nk; kb += NW * 32) {
+                const uint16_t* lp[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int kk = kb + i * 8 + (lane >> 2);
+                    lp[i] = kk < a.nk ? kp[kk] : nullptr;
+                }
+                float acc[HG];
+#pragma unroll
+                for (int h = 0; h < HG; ++h) acc[h] = 0.0f;
+                for (int c = 0; c < D / 32; ++c) {
+                    uint4 v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        v[i] = lp[i] ? ds_kpiece<LF8>(lp[i], c * 4 + (lane & 3),
+                                                       kb + i * 8 + (lane >> 2) >= a.win)
+                                     : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        *(uint4*)(tb + (i * 8 + (lane >> 2)) * kDsTileRow + (lane & 3) * 16) = v[i];
+                    ds_wave_sync();
+#pragma unroll 1
+                    for (int i = 0; i < 4; ++i) {
+                        const uint4 ri = *(const uint4*)(tb + lane * kDsTileRow + i * 16);
+                        const uint32_t wk[4] = { ri.x, ri.y, ri.z, ri.w };
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float k0 = bf16w_lo(wk[e]), k1 = bf16w_hi(wk[e]);
+                            const int qi = c * 16 + i * 4 + e;
+#pragma unroll
+                            for (int h = 0; h < HG; ++h) {
+                                const uint32_t qw = qrow[(long)(h < hmax ? h : 0) * (D / 2) + qi];
+                                acc[h] = __builtin_fmaf(bf16w_lo(qw), k0, acc[h]);
+                                acc[h] = __builtin_fmaf(bf16w_hi(qw), k1, acc[h]);
+                            }
+                        }
+                    }
+                    ds_wave_sync();
+                }
+                const int k = kb + lane;
+                if (k < a.nk) {
+                    const bool have = kp[k] != nullptr;
+#pragma unroll
+                    for (int h = 0; h < HG; ++h)
+                        sp[(long)h * a.nkp + k] = have ? acc[h] * a.scale : -kDsInf;
+                }
+            }
+        }
+        __syncthreads();
+
+        /* ---- per head (one wave each): max floored at -1e30, then p in place (0 for no key) */
+        if (wave < HG) {
+            float* sh = sp + (long)wave * a.nkp;
+            float mx = -1e30f;
+            for (int k = lane; k < a.nk; k += 32) {
+                const float v = sh[k];
+                mx = mx < v ? v : mx;
+            }
+            mx = wave_max(mx);
+            for (int k = lane; k < a.nkp; k += 32)
+                sh[k] = (k < a.nk && kp[k]) ? ds_attn_expf(sh[k] - mx) : 0.0f;
+            if (lane == 0) smx[wave] = mx;
+        }
+        __syncthreads();
+
+        /* ---- sum p k and sum p, key by key in libref's order. */
+        float acc[HG][DPT], den[HG];
+#pragma unroll
+        for (int h = 0; h < HG; ++h) {
+            den[h] = 0.0f;
+#pragma unroll
+            for (int d = 0; d < DPT; ++d) acc[h][d] = 0.0f;
+        }
+        for (int k = 0; k < a.nkp; k += 4) {
+            float kv[4][DPT];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint16_t* ptr = kp[k + u];
+                if constexpr (LF8) {
+                    const uint32_t w = ptr ? ds_kcols<DPT, true>(ptr, dcol, k + u >= a.win) : 0u;
+                    kv[u][0] = bf16w_lo(w);
+                    kv[u][DPT - 1] = DPT == 2 ? bf16w_hi(w) : bf16w_lo(w);
+                } else if constexpr (DPT == 2) {
+                    const uint32_t w = ptr ? *(const uint32_t*)(ptr + dcol) : 0u;
+                    kv[u][0] = bf16w_lo(w);
+                    kv[u][DPT - 1] = bf16w_hi(w);
+                } else {
+                    kv[u][0] = ptr ? bf16_to_f32((uint16_t)ldg_u16(ptr + dcol)) : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < HG; ++h) {
+                const float4 pv = *(const float4*)(sp + (long)h * a.nkp + k);
+                const float pk[4] = { pv.x, pv.y, pv.z, pv.w };
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+#pragma unroll
+                    for (int d = 0; d < DPT; ++d) {
+                        const float prod = pk[u] * kv[u][d];
+                        acc[h][d] = acc[h][d] + prod;
+                    }
+                }
+                if (wave == 0) {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) den[h] = den[h] + pk[u];
+                }
+            }
+        }
+        if (wave == 0 && lane < hmax) {
+            float dn = den[0];
+#pragma unroll
+            for (int h = 1; h < HG; ++h)
+                if (lane == h) dn = den[h];
+            sden[lane] = dn + ds_attn_expf(a.sink[(long)(hg0 + lane) * a.sks] - smx[lane]);
+        }
+        __syncthreads();
+        uint16_t* orow = a.out + m * a.outr + (long)hg0 * D + dcol;
+#pragma unroll
+        for (int h = 0; h < HG; ++h) {
+            if (h >= hmax) break;
+            const float dn = sden[h];
+            if constexpr (DPT == 2) {
+                const uint32_t lo = ds_bf16_bits(acc[h][0] / dn);
+                const uint32_t hi = ds_bf16_bits(acc[h][DPT - 1] / dn);
+                *(uint32_t*)(orow + (long)h * D) = lo | (hi << 16);
+            } else {
+                orow[(long)h * D] = (uint16_t)ds_bf16_bits(acc[h][0] / dn);
+            }
+        }
+        __syncthreads();
+    }
+}
 
 /* ================================================================== index_score */
 
@@ -765,6 +1070,134 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
     return RAD_OK;
 }
 
+template <int HG, int DS, bool LF8>
+int attn_emit(RadStream stream, const DsAttnArgs& s, unsigned gz) {
+    const uint32_t lds = (uint32_t)(ds_attn_tile_off(s.nkp, HG) + kDsTileBytes);
+    if (lds > kLdsCap) return R3D_NO(RAD_E_UNSUPPORTED);
+    const dim3 grid((unsigned)DS, (unsigned)((s.H + HG - 1) / HG), gz);
+    SPARSE_EMIT(stream, (ds41_attn_sparse_sink_kernel<HG, DS, LF8>), grid, dim3(256), lds, s);
+    return RAD_OK;
+}
+
+/* The scalar kernel's head group and d split by how many workgroups the rows give. Every choice
+ * sums each output in the same order, so the bits do not depend on it. */
+template <bool LF8>
+int attn_scalar_emit(RadStream stream, const DsAttnArgs& s) {
+    const long rows = s.M;
+    int HG = 8, DS = 1;
+    if (rows * s.H < 2048) HG = rows * s.H >= 512 ? 4 : 2;
+    if (HG == 2) DS = 2;
+    while (HG > 1 && ds_attn_tile_off(s.nkp, HG) + kDsTileBytes > kLdsCap) HG /= 2;
+    if (ds_attn_tile_off(s.nkp, HG) + kDsTileBytes > kLdsCap) return R3D_NO(RAD_E_UNSUPPORTED);
+    const unsigned gz = (unsigned)(s.M < 65535 ? s.M : 65535);
+    if (DS == 2) {
+        if (HG == 2) return attn_emit<2, 2, LF8>(stream, s, gz);
+        return attn_emit<1, 2, LF8>(stream, s, gz);
+    }
+    switch (HG) {
+        case 8: return attn_emit<8, 1, LF8>(stream, s, gz);
+        case 4: return attn_emit<4, 1, LF8>(stream, s, gz);
+        case 2: return attn_emit<2, 1, LF8>(stream, s, gz);
+        default: return attn_emit<1, 1, LF8>(stream, s, gz);
+    }
+}
+
+int attn_body(const RadArgs* a, RadStream stream) {
+    /* Operands 4-6 are optional (null without a compressed source), as in libref. */
+    if (!a || a->n_t < 11 || !a->t) return RAD_E_INVAL;
+    const RadTensor &q = a->t[0], &wc = a->t[1], &wbt = a->t[2], &wused = a->t[3];
+    const RadTensor* cc = a->t[4].data ? &a->t[4] : nullptr;
+    const RadTensor* cbt = a->t[5].data ? &a->t[5] : nullptr;
+    const RadTensor* sel = a->t[6].data ? &a->t[6] : nullptr;
+    const RadTensor &pos = a->t[7], &cu = a->t[8], &sink = a->t[9], &out = a->t[10];
+    const long long H = r3d_geti_or(a, "heads", 0), D = r3d_geti_or(a, "dim", 0);
+    const long long win = r3d_geti_or(a, "window", 0), ratio = r3d_geti_or(a, "ratio", 0);
+    const long long topk = r3d_geti_or(a, "topk", 0);
+    const float scale = (float)r3d_getf(a, "scale", 0.0);
+    const bool comp = ratio > 0;
+    /* latent_format e4m3_e4m3_16: the compressed entries as E4M3 (rad_kv_fp8.h), cslots bytes */
+    const int lf = rad_kvf_parse(r3d_gets(a, "latent_format"));
+    if (lf != RAD_KVF_BF16 && lf != RAD_KVF_E4M3_E4M3_16) return R3D_NO(RAD_E_UNSUPPORTED);
+    const bool lf8 = comp && lf == RAD_KVF_E4M3_E4M3_16;
+    const long long cslots = lf8 ? rad_kvf_bytes(lf, D) : D;
+    if (H < 1 || D < 2 || D > 4096 || win < 1 || ratio < 0 || topk < 0 || !std::isfinite(scale) ||
+        scale <= 0 || (comp && (!cc || !cbt || !sel || topk < 1 || D % ratio || cslots < 1 ||
+                                cslots % ratio)))
+        return R3D_NO(RAD_E_SHAPE);
+    if (!q.data || !wc.data || !wbt.data || !wused.data || !pos.data || !cu.data || !sink.data ||
+        !out.data || q.rank != 2 || q.shape[0] < 1 || q.shape[1] != H * D || out.rank != 2 ||
+        out.shape[0] != q.shape[0] || out.shape[1] != H * D || wc.rank != 4 || wc.shape[1] != 1 ||
+        wc.shape[3] != D || wbt.rank != 2 || r3d_numel(&pos) != q.shape[0] ||
+        r3d_numel(&sink) != H || sink.dtype != RAD_F32 || r3d_numel(&cu) < 2 ||
+        r3d_numel(&wused) < r3d_numel(&cu) - 1)
+        return R3D_NO(RAD_E_SHAPE);
+    const long long cbs = comp ? cc->shape[2] : 0;
+    if (comp && (cc->rank != 4 || cc->shape[1] != 1 || cc->shape[3] * ratio != cslots ||
+                 cbs % ratio || cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
+                 sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
+        return R3D_NO(RAD_E_SHAPE);
+    if (q.dtype != RAD_BF16 || wc.dtype != RAD_BF16 || out.dtype != RAD_BF16 ||
+        wbt.dtype != RAD_I32 || wused.dtype != RAD_I32 || pos.dtype != RAD_I32 ||
+        cu.dtype != RAD_I32 ||
+        (comp && (cc->dtype != (lf8 ? RAD_F8E4M3 : RAD_BF16) || cbt->dtype != RAD_I32 ||
+                  sel->dtype != RAD_I32)))
+        return R3D_NO(RAD_E_DTYPE);
+    if (lf8 && !rad_tensor_is_contiguous(cc)) return R3D_NO(RAD_E_SHAPE);
+    /* This row: the 512-wide latent, read 16 bytes at a time; at most 1024 + 2048 keys a row. */
+    if (D != kDsAttnD || win > 1024 || topk > 2048 || ratio > 64)
+        return R3D_NO(RAD_E_UNSUPPORTED);
+    const long S = (long)(r3d_numel(&cu) - 1);
+    const long ps = lin_stride(pos), cs = lin_stride(cu), wus = lin_stride(wused),
+               sks = lin_stride(sink);
+    if (ps < 0 || cs < 0 || wus < 0 || sks < 0 || q.stride[1] != 1 || out.stride[1] != 1 ||
+        (q.stride[0] & 1) || (out.stride[0] & 1) || !aligned(q.data, 4) ||
+        !aligned(out.data, 4) || !aligned(wc.data, 16) ||
+        (comp && !aligned(cc->data, 16)) || wbt.shape[0] < S || q.shape[0] > INT_MAX ||
+        S > INT_MAX || wbt.shape[1] > INT_MAX || (comp && cbt->shape[1] > INT_MAX) ||
+        wc.shape[2] < 1 || wc.shape[2] > INT_MAX || cbs > INT_MAX)
+        return R3D_NO(RAD_E_SHAPE);
+    DsAttnArgs s{};
+    s.q = (const uint16_t*)q.data;
+    s.wc = (const uint16_t*)wc.data;
+    s.wbt = (const int*)wbt.data;
+    s.wused = (const int*)wused.data;
+    s.cc = comp ? (const uint16_t*)cc->data : nullptr;
+    s.cbt = comp ? (const int*)cbt->data : nullptr;
+    s.sel = comp ? (const int*)sel->data : nullptr;
+    s.pos = (const int*)pos.data;
+    s.cu = (const int*)cu.data;
+    s.sink = (const float*)sink.data;
+    s.out = (uint16_t*)out.data;
+    s.qr = (long)q.stride[0];
+    s.outr = (long)out.stride[0];
+    s.wbtr = (long)wbt.stride[0];
+    s.wbtc = (long)wbt.stride[1];
+    s.nwblk = (long)wc.shape[0];
+    s.cbtr = comp ? (long)cbt->stride[0] : 0;
+    s.cbtc = comp ? (long)cbt->stride[1] : 0;
+    s.ncblk = comp ? (long)cc->shape[0] : 0;
+    s.selr = comp ? (long)sel->stride[0] : 0;
+    s.selc = comp ? (long)sel->stride[1] : 0;
+    s.wus = wus;
+    s.ps = ps;
+    s.cs = cs;
+    s.sks = sks;
+    s.nwbt = (int)wbt.shape[1];
+    s.bs = (int)wc.shape[2];
+    s.ncbt = comp ? (int)cbt->shape[1] : 0;
+    s.cbs = comp ? (int)cbs : 1;
+    s.ratio = comp ? (int)ratio : 1;
+    s.S = (int)S;
+    s.M = (int)q.shape[0];
+    s.H = (int)H;
+    s.win = (int)win;
+    s.nk = (int)(win + (comp ? topk : 0));
+    s.nkp = (s.nk + 3) / 4 * 4;
+    s.cslot = comp ? (int)(cslots / ratio) : 0;
+    s.scale = scale;
+    return lf8 ? attn_scalar_emit<true>(stream, s) : attn_scalar_emit<false>(stream, s);
+}
+
 }  // namespace
 
 extern "C" int r3d_rad_ds41_index_score(const RadArgs* a, RadStream s) {
@@ -782,4 +1215,7 @@ extern "C" int64_t r3d_rad_ds41_index_topk_scratch(const RadArgs* a) {
     long long M = r3d_geti_or(a, "M", kDsSplitRows);
     if (M < 1 || M > kDsSplitRows) M = kDsSplitRows;
     return topk_split_bytes((long)M, (long)r3d_geti_or(a, "width", 0), (long)topk);
+}
+extern "C" int r3d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream s) {
+    return attn_body(a, s);
 }
