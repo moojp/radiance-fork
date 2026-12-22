@@ -2300,6 +2300,12 @@ static const RadConstraint cArWresWriteReadHadQuantIq8r[] = {
     C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+static const RadConstraint cDcpLseCombine8[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_LE("heads", 64), C_EQ("world_size", 8), C_P2P,
+};
+static const RadConstraint cDcpQGather28[] = {
+    C_GE("M", 1), C_DIV("row", 8), C_EQ("world_size", 8), C_P2P,
+};
 /* The same at four ranks, with the wide family's handshake (r4d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
@@ -6001,6 +6007,18 @@ ROW_DEV("ar_wres_write_read_had_quant_iq8r", "ar_wres_write_read_had_quant_i8g",
     "exactly 2 ranks, peer-accessible; exact wire only; n a multiple of 256 (<= 24576), streams 1..8, group 256; otherwise as ar_wres_write_read_had_quant_i8g",
     "bf16 streams and branch inputs, f32 or bf16 logits and gains, int8 codes + f32 scales per (row, 256 columns) + optional unrotated bf16 out for 1 or 2 read ports",
     R4D_PRIO_ONLY, cArWresWriteReadHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_wres_write_read_had_quant_i8g),
+
+ROW_DEV("dcp_lse_combine_8rank", "dcp_lse_combine", "attn",
+    "eight-rank P2P online-softmax / LSE combine over mqa_attn_sparse_h256 (O[256], m, l) partials",
+    "exactly 8 ranks, peer-accessible; head_dim 256",
+    "f32 partials in, bf16 output out; replay-safe device-resident seq counter",
+    R4D_PRIO_ONLY, cDcpLseCombine8, ROW(tAr), nullptr, r4d_rad_dcp_lse_combine_init, r4d_rad_ar_fini, r4d_rad_dcp_lse_combine_8rank, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV("dcp_q_gather2_8rank", "dcp_q_gather2", "attn",
+    "two-rank pair P2P Q gather inside an 8-rank world ({0,1},{2,3},{4,5},{6,7}) for DCP-2",
+    "exactly 8 ranks, peer-accessible; row multiple of 8",
+    "bf16 [M, row] in, bf16 [M, 2, row] out; replay-safe device-resident seq counter",
+    R4D_PRIO_ONLY, cDcpQGather28, ROW(tAr), nullptr, r4d_rad_dcp_q_gather2_init, r4d_rad_ar_fini, r4d_rad_dcp_q_gather2_8rank, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV("ar_gather_hc_write", "ar_gather_hc_write", "norm",
     "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message, and then reduces and writes exactly as ar_hc_write does",

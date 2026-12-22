@@ -775,6 +775,31 @@ __global__ void kv_store_fp8_kernel(
     }
 }
 
+__global__ void kv_store_bf16_dcp_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot_mapping, uint16_t* __restrict__ kv_cache,
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t n_blocks,
+    uint32_t k_ld, uint32_t v_ld, int dcp_rank, int dcp_world) {
+    const uint32_t t = blockIdx.x;
+    const int32_t slot = slot_mapping[t];
+    if (slot < 0) return;
+    const uint32_t lblk = (uint32_t)slot / block_size;
+    if ((int)(lblk % (uint32_t)dcp_world) != dcp_rank) return;
+    const uint32_t off   = (uint32_t)slot - lblk * block_size;
+    const uint32_t block = lblk / (uint32_t)dcp_world;
+    if (block >= n_blocks) return;
+    const uint32_t lane = kv_heads * head_dim;
+    const uint16_t* __restrict__ kr = k + (size_t)t * k_ld;
+    const uint16_t* __restrict__ vr = v + (size_t)t * v_ld;
+    for (uint32_t idx = threadIdx.x; idx < lane; idx += kThreads) {
+        const uint32_t h = idx / head_dim;
+        const uint32_t d = idx - h * head_dim;
+        const size_t base = (((size_t)block * kv_heads + h) * block_size + off) * (2u * head_dim);
+        kv_cache[base + d]            = kr[idx];
+        kv_cache[base + head_dim + d] = vr[idx];
+    }
+}
+
 extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
@@ -807,6 +832,19 @@ extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
                         inv_ks, inv_vs);
     }
     GEN_NEED(dt_bf16(g.kv));
+    const int dcp_rank  = (int)gen_geti_or(a, "dcp_rank", 0);
+    const int dcp_world = (int)gen_geti_or(a, "dcp_world", 1);
+    if (dcp_world > 1) {
+        if (dcp_rank < 0 || dcp_rank >= dcp_world) return GEN_NO(RAD_E_SHAPE);
+        const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
+        const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+        return GEN_EMIT(s, kv_store_bf16_dcp_kernel, dim3((uint32_t)g.T), dim3(kThreads), 0,
+                        (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
+                        (const int32_t*)gen_addr(g.sm), (uint16_t*)gen_addr(g.kv),
+                        (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
+                        (uint32_t)g.n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
+                        dcp_rank, dcp_world);
+    }
 
     return kv_store_emit(gen_addr(g.k), gen_addr(g.v), gen_addr(g.sm), gen_addr(g.kv),
                          (int)g.T, (int)g.head_dim, (int)g.kv_heads, (int)g.block_size,

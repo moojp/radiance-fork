@@ -157,6 +157,7 @@ set(R4D_UNITS
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_ti8|"
+  "r4d_ar_dcp_lse|"
   "r4d_gemm_bf16_nt_m16|"
   "r4d_gemm_bf16_nt_m64|"
   # The same GEMM over bf16x12 weights (a bf16 weight in 12.25 bits a value, losslessly), all three

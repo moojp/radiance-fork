@@ -179,12 +179,19 @@ template <class T, bool ALIGNED>
 __device__ __forceinline__ void kv_store_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
     uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
-    long kv_p, long kv_t) {
+    long kv_p, long kv_t, int dcp_rank, int dcp_world) {
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
     const long t = (long)blockIdx.x;
     if (t >= (long)M) return;
-    const long sl = (long)kv_vldg_slot(sm, t * sm_s, sm64);
-    if (sl < 0 || sl >= slots) return;
+    long sl = (long)kv_vldg_slot(sm, t * sm_s, sm64);
+    if (sl < 0) return;
+    if (dcp_world > 1) {
+        const long blk = bs == 16 ? (sl >> 4) : (sl / bs);
+        if ((int)(blk % dcp_world) != dcp_rank) return;
+        const long off = bs == 16 ? (sl & 15) : (sl % bs);
+        sl = (blk / dcp_world) * bs + off;
+    }
+    if (sl >= slots) return;
     uint8_t* dst = kv + (bs == 16 ? (sl >> 4) : (sl / bs)) * kv_p
                       + (bs == 16 ? (sl & 15) : (sl % bs)) * kv_t;
     const int groups = 2 * D / kGroup, half = groups / 2;
@@ -230,9 +237,10 @@ template <class T, bool ALIGNED, class CH>
 __global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
     uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
-    long kv_p, long kv_t) {
+    long kv_p, long kv_t, int dcp_rank, int dcp_world) {
     if (CH::on) r4d_chain_wait_vec();
-    kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, M, D, bs, slots, kv_p, kv_t);
+    kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, M, D, bs, slots, kv_p, kv_t,
+                                    dcp_rank, dcp_world);
     if (CH::on) r4d_chain_done();
 }
 
@@ -313,6 +321,9 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
     const long slots = (long)kv->shape[0] * bs;
     const bool al = ((uintptr_t)kv->data & 3) == 0 && kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
     const int sm64 = sm->dtype == RAD_I64;
+    const int dcp_rank  = (int)r4d_geti_or(a, "dcp_rank", 0);
+    const int dcp_world = (int)r4d_geti_or(a, "dcp_world", 1);
+    if (dcp_world < 1 || dcp_rank < 0 || dcp_rank >= dcp_world) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const dim3 grid(chain ? (unsigned)M : r4d_cliff_rows((uint32_t)M, 1u, 4u));
     auto go = [&](auto tag, auto alt) -> int {
@@ -322,11 +333,12 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
             return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, r4dchain>), grid,
                             dim3(128), 0, (const T*)k->data, (const T*)v->data,
                             (const void*)sm->data, sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M,
-                            (int)D, (int)bs, slots, (long)kv->stride[0], (long)kv->stride[2]);
+                            (int)D, (int)bs, slots, (long)kv->stride[0], (long)kv->stride[2],
+                            dcp_rank, dcp_world);
         return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, R4dUnchained>), grid,
                         dim3(128), 0, (const T*)k->data, (const T*)v->data, (const void*)sm->data,
                         sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M, (int)D, (int)bs, slots,
-                        (long)kv->stride[0], (long)kv->stride[2]);
+                        (long)kv->stride[0], (long)kv->stride[2], dcp_rank, dcp_world);
     };
     using AT = std::true_type;
     using AF = std::false_type;

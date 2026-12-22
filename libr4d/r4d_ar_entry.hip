@@ -580,3 +580,167 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
     if (rc != 0) return rc == -1 ? RAD_E_INVAL : rc == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
+
+extern "C" int r4d_dcp_q_gather2_p2p_8rank(
+    const long* peer_scratch, const long* peer_flags,
+    long my_scratch, long my_flags, long my_seq, long slot16,
+    const uint16_t* x, uint16_t* y, long x_r, long y_r, long row,
+    int rows, int rank, hipStream_t stream);
+
+extern "C" int r4d_dcp_lse_combine_p2p_2in8(
+    const long* peer_scratch, const long* peer_flags,
+    long my_scratch, long my_flags, long my_seq, long slot16,
+    const float* local_in, uint16_t* out, long o_r, long o_h,
+    int8_t* oq, float* os, long oq_r, long os_r, int oq_g,
+    int rows, int heads, int rank, hipStream_t stream);
+
+extern "C" int r4d_dcp_lse_combine_p2p_8rank(
+    const long* peer_scratch, const long* peer_flags,
+    long my_scratch, long my_flags, long my_seq, long slot16,
+    const float* local_in, uint16_t* out, long o_r, long o_h,
+    int8_t* oq, float* os, long oq_r, long os_r, int oq_g,
+    int rows, int heads, int rank, int nblocks,
+    int drain, int acq, int pub, hipStream_t stream);
+
+/* Eight-rank P2P online-softmax / LSE combine over mqa_attn_sparse_h256's `(O[256], m, l)`
+ * partials. Reuses `ArInst`'s double-buffered IPC scratch/flags via `r4d_ar_seq_take` (replay-safe).
+ * Automatically chunks rows when `rows * heads * 132 * 4` (BF16-O wire) exceeds one scratch slot. */
+extern "C" int r4d_rad_dcp_lse_combine_init(const RadParam* p, int n_p, int rank, int world,
+                                            void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    if (world != 8) return RAD_E_SHAPE;
+    const long long M     = pgeti_hi(p, n_p, "M", 0);
+    const long long heads = pgeti_hi(p, n_p, "heads", 0);
+    if (M <= 0 || heads <= 0) return RAD_E_INVAL;
+    const long long chunk_rows = std::min<long long>(M, 2048);
+    const long long need_bf16_equiv = chunk_rows * heads * 132LL * 2LL;
+    const long long group = pgeti_hi(p, n_p, "tp_group", 0);
+    ArInst* in = nullptr;
+    const ArSlotGates g = ar_gates(p, n_p, 0);
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, need_bf16_equiv, 0, g.whole },
+                     &in, g.row_window, g.model_window);
+    if (rc != RAD_OK) return rc;
+    *out = in;
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_dcp_lse_combine_8rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 8) return RAD_E_SHAPE;
+    if (in->host) return RAD_E_UNSUPPORTED;
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor* part = r4d_opt(a, 0);
+    const RadTensor* out  = r4d_opt(a, 1);
+    if (!part || !out || !part->data || !out->data) return RAD_E_INVAL;
+    if (part->dtype != RAD_F32 || out->dtype != RAD_BF16) return RAD_E_DTYPE;
+
+    const int heads     = (int)r4d_geti_or(a, "heads", 0);
+    const int dcp_world = (int)r4d_geti_or(a, "dcp_world", 8);
+    if (dcp_world != 2 && dcp_world != 8) return RAD_E_SHAPE;
+    const int M_t       = (part->rank >= 1) ? (int)part->shape[0] : 0;
+    const int M         = std::min<int>(M_t, (int)r4d_geti_or(a, "M", M_t));
+    if (heads < 1 || M < 1) return RAD_E_SHAPE;
+    const int64_t tot_heads = (int64_t)heads * dcp_world;
+    if (part->rank != 3 || part->shape[1] != tot_heads || part->shape[2] != 260) return RAD_E_SHAPE;
+    if (part->stride[2] != 1 || part->stride[1] != 260 || part->stride[0] != tot_heads * 260)
+        return RAD_E_STRIDE;
+    if (((uintptr_t)part->data & 15u) != 0u) return RAD_E_STRIDE;
+    if (out->rank != 3 && out->rank != 2) return RAD_E_SHAPE;
+    const long o_r = (long)out->stride[0];
+    const long o_h = (out->rank == 3) ? (long)out->stride[1] : 256L;
+    const RadTensor* oq = (a->n_t > 2) ? r4d_opt(a, 2) : nullptr;
+    const RadTensor* os = (a->n_t > 3) ? r4d_opt(a, 3) : nullptr;
+    if ((oq != nullptr) != (os != nullptr)) return RAD_E_INVAL;
+    int oq_g = 0;
+    long oq_r = 0, os_r = 0;
+    if (oq) {
+        if (!oq->data || !os->data) return RAD_E_INVAL;
+        if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return RAD_E_DTYPE;
+        oq_g = (int)r4d_geti_or(a, "qgroup", 128);
+        if (oq_g != 128 && oq_g != 256) return RAD_E_SHAPE;
+        oq_r = (long)oq->stride[0];
+        os_r = (long)os->stride[0];
+    }
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const long max_pairs_per_chunk = (in->slot16 * 4L) / 132L;
+    const int max_rows = (int)(max_pairs_per_chunk / heads);
+    if (max_rows < 1) return RAD_E_SCRATCH;
+
+    for (int r0 = 0; r0 < M; r0 += max_rows) {
+        const int mr = std::min<int>(max_rows, M - r0);
+        const float* pin = (const float*)part->data + (long)r0 * tot_heads * 260L;
+        uint16_t* pout   = (uint16_t*)out->data + (long)r0 * o_r;
+        int8_t* poq      = oq ? ((int8_t*)oq->data + (long)r0 * oq_r) : nullptr;
+        float* pos       = os ? ((float*)os->data + (long)r0 * os_r) : nullptr;
+        const int rc = (dcp_world == 2)
+            ? r4d_dcp_lse_combine_p2p_2in8(
+                in->peer_scratch, in->peer_flags,
+                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                pin, pout, o_r, o_h, poq, pos, oq_r, os_r, oq_g,
+                mr, heads, in->rank, (hipStream_t)(uintptr_t)s)
+            : r4d_dcp_lse_combine_p2p_8rank(
+                in->peer_scratch, in->peer_flags,
+                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                pin, pout, o_r, o_h, poq, pos, oq_r, os_r, oq_g,
+                mr, heads, in->rank, cfgv.nblocks,
+                cfgv.drain, cfgv.acq, cfgv.pub, (hipStream_t)(uintptr_t)s);
+        if (rc != 0) return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_dcp_q_gather2_init(const RadParam* p, int n_p, int rank, int world,
+                                          void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    if (world != 8) return RAD_E_SHAPE;
+    const long long M   = pgeti_hi(p, n_p, "M", 0);
+    const long long row = pgeti_hi(p, n_p, "row", 0);
+    if (M <= 0 || row <= 0) return RAD_E_INVAL;
+    const long long chunk_rows = std::min<long long>(M, 2048);
+    const long long need_bf16_equiv = chunk_rows * row;
+    const long long group = pgeti_hi(p, n_p, "tp_group", 0);
+    ArInst* in = nullptr;
+    const ArSlotGates g = ar_gates(p, n_p, 0);
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, need_bf16_equiv, 0, g.whole },
+                     &in, g.row_window, g.model_window);
+    if (rc != RAD_OK) return rc;
+    *out = in;
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_dcp_q_gather2_8rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 8) return RAD_E_SHAPE;
+    if (in->host) return RAD_E_UNSUPPORTED;
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* y = r4d_opt(a, 1);
+    if (!x || !y || !x->data || !y->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long row = (long)r4d_geti_or(a, "row", 0);
+    const int M_t  = (x->rank >= 1) ? (int)x->shape[0] : 0;
+    const int M    = std::min<int>(M_t, (int)r4d_geti_or(a, "M", M_t));
+    if (M < 1 || row < 8 || (row & 7) != 0) return RAD_E_SHAPE;
+    const long x_r = (long)x->stride[0];
+    const long y_r = (long)y->stride[0];
+    const long max_rows_l = (in->slot16 * 8L) / row;
+    const int max_rows = (int)max_rows_l;
+    if (max_rows < 1) return RAD_E_SCRATCH;
+    for (int r0 = 0; r0 < M; r0 += max_rows) {
+        const int mr = std::min<int>(max_rows, M - r0);
+        const uint16_t* px = (const uint16_t*)x->data + (long)r0 * x_r;
+        uint16_t* py       = (uint16_t*)y->data       + (long)r0 * y_r;
+        const int rc = r4d_dcp_q_gather2_p2p_8rank(
+            in->peer_scratch, in->peer_flags,
+            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+            px, py, x_r, y_r, row, mr, in->rank, (hipStream_t)(uintptr_t)s);
+        if (rc != 0) return RAD_E_STATE;
+    }
+    return RAD_OK;
+}

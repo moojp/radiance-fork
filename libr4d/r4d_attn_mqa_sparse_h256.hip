@@ -106,10 +106,12 @@ struct Meta {
     const int32_t*  len;
     uint16_t*       out;
     float*          part;
+    float*          dcp_out;
     int8_t*         oq;
     float*          os;
     long q_r, q_h, o_r, o_h, oq_r, os_r, kv_p, kv_t, sl_r, sl_c, ln_s;
     int  rows, heads, bs, max_sel, max_slots, splits, chunk, oq_g;
+    int  dcp_rank, dcp_world;
     float sscale;                            /* scale * log2(e) */
     int  align_flags;                        /* b0: q 16B, b1: out 16B, b2: part 16B, b3: flat kv,
                                               * b4: sl_c == 1, b5: flat kv with 32-bit byte off */
@@ -178,10 +180,27 @@ __device__ __forceinline__ float max4_f32(const float (&v)[4]) {
     return fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
 }
 
-/* Cache row pointer for slot index `sl`, or null when negative or out of range. */
+/* Cache row pointer for slot index `sl`, or null when negative, owned by another DCP rank, or out
+ * of range. */
 __device__ __forceinline__ const uint8_t* slot_to_row(const uint8_t* kv, long kv_p, long kv_t,
                                                       int bs, int max_slots, int align_flags,
-                                                      int sl) {
+                                                      int sl, int dcp_rank = 0,
+                                                      int dcp_world = 1) {
+    if (dcp_world > 1) {
+        if (sl < 0) return nullptr;
+        const uint32_t blk = (bs == 16) ? ((uint32_t)sl >> 4) : ((uint32_t)sl / (uint32_t)bs);
+        const uint32_t off = (bs == 16) ? ((uint32_t)sl & 15u) : ((uint32_t)sl % (uint32_t)bs);
+        if (dcp_world == 2) {
+            if ((blk & 1u) != (uint32_t)dcp_rank) return nullptr;
+            sl = (int)(((blk >> 1) * (uint32_t)bs) + off);
+        } else if (dcp_world == 8) {
+            if ((blk & 7u) != (uint32_t)dcp_rank) return nullptr;
+            sl = (int)(((blk >> 3) * (uint32_t)bs) + off);
+        } else {
+            if ((blk % (uint32_t)dcp_world) != (uint32_t)dcp_rank) return nullptr;
+            sl = (int)((blk / (uint32_t)dcp_world) * (uint32_t)bs + off);
+        }
+    }
     if ((uint32_t)sl >= (uint32_t)max_slots) return nullptr;
     if (align_flags & 8) return kv + (long)sl * kv_t;
     if (bs == 16)
@@ -439,11 +458,21 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
             uint32_t off[8];
             const uint32_t kv_t32 = (uint32_t)kv_t;
             const uint32_t max_sl = (uint32_t)max_slots;
+            const int dcp_w = meta_karg()->dcp_world;
+            const uint32_t dcp_r = (uint32_t)meta_karg()->dcp_rank;
 #pragma unroll
             for (int idx = 0; idx < 8; ++idx) {
-                const uint32_t s = (uint32_t)__builtin_amdgcn_readlane(s_lane, idx);
-                off[idx] = s * kv_t32;
-                if (s < max_sl) ok_bits |= (1u << idx);
+                const int s_raw = __builtin_amdgcn_readlane(s_lane, idx);
+                if (dcp_w == 8) {
+                    const uint32_t blk = (uint32_t)s_raw >> 4;
+                    const uint32_t phys = ((blk >> 3) << 4) | ((uint32_t)s_raw & 15u);
+                    off[idx] = phys * kv_t32;
+                    if (s_raw >= 0 && (blk & 7u) == dcp_r && phys < max_sl) ok_bits |= (1u << idx);
+                } else {
+                    const uint32_t s = (uint32_t)s_raw;
+                    off[idx] = s * kv_t32;
+                    if (s < max_sl) ok_bits |= (1u << idx);
+                }
             }
             /* 32-bit offset mux tree (7 v_cndmask instead of 14 for 64-bit pointers). */
             const uint32_t off_sc = pick_u32(
@@ -473,7 +502,8 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
 #pragma unroll
             for (int idx = 0; idx < 8; ++idx) {
                 const int s = __builtin_amdgcn_readlane(s_lane, idx);
-                rp[idx] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s);
+                rp[idx] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s,
+                                      meta_karg()->dcp_rank, meta_karg()->dcp_world);
                 if (rp[idx]) ok_bits |= (1u << idx);
             }
             const uint8_t* const rp_sc = pick_ptr(
@@ -609,10 +639,19 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
          * Barrier A so VMEM latency hides behind Barrier A, V^T LDS stores, QK, softmax, and PV. */
         stage_k(kt);
         unsigned vt_w[16];
-        float sc_v0, sc_v1;
+        float sc_v0 = 0.0f, sc_v1 = 0.0f;
         transpose_v(vt_w, sc_v0, sc_v1);
         if (kt + 1 < nkt) fetch_kv();
         lds_barrier();                           /* s_k, sK, s_ok ready; prev PV/s_x/s_vt done */
+
+        /* Fast skip: when every wave owns zero keys in this 32-slot tile (common in DCP-8),
+         * skip V^T stores, QK/PV WMMAs, and softmax entirely. Uniform branch across all waves. */
+        const uint32_t tile_ok_any =
+            s_ok[kt & 1][0] | s_ok[kt & 1][1] | s_ok[kt & 1][2] | s_ok[kt & 1][3];
+        if (tile_ok_any == 0u) {
+            if (kt + 2 < nkt) fetch_slots(kt + 2);
+            continue;
+        }
 
         /* Phase 2: store V^T, prefetch kt+2 slots, and run QK WMMA. */
         store_v(vt_w, sc_v0, sc_v1);
@@ -993,11 +1032,21 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
             uint32_t off[4];
             const uint32_t kv_t32 = (uint32_t)kv_t;
             const uint32_t max_sl = (uint32_t)max_slots;
+            const int dcp_w = meta_karg()->dcp_world;
+            const uint32_t dcp_r = (uint32_t)meta_karg()->dcp_rank;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t s = (uint32_t)__builtin_amdgcn_readlane(s_lane, j);
-                off[j] = s * kv_t32;
-                if (s < max_sl) ok_bits |= (1u << j);
+                const int s_raw = __builtin_amdgcn_readlane(s_lane, j);
+                if (dcp_w == 8) {
+                    const uint32_t blk = (uint32_t)s_raw >> 4;
+                    const uint32_t phys = ((blk >> 3) << 4) | ((uint32_t)s_raw & 15u);
+                    off[j] = phys * kv_t32;
+                    if (s_raw >= 0 && (blk & 7u) == dcp_r && phys < max_sl) ok_bits |= (1u << j);
+                } else {
+                    const uint32_t s = (uint32_t)s_raw;
+                    off[j] = s * kv_t32;
+                    if (s < max_sl) ok_bits |= (1u << j);
+                }
             }
             if (ok_bits == 0xfu) {
 #pragma unroll
@@ -1024,7 +1073,8 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int s = __builtin_amdgcn_readlane(s_lane, j);
-                rp[j] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s);
+                rp[j] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s,
+                                    meta_karg()->dcp_rank, meta_karg()->dcp_world);
                 if (rp[j]) ok_bits |= (1u << j);
             }
             if (ok_bits == 0xfu) {
@@ -1354,6 +1404,20 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
         }
     }
 
+    if (M.dcp_out) {
+        float* dp = M.dcp_out + ((long)r * M.heads + head) * kPart;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            dp[lane * 4 + e]       = acc0[e];
+            dp[128 + lane * 4 + e] = acc1[e];
+        }
+        if (lane == 0) {
+            dp[kD]     = mx;
+            dp[kD + 1] = den;
+        }
+        return;
+    }
+
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
     uint16_t* op = M.out + (long)r * M.o_r + (long)head * M.o_h;
     const uint32_t pk0a = bf16x2_rne(acc0[0] * inv, acc0[1] * inv);
@@ -1426,6 +1490,62 @@ int emit_mqa_main(RadStream s, bool chain_main, dim3 grid, Meta m) {
 
 } /* namespace */
 
+/* Compact `slots[r, 0..live)` into physical slots owned by `dcp_rank` (stride 1), writing
+ * the compacted count to `out_len[r]`. One wave (32 threads) per row using ballot + popcount. */
+__global__ __launch_bounds__(32) void mqa_dcp_compact_slots_kernel(
+    const int32_t* __restrict__ in_slots, long in_sl_r, long in_sl_c,
+    const int32_t* __restrict__ in_len, long in_ln_s,
+    int32_t* __restrict__ out_slots, long out_sl_r,
+    int32_t* __restrict__ out_len,
+    int rows, int max_sel, int bs, int max_slots, int dcp_rank, int dcp_world) {
+    const int r = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x;
+    if (r >= rows) return;
+    int live = in_len[(long)r * in_ln_s];
+    if (live < 0) live = 0;
+    if (live > max_sel) live = max_sel;
+    const int32_t* srow = in_slots + (long)r * in_sl_r;
+    int32_t* drow = out_slots + (long)r * out_sl_r;
+    int out_n = 0;
+    const uint32_t u_bs = (uint32_t)bs;
+    const uint32_t u_dr = (uint32_t)dcp_rank;
+    const uint32_t u_dw = (uint32_t)dcp_world;
+    const uint32_t u_ms = (uint32_t)max_slots;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    for (int base = 0; base < live; base += 32) {
+        const int k = base + lane;
+        int32_t phys = -1;
+        bool ok = false;
+        if (k < live) {
+            const int s = (in_sl_c == 1) ? srow[k] : srow[(long)k * in_sl_c];
+            if (s >= 0) {
+                const uint32_t blk = (bs == 16) ? ((uint32_t)s >> 4) : ((uint32_t)s / u_bs);
+                const uint32_t off = (bs == 16) ? ((uint32_t)s & 15u) : ((uint32_t)s % u_bs);
+                uint32_t p = 0;
+                if (dcp_world == 2) {
+                    ok = ((blk & 1u) == u_dr);
+                    p = (blk >> 1) * u_bs + off;
+                } else if (dcp_world == 8) {
+                    ok = ((blk & 7u) == u_dr);
+                    p = (blk >> 3) * u_bs + off;
+                } else {
+                    ok = ((blk % u_dw) == u_dr);
+                    p = (blk / u_dw) * u_bs + off;
+                }
+                if (ok && p < u_ms) phys = (int32_t)p;
+                else ok = false;
+            }
+        }
+        const uint32_t mask = __builtin_amdgcn_ballot_w32(ok);
+        if (ok) {
+            const int pos = out_n + __popc(mask & lane_mask);
+            drow[pos] = phys;
+        }
+        out_n += __popc(mask);
+    }
+    if (lane == 0) out_len[r] = out_n;
+}
+
 extern "C" int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
     const long heads = (long)r4d_geti_or(a, "heads", 0);
     long rows = (long)r4d_geti_or(a, "M", 0);
@@ -1433,7 +1553,17 @@ extern "C" int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
     if (heads < 1 || heads > 64 || rows < 1) return 0;
     const long parts = std::max<long>(std::min<long>(rows, kSplitRows) * kMaxSplits,
                                       std::min<long>(rows, kSplitRowsWide) * (kMaxSplits / kWideFactor));
-    return (int64_t)parts * heads * kPart * 4;
+    int64_t need = (int64_t)parts * heads * kPart * 4;
+    const int dcp_world = (int)r4d_geti_or(a, "dcp_world", 1);
+    if (dcp_world > 1 && rows > kSplitRowsWide) {
+        long max_sel = 2048;
+        if (const RadTensor* sl = r4d_opt(a, 2); sl && sl->rank >= 2 && sl->shape[1] > 0)
+            max_sel = (long)sl->shape[1];
+        const int64_t sl_b = (((int64_t)rows * max_sel * 4) + 15) & ~15LL;
+        const int64_t ln_b = (((int64_t)rows * 4) + 15) & ~15LL;
+        if (sl_b + ln_b > need) need = sl_b + ln_b;
+    }
+    return need;
 }
 
 extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
@@ -1470,7 +1600,17 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
 
     long q_r = 0, q_h = 0, o_r = 0, o_h = 0, oq_r = 0, os_r = 0;
     int oq_g = 0;
-    if (!head_mat(q, M, heads, &q_r, &q_h) || !head_mat(out, M, heads, &o_r, &o_h))
+    const bool have_dcp_out = (r4d_opt(a, 7) != nullptr);
+    bool q_ok = head_mat(q, M, heads, &q_r, &q_h);
+    if (!q_ok && q->rank == 3 && q->shape[0] >= M && q->shape[1] * q->shape[2] == heads * kD &&
+        q->stride[2] == 1 && q->stride[1] == q->shape[2] && q->stride[0] >= heads * kD) {
+        q_r = (long)q->stride[0];
+        q_h = kD;
+        q_ok = true;
+    }
+    bool o_ok = have_dcp_out ? true : head_mat(out, M, heads, &o_r, &o_h);
+    if (have_dcp_out) { o_r = heads * kD; o_h = kD; }
+    if (!q_ok || !o_ok)
         return R4D_NO(RAD_E_SHAPE);
     if (oq) {
         if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
@@ -1560,8 +1700,41 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
             m.part = (float*)a->scratch;
         }
     }
+    m.dcp_rank  = (int)r4d_geti_or(a, "dcp_rank", 0);
+    m.dcp_world = (int)r4d_geti_or(a, "dcp_world", 1);
+    if (m.dcp_world < 1 || m.dcp_rank < 0 || m.dcp_rank >= m.dcp_world) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* dcp_out_t = r4d_opt(a, 7);
+    if (dcp_out_t) {
+        if (dcp_out_t->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        m.dcp_out = (float*)dcp_out_t->data;
+        /* Unsplit prefill (or small M without split scratch): reuse the main kernel's
+         * partial-store path directly into dcp_out so no merge launch is needed. */
+        if (!m.part) m.part = m.dcp_out;
+    }
+    if (m.dcp_world > 1 && m.splits == 1 && a->scratch) {
+        const int64_t sl_b = (((int64_t)M * m.max_sel * 4) + 15) & ~15LL;
+        const int64_t ln_b = (((int64_t)M * 4) + 15) & ~15LL;
+        if (a->scratch_bytes >= sl_b + ln_b) {
+            int32_t* c_slots = (int32_t*)a->scratch;
+            int32_t* c_len   = (int32_t*)((uint8_t*)a->scratch + sl_b);
+            hipLaunchKernelGGL(mqa_dcp_compact_slots_kernel, dim3((unsigned)M), dim3(32), 0,
+                               (hipStream_t)(uintptr_t)s,
+                               m.slots, m.sl_r, m.sl_c, m.len, m.ln_s,
+                               c_slots, (long)m.max_sel, c_len,
+                               (int)M, m.max_sel, m.bs, m.max_slots, m.dcp_rank, m.dcp_world);
+            if (hipPeekAtLastError() != hipSuccess) return RAD_E_DEVICE;
+            m.slots     = c_slots;
+            m.sl_r      = (long)m.max_sel;
+            m.sl_c      = 1;
+            m.len       = c_len;
+            m.ln_s      = 1;
+            m.dcp_rank  = 0;
+            m.dcp_world = 1;
+        }
+    }
     const bool flat_kv = (m.kv_p == (long)m.bs * m.kv_t);
-    const bool kv_off32 = flat_kv && m.kv_t > 0 && m.kv_t < (1L << 20) &&
+    const bool dcp8_bs16 = (m.dcp_world == 8 && m.bs == 16);
+    const bool kv_off32 = (m.dcp_world == 1 || dcp8_bs16) && flat_kv && m.kv_t > 0 && m.kv_t < (1L << 20) &&
                           (uint64_t)m.max_slots * (uint64_t)m.kv_t + 1024ull < (1ull << 32);
     m.align_flags =
         ((((uintptr_t)q->data   & 15) == 0 && (q_r & 7) == 0 && (q_h & 7) == 0) ? 1 : 0) |
@@ -1581,7 +1754,7 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
               : emit_mqa_main<true,  false>(s, chain_req, grid, m))
         : (h8 ? emit_mqa_main<false, true>(s, chain_req, grid, m)
               : emit_mqa_main<false, false>(s, chain_req, grid, m));
-    if (rc != RAD_OK || !m.part) return rc;
+    if (rc != RAD_OK || !m.part || m.splits <= 1) return rc;
     const uint32_t mgx = r4d_cliff_rows((uint32_t)M, (uint32_t)heads, 1u);
     const dim3 mgrid(mgx, (unsigned)heads);
     return chain_req ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
