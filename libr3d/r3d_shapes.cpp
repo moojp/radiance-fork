@@ -1875,6 +1875,37 @@ static int64_t keep_words(int64_t width, int64_t block) {
     return block < 1 || width < 1 ? 0 : ((width + block - 1) / block + 31) / 32;
 }
 
+extern "C" int r3d_shape_attn_sparse_sink(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), Dm = gi(p, n_p, "dim", 0);
+    const int64_t win = gi(p, n_p, "window", 0), ratio = gi(p, n_p, "ratio", 0);
+    const int64_t topk = gi(p, n_p, "topk", 0);
+    if (M <= 0 || H < 1 || Dm < 2 || win < 1 || ratio < 0 ||
+        (ratio > 0 && (topk < 1 || Dm % ratio)))
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t bs = 4, nb = (M + bs - 1) / bs + 1, ncb = M + 1;
+    const bool comp = ratio > 0;
+    const int lf = rad_kvf_parse(gs(p, n_p, "latent_format"));
+    const int64_t cslots = lf > 0 ? rad_kvf_bytes(lf, Dm) : Dm;
+    if (lf < 0 || cslots < 1 || (comp && cslots % ratio)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, H * Dm),                                  /* q */
+        opd(D, nb, 1, bs, Dm),                              /* window cache */
+        opd_idx(1, nb, -1, 0, nb),                          /* window block table */
+        opd_idx(1, M + 1),                                  /* window tokens held from the table's start */
+        comp ? opd(lf > 0 ? (uint32_t)RAD_F8E4M3 : D, ncb, 1, ratio, cslots / ratio)
+             : opd_none(),                                  /* compressed cache: an entry a block */
+        comp ? opd_idx(1, ncb, -1, 0, ncb) : opd_none(),    /* compressed block table */
+        comp ? opd_idx(M, ncb, -1, 0, topk) : opd_none(),   /* selected compressed positions */
+        opd_idx(M, M),                                      /* positions */
+        opd_idx(2, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),      /* cu_seqlens */
+        opd((uint32_t)RAD_F32, H),                          /* sinks */
+        opd(D, M, H * Dm),                                  /* out */
+    };
+    R3D_PICK(l);
+}
+
 extern "C" int r3d_shape_index_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), Dm = gi(p, n_p, "dim", 0);
     const int64_t ratio = gi(p, n_p, "ratio", 0), C = gi(p, n_p, "width", 0);

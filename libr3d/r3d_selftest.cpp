@@ -13080,6 +13080,67 @@ static void run_gemm_bf16_case(moenum::Launch fn, StLcg32& rng, long long M, lon
 }
 #endif
 
+/* DSpark hands gemm_nt a row-pitched BF16 query/result view. The halo m16 row must honour both
+ * pitches, and must not touch the padding rows/columns. */
+static void check_gemm_m16_pitched() {
+    std::printf("== gemm_nt_bf16_m16_halo, row-pitched operands\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const RadKernelInfo* rk = find_row_any("gemm_nt_bf16_m16_halo");
+    if (!rk || !rk->launch) { fail("gemm_nt_bf16_m16_halo is missing"); return; }
+    const long long M = 5, N = 1024, K = 4096, lda = K + 256, ldc = N + 128;
+    StLcg32 rng(0x6D16A5u);
+    std::vector<uint16_t> a((size_t)(M * lda), 0x7fc0u), w((size_t)(N * K));
+    std::vector<uint16_t> y((size_t)(M * ldc), 0x7fc0u);
+    for (long long m = 0; m < M; ++m)
+        for (long long k = 0; k < K; ++k) a[(size_t)(m * lda + k)] = rng.next_bf16(2.0f);
+    for (auto& v : w) v = rng.next_bf16(1.0f);
+    StDevScope dv;
+    void* da = dv.put_vec(a);
+    void* dw = dv.put_vec(w);
+    void* dy = dv.put_vec(y);
+    if (!da || !dw || !dy) { fail("gemm_nt_bf16_m16_halo pitched: allocation failed"); return; }
+    RadTensor ta = st_tensor(da, RAD_BF16, { M, K });
+    RadTensor tw = st_tensor(dw, RAD_BF16, { N, K });
+    RadTensor ty = st_tensor(dy, RAD_BF16, { M, N });
+    ta.stride[0] = lda;
+    ty.stride[0] = ldc;
+    const RadTensor ts[3] = { ta, tw, ty };
+    const RadParam ps[] = { st_pi("M", M), st_pi("N", N), st_pi("K", K),
+                            st_ps("dtype", "bf16") };
+    RadArgs args{};
+    args.t = ts; args.n_t = 3; args.p = ps; args.n_p = 4; args.world_size = 1;
+    const int rc = rk->launch(&args, nullptr);
+    if (rc != RAD_OK || hipDeviceSynchronize() != hipSuccess) {
+        fail("gemm_nt_bf16_m16_halo pitched: launch returned %d", rc);
+        return;
+    }
+    const std::vector<uint16_t> got = StDevScope::get_vec<uint16_t>(dy, y.size());
+    std::vector<double> ref((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (long long k = 0; k < K; ++k)
+                s += (double)bf16_to_f32(a[(size_t)(m * lda + k)]) *
+                     bf16_to_f32(w[(size_t)(n * K + k)]);
+            ref[(size_t)(m * N + n)] = s;
+        }
+    std::vector<uint16_t> out((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) out[(size_t)(m * N + n)] = got[(size_t)(m * ldc + n)];
+    moenum::compare("gemm_nt_bf16_m16_halo pitched M 5 N 1024 K 4096", ref, out, 2e-3);
+    long long touched = 0;
+    for (long long m = 0; m < M; ++m)
+        for (long long n = N; n < ldc; ++n) touched += got[(size_t)(m * ldc + n)] != 0x7fc0u;
+    if (touched) fail("gemm_nt_bf16_m16_halo pitched: %lld output padding entries were touched",
+                      (long long)touched);
+    else ok("gemm_nt_bf16_m16_halo pitched: output padding untouched");
+#endif
+}
+
 static void check_gemm_device_weight() {
     std::printf("== gemm_nt_bf16_tiled, a plain weight the host cannot read\n");
 #ifndef RAD_HAVE_HIP
@@ -14114,6 +14175,10 @@ static void check_moe_iqr_numerics() {
     shapes.push_back({ "gemma down", 4, 16, 128, 16, 8, 2, 2816, 2816, 768, 768, 1, true, 0 });
     shapes.push_back({ "gemma gate/up, prefill", 4, 16, 128, 16, 8, 64, 1536, 1536, 2816, 2816, 1, false, 3 });
     shapes.push_back({ "gemma down, prefill", 4, 16, 128, 16, 8, 64, 2816, 2816, 768, 768, 1, true, 3 });
+    /* DeepSeek-V4.1-Flash: the fused gate/up class is two parts over nine continuous 512-row
+     * runs, so part two starts at row 2304 inside a run (moe_parts_fit's DS41 exception). */
+    shapes.push_back({ "deepseek gate/up", 2, 15, 512, 6, 6, 1, 4608, 4608, 5120, 5120, 2, false, 0 });
+    shapes.push_back({ "deepseek down", 2, 15, 1024, 6, 6, 1, 5120, 5120, 2304, 2304, 1, true, 0 });
     for (const MoeIqrShape& sh : shapes)
         st_moe_iqr_case(sh, "gemm_nt_q_iqr_m64", find_row, report_ok);
 #endif
@@ -16258,6 +16323,12 @@ static void check_rows_against_libref() {
     static const RefRowCase cases[] = {
         { "quant_act_fp8_g32", "M=64 n=4096", 0 },
         { "quant_act_fp8_g32", "M=7 n=1184", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=4 heads=32 dim=512 window=128 ratio=0 topk=0", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=64 heads=32 dim=512 window=128 ratio=2 topk=512", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=16 heads=32 dim=512 window=128 ratio=2 topk=512 latent_format=e4m3_e4m3_16", 0 },
         { "ds41_index_score_d128_bf16", "M=64 heads=16 ratio=4 width=512", 0 },
         { "ds41_index_score_d128_bf16", "M=5 heads=32 ratio=1 width=777", 0 },
         { "ds41_index_candidates", "M=64 width=512 block=8 topk_blocks=16 ratio=4", 0 },
@@ -16512,6 +16583,7 @@ int main(int argc, char** argv) {
         check_logits_gemm_wmma_numerics();
         check_gemm_device_weight();
         check_gemm_bf16_ragged_numerics();
+        check_gemm_m16_pitched();
 
         std::vector<std::string> names;
         const int n = rows();
@@ -16592,6 +16664,18 @@ int main(int argc, char** argv) {
         dlclose(h);
         return g_fail ? 1 : 0;
     }
+    /* --case moe_iqr: the routed-IQR value checks alone. */
+    if (!std::strcmp(g_case, "moe_iqr")) {
+        check_moe_iqr_numerics();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case m16_pitched: the halo m16 GEMM with row-pitched operands. */
+    if (!std::strcmp(g_case, "m16_pitched")) {
+        check_gemm_m16_pitched();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     /* The two-rank all-reduce is a check, not a row: --case ar_two_rank runs it alone (the
      * one-card protocol test needs ten runs, not ten full selftests). */
     if (!std::strcmp(g_case, "ar_two_rank")) {
@@ -16602,6 +16686,12 @@ int main(int argc, char** argv) {
     /* --case kv_i4r: the rotated caches' store and attention checks alone. */
     if (!std::strcmp(g_case, "kv_i4r")) {
         check_kv_i4r();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case ref_table: the by-value rows-against-libref table alone. */
+    if (!std::strcmp(g_case, "ref_table")) {
+        check_rows_against_libref();
         dlclose(h);
         return g_fail ? 1 : 0;
     }
