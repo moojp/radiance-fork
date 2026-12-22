@@ -269,12 +269,15 @@ endforeach()
 # descriptions and fusion claims. They are pure host C++ that includes neither r4d.h nor
 # hip_runtime.h, so these tables compile and can be inspected without ROCm.
 set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
-                    r4d_fuse.cpp r4d_hsimd.cpp)
-# The relayouts' hot loops, once per CPU level (r4d_hsimd.h); r4d_hsimd.cpp picks one at runtime.
+                    r4d_fuse.cpp)
+# The relayouts' shared hot loops, once per CPU level (kernelcommon/rad_hsimd*).
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS
-                       DEFINE R4D_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
-list(APPEND R4D_DECLARATION ${R4D_HSIMD_OBJS})
+rad_simd_level_objects(rad_hsimd_libr4d
+                       ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/rad_hsimd_kernels.cpp
+                       R4D_HSIMD_OBJS DEFINE RAD_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+list(APPEND R4D_DECLARATION ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/rad_hsimd.cpp
+                            ${R4D_HSIMD_OBJS})
 
 # The native-block GEMMs' layout (planes -> llama.cpp's blocks) uses libquant's one definition of the
 # blocks, compiled in when libquant's sources are beside libr4d (in radiance's tree).
