@@ -515,7 +515,6 @@ struct Model {
     rad_buf b_ax0 = 0;           /* [lanes * maxA, 32] f32 */
     rad_buf b_cont_vc = 0;       /* [lanes * contMaxV, 96] f32: clean tail for overlap blend */
     rad_buf b_cont_v = 0;        /* [lanes * contMaxV, 96] f32: augmented tail for cond */
-    rad_buf b_cont_vs = 0;       /* [lanes * contMaxV, 96] f32: small-res tail (with upscaler) */
     rad_buf b_cont_a = 0;        /* [lanes * contMaxA, 32] f32: clean audio tail */
     rad_buf b_prev = 0;          /* [lanes * 5 * area, 3] bf16: the decoder's frames across chunks */
 
@@ -551,8 +550,8 @@ struct Model {
     rad_weight w_no_n = 0, w_vout = 0, b_vout = 0, w_aout = 0, b_aout = 0;
     rad_op  op_nout = 0, op_hcast = 0, op_vout = 0, op_aout = 0, op_ev = 0, op_ea = 0;
     rad_op  op_rmv = 0, op_rma = 0;   /* res_multistep, video and soundtrack */
-    rad_op  op_cont_cpvc = 0, op_cont_cpv = 0, op_cont_cpvs = 0, op_cont_cpa = 0;
-    rad_op  op_cont_augv = 0, op_cont_augvs = 0, op_cont_blendv = 0, op_cont_blenda = 0;
+    rad_op  op_cont_cpvc = 0, op_cont_cpv = 0, op_cont_cpa = 0;
+    rad_op  op_cont_augv = 0, op_cont_blendv = 0, op_cont_blenda = 0;
 
     /* ---- the audio decoder */
     std::string          a_mean, a_std;
@@ -2331,19 +2330,7 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     };
     m.op_urnv = renoise(P, kPatchVals, m.b_vstate);
     m.op_urna = renoise(m.maxA, kAudioC, m.b_astate);
-    m.b_cont_vs = decl_b(b, nm.f("lane.cont_vs"), RAD_F32, { m.lanes * m.contMaxV, kPatchVals },
-                         RAD_BUF_PERSIST);
-    m.op_cont_cpvs = cast_op(b, m.contMaxV, kPatchVals, "f32", "f32", m.b_vstate, m.b_cont_vs);
-    m.op_cont_augvs = rw(b, RAD_OP(b, "cond_aug",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, m.contMaxV),
-                                              RAD_INT("n", kPatchVals), RAD_INT("stream", 2),
-                                              RAD_F64("aug", 0.999), RAD_STR("dtype", "f32")),
-                                   RAD_NOWEIGHTS),
-                         { m.b_cont_vs }, { m.b_cont_vs });
-    if (m.op_vin && m.b_cont_vs) RAD_ARCH_TRY(rad_op_reads(b, m.op_vin, &m.b_cont_vs, 1));
-    if (!m.op_unout || !m.op_ucout || !m.op_ufold || !m.op_urnv || !m.op_urna || !m.b_cont_vs ||
-        !m.op_cont_cpvs || !m.op_cont_augvs)
-        return RAD_E_INVAL;
+    if (!m.op_unout || !m.op_ucout || !m.op_ufold || !m.op_urnv || !m.op_urna) return RAD_E_INVAL;
     return RAD_OK;
 }
 
@@ -3841,14 +3828,6 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
             RAD_ISSUE_N(c, m.op_cont_augv, W->cont_copy_v, praw(V->seed, RAD_U32, 2),
                         brow_slice(m.b_cont_v, lane * m.contMaxV, W->cont_copy_v, kPatchVals));
         }
-        if (W->cont_save_vs > 0 && m.op_cont_augvs) {
-            if (W->cont_save_vs > m.contMaxV) {
-                rad_step_fail(c, "minimaxh3: rolling-window small tail exceeds continuation buffer");
-                return;
-            }
-            RAD_ISSUE_N(c, m.op_cont_augvs, W->cont_save_vs, praw(V->seed, RAD_U32, 2),
-                        brow_slice(m.b_cont_vs, lane * m.contMaxV, W->cont_save_vs, kPatchVals));
-        }
         if (W->cont_copy_a > 0) {
             const int64_t contAudCh = m.contMaxA / kAudioCh;
             if (W->cont_src_a < 0 || W->cont_prev_audio <= 0 ||
@@ -3918,13 +3897,11 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                                     RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE,
                                     brow_slice(m.b_h, s.start + ch * t, t, D));
                 } else {
-                    const rad_buf vbuf = (W->cont_use_small && m.b_cont_vs) ? m.b_cont_vs
-                                                                            : m.b_cont_v;
                     if (n > m.contMaxV) {
                         rad_step_fail(c, "minimaxh3: continuation video segment exceeds buffer");
                         return;
                     }
-                    RAD_ISSUE_N(c, m.op_vin, n, brow_slice(vbuf, lane * m.contMaxV, n, kPatchVals),
+                    RAD_ISSUE_N(c, m.op_vin, n, brow_slice(m.b_cont_v, lane * m.contMaxV, n, kPatchVals),
                                 RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE,
                                 brow_slice(m.b_h, s.start, n, D));
                 }
@@ -4151,7 +4128,6 @@ static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
  * seed; the first step drew stream 0). */
 static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
-    const RadVideoGenCont* W = window_cont(c);
     const RadVideoGeom& s = V->geom_from;
     const RadVideoGeom& d = V->geom;
     const int64_t lane = V->lane, F = d.lat_frames, C = m.uC;
@@ -4163,19 +4139,6 @@ static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadOperand gdst = praw(gd + RAD_VGEOM_UP_DST, RAD_I32, 3);
     const RadOperand st = RAD_B(m.b_ust);
 
-    /* When another rolling window follows, save this window's clean small-resolution tail BEFORE
-     * op_ufold overwrites b_vstate with the upscaled full-resolution latents. */
-    if (W->cont_save_vs > 0 && m.op_cont_cpvs) {
-        if (W->cont_src_vs < 0 || (int64_t)W->cont_src_vs + W->cont_save_vs > ps ||
-            W->cont_save_vs > m.contMaxV) {
-            rad_step_fail(c, "minimaxh3: rolling-window small tail exceeds continuation buffer");
-            return;
-        }
-        RAD_ISSUE_N(c, m.op_cont_cpvs, W->cont_save_vs,
-                    brow_slice(m.b_vstate, lane * m.maxV + W->cont_src_vs, W->cont_save_vs,
-                               kPatchVals),
-                    brow_slice(m.b_cont_vs, lane * m.contMaxV, W->cont_save_vs, kPatchVals));
-    }
     RAD_ISSUE_N(c, m.op_uunf, vs, brow_slice(m.b_vstate, lane * m.maxV, ps, kPatchVals),
                 praw(gd + RAD_VGEOM_UP_PSRC, RAD_I32, 3), brows(m.b_uin32, vs));
     RAD_ISSUE_N(c, m.op_ucast, vs, brows(m.b_uin32, vs), brows(m.b_uin, vs));

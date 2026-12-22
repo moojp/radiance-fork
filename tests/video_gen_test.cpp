@@ -1735,8 +1735,9 @@ TEST(rolling_windows_keep_refs_pin_endpoints_and_slice_guide_audio) {
     CHECK_EQ(t->status(), (int)RAD_OK);
 }
 
-/* Rolling windows with latent upscale carry both small-res (saved in VUPSCALE) and full-res tails. */
-TEST(rolling_windows_carry_small_and_full_tails_under_latent_upscale) {
+/* Rolling windows with latent upscale upscale window 0 only: a continuation window runs at the full
+ * size throughout, conditioned on the previous window's final latents. */
+TEST(rolling_windows_upscale_only_the_first_window) {
     VideoFixture f;
     f.build_upscale();
     f.prog.ctx.max_tok = 512;
@@ -1745,31 +1746,31 @@ TEST(rolling_windows_carry_small_and_full_tails_under_latent_upscale) {
     CHECK_OK(f.start_refs());
 
     std::string why;
-    auto r = f.req_up(5, 4, 2.0, 64);  /* 4 sigma points -> 3 steps: 2 small + 1 refine per window */
+    auto r = f.req_up(5, 4, 2.0, 64);  /* 4 sigma points -> 3 steps: 2 small + 1 refine on window 0 */
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
 
-    int win = -1;
-    int save_vs_count = 0, use_small_count = 0, refine_full_count = 0;
+    int win = -1, upscales = 0, full_steps = 0, copies = 0;
+    int32_t full_h = 0;
     f.run_passes(60, [&](int, const RadBatch* b) {
         const RadVideoGenCont* W = &rad::VideoGenPass::of(b->vgen_b)->cont;
         if (b->gen == RAD_GEN_PASS_VCOND) {
             ++win;
         } else if (b->gen == RAD_GEN_PASS_VUPSCALE) {
-            if (win == 0) {
-                CHECK(W->cont_save_vs > 0);
-                ++save_vs_count;
-            } else {
-                CHECK_EQ(W->cont_save_vs, 0);
-            }
+            CHECK_EQ(win, 0);
+            full_h = b->vgen_b->geom.lat_h;
+            ++upscales;
         } else if (b->gen == RAD_GEN_PASS_VSTEP && win > 0) {
-            if (W->cont_use_small) ++use_small_count;
-            else ++refine_full_count;
+            CHECK_EQ(b->vgen_b->geom.lat_h, full_h);
+            ++full_steps;
+            if (W->cont_copy_v > 0) ++copies;
         }
     }, 10);
-    CHECK_EQ(save_vs_count, 1);
-    CHECK_EQ(use_small_count, 2);      /* 2 small steps on window 1 read b_cont_vs */
-    CHECK_EQ(refine_full_count, 1);    /* 1 refine step on window 1 reads full-res b_cont_v */
+    CHECK_EQ(win, 1);
+    CHECK_EQ(upscales, 1);
+    CHECK_EQ(full_steps, 3);   /* all 3 steps of window 1 at the full size */
+    CHECK_EQ(copies, 1);
+    CHECK_EQ(t->steps.load(), 6);
     CHECK_EQ(t->status(), (int)RAD_OK);
 }
 

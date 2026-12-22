@@ -1125,6 +1125,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     const int32_t tk_sw     = tk.small_width.load(std::memory_order_acquire);
     const int32_t tk_sh     = tk.small_height.load(std::memory_order_acquire);
     const int32_t tk_steps  = tk.steps.load(std::memory_order_acquire);
+    const int32_t tk_wins   = tk.windows.load(std::memory_order_acquire);
     if (tk_refine > 0) {
         j->upscale = upscale;
         j->refine = tk_refine;
@@ -1135,10 +1136,16 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
              auto_len ? "the length the model chooses"
                       : rad::fmt("%lld frames (%s s)", (long long)frames, j->seconds.c_str()).c_str(),
              (long long)n_tok, steps > 0 ? steps : (int)tk_steps,
-             tk_refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
-                                      (int)(tk_steps - tk_refine), (int)tk_sw,
-                                      (int)tk_sh, (int)tk_refine).c_str()
-                           : "",
+             tk_wins > 1
+                 ? rad::fmt(" over %d windows, %d in all%s", (int)tk_wins, (int)tk_steps,
+                            tk_refine > 0 ? rad::fmt(" (the first window upscaled from %dx%d for "
+                                                     "its last %d)", (int)tk_sw, (int)tk_sh,
+                                                     (int)tk_refine).c_str()
+                                          : "").c_str()
+             : tk_refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
+                                        (int)(tk_steps - tk_refine), (int)tk_sw,
+                                        (int)tk_sh, (int)tk_refine).c_str()
+                             : "",
              j->refs.empty() ? "" : rad::fmt(", %zu reference parts", j->refs.size()).c_str(),
              (unsigned long long)j->seed);
     std::lock_guard<std::mutex> lk(videos_m_);

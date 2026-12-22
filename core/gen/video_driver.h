@@ -94,7 +94,6 @@ struct VideoJob {
     int32_t  prev_lat_frames = 0, prev_n_audio = 0;
     int32_t  prev_step_chunks = 0;
     int32_t  prev_ov_lat = 0, prev_ov_aud = 0;
-    int32_t  prev_small_rows = 0;
     bool     need_cont_copy = false;
     bool     prompt_done = false;
     std::vector<float> audio_tail;   /* previous window's overlap PCM, interleaved */

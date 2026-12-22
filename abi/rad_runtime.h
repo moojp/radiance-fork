@@ -832,13 +832,6 @@ typedef struct RadVideoGenCont {
     int32_t         cont_src_a;
     int32_t         cont_copy_a;
     int32_t         cont_prev_audio;
-    /* VUPSCALE (when another window follows): save the clean small-resolution tail video latents
-     * before upscaling overwrites b_vstate. On window k+1's small VSTEP pass, cont_use_small
-     * selects that small continuation buffer (and cont_save_vs on step 0 gives its row count for
-     * cond_aug). */
-    int32_t         cont_src_vs;
-    int32_t         cont_save_vs;
-    int32_t         cont_use_small;
     /* VSTEP (final step of window k >= 1): blend the lane's saved clean continuation tail from
      * window k-1 into the head of window k's newly denoised b_vstate / b_astate. cont_weights
      * holds [0]=0.0f, [1]=2.0f, then (w, 1-w) pairs for cont_blend_v video overlap frames and

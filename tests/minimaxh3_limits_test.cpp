@@ -1112,26 +1112,7 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     minimaxh3::step(&r_cond, &b_cond);
     CHECK(r_cond.step_fail.empty());
 
-    /* 2. VUPSCALE saving small-res continuation tail. */
-    std::vector<int32_t> cu_up = { 0, (int32_t)vrows };
-    float ups_f = 2.0f;
-    RadVideoGenBatch vu{};
-    vu.lane = 0; vu.geom = geom; vu.geom_from = { n_text, 39, lat_frames, 4, 4, n_audio };
-    vu.geom_d = geom_d.data(); vu.lane_d = lane_d.data();
-    vu.upscale = &ups_f; vu.sched = sched.data(); vu.seed = seed.data();
-    RadVideoGenCont wu{};
-    wu.cont_src_vs = (int32_t)(5 * (4 / kPatch) * (4 / kPatch));
-    wu.cont_save_vs = (int32_t)(ov_lat * (4 / kPatch) * (4 / kPatch));
-    RadBatch b_up{};
-    b_up.gen = RAD_GEN_PASS_VUPSCALE; b_up.n_tok = vrows; b_up.n_seq = 1;
-    b_up.cu_seqlens = cu_up.data(); b_up.vgen_b = &vu;
-    RadCtx r_up{}; r_up.b = &builder; r_up.batch = &b_up; r_up.vgen_cont = &wu;
-    minimaxh3::step(&r_up, &b_up);
-    CHECK(r_up.step_fail.empty());
-    REQUIRE(!r_up.issues.empty());
-    CHECK_EQ(r_up.issues[0].op, model.op_cont_cpvs);
-
-    /* 3. Continuation VSTEP at step 0 (copies clean tail + cond_aug, projects cont keyframe). */
+    /* 2. Continuation VSTEP at step 0 (copies clean tail + cond_aug, projects cont keyframe). */
     RadVideoGenBatch vs0{};
     vs0.lane = 0; vs0.geom = geom; vs0.geom_d = geom_d.data(); vs0.lane_d = lane_d.data();
     vs0.first_d = first_y.data(); vs0.seg_cu = seg_cu.data(); vs0.lat_cu = lat_cu.data();
@@ -1148,7 +1129,7 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     minimaxh3::step(&r_s0, &b_s0);
     CHECK(r_s0.step_fail.empty());
 
-    /* 4. Continuation VSTEP at final step (blends saved clean tail into denoised head). */
+    /* 3. Continuation VSTEP at final step (blends saved clean tail into denoised head). */
     RadVideoGenBatch vs1 = vs0;
     vs1.first_d = first_n.data(); vs1.step = 1;
     RadVideoGenCont ws1 = ws0;
@@ -1162,8 +1143,8 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     minimaxh3::step(&r_s1, &b_s1);
     CHECK(r_s1.step_fail.empty());
 
-    CHECK_EQ(issues_past_range(builder, r_cond) + issues_past_range(builder, r_up) +
-             issues_past_range(builder, r_s0) + issues_past_range(builder, r_s1), (size_t)0);
+    CHECK_EQ(issues_past_range(builder, r_cond) + issues_past_range(builder, r_s0) +
+             issues_past_range(builder, r_s1), (size_t)0);
     CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
 }
 

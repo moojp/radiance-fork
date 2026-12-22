@@ -654,8 +654,11 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
     j.pack = Pack{};
     j.pack_small = Pack{};
     if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom, j.ref_tab, &j.pack, why));
-    /* The schedule follows the upscale's split, which needs the small size first. */
-    const bool upscaling = r.upscale > 1.0;
+    /* The schedule follows the upscale's split, which needs the small size first. A continuation
+     * window runs at the full size throughout: its small steps could only be conditioned on the
+     * previous window's small latents, which the refine moves away from the final ones the
+     * overlap holds, so its own frames would cut from the overlap's. */
+    const bool upscaling = r.upscale > 1.0 && win_idx == 0;
     const bool own_refine = upscaling && d.n_refine_rungs > 0;
     int64_t first_tokens = s.video_rows;
     if (upscaling) {
@@ -744,6 +747,7 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
         }
         t.frames.store(s.frames, std::memory_order_release);
         t.steps.store(j.sched.steps, std::memory_order_release);
+        t.windows.store(1, std::memory_order_release);
         t.rows.store(j.pack.rows > 0 ? j.pack.rows : j.rows, std::memory_order_release);
     }
     return RAD_OK;
@@ -854,6 +858,7 @@ int VideoDriver::plan_windows(Job& j, const VideoRequest& r, int32_t total_chunk
             }
             t.frames.store(j.total_frames, std::memory_order_release);
             t.steps.store(total_steps, std::memory_order_release);
+            t.windows.store((int32_t)j.windows.size(), std::memory_order_release);
             t.rows.store(peak_rows, std::memory_order_release);
             return RAD_OK;
         }
@@ -1375,14 +1380,12 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
         out_[r].gen = RAD_GEN_PASS_VSTEP;
         RadVideoGenCont& C = vout_[r].cont;
         C.cont_has_cond = j.win > 0 ? 1 : 0;
-        C.cont_use_small = (j.win > 0 && small) ? 1 : 0;
         if (j.step == 0 && j.need_cont_copy) {
             C.cont_src_v = (int32_t)(decl_.latents_per_chunk * j.prev_step_chunks) * ppf;
             C.cont_copy_v = j.prev_ov_lat * ppf;
             C.cont_src_a = j.prev_n_audio - j.prev_ov_aud;
             C.cont_copy_a = j.prev_ov_aud;
             C.cont_prev_audio = j.prev_n_audio;
-            C.cont_save_vs = j.split > 0 ? j.prev_small_rows : 0;
         }
         if (blend_v > 0 || blend_a > 0) {
             C.cont_blend_v = blend_v;
@@ -1409,21 +1412,7 @@ const RadBatch* VideoDriver::build_upscale(Job& j, int step) {
     stage_geom(j, j.geom, j.rows, 0);
     if (upload() < 0) return nullptr;
     base_batches(j, j.geom, 0, step);
-    int32_t src_vs = 0, save_vs = 0;
-    if (j.win + 1 < (int32_t)j.windows.size()) {
-        const int32_t ov_c = j.windows[(size_t)j.win + 1].overlap_chunks;
-        const int32_t ov_lat = (int32_t)(decl_.latents_per_chunk * ov_c + decl_.latents_tail);
-        const int32_t ppf_s = (j.geom_small.lat_h / (int32_t)decl_.patch) *
-                              (j.geom_small.lat_w / (int32_t)decl_.patch);
-        src_vs = (int32_t)(decl_.latents_per_chunk * j.emit_chunks) * ppf_s;
-        save_vs = ov_lat * ppf_s;
-        j.prev_small_rows = save_vs;
-    }
-    for (size_t r = 0; r < out_.size(); ++r) {
-        out_[r].gen = RAD_GEN_PASS_VUPSCALE;
-        vout_[r].cont.cont_src_vs = src_vs;
-        vout_[r].cont.cont_save_vs = save_vs;
-    }
+    for (auto& B : out_) B.gen = RAD_GEN_PASS_VUPSCALE;
     pass_.kind = RAD_GEN_PASS_VUPSCALE;
     pass_.job = j.id;
     return &out_[0];
