@@ -469,8 +469,11 @@ foreach(t ${RAD_TESTS})
     endif()
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
-                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
-    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp
+                             ${CMAKE_SOURCE_DIR}/kernelcommon/rad_hsimd.cpp
+                             ${R4D_HSIMD_TEST_OBJS})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d
+                                            ${CMAKE_SOURCE_DIR}/kernelcommon)
   elseif(n STREQUAL "r3d_iqr_selection_test")
     add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
