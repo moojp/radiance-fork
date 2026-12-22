@@ -375,9 +375,12 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
  * factor block (AdvPoolKind), so the next step's `num_accepted` names a prefix again. Each rank's
  * pools are its own. */
 int Engine::tree_compact(int rows) {
+    int rc = RAD_OK;
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
-        if (ranks_.size() > 1) RAD_TRY(rad_dev_set(rk.device));
+        if (ranks_.size() > 1) {
+            if ((rc = rad_dev_set(rk.device)) < 0) break;
+        }
         AdvanceArgs a = sched_.advance_args((int)i);
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode = 0;
@@ -397,7 +400,8 @@ int Engine::tree_compact(int rows) {
             if (a.n_pool >= kAdvMaxPools) {
                 RAD_ERR("speculation: more than %d KV groups for a tree's acceptance",
                         (int)kAdvMaxPools);
-                return RAD_E_UNSUPPORTED;
+                rc = RAD_E_UNSUPPORTED;
+                break;
             }
             AdvPool q{};
             q.base         = static_cast<char*>(b->base);
@@ -412,7 +416,8 @@ int Engine::tree_compact(int rows) {
                     RAD_ERR("speculation: KV group %zu's cache (%s, %lld-byte rows) is not one a "
                             "tree's acceptance can move", g, rad_dtype_name(b->dtype),
                             (long long)row);
-                    return RAD_E_UNSUPPORTED;
+                    rc = RAD_E_UNSUPPORTED;
+                    break;
                 }
                 q.kind      = ADV_POOL_PAGED;
                 q.n_head    = (int32_t)b->shape[1];
@@ -424,7 +429,8 @@ int Engine::tree_compact(int rows) {
                     RAD_ERR("speculation: conv group %zu's window (%s, width %lld) is not one a "
                             "tree's acceptance can move", g, rad_dtype_name(b->dtype),
                             (long long)d.conv_width);
-                    return RAD_E_UNSUPPORTED;
+                    rc = RAD_E_UNSUPPORTED;
+                    break;
                 }
                 q.kind      = ADV_POOL_CONV;
                 q.row_bytes = bits / 8;
@@ -440,7 +446,8 @@ int Engine::tree_compact(int rows) {
                 if (b->rank != 4 || (bits != 16 && bits != 32)) {
                     RAD_ERR("speculation: state group %zu (%s, rank %u) is not one a tree's "
                             "acceptance can move", g, rad_dtype_name(b->dtype), b->rank);
-                    return RAD_E_UNSUPPORTED;
+                    rc = RAD_E_UNSUPPORTED;
+                    break;
                 }
                 const int64_t H = b->shape[1], V = b->shape[2], K = b->shape[3];
                 bool is_ssd = false;
@@ -460,10 +467,14 @@ int Engine::tree_compact(int rows) {
             }
             a.pool[a.n_pool++] = q;
         }
-        RAD_TRY(step_compact(a, rk.ctx.stream()));
+        if (rc < 0) break;
+        if ((rc = step_compact(a, rk.ctx.stream())) < 0) break;
     }
-    if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
-    return RAD_OK;
+    if (ranks_.size() > 1) {
+        const int r0 = rad_dev_set(ranks_[0]->device);
+        if (rc >= 0 && r0 < 0) rc = r0;
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ --draft-depth adaptive

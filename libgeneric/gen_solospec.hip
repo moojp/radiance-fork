@@ -677,10 +677,11 @@ void k_attn_paged_fallback(const void* __restrict__ q, const void* __restrict__ 
     const int ctx = su[s], base = ctx - qlen, pos = base + qi;
 
     bool tree = false; uint64_t tmask = 0; int tdep = 0;
-    if (tpar && tpar[tok] != -2 && qi < 64) {
-        tree = true; tmask = 1ull << qi;
+    if (tpar && tpar[tok] != -2) {
+        tree = true;
+        if (qi < 64) tmask = 1ull << qi;
         for (int at = qi, pj = tpar[tok]; pj >= 0 && pj < at; ++tdep, at = pj, pj = tpar[bos + pj])
-            tmask |= 1ull << pj;
+            if (pj < 64) tmask |= 1ull << pj;
     }
     const int64_t jcap = (int64_t)m.max_blocks * m.block_size;
     const int wpos = tree ? (base + tdep) : pos,
@@ -696,7 +697,20 @@ void k_attn_paged_fallback(const void* __restrict__ q, const void* __restrict__ 
     float mx = -INFINITY, lsum = 0.0f;
     const uint8_t* kv_bytes = (const uint8_t*)kv;
     for (int j = 0; j < jend; ++j) {
-        if ((m.causal && j > pos) || (tree && j >= base && (j - base >= 64 || !((tmask >> (j - base)) & 1ull)))) continue;
+        if (m.causal && j > pos) continue;
+        if (tree && j >= base) {
+            const int d = j - base;
+            bool ok = false;
+            if (d < 64) {
+                ok = ((tmask >> d) & 1ull) != 0;
+            } else {
+                for (int at = qi; at >= d; at = tpar[bos + at]) {
+                    if (at == d) { ok = true; break; }
+                    if (tpar[bos + at] < 0 || tpar[bos + at] >= at) break;
+                }
+            }
+            if (!ok) continue;
+        }
         if (m.window > 0 && (wpos - j >= m.window || (!m.causal && wpos - j <= -m.window))) continue;
         const int32_t blk = bt[(int64_t)s * m.bt_rs + j / m.block_size];
         if (blk < 0 || blk >= m.num_blocks) continue;
@@ -819,7 +833,7 @@ extern "C" int gen_rad_moe_shared_route(const RadArgs* a, RadStream stream) {
     if (!all_bf(lg, ow, bias) || !all_dt(RAD_F32, rw) || !all_dt(RAD_I32, oids, res)) return GEN_NO(RAD_E_DTYPE);
     const char* ms = gen_gets(a, "mode");
     const int is_sig = (ms && !strcmp(ms, "sigmoid")) ? 1 : 0;
-    if (!is_sig && (!ms || strcmp(ms, "softmax"))) return GEN_NO(RAD_E_INVAL);
+    if (!is_sig && ms && strcmp(ms, "softmax")) return GEN_NO(RAD_E_INVAL);
     const int64_t E = gen_geti_or(a, "n_expert", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0),
                   K = gen_geti_or(a, "top_k", 0), B = gen_geti_or(a, "draft_block", 0),
                   pr = gen_geti_or(a, "n_reserved", 0), n_res = res ? (pr > 0 ? pr : gen_numel(res) / 2) : pr,
@@ -838,7 +852,7 @@ extern "C" int gen_rad_moe_shared_route(const RadArgs* a, RadStream stream) {
     const MoeRouteMeta m{ (int32_t)l_rs, (int32_t)oi_rs, (int32_t)ow_rs, (int32_t)Mt, (int32_t)E, (int32_t)K,
                           (int32_t)out_k, (int32_t)B, (int32_t)n_res,
                           (float)gen_getf(a, "weight_power", 1.0), (float)gen_getf(a, "routed_scale", 1.0),
-                          bf_fl(lg), bf_fl(bias), bf_fl(ow), (uint8_t)is_sig, (uint8_t)gen_geti_or(a, "renorm", 1) };
+                          bf_fl(lg), bf_fl(bias), bf_fl(ow), (uint8_t)is_sig, (uint8_t)(gen_geti_or(a, "renorm", 1) != 0) };
     return GEN_EMIT(stream, k_moe_shared_route, dim3((unsigned)((Mt + B - 1) / B)), dim3(256), 0,
                     lg->data, ptr_of<const void>(bias), (const float*)rw->data,
                     ptr_of<const int32_t>(res), (int32_t*)oids->data, ow->data, m);
@@ -899,7 +913,7 @@ extern "C" int gen_rad_gdn_recurrent_draft(const RadArgs* a, RadStream stream) {
     const char* sf = gen_gets(a, "state_form");
     const int anc = (sf && !strcmp(sf, "anchor")) ? 1 : 0, nact = gen_act_code(a, "act", nullptr, 0);
     if (!anc && sf && strcmp(sf, "per_candidate")) return GEN_NO(RAD_E_UNSUPPORTED);
-    if (nact < 0) return GEN_NO(RAD_E_INVAL);
+    if (nact != 0 && nact != 1) return GEN_NO(RAD_E_INVAL);
     const int64_t K = gen_geti_or(a, "head_k", 0), V = gen_geti_or(a, "head_v", 0),
                   Hv = gen_geti_or(a, "n_head_v", v->rank >= 3 ? v->shape[v->rank - 2] : 0),
                   Tk = (Hv > 0 && V > 0) ? gen_numel(v) / (Hv * V) : 0,
@@ -1028,7 +1042,10 @@ extern "C" int gen_rad_ssd_update_tree(const RadArgs* a, RadStream s) {
     GEN_DT(par, RAD_I32);
     SsdSoloMeta m{};
     if (const int rc = parse_ssd_solo(a, 13, 0, &m); rc != RAD_OK) return GEN_NO(rc);
-    if (gen_numel(par) < m.T || !gen_contig(par)) return GEN_NO(RAD_E_SHAPE);
+    if (gen_numel(par) < m.T || !gen_contig(par) ||
+        (m.n_seq == 1 && m.T > 64) || (!m.verify && m.T > 64) ||
+        (m.verify && !m.anchor && m.width > 64))
+        return GEN_NO(RAD_E_SHAPE);
     const int32_t *na = ptr_of<const int32_t>(gen_opt(a, 10)), *in = ptr_of<const int32_t>(gen_opt(a, 11));
     if (m.anchor && m.verify)
         if (const int r1 = GEN_EMIT(s, k_ssd_tree_replay, dim3((unsigned)((int64_t)m.n_seq * m.H * ((m.P + 3) / 4))),
@@ -1102,6 +1119,7 @@ static int launch_attn_paged_fallback(const RadArgs* a, RadStream s, int expect_
                   rows = (qh > 0 && hd > 0) ? gen_numel(q) / (qh * hd) : 0;
     int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0;
     if (kvh <= 0 || n_seq <= 0 || rows <= 0 || max_blk <= 0 ||
+        (expect_tree && (gen_geti_or(a, "q_len", 0) > 64 || (!cu && rows / n_seq > 64) || (n_seq == 1 && rows > 64))) ||
         !headed3_strides(q, rows, qh, hd, &q_rs, &q_hs) || !headed3_strides(out, rows, qh, hd, &o_rs, &o_hs) ||
         (!cu && rows % n_seq) || (cu && (gen_numel(cu) < n_seq + 1 || !gen_contig(cu))) ||
         (tp && (gen_numel(tp) < rows || !gen_contig(tp))) || !gen_contig(su) ||

@@ -77,6 +77,7 @@ int Engine::solospec_prepare() {
     if (cfg_.solospec_adapter.empty()) return RAD_OK;
     if (cfg_.kld() || cfg_.calib()) { RAD_ERR("--solospec-adapter cannot be combined with --kld-record/--kld-ref/--calib-corpus"); return RAD_E_INVAL; }
     if (cfg_.kv_resident > 0) { RAD_ERR("--solospec-adapter cannot be combined with --kv-resident (KV streaming)"); return RAD_E_INVAL; }
+    if (cfg_.spec_ngram > 0) { RAD_ERR("--solospec-adapter cannot be combined with --spec-ngram"); return RAD_E_INVAL; }
     if (!arch_probe_.solospec_ok) {
         RAD_ERR("--solospec-adapter: architecture '%s' does not declare SoloSpec support", meta_.arch_id ? meta_.arch_id : "?");
         return RAD_E_UNSUPPORTED;
@@ -102,6 +103,14 @@ int Engine::solospec_prepare() {
         solospec_cfg_.tree_nodes = cfg_.n_spec + 1;
     if (cfg_.n_spec > (int)RAD_SCHED_MAX_SPEC) {
         RAD_ERR("solospec: verify draft count %d exceeds RAD_SCHED_MAX_SPEC (%d)", cfg_.n_spec, (int)RAD_SCHED_MAX_SPEC);
+        return RAD_E_INVAL;
+    }
+    const int64_t draft_tok_cap = cfg_.max_tok > 0
+        ? (cfg_.prefill_span > 1 ? std::min<int64_t>(cfg_.max_tok, prefill_shared_tok(cfg_)) : cfg_.max_tok)
+        : (cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0);
+    if (draft_tok_cap > 0 && draft_tok_cap < solospec_cfg_.block_size) {
+        RAD_ERR("solospec: effective draft token budget (%lld) is smaller than block_size (%d)",
+                (long long)draft_tok_cap, solospec_cfg_.block_size);
         return RAD_E_INVAL;
     }
     if (cfg_.max_tok > 0 && cfg_.max_tok < solospec_cfg_.carry_k) {
@@ -213,7 +222,12 @@ int Engine::solospec_init() {
         }
         std::vector<float> emb_probe((size_t)meta_.n_embd);
         std::string emb_err;
-        if (!solospec_fetch_embed(0, emb_probe.data(), meta_.n_embd, &emb_err)) {
+        bool emb_ok = false;
+        {
+            TpCardPause pause(rank_devices());
+            emb_ok = solospec_fetch_embed(0, emb_probe.data(), meta_.n_embd, &emb_err);
+        }
+        if (!emb_ok) {
             solospec_embed_.reset();
             RAD_ERR("solospec: LiteTree head cannot decode token embedding '%s'%s (use --solospec-tree off)",
                     emb_src.c_str(), emb_err.empty() ? "" : (": " + emb_err).c_str());
@@ -229,23 +243,26 @@ int Engine::solospec_init() {
     const int64_t max_tok = cfg_.max_tok > 0 ? cfg_.max_tok : solospec_max_rows_, carry_k = solospec_cfg_.carry_k;
     std::vector<int32_t> slot_fill((size_t)max_tok, solospec_lora_slot_), res_flat;
     for (const auto& [r, c] : solospec_cfg_.moe_reserved) { res_flat.push_back(r); res_flat.push_back(c); }
-    RAD_TRY(for_ranks(ranks_, [&](size_t, Rank& rk) -> int {
-        const RadStream st = rk.ctx.stream();
-        RAD_TRY(dev_alloc_copy(rk.d_solospec_lora_slot, slot_fill.data(), max_tok, RAD_MEM_DEVICE, st));
-        RAD_TRY(dev_alloc_copy(rk.d_solospec_carry_ids, (const int32_t*)nullptr, max_tok * carry_k, RAD_MEM_DEVICE, st));
-        RAD_TRY(dev_alloc_copy(rk.d_solospec_carry_w,   (const float*)nullptr,   max_tok * carry_k, RAD_MEM_DEVICE, st));
-        if (!solospec_cfg_.moe_row_weights.empty())
-            RAD_TRY(dev_alloc_copy(rk.d_solospec_row_weights, solospec_cfg_.moe_row_weights.data(), (int64_t)solospec_cfg_.moe_row_weights.size(), RAD_MEM_DEVICE, st));
-        if (!res_flat.empty())
-            RAD_TRY(dev_alloc_copy(rk.d_solospec_reserved, res_flat.data(), (int64_t)res_flat.size(), RAD_MEM_DEVICE, st));
-        const int64_t tk_n = solospec_max_rows_ * solospec_topk_k_;
-        RAD_TRY(dev_alloc_copy(rk.h_solospec_ids,  (const int32_t*)nullptr, tk_n, RAD_MEM_HOST_PINNED, st));
-        RAD_TRY(dev_alloc_copy(rk.h_solospec_vals, (const float*)nullptr,   tk_n, RAD_MEM_HOST_PINNED, st));
-        RAD_TRY(dev_alloc_copy(rk.h_solospec_lse,  (const float*)nullptr,   solospec_max_rows_, RAD_MEM_HOST_PINNED, st));
-        if (rk.index == 0 && solospec_litetree_.loaded())
-            RAD_TRY(dev_alloc_copy(rk.h_solospec_hidden, (const uint8_t*)nullptr, solospec_max_rows_ * meta_.n_embd * hid_elem_bytes(rk.program), RAD_MEM_HOST_PINNED, st));
-        return rad_stream_sync(st);
-    }));
+    {
+        TpCardPause pause(rank_devices());
+        RAD_TRY(for_ranks(ranks_, [&](size_t, Rank& rk) -> int {
+            const RadStream st = rk.ctx.stream();
+            RAD_TRY(dev_alloc_copy(rk.d_solospec_lora_slot, slot_fill.data(), max_tok, RAD_MEM_DEVICE, st));
+            RAD_TRY(dev_alloc_copy(rk.d_solospec_carry_ids, (const int32_t*)nullptr, max_tok * carry_k, RAD_MEM_DEVICE, st));
+            RAD_TRY(dev_alloc_copy(rk.d_solospec_carry_w,   (const float*)nullptr,   max_tok * carry_k, RAD_MEM_DEVICE, st));
+            if (!solospec_cfg_.moe_row_weights.empty())
+                RAD_TRY(dev_alloc_copy(rk.d_solospec_row_weights, solospec_cfg_.moe_row_weights.data(), (int64_t)solospec_cfg_.moe_row_weights.size(), RAD_MEM_DEVICE, st));
+            if (!res_flat.empty())
+                RAD_TRY(dev_alloc_copy(rk.d_solospec_reserved, res_flat.data(), (int64_t)res_flat.size(), RAD_MEM_DEVICE, st));
+            const int64_t tk_n = solospec_max_rows_ * solospec_topk_k_;
+            RAD_TRY(dev_alloc_copy(rk.h_solospec_ids,  (const int32_t*)nullptr, tk_n, RAD_MEM_HOST_PINNED, st));
+            RAD_TRY(dev_alloc_copy(rk.h_solospec_vals, (const float*)nullptr,   tk_n, RAD_MEM_HOST_PINNED, st));
+            RAD_TRY(dev_alloc_copy(rk.h_solospec_lse,  (const float*)nullptr,   solospec_max_rows_, RAD_MEM_HOST_PINNED, st));
+            if (rk.index == 0 && solospec_litetree_.loaded())
+                RAD_TRY(dev_alloc_copy(rk.h_solospec_hidden, (const uint8_t*)nullptr, solospec_max_rows_ * meta_.n_embd * hid_elem_bytes(rk.program), RAD_MEM_HOST_PINNED, st));
+            return rad_stream_sync(st);
+        }));
+    }
     solospec_h_carry_ids_.resize((size_t)(max_tok * carry_k));
     solospec_h_carry_w_.resize((size_t)(max_tok * carry_k));
     return RAD_OK;
@@ -337,16 +354,18 @@ bool Engine::solospec_fetch_embed(int32_t tid, float* dst, int64_t d_embed, std:
         if (tid >= se.cw.rows || d_embed != se.cw.cols) return false;
         return ckpt_rows_f32(se.cw, tid, 1, dst, why) == RAD_OK;
     }
+    int64_t row_off = 0;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& rk = *ranks_[ri];
         const rad_weight wh = rk.program.solospec_embed;
         if (wh == RAD_NULL_HANDLE || wh >= rk.program.weights.size()) continue;
         const WeightInfo& wi = rk.program.weights[wh];
         const int64_t rows = wi.decl.shape[0]; const uint32_t dt = wi.decl.dtype;
+        const int64_t lo = (wi.decl.shard == RAD_SHARD_ROW && ranks_.size() > 1)
+            ? (wi.shard_hi > wi.shard_lo ? wi.shard_lo : row_off) : 0;
+        if (wi.decl.shard == RAD_SHARD_ROW) row_off += rows;
         if (wi.decl.shape[1] != d_embed || !rad_enc_is(&wi.enc, "plain") || wi.enc.n_planes != 1 ||
             wi.enc.plane[0].dtype != dt || (dt != RAD_BF16 && dt != RAD_F16 && dt != RAD_F32)) continue;
-        const int64_t lo = (wi.decl.shard == RAD_SHARD_ROW && ranks_.size() > 1)
-            ? (wi.shard_hi > wi.shard_lo ? wi.shard_lo : (int64_t)ri * rows) : 0;
         if (tid < lo || tid >= lo + rows) continue;
         const auto* ptr = static_cast<const uint8_t*>(rk.ctx.weight_ptr(wh));
         if (!ptr) continue;
@@ -364,7 +383,11 @@ bool Engine::solospec_fetch_embed(int32_t tid, float* dst, int64_t d_embed, std:
 }
 
 int Engine::solospec_compact_tree(const StepPlan& plan, const StepOut& so) {
-    if (!solospec_cfg_.enabled || !plan.spec_is_tree || !slots_host_) return RAD_OK;
+    if (!solospec_cfg_.enabled || !plan.spec_is_tree) return RAD_OK;
+    if (!slots_host_) {
+        RAD_ERR("solospec: tree compaction requested without allocated step slots");
+        return RAD_E_STATE;
+    }
     const int64_t n_slot = std::max<int64_t>(cfg_.max_seqs, 1);
     std::memset(slots_host_, 0, (size_t)n_slot * sizeof(StepSlot));
     bool any = false;
@@ -379,6 +402,7 @@ int Engine::solospec_compact_tree(const StepPlan& plan, const StepOut& so) {
     }
     if (!any) return RAD_OK;
     RAD_TRY(for_ranks(ranks_, [&](size_t, Rank& rk) -> int {
+        if (!rk.step_slots) return RAD_E_STATE;
         return rad_memcpy_async(rk.step_slots, slots_host_, n_slot * (int64_t)sizeof(StepSlot), rk.ctx.stream());
     }));
     return tree_compact(-1);

@@ -32,6 +32,8 @@ public:
     int64_t d_embed() const { return d_embed_; }
     int64_t d_h() const { return d_h_; }
 
+    /* Not thread-safe: mutates the LRU projection cache (`lru_`, `cache_`); called exclusively
+     * from Engine's single scheduler/step thread (`run_solospec_draft`). */
     int score(int D, int K, const int32_t* cand_ids, const float* cand_lp, int32_t root_id,
               const float* hidden, const EmbedFetcher& fetch, std::vector<float>* out, std::string* err);
 
@@ -52,6 +54,7 @@ private:
 
     Schema  schema_ = Schema::None;
     int64_t d_embed_ = 0, d_h_ = 0, g_dim0_ = 0, g_dim1_ = 0, gh_dim0_ = 0, gh_dim1_ = 0, T_dim0_ = 0, T_dim1_ = 0;
+    bool    g_2d_ = false, g_1d_rank_ = false, gh_2d_ = false, gh_1d_rank_ = false, T_2d_ = false;
     int     D_head_ = 0, K_ = 0, R_ = 0, hid_ = 0, m_h_ = 0, mlp0_in_ = 0;
     float   scale_lp_ = 1.0f, scale_bi_ = 1.0f;
 

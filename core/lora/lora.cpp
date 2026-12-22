@@ -1171,7 +1171,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
     };
     auto build_candidates = [](const std::string& name) {
         std::vector<std::string> cand{ name };
-        for (size_t i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
             if (name.starts_with(kPrefixes[i])) {
                 const std::string tail = name.substr(std::strlen(kPrefixes[i]));
                 if (!tail.empty())

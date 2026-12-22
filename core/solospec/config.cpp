@@ -65,11 +65,12 @@ int parse_layer_index(const Json& item, int64_t n_layers, int32_t* out) {
         const std::string s = item.get<std::string>();
         const size_t dot = s.rfind('.');
         const std::string tail = dot == std::string::npos ? s : s.substr(dot + 1);
+        if (tail.empty()) return RAD_E_FORMAT;
         char* end = nullptr;
         v = std::strtoll(tail.c_str(), &end, 10);
-        if (!end || *end != '\0') return RAD_E_FORMAT;
+        if (!end || end == tail.c_str() || *end != '\0') return RAD_E_FORMAT;
     } else return RAD_E_FORMAT;
-    if (v < 0 || (n_layers > 0 && v >= n_layers)) return RAD_E_INVAL;
+    if (v < 0 || v > INT32_MAX || (n_layers > 0 && v >= n_layers)) return RAD_E_INVAL;
     *out = (int32_t)v;
     return RAD_OK;
 }
@@ -130,7 +131,11 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
         return fail(err, RAD_E_UNSUPPORTED, acfg_path + ": LoRA bias='" + s_tmp + "' is not supported");
 
     int r_val = 0;
-    if (j_int(acfg, "r", &r_val)) c.lora_rank = std::max(c.lora_rank, r_val);
+    if (acfg.contains("r")) {
+        if (!j_int(acfg, "r", &r_val) || r_val < 1 || r_val > 4096)
+            return fail(err, RAD_E_INVAL, acfg_path + ": invalid LoRA rank 'r'");
+        c.lora_rank = std::max(c.lora_rank, r_val);
+    }
     if (auto it = acfg.find("rank_pattern"); it != acfg.end() && it->is_object())
         for (auto kv = it->begin(); kv != it->end(); ++kv)
             if (kv.value().is_number_integer()) {
@@ -230,6 +235,8 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
     /* Draft-pass MoE routing */
     if (meta.n_expert > 1) {
         std::string mr; j_str(scfg, "moe_routing", &mr);
+        if (!mr.empty() && mr != "shared" && mr != "topk" && mr != "normal")
+            return fail(err, RAD_E_INVAL, "solospec: unknown moe_routing '" + mr + "'");
         int ss_topk = 0; j_int(scfg, "moe_top_k", &ss_topk); j_int(scfg, "draft_moe_topk", &ss_topk);
         if (j_int(scfg, "shared_moe_topk", &ss_topk) && mr.empty()) mr = "shared";
         if (mr == "shared" || ((is_qwen35 || is_qwen4 || is_nemo) && mr.empty())) {
@@ -242,21 +249,23 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
             return fail(err, RAD_E_INVAL, fmt("solospec: moe_topk %d outside [1, %lld]", c.moe_topk, (long long)max_mk));
         double pw = 1.0;
         if (j_dbl(scfg, "moe_shared_weight_power", &pw)) {
-            if (!std::isfinite(pw) || pw <= 0.0) return fail(err, RAD_E_INVAL, "solospec: moe_shared_weight_power must be finite > 0");
-            c.moe_power = (float)pw;
+            const float fpw = (float)pw;
+            if (!std::isfinite(fpw) || fpw <= 0.0f) return fail(err, RAD_E_INVAL, "solospec: moe_shared_weight_power must be finite > 0");
+            c.moe_power = fpw;
         }
         if (c.moe_mode == RAD_SOLOSPEC_MOE_SHARED) {
             if (auto it = scfg.find("moe_shared_row_weights"); it != scfg.end() && it->is_array()) {
                 double sum = 0.0;
                 for (const auto& v : *it) {
                     if (!v.is_number()) continue;
-                    const double w = v.get<double>();
-                    if (!std::isfinite(w) || w < 0.0) return fail(err, RAD_E_INVAL, "solospec: moe_shared_row_weights must be finite >= 0");
-                    c.moe_row_weights.push_back((float)w);
+                    const float fw = (float)v.get<double>();
+                    if (!std::isfinite(fw) || fw < 0.0f) return fail(err, RAD_E_INVAL, "solospec: moe_shared_row_weights must be finite >= 0");
+                    c.moe_row_weights.push_back(fw);
                 }
                 c.moe_row_weights.resize((size_t)c.block_size, c.moe_row_weights.empty() ? 1.0f : c.moe_row_weights.back());
-                for (float v : c.moe_row_weights) sum += v;
-                if (sum > 0.0) for (float& v : c.moe_row_weights) v = (float)(v / sum);
+                for (float v : c.moe_row_weights) sum += (double)v;
+                if (!std::isfinite(sum)) return fail(err, RAD_E_INVAL, "solospec: moe_shared_row_weights sum overflow");
+                if (sum > 0.0) for (float& v : c.moe_row_weights) v = (float)((double)v / sum);
             } else c.moe_row_weights = default_qwen_row_votes(c.block_size);
             if (auto it = scfg.find("moe_shared_reserved"); it != scfg.end() && it->is_array())
                 for (const auto& pair : *it)

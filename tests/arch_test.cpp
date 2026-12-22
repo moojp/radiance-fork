@@ -11342,6 +11342,10 @@ TEST(qwen35_fp8_dflash2_drafter_takes_a_power_of_two_block) {
         CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
         CHECK(find_b(b, "dflash_src") == nullptr);
         CHECK(find_b(b, "mtp_x") == nullptr);
+        /* Non-empty solospec_skip_layers must be refused rather than silently ignored. */
+        RadBuilder bs;
+        ctx.solospec_block = 8; ctx.solospec_carry_k = 4; ctx.solospec_skip_layers = "0";
+        CHECK_EQ(qwen35_fp8::declare(&bs, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
     }
 }
 

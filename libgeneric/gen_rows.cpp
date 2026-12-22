@@ -467,7 +467,7 @@ static const RadConstraint cSoloAttnNocausal[] = {
     C_IN("q_dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 f32 fp8_e4m3 i8"),
 };
 static const RadConstraint cSoloAttnTree[] = {
-    C_EQ("causal", 1), C_GE("head_dim", 16), C_LE("head_dim", 512), C_GE("gqa", 1), C_GE("block_size", 1),
+    C_EQ("causal", 1), C_LE("q_len", 64), C_GE("head_dim", 16), C_LE("head_dim", 512), C_GE("gqa", 1), C_GE("block_size", 1),
     C_IN("q_dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 f32 fp8_e4m3 i8"),
 };
 

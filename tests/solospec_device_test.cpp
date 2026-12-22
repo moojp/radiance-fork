@@ -203,6 +203,14 @@ void test_carry_topk_moe(const KernelPlugin& gen, const KernelPlugin& ref, RadSt
                                                           rad_pint("M", 3) }, s);
         if (rc_moe2 == RAD_OK) { std::fprintf(stderr, "FAIL moe_shared_route_oids_lt_k: expected error\n"); ++g_fail; }
         else pass("moe_shared_route_oids_lt_k", "rc", (double)rc_moe2);
+        /* Omitted mode must default to softmax (matching libref & libavx). */
+        GuardBuf mids_ok(RAD_I32, {3, 4}, s), mow_def(RAD_BF16, {3, 4}, s);
+        std::vector<RadTensor> tm_def = { lg.tensor(true), RadTensor{}, rwb.tensor(true), RadTensor{},
+                                          mids_ok.tensor(true), mow_def.tensor(true) };
+        const int rc_def = rad_launch(mk->launch, tm_def, { rad_pint("n_expert", 16), rad_pint("top_k", 4),
+                                                            rad_pint("draft_block", 3), rad_pint("M", 3) }, s);
+        if (rc_def != RAD_OK) { std::fprintf(stderr, "FAIL moe_shared_route_default_mode: rc=%d\n", rc_def); ++g_fail; }
+        else pass("moe_shared_route_default_mode", "rc", 0.0);
     }
 }
 
@@ -220,6 +228,7 @@ void test_gdn_and_ssd(const KernelPlugin& gen, const KernelPlugin& ref, RadStrea
         run_pair(gen, ref, "gdn_conv_draft_gen", "gdn_conv_draft", { x, w, b, {cs, true}, si, na, cub, {qd, qh}, {kd, kh}, {vd, vh} },
                  { rad_pint("head_k", K), rad_pint("head_v", V), rad_pint("conv_width", W) }, s, "gdn_conv_draft");
         cmp_f("gdn_conv_draft_q", RAD_BF16, qd.hptr(), qh.hptr(), (size_t)(T * Hg * K), 2e-2f);
+        cmp_f("gdn_conv_draft_k", RAD_BF16, kd.hptr(), kh.hptr(), (size_t)(T * Hg * K), 2e-2f);
         cmp_f("gdn_conv_draft_v", RAD_BF16, vd.hptr(), vh.hptr(), (size_t)(T * H * V), 2e-2f);
         cmp_ro("gdn_conv_draft_cs_ro", cs.hptr(), csv.data(), csv.size());
 
@@ -232,6 +241,7 @@ void test_gdn_and_ssd(const KernelPlugin& gen, const KernelPlugin& ref, RadStrea
                  { xw, w, b, {cs, true}, si, na, cub, {q4d, q4h}, {k4d, k4h}, {v4d, v4h} },
                  { rad_pint("head_k", K), rad_pint("head_v", V), rad_pint("conv_width", W) }, s, "gdn_conv_draft_wide_r4");
         cmp_f("gdn_conv_draft_wide_r4_q", RAD_BF16, q4d.hptr(), q4h.hptr(), (size_t)(T * Hg * K), 2e-2f);
+        cmp_f("gdn_conv_draft_wide_r4_k", RAD_BF16, k4d.hptr(), k4h.hptr(), (size_t)(T * Hg * K), 2e-2f);
         cmp_f("gdn_conv_draft_wide_r4_v", RAD_BF16, v4d.hptr(), v4h.hptr(), (size_t)(T * H * V), 2e-2f);
     }
     /* gdn_recurrent_draft: non-anchor & anchor */
@@ -283,6 +293,11 @@ void test_gdn_and_ssd(const KernelPlugin& gen, const KernelPlugin& ref, RadStrea
                                            cub.tensor(true), z.tensor(true), nw.tensor(true), obad.tensor(true) };
             if (rad_launch(rk->launch, t_o, bp, s) == RAD_OK) { std::fprintf(stderr, "FAIL gdn_rec_undersized_o\n"); ++g_fail; }
             else pass("gdn_rec_undersized_o", "rc", 1.0);
+            t_o[13] = od.tensor(true);
+            const std::vector<RadParam> bad_act = { rad_pint("head_k", K), rad_pint("head_v", V),
+                                                    rad_pint("n_head_v", Hv), rad_pstr("act", "relu") };
+            if (rad_launch(rk->launch, t_o, bad_act, s) == RAD_OK) { std::fprintf(stderr, "FAIL gdn_rec_bad_act\n"); ++g_fail; }
+            else pass("gdn_rec_bad_act", "rc", 1.0);
             t_o[13] = od.tensor(true);
             auto bp_sf = bp; bp_sf.push_back(rad_pstr("state_form", "bogus"));
             if (rad_launch(rk->launch, t_o, bp_sf, s) == RAD_OK) { std::fprintf(stderr, "FAIL gdn_rec_bad_sf\n"); ++g_fail; }
@@ -347,6 +362,26 @@ void test_gdn_and_ssd(const KernelPlugin& gen, const KernelPlugin& ref, RadStrea
                      { x, B, C, dt, al, dtb, ds, {std_, sth}, idxb, cub, nab, inb, parb, {od, oh} }, prm, s, tag);
             cmp_f(tag, RAD_BF16, od.hptr(), oh.hptr(), (size_t)(T*H*P), 3e-2f);
             cmp_f(tag, RAD_F32, std_.hptr(), sth.hptr(), stv.size(), 1e-4f);
+        }
+        /* ssd_update_tree must reject single-sequence T > 64 instead of silently returning RAD_OK. */
+        {
+            const int64_t T65 = 65;
+            const RadKernelInfo* sk = gen.row("ssd_update_tree_gen");
+            int32_t cu65[2] = {0, (int32_t)T65};
+            std::vector<int32_t> par65((size_t)T65, -2);
+            auto x65 = GuardBuf::rand(RAD_BF16, {T65,H,P}, s, rng), B65 = GuardBuf::rand(RAD_BF16, {T65,G,Nst}, s, rng),
+                 C65 = GuardBuf::rand(RAD_BF16, {T65,G,Nst}, s, rng), dt65 = GuardBuf::rand(RAD_BF16, {T65,H}, s, rng);
+            GuardBuf st65(RAD_F32, {slots,H,P,Nst}, s, stv.data()), cu65b(RAD_I32, {2}, s, cu65),
+                     par65b(RAD_I32, {T65}, s, par65.data()), o65(RAD_BF16, {T65,H,P}, s);
+            std::vector<RadTensor> ts65 = { x65.tensor(true), B65.tensor(true), C65.tensor(true), dt65.tensor(true),
+                                            al.tensor(true), dtb.tensor(true), ds.tensor(true), st65.tensor(true),
+                                            idxb.tensor(true), cu65b.tensor(true), nab.tensor(true), inb.tensor(true),
+                                            par65b.tensor(true), o65.tensor(true) };
+            const int rc65 = rad_launch(sk->launch, ts65, { rad_pint("heads", H), rad_pint("head_dim", P),
+                                                            rad_pint("d_state", Nst), rad_pint("groups", G),
+                                                            rad_pstr("mode", "prefill"), rad_pstr("state_form", "per_candidate") }, s);
+            if (rc65 == RAD_OK) { std::fprintf(stderr, "FAIL ssd_tree_over_64: expected error\n"); ++g_fail; }
+            else pass("ssd_tree_over_64", "rc", (double)rc65);
         }
     }
 }
@@ -451,6 +486,12 @@ void test_ple_ngram_and_attn(const KernelPlugin& gen, const KernelPlugin& ref, R
                                                           rad_pint("block_size", 4), rad_pint("causal", 1) }, s);
             if (rc_a == RAD_OK) { std::fprintf(stderr, "FAIL attn_tree_bad_head_shape\n"); ++g_fail; }
             else pass("attn_tree_bad_head_shape", "rc", (double)rc_a);
+            ta[7] = od.tensor(true);
+            const int rc_q65 = rad_launch(ak->launch, ta, { rad_pint("head_dim", 128), rad_pint("gqa", 2),
+                                                            rad_pint("block_size", 4), rad_pint("causal", 1),
+                                                            rad_pint("q_len", 65) }, s);
+            if (rc_q65 == RAD_OK) { std::fprintf(stderr, "FAIL attn_tree_qlen_over_64\n"); ++g_fail; }
+            else pass("attn_tree_qlen_over_64", "rc", (double)rc_q65);
         }
     }
 }

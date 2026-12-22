@@ -456,6 +456,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * attention, delta-net kernels and collectives run on bf16, and E4M3 activations exist only
      * between quant_act_fp8 and the GEMM that reads them. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(solospec_reject_skip_layers(ctx, "qwen35"));
 
 #if QWEN35_MOE
     if (meta->n_expert <= 0) {

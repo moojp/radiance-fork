@@ -40,14 +40,16 @@ inline int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{}; m.nm = Names(ctx->scope);
     Names& nm = m.nm; Geom& g = m.g;
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(solospec_reject_skip_layers(ctx, "qwen3"));
     RAD_ARCH_TRY(yarn_from(g, meta, "", g.head_dim));
     g.wadd = g.wadd_qk = 0.0f;
     g.native_fp = meta->quant && (!std::strcmp(meta->quant, "fp8_e4m3") || !std::strcmp(meta->quant, "fp8"));
     if (g.n_head_kv <= 0 || g.n_head % g.n_head_kv || (g.head_dim & 1)) return RAD_E_INVAL;
 
+    m.layers.resize((size_t)g.n_layer);
     bool trunk_i8 = false, trunk_i8h = false; int64_t trunk_g8 = RAD_SCALE_GROUP;
-    {
-        LinearQ probe_o{};
+    if (!m.layers.empty()) {
+        LinearQ& probe_o = m.layers[0].attn.o;
         RAD_ARCH_TRY(probe_o.probe(b, nm, g, nm.f("blk.0.attn_output"), { nm.ckpt("model.layers.0.self_attn.o_proj.weight") }));
         RadEncoding enc{};
         const bool known = weight_enc(b, nm.f("blk.0.attn_output.weight"), &enc);
@@ -120,7 +122,6 @@ inline int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     AttnQ::Wire aw{ m.x, m.h, m.qkv, m.k, 0, m.q, m.attn };
     MlpQ::Wire  mw{ m.x, m.h, m.gate_up, m.ffn };
-    m.layers.resize((size_t)g.n_layer);
     for (int l = 0; l < (int)g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.kv));
@@ -129,7 +130,6 @@ inline int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.q = nm.ckpt("model.layers.%d.self_attn.q_proj.weight", l); as.k = nm.ckpt("model.layers.%d.self_attn.k_proj.weight", l);
         as.v = nm.ckpt("model.layers.%d.self_attn.v_proj.weight", l); as.o = nm.ckpt("model.layers.%d.self_attn.o_proj.weight", l);
         as.q_norm = nm.ckpt("model.layers.%d.self_attn.q_norm.weight", l); as.k_norm = nm.ckpt("model.layers.%d.self_attn.k_norm.weight", l);
-        if (l == 0) lay.attn.o.mapped = true;
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, l, m.kv, g.head_dim, aw, as));
         MlpQ::Src ms{};
         ms.norm = nm.ckpt("model.layers.%d.post_attention_layernorm.weight", l);

@@ -268,6 +268,9 @@ int LiteTree::load(const std::string& path, int64_t exp_de, int64_t exp_dh, std:
             return fail(err, RAD_E_SHAPE, "litetree: canonical MLP / depth dimensions out of range");
         m_h_ = (int)mh64; K_ = (int)k64; D_head_ = (int)dh64;
         infer_2d(sh_g, &g_dim0_, &g_dim1_); infer_2d(sh_gh, &gh_dim0_, &gh_dim1_); infer_2d(sh_T, &T_dim0_, &T_dim1_);
+        g_2d_ = sh_g.size() >= 2;   g_1d_rank_  = !g_2d_  && sh_g.size() == 1  && sh_g[0] == R_  && sh_g[0] != D_head_;
+        gh_2d_ = sh_gh.size() >= 2; gh_1d_rank_ = !gh_2d_ && sh_gh.size() == 1 && sh_gh[0] == R_ && sh_gh[0] != D_head_;
+        T_2d_ = sh_T.size() >= 2;
         schema_ = Schema::Canonical;
     } else {
         std::vector<int64_t> sh_pe;
@@ -407,8 +410,8 @@ int LiteTree::score_canonical(int D, int K, const int32_t* cand_ids, const float
         }
         const float la_d = get_1d(log_a_, d), eq_d = get_1d(eq_, d), bn_d = get_1d(bn_, d);
         for (int r = 0; r < R_; ++r) {
-            const float g_dr  = g_dim1_ == R_  ? get_2d(g_,  g_dim0_,  g_dim1_,  d, r) : get_1d(g_,  g_.size()  == (size_t)R_ ? r : d);
-            const float gh_dr = gh_dim1_ == R_ ? get_2d(gh_, gh_dim0_, gh_dim1_, d, r) : get_1d(gh_, gh_.size() == (size_t)R_ ? r : d);
+            const float g_dr  = g_2d_  ? get_2d(g_,  g_dim0_,  g_dim1_,  d, r) : get_1d(g_,  g_1d_rank_  ? r : d);
+            const float gh_dr = gh_2d_ ? get_2d(gh_, gh_dim0_, gh_dim1_, d, r) : get_1d(gh_, gh_1d_rank_ ? r : d);
             q_mul[(size_t)r] = g_dr + mhd[r];
             q_add[(size_t)r] = gh_dr * hd[r];
         }
@@ -429,7 +432,7 @@ int LiteTree::score_canonical(int D, int K, const int32_t* cand_ids, const float
             }
             for (int o = 0; o < K + 2; ++o)
                 mlp_out[(size_t)o] = mlp2_b_[(size_t)o] + dot_f32(mlp2_w_.data() + (size_t)o * (size_t)hid_, act.data(), hid_);
-            const float a_scale = std::exp(la_d + mlp_out[(size_t)(K + 1)]);
+            const float a_scale = std::exp(std::clamp(la_d + mlp_out[(size_t)(K + 1)], -40.0f, 40.0f));
             for (int r = 0; r < R_; ++r) query[(size_t)r] = par_p->parent[(size_t)r] * q_mul[(size_t)r] + q_add[(size_t)r];
             for (int k = 0; k < K; ++k) {
                 const ProjEntry* cp = cproj[(size_t)(d * K + k)];
@@ -438,7 +441,7 @@ int LiteTree::score_canonical(int D, int K, const int32_t* cand_ids, const float
                     continue;
                 }
                 const float bi = dot_f32(query.data(), cp->child.data(), R_) * inv_sqrt_r;
-                const float t_dk = T_dim1_ == K ? get_2d(T_, T_dim0_, T_dim1_, d, k) : get_1d(T_, d);
+                const float t_dk = T_2d_ ? get_2d(T_, T_dim0_, T_dim1_, d, k) : get_1d(T_, d);
                 logits[(size_t)k] = a_scale * lp_d[k] + mlp_out[(size_t)k] + t_dk + nb_bonus[(size_t)k] + bi + (par_tok == ids_d[k] ? eq_d : 0.0f);
             }
             logits[(size_t)K] = absent[(size_t)d] + bn_d + mlp_out[(size_t)K];

@@ -1593,15 +1593,28 @@ inline void geom_solospec(Geom& g, const RadBuildCtx* c) {
     g.solospec_moe_power = c->solospec_moe_power > 0.0f ? c->solospec_moe_power : 1.0f;
     g.solospec_tree = c->solospec_tree; g.solospec_skip_layers = c->solospec_skip_layers;
 }
-inline bool solospec_skip_layer(const char* list, int layer) {
-    if (!list || !*list || layer < 0) return false;
-    bool found = false;
-    for_each_token(list, [&](const char* t, size_t) {
+inline int solospec_parse_skip_layers(const char* list, int64_t n_layer, std::vector<uint8_t>* out) {
+    if (!out) return RAD_E_INVAL;
+    out->assign((size_t)std::max<int64_t>(n_layer, 0), 0);
+    if (!list || !*list) return RAD_OK;
+    int rc = RAD_OK;
+    for_each_token(list, [&](const char* t, size_t len) {
+        if (len == 0) { rc = RAD_E_INVAL; return false; }
         char* end = nullptr;
-        if (std::strtol(t, &end, 10) == layer && end != t) { found = true; return false; }
+        const long long v = std::strtoll(t, &end, 10);
+        if (end != t + len || v < 0 || v >= n_layer) { rc = RAD_E_INVAL; return false; }
+        (*out)[(size_t)v] = 1;
         return true;
     });
-    return found;
+    return rc;
+}
+inline int solospec_reject_skip_layers(const RadBuildCtx* ctx, const char* arch) {
+    if (ctx && ctx->solospec_skip_layers && *ctx->solospec_skip_layers) {
+        fprintf(stderr, "radiance: %s: solospec skip_layers is not supported on this architecture\n",
+                arch ? arch : "arch");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
 }
 
 /* ================================================================== a vocab-sharded draft head */
@@ -2049,6 +2062,7 @@ struct SoloSpecCarry {
             !batch->solospec_carry_ids || !batch->solospec_carry_w || batch->solospec_carry_k <= 0)
             return false;
         const int64_t T = batch->n_tok, k = batch->solospec_carry_k;
+        if (k != K) { rad_step_fail(c, "solospec: carry_k mismatch between declare and step"); return true; }
         /* Shrunk shape_probe ArenaLevels floor at >= 256 rows (and always >= T); clamp the carry
          * chunk capacity to the live scratch row count so cm * k never exceeds the active level. */
         const int64_t live_cap = std::min<int64_t>(cap_rows, std::max<int64_t>(T, int64_t(256)));

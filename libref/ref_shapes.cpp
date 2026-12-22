@@ -407,7 +407,7 @@ static int ssd_shape_common(const RadParam* p, int n_p, int operand, const char*
     if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), H = G("heads"), P = G("head_dim"), N = G("d_state"), Gr = G("groups");
-    if (M < 1 || H < 1 || P < 1 || N < 1 || Gr < 1 || H % Gr) return RAD_E_UNSUPPORTED;
+    if (M < 1 || (tree && M > 64) || H < 1 || P < 1 || N < 1 || Gr < 1 || H % Gr) return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
     const int64_t history = (force_verify || (mode && !std::strcmp(mode, "verify"))) ? M : 1;
     Opd o;

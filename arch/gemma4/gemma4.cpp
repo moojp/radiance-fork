@@ -709,6 +709,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.max_logit_rows > ctx->max_tok) g.max_logit_rows = ctx->max_tok;
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     geom_solospec(g, ctx);
+    RAD_ARCH_TRY(solospec_reject_skip_layers(ctx, "gemma4"));
     g.rank  = ctx->rank;
     g.world = ctx->world_size > 0 ? ctx->world_size : 1;
     g.wire_exact = ctx->tp_wire_lossy ? 0 : 1;

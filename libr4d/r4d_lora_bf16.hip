@@ -1112,9 +1112,10 @@ static unsigned* shrink_ctr(const void* t, int64_t n, RadStream stream) {
     int64_t cap = 4096;
     {
         std::lock_guard<std::mutex> lk(g_shrink_mu);
-        ShrinkBlocks& b = g_shrink[key];
-        if (!b.all.empty() && b.cap >= n) return b.all.back();
-        if (!b.all.empty()) cap = 2 * b.cap;
+        if (auto it = g_shrink.find(key); it != g_shrink.end() && !it->second.all.empty()) {
+            if (it->second.cap >= n) return it->second.all.back();
+            cap = 2 * it->second.cap;
+        }
     }
     while (cap < n) cap *= 2;
     void* p = nullptr;

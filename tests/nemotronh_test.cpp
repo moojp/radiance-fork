@@ -649,6 +649,14 @@ TEST(nemotronh_draft_head_off_omits_lilicorr) {
     REQUIRE_EQ(nemotronh::declare(&b, &meta, &ctx), RAD_OK);
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
     CHECK_EQ(buf_named(b, "dflash_src"), 0);
+    /* Pre-parsed solospec_skip_layers rejects malformed/out-of-range tokens and accepts valid layers. */
+    ctx.solospec_block = 8; ctx.solospec_carry_k = 4;
+    for (const char* bad : { "0x", "999", "-1" }) {
+        RadBuilder bs; ctx.solospec_skip_layers = bad;
+        CHECK_EQ(nemotronh::declare(&bs, &meta, &ctx), RAD_E_INVAL);
+    }
+    RadBuilder bok; ctx.solospec_skip_layers = "0 2";
+    REQUIRE_EQ(nemotronh::declare(&bok, &meta, &ctx), RAD_OK);
 }
 
 RAD_TEST_MAIN()

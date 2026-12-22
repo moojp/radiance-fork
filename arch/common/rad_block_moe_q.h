@@ -1484,11 +1484,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     RAD_NOWEIGHTS),
                 {w.logits}, {w.ids, w.ew});
     }
-    if (!c.ext_router)
+    if (!c.ext_router) {
         op_shared_route = solospec_moe_declare(
             b, g, c.rows, c.n_expert_all, c.top_k, c.sigmoid_router, c.norm_topk, c.route_scale,
             c.sigmoid_router ? "f32" : g.dtype, c.sigmoid_router ? glm_router.correction : 0,
             w.logits, w.ids, w.ew, &solo_topk, &solo_block);
+        if (g.solospec_block > 0 &&
+            (g.solospec_moe_mode == RAD_SOLOSPEC_MOE_TOPK || g.solospec_moe_mode == RAD_SOLOSPEC_MOE_SHARED) &&
+            !op_shared_route)
+            return RAD_E_UNSUPPORTED;
+    }
     /* Protected experts are sorted last (`protect`); layers without them declare no protect
      * list, so it is the last parameter and cut off. */
     const int n_prot = prot_list ? 1 : 0;

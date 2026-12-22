@@ -1368,6 +1368,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{};
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(solospec_reject_skip_layers(ctx, "gemma4_bf16"));
 
     if (meta->n_expert > 0) {
         fprintf(stderr, "radiance: gemma4_bf16 refuses a checkpoint with %lld experts; that is not this arch\n",

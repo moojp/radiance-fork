@@ -422,6 +422,7 @@ struct Model {
     const char* head_type = nullptr;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
     SoloSpecCarry solospec_carry{};
+    std::vector<uint8_t> skip_layer;
     /* The vision encoder (C-RADIO and its projector) and the scatter of its rows over the token
      * embeddings they replace. */
     Radio radio{};
@@ -897,6 +898,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(solospec_parse_skip_layers(g.solospec_skip_layers, s.n_layer, &m.skip_layer));
     const char* const bb = s.is_standalone ? "backbone" : "language_model.backbone";
     const char* const hsrc = s.is_standalone ? "lm_head.weight" : "language_model.lm_head.weight";
 
@@ -1272,7 +1274,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     for (const auto& l : m.layers) {
         const int li = (int)(&l - m.layers.data());
-        if (solo_draft && solospec_skip_layer(m.g.solospec_skip_layers, li)) continue;
+        if (solo_draft && (size_t)li < m.skip_layer.size() && m.skip_layer[(size_t)li]) continue;
         if (l.kind == kAttn) {
             l.attn.step(c, batch);
         } else {

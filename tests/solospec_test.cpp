@@ -174,6 +174,27 @@ TEST(solospec_config_covers_all_six_families_regex_targets_and_litetree_discover
         Json bad_mk = rss; bad_mk["moe_routing"] = "shared"; bad_mk["moe_top_k"] = 70;
         REQUIRE(tiny::write_text(regd + "/solospec_config.json", bad_mk.dump(2)));
         CHECK_EQ(solospec::load_config(ur, mk_meta(4, 16, 320, 128, 8), "qwen4exp", nullptr, true, &out, &err), RAD_E_INVAL);
+        /* Regressions: r > 4096, empty/trailing-dot skip_layers, unknown moe_routing, float overflow/underflow */
+        for (const char* bad_sl : { "", "layers." }) {
+            Json bsl = rss; bsl["skip_layers"] = { bad_sl };
+            REQUIRE(tiny::write_text(regd + "/solospec_config.json", bsl.dump(2)));
+            CHECK_EQ(solospec::load_config(ur, mk_meta(4, 16, 320, 128, 8), "nemotronh", nullptr, true, &out, &err), RAD_E_INVAL);
+        }
+        Json bmr = rss; bmr["moe_routing"] = "bogus";
+        REQUIRE(tiny::write_text(regd + "/solospec_config.json", bmr.dump(2)));
+        CHECK_EQ(solospec::load_config(ur, mk_meta(4, 16, 320, 128, 8), "qwen4exp", nullptr, true, &out, &err), RAD_E_INVAL);
+        for (double bp : { 1e300, 1e-300 }) {
+            Json bpw = rss; bpw["moe_routing"] = "shared"; bpw["moe_shared_weight_power"] = bp;
+            REQUIRE(tiny::write_text(regd + "/solospec_config.json", bpw.dump(2)));
+            CHECK_EQ(solospec::load_config(ur, mk_meta(4, 16, 320, 128, 8), "qwen4exp", nullptr, true, &out, &err), RAD_E_INVAL);
+        }
+        Json brw = rss; brw["moe_routing"] = "shared"; brw["moe_shared_row_weights"] = { 1e300, 1.0 };
+        REQUIRE(tiny::write_text(regd + "/solospec_config.json", brw.dump(2)));
+        CHECK_EQ(solospec::load_config(ur, mk_meta(4, 16, 320, 128, 8), "qwen4exp", nullptr, true, &out, &err), RAD_E_INVAL);
+        const std::string badr = mk_dir(td.path, "bad_r");
+        REQUIRE(write_adapter(badr, lora_cfg({"q_proj"}, 8192, 16), { {"base_model.model.model.layers.0.self_attn.q_proj",{16,16}} }, 8));
+        solospec::UserOpts ubr; ubr.adapter_dir = badr; ubr.mask_token = 10;
+        CHECK_EQ(solospec::load_config(ubr, fm, "qwen3", nullptr, true, &out, &err), RAD_E_INVAL);
     }
 }
 
@@ -282,6 +303,13 @@ TEST(solospec_lora_prefix_normalization_row_slice_and_fwht128_parity) {
         CHECK(sf[0].fwht128_input && !sp[0].fwht128_input);
         REQUIRE_EQ(lora::load_adapter(fwd, sp, (int)r, &ip, &pkp, &why), RAD_OK);
         REQUIRE_EQ(lora::load_adapter(fwd, sf, (int)r, &ifw, &pkf, &why), RAD_OK);
+        /* Prefixless adapter module name ('layers.0...') must match prefixed base ('model.decoder.layers.0...'). */
+        const std::string pfx0 = mk_dir(td.path, "pfx0_ad");
+        REQUIRE(write_adapter(pfx0, lora_cfg({"q_proj"}, r, 8),
+                              { {"base_model.model.layers.0.self_attn.q_proj", {N, K}} }, r, 0.25f, 54));
+        std::vector<lora::PackedSite> pk0; lora::AdapterInfo i0;
+        REQUIRE_EQ(lora::load_adapter(pfx0, sp, (int)r, &i0, &pk0, &why), RAD_OK);
+        CHECK(i0.absent.empty() && pk0.size() == 1);
         tiny::Rng rng(99); std::vector<float> x(K); fill_u(x, rng); std::vector<float> xh = x;
         for (int len = 1; len < 128; len <<= 1)
             for (int i = 0; i < 128; i += 2 * len)
@@ -575,4 +603,37 @@ TEST(solospec_litetree_schema_a_schema_b_and_stock_tree_invariants) {
     check_tree(prop, 99, 7);
     for (int i = 0; i < 4; ++i) CHECK(prop.parents[1+i] == 0 && prop.tokens[1+i] == 3+i);
     CHECK(prop.parents[5] == 1 && prop.tokens[5] == 7 && prop.parents[6] == 1 && prop.tokens[6] == 8);
+
+    /* (d) Regressions: Canonical D_head == R 1D [D_head] g/gh depth indexing + a_scale exp clamp (no +inf*0 NaN) */
+    {
+        REQUIRE(write_lt_a(td.path + "/dr_eq.safetensors", d_emb, d_h, D, 4, 16, D, K, 303, 0.0f));
+        auto ts_eq = tiny::read_safetensors(td.path + "/dr_eq.safetensors");
+        for (auto& t : ts_eq) {
+            if (t.name == "g" || t.name == "gh") {
+                t.shape = { D };
+                t.bytes.resize((size_t)D * sizeof(float));
+                for (int i = 0; i < D; ++i) {
+                    const float v = (t.name == "g" ? 0.5f : 0.25f) * (float)(i + 1);
+                    std::memcpy(t.bytes.data() + (size_t)i * sizeof(float), &v, sizeof(float));
+                }
+            } else if (t.name == "log_a") {
+                for (size_t i = 0; i < t.bytes.size(); i += sizeof(float)) {
+                    const float v = 120.0f;
+                    std::memcpy(t.bytes.data() + i, &v, sizeof(float));
+                }
+            }
+        }
+        REQUIRE(tiny::write_safetensors(td.path + "/dr_eq_1d.safetensors", ts_eq));
+        solospec::LiteTree lt_eq;
+        REQUIRE_EQ(lt_eq.load(td.path + "/dr_eq_1d.safetensors", d_emb, d_h, &err), RAD_OK);
+        /* Set cand_lp[0] = 0.0f (100% probability): unclamped exp(120) * 0.0f would produce NaN -> -inf. */
+        std::vector<float> zero_lp = cand_lp;
+        zero_lp[0] = 0.0f;
+        std::vector<float> seq;
+        REQUIRE_EQ(lt_eq.score(D, K, cand_ids.data(), zero_lp.data(), 1, hidden.data(), fetcher, &seq, &err), RAD_OK);
+        for (float v : seq) CHECK(std::isfinite(v) && v <= 1e-4f);
+        /* Top candidate (k=0, lp=0.0f) must stay the highest-scored child at d=0, slot=K. */
+        const float* row0 = seq.data() + (size_t)K * (size_t)K;
+        for (int k = 1; k < K; ++k) CHECK(row0[0] > row0[k]);
+    }
 }

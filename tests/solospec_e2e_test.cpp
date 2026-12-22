@@ -496,4 +496,15 @@ TEST(solospec_e2e_qwen3_dense_chain_tree_rejections_and_eos) {
         REQUIRE(write_adapter(qa, lora_cfg({"o_proj"}), qmods, 4, 0.05f, 18, &ss));
         check_parity("qwen3_iq8r_chain", qrad, { "--solospec-adapter", qa, "--solospec-tree", "off" }, prompt, 16);
     }
+    /* Startup refusals: --spec-ngram conflict & --max-num-batched-tokens < block_size */
+    for (const std::vector<std::string>& bad : {
+            std::vector<std::string>{ "--no-prefix-cache", "--max-num-seqs", "2", "--max-model-len", "512",
+                                      "--max-num-batched-tokens", "256", "--solospec-adapter", adir,
+                                      "--spec-ngram", "4" },
+            std::vector<std::string>{ "--no-prefix-cache", "--max-num-seqs", "2", "--max-model-len", "512",
+                                      "--max-num-batched-tokens", "4", "--solospec-adapter", adir,
+                                      "--solospec-block-size", "6", "--solospec-carry-k", "2" } }) {
+        std::string rlog;
+        CHECK(tiny::run(decision_e2e::engine_argv(model, bad), decision_e2e::engine_env(), &rlog, 30) != 0);
+    }
 }
