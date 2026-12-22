@@ -11898,9 +11898,11 @@ Caches store(const Plugin& pl, const char* what, int kf, int64_t NE, int64_t n, 
     return c;
 }
 
+/* NE must not be a multiple of the factor, or several entries share a block and the card may store
+ * them in any order. */
 std::vector<int32_t> perm_of(int64_t NE) {
     std::vector<int32_t> p((size_t)NE);
-    for (int64_t e = 0; e < NE; ++e) p[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+    for (int64_t e = 0; e < NE; ++e) p[(size_t)e] = (int32_t)((e * 11 + 3) % NE);
     return p;
 }
 
