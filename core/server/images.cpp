@@ -8,7 +8,8 @@
  * and composited on white by the conditioning network's; a model may size each copy by its short
  * edge instead. A model with a minimum generation area makes a smaller image on a canvas of that
  * area at its aspect and resizes it back. With a mask, the first picture is repainted where the
- * mask is transparent; the rest is restored exactly after decoding.
+ * mask is transparent; the rest is restored exactly after decoding. `mask_feather` blurs the
+ * mask's edge by that many of the picture's pixels, and the seam is blended over it instead.
  *
  * Extensions, under vLLM-Omni's names: `seed`, `negative_prompt` with `true_cfg_scale`
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
@@ -58,6 +59,33 @@ namespace {
  * not exactly 255, so this model's own output stays opaque when edited. */
 constexpr uint8_t kTransparentBelow = 128;
 
+/* Per pixel of a mask, how much of it is repainted, 0..255: 255 where its alpha is below
+ * kTransparentBelow, else 0; with `feather`, box-blurred at that radius, so a straight edge fades
+ * linearly over 2 * feather + 1 pixels and a pixel farther than that from the mask stays 0. */
+std::vector<uint8_t> repaint_weights(const mm::FrameRGBA& m, int32_t feather) {
+    std::vector<uint8_t> out((size_t)m.w * m.h);
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i] = m.rgba[i * 4 + 3] < kTransparentBelow ? 255 : 0;
+    if (feather <= 0) return out;
+    std::vector<uint32_t> sum((size_t)std::max(m.w, m.h) + 1);
+    /* One direction: `lines` lines of `n` pixels, `step` apart within a line. The window shrinks
+     * at the picture's edge rather than reading past it. */
+    auto blur = [&](int32_t n, int32_t lines, size_t step, size_t line_step) {
+        for (int32_t l = 0; l < lines; ++l) {
+            uint8_t* p = out.data() + (size_t)l * line_step;
+            for (int32_t i = 0; i < n; ++i) sum[(size_t)i + 1] = sum[(size_t)i] + p[(size_t)i * step];
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t a = std::max(0, i - feather), b = std::min(n, i + feather + 1);
+                p[(size_t)i * step] = (uint8_t)((sum[(size_t)b] - sum[(size_t)a] +
+                                                 (uint32_t)(b - a) / 2) / (uint32_t)(b - a));
+            }
+        }
+    };
+    blur(m.w, m.h, 1, (size_t)m.w);
+    blur(m.h, m.w, (size_t)m.w, 1);
+    return out;
+}
+
 struct ImgReq {
     bool        edit = false;
     std::string prompt, negative;
@@ -75,13 +103,15 @@ struct ImgReq {
     std::vector<mm::FrameRGBA> images;
     bool        has_mask = false;
     mm::FrameRGBA mask;
+    int64_t     mask_feather = 0;   /* the blur radius, in the first picture's pixels */
     double      strength = 1.0;   /* gen::Request::strength */
 };
 
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
-                                  "output_compression", "width", "height", "priority" };
+                                  "output_compression", "width", "height", "priority",
+                                  "mask_feather" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
     if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" ||
         key == "strength")
@@ -293,7 +323,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
             "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority",
-            "strength" }, ep, &verr))
+            "strength", "mask_feather" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -558,6 +588,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     } else if (!files.empty() || have_mask) {
         return error_response(err_bad("image", "pictures go to /v1/images/edits"), req.peer);
     }
+    if (num("mask_feather", 0, 1024, &r.mask_feather) < 0)
+        return error_response(err_bad("mask_feather", "expected an integer in 0..1024"), req.peer);
+    if (r.mask_feather > 0 && !r.has_mask)
+        return error_response(err_bad("mask_feather", "a feather needs a mask"), req.peer);
     /* `auto`: an edit of a picture with transparency keeps it; anything else is opaque, since an
      * image generated without transparency has only decoder noise in its alpha. */
     if (r.background == "auto") {
@@ -799,9 +833,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                   req.peer);
         items.push_back(std::move(it));
     }
-    /* Repainting: the first picture at the output size, and per latent token the fraction of
-     * its ls x ls pixels the mask leaves transparent. Those are repainted, the rest kept. */
-    std::vector<uint8_t> keep_px, src_px;
+    /* Repainting: the first picture at the output size, and per latent token the mean of its
+     * ls x ls pixels' repaint weights (repaint_weights). Those are repainted, the rest kept. */
+    std::vector<uint8_t> paint_px, src_px;
     if (r.has_mask) {
         mm::FrameRGBA src, msk;
         mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
@@ -810,13 +844,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         g->inp_src = to_pixels(src, pch);
         const int32_t lw = r.w / (int32_t)ls, lh = r.h / (int32_t)ls;
         g->inp_mask.assign((size_t)lw * lh, 0.0f);
-        keep_px.assign((size_t)r.w * r.h, 0);
+        paint_px = repaint_weights(msk, (int32_t)std::lround((double)r.mask_feather * r.w /
+                                                              r.mask.w));
         for (int32_t y = 0; y < r.h; ++y)
-            for (int32_t x = 0; x < r.w; ++x) {
-                const bool edit_px = msk.rgba[((size_t)y * r.w + x) * 4 + 3] < kTransparentBelow;
-                keep_px[(size_t)y * r.w + x] = edit_px ? 0 : 1;
-                if (edit_px) g->inp_mask[(size_t)(y / ls) * lw + x / ls] += 1.0f;
-            }
+            for (int32_t x = 0; x < r.w; ++x)
+                g->inp_mask[(size_t)(y / ls) * lw + x / ls] +=
+                    paint_px[(size_t)y * r.w + x] / 255.0f;
         for (float& m : g->inp_mask) m /= (float)(ls * ls);
         src_px = std::move(src.rgba);
     } else if (r.strength < 1.0) {
@@ -1061,15 +1094,21 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, out_w = r.w, out_h = r.h,
+    auto encode = [fmt, comp, paint_px, src_px, flatten, outfill, out_w = r.w, out_h = r.h,
                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
         if (im.w != out_w || im.h != out_h) resize_back(&im, out_w, out_h);
         std::vector<uint8_t>& px = im.px;
         const size_t ch = (size_t)im.ch;
-        if (!keep_px.empty() && !im.preview)
-            for (size_t i = 0; i < keep_px.size(); ++i)
-                if (keep_px[i]) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+        if (!paint_px.empty() && !im.preview)
+            for (size_t i = 0; i < paint_px.size(); ++i) {
+                const uint32_t a = paint_px[i];
+                if (a == 0) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+                else if (a < 255)
+                    for (size_t c = 0; c < ch; ++c)
+                        px[i * ch + c] = (uint8_t)((px[i * ch + c] * a +
+                                                    src_px[i * 4 + c] * (255 - a) + 127) / 255);
+            }
         if (outfill.w && !im.preview) {
             /* Fade only across sides that border generated area; a side on the canvas boundary
              * keeps the source pixels as they are. */

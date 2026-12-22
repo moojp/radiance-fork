@@ -558,6 +558,42 @@ TEST(strength_starts_an_edit_from_its_first_picture) {
     CHECK_EQ(str_at(g["error"], "param"), std::string("strength"));
 }
 
+/* `mask_feather` blurs the mask's edge: the tokens either side of it are partly repainted, the
+ * seam is blended between the model's pixels and the picture's, and pixels farther than the
+ * radius from the mask are still the model's or the picture's exactly. A feather without a mask is
+ * refused. */
+TEST(mask_feather_weights_the_latent_mask_and_blends_the_seam) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    CHECK_EQ(json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]
+                 ["image_edit_mask_feather"], true);
+    json body = { { "prompt", "x" }, { "size", "64x64" }, { "mask_feather", 8 },
+                  { "image", data_url(png(64, 64, 255, 255)) },
+                  { "mask", data_url(png(64, 64, 0, 255)) } };
+    const HttpResponse res = s.post("/v1/images/edits", body);
+    REQUIRE_EQ(res.status, 200);
+    const std::vector<float>& m = s.last().inp_mask;
+    REQUIRE_EQ(m.size(), (size_t)16);
+    CHECK_EQ(m[0], 1.0f);
+    CHECK(m[1] > 0.5f && m[1] < 1.0f);
+    CHECK(m[2] > 0.0f && m[2] < 0.5f);
+    CHECK_EQ(m[3], 0.0f);
+    std::vector<uint8_t> file;
+    REQUIRE(base64_decode(json::parse(res.body)["data"][0]["b64_json"].get<std::string>(), &file));
+    mm::FrameRGBA out;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(file.data(), file.size(), 64 * 64, &out, &why), RAD_OK);
+    const auto red = [&](int x) { return (int)out.rgba[((size_t)10 * 64 + x) * 4]; };
+    CHECK_EQ(red(23), 0);
+    CHECK(red(28) > 0 && red(28) < red(32) && red(32) < red(36) && red(36) < 200);
+    CHECK_EQ(red(40), 200);
+    body.erase("mask");
+    const HttpResponse bad = s.post("/v1/images/edits", body);
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_feather"));
+}
+
 /* ================================================================== failures */
 
 /* The generator's refusal at submit is the client's 400 when it says the request can never run
