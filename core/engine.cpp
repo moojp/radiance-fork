@@ -3549,7 +3549,7 @@ void Engine::loan_tick(bool idle) {
     const int64_t spare = lead.kv.spare_tokens();
     const int64_t chunk = std::max<int64_t>(cfg_.max_tok, 1);
     int64_t offer = cur;
-    if (spare < cur || spare >= cur + chunk) offer = spare;
+    if (spare < cur || (spare >= cur + chunk && (idle || !sched_.prefill_active_locked()))) offer = spare;
     int64_t held = 0;
     for (auto& r : ranks_) held = std::max(held, r->mover.loan_held(Mover::kLendKV));
 

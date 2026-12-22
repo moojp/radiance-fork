@@ -49,6 +49,10 @@ struct IKVManager {
         *waiting_for_fleet = false;
         return ensure_from(seq, n, keep_from);
     }
+    virtual int prereclaim(uint64_t seq, int64_t n_tokens) {
+        (void)seq; (void)n_tokens;
+        return RAD_OK;
+    }
     /* After a committed step, a window group frees what no later query can read
      * (KVManager::trim_window). */
     virtual void trim_window(uint64_t seq, int64_t keep_from) { (void)seq; (void)keep_from; }
@@ -479,6 +483,7 @@ struct KVBinding final : IKVManager {
     int ensure_admission(uint64_t s, int64_t n, int64_t k, bool* waiting) override {
         return m->ensure(s, n, k, waiting);
     }
+    int prereclaim(uint64_t s, int64_t n) override { return m->prereclaim(s, n); }
     void trim_window(uint64_t s, int64_t k) override { m->trim_window(s, k); }
     int64_t runtime_window_tokens(int32_t g) const override { return m->runtime_window_tokens(g); }
     int  set_window(uint64_t s, int64_t lo, int64_t w) override { return m->set_window(s, lo, w); }
