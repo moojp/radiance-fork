@@ -3,7 +3,9 @@
  * Plugins are built apart from the engine, so a struct's layout is the contract: a field that moves
  * or changes size under one RAD_ABI_VERSION is read at the wrong offset by every plugin built
  * before it, and a field appended past a struct's end is read past the end of an older engine's
- * copy, so either bumps the version (rad_abi.h). The on-disk structs of rad_format.h (and the encoding records serialised into a
+ * copy, so either bumps the version (rad_abi.h) -- a change on a feature branch does not pick that
+ * number; the release that ships it assigns the number and regenerates abi_layout_table.h together
+ * with the bump. The on-disk structs of rad_format.h (and the encoding records serialised into a
  * container) are the .rad format itself.
  *
  * Checked: a C translation unit (abi_c_test.c, strict C11) lays every struct out as C++ does; every
