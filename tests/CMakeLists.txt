@@ -149,20 +149,22 @@ if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
   set_tests_properties(dsa_indexer_bench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
                        ENVIRONMENT "BENCH_REF=${RAD_PLUGIN_OUT}/kernels/libref.so")
 endif()
-# Their relayouts' shared vector loops, at every CPU level (kernelcommon/rad_hsimd.h), built for
-# these tests whether or not libr4d itself is.
+# Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
+# whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(r4d_hsimd_test ${CMAKE_SOURCE_DIR}/kernelcommon/rad_hsimd_kernels.cpp
-                       R4D_HSIMD_TEST_OBJS DEFINE RAD_HSIMD_LEVEL
-                       INCLUDES ${CMAKE_SOURCE_DIR}/kernelcommon)
+rad_simd_level_objects(r4d_hsimd_test ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd_kernels.cpp
+                       R4D_HSIMD_TEST_OBJS DEFINE R4D_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_SOURCE_DIR}/libr4d)
+rad_simd_level_objects(r3dh_hsimd_test ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd_kernels.cpp
+                       R3DH_HSIMD_TEST_OBJS DEFINE R3DH_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_SOURCE_DIR}/libr3d)
 add_library(rad_test_r4d_host STATIC
   ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
   ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp
-  ${CMAKE_SOURCE_DIR}/kernelcommon/rad_hsimd.cpp
+  ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd.cpp
   ${R4D_HSIMD_TEST_OBJS})
 target_include_directories(rad_test_r4d_host PUBLIC
-  ${CMAKE_SOURCE_DIR}/libr4d ${CMAKE_SOURCE_DIR}/kernelcommon
-  ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core)
+  ${CMAKE_SOURCE_DIR}/libr4d ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core)
 target_compile_options(rad_test_r4d_host PRIVATE -ffp-contract=off)
 
 # ref2va_pack_test checks the Ref2VA sequence packing (arch/minimaxh3/rad_ref2va_pack.cpp, a
@@ -470,10 +472,9 @@ foreach(t ${RAD_TESTS})
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
                              ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp
-                             ${CMAKE_SOURCE_DIR}/kernelcommon/rad_hsimd.cpp
-                             ${R4D_HSIMD_TEST_OBJS})
-    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d
-                                            ${CMAKE_SOURCE_DIR}/kernelcommon)
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd.cpp
+                             ${R3DH_HSIMD_TEST_OBJS})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
   elseif(n STREQUAL "r3d_iqr_selection_test")
     add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)

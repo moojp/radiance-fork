@@ -1,6 +1,6 @@
-/* rad_hsimd_kernels.cpp -- the per-level bodies behind rad_hsimd.h. Compiled once per level with
- * RAD_HSIMD_LEVEL=0..4 and matching -m flags (cmake/RadSimdLevels.cmake); names carry the level's
- * suffix and rad_hsimd.cpp holds the table. Every body moves bits and is exact: each level gives
+/* r4d_hsimd_kernels.cpp -- the per-level bodies behind r4d_hsimd.h. Compiled once per level with
+ * R4D_HSIMD_LEVEL=0..4 and matching -m flags (cmake/RadSimdLevels.cmake); names carry the level's
+ * suffix and r4d_hsimd.cpp holds the table. Every body moves bits and is exact: each level gives
  * the scalar level's bytes on every input.
  *
  * The trellis tile is three passes over a 16-row x 128-K unit, all in L1: each row's 128 B-bit
@@ -12,31 +12,31 @@
  * The w2a8 tile moves 2-bit codes within a row: each stored dword is four bytes of the row's unit
  * gathered and transposed as a 4 x 4 matrix of 2-bit fields, a shuffle and two delta swaps.
  */
-#include "rad_hsimd.h"
+#include "r4d_hsimd.h"
 
 #include <cstring>
 
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
 #include <immintrin.h>
 #endif
 
-#if   RAD_HSIMD_LEVEL == 0
-#define RAD_HSIMD_SUFFIX _sc
-#elif RAD_HSIMD_LEVEL == 1
-#define RAD_HSIMD_SUFFIX _s4
-#elif RAD_HSIMD_LEVEL == 2
-#define RAD_HSIMD_SUFFIX _v1
-#elif RAD_HSIMD_LEVEL == 3
-#define RAD_HSIMD_SUFFIX _v2
-#elif RAD_HSIMD_LEVEL == 4
-#define RAD_HSIMD_SUFFIX _v3
+#if   R4D_HSIMD_LEVEL == 0
+#define R4D_HSIMD_SUFFIX _sc
+#elif R4D_HSIMD_LEVEL == 1
+#define R4D_HSIMD_SUFFIX _s4
+#elif R4D_HSIMD_LEVEL == 2
+#define R4D_HSIMD_SUFFIX _v1
+#elif R4D_HSIMD_LEVEL == 3
+#define R4D_HSIMD_SUFFIX _v2
+#elif R4D_HSIMD_LEVEL == 4
+#define R4D_HSIMD_SUFFIX _v3
 #else
-#error "RAD_HSIMD_LEVEL out of range"
+#error "R4D_HSIMD_LEVEL out of range"
 #endif
 
-#define RAD_HSIMD_CAT2(a, b) a##b
-#define RAD_HSIMD_CAT(a, b)  RAD_HSIMD_CAT2(a, b)
-#define RAD_HSIMD_FN(name)   RAD_HSIMD_CAT(rad_hsimd_##name, RAD_HSIMD_SUFFIX)
+#define R4D_HSIMD_CAT2(a, b) a##b
+#define R4D_HSIMD_CAT(a, b)  R4D_HSIMD_CAT2(a, b)
+#define R4D_HSIMD_FN(name)   R4D_HSIMD_CAT(r4d_hsimd_##name, R4D_HSIMD_SUFFIX)
 
 namespace {
 
@@ -45,19 +45,19 @@ namespace {
  * reads each destination line in, which during a restore is DRAM traffic beside the drive's DMA.
  * The caller fences once (stream_fence) before the bytes are handed on. */
 inline bool stream_copy(uint8_t* d, const uint8_t* s, int64_t n) {
-#if RAD_HSIMD_LEVEL == 4
+#if R4D_HSIMD_LEVEL == 4
     if ((((uintptr_t)d | (uintptr_t)s | (uintptr_t)n) & 63) == 0) {
         for (int64_t i = 0; i < n; i += 64)
             _mm512_stream_si512((__m512i*)(d + i), _mm512_load_si512((const __m512i*)(s + i)));
         return true;
     }
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
     if ((((uintptr_t)d | (uintptr_t)s | (uintptr_t)n) & 31) == 0) {
         for (int64_t i = 0; i < n; i += 32)
             _mm256_stream_si256((__m256i*)(d + i), _mm256_load_si256((const __m256i*)(s + i)));
         return true;
     }
-#elif RAD_HSIMD_LEVEL >= 1
+#elif R4D_HSIMD_LEVEL >= 1
     if ((((uintptr_t)d | (uintptr_t)s | (uintptr_t)n) & 15) == 0) {
         for (int64_t i = 0; i < n; i += 16)
             _mm_stream_si128((__m128i*)(d + i), _mm_load_si128((const __m128i*)(s + i)));
@@ -70,7 +70,7 @@ inline bool stream_copy(uint8_t* d, const uint8_t* s, int64_t n) {
 
 /* Orders the streaming stores before whatever publishes the bytes. */
 inline void stream_fence(bool streamed) {
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
     if (streamed) _mm_sfence();
 #else
     (void)streamed;
@@ -111,7 +111,7 @@ void mw_scalar(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
  * input byte B[b], each from the input byte's low or high half. Forward, byte b takes element b
  * low and b + 4 high: A = (0, 0, 1, 1), B = (2, 2, 3, 3), odd bytes from the high halves. Back,
  * A = (0, 2, 0, 2), B = (1, 3, 1, 3), bytes 2 and 3 from the high halves. */
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
 inline int8_t mw_idx(int k, bool fwd) {   /* A's byte for output byte k of a 16-byte lane */
     const int dw = k & ~3, b = k & 3;
     return (int8_t)(dw + (fwd ? (b >> 1) : (b & 1) * 2));
@@ -124,7 +124,7 @@ inline bool mw_stream(const uint8_t* d, int64_t bytes, int vec) {
 }
 #endif
 
-#if RAD_HSIMD_LEVEL == 1 || RAD_HSIMD_LEVEL == 2
+#if R4D_HSIMD_LEVEL == 1 || R4D_HSIMD_LEVEL == 2
 void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
     alignas(16) int8_t t[16];
     for (int k = 0; k < 16; ++k) t[k] = mw_idx(k, fwd);
@@ -146,7 +146,7 @@ void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
     stream_fence(nt);
     mw_scalar(s + i, d + i, bytes - i, fwd);
 }
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
 void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
     alignas(32) int8_t t[32];
     for (int k = 0; k < 32; ++k) t[k] = mw_idx(k & 15, fwd);
@@ -168,7 +168,7 @@ void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
     stream_fence(nt);
     mw_scalar(s + i, d + i, bytes - i, fwd);
 }
-#elif RAD_HSIMD_LEVEL == 4
+#elif R4D_HSIMD_LEVEL == 4
 void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
     alignas(64) int8_t t[64];
     for (int k = 0; k < 64; ++k) t[k] = mw_idx(k & 15, fwd);
@@ -198,7 +198,7 @@ void mw_vec(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
 /* A row's codes for one unit: 128 codes, 16 B bytes. */
 constexpr int kCodes = 128;
 
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
 /* 128 codes of B bits from `s` to one byte each. */
 void unpack_row(const uint8_t* s, int B, uint8_t* u) {
     const uint64_t m = (1u << B) - 1u;
@@ -253,7 +253,7 @@ struct Lanes {
 };
 #endif
 
-#if RAD_HSIMD_LEVEL == 1 || RAD_HSIMD_LEVEL == 2
+#if R4D_HSIMD_LEVEL == 1 || R4D_HSIMD_LEVEL == 2
 inline __m128i unpack16(const Lanes& L, __m128i x) {
     x = _mm_shuffle_epi8(x, L.up_idx);
     x = _mm_or_si128(_mm_and_si128(x, L.m4), _mm_sll_epi64(_mm_srl_epi64(x, L.c4), L.c32));
@@ -293,7 +293,7 @@ void pack(const Lanes& L, const uint8_t* t, int n, int B, uint8_t* out) {
     for (int g = 0; g < n / 16; ++g)
         _mm_storeu_si128((__m128i*)(out + g * 2 * B), pack16(L, _mm_loadu_si128((const __m128i*)(t + g * 16))));
 }
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
 inline __m256i bc(__m128i x) { return _mm256_broadcastsi128_si256(x); }
 inline __m256i unpack32(const Lanes& L, __m256i x) {
     x = _mm256_shuffle_epi8(x, bc(L.up_idx));
@@ -340,7 +340,7 @@ void pack(const Lanes& L, const uint8_t* t, int n, int B, uint8_t* out) {
         _mm_storeu_si128((__m128i*)(out + (g + 1) * 2 * B), _mm256_extracti128_si256(x, 1));
     }
 }
-#elif RAD_HSIMD_LEVEL == 4
+#elif R4D_HSIMD_LEVEL == 4
 inline __m512i bc(__m128i x) { return _mm512_broadcast_i32x4(x); }
 inline __m512i unpack64(const Lanes& L, __m512i x) {
     x = _mm512_shuffle_epi8(x, bc(L.up_idx));
@@ -408,7 +408,7 @@ inline uint32_t w2_transpose(uint32_t x) {
     return x ^ t ^ (t << 12);
 }
 
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
 void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
     for (int64_t kb = 0; kb < kpb; ++kb, s += 32, o += 512)
         for (int lh = 0; lh < 2; ++lh)
@@ -426,7 +426,7 @@ void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
 inline __m128i w2_idx() { return _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15); }
 #endif
 
-#if RAD_HSIMD_LEVEL == 1 || RAD_HSIMD_LEVEL == 2
+#if R4D_HSIMD_LEVEL == 1 || R4D_HSIMD_LEVEL == 2
 inline __m128i w2_lane(__m128i x, __m128i idx) {
     x = _mm_shuffle_epi8(x, idx);
     __m128i t = _mm_and_si128(_mm_xor_si128(x, _mm_srli_epi32(x, 6)), _mm_set1_epi32(0x00CC00CC));
@@ -443,7 +443,7 @@ void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
         _mm_storeu_si128((__m128i*)(o + 256), _mm_unpackhi_epi64(a, b));
     }
 }
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
 void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
     const __m256i idx = _mm256_broadcastsi128_si256(w2_idx());
     const __m256i k6 = _mm256_set1_epi32(0x00CC00CC), k12 = _mm256_set1_epi32(0x0000F0F0);
@@ -459,7 +459,7 @@ void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
         _mm_storeu_si128((__m128i*)(o + 256), _mm256_extracti128_si256(x, 1));
     }
 }
-#elif RAD_HSIMD_LEVEL == 4
+#elif R4D_HSIMD_LEVEL == 4
 void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
     const __m512i idx = _mm512_broadcast_i32x4(w2_idx());
     const __m512i k6 = _mm512_set1_epi32(0x00CC00CC), k12 = _mm512_set1_epi32(0x0000F0F0);
@@ -499,7 +499,7 @@ void dt_scalar(const uint32_t* in, int64_t stride, int64_t c0, int64_t cols, uin
         for (int r = 0; r < 16; ++r) out[16 * c + r] = in[r * stride + c];
 }
 
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
 /* Rows 4g .. 4g + 3 of columns c .. c + 3: v[i] becomes column c + i of those rows. */
 inline void dt_4x4(const uint32_t* in, int64_t stride, int64_t c, int g, __m128i v[4]) {
     const uint32_t* p = in + 4 * g * stride + c;
@@ -516,7 +516,7 @@ inline void dt_4x4(const uint32_t* in, int64_t stride, int64_t c, int g, __m128i
 }
 #endif
 
-#if RAD_HSIMD_LEVEL == 1 || RAD_HSIMD_LEVEL == 2
+#if R4D_HSIMD_LEVEL == 1 || R4D_HSIMD_LEVEL == 2
 void dt_vec(const uint32_t* in, int64_t stride, int64_t cols, uint32_t* out) {
     int64_t c = 0;
     for (; c + 4 <= cols; c += 4)
@@ -527,7 +527,7 @@ void dt_vec(const uint32_t* in, int64_t stride, int64_t cols, uint32_t* out) {
         }
     dt_scalar(in, stride, c, cols, out);
 }
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
 /* Eight columns a step: the 4 x 4 transpose in each 128-bit lane, the high lane columns c + 4 ..
  * c + 7. */
 void dt_vec(const uint32_t* in, int64_t stride, int64_t cols, uint32_t* out) {
@@ -556,7 +556,7 @@ void dt_vec(const uint32_t* in, int64_t stride, int64_t cols, uint32_t* out) {
         }
     dt_scalar(in, stride, c, cols, out);
 }
-#elif RAD_HSIMD_LEVEL == 4
+#elif R4D_HSIMD_LEVEL == 4
 /* Four columns a step, each one whole 64-byte column of the tile: four 4 x 4 transposes, one per
  * group of rows, joined lane by lane. */
 void dt_vec(const uint32_t* in, int64_t stride, int64_t cols, uint32_t* out) {
@@ -584,7 +584,7 @@ void bt_scalar(const uint8_t* in, int64_t rows, int64_t cols, int64_t r0, int64_
         for (int64_t c = c0; c < c1; ++c) out[c * rows + r] = in[r * cols + c];
 }
 
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
 /* A 16 x 16 block at (r, c): four rounds of interleaving rows i and i + 8, as the trellis tile's
  * transpose (without its row reversal). */
 void bt_block(const uint8_t* in, int64_t rows, int64_t cols, int64_t r, int64_t c, uint8_t* out) {
@@ -601,7 +601,7 @@ void bt_block(const uint8_t* in, int64_t rows, int64_t cols, int64_t r, int64_t 
 }
 #endif
 
-#if RAD_HSIMD_LEVEL == 3 || RAD_HSIMD_LEVEL == 4
+#if R4D_HSIMD_LEVEL == 3 || R4D_HSIMD_LEVEL == 4
 /* Two 16 x 16 blocks side by side, one a 128-bit lane: rows r .. r + 15, columns c .. c + 31. */
 void bt_block2(const uint8_t* in, int64_t rows, int64_t cols, int64_t r, int64_t c, uint8_t* out) {
     __m256i x[16], y[16];
@@ -621,13 +621,13 @@ void bt_block2(const uint8_t* in, int64_t rows, int64_t cols, int64_t r, int64_t
 #endif
 
 void bt_run(const uint8_t* in, int64_t rows, int64_t cols, uint8_t* out) {
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
     bt_scalar(in, rows, cols, 0, rows, 0, cols, out);
 #else
     const int64_t R = rows / 16 * 16, C = cols / 16 * 16;
     for (int64_t r = 0; r < R; r += 16) {
         int64_t c = 0;
-#if RAD_HSIMD_LEVEL >= 3
+#if R4D_HSIMD_LEVEL >= 3
         for (; c + 32 <= C; c += 32) bt_block2(in, rows, cols, r, c, out);
 #endif
         for (; c < C; c += 16) bt_block(in, rows, cols, r, c, out);
@@ -639,37 +639,37 @@ void bt_run(const uint8_t* in, int64_t rows, int64_t cols, uint8_t* out) {
 
 }  // namespace
 
-extern "C" void RAD_HSIMD_FN(byte_transpose)(const uint8_t* in, int64_t rows, int64_t cols, uint8_t* out) {
+extern "C" void R4D_HSIMD_FN(byte_transpose)(const uint8_t* in, int64_t rows, int64_t cols, uint8_t* out) {
     bt_run(in, rows, cols, out);
 }
 
-extern "C" void RAD_HSIMD_FN(dword_transpose16)(const uint32_t* in, int64_t stride, int64_t cols,
+extern "C" void R4D_HSIMD_FN(dword_transpose16)(const uint32_t* in, int64_t stride, int64_t cols,
                                                 uint32_t* out) {
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
     dt_scalar(in, stride, 0, cols, out);
 #else
     dt_vec(in, stride, cols, out);
 #endif
 }
 
-extern "C" void RAD_HSIMD_FN(w2a8_tile)(const uint8_t* rows, int64_t rb, int64_t kpb, uint8_t* out) {
+extern "C" void R4D_HSIMD_FN(w2a8_tile)(const uint8_t* rows, int64_t rb, int64_t kpb, uint8_t* out) {
     for (int r = 0; r < 16; ++r) w2_row(rows + r * rb, kpb, out + 16 * r);
 }
 
-extern "C" void RAD_HSIMD_FN(moew4_permute)(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
-#if RAD_HSIMD_LEVEL == 0
+extern "C" void R4D_HSIMD_FN(moew4_permute)(const uint8_t* s, uint8_t* d, int64_t bytes, bool fwd) {
+#if R4D_HSIMD_LEVEL == 0
     mw_scalar(s, d, bytes, fwd);
 #else
     mw_vec(s, d, bytes, fwd);
 #endif
 }
 
-extern "C" void RAD_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, int B, int64_t nkb,
+extern "C" void R4D_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, int B, int64_t nkb,
                                                uint8_t* out) {
     alignas(64) uint8_t U[16][kCodes];
     alignas(64) uint8_t T[kCodes * 16];
     const int64_t per = 16 * B, ub = 256 * B;
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
     alignas(64) uint8_t pad[16 * 8 + 64];   /* a row's 16 B bytes with room to read past */
     alignas(64) uint8_t pk[256 * 8 + 64];   /* a unit with room to write past */
     const Lanes L(B);
@@ -678,7 +678,7 @@ extern "C" void RAD_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, 
     for (int64_t kb = 0; kb < nkb; ++kb) {
         for (int r = 0; r < 16; ++r) {
             const uint8_t* s = rows + r * rb + kb * per;
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
             unpack_row(s, B, U[r]);
 #else
             /* The vector unpack reads up to 16 bytes past a group; only the tile's last row of
@@ -691,14 +691,14 @@ extern "C" void RAD_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, 
 #endif
         }
         transpose_rev(U, T);
-#if RAD_HSIMD_LEVEL == 0
+#if R4D_HSIMD_LEVEL == 0
         pack(T, kCodes * 16, B, out + kb * ub);
 #else
         pack(L, T, kCodes * 16, B, pk);
         streamed |= stream_copy(out + kb * ub, pk, ub);
 #endif
     }
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
     stream_fence(streamed);
 #endif
 }
@@ -709,15 +709,15 @@ extern "C" void RAD_HSIMD_FN(iqr_trellis_tile)(const uint8_t* rows, int64_t rb, 
  * of a destination line are written by consecutive rows, so the line leaves whole. */
 template <bool kStream>
 inline void fp8_frag_body(const uint8_t* rows, int64_t K, int64_t ksuper, uint8_t* out) {
-#if RAD_HSIMD_LEVEL == 4
+#if R4D_HSIMD_LEVEL == 4
     const __m512i idx = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
 #endif
-#if RAD_HSIMD_LEVEL >= 3
+#if R4D_HSIMD_LEVEL >= 3
     auto put = [](uint8_t* d, __m256i v) {
         if (kStream) _mm256_stream_si256((__m256i*)d, v);
         else         _mm256_storeu_si256((__m256i*)d, v);
     };
-#elif RAD_HSIMD_LEVEL >= 1
+#elif R4D_HSIMD_LEVEL >= 1
     auto put = [](uint8_t* d, __m128i v) {
         if (kStream) _mm_stream_si128((__m128i*)d, v);
         else         _mm_storeu_si128((__m128i*)d, v);
@@ -729,16 +729,16 @@ inline void fp8_frag_body(const uint8_t* rows, int64_t K, int64_t ksuper, uint8_
             const uint8_t* s = rows + r * K + ks * 64;
             uint8_t* lo = t + 32 * r;
             uint8_t* hi = t + 32 * (16 + r);
-#if RAD_HSIMD_LEVEL == 4
+#if R4D_HSIMD_LEVEL == 4
             const __m512i x = _mm512_permutexvar_epi64(idx, _mm512_loadu_si512(s));
             put(lo, _mm512_castsi512_si256(x));
             put(hi, _mm512_extracti64x4_epi64(x, 1));
-#elif RAD_HSIMD_LEVEL == 3
+#elif R4D_HSIMD_LEVEL == 3
             const __m256i a = _mm256_permute4x64_epi64(_mm256_loadu_si256((const __m256i*)s), 0xD8);
             const __m256i b = _mm256_permute4x64_epi64(_mm256_loadu_si256((const __m256i*)(s + 32)), 0xD8);
             put(lo, _mm256_permute2x128_si256(a, b, 0x20));
             put(hi, _mm256_permute2x128_si256(a, b, 0x31));
-#elif RAD_HSIMD_LEVEL >= 1
+#elif R4D_HSIMD_LEVEL >= 1
             const __m128i a = _mm_loadu_si128((const __m128i*)s);
             const __m128i b = _mm_loadu_si128((const __m128i*)(s + 16));
             const __m128i c = _mm_loadu_si128((const __m128i*)(s + 32));
@@ -757,9 +757,9 @@ inline void fp8_frag_body(const uint8_t* rows, int64_t K, int64_t ksuper, uint8_
     }
 }
 
-extern "C" void RAD_HSIMD_FN(fp8_frag_tile)(const uint8_t* rows, int64_t K, int64_t ksuper,
+extern "C" void R4D_HSIMD_FN(fp8_frag_tile)(const uint8_t* rows, int64_t K, int64_t ksuper,
                                             uint8_t* out) {
-#if RAD_HSIMD_LEVEL >= 1
+#if R4D_HSIMD_LEVEL >= 1
     if (((uintptr_t)out & 63) == 0) {
         fp8_frag_body<true>(rows, K, ksuper, out);
         stream_fence(true);

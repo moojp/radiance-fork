@@ -7,8 +7,7 @@
  *   RAD_IQR_PFX               lowercase prefix (r4d, halo, r3dh)
  *   RAD_IQR_UPFX              uppercase prefix (R4D, HALO, R3DH)
  *   RAD_IQR_TAG_PFX           layout tag prefix string ("r4d", "r3dh")
- *   RAD_IQR_USE_HSIMD_PAR     1 when the plugin provides FN(par) and FN(hsimd) for the trellis
- *                             tile (r4d/r3dh), 0 for scalar fallback
+ *   RAD_IQR_USE_HSIMD_PAR     1 for r4d (r4d_par + r4d_hsimd), 0 for scalar fallback
  *   RAD_IQR_WITH_VOCAB        1 for r4d/halo/r3dh (embed/logits/vocab/moe hooks)
  *   RAD_IQR_HALO_EMBED_CHECK  1 for halo/r3dh's extra embed_form checks, 0 for r4d
  */
@@ -423,8 +422,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
         for (long long rt = lo; rt < hi; ++rt) {
             const uint8_t* rows = c0p + rt * 16 * rb;
             /* A trellis tile is a transpose of its codes, done a unit at a time in vector
-             * registers where the plugin supplies a host SIMD tile (r4d_hsimd/r3dh_hsimd), a
-             * scalar walk otherwise. */
+             * registers in libr4d (r4d_hsimd.h), a scalar walk here. */
             if (tr) {
 #if RAD_IQR_USE_HSIMD_PAR
                 RAD_IQR_FN(hsimd)::iqr_trellis_tile(rows, rb, B, g.nkb, d + rt * g.nkb * ub);

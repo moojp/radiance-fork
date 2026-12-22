@@ -293,15 +293,14 @@ list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
 list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
 
-# The IQR relayout's trellis transpose comes from the same shared host SIMD implementation libr4d
-# uses, compiled for each CPU instruction level and dispatched at runtime.
+# libr3d's own host SIMD implementation for the IQR relayout's trellis transpose, compiled for
+# each CPU instruction level and dispatched at runtime.
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(rad_hsimd_libr3d
-                       ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/rad_hsimd_kernels.cpp
-                       R3D_HSIMD_OBJS DEFINE RAD_HSIMD_LEVEL
-                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
-list(APPEND R3D_DECLARATION ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon/rad_hsimd.cpp
-                            ${R3D_HSIMD_OBJS})
+rad_simd_level_objects(r3dh_hsimd_libr3d
+                       ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels.cpp
+                       R3DH_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND R3D_DECLARATION r3dh_hsimd.cpp ${R3DH_HSIMD_OBJS})
 
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}

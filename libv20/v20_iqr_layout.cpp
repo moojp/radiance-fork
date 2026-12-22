@@ -339,7 +339,7 @@ struct BitOut {
 };
 
 /* Pack one 16-row tile of an IQR trellis weight into its `nkb` stored units (code section matches
- * kernelcommon/rad_hsimd_kernels.cpp:iqr_trellis_tile; unit stride `ub` reserves the trailing 256-byte
+ * libr4d/r4d_hsimd_kernels.cpp:iqr_trellis_tile; unit stride `ub` reserves the trailing 256-byte
  * inline continuation tail populated in Pass 2 of weight_relayout). */
 void iqr_trellis_tile_scalar(const uint8_t* rows, int64_t rb, int B, int64_t nkb, int64_t ub,
                              uint8_t* out) {
