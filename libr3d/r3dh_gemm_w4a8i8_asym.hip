@@ -1521,6 +1521,18 @@ extern "C" int r3dh_rad_gemm_w4a8i8_asym_g256(const RadArgs *a, RadStream s) {
         asp2 > INT32_MAX || ASUM->shape[1] < M)
         return R3DH_NO(RAD_E_SHAPE);
     const bool chain = r3dh_chain_small(a, 64);
+    // A partial 64-row tile can double the work on the widest projections.
+    // Retain the single-tile baseline for those tails and short Q projections.
+    if (M > 32 && M < 128 && M % 64 &&
+        ((K == 6656 && (N == 39936 || N == 4096)) || (K == 19968 && N == 6656))) {
+        const dim3 grid((N / 16 + 3) / 4, (M + 15) / 16);
+        hipLaunchKernelGGL((r3dh_gemm_w4a8i8_kernel<1, 4, HaloUnchained>), grid, dim3(128),
+                           0, (hipStream_t)(uintptr_t)s, (const uint8_t*)A->data, (const float*)AS->data,
+                           (const uint8_t*)B->data, BS->data, (const float*)ASUM->data,
+                           (__hip_bfloat16*)Y->data, (int)M, (int)K, (int)N, (int)ap, (int)asp,
+                           (int)N, (int)code_row, (int)asp2);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+    }
 
     // two columns per wave for the Muse G256 Gate/Up projection only.
     // The M=3 crossover and all other shapes retain the single-column dispatch.
