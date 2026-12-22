@@ -43,12 +43,22 @@
  *
  * Document d scores positions [score_from, n - 1): the logits at p predict token p + 1, and the
  * last token predicts nothing in the corpus. Its row r is row0 + p - score_from.
+ *
+ * Media (a model with a vision tower, served with --mm-max-patches > 0): a corpus line may carry
+ * "media": [image files], one for each "<__media__>" marker in its prompt, in order. Each marker
+ * becomes the processor's token run for its picture, as the server's chat path expands it, and
+ * the request carries the pictures, so the tower's rows replace the placeholders. Since the
+ * expansion's length is known only after processing, "score_tail": N scores the last N tokens
+ * (score_from = n - 1 - N) instead of a "score_from". The manifest names each document's files and
+ * where their runs start ("media", "media_at"); --kld-ref processes the files again and refuses a
+ * document whose runs come out different from the reference's tokens.
  */
 #pragma once
 #include "rad_core.h"
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +66,11 @@
 namespace rad {
 
 class Vocab;
+namespace mm { struct Item; struct PromptMedia; }
+
+/* A picture file processed for the model's tower: its token run and patches (core/mm). */
+using KldMediaPrep = std::function<int(const std::string& path, std::shared_ptr<mm::Item>* out,
+                                       std::string* why)>;
 
 /* One scoring entry's rows of a step: request `id`'s prompt positions [pos0, pos0 + n) are rows
  * [row0, row0 + n) of the block the engine copied back. */
@@ -83,6 +98,10 @@ public:
     Kld();
     ~Kld();
 
+    /* How a document's pictures are processed; set before open() when the program has a tower.
+     * Without it a corpus or reference with media is refused. */
+    void set_media(KldMediaPrep prep) { media_prep_ = std::move(prep); }
+
     /* Reads the corpus and creates DIR (record), or reads DIR's manifest and opens its rows (ref).
      * `model` names this run's model in the manifest and the report. */
     int open(const Config& cfg, std::shared_ptr<const Vocab> vocab, int64_t n_vocab,
@@ -103,6 +122,8 @@ public:
     const std::string& source(size_t d) const { return docs_[d].source; }
     /* Document d's tokens, and the request id the engine submits it under: d + 1. */
     std::vector<int32_t> tokens(size_t d) const;
+    /* Document d's pictures, placed in its tokens; null for a text document. */
+    std::shared_ptr<mm::PromptMedia> media(size_t d) const { return docs_[d].pm; }
     int64_t n_rows() const { return n_rows_; }
     int64_t rows_done() const { return done_n_.load(std::memory_order_relaxed); }
 
@@ -122,6 +143,9 @@ private:
         int64_t     n = 0;
         int64_t     score_from = 0;
         int64_t     row0 = 0;
+        std::vector<std::string> media;      /* picture files, in prompt order */
+        std::vector<int64_t>     media_at;   /* where each one's token run starts */
+        std::shared_ptr<mm::PromptMedia> pm;
         int64_t     rows() const { return n - 1 - score_from; }
     };
     struct Job {
@@ -132,6 +156,10 @@ private:
 
     int  load_corpus(const std::string& path, const std::shared_ptr<const Vocab>& vocab);
     int  load_ref(const std::string& dir);
+    /* A reference document's pictures (Doc::media) processed again into Doc::pm, each run
+     * checked against the reference's tokens at media_at. */
+    int  prepare_media(Doc& d, const std::string& where);
+    KldMediaPrep media_prep_;
     void size_rows();
     /* A worker's row-sized scratch: the f16 row (full form), the head and the head's marks
      * (sparse form). */

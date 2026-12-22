@@ -1434,7 +1434,8 @@ int Engine::declare() {
     RAD_TRY(lora_targets());
     /* KL mode measures the trunk (core/kld.h): a drafter writes no scored rows and a prefix hit
      * would skip positions the reference holds, so both are off, and an explicit depth is refused
-     * rather than ignored. The tower stays off the card; the corpus is text. */
+     * rather than ignored. The tower stays off the card unless --mm-max-patches is given: a corpus
+     * with pictures (core/kld.h) needs it. */
     if (cfg_.kld()) {
         if (cfg_.n_spec > 0) {
             RAD_ERR("--num-speculative-tokens %d: the KL mode scores the trunk's own rows and "
