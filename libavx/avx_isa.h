@@ -211,6 +211,7 @@ int         avx_par_force(int threads);
     /* ---- SoloSpec self-speculative execution (ABI 53) */                                       \
     X(solospec_carry_reduce) X(solospec_topk)       X(moe_shared_route)                           \
     X(gdn_conv_draft)        X(gdn_recurrent_draft) X(ssd_draft)            X(ssd_update_tree)    \
+    X(gdp_update_draft)                                                                           \
     X(ple_conv_bias_draft)   X(ple_conv_bias_tree)  X(ngram_ids_draft)      X(ngram_ids_tree)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link

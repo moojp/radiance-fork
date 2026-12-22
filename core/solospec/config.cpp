@@ -208,11 +208,12 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
                is_qwen4  = arch_id == "qwen4exp" || arch_id == "qwen4moe",
                is_qwen3  = arch_id == "qwen3",
                is_gemma4 = arch_id == "gemma4" || arch_id == "diffusiongemma",
-               is_nemo   = arch_id == "nemotronh";
+               is_nemo   = arch_id == "nemotronh",
+               is_ml5    = arch_id == "mistrallarge5";
 
     if (user.block_size > 0) c.block_size = user.block_size;
     else if (!j_int(scfg, "block_size", &c.block_size) && !j_int(scfg, "block_len", &c.block_size))
-        c.block_size = lt_depth > 0 ? lt_depth + 1 : (is_nemo ? 8 : (is_gemma4 ? 16 : 32));
+        c.block_size = lt_depth > 0 ? lt_depth + 1 : ((is_nemo || is_ml5) ? 8 : (is_gemma4 ? 16 : 32));
     if (c.block_size < 2 || c.block_size > 64)
         return fail(err, RAD_E_INVAL, fmt("solospec: block_size %d outside [2, 64]", c.block_size));
 
@@ -220,7 +221,13 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
     else if (!j_int(scfg, "mask_token_id", &c.mask_token_id)) {
         if (is_gemma4) { const int v = vocab_id(vocab, "<mask>"); c.mask_token_id = v >= 0 ? v : 4; }
         else if (is_nemo) c.mask_token_id = 18;
-        else if (is_qwen35 || is_qwen4 || is_qwen3) {
+        else if (is_ml5) {
+            int v = vocab_id(vocab, "<mask>");
+            if (v < 0) v = vocab_id(vocab, "[MASK]");
+            if (v < 0) v = vocab_id(vocab, "<|fim_pad|>");
+            if (v < 0) v = vocab_id(vocab, "<pad>");
+            c.mask_token_id = v >= 0 ? v : (int)std::max<int64_t>(0, meta.n_vocab - 1);
+        } else if (is_qwen35 || is_qwen4 || is_qwen3) {
             const int v = vocab_id(vocab, "<|fim_pad|>");
             c.mask_token_id = v >= 0 ? v : (meta.n_vocab > 248063 ? 248063 : (meta.n_vocab > 151661 ? 151661 : (int)std::max<int64_t>(0, meta.n_vocab - 1)));
         } else { const int v = vocab_id(vocab, "<|fim_pad|>"); c.mask_token_id = v >= 0 ? v : vocab_id(vocab, "<mask>"); }
@@ -233,18 +240,20 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
     if (c.carry_k < 1 || c.carry_k > 64) return fail(err, RAD_E_INVAL, fmt("solospec: carry_k %d outside [1, 64]", c.carry_k));
 
     /* Draft-pass MoE routing */
-    if (meta.n_expert > 1) {
+    const int64_t n_exp = meta.n_expert > 1 ? meta.n_expert : rad_meta_geti(&meta, "moe.num_experts", 0);
+    const int64_t n_exp_used = meta.n_expert_used > 0 ? meta.n_expert_used : rad_meta_geti(&meta, "moe.num_experts_per_tok", 0);
+    if (n_exp > 1) {
         std::string mr; j_str(scfg, "moe_routing", &mr);
         if (!mr.empty() && mr != "shared" && mr != "topk" && mr != "normal")
             return fail(err, RAD_E_INVAL, "solospec: unknown moe_routing '" + mr + "'");
         int ss_topk = 0; j_int(scfg, "moe_top_k", &ss_topk); j_int(scfg, "draft_moe_topk", &ss_topk);
         if (j_int(scfg, "shared_moe_topk", &ss_topk) && mr.empty()) mr = "shared";
-        if (mr == "shared" || ((is_qwen35 || is_qwen4 || is_nemo) && mr.empty())) {
-            c.moe_mode = RAD_SOLOSPEC_MOE_SHARED; c.moe_topk = ss_topk > 0 ? ss_topk : (int)meta.n_expert_used;
+        if (mr == "shared" || ((is_qwen35 || is_qwen4 || is_nemo || is_ml5) && mr.empty())) {
+            c.moe_mode = RAD_SOLOSPEC_MOE_SHARED; c.moe_topk = ss_topk > 0 ? ss_topk : (int)n_exp_used;
         } else if (mr == "topk" || (is_gemma4 && mr.empty())) {
-            c.moe_mode = RAD_SOLOSPEC_MOE_TOPK; c.moe_topk = ss_topk > 0 ? ss_topk : (meta.n_expert_used >= 8 ? 4 : (int)meta.n_expert_used);
-        } else { c.moe_mode = RAD_SOLOSPEC_MOE_NORMAL; c.moe_topk = (int)meta.n_expert_used; }
-        const int64_t max_mk = std::min<int64_t>(meta.n_expert, 64);
+            c.moe_mode = RAD_SOLOSPEC_MOE_TOPK; c.moe_topk = ss_topk > 0 ? ss_topk : (n_exp_used >= 8 ? 4 : (int)n_exp_used);
+        } else { c.moe_mode = RAD_SOLOSPEC_MOE_NORMAL; c.moe_topk = (int)n_exp_used; }
+        const int64_t max_mk = std::min<int64_t>(n_exp, 64);
         if (c.moe_topk < 1 || c.moe_topk > (int)max_mk)
             return fail(err, RAD_E_INVAL, fmt("solospec: moe_topk %d outside [1, %lld]", c.moe_topk, (long long)max_mk));
         double pw = 1.0;
@@ -271,7 +280,7 @@ int load_config(const UserOpts& user, const RadModelMeta& meta, const std::strin
                 for (const auto& pair : *it)
                     if (pair.is_array() && pair.size() == 2 && pair[0].is_number_integer() && pair[1].is_number_integer()) {
                         const int64_t row = pair[0].get<int64_t>(), cnt = pair[1].get<int64_t>();
-                        if (row >= 0 && row < c.block_size && cnt > 0 && cnt <= meta.n_expert)
+                        if (row >= 0 && row < c.block_size && cnt > 0 && cnt <= n_exp)
                             c.moe_reserved.push_back({ (int32_t)row, (int32_t)cnt });
                     }
         } else if (c.moe_mode == RAD_SOLOSPEC_MOE_TOPK) c.moe_row_weights.assign(1, 1.0f);

@@ -527,6 +527,7 @@ REF_OP_DECL(ref_moe_shared_route);
 REF_OP_DECL(ref_gdn_conv_draft);
 REF_OP_DECL(ref_gdn_recurrent_draft);
 REF_OP_DECL(ref_ssd_draft);
+REF_OP_DECL(ref_gdp_update_draft);
 REF_OP_DECL(ref_ssd_update_tree);
 REF_OP_DECL(ref_ple_conv_bias_draft);
 REF_OP_DECL(ref_ple_conv_bias_tree);

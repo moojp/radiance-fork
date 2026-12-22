@@ -470,14 +470,15 @@ extern "C" int rad_lora_source_targeted(RadBuilder* b, const char* src) {
     const std::string leaf = dot == std::string::npos ? mod : mod.substr(dot + 1);
     auto excluded = [&]() {
         if (leaf == "embed_tokens" || leaf == "lm_head") return true;
-        static const char* tower[] = { "visual", "vision_tower", "vision_model", "audio_tower",
-                                        "audio_model", "embed_vision", "embed_audio",
-                                        "multi_modal_projector", "mm_projector" };
+        static const char* tower[] = { "visual", "vision_tower", "vision_model", "vision_encoder",
+                                        "audio_tower", "audio_model", "embed_vision", "embed_audio",
+                                        "multi_modal_projector", "mm_projector",
+                                        "patch_merger", "vision_language_adapter" };
         for (size_t at = 0; at < s.size();) {
             size_t d = s.find('.', at);
             if (d == std::string::npos) d = s.size();
             const std::string c = s.substr(at, d - at);
-            if (at == 0 && (c == "mtp" || c == "draft")) return true;
+            if (at == 0 && (c == "mtp" || c == "mtp_layers" || c == "draft")) return true;
             for (const char* t : tower) if (c == t) return true;
             if (d == s.size()) break;
             at = d + 1;

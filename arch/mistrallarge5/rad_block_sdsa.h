@@ -123,6 +123,7 @@ struct Sdsa {
         rad_buf slots = 0;   /* [T, 2048]  selected core-cache slots, -1 padded */
         rad_buf length = 0;  /* [T] */
         rad_buf cu_step = 0, cu_part = 0;   /* the sliced scoring's shifted cu_seqlens */
+        rad_buf pos_draft = 0;              /* [T] i32 SoloSpec draft positions (base + W - 1), caller-owned */
         ActQ    attn{};      /* [T, local_q] attention output */
     };
 
@@ -145,7 +146,7 @@ struct Sdsa {
     QuantAct   qin_quant{}, attn_quant{};
     rad_weight w_qn_w = 0, w_qn_b = 0, w_kn_w = 0, w_kn_b = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
-    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
+    rad_op op_gate = 0, op_score = 0, op_select = 0, op_score_draft = 0, op_select_draft = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
@@ -495,6 +496,32 @@ struct Sdsa {
             RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(pos_pruned)));
             RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(pos_pruned)));
         }
+        op_score_draft = op_select_draft = 0;
+        if (g.solospec_block > 0) {
+            if (!w.pos_draft || g.solospec_block >= kTopk) return RAD_E_INVAL;
+            op_score_draft = rw(b, RAD_OP(b, "dsa_token_score",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kIdxDim),
+                                                     RAD_INT("heads", idx_heads),
+                                                     RAD_INT("window", g.solospec_block),
+                                                     RAD_INT("block_size", kKvBlock),
+                                                     RAD_INT("seqs", g.max_seqs),
+                                                     RAD_STR("dtype", "fp8_e4m3")),
+                                          RAD_NOWEIGHTS),
+                                { w.iqq, w.iqs, w.gate, w.pos_draft }, { w.scores });
+            op_select_draft = rw(b, RAD_OP(b, "dsa_token_select",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                      RAD_INT("topk", kTopk - g.solospec_block),
+                                                      RAD_INT("window", g.solospec_block),
+                                                      RAD_INT("block_size", core_bs),
+                                                      RAD_INT("seqs", g.max_seqs)),
+                                           RAD_NOWEIGHTS),
+                                 { w.scores, w.pos_draft }, { w.slots, w.length });
+            if (!op_score_draft || !op_select_draft) return RAD_E_UNSUPPORTED;
+            if (multi_chunk) {
+                RAD_ARCH_TRY(rad_op_reads(b, op_score_draft, RAD_BUFS(w.cu_part)));
+                RAD_ARCH_TRY(rad_op_reads(b, op_select_draft, RAD_BUFS(w.cu_part)));
+            }
+        }
 
         /* 6. The attention over the selected slots (§3), then wo. The query heads are this rank's
          * columns of qkv, read in place. */
@@ -623,6 +650,12 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
+        const bool ss_draft = batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC;
+        if (ss_draft && (!op_score_draft || !op_select_draft || !w.pos_draft ||
+                         batch->solospec_block != g.solospec_block || T != S * g.solospec_block)) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: invalid SoloSpec draft pass state or block geometry");
+            return;
+        }
         const bool take_all = (live_cols <= kTopk);
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
@@ -639,21 +672,35 @@ struct Sdsa {
                         brows(w.iqs, T * idx_heads));
         }
 
-        /* 4. Indexer key into its cache (always populated for future longer steps), and gate. */
-        idx_wkw.step(ctx, w.in, w.kw, T);
-        RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
-                    praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                    RAD_W(w_kn_w), RAD_W(w_kn_b),
-                    take_all ? RAD_NONE : bcol(w.kw, kIdxDim, idx_heads, T),
-                    take_all ? RAD_NONE : brows(w.gate, T));
+        /* 4. Indexer key into its cache (always populated on normal passes for future longer
+         * steps), and gate. On SoloSpec draft passes, the indexer cache stays read-only:
+         * window == W keeps scoring strictly on committed prefix keys [0, base), so op_idx_store
+         * is skipped and only w.gate is projected when !take_all. */
+        if (ss_draft) {
+            if (!take_all) {
+                idx_wkw.step(ctx, w.in, w.kw, T);
+                RAD_ISSUE_N(ctx, op_gate, T, bcol(w.kw, kIdxDim, idx_heads, T), brows(w.gate, T));
+            }
+        } else {
+            idx_wkw.step(ctx, w.in, w.kw, T);
+            RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
+                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                        RAD_W(w_kn_w), RAD_W(w_kn_b),
+                        take_all ? RAD_NONE : bcol(w.kw, kIdxDim, idx_heads, T),
+                        take_all ? RAD_NONE : brows(w.gate, T));
+        }
 
-        /* 5. Score and select: when live_cols <= kTopk, select emits all causal slots directly
-         * without scoring. Otherwise pack rows tightly into the flat 1D score buffer using
-         * live_cols, capped to kScoreL3Bytes so scores stay L3-resident between score and select. */
+        /* 5. Score and select: when live_cols <= kTopk, select emits all causal (or bidirectional
+         * block on SoloSpec draft) slots directly without scoring. Otherwise pack rows tightly
+         * into the flat 1D score buffer using live_cols, capped to kScoreL3Bytes so scores stay
+         * L3-resident between score and select. */
+        const rad_op score_op = ss_draft ? op_score_draft : op_score;
+        const rad_op select_op = ss_draft ? op_select_draft : op_select;
+        const RadOperand pos_all = ss_draft ? brows(w.pos_draft, T) : praw(batch->positions, RAD_I32, T);
         if (take_all) {
-            RAD_ISSUE_N(ctx, op_select, T, RAD_NONE,
+            RAD_ISSUE_N(ctx, select_op, T, RAD_NONE,
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
-                        praw(batch->positions, RAD_I32, T),
+                        pos_all,
                         praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.slots, T),
                         brows(w.length, T));
         } else {
@@ -666,14 +713,14 @@ struct Sdsa {
             const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
             if (T <= single_lim) {
                 const RadOperand sc = brows(w.scores, T * live_cols);
-                RAD_ISSUE_N(ctx, op_score, T, brows(w.iqq, T * idx_heads), brows(w.iqs, T * idx_heads),
+                RAD_ISSUE_N(ctx, score_op, T, brows(w.iqq, T * idx_heads), brows(w.iqs, T * idx_heads),
                             brows(w.gate, T), kv_cache(caches.index, layer),
                             praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
-                            praw(batch->positions, RAD_I32, T),
+                            pos_all,
                             praw(batch->cu_seqlens, RAD_I32, S + 1), sc, RAD_NONE);
-                RAD_ISSUE_N(ctx, op_select, T, sc,
+                RAD_ISSUE_N(ctx, select_op, T, sc,
                             praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
-                            praw(batch->positions, RAD_I32, T),
+                            pos_all,
                             praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.slots, T),
                             brows(w.length, T));
             } else {
@@ -691,16 +738,19 @@ struct Sdsa {
                     const RadOperand cu_opd = (S > 1 && r0 > 0)
                         ? brows(w.cu_part, S + 1)
                         : praw(batch->cu_seqlens, RAD_I32, S + 1);
+                    const RadOperand pos_opd = ss_draft
+                        ? brow_slice(w.pos_draft, r0, rn, 1)
+                        : praw(batch->positions + r0, RAD_I32, rn);
                     const RadOperand sc = brows(w.scores, rn * live_cols);
-                    RAD_ISSUE_N(ctx, op_score, rn,
+                    RAD_ISSUE_N(ctx, score_op, rn,
                                 brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
                                 brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
                                 brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
-                                praw(batch->positions + r0, RAD_I32, rn), cu_opd, sc, RAD_NONE);
-                    RAD_ISSUE_N(ctx, op_select, rn, sc,
+                                pos_opd, cu_opd, sc, RAD_NONE);
+                    RAD_ISSUE_N(ctx, select_op, rn, sc,
                                 praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
-                                praw(batch->positions + r0, RAD_I32, rn), cu_opd,
+                                pos_opd, cu_opd,
                                 brow_slice(w.slots, r0, rn, kTopk), brow_slice(w.length, r0, rn, 1));
                 }
             }

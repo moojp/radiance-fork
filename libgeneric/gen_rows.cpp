@@ -453,13 +453,18 @@ static const RadConstraint cSoloCarry[] = { C_GE("M", 1), C_GE("n_embd", 1), C_G
 static const RadConstraint cSoloTopk[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 static const RadConstraint cSoloMoeShared[] = {
     C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 1024), C_GE("top_k", 1), C_LE("top_k", 64),
-    C_GE("draft_block", 1), C_LE("draft_block", 64), C_IN("mode", "softmax sigmoid"), C_IN("dtype", "bf16 f32"),
+    C_GE("draft_block", 1), C_LE("draft_block", 64), C_IN("mode", "softmax sigmoid sigmoid_logit"), C_IN("dtype", "bf16 f32"),
 };
 static const RadConstraint cSoloGdnConv[] = { C_GE("head_k", 1), C_GE("head_v", 1), C_GE("conv_width", 1), C_LE("conv_width", 16) };
 static const RadConstraint cSoloGdnRec[] = { C_GE("head_k", 1), C_LE("head_k", 128), C_GE("head_v", 1), C_LE("head_v", 128) };
 static const RadConstraint cSoloSsd[] = {
     C_GE("M", 1), C_GE("heads", 1), C_GE("head_dim", 1), C_LE("head_dim", 256),
     C_GE("d_state", 1), C_LE("d_state", 128), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cSoloGdp[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_LE("heads", 65535),
+    C_GE("head_k", 1), C_LE("head_k", 128), C_GE("head_v", 1), C_LE("head_v", 128),
+    C_GE("householder", 1), C_LE("householder", 4), C_IN("mode", "verify draft prefill"), C_IN("dtype", "bf16 f32"),
 };
 static const RadConstraint cSoloPleConv[] = { C_GE("n", 1), C_GE("width", 1), C_LE("width", 8), C_GE("dilation", 1), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cSoloAttnNocausal[] = {
@@ -2496,6 +2501,9 @@ ROW_DEV_NOTUNE("ssd_draft_gen", "ssd_draft", "gdn",
 ROW_DEV_NOTUNE("ssd_update_tree_gen", "ssd_update_tree", "gdn",
     "tree-verify form of ssd_update", "head_dim <= 256, d_state <= 128, tree q_len <= 64",
     "bf16/f32 activations, f32 state, i32 spec_parent", GEN_PRIO_ONLY, cSoloSsd, gen_rad_ssd_update_tree),
+ROW_DEV_NOTUNE("gdp_update_draft_gen", "gdp_update_draft", "gdn",
+    "read-only SoloSpec draft form of gdp_update", "head_k <= 128, head_v <= 128, householder 1..4, any q_len",
+    "bf16/f32 activations, f32 state", GEN_PRIO_ONLY, cSoloGdp, gen_rad_gdp_update_draft),
 ROW_DEV_NOTUNE("ple_conv_bias_draft_gen", "ple_conv_bias_draft", "norm",
     "read-only SoloSpec draft form of ple_conv_bias", "width <= 8, (width-1)*dilation <= 64",
     "bf16/f32 activations and conv_state", GEN_PRIO_ONLY, cSoloPleConv, gen_rad_ple_conv_bias_draft),

@@ -2135,16 +2135,20 @@ inline void solospec_attn_issue(RadCtx* c, const RadBatch* batch, rad_kvgroup kv
 inline rad_op solospec_moe_declare(RadBuilder* b, const Geom& g, int64_t max_rows, int64_t n_expert,
                                    int64_t top_k, bool is_sig, int norm_topk, double route_scale,
                                    const char* dtype, rad_weight w_corr, rad_buf b_logits,
-                                   rad_buf b_ids, rad_buf b_ew, int64_t* out_topk, int64_t* out_block) {
+                                   rad_buf b_ids, rad_buf b_ew, int64_t* out_topk, int64_t* out_block,
+                                   const char* router_score = nullptr) {
     if (g.solospec_block <= 0 ||
         (g.solospec_moe_mode != RAD_SOLOSPEC_MOE_SHARED && g.solospec_moe_mode != RAD_SOLOSPEC_MOE_TOPK))
         return 0;
     *out_topk = (g.solospec_moe_topk > 0 && g.solospec_moe_topk <= top_k && g.solospec_moe_topk <= n_expert)
                     ? g.solospec_moe_topk : top_k;
     *out_block = g.solospec_moe_mode == RAD_SOLOSPEC_MOE_TOPK ? 1 : g.solospec_block;
+    const char* mode = !is_sig ? "softmax"
+                               : (router_score && !std::strcmp(router_score, "sigmoid_logit") ? "sigmoid_logit"
+                                                                                              : "sigmoid");
     const RadParam mp[] = {
         RAD_RANGE("M", 1, max_rows), RAD_INT("n_expert", n_expert), RAD_INT("top_k", *out_topk),
-        RAD_INT("draft_block", *out_block), RAD_STR("mode", is_sig ? "sigmoid" : "softmax"),
+        RAD_INT("draft_block", *out_block), RAD_STR("mode", mode),
         RAD_INT("renorm", norm_topk), RAD_F64("weight_power", g.solospec_moe_power),
         RAD_F64("routed_scale", route_scale), RAD_INT("n_reserved", 0), RAD_STR("dtype", dtype),
     };

@@ -113,7 +113,8 @@ AVX_KERNEL(moe_shared_route) {
                   p_res = p_int(a, "n_reserved", 0), n_res = res ? (p_res > 0 ? p_res : numel(res) / 2) : p_res;
     const float w_power = p_f32(a, "weight_power", 1.0f), r_scale = p_f32(a, "routed_scale", 1.0f);
     const char* ms = p_str(a, "mode", "softmax");
-    const bool is_sig = ms && !std::strcmp(ms, "sigmoid");
+    const bool is_sig_logit = ms && !std::strcmp(ms, "sigmoid_logit");
+    const bool is_sig = is_sig_logit || (ms && !std::strcmp(ms, "sigmoid"));
     if (!is_sig && !(ms && !std::strcmp(ms, "softmax"))) return RAD_E_INVAL;
     if (E <= 0 || K <= 0 || K > E || B <= 0 || n_res < 0) return RAD_E_SHAPE;
     const int64_t M = band_rows(numel(lg) / E, p_int(a, "M", 0)),
@@ -135,7 +136,8 @@ AVX_KERNEL(moe_shared_route) {
             const float* lrow = in_row(lg, rowoff(lg, b0 + r, E), E, lscr);
             float* pr = probs.data() + (size_t)(r * E);
             if (is_sig) {
-                for (int64_t e = 0; e < E; ++e) pr[e] = act_sigmoid(lrow[e]);
+                for (int64_t e = 0; e < E; ++e)
+                    pr[e] = act_sigmoid(lrow[e] + (is_sig_logit && bias ? ldt(bias, e * bls) : 0.0f));
             } else {
                 float mx = -INFINITY, sum = 0.0f;
                 for (int64_t e = 0; e < E; ++e) mx = std::max(mx, lrow[e]);
@@ -145,7 +147,7 @@ AVX_KERNEL(moe_shared_route) {
             }
         }
         for (int64_t e = 0; e < E; ++e) {
-            float s = bias ? ldt(bias, e * bls) : 0.0f;
+            float s = (bias && !is_sig_logit) ? ldt(bias, e * bls) : 0.0f;
             for (int64_t r = 0; r < blen; ++r) s += probs[(size_t)(r * E + e)] * rw[(size_t)r];
             score[(size_t)e] = s;
         }
@@ -156,7 +158,8 @@ AVX_KERNEL(moe_shared_route) {
                 const int64_t rr = ldi(res, offlin(res, 2 * p)), cnt = ldi(res, offlin(res, 2 * p + 1));
                 if (rr < 0 || rr >= blen || cnt <= 0) continue;
                 const int64_t c = std::min(cnt, E);
-                for (int64_t e = 0; e < E; ++e) rsc[(size_t)e] = probs[(size_t)(rr * E + e)] + (bias ? ldt(bias, e * bls) : 0.0f);
+                for (int64_t e = 0; e < E; ++e)
+                    rsc[(size_t)e] = probs[(size_t)(rr * E + e)] + ((bias && !is_sig_logit) ? ldt(bias, e * bls) : 0.0f);
                 select_topk_f32(rsc.data(), E, c, own.data());
                 for (int64_t j = 0; j < c; ++j) if (own[(size_t)j] >= 0) bonus[(size_t)own[(size_t)j]] = 100.0f * (float)(n_res - p);
             }
@@ -180,7 +183,12 @@ AVX_KERNEL(moe_shared_route) {
                 for (int64_t j = 0; j < K; ++j) stt(ow, wb + j * wls, wrow[(size_t)j] * sc);
             } else {
                 float sum = 0.0f;
-                for (int64_t j = 0; j < K; ++j) sum += (wrow[(size_t)j] = chosen[(size_t)j] >= 0 ? probs[(size_t)(r * E + chosen[(size_t)j])] : 0.0f);
+                for (int64_t j = 0; j < K; ++j) {
+                    const int32_t e = chosen[(size_t)j];
+                    sum += (wrow[(size_t)j] = e < 0 ? 0.0f
+                                                    : (is_sig_logit ? act_sigmoid(ldt(lg, lb + (int64_t)e * lls))
+                                                                    : probs[(size_t)(r * E + e)]));
+                }
                 const float mult = renorm ? r_scale / (sum > 1e-9f ? sum : 1e-9f) : r_scale;
                 for (int64_t j = 0; j < K; ++j) stt(ow, wb + j * wls, wrow[(size_t)j] * mult);
             }

@@ -184,7 +184,8 @@ struct NemoChonkRelu2Mlp {
         act.silu_only = down_needs_x;
         act.relu2_round = false;
         RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, down_needs_x, false, clamp));
-        if (!down_needs_x && up.i8 && up.i8_rot && !up.iqr && !up.op_q &&
+        if (!down_needs_x && !rad_lora_source_targeted(b, src_up) &&
+            up.i8 && up.i8_rot && !up.iqr && !up.op_q &&
             up.w_dtype == RAD_I8 && up.ws_dtype == RAD_BF16 &&
             up.w_group == RAD_SCALE_GROUP && std::strcmp(up.qdt_name, "i8a8h") == 0 &&
             in.q8_fed && in.q8_rot && ff.q8_fed && ff.q8_rot &&
@@ -688,15 +689,17 @@ struct NemoChonkMoe {
         const char* lat_out = resolve_stem(b, nm, lat_out_buf);
         const char* sh_up   = resolve_stem(b, nm, sh_up_buf);
         const char* sh_dn   = resolve_stem(b, nm, sh_dn_buf);
+        const char* fc1_src = nm.ckpt("%s.routed_expert_down_proj.weight", pre);
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
+                                 { fc1_src },
                                  w.shortcut, w.lat.x));
         const Geom gl = mistrallarge5_expert_geom(g, s.latent);
         RAD_ARCH_TRY(lat_q.declare(b, gl, w.lat, s.latent));
         op_fc1_qfp8 = 0;
         fc1_qfp8_rows = 0;
-        if (!g.w_bf16 && fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
+        if (!g.w_bf16 && !rad_lora_source_targeted(b, fc1_src) &&
+            fc1.i8 && fc1.i8_rot && !fc1.iqr && !fc1.op_q &&
             fc1.w_dtype == RAD_I8 && fc1.ws_dtype == RAD_BF16 &&
             fc1.w_group == RAD_SCALE_GROUP && std::strcmp(fc1.qdt_name, "i8a8h") == 0 &&
             w.shortcut.q8_fed && w.shortcut.q8_rot &&

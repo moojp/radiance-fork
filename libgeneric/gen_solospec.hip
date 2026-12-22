@@ -181,7 +181,9 @@ void k_moe_shared_route(const void* __restrict__ logits, const void* __restrict_
 
     auto row_probs = [&](int64_t row) {
         if (m.is_sig) {
-            for (int e = tid; e < m.E; e += 256) s_tmp[e] = dev_sigmoid(ld_bf(logits, m.l_bf, row + e));
+            for (int e = tid; e < m.E; e += 256)
+                s_tmp[e] = dev_sigmoid(ld_bf(logits, m.l_bf, row + e) +
+                                       (m.is_sig == 2 && bias ? ld_bf(bias, m.b_bf, e) : 0.0f));
         } else {
             const float inv = blk_row_softmax(logits, m.l_bf, row, m.E, tid, s_tmp, s_red);
             for (int e = tid; e < m.E; e += 256) s_tmp[e] *= inv;
@@ -210,14 +212,14 @@ void k_moe_shared_route(const void* __restrict__ logits, const void* __restrict_
         for (int e = tid; e < m.E; e += 256) s_score[e] += s_tmp[e] * s_rw[r];
         __syncthreads();
     }
-    if (bias) { for (int e = tid; e < m.E; e += 256) s_score[e] += ld_bf(bias, m.b_bf, e); __syncthreads(); }
+    if (bias && m.is_sig != 2) { for (int e = tid; e < m.E; e += 256) s_score[e] += ld_bf(bias, m.b_bf, e); __syncthreads(); }
 
     if (reserved && m.n_res > 0) {
         for (int p = m.n_res - 1; p >= 0; --p) {
             const int32_t rr = reserved[2 * p], cnt = reserved[2 * p + 1];
             if (rr < 0 || rr >= blen || cnt <= 0) continue;
             row_probs((int64_t)(b0 + rr) * m.l_rs);
-            if (bias) { for (int e = tid; e < m.E; e += 256) s_tmp[e] += ld_bf(bias, m.b_bf, e); __syncthreads(); }
+            if (bias && m.is_sig != 2) { for (int e = tid; e < m.E; e += 256) s_tmp[e] += ld_bf(bias, m.b_bf, e); __syncthreads(); }
             pick_topk(s_tmp, cnt < m.E ? cnt : m.E, nullptr, 100.0f * (float)(m.n_res - p));
         }
         for (int e = tid; e < m.E; e += 256) s_score[e] += s_bonus[e];
@@ -595,7 +597,145 @@ void k_ssd_tree_scan(const void* __restrict__ x, const void* __restrict__ B,
     if (m.anchor && e == 0 && lane == 0) state[fb] = m.verify ? (float)q_len : 0.0f;
 }
 
-/* ================================================================== 8 & 9. ple_conv_bias_draft / tree */
+/* ================================================================== 8. gdp_update_draft */
+struct GdpDraftMeta {
+    int64_t q_rs, k_rs, v_rs, a_rs, b_rs, o_rs, st_s0;
+    int32_t st_s1, st_s2, si_s0, si_s1;
+    int32_t N, T, H, K, V, n, slots, iw, R, tmax;
+    float scale, eps, lower;
+    uint16_t flags;  /* 0..7: bf16 (q,k,v,a,b,al,dt,o); 8: verify; 9: anchor */
+};
+__device__ __forceinline__ uint8_t gdp_fl(uint16_t fl, int b) { return (uint8_t)((fl >> b) & 1u); }
+
+__global__ __launch_bounds__(256)
+void k_gdp_update_draft(const void* __restrict__ q, const void* __restrict__ k,
+                        const void* __restrict__ v, const void* __restrict__ av,
+                        const void* __restrict__ bv, const void* __restrict__ A_log,
+                        const void* __restrict__ dt_bias, const float* __restrict__ state,
+                        const int32_t* __restrict__ sidx, const int32_t* __restrict__ cu,
+                        const int32_t* __restrict__ acc, const int32_t* __restrict__ init,
+                        void* __restrict__ o, GdpDraftMeta m) {
+    const int h = (int)blockIdx.x, s = (int)blockIdx.y;
+    if (h >= m.H || s >= m.N) return;
+    const int b0 = cu[s], e0 = cu[s + 1], na = acc ? acc[s] : 1;
+    if (b0 < 0 || e0 <= b0 || e0 > m.T || na < 1) return;
+    const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const bool verify = gdp_fl(m.flags, 8) != 0, anchor = gdp_fl(m.flags, 9) != 0;
+    int anc = -1, fac = -1;
+    if (anchor) {
+        if (na > m.tmax) return;
+        anc = sidx[(int64_t)s * m.si_s0];
+        fac = sidx[(int64_t)s * m.si_s0 + 3LL * m.si_s1];
+        if (anc >= m.slots || fac >= m.slots) return;
+    } else {
+        const int rcol = verify ? na - 1 : 0;
+        if (rcol < 0 || rcol >= m.iw) return;
+        anc = sidx[(int64_t)s * m.si_s0 + (int64_t)rcol * m.si_s1];
+        if (anc >= m.slots) return;
+    }
+    if (anc < 0 || (anchor && fac < 0)) {
+        if (tid < m.V)
+            for (int t = b0; t < e0; ++t)
+                st_bf(o, gdp_fl(m.flags, 7), (int64_t)t * m.o_rs + (int64_t)h * m.V + tid, 0.0f);
+        return;
+    }
+
+    const bool warm = !init || init[s] != 0;
+    const int64_t sb = (int64_t)anc * m.st_s0 + (int64_t)h * m.st_s1;
+    float S[16][4];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        const int e = w + r * 8;
+        if (e < m.V)
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                S[r][c] = (warm && lane + c * 32 < m.K) ? state[sb + (int64_t)e * m.st_s2 + lane + c * 32] : 0.0f;
+    }
+
+    __shared__ float s_k[128], s_v[128], s_q[128], s_red[256];
+    auto rank1_update = [&](float bt) {
+        float kn[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) kn[c] = (lane + c * 32 < m.K) ? s_k[lane + c * 32] : 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int e = w + r * 8;
+            if (e >= m.V) continue;
+            float pred = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) pred += S[r][c] * kn[c];
+            const float u = bt * (s_v[e] - gen_wave_sum32(pred));
+#pragma unroll
+            for (int c = 0; c < 4; ++c) S[r][c] += u * kn[c];
+        }
+    };
+
+    if (anchor && warm) {
+        const int64_t fb = (int64_t)fac * m.st_s0 + (int64_t)h * m.st_s1;
+        auto rec_at = [&](int p) -> float { return state[fb + (int64_t)(p / m.K) * m.st_s2 + (p % m.K)]; };
+        for (int i = 0; i < na; ++i) {
+            const int base = i * m.R;
+            const float alpha = expf(rec_at(base));
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+                if (w + r * 8 < m.V)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) S[r][c] *= alpha;
+            for (int j = 0; j < m.n; ++j) {
+                const int kb = base + 1 + j * (m.K + m.V + 1);
+                if (tid < m.K) s_k[tid] = rec_at(kb + tid);
+                if (tid < m.V) s_v[tid] = rec_at(kb + m.K + tid);
+                const float bt = rec_at(kb + m.K + m.V);
+                __syncthreads();
+                rank1_update(bt);
+                __syncthreads();
+            }
+        }
+    }
+
+    const float alog = ld_bf(A_log, gdp_fl(m.flags, 5), h),
+                dtb  = ld_bf(dt_bias, gdp_fl(m.flags, 6), h),
+                neg_ea = -expf(alog);
+    for (int t = b0; t < e0; ++t) {
+        const float av_t = ld_bf(av, gdp_fl(m.flags, 3), (int64_t)t * m.a_rs + h);
+        const float alpha = expf(fmaxf(neg_ea * dev_softplus(av_t + dtb, 20.0f), m.lower));
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            if (w + r * 8 < m.V)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) S[r][c] *= alpha;
+        for (int j = 0; j < m.n; ++j) {
+            const float rk = tid < m.K ? ld_bf(k, gdp_fl(m.flags, 1), (int64_t)t * m.k_rs + (int64_t)(h * m.n + j) * m.K + tid) : 0.0f;
+            const float kr = rsqrtf(blk_reduce<128, false>(s_red, tid, rk * rk) + m.eps);
+            if (tid < m.K) s_k[tid] = rk * kr;
+            if (tid < m.V) s_v[tid] = ld_bf(v, gdp_fl(m.flags, 2), (int64_t)t * m.v_rs + (int64_t)(h * m.n + j) * m.V + tid);
+            const float bt = dev_sigmoid(ld_bf(bv, gdp_fl(m.flags, 4), (int64_t)t * m.b_rs + (int64_t)h * m.n + j));
+            __syncthreads();
+            rank1_update(bt);
+            __syncthreads();
+        }
+        const float rq = tid < m.K ? ld_bf(q, gdp_fl(m.flags, 0), (int64_t)t * m.q_rs + (int64_t)h * m.K + tid) : 0.0f;
+        const float qr = m.scale * rsqrtf(blk_reduce<128, false>(s_red, tid, rq * rq) + m.eps);
+        if (tid < m.K) s_q[tid] = rq * qr;
+        __syncthreads();
+        float qn[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) qn[c] = (lane + c * 32 < m.K) ? s_q[lane + c * 32] : 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int e = w + r * 8;
+            if (e >= m.V) continue;
+            float acc_o = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc_o += S[r][c] * qn[c];
+            const float ov = gen_wave_sum32(acc_o);
+            if (lane == 0) st_bf(o, gdp_fl(m.flags, 7), (int64_t)t * m.o_rs + (int64_t)h * m.V + e, ov);
+        }
+        __syncthreads();
+    }
+}
+
+/* ================================================================== 9 & 10. ple_conv_bias_draft / tree */
 struct PleConvMeta {
     int64_t cs_s0;
     int32_t x_rs, w_rs, cs_s1, cs_s2, state_len, r_rs, y_rs, n_seq, T, n_slots, n, wid, dil;
@@ -832,7 +972,7 @@ extern "C" int gen_rad_moe_shared_route(const RadArgs* a, RadStream stream) {
     if (!all_nn(lg, rw, oids, ow)) return GEN_NO(RAD_E_INVAL);
     if (!all_bf(lg, ow, bias) || !all_dt(RAD_F32, rw) || !all_dt(RAD_I32, oids, res)) return GEN_NO(RAD_E_DTYPE);
     const char* ms = gen_gets(a, "mode");
-    const int is_sig = (ms && !strcmp(ms, "sigmoid")) ? 1 : 0;
+    const int is_sig = (ms && !strcmp(ms, "sigmoid")) ? 1 : ((ms && !strcmp(ms, "sigmoid_logit")) ? 2 : 0);
     if (!is_sig && ms && strcmp(ms, "softmax")) return GEN_NO(RAD_E_INVAL);
     const int64_t E = gen_geti_or(a, "n_expert", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0),
                   K = gen_geti_or(a, "top_k", 0), B = gen_geti_or(a, "draft_block", 0),
@@ -1056,6 +1196,79 @@ extern "C" int gen_rad_ssd_update_tree(const RadArgs* a, RadStream s) {
                     (const float*)a->t[4].data, (const float*)a->t[5].data, (const float*)a->t[6].data,
                     (float*)a->t[7].data, a->t[13].data, (const int32_t*)a->t[8].data,
                     (const int32_t*)a->t[9].data, na, in, (const int32_t*)par->data, m);
+}
+
+static inline bool gdp_rows_stride(const RadTensor* t, int64_t T, int64_t width, int64_t* rs) {
+    if (!t || !t->data || t->rank < 1 || t->shape[0] != T || t->stride[t->rank - 1] != 1) return false;
+    int64_t inner = 1, span = 1;
+    for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] <= 0 || t->shape[i] > width / inner) return false;
+        if (t->shape[i] != 1 && t->stride[i] != span) return false;
+        inner *= t->shape[i];
+        span *= t->shape[i];
+    }
+    if (inner != width) return false;
+    const int64_t r = t->rank >= 2 ? t->stride[0] : width;
+    if (r < width) return false;
+    *rs = r;
+    return true;
+}
+
+extern "C" int gen_rad_gdp_update_draft(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 13) return GEN_NO(RAD_E_INVAL);
+    const RadTensor *q = gen_opt(a, 0), *k = gen_opt(a, 1), *v = gen_opt(a, 2), *av = gen_opt(a, 3),
+                    *bv = gen_opt(a, 4), *al = gen_opt(a, 5), *dt = gen_opt(a, 6), *st = gen_opt(a, 7),
+                    *idx = gen_opt(a, 8), *cu = gen_opt(a, 9), *acc = gen_opt(a, 10),
+                    *init = gen_opt(a, 11), *o = gen_opt(a, 12);
+    if (!all_nn(q, k, v, av, bv, al, dt, st, idx, cu, o)) return GEN_NO(RAD_E_INVAL);
+    if (!all_bf(q, k, v, av, bv, al, dt, o) || !all_dt(RAD_F32, st) || !all_dt(RAD_I32, idx, cu, acc, init))
+        return GEN_NO(RAD_E_DTYPE);
+    const char* ms = gen_gets(a, "mode");
+    const int verify = (ms && (!strcmp(ms, "verify") || !strcmp(ms, "draft"))) ? 1 : 0;
+    if (!verify && (!ms || strcmp(ms, "prefill"))) return GEN_NO(RAD_E_INVAL);
+    const char* sf = gen_gets(a, "state_form");
+    const int anc = (verify && sf && !strcmp(sf, "anchor")) ? 1 : 0;
+    if (verify && !anc && sf && strcmp(sf, "per_candidate")) return GEN_NO(RAD_E_INVAL);
+    const int64_t H = gen_geti_or(a, "heads", 0), K = gen_geti_or(a, "head_k", 0),
+                  V = gen_geti_or(a, "head_v", 0), n = gen_geti_or(a, "householder", 0);
+    const float scale = (float)gen_getf(a, "scale", 1.0), eps = (float)gen_getf(a, "l2_eps", 1e-6),
+                lower = (float)gen_getf(a, "lower_bound", -INFINITY);
+    const int64_t N = (cu->rank == 1 && cu->shape[0] >= 2) ? (cu->shape[0] - 1) : 0,
+                  T = q->rank >= 1 ? q->shape[0] : 0;
+    const int64_t R = 1 + n * (K + V + 1), tmax = R > 0 ? (V * K) / R : 0;
+    int64_t q_rs = 0, k_rs = 0, v_rs = 0, a_rs = 0, b_rs = 0, o_rs = 0;
+    if (H < 1 || H > 65535 || K < 1 || K > 128 || V < 1 || V > 128 || n < 1 || n > 4 ||
+        N < 1 || N > 65535 || T < 1 || T > INT32_MAX || !std::isfinite(scale) || !std::isfinite(eps) || eps <= 0.0f ||
+        std::isnan(lower) || lower > 0.0f || !gen_contig(cu) ||
+        !gdp_rows_stride(q, T, H * K, &q_rs) || !gdp_rows_stride(k, T, H * n * K, &k_rs) ||
+        !gdp_rows_stride(v, T, H * n * V, &v_rs) || !gdp_rows_stride(av, T, H, &a_rs) ||
+        !gdp_rows_stride(bv, T, H * n, &b_rs) || !gdp_rows_stride(o, T, H * V, &o_rs) ||
+        gen_numel(al) != H || !gen_contig(al) || gen_numel(dt) != H || !gen_contig(dt) ||
+        st->rank != 4 || st->shape[0] < 1 || st->shape[0] > INT32_MAX || st->shape[1] != H || st->shape[2] != V || st->shape[3] != K ||
+        st->stride[3] != 1 || st->stride[2] < K || st->stride[2] > INT32_MAX ||
+        st->stride[1] < V * st->stride[2] || st->stride[1] > INT32_MAX ||
+        st->stride[0] < H * st->stride[1] ||
+        idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1 || idx->shape[1] > INT32_MAX ||
+        idx->stride[0] < 0 || idx->stride[0] > INT32_MAX || idx->stride[1] < 0 || idx->stride[1] > INT32_MAX ||
+        (acc && (gen_numel(acc) < N || !gen_contig(acc))) ||
+        (init && (gen_numel(init) < N || !gen_contig(init))) ||
+        (anc && (idx->shape[1] < 4 || tmax < 1)))
+        return GEN_NO(RAD_E_SHAPE);
+    const GdpDraftMeta m{
+        q_rs, k_rs, v_rs, a_rs, b_rs, o_rs, st->stride[0],
+        (int32_t)st->stride[1], (int32_t)st->stride[2], (int32_t)idx->stride[0], (int32_t)idx->stride[1],
+        (int32_t)N, (int32_t)T, (int32_t)H, (int32_t)K, (int32_t)V, (int32_t)n,
+        (int32_t)st->shape[0], (int32_t)idx->shape[1], (int32_t)R, (int32_t)tmax,
+        scale, eps, lower,
+        (uint16_t)(((uint32_t)bf_fl(q) << 0) | ((uint32_t)bf_fl(k) << 1) | ((uint32_t)bf_fl(v) << 2) |
+                   ((uint32_t)bf_fl(av) << 3) | ((uint32_t)bf_fl(bv) << 4) | ((uint32_t)bf_fl(al) << 5) |
+                   ((uint32_t)bf_fl(dt) << 6) | ((uint32_t)bf_fl(o) << 7) |
+                   ((uint32_t)verify << 8) | ((uint32_t)anc << 9))
+    };
+    return GEN_EMIT(stream, k_gdp_update_draft, dim3((unsigned)H, (unsigned)N), dim3(256), 0,
+                    q->data, k->data, v->data, av->data, bv->data, al->data, dt->data,
+                    (const float*)st->data, (const int32_t*)idx->data, (const int32_t*)cu->data,
+                    ptr_of<const int32_t>(acc), ptr_of<const int32_t>(init), o->data, m);
 }
 
 static int launch_ple_conv_solo(const RadArgs* a, RadStream s, int read_only, int has_par) {

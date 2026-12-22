@@ -401,9 +401,12 @@ struct Model {
     bool    dual_lane = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
+    rad_buf sdsa_ramp = 0, sdsa_pos_draft = 0;
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
+    rad_op  op_sdsa_ramp = 0, op_sdsa_pos = 0;
+    SoloSpecCarry solospec_carry{};
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
     PixtralNative vision{};
     ImageRows     inject{};
@@ -681,6 +684,12 @@ static int buffers(RadBuilder* b, Model& m) {
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
+        if (g.solospec_block > 0) {
+            m.sdsa_ramp      = decl_b(b, nm.f("solospec_sdsa_ramp"), RAD_I32, { T });
+            m.sdsa_pos_draft = decl_b(b, nm.f("solospec_sdsa_pos"),  RAD_I32, { T });
+            if (!m.sdsa_ramp || !m.sdsa_pos_draft) return RAD_E_INVAL;
+            m.sdsa_wire.pos_draft = m.sdsa_pos_draft;
+        }
         RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
     }
     if (s.n_dense) {
@@ -881,8 +890,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
+    RAD_ARCH_TRY(solospec_reject_skip_layers(ctx, "mistrallarge5"));
+    const bool solo = ctx->solospec_block > 0;
     if ((s.n_gdp && s.gdp.n_head_all % world) ||
-        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
+        ((s.n_moe || (s.n_mtp && !solo && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
         fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads or %lld routed experts do not "
                         "split over %d ranks\n", (long long)s.gdp.n_head_all,
                 (long long)s.moe.experts, world);
@@ -901,7 +912,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 s.n_mtp > 0 && s.n_sub >= m.calib_layer_lo &&
                                 s.n_sub < m.calib_layer_hi;
     m.mtp_calib = want_mtp_calib;
-    if (rad_ctx_draft_head(ctx) != 0 && dflash2_named(meta)) {
+    if (solo) {
+        m.want_df = false;
+        m.want_mtp = want_mtp_calib;
+    } else if (rad_ctx_draft_head(ctx) != 0 && dflash2_named(meta)) {
         m.want_df = true;
         m.want_mtp = want_mtp_calib;
     } else {
@@ -1048,6 +1062,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.token)),
                  {}, { m.embd });
+    RAD_ARCH_TRY(m.solospec_carry.declare(b, g, m.embed, m.token, m.y, m.embd));
     /* Images: the tower's rows replace their [IMG] placeholders' embeddings before the exact
      * reduce (rank 0 carries them, the others zeros, as nemotronh's MediaRows). Its weight groups
      * follow the sublayers' and the MTP layer's: layer group n_sub belongs to the MTP head
@@ -1058,6 +1073,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
+    if (g.solospec_block > 0 && s.n_sdsa) {
+        m.op_sdsa_ramp = rw(b, RAD_OP(b, "iota",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                 RAD_INT("start", g.solospec_block - 1),
+                                                 RAD_INT("step", -1),
+                                                 RAD_INT("period", g.solospec_block)),
+                                      RAD_NOWEIGHTS),
+                            {}, { m.sdsa_ramp });
+        m.op_sdsa_pos = rw(b, RAD_OP(b, "add",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 1),
+                                                RAD_STR("dtype", "i32")),
+                                     RAD_NOWEIGHTS),
+                           { m.sdsa_ramp }, { m.sdsa_pos_draft });
+        if (!m.op_sdsa_ramp || !m.op_sdsa_pos) return RAD_E_UNSUPPORTED;
+    }
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2_taps(b, meta, m));
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
@@ -1196,6 +1226,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_WEIGHTS(m.head)),
                    { m.logit_input }, { m.logits });
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
+    if (g.solospec_block > 0)
+        RAD_ARCH_TRY(rad_declare_solospec(b, m.logit_input, m.token));
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     rad_note(b,
@@ -1259,19 +1291,31 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     if (m.have_mtp) m.mtp.upload_vocab(c);
-    if (batch->draft_pass) {
+    const bool solo_draft = batch->draft_pass == RAD_DRAFT_PASS_SOLOSPEC;
+    if (batch->draft_pass && !solo_draft) {
         draft_pass(c, m, batch);
         return;
     }
-    if (!m.inject.ok(batch, T)) {
-        rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
-        return;
+    if (!m.solospec_carry.step(c, batch, m.embd, m.embed_ar)) {
+        if (!m.inject.ok(batch, T)) {
+            rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
+            return;
+        }
+        RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
+                    brows(m.embd, T));
+        m.inject.step(c, batch, T, E);
+        if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     }
-    RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
-                brows(m.embd, T));
-    m.inject.step(c, batch, T, E);
-    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
+    if (solo_draft && m.op_sdsa_ramp && m.op_sdsa_pos) {
+        if (!batch->positions) {
+            rad_step_fail(c, "mistrallarge5: SoloSpec draft SDSA requires batch positions");
+            return;
+        }
+        RAD_ISSUE_N(c, m.op_sdsa_ramp, T, brows(m.sdsa_ramp, T));
+        RAD_ISSUE_N(c, m.op_sdsa_pos, T, praw(batch->positions, RAD_I32, T),
+                    brows(m.sdsa_ramp, T), brows(m.sdsa_pos_draft, T));
+    }
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
         const Layer& l = m.layers[bi];
         /* Both reads of a shortcut block see the block input (skeleton.md §3.5). */
@@ -1285,7 +1329,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         if (!l.bl.ffn) continue;
-        if (l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+        if (!solo_draft && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
             /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
              * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
              * routed outputs into the latent collective, then Overlap #2 runs the latent
@@ -1334,6 +1378,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * it; a serial head runs at any depth, so it is not fixed. Without the head, `auto` is 0. */
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
+    out->solospec_ok = 1;
+    out->solospec_tree_ok = 0;
     if (dflash2_named(meta)) {
         Shape s{};
         int taps[Model::MAX_TAPS] = {};

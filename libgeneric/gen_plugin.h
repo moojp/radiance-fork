@@ -503,6 +503,7 @@ int gen_rad_gdn_conv_draft(const RadArgs* a, RadStream s);
 int gen_rad_gdn_recurrent_draft(const RadArgs* a, RadStream s);
 int gen_rad_ssd_draft(const RadArgs* a, RadStream s);
 int gen_rad_ssd_update_tree(const RadArgs* a, RadStream s);
+int gen_rad_gdp_update_draft(const RadArgs* a, RadStream s);
 int gen_rad_ple_conv_bias_draft(const RadArgs* a, RadStream s);
 int gen_rad_ple_conv_bias_tree(const RadArgs* a, RadStream s);
 int gen_rad_ngram_ids_draft(const RadArgs* a, RadStream s);

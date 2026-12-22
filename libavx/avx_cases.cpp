@@ -1060,7 +1060,7 @@ std::vector<Case> build_cases() {
         add("solospec_carry_reduce",
             { HI("M", 5), HI("n_embd", 259), HI("carry_k", 4), HS("dtype", dt) },
             EB(5 * 4, 259, w, 1));
-        for (const char* mode : { "softmax", "sigmoid" }) {
+        for (const char* mode : { "softmax", "sigmoid", "sigmoid_logit" }) {
             add("moe_shared_route",
                 { HI("M", 6), HI("n_expert", 16), HI("top_k", 4), HI("draft_block", 3),
                   HI("renorm", 1), HF("weight_power", 0.8), HF("routed_scale", 2.5),
@@ -1072,6 +1072,12 @@ std::vector<Case> build_cases() {
         add("ssd_draft",
             { HI("M", 4), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
               HI("groups", 2), HS("mode", "verify"), HS("dtype", dt) });
+        for (const char* sf : { "per_candidate", "anchor" })
+            add("gdp_update_draft",
+                { HI("M", 4), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                  HI("householder", 3), HF("scale", 0.1767766952966369), HF("l2_eps", 1e-6),
+                  HF("lower_bound", -20.0), HS("mode", "verify"), HS("state_form", sf),
+                  HS("dtype", dt) });
         add("ssd_update_tree",
             { HI("M", 4), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
               HI("groups", 2), HS("mode", "verify"), HS("dtype", dt) });

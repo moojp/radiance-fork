@@ -90,7 +90,27 @@ int Engine::solospec_prepare() {
         RAD_ERR("%s", err.c_str()); return rc;
     }
     const bool is_gdn = arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" || arch == "qwen4moe";
-    const int arch_max_d = is_gdn ? 15 : (arch == "nemotronh" ? 31 : (int)RAD_SCHED_MAX_SPEC);
+    int arch_max_d = is_gdn ? 15 : (arch == "nemotronh" ? 31 : (int)RAD_SCHED_MAX_SPEC);
+    if (arch == "mistrallarge5") {
+        const char* pat = rad_meta_gets(&meta_, "hybrid_layer_pattern", "");
+        if (pat && std::strchr(pat, 'M')) {
+            const int64_t hk = rad_meta_geti(&meta_, "gdp.qk_head_dim", 128),
+                          hv = rad_meta_geti(&meta_, "gdp.v_head_dim", 64),
+                          hh = rad_meta_geti(&meta_, "gdp.num_householder", 3);
+            if (hk < 1 || hk > 128 || hv < 1 || hv > 128 || hh < 1 || hh > 4) {
+                RAD_ERR("solospec: unsupported mistrallarge5 GDP geometry (head_k=%lld, head_v=%lld, householder=%lld)",
+                        (long long)hk, (long long)hv, (long long)hh);
+                return RAD_E_UNSUPPORTED;
+            }
+            const int64_t rec = 1 + hh * (hk + hv + 1), cap = (hv * hk) / rec;
+            if (cap < 2) {
+                RAD_ERR("solospec: mistrallarge5 GDP anchor capacity (%lld) is too small for speculative verify",
+                        (long long)cap);
+                return RAD_E_UNSUPPORTED;
+            }
+            arch_max_d = (int)std::min<int64_t>(cap - 1, (int64_t)RAD_SCHED_MAX_SPEC);
+        }
+    }
     const int max_d = std::min(solospec_cfg_.max_drafts(), arch_max_d);
     if (cfg_.n_spec == 0) { RAD_ERR("--solospec-adapter conflicts with --num-speculative-tokens 0"); return RAD_E_INVAL; }
     if (cfg_.n_spec < 0) {

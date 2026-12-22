@@ -55,18 +55,37 @@ std::string module_of(const std::string& src, std::string* leaf) {
 
 /* ---------------------------------------------------------------- scope rule (lora.h) */
 bool excluded_source(const std::string& src) {
-    static const char* const kTower[] = { "visual", "vision_tower", "vision_model", "audio_tower",
-                                          "audio_model", "embed_vision", "embed_audio",
-                                          "multi_modal_projector", "mm_projector" };
+    static const char* const kTower[] = { "visual", "vision_tower", "vision_model", "vision_encoder",
+                                          "audio_tower", "audio_model", "embed_vision", "embed_audio",
+                                          "multi_modal_projector", "mm_projector",
+                                          "patch_merger", "vision_language_adapter" };
     const std::vector<std::string> c = split_dots(src);
     if (c.empty()) return true;
-    if (c[0] == "mtp" || c[0] == "draft") return true;
+    if (c[0] == "mtp" || c[0] == "mtp_layers" || c[0] == "draft") return true;
     for (const std::string& x : c)
         for (const char* t : kTower)
             if (x == t) return true;
     std::string leaf;
     if (!module_of(src, &leaf).empty() && (leaf == "embed_tokens" || leaf == "lm_head")) return true;
     return false;
+}
+
+/* Normalise adapter module prefixes across VLM, DiffusionGemma, Nemotron-H and MistralLarge5. */
+std::vector<std::string> prefix_candidates(const std::string& name) {
+    static const char* const kPrefixes[] = {
+        "language_model.backbone.", "language_model.", "model.language_model.", "model.decoder.", "backbone.", "model.", ""
+    };
+    std::vector<std::string> cand{ name };
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+        if (name.starts_with(kPrefixes[i])) {
+            const std::string tail = name.substr(std::strlen(kPrefixes[i]));
+            if (!tail.empty())
+                for (const char* pre : kPrefixes)
+                    if (std::string alt = std::string(pre) + tail; alt != name) cand.push_back(std::move(alt));
+            break;
+        }
+    }
+    return cand;
 }
 
 /* A generator that declared adapter key names (rad_lora_root): its scope is those roots, every
@@ -758,11 +777,7 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
 }
 
 std::string explain_module(const Program& prog, const TargetSet& targets, const std::string& module) {
-    const std::string want[3] = {
-        module,
-        module.starts_with("model.") && !module.starts_with("model.language_model.")
-            ? "model.language_model." + module.substr(6) : "",
-        module.starts_with("model.language_model.") ? "model." + module.substr(21) : "" };
+    const std::vector<std::string> want = prefix_candidates(module);
     std::string first;
     bool any = false;
     for (const RadNameMap& m : prog.name_map) {
@@ -1164,24 +1179,8 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         }
     }
 
-    /* ---- module -> base spelling (normalise across language_model.backbone., model.language_model.,
-     * model.decoder., backbone. and model. so VLM, DiffusionGemma and Nemotron-H adapters match). */
-    static const char* const kPrefixes[] = {
-        "language_model.backbone.", "model.language_model.", "model.decoder.", "backbone.", "model.", ""
-    };
-    auto build_candidates = [](const std::string& name) {
-        std::vector<std::string> cand{ name };
-        for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
-            if (name.starts_with(kPrefixes[i])) {
-                const std::string tail = name.substr(std::strlen(kPrefixes[i]));
-                if (!tail.empty())
-                    for (const char* pre : kPrefixes)
-                        if (std::string alt = std::string(pre) + tail; alt != name) cand.push_back(std::move(alt));
-                break;
-            }
-        }
-        return cand;
-    };
+    /* ---- module -> base spelling (normalised via prefix_candidates()). */
+    auto build_candidates = [](const std::string& name) { return prefix_candidates(name); };
 
     struct PlacedMod {
         const AdModule* am = nullptr;

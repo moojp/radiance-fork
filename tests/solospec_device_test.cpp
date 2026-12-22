@@ -150,8 +150,10 @@ void test_carry_topk_moe(const KernelPlugin& gen, const KernelPlugin& ref, RadSt
                  { rad_pint("n_vocab", 513), rad_pint("k", 16), rad_pint("vocab_off", 1000), rad_pint("mask_id", 1005), rad_pint("M", 5) }, s, tag);
         cmp_i32(tag, idd.hptr(), idh.hptr(), 80); cmp_f(tag, RAD_F32, vld.hptr(), vlh.hptr(), 80, 1e-5f); cmp_f(tag, RAD_F32, lsd.hptr(), lsh.hptr(), 5, 1e-4f);
     }
-    for (int sig = 0; sig <= 1; ++sig) {
-        const char* tag = sig ? "moe_shared_route_sigmoid" : "moe_shared_route_softmax";
+    for (int mode_i = 0; mode_i < 3; ++mode_i) {
+        const char* mode_s = mode_i == 0 ? "softmax" : (mode_i == 1 ? "sigmoid" : "sigmoid_logit");
+        const char* tag    = mode_i == 0 ? "moe_shared_route_softmax"
+                           : (mode_i == 1 ? "moe_shared_route_sigmoid" : "moe_shared_route_sigmoid_logit");
         float rw[6] = {1, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f}; int32_t res[4] = {0, 2, 1, 1};
         auto lg = GuardBuf::rand(RAD_BF16, {10, 64}, s, rng, -3, 3), bi = GuardBuf::rand(RAD_F32, {64}, s, rng, -0.5f, 0.5f);
         GuardBuf rwb(RAD_F32, {6}, s, rw), resb(RAD_I32, {2, 2}, s, res), idd(RAD_I32, {10, 8}, s), idh(RAD_I32, {10, 8}, s),
@@ -159,7 +161,7 @@ void test_carry_topk_moe(const KernelPlugin& gen, const KernelPlugin& ref, RadSt
         run_pair(gen, ref, "moe_shared_route_gen", "moe_shared_route", { lg, bi, rwb, resb, {idd, idh}, {owd, owh} },
                  { rad_pint("n_expert", 64), rad_pint("top_k", 6), rad_pint("draft_block", 6), rad_pint("renorm", 1),
                    rad_pf64("weight_power", 0.8), rad_pf64("routed_scale", 2.5), rad_pint("n_reserved", 2),
-                   rad_pstr("mode", sig ? "sigmoid" : "softmax"), rad_pint("M", 10) }, s, tag);
+                   rad_pstr("mode", mode_s), rad_pint("M", 10) }, s, tag);
         cmp_i32(tag, idd.hptr(), idh.hptr(), 80); cmp_f(tag, RAD_BF16, owd.hptr(), owh.hptr(), 80, 2e-2f);
     }
     /* Exhausted candidates with -INFINITY + NaN + masked column must pad with -1 (no duplicate IDs). */
@@ -382,6 +384,78 @@ void test_gdn_and_ssd(const KernelPlugin& gen, const KernelPlugin& ref, RadStrea
                                                             rad_pstr("mode", "prefill"), rad_pstr("state_form", "per_candidate") }, s);
             if (rc65 == RAD_OK) { std::fprintf(stderr, "FAIL ssd_tree_over_64: expected error\n"); ++g_fail; }
             else pass("ssd_tree_over_64", "rc", (double)rc65);
+        }
+    }
+    /* gdp_update_draft: per_candidate (f32) and anchor (Nano/Flash 128x64 n=3, lower_bound=-20,
+     * M > rec_tmax=14, warm/cold/dead sequences, read-only state invariance, bad-shape refusal). */
+    for (int anc = 0; anc <= 1; ++anc) {
+        const int64_t H = 4, K = anc ? 128 : 64, V = anc ? 64 : 32, n = 3, N = 3;
+        const int64_t T = anc ? 24 : 9, slots = anc ? 8 : 14, sw = anc ? 6 : 4;
+        int32_t cu[4] = { 0, anc ? 16 : 3, anc ? 21 : 6, (int32_t)T };
+        int32_t nacc[3] = { anc ? 3 : 2, 1, 2 }, init[3] = { 1, 0, 1 };
+        std::vector<int32_t> idx((size_t)(N * sw), -1);
+        if (anc) {
+            for (int j = 0; j < sw; ++j) { idx[0 * sw + j] = j < 3 ? 0 : 1; idx[1 * sw + j] = j < 3 ? 2 : 3; }
+        } else {
+            for (int j = 0; j < sw; ++j) { idx[0 * sw + j] = j; idx[1 * sw + j] = 4 + j; }
+        }
+        std::vector<float> stv((size_t)(slots * H * V * K), 0.0f);
+        for (float& x : stv) x = rng.f(-0.25f, 0.25f);
+        if (anc) {
+            const int64_t R = 1 + n * (K + V + 1);
+            for (int fslot : { 1, 3 }) {
+                float* base = stv.data() + (size_t)fslot * H * V * K;
+                std::fill(base, base + (size_t)(H * V * K), 0.0f);
+                for (int64_t h = 0; h < H; ++h) {
+                    float* hb = base + (size_t)h * V * K;
+                    for (int64_t rec = 0; rec < 4; ++rec) {
+                        float* rb = hb + (size_t)rec * R;
+                        rb[0] = rng.f(-1.5f, -0.05f);
+                        for (int64_t j = 0; j < n; ++j) {
+                            float* kb = rb + 1 + j * (K + V + 1);
+                            double ss = 1e-6;
+                            for (int64_t d = 0; d < K; ++d) { kb[d] = rng.f(-0.5f, 0.5f); ss += (double)kb[d] * kb[d]; }
+                            const float inv = 1.0f / (float)std::sqrt(ss);
+                            for (int64_t d = 0; d < K; ++d) kb[d] *= inv;
+                            for (int64_t e = 0; e < V; ++e) kb[K + e] = rng.f(-0.4f, 0.4f);
+                            kb[K + V] = rng.f(0.05f, 0.95f);
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t dt = anc ? RAD_BF16 : RAD_F32;
+        const char* dts = anc ? "bf16" : "f32";
+        const char* tag = anc ? "gdp_update_draft_anchor_lb" : "gdp_update_draft_slots_f32";
+        auto q = GuardBuf::rand(dt, {T, H, K}, s, rng), k = GuardBuf::rand(dt, {T, H, n, K}, s, rng),
+             v = GuardBuf::rand(dt, {T, H, n, V}, s, rng), a = GuardBuf::rand(dt, {T, H}, s, rng),
+             b = GuardBuf::rand(dt, {T, H, n}, s, rng),
+             al = GuardBuf::rand(RAD_F32, {H}, s, rng, -2.0f, 1.5f),
+             dtb = GuardBuf::rand(RAD_F32, {H}, s, rng, -1.0f, 1.0f);
+        GuardBuf st(RAD_F32, {slots, H, V, K}, s, stv.data()), idxb(RAD_I32, {N, sw}, s, idx.data()),
+                 cub(RAD_I32, {N + 1}, s, cu), nab(RAD_I32, {N}, s, nacc), inb(RAD_I32, {N}, s, init),
+                 od(dt, {T, H, V}, s), oh(dt, {T, H, V}, s);
+        std::vector<RadParam> prm = {
+            rad_pint("M", T), rad_pint("heads", H), rad_pint("head_k", K), rad_pint("head_v", V),
+            rad_pint("householder", n), rad_pf64("scale", 1.0 / std::sqrt((double)K)), rad_pf64("l2_eps", 1e-6),
+            rad_pstr("mode", "verify"), rad_pstr("dtype", dts),
+            rad_pstr("state_form", anc ? "anchor" : "per_candidate"),
+        };
+        if (anc) prm.push_back(rad_pf64("lower_bound", -20.0));
+        run_pair(gen, ref, "gdp_update_draft_gen", "gdp_update_draft",
+                 { q, k, v, a, b, al, dtb, {st, true}, idxb, cub, nab, inb, {od, oh} }, prm, s, tag);
+        cmp_f(tag, dt, od.hptr(), oh.hptr(), (size_t)(T * H * V), anc ? 3e-2f : 1e-4f);
+        cmp_ro(tag, st.hptr(), stv.data(), stv.size() * sizeof(float));
+        if (anc) {
+            const RadKernelInfo* gk = gen.row("gdp_update_draft_gen");
+            std::vector<RadTensor> bad_t = { q.tensor(true), k.tensor(true), v.tensor(true), a.tensor(true),
+                                             b.tensor(true), al.tensor(true), dtb.tensor(true), st.tensor(true),
+                                             idxb.tensor(true), cub.tensor(true), nab.tensor(true), inb.tensor(true),
+                                             od.tensor(true) };
+            auto bad_p = prm; bad_p[4] = rad_pint("householder", 5);
+            const int rc = rad_launch(gk->launch, bad_t, bad_p, s);
+            if (rc == RAD_OK) { std::fprintf(stderr, "FAIL gdp_draft_bad_householder\n"); ++g_fail; }
+            else pass("gdp_draft_bad_householder", "rc", (double)rc);
         }
     }
 }

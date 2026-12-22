@@ -1426,4 +1426,180 @@ TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
     }
 }
 
+/* SoloSpec Chain support on MistralLarge5 (Nano BF16/IQ8R + Flash logit-bias/lower_bound):
+ * probe() advertises solospec_ok=1, solospec_tree_ok=0; declare() suppresses MTP/DFlash2,
+ * registers rad_declare_solospec, disables fused non-LoRA linear paths, and steps both verify
+ * and RAD_DRAFT_PASS_SOLOSPEC (take_all and sparse-scored) lint-clean across TP1 and TP2. */
+TEST(mistrallarge5_solospec_probe_declare_step_and_lora_guards) {
+    Chonk nano;
+    RadArchProbe pr{};
+    REQUIRE_EQ(mistrallarge5::probe(nano.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.solospec_ok, 1);
+    CHECK_EQ(pr.solospec_tree_ok, 0);
+
+    /* Without MTP head in metadata (mtp.n_layers=0): SoloSpec declare must succeed. */
+    Chonk nano_nomtp;
+    nano_nomtp.kv.set("mtp.n_layers", "0");
+
+    /* Flash variant: 8 indexer heads, lower_bound=-20.0, logit-space router bias. */
+    Chonk flash;
+    flash.kv.m.n_embd = 5632;
+    flash.kv.m.n_head = 32;
+    flash.kv.m.n_ff   = 22528;
+    flash.kv.set("dsa.n_heads", "8");
+    flash.kv.set("gdp.n_qk_heads", "40");
+    flash.kv.set("gdp.n_v_heads", "40");
+    flash.kv.set("gdp.decay.lower_bound", "-20.0");
+    flash.kv.set("moe.expert_hidden_dim", "7168");
+    flash.kv.set("moe.expert_latent_dim", "1536");
+    flash.kv.set("moe.router_bias_space", "logit");
+    flash.kv.set("mtp.n_layers", "0");
+
+    const std::set<std::string>& vocab = libref_vocab();
+    const int kBlock = 8, kCarry = 8;
+
+    auto run_case = [&](Chonk& f, bool use_iq8r, bool is_flash, int world) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            if (use_iq8r) iq8r_encs(b);
+            else          native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 7;
+            ctx.solospec_block = kBlock;
+            ctx.solospec_carry_k = kCarry;
+            ctx.solospec_moe_mode = RAD_SOLOSPEC_MOE_SHARED;
+            ctx.solospec_moe_topk = 10;
+            ctx.solospec_moe_power = 1.0f;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            CHECK(!mistrallarge5::models[rank]->have_mtp);
+            CHECK(!mistrallarge5::models[rank]->have_df);
+            CHECK(b.solospec_hidden != 0 && b.solospec_embed != 0);
+            CHECK_EQ(count_ops(b, "gdp_update_draft"), 4);
+            CHECK_EQ(count_ops(b, "ple_conv_bias_draft"), 4);
+            CHECK_EQ(count_ops(b, "solospec_carry_reduce"), 1);
+            CHECK_EQ(count_ops(b, "moe_shared_route"), 2);
+            CHECK(count_ops(b, "iota") >= 1);
+            for (const RecOp& o : b.ops) {
+                if (o.op == "moe_shared_route")
+                    CHECK_EQ(pstr(&o, "mode"), std::string(is_flash ? "sigmoid_logit" : "sigmoid"));
+                if (is_flash && o.op == "gdp_update_draft")
+                    CHECK_NEAR(pflt(&o, "lower_bound"), -20.0, 1e-12);
+            }
+            /* Step verify + SoloSpec draft (both short take_all and long sparse-scored) BEFORE
+             * any secondary declare() (vocab/shape_probe) overwrites models[rank]. */
+            auto ver = kit(b, { 8, 8 }, {});
+            for (bool long_ctx : { false, true }) {
+                auto ss = kit(b, { kBlock, kBlock }, {});
+                const int64_t T = ss->b.n_tok;
+                std::vector<int32_t> cids((size_t)(T * kCarry), 5);
+                std::vector<float> cw((size_t)(T * kCarry), 1.0f / (float)kCarry);
+                std::vector<float> rw((size_t)kBlock, 1.0f / (float)kBlock);
+                ss->b.draft_pass = RAD_DRAFT_PASS_SOLOSPEC;
+                ss->b.solospec_block = kBlock;
+                ss->b.solospec_carry_k = kCarry;
+                ss->b.solospec_carry_ids = cids.data();
+                ss->b.solospec_carry_w = cw.data();
+                ss->b.solospec_row_weights = rw.data();
+                if (long_ctx) {
+                    /* Force live_cols > 2048 so SDSA exercises !take_all (idx_wkw + op_gate +
+                     * op_score_draft + op_select_draft without op_idx_store). */
+                    const int64_t lpitch = 160;   /* 160 * 16 = 2560 > 2048 */
+                    ss->table.assign((size_t)(ss->b.n_seq * lpitch), 0);
+                    for (size_t i = 0; i < ss->table.size(); ++i) ss->table[i] = (int32_t)i;
+                    for (int g = 0; g < ss->b.n_kv_groups; ++g) {
+                        if (ss->kv[g].block_table) {
+                            ss->kv[g].block_table = ss->table.data();
+                            ss->kv[g].block_table_pitch = lpitch;
+                        }
+                    }
+                    for (int64_t s = 0; s < ss->b.n_seq; ++s) {
+                        ss->ctxl[(size_t)s] = 2200;
+                        for (int j = 0; j < kBlock; ++j)
+                            ss->pos[(size_t)(s * kBlock + j)] = 2200 + j;
+                    }
+                }
+                auto v = run_passes(b, mistrallarge5::step, { ver.get(), ss.get() }, rank, world);
+                CHECK_PASSES(b, v);
+                const auto iss = issued_ops(b, *v[1]);
+                CHECK_EQ(count_issued(iss, "gdp_update_draft"), 4);
+                CHECK_EQ(count_issued(iss, "ple_conv_bias_draft"), 4);
+                CHECK_EQ(count_issued(iss, "solospec_carry_reduce"), 1);
+                CHECK_EQ(count_issued(iss, "moe_shared_route"), 2);
+                CHECK_EQ(count_issued(iss, "dsa_index_store"), 0);
+                CHECK_EQ(count_issued(iss, "dsa_token_score"), long_ctx ? 1 : 0);
+                CHECK_EQ(count_issued(iss, "dsa_token_select"), 1);
+                for (const RecIssue& ri : v[1]->issues) {
+                    const RecOp& o = b.ops[ri.op - 1];
+                    if (o.op == "dsa_token_select") {
+                        CHECK_EQ(pint(&o, "topk"), 2048 - kBlock);
+                        CHECK_EQ(pint(&o, "window"), kBlock);
+                    }
+                }
+            }
+            if (rank == 0 && !vocab.empty()) {
+                RadBuilder bv;
+                if (use_iq8r) iq8r_encs(bv);
+                else          native_encs(bv);
+                bv.vocab = &vocab;
+                REQUIRE_EQ(mistrallarge5::declare(&bv, f.meta(), &ctx), RAD_OK);
+                CHECK(bv.asked_undeclared.empty());
+            }
+            /* Shape probe buffer names must match the real graph. */
+            if (rank == 0) {
+                RadBuilder bp;
+                if (use_iq8r) iq8r_encs(bp);
+                else          native_encs(bp);
+                RadBuildCtx pctx = ctx;
+                pctx.max_tok = 64;
+                pctx.shape_probe = 1;
+                REQUIRE_EQ(mistrallarge5::declare(&bp, f.meta(), &pctx), RAD_OK);
+                REQUIRE_EQ(bp.bufs.size(), b.bufs.size());
+                for (size_t i = 0; i < b.bufs.size(); ++i)
+                    CHECK_EQ(bp.bufs[i].name, b.bufs[i].name);
+            }
+        }
+    };
+
+    run_case(nano, false, false, 1);
+    run_case(nano_nomtp, true, false, 2);
+    run_case(flash, false, true, 2);
+
+    /* Untargeted i8a8h (fwht128, group 128) fusions stay active under SoloSpec; targeted LoRA
+     * disables them (w1 / routed_expert_down_proj) and GDP fuse_ab (w_decay / w_beta),
+     * and non-empty solospec_skip_layers is rejected cleanly. */
+    {
+        auto i8a8h_encs = [](RadBuilder& b) {
+            RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            rad_enc_copy_str(i8.transform, "fwht128");
+            const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+            b.encs = { { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+                       { "ffn_latent_in.weight", i8 }, { "ffn_latent_out.weight", i8 },
+                       { "ffn_up_shexp.weight", i8 }, { "ffn_down_shexp.weight", i8 },
+                       { "ffn_up.weight", i8 }, { "ffn_down.weight", i8 },
+                       { "ffn.ffn.", i8 }, { "", rad_enc_plain(RAD_BF16) } };
+        };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 7; ctx.solospec_block = kBlock; ctx.solospec_carry_k = kCarry;
+        ctx.solospec_moe_mode = RAD_SOLOSPEC_MOE_SHARED; ctx.solospec_moe_topk = 10; ctx.solospec_moe_power = 1.0f;
+
+        RadBuilder b_untargeted;
+        i8a8h_encs(b_untargeted);
+        REQUIRE_EQ(mistrallarge5::declare(&b_untargeted, nano_nomtp.meta(), &ctx), RAD_OK);
+        CHECK(count_ops(b_untargeted, "gemm_nt_q_relu2_had_i8g") > 0);
+        CHECK(count_ops(b_untargeted, "gemm_nt_q_quant_fp8") > 0);
+
+        RadBuilder b;
+        i8a8h_encs(b);
+        b.lora_targets = { "w1", "routed_expert_down_proj", "w_decay", "w_beta" };
+        REQUIRE_EQ(mistrallarge5::declare(&b, nano_nomtp.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "gemm_nt_q_relu2_had_i8g"), 0);
+        CHECK_EQ(count_ops(b, "gemm_nt_q_quant_fp8"), 0);
+        for (const RecOp& o : b.ops)
+            if (o.op == "gdp_update") CHECK_EQ(o.w.size(), (size_t)3);
+        ctx.solospec_skip_layers = "0";
+        RadBuilder bskip; native_encs(bskip);
+        CHECK_EQ(mistrallarge5::declare(&bskip, nano_nomtp.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+}
+
 RAD_TEST_MAIN()

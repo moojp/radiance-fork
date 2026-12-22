@@ -1488,7 +1488,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_shared_route = solospec_moe_declare(
             b, g, c.rows, c.n_expert_all, c.top_k, c.sigmoid_router, c.norm_topk, c.route_scale,
             c.sigmoid_router ? "f32" : g.dtype, c.sigmoid_router ? glm_router.correction : 0,
-            w.logits, w.ids, w.ew, &solo_topk, &solo_block);
+            w.logits, w.ids, w.ew, &solo_topk, &solo_block, c.router_score);
         if (g.solospec_block > 0 &&
             (g.solospec_moe_mode == RAD_SOLOSPEC_MOE_TOPK || g.solospec_moe_mode == RAD_SOLOSPEC_MOE_SHARED) &&
             !op_shared_route)

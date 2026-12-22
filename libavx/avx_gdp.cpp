@@ -180,11 +180,11 @@ struct Gdp {
     }
 };
 
-int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
+int gdp_parse(const RadArgs* a, int acc_at, bool verify, bool anchor, bool read_only, Gdp* g) {
     const int n_opd = acc_at < 0 ? 12 : 13;
     if (!a || a->n_t < n_opd) return RAD_E_INVAL;
-    const RadTensor* in_x = (acc_at >= 0 && a->n_t > 16) ? rad_arg_in(a, 16) : nullptr;
-    const RadTensor* ab_w = (acc_at >= 0 && a->n_t > 17) ? rad_arg_in(a, 17) : nullptr;
+    const RadTensor* in_x = (!read_only && acc_at >= 0 && a->n_t > 16) ? rad_arg_in(a, 16) : nullptr;
+    const RadTensor* ab_w = (!read_only && acc_at >= 0 && a->n_t > 17) ? rad_arg_in(a, 17) : nullptr;
     if (in_x || ab_w) {
         if (!in_x || !ab_w) return RAD_E_INVAL;
     }
@@ -248,9 +248,9 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
         return RAD_E_SHAPE;
     g->width = idx.shape[1];
     g->slots = st.shape[0];
-    const RadTensor* cw = (acc_at >= 0 && a->n_t > 13) ? rad_arg_in(a, 13) : nullptr;
-    const RadTensor* cs = (acc_at >= 0 && a->n_t > 14) ? rad_arg_in(a, 14) : nullptr;
-    const RadTensor* cidx = (acc_at >= 0 && a->n_t > 15) ? rad_arg_in(a, 15) : nullptr;
+    const RadTensor* cw = (!read_only && acc_at >= 0 && a->n_t > 13) ? rad_arg_in(a, 13) : nullptr;
+    const RadTensor* cs = (!read_only && acc_at >= 0 && a->n_t > 14) ? rad_arg_in(a, 14) : nullptr;
+    const RadTensor* cidx = (!read_only && acc_at >= 0 && a->n_t > 15) ? rad_arg_in(a, 15) : nullptr;
     if (cw || cs || cidx) {
         if (!cw || !cs) return RAD_E_INVAL;
         const int64_t conv_dim = H * K + H * n * K + H * n * V;
@@ -268,10 +268,10 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
         g->cslots = cs->shape[0];
         g->cslen = cs->shape[2];
     }
-    const RadTensor* zg = (acc_at >= 0 && a->n_t > 18) ? rad_arg_in(a, 18) : nullptr;
-    const RadTensor* gw = (acc_at >= 0 && a->n_t > 19) ? rad_arg_in(a, 19) : nullptr;
-    const RadTensor* oq = (acc_at >= 0 && a->n_t > 20) ? rad_arg_in(a, 20) : nullptr;
-    const RadTensor* os = (acc_at >= 0 && a->n_t > 21) ? rad_arg_in(a, 21) : nullptr;
+    const RadTensor* zg = (!read_only && acc_at >= 0 && a->n_t > 18) ? rad_arg_in(a, 18) : nullptr;
+    const RadTensor* gw = (!read_only && acc_at >= 0 && a->n_t > 19) ? rad_arg_in(a, 19) : nullptr;
+    const RadTensor* oq = (!read_only && acc_at >= 0 && a->n_t > 20) ? rad_arg_in(a, 20) : nullptr;
+    const RadTensor* os = (!read_only && acc_at >= 0 && a->n_t > 21) ? rad_arg_in(a, 21) : nullptr;
     if (zg || gw) {
         if (!zg || !gw) return RAD_E_INVAL;
         if (!std::isfinite(g->norm_eps) || g->norm_eps <= 0) return RAD_E_SHAPE;
@@ -288,8 +288,8 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     }
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
-            (verify && e0 - b0 > g->width))
+        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 ||
+            (!anchor && (na > g->width || (verify && !read_only && e0 - b0 > g->width))))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;
@@ -363,7 +363,7 @@ void rec_put(const Gdp& g, int64_t slot, int64_t h, int64_t p, float x) {
     stt(g.state, rec_off(g, slot, h, p), x);
 }
 
-void anchor_head(const Gdp& g, int64_t s, int64_t h) {
+void anchor_head(const Gdp& g, int64_t s, int64_t h, bool read_only) {
     const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g);
     const int64_t b0 = g.begin(s), e0 = g.end(s);
     const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
@@ -399,13 +399,13 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
         }
     }
     /* The committed state, before this step's first token: the replay is done, so the anchor may
-     * be overwritten. */
-    g.store_state(anc, h, S);
+     * be overwritten (skipped when read_only). */
+    if (!read_only) g.store_state(anc, h, S);
     for (int64_t t = b0; t < e0; ++t) {
         const int64_t ti = t - b0;
         const int64_t base = ti * R;
         const float decay = g.decay(t, h);
-        rec_put(g, fac, h, base, decay);
+        if (!read_only) rec_put(g, fac, h, base, decay);
         scal(S, sc_exp(decay), V * K);
         for (int64_t j = 0; j < n; ++j) {
             if (kc) {
@@ -416,10 +416,12 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
                 g.load_v(t, h, j, vv);
             }
             const float bt = g.beta(t, h, j);
-            const int64_t kb = base + 1 + j * (K + V + 1);
-            for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
-            for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
-            rec_put(g, fac, h, kb + K + V, bt);
+            if (!read_only) {
+                const int64_t kb = base + 1 + j * (K + V + 1);
+                for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
+                for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
+                rec_put(g, fac, h, kb + K + V, bt);
+            }
             for (int64_t e = 0; e < V; ++e) {
                 float* row = S + e * K;
                 axpy(row, bt * (vv[e] - dotf(row, kn, K)), kn, K);
@@ -434,22 +436,23 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
 
 }  // namespace
 
-AVX_KERNEL(gdp_update) {
+static int avx_gdp_update_impl(const RadArgs* a, bool read_only) {
     const char* mode = p_str(a, "mode", "");
-    const bool verify = !std::strcmp(mode, "verify");
+    const bool verify = !std::strcmp(mode, "verify") || (read_only && !std::strcmp(mode, "draft"));
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
     const char* form = p_str(a, "state_form", "per_candidate");
     const bool anchor = verify && !std::strcmp(form, "anchor");
     if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     Gdp g;
-    const int rc = gdp_parse(a, 10, verify, &g);
+    const int rc = gdp_parse(a, 10, verify, anchor, read_only, &g);
     if (rc != RAD_OK) return rc;
-    /* The anchor's committed and factor columns, and every window's records and replay fitting one
-     * factor block: checked before any write. */
+    /* The anchor's committed and factor columns, and every window's records (when writing) and
+     * replay fitting one factor block: checked before any write. */
     if (anchor) {
         if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
         for (int64_t s = 0; s < g.N; ++s)
-            if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+            if ((!read_only && g.end(s) - g.begin(s) > rec_tmax(g)) || g.na(s) > rec_tmax(g))
+                return RAD_E_SHAPE;
     }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
     AVX_PARALLEL_FOR_IF(g.N * H * V * K * n >= AVX_PAR_MIN)
@@ -458,7 +461,7 @@ AVX_KERNEL(gdp_update) {
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
         if (anchor) {
-            anchor_head(g, s, h);
+            anchor_head(g, s, h, read_only);
             continue;
         }
         const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
@@ -496,7 +499,7 @@ AVX_KERNEL(gdp_update) {
             else g.load_q(t, h, qn);
             for (int64_t e = 0; e < V; ++e) ov[e] = dotf(S + e * K, qn, K);
             store_o(g, t, h, ov);
-            if (verify || t + 1 == e0) {
+            if (!read_only && (verify || t + 1 == e0)) {
                 const int64_t write = g.slot(s, verify ? t - b0 : 0);
                 if (write >= 0) g.store_state(write, h, S);
             }
@@ -506,9 +509,12 @@ AVX_KERNEL(gdp_update) {
     return RAD_OK;
 }
 
+AVX_KERNEL(gdp_update)       { return avx_gdp_update_impl(a, false); }
+AVX_KERNEL(gdp_update_draft) { return avx_gdp_update_impl(a, true); }
+
 AVX_KERNEL(gdp_chunk) {
     Gdp g;
-    const int rc = gdp_parse(a, -1, false, &g);
+    const int rc = gdp_parse(a, -1, false, false, false, &g);
     if (rc != RAD_OK) return rc;
     const int64_t L = p_int(a, "chunk", 64);
     if (L < 1 || L > 1024) return RAD_E_SHAPE;

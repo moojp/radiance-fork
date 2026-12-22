@@ -3517,6 +3517,7 @@ TEST(op_vocabulary) {
         "solospec_carry_reduce", "solospec_topk", "moe_shared_route",
         "gdn_conv_draft", "gdn_recurrent_draft", "ssd_draft", "ssd_update_tree",
         "ple_conv_bias_draft", "ple_conv_bias_tree", "ngram_ids_draft", "ngram_ids_tree",
+        "gdp_update_draft",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -16381,6 +16382,9 @@ std::vector<Geo> geometries() {
                                          .s("dtype", "f32")),
         G("ngram_ids_draft", "M", 4, a.i("M", R).i("heads", 2).i("ngram", 3).i("eos", 1)),
         G("ngram_ids_tree", "M", 4, a.i("M", R).i("heads", 2).i("ngram", 3).i("eos", 1)),
+        G("gdp_update_draft", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 4)
+                                       .i("householder", 3).d("scale", 0.35).d("l2_eps", 1e-6)
+                                       .s("mode", "verify").s("dtype", "f32")),
     };
 }
 #undef G

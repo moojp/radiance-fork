@@ -195,6 +195,21 @@ TEST(solospec_config_covers_all_six_families_regex_targets_and_litetree_discover
         REQUIRE(write_adapter(badr, lora_cfg({"q_proj"}, 8192, 16), { {"base_model.model.model.layers.0.self_attn.q_proj",{16,16}} }, 8));
         solospec::UserOpts ubr; ubr.adapter_dir = badr; ubr.mask_token = 10;
         CHECK_EQ(solospec::load_config(ubr, fm, "qwen3", nullptr, true, &out, &err), RAD_E_INVAL);
+        /* MistralLarge5 (NemoChonk): default block_size=8, KV-fallback shared MoE, tree refusal */
+        const std::string mld = mk_dir(td.path, "ml5");
+        REQUIRE(write_adapter(mld, lora_cfg({"wo","w1"}, 16, 32), {
+            {"base_model.model.language_model.layers.0.attention.wo",{16,16}},
+            {"base_model.model.language_model.layers.1.ffn.ffn.w1",{16,16}} }, 16));
+        RadModelMeta mlm = mk_meta(4, 16, 262144);
+        const char* ks[2] = { "moe.num_experts", "moe.num_experts_per_tok" };
+        const char* vs[2] = { "512", "10" };
+        mlm.kv_key = ks; mlm.kv_val = vs; mlm.n_kv = 2;
+        solospec::UserOpts uml; uml.adapter_dir = mld;
+        REQUIRE_EQ(solospec::load_config(uml, mlm, "mistrallarge5", nullptr, false, &out, &err), RAD_OK);
+        CHECK_EQ(out.block_size, 8); CHECK_EQ(out.mask_token_id, 262143);
+        CHECK_EQ(out.moe_mode, (int)RAD_SOLOSPEC_MOE_SHARED); CHECK_EQ(out.moe_topk, 10); CHECK(!out.use_tree);
+        uml.tree_mode = "on";
+        CHECK_EQ(solospec::load_config(uml, mlm, "mistrallarge5", nullptr, false, &out, &err), RAD_E_UNSUPPORTED);
     }
 }
 
@@ -323,6 +338,22 @@ TEST(solospec_lora_prefix_normalization_row_slice_and_fwht128_parity) {
             CHECK(std::fabs(dp - df) < 2e-2);
         }
     }
+    /* (c) language_model. prefix normalization (MistralLarge5 bare layers.*) */
+    {
+        const std::string mld = mk_dir(td.path, "ml5_pref");
+        REQUIRE(write_adapter(mld, lora_cfg({"wo"}, 4, 8),
+                              { {"base_model.model.language_model.layers.0.attention.wo", {32, 32}} }, 4, 0.25f, 59));
+        RadModelMeta meta = mk_meta(1, 32, 64); meta.arch_id = "mistrallarge5"; meta.name = "ss-ml5-pref";
+        RadBuildCtx ctx{}; ctx.world_size = 1; ctx.max_tok = 16; ctx.max_seqs = 2; ctx.max_ctx = 64; ctx.scope = ""; ctx.solospec_block = 4;
+        Builder b(rad_loratest::empty_registry(), meta, ctx);
+        REQUIRE_EQ(AR::map_copy(&b, "blk.0.gdp_out.weight", "layers.0.attention.wo.weight"), RAD_OK);
+        rad_weight w = AR::decl_w(&b, "blk.0.gdp_out.weight", RAD_BF16, { 32, 32 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_COL, AR::grp_layer(0));
+        REQUIRE(w != 0); push_gemm(b, "gemm_nt", 32, 32, "bf16", w);
+        std::vector<lora::Site> sites; std::vector<lora::PackedSite> packed; lora::AdapterInfo info; std::string why;
+        REQUIRE_EQ(lora::build_sites(b.program(), { "wo" }, 4, &sites, &why), RAD_OK);
+        REQUIRE_EQ(lora::load_adapter(mld, sites, 4, &info, &packed, &why), RAD_OK);
+        CHECK(sites.size() == 1 && packed.size() == 1 && info.absent.empty());
+    }
 }
 
 /* ================================================================== 3. All 11 libref ops */
@@ -397,6 +428,12 @@ TEST(solospec_ref_carry_reduce_topk_and_moe_shared_route) {
             float s = 0; for (int64_t k = 0; k < 6; ++k) { CHECK_EQ(id2[r*6+k], id2[k]); s += w2[r*6+k]; }
             CHECK(std::fabs(s - 2.5f) < 1e-4f);
         }
+        /* sigmoid_logit (NemoChonk-Flash): bias applied before sigmoid, weights remain unbiased */
+        std::vector<float> lg_sl(4*8, 0.0f), bi_sl(8, 0.0f), rw_sl = {1,1,1,1}, w_sl(4*2); std::vector<int32_t> id_sl(4*2);
+        bi_sl[5] = 8.0f; bi_sl[6] = 6.0f;
+        REQUIRE_EQ(call_moe(lg_sl, &bi_sl, rw_sl, nullptr, id_sl, w_sl, 4, 8, 2, 2, 4, "sigmoid_logit", 2.0, 1.0), RAD_OK);
+        CHECK(id_sl[0] == 5 && id_sl[1] == 6);
+        CHECK(std::fabs(w_sl[0] - 1.0f) < 1e-5f && std::fabs(w_sl[1] - 1.0f) < 1e-5f);
         std::vector<float> lg3(3*16), rw3 = {1.0f}, w3(3*8, 77.0f); std::vector<int32_t> id3(3*8, 77); fill_u(lg3, rng, 3.0f);
         REQUIRE_EQ(call_moe(lg3, nullptr, rw3, nullptr, id3, w3, 3, 16, 4, 8, 1, "softmax", 1.0, 1.0), RAD_OK);
         for (int64_t m = 0; m < 3; ++m) {
@@ -528,6 +565,46 @@ TEST(solospec_ref_gdn_ssd_ple_and_ngram_draft_and_tree_parity) {
         REQUIRE_EQ(c_ng("ngram_ids_tree",  M, toks, nst, ot, &par,    false), RAD_OK);
         REQUIRE_EQ(c_ng("ngram_ids",       2, t02, ns02, o02, nullptr, true), RAD_OK);
         for (int64_t h = 0; h < nh; ++h) CHECK_EQ(ot[2*nh+h], o02[nh+h]);
+    }
+
+    /* (d) gdp_update_draft: per_candidate parity & anchor (na > 1, lower_bound, M > rec_tmax) + read-only */
+    {
+        const int64_t H = 2, K = 32, V = 32, n = 2, M = 4; tiny::Rng rng(73);
+        std::vector<float> q(M*H*K), k(M*H*n*K), v(M*H*n*V), a(M*H), b(M*H*n), al(H), dtb(H);
+        fill_u(q, rng); fill_u(k, rng); fill_u(v, rng); fill_u(a, rng); fill_u(b, rng);
+        fill_u(al, rng, 0.5f, -0.5f); fill_u(dtb, rng, 0.5f);
+        std::vector<float> st0(4*H*V*K); fill_u(st0, rng, 0.3f);
+        std::vector<int32_t> sidx = {0,1,2,3}, na = {2}, hi = {1};
+        auto c_gdp = [&](const char* op, const char* sf, int64_t m, auto& qv, auto& kv, auto& vv, auto& av, auto& bv,
+                         auto& st, auto& si, int64_t sw, auto& acc, auto& out, double lb) {
+            std::vector<int32_t> cv = {0, (int32_t)m};
+            std::vector<RadParam> ps = { RAD_INT("M",m), RAD_INT("heads",H), RAD_INT("head_k",K), RAD_INT("head_v",V),
+                                         RAD_INT("householder",n), RAD_F64("scale",1.0/std::sqrt((double)K)),
+                                         RAD_F64("l2_eps",1e-6), RAD_STR("mode","verify"), RAD_STR("dtype","f32"),
+                                         RAD_STR("state_form",sf) };
+            if (lb < 0.0) ps.push_back(RAD_F64("lower_bound", lb));
+            return run_ref(op, { T(qv,{m,H,K}), T(kv,{m,H,n,K}), T(vv,{m,H,n,V}), T(av,{m,H}), T(bv,{m,H,n}),
+                                 T(al,{H}), T(dtb,{H}), T(st,{(int64_t)(st.size()/(H*V*K)),H,V,K}),
+                                 T(si,{1,sw}), T(cv,{2}), T(acc,{1}), T(hi,{1}), T(out,{m,H,V}) }, ps);
+        };
+        auto std_ = st0, stu = st0; std::vector<float> od(M*H*V), ou(M*H*V);
+        REQUIRE_EQ(c_gdp("gdp_update_draft", "per_candidate", M, q, k, v, a, b, std_, sidx, 4, na, od, -20.0), RAD_OK);
+        REQUIRE_EQ(c_gdp("gdp_update",       "per_candidate", M, q, k, v, a, b, stu,  sidx, 4, na, ou, -20.0), RAD_OK);
+        CHECK(std_ == st0); check_close(od, ou, 1e-5f);
+        /* Anchor: run 3-token verify to populate factor slot 1, then draft 10 tokens (> rec_tmax=7) with na=2 */
+        std::vector<float> ast(2*H*V*K, 0.0f); fill_u(ast, rng, 0.2f);
+        std::fill(ast.begin() + H*V*K, ast.end(), 0.0f);
+        std::vector<int32_t> asi = {0,0,0,1,1,1}, na1 = {1}, na2 = {2};
+        std::vector<float> o0(3*H*V);
+        REQUIRE_EQ(c_gdp("gdp_update", "anchor", 3, q, k, v, a, b, ast, asi, 6, na1, o0, -20.0), RAD_OK);
+        const int64_t MD = 10;
+        std::vector<float> qd(MD*H*K), kd(MD*H*n*K), vd(MD*H*n*V), ad(MD*H), bd(MD*H*n), oad(MD*H*V), oau(2*H*V);
+        fill_u(qd, rng); fill_u(kd, rng); fill_u(vd, rng); fill_u(ad, rng); fill_u(bd, rng);
+        auto ast_d = ast, ast_u = ast;
+        REQUIRE_EQ(c_gdp("gdp_update_draft", "anchor", MD, qd, kd, vd, ad, bd, ast_d, asi, 6, na2, oad, -20.0), RAD_OK);
+        CHECK(ast_d == ast);
+        REQUIRE_EQ(c_gdp("gdp_update", "anchor", 2, qd, kd, vd, ad, bd, ast_u, asi, 6, na2, oau, -20.0), RAD_OK);
+        for (int64_t i = 0; i < 2 * H * V; ++i) CHECK(std::fabs(oad[(size_t)i] - oau[(size_t)i]) < 1e-5f);
     }
 }
 

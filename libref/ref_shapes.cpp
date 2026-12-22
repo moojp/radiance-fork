@@ -424,7 +424,7 @@ SHAPE_FN(ssd_update) { return ssd_shape_common(p, n_p, operand, "ssd_update", fa
  * verify keeps a candidate state a token, so its state_idx row is M wide. The anchor form (verify
  * with state_form "anchor") names its anchor in columns 0..2 and its factor block in 3..5 of a
  * six-column row, the core's two copies. */
-static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
+static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, bool draft, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), H = G("heads"), K = G("head_k"), V = G("head_v"),
                   n = G("householder");
@@ -432,24 +432,30 @@ static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOp
         return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
     const char* form = gs(p, n_p, "state_form");
-    const bool verify = update && mode && !std::strcmp(mode, "verify");
+    const bool verify = update && mode && (!std::strcmp(mode, "verify") || (draft && !std::strcmp(mode, "draft")));
     const bool anchor = verify && form && !std::strcmp(form, "anchor");
+    if (anchor) {
+        const int64_t tmax = (V * K) / (1 + n * (K + V + 1));
+        if (tmax < 1 || (!draft && M > tmax)) return RAD_E_UNSUPPORTED;
+    }
     const int64_t history = verify ? M : 1;
     const int64_t width = anchor ? 6 : history;
+    const int64_t slots = std::max(history + 1, width);
     Opd o;
     o.t(D, {M, H, K}); o.t(D, {M, H, n, K}); o.t(D, {M, H, n, V});
     o.t(D, {M, H}); o.t(D, {M, H, n});
     o.f32({H}); o.f32({H});
-    o.f32({history + 1, H, V, K}).idx_u({1, width}, history + 1)
+    o.f32({slots, H, V, K}).idx_u({1, width}, slots)
      .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     if (update) o.idx_c({1}, 1);
     o.idx_c({1}, 1);
     o.t(D, {M, H, V});
-    if (update) o.skip(9); /* optional fused conv_w, conv_state, conv_idx, in_x, ab_w, z_gate, o_norm_w, o_q, o_scale */
-    return o.finish(update ? "gdp_update" : "gdp_chunk", operand, out);
+    if (update && !draft) o.skip(9); /* optional fused conv_w, conv_state, conv_idx, in_x, ab_w, z_gate, o_norm_w, o_q, o_scale */
+    return o.finish(draft ? "gdp_update_draft" : (update ? "gdp_update" : "gdp_chunk"), operand, out);
 }
-SHAPE_FN(gdp_update) { return gdp_shape(p, n_p, operand, true, out); }
-SHAPE_FN(gdp_chunk) { return gdp_shape(p, n_p, operand, false, out); }
+SHAPE_FN(gdp_update)       { return gdp_shape(p, n_p, operand, true,  false, out); }
+SHAPE_FN(gdp_update_draft) { return gdp_shape(p, n_p, operand, true,  true,  out); }
+SHAPE_FN(gdp_chunk)        { return gdp_shape(p, n_p, operand, false, false, out); }
 
 static int64_t mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 static bool mhc_geom(const RadParam* p, int n_p, int64_t* M, int64_t* n, int64_t* hc) {

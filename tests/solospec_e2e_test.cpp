@@ -272,6 +272,94 @@ bool write_qwen3(const std::string& dir, uint64_t seed = 106, bool bias_eos = fa
     return tiny::write_checkpoint(dir, c, ts);
 }
 
+bool write_mistrallarge5(const std::string& dir, bool flash = false, uint64_t seed = 107) {
+    tiny::Rng r(seed);
+    const int64_t E = 128, n_head = 2, hd = 256, idx_h = 2, idx_d = 128, dense_ff = 128;
+    const int64_t gh = 4, gk = 32, gv = 32, gn = 2, gcw = 4, ne = 4, topk = 2, lat = 128, eff = 128, shff = 128, S = 3;
+    json gdp_j = { {"n_qk_heads",gh}, {"n_v_heads",gh}, {"qk_head_dim",gk}, {"v_head_dim",gv},
+                   {"conv_kernel_size",gcw}, {"output_gate","mamba2"}, {"num_householder",gn},
+                   {"decay",{{"activation","softplus"}}} };
+    if (flash) gdp_j["decay"]["lower_bound"] = -20.0;
+    json c = {
+        {"architectures",{"MistralLarge5ForCausalLM"}}, {"model_type","mistral"}, {"vocab_size",320},
+        {"hidden_size",E}, {"intermediate_size",dense_ff}, {"num_hidden_layers",4},
+        {"num_attention_heads",n_head}, {"num_key_value_heads",1}, {"head_dim",hd},
+        {"max_position_embeddings",4096}, {"rms_norm_eps",1e-5}, {"rope_theta",10000.0},
+        {"hybrid_layer_pattern","M-*E"}, {"layer_naming_convention","megatron"},
+        {"tied_embeddings",false}, {"tie_word_embeddings",false}, {"nope","nope"},
+        {"ffn_type","squared_relu"}, {"squared_relu_tanh_clamp_scale",16.0}, {"unemb_logits_in_fp32",true},
+        {"dsa",{{"topk",2048},{"n_heads",idx_h},{"head_dim",idx_d},{"rope_head_dim",0},
+                {"norm_eps",1e-6},{"sharing",{"off","off","full","off"}},{"fp8_kv_cache",false}}},
+        {"gdp",gdp_j},
+        {"moe",{{"num_experts",ne},{"num_experts_per_tok",topk},{"num_expert_groups",1},
+                {"num_expert_groups_per_tok",1},{"route_every_n",1},{"routed_scale",2.0},
+                {"expert_hidden_dim",eff},{"num_shared_experts",1},{"expert_latent_dim",lat},
+                {"expert_latent_rms_norm",true},{"shortcut_moe_pos1",true},
+                {"renorm_strategy","NORMALIZED_SIGMOID"},{"use_load_balancing_bias",true},
+                {"router_bias_space",flash ? "logit" : "score"}}},
+        {"residual",{{"wide_residual",{{"num_residuals",S},{"wide_embedding",false},
+                     {"retention",{{"max_forget",0.1}}}}}}},
+        {"eos_token_id",(int)tiny::kEndOfText},
+    };
+    auto add_wr = [&](std::vector<tiny::Tensor>& ts, const std::string& p, const char* conn, const char* norm) {
+        ts.push_back(tiny::noise(p + conn + ".reader.read_logit", {S}, r, 0.2f, 0.0f, "F32"));
+        ts.push_back(tiny::noise(p + norm + ".weight", {E}, r, 0.1f, 1.0f, "F32"));
+        ts.push_back(tiny::noise(p + conn + ".writer.write_logit", {S}, r, 0.2f, 0.0f, "F32"));
+        ts.push_back(tiny::noise(p + conn + ".writer.discount.retention_logit", {S}, r, 0.2f, 1.0f, "F32"));
+    };
+    std::vector<tiny::Tensor> ts = { tiny::noise("tok_embeddings.weight", {320,E}, r, 0.8f) };
+    /* Block 0: M- (layer 0 = GDP, layer 1 = dense clamped-ReLU^2 FFN) */
+    add_wr(ts, "layers.0.", "attention_connection", "attention_norm");
+    ts.push_back(tiny::linear("layers.0.attention.wq.weight", gh*gk, E, r));
+    ts.push_back(tiny::linear("layers.0.attention.wk.weight", gh*gn*gk, E, r));
+    ts.push_back(tiny::linear("layers.0.attention.wv.weight", gh*gn*gv, E, r));
+    ts.push_back(tiny::linear("layers.0.attention.wo_gate.weight", gh*gv, E, r));
+    ts.push_back(tiny::linear("layers.0.attention.w_decay.weight", gh, E, r));
+    ts.push_back(tiny::linear("layers.0.attention.w_beta.weight", gh*gn, E, r));
+    ts.push_back(tiny::noise("layers.0.attention.q_conv1d.weight", {gh*gk, gcw}, r, 0.3f));
+    ts.push_back(tiny::noise("layers.0.attention.k_conv1d.weight", {gh*gn*gk, gcw}, r, 0.3f));
+    ts.push_back(tiny::noise("layers.0.attention.v_conv1d.weight", {gh*gn*gv, gcw}, r, 0.3f));
+    ts.push_back(tiny::noise("layers.0.attention.decay.A_log", {gh}, r, 0.3f, 0.2f, "F32"));
+    ts.push_back(tiny::noise("layers.0.attention.decay.dt_bias", {gh}, r, 0.3f, 0.2f, "F32"));
+    ts.push_back(tiny::noise("layers.0.attention.o_norm.weight", {gh*gv}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::linear("layers.0.attention.wo.weight", E, gh*gv, r, 0.5f));
+    add_wr(ts, "layers.1.", "ffn_connection", "ffn_norm");
+    ts.push_back(tiny::linear("layers.1.ffn.ffn.w1.weight", dense_ff, E, r));
+    ts.push_back(tiny::linear("layers.1.ffn.ffn.w2.weight", E, dense_ff, r, 0.5f));
+    /* Block 1: *E (layer 2 = SDSA + shortcut latent MoE) */
+    add_wr(ts, "layers.2.", "attention_connection", "attention_norm");
+    ts.push_back(tiny::noise("layers.2.shortcut_moe_reader.read_logit", {S}, r, 0.2f, 0.0f, "F32"));
+    ts.push_back(tiny::noise("layers.2.shortcut_moe_pre_norm.weight", {E}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::linear("layers.2.attention.wq.weight", n_head*hd, E, r));
+    ts.push_back(tiny::linear("layers.2.attention.wk.weight", hd, E, r));
+    ts.push_back(tiny::linear("layers.2.attention.wv.weight", hd, E, r));
+    ts.push_back(tiny::linear("layers.2.attention.wo.weight", E, n_head*hd, r, 0.5f));
+    ts.push_back(tiny::noise("layers.2.attention.indexer.q_input_norm.weight", {E}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::noise("layers.2.attention.indexer.q_input_norm.bias", {E}, r, 0.05f, 0.0f, "F32"));
+    ts.push_back(tiny::linear("layers.2.attention.indexer.wq_b.weight", idx_h*idx_d, E, r));
+    ts.push_back(tiny::linear("layers.2.attention.indexer.wk.weight", idx_d, E, r));
+    ts.push_back(tiny::linear("layers.2.attention.indexer.weights_proj.weight", idx_h, E, r));
+    ts.push_back(tiny::noise("layers.2.attention.indexer.k_norm.weight", {idx_d}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::noise("layers.2.attention.indexer.k_norm.bias", {idx_d}, r, 0.05f, 0.0f, "F32"));
+    add_wr(ts, "layers.2.", "ffn_connection", "ffn_norm");
+    ts.push_back(tiny::linear("layers.2.routed_expert_down_proj.weight", lat, E, r));
+    ts.push_back(tiny::linear("layers.2.gate.weight", ne, E, r));
+    ts.push_back(tiny::noise("layers.2.router_biases", {ne}, r, 0.1f, 0.0f, "F32"));
+    for (int64_t e = 0; e < ne; ++e) {
+        const std::string ep = "layers.2.experts." + std::to_string(e) + ".";
+        ts.push_back(tiny::linear(ep + "w1.weight", eff, lat, r));
+        ts.push_back(tiny::linear(ep + "w2.weight", lat, eff, r, 0.4f));
+    }
+    ts.push_back(tiny::noise("layers.2.routed_expert_norm.weight", {lat}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::linear("layers.2.routed_expert_up_proj.weight", E, lat, r, 0.4f));
+    ts.push_back(tiny::linear("layers.2.shared_experts.w1.weight", shff, E, r));
+    ts.push_back(tiny::linear("layers.2.shared_experts.w2.weight", E, shff, r, 0.4f));
+    ts.push_back(tiny::noise("wide_residual_readout.read_logit", {S}, r, 0.2f, 0.0f, "F32"));
+    ts.push_back(tiny::noise("norm.weight", {E}, r, 0.1f, 1.0f, "F32"));
+    ts.push_back(tiny::linear("output.weight", 320, E, r, 2.0f));
+    return tiny::write_checkpoint(dir, c, ts);
+}
+
 void check_parity(const char* label, const std::string& model, const std::vector<std::string>& ss_args,
                   const std::vector<int32_t>& prompt, int n_predict, bool sample = false, bool check_eos = false) {
     std::vector<std::string> base = { "--num-speculative-tokens", "0", "--no-prefix-cache", "--max-num-seqs", "2", "--max-model-len", "512", "--max-num-batched-tokens", "256" };
@@ -506,5 +594,66 @@ TEST(solospec_e2e_qwen3_dense_chain_tree_rejections_and_eos) {
                                       "--solospec-block-size", "6", "--solospec-carry-k", "2" } }) {
         std::string rlog;
         CHECK(tiny::run(decision_e2e::engine_argv(model, bad), decision_e2e::engine_env(), &rlog, 30) != 0);
+    }
+}
+
+TEST(solospec_e2e_mistrallarge5_chain_parity_and_tree_refusal) {
+    tiny::TempDir d("ss_e2e_ml5"); REQUIRE(d.ok());
+    const auto prompt = tiny::byte_ids("SoloSpec MistralLarge5 NemoChonk parity:");
+    /* (a) Nano-style BF16 trunk + rotated int8 routed experts, LoRA with language_model. prefix */
+    {
+        const std::string ckpt = mk_dir(d.path, "c_nano"), adir = mk_dir(d.path, "a_nano"),
+                          rcp = d.path + "/nano.recipe", rad = d.path + "/nano.rad";
+        REQUIRE(write_mistrallarge5(ckpt, false, 107));
+        std::string rtxt;
+        for (const char* w : { "blk.*.ffn_gate_up_exps.*.weight", "blk.*.ffn_down_exps.*.weight" })
+            rtxt += std::string(w) + " rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n";
+        REQUIRE(tiny::write_text(rcp, rtxt));
+        std::string clog;
+        REQUIRE_EQ(tiny::run({ RAD_E2E_CONVERT, ckpt, "-o", rad, "--kernels", "libref", "--max-spec", "0", "--recipe", rcp },
+                             decision_e2e::engine_env(), &clog, 120), 0);
+        const json ss = { {"block_size",6}, {"mask_token_id",258}, {"moe_routing","shared"}, {"moe_top_k",2} };
+        REQUIRE(write_adapter(adir, lora_cfg({"wo","w_decay","w_beta","routed_expert_down_proj","routed_expert_up_proj"}), {
+            {"base_model.model.language_model.layers.0.attention.wo",{128,128}},
+            {"base_model.model.language_model.layers.0.attention.w_decay",{4,128}},
+            {"base_model.model.language_model.layers.0.attention.w_beta",{8,128}},
+            {"base_model.model.language_model.layers.2.attention.wo",{128,512}},
+            {"base_model.model.language_model.layers.2.routed_expert_down_proj",{128,128}},
+            {"base_model.model.language_model.layers.2.routed_expert_up_proj",{128,128}} }, 4, 0.05f, 21, &ss));
+        check_parity("ml5_nano_bf16_chain", rad, { "--solospec-adapter", adir, "--solospec-tree", "off" }, prompt, 18, true);
+        /* --solospec-tree on must be refused cleanly (solospec_tree_ok == 0). */
+        std::string rlog;
+        const int rc = tiny::run(decision_e2e::engine_argv(rad, {
+            "--no-prefix-cache", "--max-num-seqs", "2", "--max-model-len", "512", "--max-num-batched-tokens", "256",
+            "--solospec-adapter", adir, "--solospec-tree", "on" }), decision_e2e::engine_env(), &rlog, 30);
+        CHECK(rc != 0);
+    }
+    /* (b) Flash-style IQ8R fwht128 trunk + lower_bound=-20.0 + logit-space router bias */
+    {
+        const std::string ckpt = mk_dir(d.path, "c_flash"), adir = mk_dir(d.path, "a_flash"),
+                          rcp = d.path + "/flash.recipe", rad = d.path + "/flash.rad";
+        REQUIRE(write_mistrallarge5(ckpt, true, 108));
+        std::string rtxt;
+        for (const char* w : { "blk.*.gdp_in.weight", "blk.*.gdp_out.weight",
+                               "blk.*.attn_qkv.weight", "blk.*.attn_output.weight", "blk.*.attn_idx_wq_b.weight",
+                               "blk.*.ffn_up.weight", "blk.*.ffn_down.weight",
+                               "blk.*.ffn_latent_in.weight", "blk.*.ffn_latent_out.weight",
+                               "blk.*.ffn_up_shexp.weight", "blk.*.ffn_down_shexp.weight",
+                               "blk.*.ffn_gate_up_exps.*.weight", "blk.*.ffn_down_exps.*.weight" })
+            rtxt += std::string(w) + " rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n";
+        REQUIRE(tiny::write_text(rcp, rtxt));
+        std::string clog;
+        REQUIRE_EQ(tiny::run({ RAD_E2E_CONVERT, ckpt, "-o", rad, "--kernels", "libref", "--max-spec", "0", "--recipe", rcp,
+                               "--set", "quantization_config.quant_method=w8a8", "--set", "quantization_config.fmt=fwht128" },
+                             decision_e2e::engine_env(), &clog, 120), 0);
+        const json ss = { {"block_size",6}, {"mask_token_id",258}, {"moe_routing","shared"}, {"moe_top_k",2} };
+        REQUIRE(write_adapter(adir, lora_cfg({"wo","w_decay","w_beta","routed_expert_down_proj","routed_expert_up_proj"}), {
+            {"base_model.model.layers.0.attention.wo",{128,128}},
+            {"base_model.model.layers.0.attention.w_decay",{4,128}},
+            {"base_model.model.layers.0.attention.w_beta",{8,128}},
+            {"base_model.model.layers.2.attention.wo",{128,512}},
+            {"base_model.model.layers.2.routed_expert_down_proj",{128,128}},
+            {"base_model.model.layers.2.routed_expert_up_proj",{128,128}} }, 4, 0.05f, 22, &ss));
+        check_parity("ml5_flash_iq8r_chain", rad, { "--solospec-adapter", adir, "--solospec-tree", "off" }, prompt, 18);
     }
 }
