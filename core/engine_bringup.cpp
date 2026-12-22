@@ -430,6 +430,13 @@ int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit) {
     return std::max<int64_t>(most, 0);
 }
 
+/* A shared or on-disk copy of a table is named by the file that holds it: for a manifest the
+ * source container, so that a copy is shared with that container and follows its changes. */
+static std::string table_id(const RadFile& file, int64_t foff, int64_t n) {
+    const RadFile::Span at = file.locate(foff);
+    return table_share_id(at.file->path(), at.off, n);
+}
+
 /* The copy is table_copy_make's (core/format/table_copy.h), or for a card, table_copy_fill into
  * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). With
  * --ngram-placement ram=DIR the pinned memory is a file in DIR mapped shared (core/format/
@@ -448,7 +455,7 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
     };
     void* base = nullptr;
     if (card && !cfg_.ngram_share_dir.empty() && n >= kTableShareMin) {
-        const std::string id = table_share_id(file_->path(), foff, n);
+        const std::string id = table_id(*file_, foff, n);
         if (id.empty()) {
             *why = fmt("the container %s cannot be stat'ed, which names the shared table",
                        file_->path());
@@ -521,7 +528,7 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
 int Engine::table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** out,
                            std::string* why) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string id = table_share_id(file_->path(), foff, n);
+    const std::string id = table_id(*file_, foff, n);
     if (id.empty()) {
         *why = fmt("the container %s cannot be stat'ed, which names the table's file", file_->path());
         return RAD_E_IO;
@@ -699,7 +706,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                 const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
                 if ((int64_t)p0.bytes < kTableShareMin) continue;
                 const std::string id =
-                    table_share_id(file_->path(), (int64_t)p0.offset, (int64_t)p0.bytes);
+                    table_id(*file_, (int64_t)p0.offset, (int64_t)p0.bytes);
                 if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes))
                     ready_bytes += (int64_t)p0.bytes;
             }
@@ -847,6 +854,7 @@ namespace {
  * so its reader reports what is wrong with it. */
 bool is_container(const std::string& path) {
     if (path.size() > 4 && path.compare(path.size() - 4, 4, ".rad") == 0) return true;
+    if (rad_is_manifest(path.c_str())) return true;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint32_t magic = 0;

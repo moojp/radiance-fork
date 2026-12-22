@@ -5,6 +5,7 @@
  * applied by this thread at a layer boundary (see Mover::Move).
  */
 #include "mover.h"
+#include "../format/radfile.h"
 #include "../device/device.h"
 #include "../runtime/wtab.h"
 
@@ -21,6 +22,11 @@ namespace rad {
 
 /* ------------------------------------------------------------------ the file tier */
 int FileTier::open(const std::string& path) {
+    if (rad_is_manifest(path.c_str())) {
+        RAD_ERR("file tier: %s is a manifest; the file tier reads one container. Keep the weights off "
+                "the file tier, or convert the mix into a container", path.c_str());
+        return RAD_E_INVAL;
+    }
     /* No RAD_DIO_ALLOW_BUFFERED: a silent buffered fallback would make the tier a page-cache pump
      * that is several times slower, evicts the container's own mapped pages and does not show in
      * a profile. A tier pointed at tmpfs gets an error instead. */

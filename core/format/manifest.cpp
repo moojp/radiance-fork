@@ -290,6 +290,13 @@ const RadFile::Piece* RadFile::piece_at(int64_t off) const {
     return (uint64_t)off < it->v0 + it->len ? &*it : nullptr;
 }
 
+RadFile::Span RadFile::locate(int64_t off) const {
+    const Piece* pc = is_virtual() ? piece_at(off) : nullptr;
+    if (!pc) return { this, off, size_ - off };
+    return { src_[pc->src].get(), (int64_t)(pc->src_off + ((uint64_t)off - pc->v0)),
+             (int64_t)(pc->v0 + pc->len - (uint64_t)off) };
+}
+
 /* read_at on the image: the head from memory, each weight from the file that holds it. Past that
  * file's end (the padding of its last block) the bytes are zero, as the mapping's are. */
 int RadFile::read_virtual(void* dst, int64_t bytes, int64_t off) const {

@@ -503,6 +503,27 @@ TEST(qwen35_a_rerun_writes_the_same_recording) {
                             { "--max-num-batched-tokens", "512", "--max-num-seqs", "1" });
 }
 
+/* A manifest is served as the mix it names: llama's int8-head conversion differs from llama.rad in
+ * the output head alone, so llama.rad with that weight taken from it records the same numbers, through
+ * the loader's reads of two files. */
+TEST(a_manifest_over_two_containers_records_what_their_mix_does) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_manifest");
+    const std::string manifest = d / "mix.rad";
+    REQUIRE(tiny::write_text(manifest, "base " + w.llama_rad + "\noutput.weight " + w.llama_i8head + "\n"));
+    std::string log;
+    const std::string ref = w.reference(w.llama_i8head, w.corpus, &log);
+    REQUIRE(!ref.empty());
+    const Ran r = radiance(manifest, { "--kld-record", d / "rec", "--kld-corpus", w.corpus,
+                                       "--max-num-batched-tokens", "512", "--max-num-seqs", "1" });
+    REQUIRE_RAN(r);
+    std::string why;
+    const bool same = same_recording(ref, d / "rec", &why);
+    if (!same) fprintf(stderr, "    %s\n", why.c_str());
+    CHECK(same);
+}
+
 /* A smaller prefill chunk splits every document at other positions: the gated delta net's chunked
  * scan restarts mid-tile, the conv window carries across more boundaries and attention reads more
  * of its keys from the paged cache. None of it may change a logit. */

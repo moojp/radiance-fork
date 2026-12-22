@@ -1041,6 +1041,53 @@ private:
 };
 static SweepGate g_sweep_gate;
 
+namespace {
+
+/* One load thread's direct reader of a container's image (O_DIRECT where the filesystem allows),
+ * one DirectFile per file behind it: the container itself, or a manifest's sources. Not shared
+ * between threads, since DirectFile's tail bounce is per object. */
+class ImageReader {
+public:
+    explicit ImageReader(const RadFile& image) : image_(image) {}
+    /* Opens the file that holds `off`, so that one that cannot be read fails early. */
+    int open(int64_t off) { DirectFile* f = nullptr; return file_of(*image_.locate(off).file, &f); }
+    bool direct() const { return direct_; }
+    int read_at(void* dst, int64_t off, int64_t bytes) {
+        uint8_t* w = static_cast<uint8_t*>(dst);
+        while (bytes > 0) {
+            const RadFile::Span at = image_.locate(off);
+            const int64_t n = std::min(bytes, at.len);
+            /* Past a source file's end (the padding of its last block) the image is zero. */
+            const int64_t have = std::max<int64_t>(0, std::min(n, at.file->size() - at.off));
+            DirectFile* f = nullptr;
+            RAD_TRY(file_of(*at.file, &f));
+            if (have > 0) RAD_TRY(f->read_at(w, at.off, have));
+            std::memset(w + have, 0, (size_t)(n - have));
+            w += n; off += n; bytes -= n;
+        }
+        return RAD_OK;
+    }
+
+private:
+    int file_of(const RadFile& file, DirectFile** out) {
+        std::unique_ptr<DirectFile>& f = files_[&file];
+        if (!f) {
+            auto d = std::make_unique<DirectFile>();
+            RAD_TRY(d->open(file.path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
+            direct_ = direct_ && d->direct();
+            f = std::move(d);
+        }
+        *out = f.get();
+        return RAD_OK;
+    }
+
+    const RadFile& image_;
+    std::map<const RadFile*, std::unique_ptr<DirectFile>> files_;
+    bool direct_ = true;
+};
+
+}  /* namespace */
+
 /* One pass over the container, serving every rank. The runs (declaration order, grouped by rank)
  * are sorted by file offset into one front-to-back sweep: read a window, hand it to every rank
  * that wants a piece, move on.
@@ -1127,7 +1174,6 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         if (host_only) std::free(p);
         else sweep_give(p, window + 2 * kBlk);
     };
-    DirectFile dio;
     const size_t nr = devices.size();
     std::vector<RadStream> st(nr, nullptr);
     std::vector<RadEvent>  ev(kWin * nr, nullptr);
@@ -1151,7 +1197,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * blocks wider). A filesystem that refuses O_DIRECT is read buffered. Opened here once so
          * a file that cannot be read fails before any window is pinned; the readers open their
          * own. */
-        RAD_TRY(dio.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
+        RAD_TRY(ImageReader(*file).open((int64_t)file->header().data_off));
         /* The first window is pinned here and the others by a helper while the first reads run
          * (below, `pinner`): a window takes ~7 ms to pin (its pages faulted and zeroed, then
          * locked for every card), and all eight ahead of the first read cost every sweep ~60 ms
@@ -1171,7 +1217,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * uses DirectFile's bounce. When read buffered, drop the segment's pages afterwards, or
          * tens of gigabytes of dead cache force reclaim that the reads then wait on. */
         const int64_t whole = file->size() / kBlk * kBlk;
-        auto fill = [&](DirectFile& f, int b, int64_t woff, int64_t c0, int64_t c1) -> int {
+        auto fill = [&](ImageReader& f, int b, int64_t woff, int64_t c0, int64_t c1) -> int {
             const int64_t a0 = c0 / kBlk * kBlk;
             const int64_t a1 = std::min(align_up(c1, kBlk), whole);
             uint8_t* w = (uint8_t*)buf[b] + woff;
@@ -1189,18 +1235,24 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * chunk boundary is copied separately. */
         /* Each verbatim copy is recorded as the source of the bytes it lands on, so a park can
          * check the card against the container instead of writing them out (dev_page_source). */
-        const int fid = dev_page_file(file->path());
+        /* A manifest's bytes are named by the file that holds them. */
+        const int fid = file->is_virtual() ? -1 : dev_page_file(file->path());
+        auto source = [&](const uint8_t* dst, int64_t foff, int64_t wb, int64_t ny, int64_t sp) {
+            if (fid >= 0) { dev_page_source(dst, fid, foff, wb, ny, sp); return; }
+            const RadFile::Span at = file->locate(foff);
+            dev_page_source(dst, dev_page_file(at.file->path()), at.off, wb, ny, sp);
+        };
         const uint8_t* win_now = nullptr;   /* the window being issued and its file offset */
         int64_t        c0_now = 0;
         auto foff_of = [&](const uint8_t* src) { return c0_now + (int64_t)(src - win_now); };
         auto one = [&](const LoadRun& q, uint8_t* dst, const uint8_t* src, int64_t len) -> int {
             touched[(size_t)q.rank] = 1;
-            dev_page_source(dst, fid, foff_of(src), len, 1, 0);
+            source(dst, foff_of(src), len, 1, 0);
             return rad_memcpy_async(dst, src, len, st[(size_t)q.rank]);
         };
         auto many = [&](const LoadRun& q, uint8_t* dst, const uint8_t* src, int64_t n) -> int {
             touched[(size_t)q.rank] = 1;
-            dev_page_source(dst, fid, foff_of(src), q.wb, n, q.sp);
+            source(dst, foff_of(src), q.wb, n, q.sp);
             return rad_memcpy_2d_async(dst, q.wb, src, q.sp, q.wb, n, st[(size_t)q.rank]);
         };
         /* The host copies of the read being issued, handed to the pool together. */
@@ -1359,8 +1411,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         bool rstop = false;
         auto busy0 = std::chrono::steady_clock::now();
         auto reader = [&] {
-            DirectFile f;
-            const int orc = f.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED);
+            ImageReader f(*file);
             for (;;) {
                 size_t k;
                 {
@@ -1374,7 +1425,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                     if (inflight++ == 0) busy0 = std::chrono::steady_clock::now();
                 }
                 const Seg& sg = segs[k];
-                const int rc = orc < 0 ? orc : fill(f, (int)(sg.read % kWin), sg.woff, sg.c0, sg.c1);
+                const int rc = fill(f, (int)(sg.read % kWin), sg.woff, sg.c0, sg.c1);
                 {
                     std::lock_guard<std::mutex> lk(rmu);
                     if (--inflight == 0)

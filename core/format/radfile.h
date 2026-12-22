@@ -109,6 +109,11 @@ public:
      * The accessors above work on the image as on a file; read_at and drop_range go to the file
      * that holds the bytes, and drop_blob_cache does nothing (the files are shared). */
     bool is_virtual() const { return !src_.empty(); }
+    /* Where the byte at `off` (in the data, below size()) is stored: the file, the offset in it,
+     * and how many bytes from there are contiguous. A container is its own file. What reads or
+     * names the bytes by path (direct I/O, a table shared between processes) goes through this. */
+    struct Span { const RadFile* file; int64_t off, len; };
+    Span locate(int64_t off) const;
 
     /* Strings. Offset 0 is the empty string; every offset was bounds-checked at open. */
     const char* str(rad_stroff off) const {

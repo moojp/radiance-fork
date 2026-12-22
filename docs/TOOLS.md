@@ -48,6 +48,8 @@ drop some.unused.weight
 
 A replaced weight has the base's name and shape and brings its own encoding, planes and options. Relative paths are taken from the manifest's directory; paths hold no whitespace. Vocab, metadata and profile are the base's. A comment goes on a line of its own.
 
+The engine also loads a manifest as `model:`. Two things need one container: the SSD file tier (refused) and `prefix-cache-save` (off). The other tools expect a `.rad`.
+
 ---
 
 ## `rad-convert`

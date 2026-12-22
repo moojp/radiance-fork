@@ -3906,7 +3906,9 @@ bool Engine::flush_copies() {
 std::string Engine::prefix_file_identity() const {
     struct stat st{};
     char real[PATH_MAX];
-    if (!file_ || !::realpath(file_->path(), real) || ::stat(real, &st) != 0) return std::string();
+    /* A manifest's weights can change while the manifest file does not: nothing is saved. */
+    if (!file_ || file_->is_virtual() || !::realpath(file_->path(), real) || ::stat(real, &st) != 0)
+        return std::string();
     std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
                          (long long)st.st_size, (long long)st.st_mtim.tv_sec,
                          (long long)st.st_mtim.tv_nsec);
