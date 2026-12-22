@@ -10,6 +10,7 @@
  */
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <type_traits>
 #include "r3dh_launch.h"
@@ -97,6 +98,31 @@
 // measured from the block's first position plus its depth. Compiled in only where a row asks
 // (libr4d's O_TREE, at a bit this library's option sets leave free).
 #define O_TREE  65536
+
+// Private marker in the launch descriptor. Positive split overrides retain
+// their original meaning. Only the two gfx1100 Muse wrappers set this marker.
+static constexpr int kMusePerSequence = -1;
+
+// The grid and the partial-buffer pitch cover the longest lane. Shorter
+// lanes choose their own subdivision, independent of their batch neighbours.
+// Use the same monotone function in sizing, the producer and both reductions.
+__host__ __device__ __forceinline__ int muse_parts(int tiles, bool window, int width) {
+    if (window) return tiles < 16 ? tiles : (tiles < 64 ? 16 : 32);
+    // One or two query rows need more workgroups to cover the card.
+    if (width <= 2) return tiles < 4 ? 1 : (tiles < 256 ? tiles / 2 : 128);
+    if (tiles < 64)   return 1;
+    if (tiles < 256)  return 8;
+    if (tiles < 1024) return 16;
+    return tiles < 2048 ? 24 : 48;  // 2 KV heads x 48 groups on 96 CUs
+}
+
+template<int HEAD_DIM, int WIN>
+__device__ __forceinline__ int tiles_per_split(const HaloArgs& a, int tiles, int pitch, int width) {
+    if constexpr (HEAD_DIM == 128) {
+        if (a.splits == kMusePerSequence) pitch = min(pitch, muse_parts(tiles, WIN, width));
+    }
+    return (tiles + pitch - 1) / pitch;
+}
 
 __host__ __device__ __forceinline__ int r3dh_attn_tiles(int ctx, int tile) {
     return (ctx + tile - 1) / tile;
@@ -262,7 +288,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     const int wlo0 = WIN ? r3dh_attn_wlo(ctx, qlen, 0, a.window) : 0;
     const int tb   = WIN ? wlo0 / TILE : 0;
     const int neff = ntl - tb;
-    const int tps  = (neff + splits - 1) / splits;
+    const int tps  = tiles_per_split<HEAD_DIM, WIN>(a, neff, splits, qlen);
     const int t_lo = tb + sp * tps;
     if (t_lo >= ntl) return;
     const int t_hi = min(t_lo + tps, ntl);
@@ -1134,7 +1160,7 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     }
     const int nef = r3dh_attn_tiles(ctx, tile)
                   - (WIN ? r3dh_attn_wlo(ctx, r3dh_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
-    const int tp_ = (nef + splits - 1) / splits;
+    const int tp_ = tiles_per_split<HEAD_DIM, WIN>(a, nef, splits, r3dh_q_len(a.cu_q, seq, a.q_len));
     const int u   = (nef + tp_ - 1) / tp_;
     const size_t nrow = (size_t)r3dh_q_total(a) * a.q_heads * splits;
     const size_t base = (size_t)job * splits;
@@ -1327,7 +1353,7 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     // otherwise the merge would read partials no segment wrote.
     const int nef = r3dh_attn_tiles(ctx, tile)
                   - (WIN ? r3dh_attn_wlo(ctx, r3dh_q_len(a.cu_q, seq, a.q_len), 0, a.window) / tile : 0);
-    const int tp_ = (nef + splits - 1) / splits;
+    const int tp_ = tiles_per_split<HEAD_DIM, WIN>(a, nef, splits, r3dh_q_len(a.cu_q, seq, a.q_len));
     const int u   = (nef + tp_ - 1) / tp_;
     const size_t nrow = (size_t)r3dh_q_total(a) * a.q_heads * splits;
     const size_t base = (size_t)job * splits;
@@ -1469,6 +1495,13 @@ __attribute__((used)) static void* const kHaloGqInst[] = {
 static inline int r3dh_decode_splits(const HaloArgs* a, int tile) {
     if (a->splits > 0) return a->splits;
     const int tiles = (a->max_ctx + tile - 1) / tile;
+    if (a->splits == kMusePerSequence) {
+        // Size declarations for the worst case, including a two-row launch
+        // under a wider declared bound. At dispatch the dense row count can
+        // prove every lane has >=3 queries without a device readback.
+        const int minq = a->cu_q ? a->total_q - (a->num_seqs - 1) * a->q_len : 1;
+        return muse_parts(tiles, false, minq);
+    }
     const int units = std::max(1, a->kv_heads * a->num_seqs);
     const int gqa = a->kv_heads > 0 ? std::max(1, a->q_heads / a->kv_heads) : 1;
     int s = (a->q_len * gqa > 32 ? 128 : r3dh_dec_ds(a->head_dim) > 1 ? 192 : 256) / units;
@@ -1488,6 +1521,8 @@ static inline int r3dh_decode_splits(const HaloArgs* a, int tile) {
     const int span  = (a->window > 0 && a->window + a->q_len < a->max_ctx)
                     ? a->window + a->q_len : a->max_ctx;
     const int tiles = (span + tile - 1) / tile;
+    // The left edge of the sliding window can share a partially live tile.
+    if (a->splits == kMusePerSequence) return muse_parts(tiles + 1, true, a->q_len);
     const int units = std::max(1, a->kv_heads * a->num_seqs);
     const int raw   = 192 / units;
     int s = 128;
@@ -1533,6 +1568,15 @@ static inline long r3dh_decode_scratch(const HaloArgs* a, int splits, int opt) {
 // crossover is ~192 rows.
 #define R3DH_D_VECMIN 256
 
+// Opt in by wrapper, not by stride. Plain I8 and I8R both use 260 bytes.
+static inline int decode_policy(int sp, int heads, bool muse) {
+#if defined(R3D_BUILD_TARGET)
+    if (muse && !sp && heads == 2 && !std::strcmp(R3D_BUILD_TARGET, "gfx1100"))
+        return kMusePerSequence;
+#endif
+    return sp;
+}
+
 /* Bytes of the split-KV partials one launch of this option set needs, from the split law the
  * launcher will use: the windowed law under WIN (its tile count comes from the span the kernel
  * walks, not from max_ctx), the full-attention one otherwise. The cache's row bytes and the
@@ -1557,7 +1601,7 @@ static inline long decode_scratch_bytes(const HaloArgs* a) {
  * launch maps each cache head onto `rep` query groups (HaloArgs::kv_rep), so the split law counts
  * groups, `rep` of them a cache head; `q_pitched`: q may be a slice of a wider row
  * (attn_paged_qrow). */
-template <int HEAD_DIM, int GQA, int BS, int OPT, int WIN = 0>
+template <int HEAD_DIM, int GQA, int BS, int OPT, int WIN = 0, bool MUSE = false>
 static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
                               bool q_pitched = false) {
     const int sp = split_of(a);
@@ -1579,7 +1623,7 @@ static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
         r.block_size = (int)r3dh_geti_or(a, "block_size", BS);
         /* The windowed law's span, so a windowed geometry is not sized against the full one. */
         r.window    = (int)r3dh_geti_or(a, "window", 0);
-        r.splits    = sp;
+        r.splits    = decode_policy(sp, r.kv_heads, MUSE);
         /* max_ctx feeds only the split law. Zero would pick one split and undersize the buffer for
          * a launch that later picks more, so refuse. */
         if (r.max_ctx <= 0) return R3DH_NO(RAD_E_INVAL);
@@ -1596,13 +1640,13 @@ static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
     if (rc != RAD_OK) return rc;
     r.kv_heads *= rep;
     r.kv_rep = rep;
-    r.splits = sp;
+    r.splits = decode_policy(sp, r.kv_heads, MUSE);
     return (int64_t)decode_scratch_bytes<OPT, WIN>(&r);
 }
 
 /* Operands plus the scratch check, shared by every decode plugin wrapper. `rep` and `q_pitched` are
  * the two views the decode rows add to attn_paged's eight operands (HaloArgs::kv_rep, q_ld). */
-template <int HEAD_DIM, int GQA, int BS, int OPT, int WIN = 0>
+template <int HEAD_DIM, int GQA, int BS, int OPT, int WIN = 0, bool MUSE = false>
 static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int rep = 1,
                          bool q_pitched = false) {
     const int sp = split_of(a);
@@ -1614,7 +1658,7 @@ static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int r
     /* Each cache head serves `rep` query groups: the kernel's grid and its gqa test count groups. */
     r->kv_heads *= rep;
     r->kv_rep = rep;
-    r->splits = sp;
+    r->splits = decode_policy(sp, r->kv_heads, MUSE);
     const int64_t need = (int64_t)decode_scratch_bytes<OPT, WIN>(r);
     if (!a->scratch || a->scratch_bytes < need) return R3DH_NO(RAD_E_SCRATCH);
     return RAD_OK;
@@ -2623,22 +2667,22 @@ extern "C" int r3d_rad_attn_decode_h128_gqa16_i8(const RadArgs* a, RadStream s) 
 #define A_H128_G16_ROW_I8R  (2 * 128 + 4)     /* i8r: 2 head_dim + 4 = 260 */
 
 extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_qad32_scratch(const RadArgs* a) {
-    return decode_scratch<128, 16, 16, R3DH_D_OPT>(a, A_H128_G16_ROW_QAD);
+    return decode_scratch<128, 16, 16, R3DH_D_OPT, 0, true>(a, A_H128_G16_ROW_QAD);
 }
 extern "C" int r3d_rad_attn_decode_h128_gqa16_qad32(const RadArgs* a, RadStream s) {
     HaloArgs r;
-    const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r, A_H128_G16_ROW_QAD);
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT, 0, true>(a, &r, A_H128_G16_ROW_QAD);
     if (rc != RAD_OK) return rc;
     return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVQAD, 0, 0, 256>(&r, (hipStream_t)s);
 }
 
 extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_i8r_scratch(const RadArgs* a) {
-    return decode_scratch<128, 16, 16, R3DH_D_OPT, 1>(a, A_H128_G16_ROW_I8R);
+    return decode_scratch<128, 16, 16, R3DH_D_OPT, 1, true>(a, A_H128_G16_ROW_I8R);
 }
 extern "C" int r3d_rad_attn_decode_h128_gqa16_i8r(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
     HaloArgs r;
-    const int rc = decode_common<128, 16, 16, R3DH_D_OPT, 1>(a, &r, A_H128_G16_ROW_I8R);
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT, 1, true>(a, &r, A_H128_G16_ROW_I8R);
     if (rc != RAD_OK) return rc;
     return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8R, 0, 1, 256>(&r, (hipStream_t)s);
 }
