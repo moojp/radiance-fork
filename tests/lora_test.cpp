@@ -1726,4 +1726,29 @@ TEST(the_listing_states_each_adapters_rank) {
     CHECK_EQ(data[1].value("rank", 0), 16);
 }
 
+/* The listing states each adapter's SHA-256, hashed in the background: a later listing has it,
+ * and a rewritten file is hashed again. */
+TEST(the_listing_states_each_adapters_sha256_once_hashed) {
+    const std::string dir = new_dir("lora_listing_sha256");
+    { std::ofstream(dir + "/small.safetensors") << "dummy"; }
+    {
+        /* 56 bytes past a whole number of blocks, so the length takes a second padding block. */
+        std::string big((1u << 20) + 56, '\0');
+        for (size_t i = 0; i < big.size(); ++i) big[i] = (char)(i % 251);
+        std::ofstream(dir + "/big.safetensors", std::ios::binary) << big;
+    }
+    auto hashed = [&](size_t i) {
+        for (int tries = 0; tries < 500; ++tries) {
+            const Json data = lora::listing(lora::discovered_adapters(dir));
+            if (data[i].contains("sha256")) return data[i].value("sha256", "");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return std::string();
+    };
+    CHECK_EQ(hashed(0), std::string("953ac3f8a7675a28b0bb09a3cd9778e4138e5eabce9a4469ba6e665027929e5c"));
+    CHECK_EQ(hashed(1), std::string("b5a2c96250612366ea272ffac6d9744aaf4b45aacd96aa7cfcb931ee3b558259"));
+    { std::ofstream(dir + "/small.safetensors") << "abc"; }
+    CHECK_EQ(hashed(1), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
 RAD_TEST_MAIN()
