@@ -95,7 +95,9 @@ struct Server::VideoJob {
     int         steps_done = 0, steps_total = 0;
     int64_t     step_ns0 = 0;
     /* What an in-progress job is doing: "sampling" its steps, "decoding" the frames after the
-     * last (each is encoded as it arrives), or "encoding" the file once all are in. */
+     * last, or "encoding" the file once all are in. A generation encodes each frame as it is
+     * decoded, so its "encoding" is only the closing mux and rarely seen; a clip restoration
+     * encodes the whole file there. */
     std::string phase;
     int64_t     completed_at = 0, expires_at = 0;
     bool        failed = false;
