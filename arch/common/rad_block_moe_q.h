@@ -1450,7 +1450,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
+        /* Under a drafter's scope the once-scoped name is the canonical one, as for its other
+         * weights (resolve_stem); the twice-scoped one stays for containers that carry only it. */
+        char bare[64];
+        std::snprintf(bare, sizeof bare, "blk.%d.glm_router", l);
+        RadEncoding renc{};
+        const char* rname = weight_enc(b, nm.f("%s.weight", bare), &renc)
+                                ? bare : nm.f("blk.%d.glm_router", l);
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, rname, rc, wire, rs));
         w_router = glm_router.projection;
         if (!label_ids.empty()) {
             if ((int64_t)label_ids.size() != c.n_expert_all) return RAD_E_INVAL;
