@@ -1525,6 +1525,7 @@ struct Config {
     int32_t     calib_layer_hi = 0;
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
+    std::string kld_progress;           /* --kld-progress FILE: a line a document as it finishes */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------

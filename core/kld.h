@@ -34,6 +34,13 @@
  * [rows, N] {int32 id, f32 log p}, most likely first, and rows.f32 is [rows, 3], the third column
  * the mass of every token outside the row's N, summed in double from the full row.
  *
+ * Progress (`--kld-progress FILE`, ref mode): as a document's last scored row comes back, its
+ * per-position KL is appended to FILE.kl (f32, in row order) and then one JSON line to FILE:
+ *   {"doc": d, "source": S, "row0": r, "rows": n, "kl_sum": sum in double, "top1": agreements,
+ *    "kl_off": byte offset of its rows in FILE.kl, "t": seconds since the reference was opened}
+ * in the order the documents finish. A line is written after its rows, each with one write(),
+ * so a watcher that sees a line can read its rows. The rows and the report are unchanged.
+ *
  * Document d scores positions [score_from, n - 1): the logits at p predict token p + 1, and the
  * last token predicts nothing in the corpus. Its row r is row0 + p - score_from.
  */
@@ -86,7 +93,7 @@ public:
     int add_doc(const std::string& source, const std::vector<int32_t>& ids, int64_t score_from);
     int record_into(const std::string& dir, int64_t n_vocab, const std::string& model, int top = 0);
     int score_against(const std::string& dir, const std::string& out, int64_t n_vocab,
-                      const std::string& model);
+                      const std::string& model, const std::string& progress = std::string());
 
     /* The corpus alone, for a run that only drives it through prefill (--calib-corpus). */
     int load(const std::string& corpus, std::shared_ptr<const Vocab> vocab) { return load_corpus(corpus, vocab); }
@@ -133,6 +140,8 @@ private:
     void score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     void score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     int  report();
+    /* --kld-progress: the documents of `spans` whose every row is now scored, once each. */
+    int  progress(const std::vector<KldSpan>& spans);
 
     bool record_ = false;
     std::string dir_, out_, model_, ref_model_, corpus_;
@@ -145,6 +154,11 @@ private:
     std::vector<Doc> docs_;
     int64_t n_rows_ = 0;
     int fd_logp_ = -1, fd_top_ = -1, fd_rows_ = -1;
+    std::string progress_;
+    int fd_prog_ = -1, fd_prog_kl_ = -1;
+    int64_t prog_off_ = 0;             /* bytes in FILE.kl */
+    std::vector<uint8_t> doc_out_;     /* a document's progress line written */
+    double t_open_ = 0;
 
     /* Per reference row. `seen_` marks a row written or scored; the rest is the ref mode's. */
     std::vector<uint8_t> seen_;

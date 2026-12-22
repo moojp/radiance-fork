@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -244,7 +245,7 @@ Kld::Kld() {
 }
 
 Kld::~Kld() {
-    for (int fd : { fd_logp_, fd_top_, fd_rows_ }) if (fd >= 0) ::close(fd);
+    for (int fd : { fd_logp_, fd_top_, fd_rows_, fd_prog_, fd_prog_kl_ }) if (fd >= 0) ::close(fd);
 }
 
 std::vector<int32_t> Kld::tokens(size_t d) const {
@@ -254,13 +255,14 @@ std::vector<int32_t> Kld::tokens(size_t d) const {
 
 int Kld::open(const Config& cfg, std::shared_ptr<const Vocab> vocab, int64_t n_vocab,
               const std::string& model) {
-    if (cfg.kld_record.empty()) return score_against(cfg.kld_ref, cfg.kld_out, n_vocab, model);
+    if (cfg.kld_record.empty())
+        return score_against(cfg.kld_ref, cfg.kld_out, n_vocab, model, cfg.kld_progress);
     RAD_TRY(load_corpus(cfg.kld_corpus, vocab));
     return record_into(cfg.kld_record, n_vocab, model, cfg.kld_top);
 }
 
 int Kld::score_against(const std::string& dir, const std::string& out, int64_t n_vocab,
-                       const std::string& model) {
+                       const std::string& model, const std::string& progress) {
     record_  = false;
     dir_     = dir;
     out_     = out;
@@ -268,6 +270,20 @@ int Kld::score_against(const std::string& dir, const std::string& out, int64_t n
     n_vocab_ = n_vocab;
     RAD_TRY(load_ref(dir_));
     size_rows();
+    progress_ = progress;
+    if (!progress_.empty()) {
+        for (auto [fd, path] : { std::pair<int*, std::string>{ &fd_prog_kl_, progress_ + ".kl" },
+                                 std::pair<int*, std::string>{ &fd_prog_, progress_ } }) {
+            *fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+            if (*fd < 0) {
+                RAD_ERR("kld: cannot create %s: %s", path.c_str(), std::strerror(errno));
+                return RAD_E_IO;
+            }
+        }
+        doc_out_.assign(docs_.size(), 0);
+        prog_off_ = 0;
+        t_open_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     return RAD_OK;
 }
 
@@ -513,6 +529,49 @@ int Kld::score(const std::vector<KldSpan>& spans, const std::vector<KldShard>& s
     if (io_err_.load()) {
         RAD_ERR("kld: reading or writing the reference in %s failed", dir_.c_str());
         return RAD_E_IO;
+    }
+    if (fd_prog_ >= 0) return progress(spans);
+    return RAD_OK;
+}
+
+int Kld::progress(const std::vector<KldSpan>& spans) {
+    for (const KldSpan& s : spans) {
+        if (s.id == 0 || s.id > docs_.size() || doc_out_[(size_t)(s.id - 1)]) continue;
+        const Doc& d = docs_[(size_t)(s.id - 1)];
+        int64_t t1 = 0;
+        double sum = 0;
+        bool all = true;
+        for (int64_t r = d.row0; r < d.row0 + d.rows() && all; ++r) all = seen_[(size_t)r] != 0;
+        if (!all) continue;
+        for (int64_t r = d.row0; r < d.row0 + d.rows(); ++r) {
+            sum += (double)kl_[(size_t)r];
+            t1 += top1_[(size_t)r];
+        }
+        doc_out_[(size_t)(s.id - 1)] = 1;
+        const size_t nb = (size_t)d.rows() * sizeof(float);
+        const auto* b = reinterpret_cast<const char*>(kl_.data() + d.row0);
+        for (size_t done = 0; done < nb;) {
+            const ssize_t w = ::write(fd_prog_kl_, b + done, nb - done);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { RAD_ERR("kld: cannot write %s.kl", progress_.c_str()); return RAD_E_IO; }
+            done += (size_t)w;
+        }
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t_open_;
+        json j;
+        j["doc"] = (int64_t)(s.id - 1);
+        j["source"] = d.source;
+        j["row0"] = d.row0;
+        j["rows"] = d.rows();
+        j["kl_sum"] = sum;
+        j["top1"] = t1;
+        j["kl_off"] = prog_off_;
+        j["t"] = std::round(t * 1000.0) / 1000.0;
+        prog_off_ += (int64_t)nb;
+        const std::string line = j.dump() + "\n";
+        if (::write(fd_prog_, line.data(), line.size()) != (ssize_t)line.size()) {
+            RAD_ERR("kld: cannot write %s", progress_.c_str());
+            return RAD_E_IO;
+        }
     }
     return RAD_OK;
 }

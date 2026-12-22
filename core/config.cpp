@@ -1669,6 +1669,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::kld_top, 0, kKldTopMax, "0 (the whole vocabulary)"),
         opt_str("--kld-out", "FILE", "the --kld-ref report as JSON, and every position's numbers in FILE.rows",
                 &Config::kld_out, "none"),
+        opt_str("--kld-progress", "FILE",
+                "--kld-ref starts FILE anew and writes a JSON line to it as each document's\n"
+                "                                    last position is scored (its KL sum, rows, top-1), and the document's\n"
+                "                                    per-position KL to FILE.kl: a watcher can stop a run early. The report\n"
+                "                                    is unchanged",
+                &Config::kld_progress, "none"),
         opt_str("--kld-lora", "NAME", "run --kld-record / --kld-ref through the --lora adapter NAME",
                 &Config::kld_lora, "none (the base)"),
         opt_str("--kld-lora-sources", "PREFIX",
@@ -2012,6 +2018,10 @@ int config_parse(int argc, char** argv, Config* c) {
     }
     if (!c->kld_out.empty() && c->kld_ref.empty()) {
         RAD_ERR("--kld-out is the --kld-ref report");
+        return RAD_E_INVAL;
+    }
+    if (!c->kld_progress.empty() && c->kld_ref.empty()) {
+        RAD_ERR("--kld-progress follows a --kld-ref run");
         return RAD_E_INVAL;
     }
 

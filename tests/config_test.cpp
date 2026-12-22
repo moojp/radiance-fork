@@ -225,6 +225,8 @@ TEST(the_kl_mode_records_or_scores_and_says_which_input_it_lacks) {
     CHECK_EQ(parse({ "--kld-record", "/r" }, &f), RAD_E_INVAL);              /* no corpus */
     CHECK_EQ(parse({ "--kld-ref", "/r", "--kld-corpus", "/c" }, &f), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kld-out", "/o.json" }, &f), RAD_E_INVAL);            /* nothing to report */
+    CHECK_EQ(parse({ "--kld-progress", "/p.jsonl" }, &f), RAD_E_INVAL);      /* nothing to follow */
+    CHECK_EQ(parse({ "--kld-record", "/r", "--kld-corpus", "/c.jsonl", "--kld-progress", "/p.jsonl" }, &f), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kld-ref" }, &f), RAD_E_INVAL);
 
     /* --kld-top is the recording's form; a scoring run reads it from the reference. */
@@ -790,6 +792,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
         { "--kld-out", { "/o.json", "--kld-ref", "/r" } },
+        { "--kld-progress", { "/p.jsonl", "--kld-ref", "/r" } },
         { "--kld-top", { "512", "--kld-record", "/r", "--kld-corpus", "/c.jsonl" } },
         { "--calib-corpus", { "/c.jsonl", "--calib-dir", "/d" } },
         { "--calib-dir", { "/d", "--calib-corpus", "/c.jsonl" } },
