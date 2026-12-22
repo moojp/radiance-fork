@@ -63,7 +63,7 @@ struct alignas(16) BtSmem {
 template <int WM, int WN, int TM, int TN, int SPLIT_MODE, typename CT = __hip_bfloat16>
 __global__ __launch_bounds__(256) R4D_WAVES(bt_waves(TM, TN)) void r4d_gemm_bf16_nt_tiled_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    CT* __restrict__ C, int M, int K, int N, int spk_arg, int LDA, int LDC) {
+    CT* __restrict__ C, int M, int K, int N, int spk_arg, int LDA, int LDC, int full_m) {
   static_assert(WM * WN == 8, "eight waves per workgroup");
   constexpr int BM = WM * TM * 16, BN = WN * TN * 16;
   constexpr int CPR = BT_BK / 8;                  // 16-byte chunks a staged row (4)
@@ -79,14 +79,16 @@ __global__ __launch_bounds__(256) R4D_WAVES(bt_waves(TM, TN)) void r4d_gemm_bf16
 
   // Blocks may be launched on a 1D cliff-padded grid (r4d_cliff_rows); excess blocks exit before
   // touching memory or LDS. Real blocks remap into groups of kGroupM activation bands (M fastest
-  // within a group) so weights stay resident in L2/MALL across the band sweep.
+  // within a group) so weights stay resident in L2/MALL across the band sweep. When `full_m` is
+  // set (large M / host-resident W), sweep all M bands per N tile so W crosses PCIe only once.
   const unsigned gx = (unsigned)(N + BN - 1) / (unsigned)BN;
   const unsigned gy = (unsigned)(M + BM - 1) / (unsigned)BM;
   const unsigned lin = blockIdx.y * gridDim.x + blockIdx.x;
   if (lin >= gx * gy) return;
-  const unsigned per = kGroupM * gx;
-  const unsigned first = (lin / per) * kGroupM, rem = lin % per;
-  const unsigned gm = min(gy - first, kGroupM);
+  const unsigned group_m = full_m ? gy : kGroupM;
+  const unsigned per = group_m * gx;
+  const unsigned first = (lin / per) * group_m, rem = lin % per;
+  const unsigned gm = min(gy - first, group_m);
   const int m0 = (int)(first + rem % gm) * BM, n0 = (int)(rem / gm) * BN;
 
   const int tid = (int)threadIdx.x, lane = tid & 31;
@@ -350,14 +352,17 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
   dim3 block(256);
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
+  /* For large M (>= 2048), sweep all M bands per N tile so each BN x K weight tile stays hot in
+   * L2 and host-pinned weights (--vision-tower-placement ram) cross PCIe once instead of gy/8x. */
+  const int full_m = (M >= 2048) ? 1 : 0;
 #define LAUNCH_S(WM, WN, TM, TN, SM)                                                               \
   do {                                                                                             \
     if (f32_c)                                                                                     \
       hipLaunchKernelGGL((r4d_gemm_bf16_nt_tiled_kernel<WM, WN, TM, TN, SM, float>), grid, block,  \
-                         0, st, Ap, Wp, Cf, mm, K, N, spk_arg, (int)lda, (int)ldc);                \
+                         0, st, Ap, Wp, Cf, mm, K, N, spk_arg, (int)lda, (int)ldc, full_m);        \
     else                                                                                           \
       hipLaunchKernelGGL((r4d_gemm_bf16_nt_tiled_kernel<WM, WN, TM, TN, SM>), grid, block, 0, st,  \
-                         Ap, Wp, Cb, mm, K, N, spk_arg, (int)lda, (int)ldc);                       \
+                         Ap, Wp, Cb, mm, K, N, spk_arg, (int)lda, (int)ldc, full_m);               \
   } while (0)
 #define LAUNCH(WM, WN, TM, TN)                                                                     \
   do {                                                                                             \
