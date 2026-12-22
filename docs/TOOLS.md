@@ -30,6 +30,7 @@ rad-info --meta model.rad             # metadata table
 rad-info --recipe model.rad           # embedded conversion recipe
 rad-info --plugins                    # list all plugins found in $RADIANCE_HOME, with their options
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
+rad-info --weights-dump w.bin model.rad   # every weight's identity and plane bytes, to compare files
 ```
 
 ## Manifests
