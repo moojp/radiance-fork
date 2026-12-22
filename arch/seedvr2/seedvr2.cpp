@@ -39,6 +39,7 @@ struct Model {
     Dit dit;
     seedvr2_clip::FreshClip clip;
     int max_frames = 1, side = 0;
+    int64_t voxels = 0;  // x_t's rows: a full window at the tile side
     rad_buf x_t = 0, seed = 0, control = 0, tile_rgb = 0;
     rad_op draw = 0, copy_rgb = 0;
     uint32_t seed_words[2] = {};
@@ -72,6 +73,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const auto& decoder = seedvr2_vae_decoder_input::decoders[slot];
     RAD_ARCH_TRY(seedvr2_colour::declare(b, slot, seedvr2_vae_stem::stems[slot].capacity, decoder.output.output));
     const int64_t voxels = decoder.capacity;
+    m.voxels = voxels;
     m.x_t = decl_b(b, "dit.x_t", RAD_BF16, {voxels, kLatent}, RAD_BUF_PERSIST);
     m.control = decl_b(b, "sampler.draw_control", RAD_I32, {4}, RAD_BUF_PERSIST);
     m.seed = decl_b(b, "sampler.restoration_seed", RAD_U32, {2}, RAD_BUF_PERSIST);
@@ -100,7 +102,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return rad_declare_restoration(b, &restoration);
 }
 
-/* The noise over `voxels` latent voxels, from a device seed. */
+/* The noise over `voxels` latent voxels, from a device seed. randn_lanes takes x_t at its declared
+ * stride, so a still or a smaller window passes every row and the control bounds what it draws. */
 static int draw_noise(RadCtx* c, Model& m, int64_t voxels, const uint32_t* seed) {
     m.host_control[0] = RAD_GEN_F_FIRST;
     m.host_control[1] = 0;    // one source, lane zero
@@ -110,7 +113,7 @@ static int draw_noise(RadCtx* c, Model& m, int64_t voxels, const uint32_t* seed)
     if (rad_memcpy_async(control, m.host_control, sizeof(m.host_control), rad_stream(c)) < 0)
         return rad_step_fail(c, "SeedVR2: the sampler control upload failed");
     RAD_ISSUE_N(c, m.draw, voxels, praw(control, RAD_I32, 1), praw(seed, RAD_U32, 2),
-                praw(control + 1, RAD_I32, 1), praw(control + 2, RAD_I32, 2), brows(m.x_t, voxels));
+                praw(control + 1, RAD_I32, 1), praw(control + 2, RAD_I32, 2), brows(m.x_t, m.voxels));
     return RAD_OK;
 }
 
