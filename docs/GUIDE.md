@@ -181,7 +181,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
-| `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in |
+| `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in. On `museglimmer` with an 8-bit rotated trunk, which has no experts, the counts are each rank's share of the 256-column feed-forward blocks (78 on the 30B), in rank order; attention stays even |
 | `per-card-budget` | `off` | Under an uneven `expert-split` on cards of different capacity, `on` sizes each card by its own memory; `off` (the default) keeps the smallest card's budget for every rank |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
@@ -192,7 +192,9 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 **Per-card budget known limits.** `per-card-budget` re-sizes cards only under
 `placement: expert_tiered`, the one placement that already re-splits per rank; under
 `placement: auto` a per-card world stays on the common (smallest-card) split, because a rank that now fits could pick
-`all_vram` while its peer streams. Three limits are accepted rather than hidden:
+`all_vram` while its peer streams. A dense model split unevenly (`museglimmer` under `expert-split`) is the other
+case it sizes, under any placement: each card's weights pool holds that rank's own share and the KV cache stays
+common, so the card with the least room left sets the cache. Three limits are accepted rather than hidden:
 
 - The common weights pool charges the expert slab's spare slots (shadow slots, staging ring, tail
   pad) on every rank. On a card whose whole expert plane fits, that reserve is not needed by the

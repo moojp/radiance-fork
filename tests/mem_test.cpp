@@ -753,6 +753,26 @@ TEST(a_larger_cards_own_capacity_grows_its_weights_pool_by_its_surplus) {
     CHECK_EQ(big.unusable_mib, 0ll);
 }
 
+/* A dense model split unevenly: no experts, the ranks differ in static weights. The common split is
+ * the binding card's own capacity and statics, never the smallest card paired with the largest
+ * share, and each card's weights pool holds its own share. */
+TEST(a_dense_uneven_split_sizes_each_card_by_its_own_share) {
+    constexpr int64_t MiB = 1ll << 20, GiB = 1ll << 30;
+    std::vector<VramFacts> pair = { card_facts(32), card_facts(16) };
+    pair[0].statics = 23 * GiB;
+    pair[1].statics = 12 * GiB;
+    for (VramFacts& f : pair) f.kv_ceiling = 8 * GiB;
+    Config c = derive_config();          /* placement stays `auto`: a dense model */
+    c.per_card_budget = "on";
+    VramBudget b = resolve_budget(c, pair);
+    REQUIRE_EQ(b.per_card.size(), 2u);
+    CHECK_EQ(b.per_card[0].weights_mib * MiB, 23 * GiB);
+    CHECK_EQ(b.per_card[1].weights_mib * MiB, 12 * GiB);
+    CHECK(c.vram_kv_mib > 0);            /* the 16 GiB card keeps a cache */
+    for (const RankBudget& r : b.per_card)
+        CHECK(r.weights_mib * MiB + r.kv_mib * MiB <= r.claimable);
+}
+
 /* The surplus stops at every expert resident plus the slab's spare slots. Anything past that is
  * reported unusable and never allocated. */
 TEST(a_cards_surplus_stops_at_every_expert_resident_plus_spare_slots) {
