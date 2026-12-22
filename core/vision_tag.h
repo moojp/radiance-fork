@@ -14,8 +14,7 @@ struct Tag {
     void operator()(mm::Item*) noexcept { owner.reset(); }
 };
 inline void attach(std::shared_ptr<mm::Item>& image, const Scope& token) {
-    if (image && image->kind == mm::Kind::Image && !image->types.empty() &&
-        !std::get_deleter<Tag>(image))
+    if (image && image->kind == mm::Kind::Image && !std::get_deleter<Tag>(image))
         image = std::shared_ptr<mm::Item>(image.get(), Tag{image, token});
 }
 }

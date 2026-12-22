@@ -36,20 +36,29 @@ class Cache {
     static constexpr size_t max_entries = 128;
 
     static bool eligible(const mm::Item& it, const RadEncoderDecl& e) {
-        return !it.encoded && !it.cancelled.load(std::memory_order_acquire) && !it.seg_done &&
-            e.modalities == RAD_MM_IMAGE && e.span_rows && e.out && e.n_aux == 0 &&
-            e.patch_dim == 592 && e.merge == 9 && e.n_embd > 0 && e.n_embd <= 65536 &&
-            it.kind == mm::Kind::Image && it.grid_t == 1 && it.n_seg == 1 &&
-            it.grid_h > 0 && it.grid_w > 0 && it.grid_h <= 65536 && it.grid_w <= 65536 &&
-            it.n_patch == (int64_t)it.grid_h * it.grid_w && it.n_patch <= e.max_patches &&
-            it.patch_dim == e.patch_dim && it.pixels.size() == (size_t)(it.n_patch * it.patch_dim) &&
-            it.rows_h == (it.grid_h + 2) / 3 && it.rows_w == (it.grid_w + 2) / 3 &&
-            it.seg_rows == it.rows_h * it.rows_w && it.seg_rows <= e.max_patches / e.merge &&
-            it.segments.empty() && it.patch_raster && it.rope_1d && it.seg_prefix == 0 &&
-            !it.prefix_at_origin && !it.valid && !it.chunk_read && !it.chunk_staged &&
-            it.seg_at.size() == 1 && it.seg_at[0] == 0 && it.aux_embd.empty() &&
-            it.span_rows.empty() && it.types.size() == (size_t)(2 + it.rows_h * (it.rows_w + 1)) &&
-            it.expand.size() == it.types.size() && it.row_tokens.size() == it.types.size();
+        if (it.encoded || it.cancelled.load(std::memory_order_acquire) || it.seg_done ||
+            e.modalities != RAD_MM_IMAGE || !e.out || e.n_aux != 0 ||
+            e.patch_dim <= 0 || e.merge <= 0 || e.n_embd <= 0 || e.n_embd > 65536 ||
+            it.kind != mm::Kind::Image || it.grid_t != 1 || it.n_seg != 1 ||
+            it.grid_h <= 0 || it.grid_w <= 0 || it.grid_h > 65536 || it.grid_w > 65536 ||
+            it.n_patch != (int64_t)it.grid_h * it.grid_w || it.n_patch > e.max_patches ||
+            it.patch_dim != e.patch_dim || it.pixels.size() != (size_t)(it.n_patch * it.patch_dim) ||
+            !it.segments.empty() || it.seg_prefix != 0 || it.prefix_at_origin ||
+            it.valid || it.chunk_read || it.chunk_staged ||
+            !it.aux_embd.empty() || !it.span_rows.empty())
+            return false;
+        if (e.span_rows) {
+            return e.patch_dim == 592 && e.merge == 9 &&
+                it.seg_at.size() == 1 && it.seg_at[0] == 0 &&
+                it.rows_h == (it.grid_h + 2) / 3 && it.rows_w == (it.grid_w + 2) / 3 &&
+                it.seg_rows == it.rows_h * it.rows_w && it.seg_rows <= e.max_patches / e.merge &&
+                it.patch_raster && it.rope_1d &&
+                it.types.size() == (size_t)(2 + it.rows_h * (it.rows_w + 1)) &&
+                it.expand.size() == it.types.size() && it.row_tokens.size() == it.types.size();
+        }
+        return it.types.empty() && (it.seg_at.empty() || (it.seg_at.size() == 1 && it.seg_at[0] == 0)) &&
+            it.n_patch % e.merge == 0 && it.seg_rows == it.n_patch / e.merge &&
+            it.seg_rows > 0 && it.seg_rows <= e.max_patches / e.merge;
     }
     auto find(const Scope& token, const mm::Item& it, const RadEncoderDecl& enc, Time now) {
         auto found = entries_.end();
@@ -90,7 +99,9 @@ public:
         auto* tag = std::get_deleter<Tag>(ip);
         if (!enabled() || !tag || !ip || !eligible(*ip, enc)) return;
         auto& it = *ip;
-        if (it.embd.size() != it.types.size() * (size_t)enc.n_embd) return;
+        const size_t want_embd = (it.types.empty() ? (size_t)it.seg_rows : it.types.size()) *
+                                 (size_t)enc.n_embd;
+        if (it.embd.size() != want_embd) return;
         auto p = find(tag->scope, it, enc, now);
         if (p != entries_.end()) {
             p->expires = now + std::chrono::minutes(30);

@@ -120,15 +120,15 @@ inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
 // authorization field travels to the engine.
 inline void mark(mm::PromptMedia& media, const server::HttpRequest& req) noexcept {
     if (!budget() || media.items.empty()) return;
-    bool typed = false;
+    bool cacheable = false;
     for (const auto& p : media.items) {
-        if (p.item && p.item->kind == mm::Kind::Image && !p.item->types.empty() &&
-            p.item->patch_dim == 592) {
-            typed = true;
+        if (p.item && p.item->kind == mm::Kind::Image && p.item->n_seg == 1 &&
+            p.item->grid_t == 1) {
+            cacheable = true;
             break;
         }
     }
-    if (!typed) return;
+    if (!cacheable) return;
     if (auto s = identity(req)) {
         try {
             for (auto& p : media.items) attach(p.item, *s);
