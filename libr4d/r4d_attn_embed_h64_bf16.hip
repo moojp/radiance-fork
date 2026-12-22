@@ -33,9 +33,9 @@ __device__ __forceinline__ uint32_t e64_qcvt(uint32_t w, float s) {
                  __builtin_bit_cast(float, w & 0xffff0000u) * s);
 }
 
-template<int NWARPS, int TILE, int QB, int OPT>
+template<int HD, int NWARPS, int TILE, int QB, int OPT>
 __global__ __launch_bounds__(NWARPS * 32)
-void r4d_attn_embed_h64_kernel(
+void r4d_attn_embed_kernel(
     const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
     const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
     const int* __restrict__ cu, int64_t cu_stride, int gqa, float scale,
@@ -57,9 +57,8 @@ void r4d_attn_embed_h64_kernel(
     typedef typename D::frag  frag16;
     typedef typename DK::frag fragK;
 
-    constexpr int HD    = 64;
-    constexpr int NKS   = HD / 16;          // 4 exact 16-wide WMMA k-tiles
-    constexpr int DGRP  = HD / 8;           // 8 eight-element dim groups
+    constexpr int NKS   = HD / 16;          // exact 16-wide WMMA k-tiles (4 for h64, 8 for h128)
+    constexpr int DGRP  = HD / 8;           // eight-element dim groups (8 for h64, 16 for h128)
     constexpr int ROWS  = NWARPS * 16 * QB;
     constexpr int MT    = TILE / 16;
     constexpr int NTHR  = NWARPS * 32;
@@ -69,10 +68,11 @@ void r4d_attn_embed_h64_kernel(
     constexpr int NTR   = KGRP * DGRP;
     constexpr int LGRP  = NTHR / 8;
     constexpr int VPASS = (NTR + LGRP - 1) / LGRP;
-    constexpr int KIA   = TILE * 8;
+    constexpr int KIA   = TILE * DGRP;
     constexpr int KPA   = (KIA + NTHR - 1) / NTHR;
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = D::GROW;
+    static_assert((HD & 15) == 0 && (DGRP & (DGRP - 1)) == 0, "HD must be a power-of-two multiple of 16");
     static_assert((TILE & (TILE - 1)) == 0 && TILE >= 16, "TILE must be a power of two >= 16");
 
     __shared__ __align__(16) uint16_t sK[TILE * KSTR];
@@ -127,7 +127,7 @@ void r4d_attn_embed_h64_kernel(
         for (int p = 0; p < KPA; ++p) {
             const int i = tid + p * NTHR;
             if (KIA % NTHR == 0 || i < KIA) {
-                const int key = i >> 3, g = i & 7;
+                const int key = i / DGRP, g = i & (DGRP - 1);
                 const int kk = (k0 + key < slen) ? (k0 + key) : (slen - 1);
                 kregA[p] = *(const uint4*)(gk + (int64_t)(s0 + kk) * k_ld + (int64_t)kh * HD + g * 8);
             }
@@ -140,7 +140,7 @@ void r4d_attn_embed_h64_kernel(
             const int i = tid + p * NTHR;
             if (KIA % NTHR == 0 || i < KIA) {
                 const uint4 r = kregA[p];
-                *(uint4*)&sK[(i >> 3) * KSTR + (i & 7) * 8] =
+                *(uint4*)&sK[(i / DGRP) * KSTR + (i & (DGRP - 1)) * 8] =
                     make_uint4(DK::from_bf16w(r.x), DK::from_bf16w(r.y),
                                DK::from_bf16w(r.z), DK::from_bf16w(r.w));
             }
@@ -324,7 +324,7 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
     do {                                                                                        \
         constexpr int ROWS = (NW) * 16 * (QBS);                                                 \
         dim3 grid((max_seqlen + ROWS - 1) / ROWS, heads, num_seqs);                             \
-        hipLaunchKernelGGL((r4d_attn_embed_h64_kernel<(NW), (TL), (QBS), E64_OPT>), grid,       \
+        hipLaunchKernelGGL((r4d_attn_embed_kernel<64, (NW), (TL), (QBS), E64_OPT>), grid,       \
                            dim3((NW) * 32), 0, (hipStream_t)stream, (const uint16_t*)q,         \
                            (const uint16_t*)k, (const uint16_t*)v, (uint16_t*)o,                \
                            cu, cu_stride, gqa, scale, q_ld, k_ld, v_ld, o_ld, valid);           \
@@ -333,6 +333,28 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
     if (max_seqlen < 768) E64_LAUNCH(8, 64, 1);
     else                  E64_LAUNCH(16, 128, 1);
 #undef E64_LAUNCH
+
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_embed_attn_h128_wmma_launch(
+    const void* q, const void* k, const void* v, void* o,
+    const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
+    float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
+    const int* valid, RadStream stream)
+{
+#define E128_LAUNCH(NW, TL, QBS)                                                                \
+    do {                                                                                        \
+        constexpr int ROWS = (NW) * 16 * (QBS);                                                 \
+        dim3 grid((max_seqlen + ROWS - 1) / ROWS, heads, num_seqs);                             \
+        hipLaunchKernelGGL((r4d_attn_embed_kernel<128, (NW), (TL), (QBS), E64_OPT>), grid,      \
+                           dim3((NW) * 32), 0, (hipStream_t)stream, (const uint16_t*)q,         \
+                           (const uint16_t*)k, (const uint16_t*)v, (uint16_t*)o,                \
+                           cu, cu_stride, gqa, scale, q_ld, k_ld, v_ld, o_ld, valid);           \
+    } while (0)
+
+    E128_LAUNCH(8, 64, 1);
+#undef E128_LAUNCH
 
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
