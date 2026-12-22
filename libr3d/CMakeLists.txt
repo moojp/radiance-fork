@@ -181,6 +181,7 @@ set(R3D_UNITS
   # The 4-bit and 5-bit weight against an f16 activation, M up to 64.
   "r3d_gemm_wa16_nt_m64|"
   "r3dh_gdn_recurrent_update|"
+  "r3dh_gemm_w4a8i8_asym|"
   "r3dh_gemm_i8a8|"
   "r3dh_gemm_bf16x12_nt_m64|"
   "r3dh_gemm_w2a8_nt|"

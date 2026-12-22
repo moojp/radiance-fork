@@ -7029,3 +7029,39 @@ TEST(kandinsky_imagesr_flash_finishes_and_validates_bridge) {
         CHECK_EQ(ck.open(mk_flash(/*with_bridge=*/false)), RAD_E_FORMAT);
     }
 }
+
+TEST(fractional_q4_keeps_the_original_grid_across_a_row_join) {
+    const char* cfg = R"({"model_type":"museglimmer","hidden_size":256,"num_hidden_layers":2,
+        "quantization_config":{"quant_method":"fractional_q4","format":"packed","bits":4,"group_size":256}})";
+    std::vector<T> parts;
+    for (std::string base : {"gate", "up"}) {
+        const uint8_t b = base == "gate" ? 0x21 : 0x43;
+        parts.push_back({base + ".weight_packed", "U8", {2,128}, std::vector<uint8_t>(256,b)});
+        parts.push_back({base + ".weight_scale", "F16", {2,1}, {0,0x38,0,0x3c}});
+        parts.push_back({base + ".weight_offset", "F16", {2,1}, {0,0xbe,0,0xb8}});
+    }
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, parts, cfg));
+    REQUIRE(ck.imports() == Checkpoint::Import::FractionalQ4);
+    CkptWeight w;
+    std::string why;
+    REQUIRE_OK(resolve_one(ck, map("gu", RAD_MAP_CONCAT, {"gate.weight","up.weight"}), &w, &why));
+    REQUIRE(w.trivial);
+    REQUIRE_EQ(w.enc.n_planes, 3);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_U4);
+    CHECK_EQ(w.enc.plane[2].dtype, (uint32_t)RAD_F16);
+    CHECK_EQ(w.enc.plane[2].block[1], 256);
+    for (int k = 0; k < 3; ++k) {
+        const auto& a = parts[k].bytes;
+        const auto& b = parts[k + 3].bytes;
+        std::vector<uint8_t> rows(a.size());
+        REQUIRE_OK(ckpt_plane_rows(w, k, 1, 2, rows.data(), &why));
+        CHECK(std::equal(a.begin() + a.size()/2, a.end(), rows.begin()));
+        CHECK(std::equal(b.begin(), b.begin() + b.size()/2, rows.begin() + a.size()/2));
+    }
+    parts[2].dtype = "BF16";
+    Checkpoint bad;
+    REQUIRE_OK(open_ck(bad, parts, cfg));
+    CkptWeight invalid;
+    CHECK(resolve_one(bad, "g", "gate.weight", &invalid, &why) != RAD_OK);
+}

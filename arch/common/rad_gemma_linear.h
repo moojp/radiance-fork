@@ -6,6 +6,9 @@ struct G4Linear {
     rad_weight w = 0, ws = 0;   /* the codes + scale (w4a8), or the single bf16 weight */
     rad_op     op = 0, op_q = 0;   /* the quantised GEMM and, for w4a8, its activation quantiser */
     rad_buf    q8 = 0, s8 = 0;     /* the int8 pair (i8 codes + f32 row scale) the quantiser writes */
+    /* the asym g256 grid's activation code sums, group-major [K/wg][ceil(max_tok/16)*16], f32;
+     * null unless a4 && wg == 256 (the fractional offset's offset*sum(a) term reads it). */
+    rad_buf    s_sum = 0;
     int64_t    N = 0, K = 0;
     bool       quant = false;   /* true: w4a8 / w8a8 over a per-row int8 activation */
     /* true: i8a8 as arch/gemma3's G3Linear: int8 codes with a bf16 scale per [1 x 128] (libquant
@@ -26,7 +29,7 @@ struct G4Linear {
     /* reads an int8 pair a junction can write, at either grid */
     bool       pair() const { return quant || grouped(); }
     /* the pair's scales a row: one, or one per 128 columns */
-    int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
+    int64_t    scale_w() const { return grouped() ? K / (s_sum ? 256 : RAD_SCALE_GROUP) : 1; }
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
     /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
      * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
@@ -109,13 +112,20 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
      * shared. A recipe uses it for linears int4 hurts (attention, down_proj). */
     const uint32_t cdt = known && enc.n_planes > 0 ? enc.plane[0].dtype : 0;
     i8g = known && linear_is_w8(enc);
-    a4 = known && (linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5));
+    const RadEncPlane* offset = known ? rad_enc_plane(&enc, "zero") : nullptr;
+    const bool fractional = cdt == RAD_U4 && enc_affine_scale(enc, 3, nullptr, RAD_F16, 1, 256) &&
+                            offset && offset->dtype == RAD_F16 && offset->block[0] == 1 &&
+                            offset->block[1] == 256;
+    a4 = fractional || (known && (linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5)));
     w5 = a4 && cdt == RAD_U5;
+    /* The encoding's group: an a4 linear's scale-plane block width (128 the standard recipe,
+     * 256 QAD); i8g stays on the trunk's 128 grid. */
+    const int64_t wg = fractional ? 256 : RAD_SCALE_GROUP;
     if (i8g || a4) {
-        if (N % 16 || K % RAD_SCALE_GROUP) {
+        if (N % 16 || K % wg) {
             fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; it takes rows in 16s and K in "
                             "whole %d-column activation scale groups\n", base, (long long)N,
-                    (long long)K, RAD_SCALE_GROUP);
+                    (long long)K, (int)wg);
             return RAD_E_INVAL;
         }
         if (a4) {
@@ -130,21 +140,38 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         }
         if (!w || !ws) return RAD_E_INVAL;
         /* not an a4 linear's pair: below its decode band it writes none */
-        if (in_from && in_from->grouped() && !in_from->a4 && in_from->q8 && in_from->K == K) {
+        if (in_from && in_from->grouped() && (!in_from->a4 || in_from->s_sum) &&
+            (bool)in_from->s_sum == fractional && in_from->q8 && in_from->K == K) {
             q8 = in_from->q8;
             s8 = in_from->s8;
+            /* The g256 asym offset term rides the same pass: one quantiser writes the
+             * codes, scales and code sums for every projection reading this pair. */
+            s_sum = in_from->s_sum;
             shared_in = true;
         } else {
             q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8,  { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / RAD_SCALE_GROUP });
+            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / wg });
             if (!q8 || !s8) return RAD_E_INVAL;
-            op_q = decl_quant_act(b, "quant_act_i8g", g.max_tok, K, RAD_SCALE_GROUP, a, q8, s8);
+            op_q = decl_quant_act(b, "quant_act_i8g", g.max_tok, K, (int)wg, a, q8, s8);
             if (!op_q) return RAD_E_INVAL;
+            /* The asym g256 grid's fractional offset needs the activation code sums; the symmetric
+             * and g128 grids leave s_sum null and the issue passes RAD_NONE for the optional slot. */
+            if (a4 && wg == 256) {
+                s_sum = decl_b(b, nm.f("%s.s_sum", base), RAD_F32,
+                               { K / wg, ((g.max_tok + 15) / 16) * 16 });
+                if (!s_sum) return RAD_E_INVAL;
+                rad_op_writes(b, op_q, &s_sum, 1);
+            }
         }
-        op = decl_gemm_q(b, g.max_tok, N, K, RAD_SCALE_GROUP,
-                         w5 ? "w5a8i8" : a4 ? "w4a8i8_asym" : "i8a8", w, ws, { q8, s8 }, y);
+        op = s_sum
+            ? decl_gemm_q(b, g.max_tok, N, K, (int)wg,
+                          w5 ? "w5a8i8" : a4 ? "w4a8i8_asym" : "i8a8", w, ws, { q8, s8, s_sum }, y)
+            : decl_gemm_q(b, g.max_tok, N, K, (int)wg,
+                          w5 ? "w5a8i8" : a4 ? "w4a8i8_asym" : "i8a8", w, ws, { q8, s8 }, y);
         if (!op) return RAD_E_INVAL;
-        if (a4) {
+        /* The f16 decode form is a group-128 kernel; a wider-group weight declares no decode
+         * band (a4_split stays 0) and op serves any height. */
+        if (a4 && wg == RAD_SCALE_GROUP) {
             a4_split = std::min<int64_t>(kA4Split, g.max_tok);
             a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { a4_split, K });
             if (!a16) return RAD_E_INVAL;
@@ -214,9 +241,11 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
         RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
                     RAD_NONE, RAD_NONE);
     } else if (grouped()) {
-        /* quant_act_i8g takes x, q, scale: no optional `asum`. */
+        /* quant_act_i8g takes x, q, scale and the optional asum (the group code sums) the asym
+         * g256 grid's offset term reads; null on the symmetric and g128 grids. */
         if (!shared_in)
-            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
+            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T),
+                        s_sum ? RAD_B(s_sum) : RAD_NONE);
         gemm(c, y, T);
     } else
         RAD_ISSUE(c, op, brows(a, T), RAD_W(w), brows(y, T));
@@ -231,7 +260,7 @@ inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
         return;
     }
     RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
-                brows(y, T), RAD_NONE, RAD_NONE);
+                brows(y, T), s_sum ? RAD_B(s_sum) : RAD_NONE, RAD_NONE);
 }
 
 inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const {
@@ -247,7 +276,7 @@ inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int
     }
     if (!shared_in && grouped())
         RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
-                    brow_slice(s8, r0, n, scale_w()));
+                    brow_slice(s8, r0, n, scale_w()), s_sum ? RAD_B(s_sum) : RAD_NONE);
     else if (!shared_in)
         RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
                     brow_slice(s8, r0, n, 1), RAD_NONE);
@@ -257,5 +286,5 @@ inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int
 /* A slice of the prefill overlap only, which is above every decode band (kOverlapRows). */
 inline void G4Linear::gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n) const {
     RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()), RAD_W(w),
-                RAD_W(ws), brow_slice(y, r0, n, N), RAD_NONE, RAD_NONE);
+                RAD_W(ws), brow_slice(y, r0, n, N), s_sum ? RAD_B(s_sum) : RAD_NONE, RAD_NONE);
 }

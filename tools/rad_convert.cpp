@@ -1992,7 +1992,11 @@ int main(int argc, char** argv) {
                 const bool has_lora =
                     k == 0 && std::any_of(src.begin(), src.end(),
                                           [](const SrcTensor* s) { return s && !s->loras.empty(); });
-                if (!L.src.imported && !L.src.padded && !has_lora &&
+                /* A fractional_q4 weight's third plane ("zero") is its f16 offset (c.fq_offset),
+                 * not L.src.scales; route it through ckpt_plane_rows. */
+                const bool fq_off = k >= 2 && !L.src.pieces.empty() && L.src.pieces[0] &&
+                                    L.src.pieces[0]->fq_offset != nullptr;
+                if (!L.src.imported && !L.src.padded && !has_lora && !fq_off &&
                     (L.src.concat_dim == 0 || src.size() == 1)) {
                     /* Pieces that share one scale tensor (shards under `X.weight_scale`) have
                      * that one plane, written once. */

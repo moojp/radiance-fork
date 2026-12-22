@@ -660,6 +660,10 @@ int r3d_shape_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
+    if (operand == 3 && gi(p, n_p, "group", 0) == 256) {
+        *out = opd(RAD_F32, ng, ((M + 15) / 16) * 16);
+        return RAD_OK;
+    }
     const RadOpdDesc list[] = {
         opd(D, M, n), opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng)
     };                                                                /* x, q, scale */
@@ -761,6 +765,16 @@ int r3d_shape_gemm_nt_q(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     const bool a8   = q && (!std::strcmp(q, "fp8a8") || i8a8);
 
     RadOpdDesc list[R3D_GEMM_Q_NOPERAND];
+    if (group == 256 && q && !std::strcmp(q, "w4a8i8_asym")) {
+        list[0] = opd(RAD_I8, M, K);
+        list[1] = opd(RAD_F32, M, kb);
+        list[2] = opd(RAD_U4, N, K);
+        list[3] = opd(RAD_F16, N, kb * 2);
+        list[4] = opd(RAD_BF16, M, N);
+        list[5] = opd(RAD_F32, kb, ((M + 15) / 16) * 16);
+        list[6] = opd_none();
+        return pick(out, operand, list, R3D_GEMM_Q_NOPERAND);
+    }
     list[0] = opd(i8a8 ? (uint32_t)RAD_I8 : (a8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16),
                   M, K);                                              /* a */
     list[1] = a8 ? in_unit(opd((uint32_t)RAD_F32, M, kb)) : opd_none();   /* a_scale */

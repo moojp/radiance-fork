@@ -96,6 +96,16 @@ struct SrcTensor {
      * points per word along N from the low bits up, each the signed zero point plus 8
      * (compressed-tensors packs it along dim 0). Null for a symmetric weight. */
     const SrcTensor*     ct_zero = nullptr;
+    /* fractional_q4 (Muse Glimmer 1.5 QAD): `data` is X.weight_packed's uint8 bytes [N, K/2],
+     * two u4 codes a byte, the low nibble the even column -- the RAD_U4 order, so the codes are
+     * read byte for byte. The tensor described is the logical [N, K] u4 code matrix; `fq_group`
+     * is the K columns one f16 scale and one f16 fractional offset of X.weight_scale /
+     * X.weight_offset cover. 0 for other tensors. */
+    int64_t              fq_group = 0;
+    /* A fractional_q4 weight's X.weight_offset: f16 [N, K / group], the fractional zero point
+     * ADDED to the code (w = (q + offset) * scale). Written as the encoding's "zero" plane at
+     * f16, which the w4a8i8_asym g256 kernel's offset*sum(a) term reads. Null for other tensors. */
+    const SrcTensor*     fq_offset = nullptr;
     /* ParoQuant's int5-bitplane (Import::ParoI5): `data` is the AWQ-packed low nibbles qweight
      * [K, N/8] and the tensor described is the logical [N, K] u5 code matrix; `aux` are the fifth-bit
      * plane qweight_hi [K, N/32], and the zero points qzeros [G, N/8] and qzeros_hi [G, N/32].
@@ -279,7 +289,7 @@ public:
      * other weight stock: the BF16 trunk reads as stored, its F32 `X.qscale_weight` MX block
      * scales stay plain tensors a plugin may declare (a later MXFP8 trunk option). */
     enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx };
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx, FractionalQ4 };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */

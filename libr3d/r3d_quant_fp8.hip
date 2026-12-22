@@ -176,7 +176,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_fp8_kernel(
 template <int GROUP>
 __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_i8g_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,
-    uint32_t ngrp, uint32_t x_ld, uint32_t s_ld) {
+    uint32_t ngrp, uint32_t x_ld, uint32_t s_ld, float* asum, uint32_t mpad) {
     constexpr int kSub   = GROUP >= (int)kWaveCols ? GROUP / (int)kWaveCols : 1;
     constexpr int kPer   = GROUP < (int)kWaveCols ? (int)kWaveCols / GROUP : 1;
     constexpr int kLanes = GROUP < (int)kWaveCols ? (int)(GROUP / kColsPerLane) : (int)kWave;
@@ -211,10 +211,24 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_i8g_kernel(
             if (gi < ngrp) s[(size_t)row * s_ld + gi] = sc;
         }
         const float inv = 1.0f / sc;
+        int sum = 0;
 #pragma unroll
         for (int sb = 0; sb < kSub; ++sb) {
             const uint32_t c0 = cbase + (uint32_t)sb * kWaveCols + lane * kColsPerLane;
-            if (c0 < n) *(uint32_t*)(qr + c0) = i8_codes4(v[sb], inv);   /* row-major */
+            const uint32_t codes = i8_codes4(v[sb], inv);
+            if (c0 < n) *(uint32_t*)(qr + c0) = codes;
+            if constexpr (GROUP == 256) {
+                if (asum) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) sum += (int8_t)(codes >> (8 * j));
+                }
+            }
+        }
+        if constexpr (GROUP == 256) {
+            if (asum) {
+                const float total = r3d_xor_sum<32>((float)sum);
+                if (!lane) asum[(size_t)g0 * mpad + row] = total;
+            }
         }
     }
 }
@@ -274,8 +288,8 @@ extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group
  *
  * `group` is the scale's width; `group >= n` is one scale a row (the shim clamps an absent group
  * to n, as libref does). Return codes as r3d_quant_act_fp8. */
-extern "C" int r3d_quant_act_i8g(const void* x, void* q, void* s, int M, int n, int group,
-                                 long long x_ld, long long s_ld, long stream) {
+static int quant_i8g(const void* x, void* q, void* s, int M, int n, int group,
+                                 long long x_ld, long long s_ld, long stream, float* asum, int mpad) {
     if (!x || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;          /* a lane owns four columns; see the kernel */
@@ -290,7 +304,7 @@ extern "C" int r3d_quant_act_i8g(const void* x, void* q, void* s, int M, int n, 
 #define R3D_QAI8G(G)                                                                                \
     R3D_KLAUNCH(R3D_KNAME(quant_act_i8g_kernel<G>), grid, block, st, (const uint16_t*)x,            \
                 (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)ngrp, (uint32_t)x_ld,                \
-                (uint32_t)s_ld)
+                (uint32_t)s_ld, asum, mpad)
     switch (group) {
         case 4:   R3D_QAI8G(4);   break;
         case 8:   R3D_QAI8G(8);   break;
@@ -304,6 +318,11 @@ extern "C" int r3d_quant_act_i8g(const void* x, void* q, void* s, int M, int n, 
     }
 #undef R3D_QAI8G
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r3d_quant_act_i8g(const void* x, void* q, void* s, int M, int n, int group,
+                                 long long x_ld, long long s_ld, long stream) {
+    return quant_i8g(x, q, s, M, n, group, x_ld, s_ld, stream, nullptr, 0);
 }
 
 namespace {
@@ -608,8 +627,20 @@ extern "C" int r3d_rad_quant_act_i8g(const RadArgs* a, RadStream stream) {
     if (srows < rows || r3d_numel(sc) < rows * ngrp) return R3D_NO(RAD_E_SHAPE);
     if (!r3d_aligned(r3d_p(q), 4) || !r3d_aligned(r3d_p(sc), 4)) return R3D_NO(RAD_E_ALIGN);
 
-    return r3d_launch_status(r3d_quant_act_i8g(x->data, q->data, sc->data, (int)rows, (int)n, group,
-                                              x_ld, s_ld, (long)(uintptr_t)stream));
+    const RadTensor* sums = r3d_opt(a, 3);
+    float* dst = nullptr;
+    int pitch = 0;
+    if (sums && sums->data) {
+        R3D_NEED(dt_f32(sums));
+        if (group != 256 || n % 256 || sums->rank != 2 || sums->shape[0] != ngrp ||
+            sums->shape[1] < ((rows + 15) / 16) * 16 || sums->shape[1] > INT32_MAX)
+            return R3D_NO(RAD_E_SHAPE);
+        if (!r3d_contig(sums) || !r3d_aligned(sums->data, 4)) return R3D_NO(RAD_E_STRIDE);
+        dst = (float*)sums->data;
+        pitch = (int)sums->shape[1];
+    }
+    return r3d_launch_status(quant_i8g(x->data, q->data, sc->data, (int)rows, (int)n, group,
+                                      x_ld, s_ld, (long)(uintptr_t)stream, dst, pitch));
 }
 
 /* ------------------------------------------------------------------ gated_quant_fp8 */

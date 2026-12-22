@@ -943,6 +943,12 @@ static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 12
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
+static const RadConstraint cQuantI8gWide[] = { C_IN("dtype", "bf16"), C_EQ("group", 256),
+                                               C_DIV("n", 256) };
+static const RadConstraint cGemmW4A8I8AsymG256[] = {
+     C_IN("dtype", "w4a8i8_asym"), C_EQ("group", 256),
+     C_GE("M", 1), C_GE("K", 256), C_DIV("K", 256),
+     C_GE("N", 16), C_DIV("N", 16) };
 static const RadConstraint cQuantI8[]    = { C_IN("dtype", "bf16"), C_EQ("group", R3D_W8_GROUP),
                                              C_DIV("n", 16) };
 static const RadConstraint cQuantI8g[]   = { C_IN("dtype", "bf16"), C_EQ("group", R3D_W8_GROUP),
@@ -3147,6 +3153,12 @@ ROW_DEV_NOTUNE("gate_quant_fp8", "gate_quant_fp8", "quant",
     "n a multiple of 4; gate and x are both [M][n] and may have different pitches; no reduction across the row, so no barrier; group 128; strides in elements",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R3D_PRIO_ONLY, cQuantFp8, halo_rad_gate_quant_fp8, nullptr, nullptr, nullptr, r3d_shape_gate_quant_fp8, nullptr, r3d_fuse_gate_quant_fp8),
+ROW_DEV_NOTUNE("quant_act_i8g_g256", "quant_act_i8g", "quant",
+     "symmetric per-(row, group) int8 at QAD's group: scale = amax / 127, 1 for an all-zero group, ties to even",
+     "group 256; n a multiple of 256; a wave covers the group as two 128-column sub-blocks, the amax over the whole wave",
+     "bf16 in, i8 codes row-major, f32 scales",
+     R3D_PRIO_ONLY, cQuantI8gWide, r3d_rad_quant_act_i8g, nullptr, nullptr, nullptr, r3d_shape_quant_act_i8g),
+
 ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
     "symmetric per-(row, group) int8: scale = amax / 127, 1 for an all-zero group, ties to even",
     "group 128; n a multiple of 4; a wave covers four columns a lane, so a lane's codes are one dword and a wave's are 128 contiguous bytes",
@@ -3712,6 +3724,14 @@ ROW_DEV("gemm_nt_q_mxfp4a8_m16", "gemm_nt_q", "gemm",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane, the tune's impl axis picks the E4M3 decode (0 = the LDS table, 1 = the per-byte ALU formula), the lane's two 32-blocks scaled at the block boundary",
     "fp8_e4m3 a with an f32 scale per (row, 128 of K), fp4_e2m1 codes with an e8m0 scale per (row, 32 of K) -- `b_ref`, the same exponent plane, is accepted and ignored, bf16 y, fp32 accumulation; a reserved e8 (0, 255) is refused",
     R3D_PRIO_GEMM_FP8, cGemmQMxfp4a8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_mxfp4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp4a8),
+
+ROW_DEV_NOTUNE("gemm_nt_q_w4a8i8_asym_g256", "gemm_nt_q", "gemm",
+    "fractional Q4 with groupwise int8 activations and additive FP16 offsets",
+    "group 256, N divisible by 16, K divisible by 256",
+    "row-major i8 codes, f32 scales and group-major sums; U4 weights with joined scale and offset",
+    R3D_PRIO_GEMM_FP8, cGemmW4A8I8AsymG256,
+    r3dh_rad_gemm_w4a8i8_asym_g256, nullptr,
+    r3dh_rad_layout_w4a8i8_asym, r3dh_rad_relayout_w4a8i8_asym, r3d_shape_gemm_nt_q, nullptr),
 
 ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",

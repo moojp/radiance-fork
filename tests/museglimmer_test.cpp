@@ -2512,3 +2512,28 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
 }
 
 RAD_TEST_MAIN()
+
+TEST(museglimmer_fractional_q4_uses_group_sums_at_all_heights) {
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_F16, 1, 256);
+    rad_enc_add_plane(&e, "zero", RAD_F16, 1, 256);
+    RadBuilder b;
+    b.encs = muse_linears(e);
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    auto metadata = muse_meta_quant();
+    RadModelMeta m = *metadata.meta();
+    m.n_embd = 512;
+    m.n_ff = 1024;
+    MetaKV meta(m);
+    set_layer_sched(meta);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, meta.meta(), &ctx), RAD_OK);
+    int n = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "gemm_nt_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("w4a8i8_asym"));
+        CHECK_EQ(pint(&o, "group"), 256);
+        CHECK_EQ(o.reads.size(), 3u);
+        ++n;
+    }
+    CHECK_EQ(n, 56);
+    CHECK_EQ(count_op(b, "cast"), 0);
+}

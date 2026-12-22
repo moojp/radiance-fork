@@ -3956,6 +3956,21 @@ void Checkpoint::detect_import() {
         } else
             import_why_ = "mxfp8 without the MX form's [1, 32] weight_block_size is not one "
                           "this reads";
+    } else if (qm == "fractional_q4") {
+        /* Muse Glimmer 1.5 QAD: packed u4 codes (two a byte, the low nibble the even column --
+         * the RAD_U4 order, so the codes read byte for byte), one f16 scale and one f16
+         * fractional offset per (row, group) of K, the offset ADDED to the code
+         * (w = (q + offset) * scale). The only grid served is group 256, the w4a8i8_asym g256
+         * kernel's; the vision encoder's int4_affine / int8_symmetric planes are another form
+         * and import_piece leaves them unread. */
+        const std::string fgs = qc("group_size");
+        if (qc("format") != "packed" || qc("bits") != "4" || fgs != "256")
+            import_why_ = "fractional_q4 here is not the packed 4-bit form in groups of 256 "
+                          "(format '" + qc("format") + "', bits '" + qc("bits") + "', group_size '" +
+                          fgs + "'), which is the one this reads";
+        else {
+            import_ = Import::FractionalQ4;
+        }
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
@@ -4340,6 +4355,142 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         c.shape = { N, K };
         c.ct_group = ct_group_;
         c.ct_zero = zp;
+        return commit(push_view(std::move(c)), sc);
+    }
+
+    if (im == Import::FractionalQ4) {
+        /* Muse Glimmer 1.5 QAD: X.weight_packed uint8 [N, K/2] (two u4 codes a byte, the low
+         * nibble the even column -- the RAD_U4 order, read byte for byte), X.weight_scale f16
+         * [N, K/256] and X.weight_offset f16 [N, K/256] (the fractional zero point added to the
+         * code). Beside them the vision encoder ships two post-training grids
+         * (packed_quant_config.json): int4_affine on q/k/proj/fc1 -- u4 codes, an f16 scale and
+         * an f16 min per (row, 32 of K), w = code * scale + min, the min ADDED after the scale,
+         * bit-exact to GGUF Q4_1 -- and int8_symmetric on v/fc2 -- i8 codes, an f16 scale per
+         * (row, 32 of K), w = code * scale. No host kernel reads either grid (the zero-point
+         * grids take an integer zero point, not an f16 min), so both dequantise here, at load,
+         * to bf16 -- the treatment the vocabulary tables get -- and present plain bf16 for the
+         * tower's bf16 declaration and gemm_nt to serve. */
+        std::string base;
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+        /* Dequantise one vision grid to bf16 and commit it. `packed` reads u4 codes two a byte
+         * (low nibble the even column); else `codes` is the i8 matrix. `mn` null is int8_symmetric
+         * (w = code * scale); else w = code * scale + min. The group is K / scale columns. */
+        auto vision_bf16 = [&](const SrcTensor& codes, bool packed, const SrcTensor* sc,
+                               const SrcTensor* mn) -> int {
+            if (codes.rad_dtype != (packed ? RAD_U8 : RAD_I8) || codes.shape.size() != 2 || !sc || sc->rad_dtype != RAD_F16 ||
+                sc->shape.size() != 2 || sc->shape[0] != codes.shape[0] || sc->shape[1] == 0)
+                return RAD_E_FORMAT;
+            const int64_t N = codes.shape[0];
+            const int64_t K = packed ? codes.shape[1] * 2 : codes.shape[1];
+            const int64_t G = sc->shape[1];
+            if (K % G || K / G != 32) return RAD_E_FORMAT;
+            const int64_t grp = K / G;
+            if (mn && (mn->rad_dtype != RAD_F16 || mn->shape.size() != 2 || mn->shape[0] != N ||
+                       mn->shape[1] != G))
+                return RAD_E_FORMAT;
+            std::vector<uint8_t> buf((size_t)N * (size_t)K * 2);
+            for (int64_t n = 0; n < N; ++n)
+                for (int64_t g = 0; g < G; ++g) {
+                    const float s = rad_load_f32(sc->data, RAD_F16, n * G + g);
+                    const float m = mn ? rad_load_f32(mn->data, RAD_F16, n * G + g) : 0.0f;
+                    for (int64_t j = 0; j < grp; ++j) {
+                        const int64_t k = g * grp + j;
+                        float code;
+                        if (packed) {
+                            const uint8_t byte =
+                                ((const uint8_t*)codes.data)[n * (K / 2) + (k >> 1)];
+                            code = (float)((k & 1) ? (byte >> 4) : (byte & 0xF));
+                        } else {
+                            code = (float)((const int8_t*)codes.data)[n * K + k];
+                        }
+                        rad_store_f32(buf.data(), RAD_BF16, n * K + k, code * s + m);
+                    }
+                }
+            SrcTensor v;
+            v.name = name;
+            v.rad_dtype = RAD_BF16;
+            v.shape = { N, K };
+            v.bytes = (int64_t)N * K * 2;
+            v.owned_raw = std::move(buf);
+            v.data = v.owned_raw.data();
+            return commit(push_view(std::move(v)), nullptr);
+        };
+        if (const SrcTensor* vp = find(name + "_packed")) {
+            const SrcTensor* vs = find(name + "_scale");
+            const SrcTensor* vo = find(name + "_offset");
+            const SrcTensor* vm = find(name + "_min");
+            /* int4_affine: packed u4 codes with a scale and a min, and no fractional offset. */
+            if (!vo && vm)
+                return vision_bf16(*vp, true, vs, vm) < 0
+                           ? refuse(RAD_E_FORMAT,
+                                    "'" + vp->name + "' is a vision int4_affine grid whose "
+                                            "scale/min planes are not the f16 [N, K/32] the form "
+                                            "states")
+                           : RAD_OK;
+        } else if (const SrcTensor* vw = find(name); vw && vw->rad_dtype == RAD_I8) {
+            /* int8_symmetric: bare i8 codes with an f16 [N, K/32] scale. A malformed plane falls
+             * through to the trunk's not-found rather than refusing a weight that may not be the
+             * vision encoder's. */
+            const int rc = vision_bf16(*vw, false, find(name + "_scale"), nullptr);
+            if (rc == RAD_OK) return rc;
+            if (rc != RAD_E_FORMAT) return rc;
+        }
+        const SrcTensor* pk = find(name + "_packed");
+        if (!pk) return RAD_E_NOTFOUND;
+        const SrcTensor* sc = find(name + "_scale");
+        const SrcTensor* of = find(name + "_offset");
+        if (!of) return refuse(RAD_E_FORMAT, pk->name + " lacks its fractional offset");
+        const std::string what = "'" + pk->name + "'";
+        if (pk->rad_dtype != RAD_U8 || pk->shape.size() != 2)
+            return refuse(RAD_E_FORMAT, what + " is not a uint8 [N, K/2] matrix of packed u4 codes");
+        const int64_t N = pk->shape[0], K = pk->shape[1] * 2;
+        if (K % 256)
+            return refuse(RAD_E_SHAPE, what + " has " + std::to_string(K) + " columns, not whole "
+                                       "groups of " + std::to_string(256));
+        if (!sc || sc->rad_dtype != RAD_F16 || sc->shape.size() != 2 ||
+            sc->shape[0] != N || sc->shape[1] != K / 256)
+            return refuse(RAD_E_FORMAT, what + " has no f16 [" + std::to_string(N) + ", " +
+                                        std::to_string(K / 256) + "] weight_scale beside it");
+        if (of->rad_dtype != RAD_F16 || of->shape.size() != 2 ||
+            of->shape[0] != N || of->shape[1] != K / 256)
+            return refuse(RAD_E_FORMAT, what + " has no f16 [" + std::to_string(N) + ", " +
+                                        std::to_string(K / 256) + "] weight_offset beside it");
+        /* The vocabulary tables -- embed_tokens and lm_head, the [n_vocab, n_embd] weights -- are
+         * read by embed_lookup and logits_gemm, which serve bf16; the trunk GEMM grids stay u4
+         * fractional_q4. Dequantise those two here, at load, to bf16 ((code + offset) * scale, the
+         * fractional offset ADDED, as the checkpoint states), and present them as plain bf16 so the
+         * plugin's bf16 declaration matches and the loader reads them as any bf16 weight. Every
+         * other fractional_q4 weight keeps its u4 view for the w4a8i8_asym g256 GEMM. */
+        if (base.ends_with("embed_tokens") || base.ends_with("lm_head")) {
+            const int64_t G = K / 256;
+            std::vector<uint8_t> buf((size_t)N * (size_t)K * 2);
+            const uint8_t* codes = (const uint8_t*)pk->data;
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t g = 0; g < G; ++g) {
+                    const float s = rad_load_f32(sc->data, RAD_F16, n * G + g);
+                    const float off = rad_load_f32(of->data, RAD_F16, n * G + g);
+                    for (int64_t j = 0; j < 256; ++j) {
+                        const int64_t k = g * 256 + j;
+                        const uint8_t byte = codes[n * (K / 2) + (k >> 1)];
+                        const float code = (float)((k & 1) ? (byte >> 4) : (byte & 0xF));
+                        rad_store_f32(buf.data(), RAD_BF16, n * K + k, (code + off) * s);
+                    }
+                }
+            }
+            SrcTensor v;
+            v.name = name;
+            v.rad_dtype = RAD_BF16;
+            v.shape = { N, K };
+            v.bytes = (int64_t)N * (int64_t)K * 2;
+            v.owned_raw = std::move(buf);
+            v.data = v.owned_raw.data();
+            return commit(push_view(std::move(v)), nullptr);
+        }
+        SrcTensor c = *pk;
+        c.rad_dtype = RAD_U4;
+        c.shape = { N, K };
+        c.fq_group = 256;
+        c.fq_offset = of;
         return commit(push_view(std::move(c)), sc);
     }
 
@@ -6358,6 +6509,32 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                     p0.ct_group, p0.ct_zero ? "zero" : nullptr, RAD_U4, 1, p0.ct_group);
             out->why = "it is CT-INT4, which rad-convert imports -- serve the container it writes";
         }
+    } else if (p0.fq_group) {
+        /* fractional_q4 (Muse Glimmer 1.5 QAD): u4 codes, an f16 scale and an f16 fractional
+         * offset (the "zero" plane, which the w4a8i8_asym g256 kernel adds to the code through
+         * its offset*sum(a) term), one of each per (row, group) of K. Every plane is the
+         * checkpoint's byte for byte -- the packed codes in the RAD_U4 order, the scales and
+         * offsets as shipped -- so the weight is trivial and the loader serves it as it stands;
+         * joined only along rows, as the other grouped grids. */
+        bool fits = d == 0 || out->pieces.size() == 1;
+        for (size_t k = 0; k < out->pieces.size() && fits; ++k) {
+            const SrcTensor* pk = out->pieces[k];
+            const SrcTensor* sk = out->scales[k];
+            fits = pk->fq_group == p0.fq_group && pk->fq_offset && sk &&
+                   sk->rad_dtype == RAD_F16 && sk->shape.size() == 2 &&
+                   sk->shape[0] == pk->shape[0] && sk->shape[1] == pk->shape[1] / p0.fq_group &&
+                   pk->fq_offset->rad_dtype == RAD_F16 && pk->fq_offset->shape.size() == 2 &&
+                   pk->fq_offset->shape[0] == pk->shape[0] &&
+                   pk->fq_offset->shape[1] == pk->shape[1] / p0.fq_group;
+        }
+        if (!fits) {
+            out->trivial = false;
+            out->why = "its fractional_q4 pieces differ in group, a scale or offset plane is not "
+                       "the f16 [N, K / group] the form states, or they are joined along a column";
+        } else {
+            out->trivial = true;
+            set_enc("affine", RAD_U4, RAD_F16, 1, p0.fq_group, "zero", RAD_F16, 1, p0.fq_group);
+        }
     } else if (!unscaled) {
         out->why = "some of its pieces carry a scale plane and some do not";
     } else if (dt == RAD_F8E4M3 || dt == RAD_F8E5M2) {
@@ -8091,6 +8268,36 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
             } else {
                 return refuse(RAD_E_STATE, "plane '" + role + "' of a ParoQuant weight is not a table");
             }
+        }
+        return RAD_OK;
+    }
+    if (w.pieces[0]->fq_group) {
+        /* fractional_q4 (Muse Glimmer 1.5 QAD), re-laid row by row. All three planes are the
+         * checkpoint's byte for byte: the u4 codes (X.weight_packed, two a byte, the low nibble
+         * the even column -- the RAD_U4 order), the f16 scales (X.weight_scale, one per group)
+         * and the f16 fractional offsets (X.weight_offset, the "zero" plane the g256 kernel adds
+         * to the code). Joined along rows only, so each piece's rows copy as they lie. */
+        int64_t base = 0;
+        for (size_t p = 0; p < w.pieces.size(); ++p) {
+            const SrcTensor& c = *w.pieces[p];
+            const int64_t N = c.shape[0], K = c.shape[1], G = K / c.fq_group;
+            const SrcTensor& s = *w.scales[p];
+            const SrcTensor& of = *c.fq_offset;
+            for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + N); ++r) {
+                const int64_t n = r - base;
+                if (k == 0) {
+                    const int64_t rb = K / 2;
+                    std::memcpy(o, (const uint8_t*)c.data + n * (size_t)rb, (size_t)rb);
+                    o += rb;
+                } else if (k == 1) {
+                    std::memcpy(o, (const uint8_t*)s.data + n * (size_t)(G * 2), (size_t)(G * 2));
+                    o += G * 2;
+                } else {
+                    std::memcpy(o, (const uint8_t*)of.data + n * (size_t)(G * 2), (size_t)(G * 2));
+                    o += G * 2;
+                }
+            }
+            base += N;
         }
         return RAD_OK;
     }
