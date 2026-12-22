@@ -133,7 +133,8 @@ static int denoise(RadCtx* c, const RadBatch* batch) {
 static int video(RadCtx* c, const RadBatch* batch) {
     auto& m = models[rad_slot(c)];
     const auto* v = batch->vgen_b;
-    if (m.max_frames == 1 || !v || v->lane || v->n_chunks != 1 || v->chunk) return RAD_E_INVAL;
+    /* chunk and n_chunks number a longer clip's windows; each window runs on its own. */
+    if (m.max_frames == 1 || !v || v->lane) return RAD_E_INVAL;
     if (batch->gen == RAD_GEN_PASS_VENCODE) {
         m.clip.frames = 0;
         m.clip.updated = false;
