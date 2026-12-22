@@ -70,7 +70,7 @@ int run_select(const RadKernelInfo* k, const Case& c, const std::vector<uint8_t>
                const std::vector<int32_t>& su, const std::vector<int32_t>& cu,
                const std::vector<float>* kdes, void* hot, void* sp, void* sc,
                RadStream s, int64_t seed = 2, int64_t max_seg_override = -1,
-               int64_t max_page_override = -1) {
+               int64_t max_page_override = -1, int64_t x_permille = 60) {
     const int64_t n_blocks = (c.ctx + kBs - 1) / kBs;
     const int64_t max_seg = max_seg_override >= 0 ? max_seg_override
                                                   : std::max<int64_t>(c.ctx / kN, 1);
@@ -91,7 +91,7 @@ int run_select(const RadKernelInfo* k, const Case& c, const std::vector<uint8_t>
     std::vector<RadParam> ps = {
         pint("head_dim", kHd), pint("gqa", kGqa), pint("block_size", kBs),
         pint("page_size", kPage), pint("seg_pages", kSegPages), pint("hot_pages", kHotPages),
-        pint("local_pages", kLocal), pint("x_permille", 60), pint("f_per1024", 512),
+        pint("local_pages", kLocal), pint("x_permille", x_permille), pint("f_per1024", 512),
         pint("seed", seed), pint("dense_kv_threshold", 16384), pint("dense_from", -1),
     };
     RadArgs a{};
@@ -172,7 +172,7 @@ int run_attn_sel(const RadKernelInfo* k, const Case& c, const std::vector<uint8_
     return k->launch(&a, s);
 }
 
-void check_case(KernelPlugin& r4d, KernelPlugin& ref, const Case& c) {
+void check_case(KernelPlugin& r4d, KernelPlugin& ref, const Case& c, int64_t x_permille = 60) {
     const int64_t n_blocks = (c.ctx + kBs - 1) / kBs;
     const int64_t max_seg = std::max<int64_t>(c.ctx / kN, 1);
     const int64_t max_page = (c.ctx - 1) / kPage + 1;
@@ -214,7 +214,7 @@ void check_case(KernelPlugin& r4d, KernelPlugin& ref, const Case& c) {
     /* Host (libref) selection. */
     std::vector<int32_t> h_hot(hot_n, -1), h_sp(sp_n, -1), h_sc(sc_n, 0);
     if (int rc = run_select(ref_sel, c, q, kv, bt, su, cu, kdes, h_hot.data(), h_sp.data(),
-                            h_sc.data(), nullptr); rc != RAD_OK) {
+                            h_sc.data(), nullptr, 2, -1, -1, x_permille); rc != RAD_OK) {
         std::fprintf(stderr, "libref sculpt_select rc=%d\n", rc);
         std::exit(1);
     }
@@ -242,7 +242,7 @@ void check_case(KernelPlugin& r4d, KernelPlugin& ref, const Case& c) {
         std::vector<RadParam> ps = {
             pint("head_dim", kHd), pint("gqa", kGqa), pint("block_size", kBs),
             pint("page_size", kPage), pint("seg_pages", kSegPages), pint("hot_pages", kHotPages),
-            pint("local_pages", kLocal), pint("x_permille", 60), pint("f_per1024", 512),
+            pint("local_pages", kLocal), pint("x_permille", x_permille), pint("f_per1024", 512),
             pint("seed", 2), pint("dense_kv_threshold", 16384), pint("dense_from", -1),
         };
         RadArgs a{};
@@ -777,6 +777,16 @@ int main(int argc, char** argv) {
      * inside one 4-row tile. */
     check_case(r4d, ref, { 16512, 256, false });
     check_case(r4d, ref, { 16512, 256, true });
+    /* Intermediate large-ctx stepping stone (ncand 320, xt 23 at x=60):
+     * validates the enlarged shared-memory budget launches and matches
+     * libref well below the old 2048 candidate guard. */
+    check_case(r4d, ref, { 50000, 256, true });
+    /* Guard-crossing case: qlen 256 -> query pages t=2123-2124, with
+     * ncand = 2080 > the old 2048 shared-memory guard and
+     * xt_raw = 425 > max_sel 256 (exercises the new xt cap). i8 only:
+     * guard/cap are dtype-independent. (ctx 270000 would give
+     * ncand = 2048 exactly, so the old `> 2048` guard would not trip.) */
+    check_case(r4d, ref, { 272000, 256, true }, 200);
     if (std::getenv("R4D_ATTN_TIMING")) {
         /* Serve-shaped timing cases (qlen 2048): dense and sparse. */
         check_case(r4d, ref, { 4096, 2048, true });

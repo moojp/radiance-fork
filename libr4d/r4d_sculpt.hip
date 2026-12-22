@@ -38,6 +38,11 @@ namespace {
 
 constexpr int kHd = 128;        /* head_dim this unit serves */
 constexpr int kThreads = 128;   /* one thread per head dim */
+/* Expansion candidate budget: shared scores/valid/taken_bits cover
+ * 8192 candidate pages = the full 1M-token context (8192 pages of
+ * 128, minus the 32 header pages). Query pages whose candidate set
+ * exceeds this still return with sel_count=0 (see ncand guard). */
+constexpr int kMaxCand = 8192;
 
 /* Bit-exact with upstream kernel/sculpt_ref.py::hash32. */
 __device__ __forceinline__ uint32_t sculpt_hash32(int64_t seed, int64_t g, int64_t t) {
@@ -290,12 +295,12 @@ __global__ void sculpt_expand_kernel(const __hip_bfloat16* __restrict__ q,
     __shared__ int win_idx;
     __shared__ float arg_warp_val[4];
     __shared__ int arg_warp_idx[4];
-    __shared__ float scores[2048];
-    __shared__ char valid[2048];
+    __shared__ float scores[kMaxCand];
+    __shared__ char valid[kMaxCand];
     __shared__ char hot_page[128];
     __shared__ int64_t n_nonhot;
     __shared__ int64_t nvalid_sh;  /* nvalid is tid-0-local; publish for xt */
-    __shared__ uint64_t taken_bits[32];  /* top-xt mask: 2048 candidates */
+    __shared__ uint64_t taken_bits[kMaxCand / 64];  /* top-xt mask: kMaxCand candidates */
     __shared__ float top_bv[128];
     __shared__ int top_bi[128];
 
@@ -339,7 +344,7 @@ __global__ void sculpt_expand_kernel(const __hip_bfloat16* __restrict__ q,
 
     /* Candidate pages G..Lp-1: key reps over non-hot rows, then score. */
     const int64_t ncand = Lp - G;
-    if (ncand > 2048) return;  /* row gates ctx; shared budget is 2048 pages */
+    if (ncand > kMaxCand) return;  /* row gates ctx; shared budget is kMaxCand pages */
     int64_t nvalid = 0;
     for (int64_t ci = 0; ci < ncand; ++ci) {
         const int64_t p = G + ci;
@@ -471,15 +476,17 @@ __global__ void sculpt_expand_kernel(const __hip_bfloat16* __restrict__ q,
         }
         __syncthreads();
     }
-    const int64_t xt = min((x_permille * (t + 1) + 500) / 1000, nvalid_sh);
+    /* Cap at max_sel too: the oracle stops at max_sel entries, and
+     * writing past it would spill into the next query page's row. */
+    const int64_t xt = min(min((x_permille * (t + 1) + 500) / 1000, nvalid_sh), max_sel);
     if (xt <= 0) return;
     /* Parallel top-xt: each round every thread scans its strided
      * candidates (the parallel part), publishes its local best to
      * shared, and thread 0 reduces the 128 entries in ascending
      * thread order with strict > and tie-to-smaller-ci -- the same
-     * order as the serial loop. The taken mask lives in LDS as 32
-     * uint64_t words (256 B) instead of thread-0 private memory. */
-    if (tid < 32) taken_bits[tid] = 0;
+     * order as the serial loop. The taken mask lives in LDS as
+     * kMaxCand/64 uint64_t words instead of thread-0 private memory. */
+    if (tid < kMaxCand / 64) taken_bits[tid] = 0;
     __syncthreads();
     for (int64_t r = 0; r < xt; ++r) {
         float bv = -INFINITY;
