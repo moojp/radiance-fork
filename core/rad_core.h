@@ -321,7 +321,7 @@ struct OpInfo {
      * arena). On a GPU, a RAD_DOMAIN_HOST kernel cannot dereference device pointers, so the
      * planner must not place this op's weights on Site::Host. */
     bool                  device_bufs = false;
-    bool                  host_only_bufs = false;  /* at least one buffer, all on host */
+    bool                  host_encoder_op = false;  /* produces a host vision output or one of its inputs */
 };
 
 struct KVGroupInfo {

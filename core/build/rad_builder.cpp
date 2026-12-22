@@ -3099,19 +3099,45 @@ void Builder::finish_buffer_liveness() {
     std::vector<int32_t> first(nb, -1), last(nb, -1);
     for (size_t o = 1; o < op_bufs_.size(); ++o) {
         bool dev = false;
-        int  nbuf = 0;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
                 if (h && (size_t)h < nb) {
-                    ++nbuf;
                     if (prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST) dev = true;
                 }
             }
-        if (o < prog_.ops.size()) {
-            prog_.ops[o].device_bufs    = dev;
-            prog_.ops[o].host_only_bufs = (nbuf > 0 && !dev);
+        if (o < prog_.ops.size()) prog_.ops[o].device_bufs = dev;
+    }
+
+    /* A host buffer is not a placement directive. Qwen4Exp's ngram_ids writes
+     * host IDs from the device. Follow declared producers from the vision
+     * outputs only. Include every writer for reused scratch and alternative
+     * paths, irrespective of declaration order. */
+    const auto& enc = prog_.encoder;
+    if (prog_.ctx.vision_host && enc.modalities) {
+        std::vector<std::vector<size_t>> writers(nb);
+        for (size_t o = 1; o < op_bufs_.size(); ++o)
+            for (rad_buf h : op_bufs_[o].writes)
+                if (h) writers[h].push_back(o);
+        std::vector<rad_buf> todo{enc.out};
+        for (int i = 0; i < enc.n_aux; ++i) todo.push_back(enc.aux_out[i]);
+        std::vector<bool> seen(nb);
+        while (!todo.empty()) {
+            const rad_buf h = todo.back();
+            todo.pop_back();
+            if (!h || seen[h]) continue;
+            seen[h] = true;
+            for (size_t o : writers[h]) {
+                auto& op = prog_.ops[o];
+                if (op.host_encoder_op) continue;
+                if (op.device_bufs) {
+                    err(RAD_E_INVAL, "host vision op '%s' uses a device buffer", op.op.c_str());
+                    continue;
+                }
+                op.host_encoder_op = true;
+                for (rad_buf in : op_bufs_[o].reads) todo.push_back(in);
+            }
         }
     }
 

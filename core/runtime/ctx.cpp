@@ -394,7 +394,7 @@ int Ctx::bind_ops() {
         for (const Band& b : oi.bands) {
             for (int d = 0; d < RAD_N_DOMAINS; ++d) {
                 IssuePlan ip{};
-                if (encoder_only_ && (d == RAD_DOMAIN_DEVICE || !oi.host_only_bufs)) {
+                if (encoder_only_ && (d == RAD_DOMAIN_DEVICE || !oi.host_encoder_op)) {
                     issue_table_.push_back(ip);
                     continue;
                 }
@@ -452,7 +452,7 @@ int Ctx::bind_ops() {
          *
          * On the host backend (CPU-only), an op with no device kernel in any band runs its host
          * kernel (libavx or libref). Device rows there come from tests registering fakes. */
-        if (encoder_only_ && !oi.host_only_bufs) continue;
+        if (encoder_only_ && !oi.host_encoder_op) continue;
         int dom = RAD_DOMAIN_DEVICE;
         if (device_is_host()) {
             bool any_device = false;
@@ -480,7 +480,7 @@ int Ctx::bind_ops() {
         }
         /* Weightless encoder ops (e.g. rope) also consume the host buffers.
          * Never dispatch an incompatible weighted op against host activations. */
-        if (program_->ctx.vision_host && oi.host_only_bufs && !oi.optional_declined && !oi.lora_declined) {
+        if (program_->ctx.vision_host && oi.host_encoder_op && !oi.optional_declined && !oi.lora_declined) {
             if (!oi.weights.empty() && dom != RAD_DOMAIN_HOST) {
                 RAD_ERR("--vision-device cpu: incompatible host placement for '%s'", oi.op.c_str());
                 return RAD_E_UNSUPPORTED;

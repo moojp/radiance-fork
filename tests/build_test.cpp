@@ -2625,6 +2625,39 @@ TEST(a_unipc_declaration_rejects_unsupported_schedule_combinations) {
     }
 }
 
+TEST(host_vision_follows_output_producers_and_leaves_host_text_buffers_alone) {
+    NEED_PLUGIN(reg)
+    auto ctx = make_ctx();
+    ctx.max_enc_patches = 4;
+    ctx.vision_host = 1;
+    Builder b(reg, make_meta(), ctx);
+    RadBufDecl bd{};
+    bd.dtype = RAD_BF16; bd.rank = 2;
+    bd.shape[0] = 4; bd.shape[1] = 8;
+    bd.kind = RAD_BUF_TRANSIENT; bd.domain = RAD_DOMAIN_HOST;
+    const rad_buf x = b.decl_buffer("scratch", &bd);
+    const rad_buf out = b.decl_buffer("encoded", &bd);
+    const rad_buf aux = b.decl_buffer("tap", &bd);
+    const rad_buf ids = b.decl_buffer("text_ids", &bd);
+    const rad_weight w = decl_w(b, "w0");
+    rad_op o[5];
+    for (auto& h : o) h = decl_gemm(b, w);
+    CHECK_OK(b.op_writes(o[0], &ids, 1));
+    CHECK_OK(b.op_writes(o[1], &x, 1));
+    CHECK_OK(b.op_reads(o[2], &x, 1));
+    CHECK_OK(b.op_writes(o[2], &out, 1));
+    CHECK_OK(b.op_writes(o[3], &aux, 1));
+    CHECK_OK(b.op_writes(o[4], &x, 1));
+    RadEncoderDecl e{};
+    e.name = "vision"; e.modalities = RAD_MM_IMAGE;
+    e.patch_dim = 12; e.merge = 1; e.max_patches = 4;
+    e.n_embd = 8; e.out = out; e.n_aux = 1; e.aux_out[0] = aux;
+    CHECK_OK(b.declare_encoder(&e));
+    REQUIRE_EQ(b.finish(), RAD_OK);
+    CHECK(!b.program().ops[o[0]].host_encoder_op);
+    for (int i = 1; i < 5; ++i) CHECK(b.program().ops[o[i]].host_encoder_op);
+}
+
 /* Only an encoder's auxiliary outputs are kept alive past their declared uses. The main output
  * stays reusable scratch (its bytes are read back before any trunk pass), so declaring an
  * encoder does not grow the memory plan of a model without auxiliary outputs. */

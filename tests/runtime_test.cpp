@@ -2472,7 +2472,7 @@ TEST(encoder_worker_and_inline_host_projection_match) {
             return RAD_OK;
         };
         rad_op op = host_op(f, project, "patch_projection");
-        f.P.ops[op].host_only_bufs = true;
+        f.P.ops[op].host_encoder_op = true;
         REQUIRE_EQ(f.start(), RAD_OK);
         const int32_t pixels[] = {1, 2, 3, 4, 5, 6, 7, 8};
         std::memcpy(f.ctx.buf_ptr(x), pixels, sizeof pixels);
@@ -2505,7 +2505,7 @@ TEST(encoder_worker_uses_private_host_storage_and_cancels_between_ops) {
     f.P.buffers[hb].decl.domain = RAD_DOMAIN_HOST;
     rad_buf db = f.add_buffer("text", RAD_I32, 4, 1, 0);
     rad_op hst = host_op(f, k_host_read, "host_read");
-    f.P.ops[hst].host_only_bufs = true;
+    f.P.ops[hst].host_encoder_op = true;
     REQUIRE_EQ(f.start(), RAD_OK);
     REQUIRE(f.ctx.buf_ptr(hb));
     CHECK(!f.ctx.buf_ptr(db));
