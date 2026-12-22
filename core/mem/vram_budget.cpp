@@ -138,6 +138,27 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                  f.expert_floor != g.expert_floor || f.statics != g.statics ||
                  f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
     }
+    /* A dense model split unevenly over unequal cards (museglimmer under expert-split): no
+     * experts, but the ranks' static weights differ. The common split must be the binding card's
+     * own (capacity, statics) pair, never the smallest card paired with the largest share; the
+     * per-card sizing below then gives every rank its own weights pool. */
+    bool dense_uneven = false;
+    if (cfg.per_card_budget == "on" && cfg.vram_claim <= 0 && per_rank.size() > 1) {
+        bool no_experts = true, differ = false, cap_differs = false;
+        size_t bind = 0;
+        for (size_t i = 0; i < per_rank.size(); ++i) {
+            const VramFacts& f = per_rank[i];
+            no_experts  = no_experts && f.experts == 0;
+            differ      = differ || f.statics != per_rank[0].statics;
+            cap_differs = cap_differs || f.capacity != per_rank[0].capacity;
+            if (f.capacity - f.statics < per_rank[bind].capacity - per_rank[bind].statics) bind = i;
+        }
+        dense_uneven = no_experts && differ && cap_differs;
+        if (dense_uneven) {
+            b.capacity = per_rank[bind].capacity;
+            b.statics  = per_rank[bind].statics;
+        }
+    }
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
      * bytes as the device pools. Every rank must agree the device is unified for the
      * charge to apply (the ranks share the host on one node). */
@@ -460,13 +481,13 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * split, the default `off` and a fleet claim leave per_card empty, and every rank gets the same
      * split as before. */
     if (cfg.per_card_budget == "on" && !claimed && per_rank.size() > 1 &&
-        cfg.placement == "expert_tiered") {
+        (cfg.placement == "expert_tiered" || dense_uneven)) {
         bool expert_uneven = false, cap_differs = false;
         for (const VramFacts& f : per_rank) {
             expert_uneven = expert_uneven || f.experts != per_rank[0].experts;
             cap_differs   = cap_differs   || f.capacity != per_rank[0].capacity;
         }
-        if (expert_uneven && cap_differs) {
+        if ((expert_uneven || dense_uneven) && cap_differs) {
             b.per_card.reserve(per_rank.size());
             for (size_t i = 0; i < per_rank.size(); ++i) {
                 const VramFacts& f = per_rank[i];
