@@ -177,12 +177,7 @@ For an on-demand server, set `preload: false` on unpinned models and `scheduler.
 A full unload releases Radiance's queues on an empty card. Use `park: unload` with `ttl` if
 you want this after an idle timeout; a parked model keeps resources for its return.
 
-On ROCm, `memory.low-idle-vram: true` also skips the runtime's per-GPU scratch reserve.
-This sets `HSA_SCRATCH_SINGLE_LIMIT=0` unless the service environment already sets it.
-It can **substantially slow inference** on cards without asynchronous scratch reclaim:
-kernels that use private memory may need scratch for each dispatch. Compare throughput
-with your model before enabling it permanently. ROCm can still keep a utility queue and
-some VRAM until process exit.
+ROCm can still keep a utility queue and some VRAM until process exit.
 
 The dashboard's **Model VRAM** counts model allocations only. **Radiance total** (the
 dashed line) is this server's GPU allocation, including open queues, runtime and buffers.
@@ -199,5 +194,5 @@ on active cards, which can differ from physical free memory.
 ## Current Limitations
 
 - A model's `tp` and `cards` assignment is fixed per YAML entry (a `tp: 2` entry will not dynamically shrink to `tp: 1` when one card is busy).
-- Changing `server.host`, `server.port`, `cards`, `memory.host-floor-mib`, `memory.queue-reserve` or `memory.low-idle-vram` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
+- Changing `server.host`, `server.port`, `cards`, `memory.host-floor-mib` or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
 - In-flight requests are drained up to `scheduler.drain-timeout` before a model is evicted or unloaded.

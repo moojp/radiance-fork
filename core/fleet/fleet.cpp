@@ -343,9 +343,6 @@ struct WaitClock {
 std::string unsupported(const FleetConfig& fc) {
     std::string out;
     auto add = [&](const std::string& k) { out += (out.empty() ? "" : ", ") + k; };
-#if !defined(RAD_HAVE_HIP) || !RAD_HAVE_HIP
-    if (fc.low_idle_vram) add("memory.low-idle-vram");
-#endif
     for (const ModelEntry& m : fc.models) {
         if (m.flex.kv_weight != 1.0) add("models." + m.name + ".flex.kv.weight");
         if (m.park.vram != ParkSpec::Vram::None) add("models." + m.name + ".park.vram");
@@ -3859,8 +3856,6 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
-    if (nf.low_idle_vram != fc_.low_idle_vram)
-        return "memory.low-idle-vram changes need a restart";
     if (nf.host_mib != fc_.host_mib || nf.host_floor_mib != fc_.host_floor_mib ||
         nf.queue_reserve != fc_.queue_reserve)
         return "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart";

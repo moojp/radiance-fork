@@ -184,8 +184,6 @@ struct FleetConfig {
     /* memory.queue-reserve: the hardware queues each card keeps ready for its next stream. 0 is
      * the default (fleet.cpp kReserveQueues). Each one costs about 41 MiB of its card. */
     int64_t     queue_reserve = 0;
-    /* ROCr reads its scratch reservation once, before the first queue is created. */
-    bool        low_idle_vram = false;
     /* memory.card-headroom-mib: a card's own reserve, in MiB by card ordinal, in place of the
      * gpu-headroom-mib every other card keeps (the card that drives a desktop). */
     std::map<int, int64_t> card_headroom_mib;

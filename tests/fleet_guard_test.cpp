@@ -68,8 +68,6 @@ struct FleetConfigCheckTestAccess {
                  "server: and cards: changes need a restart");
         CHECK(!fleet.check("memory:\n  host-mib: 4096\n" + original, path, &nf).empty());
         CHECK(!fleet.check("memory:\n  queue-reserve: 4\n" + original, path, &nf).empty());
-        CHECK(!fleet.check("memory:\n  low-idle-vram: true\n" + original, path, &nf).empty());
-        CHECK(fleet.check("memory:\n  low-idle-vram: false\n" + original, path, &nf).empty());
         CHECK_EQ(fleet.check("memory:\n  host-floor-mib: 4096\n" + original, path, &nf),
                  "memory.host-mib, memory.host-floor-mib and memory.queue-reserve changes need a restart");
         /* The default spelled out is no change. */
