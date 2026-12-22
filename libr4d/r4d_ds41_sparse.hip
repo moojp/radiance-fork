@@ -612,6 +612,9 @@ struct DsSplitArgs {
     unsigned long long* cand;
     int* cnt;
     int nch, chunk;
+    unsigned long long* cand2;                       /* the register form's merged groups, ng a row */
+    int* cnt2;
+    int ng;
 };
 
 template <class CH>
@@ -1822,6 +1825,7 @@ constexpr int kDsChunk = 8192;                       /* index_topk's split: posi
 constexpr int kDsSplitRows = 16;                     /* ... at up to this many rows */
 constexpr int kDsSplitMinChunks = 4;                 /* ... over at least this many chunks */
 constexpr int kDsSplitMaxK = 2048;
+constexpr int kDsMergeCh = 16;                       /* chunks' top 512 one merge workgroup holds */
 
 /* index_candidates' keep words a row: a bit a block of `block` positions over `width`. */
 long long keep_words(long long width, long long block) {
@@ -1831,7 +1835,9 @@ long long keep_words(long long width, long long block) {
 int64_t topk_split_bytes(long rows, long C, long K) {
     const long nch = (C + kDsChunk - 1) / kDsChunk;
     if (rows < 1 || nch < kDsSplitMinChunks || K < 1 || K > kDsSplitMaxK) return 0;
-    return (int64_t)rows * nch * K * 8 + (int64_t)rows * nch * 4 + 16;
+    /* over kDsMergeCh chunks the register form merges groups of them first: their partials too */
+    const long ng = nch > kDsMergeCh ? (nch + kDsMergeCh - 1) / kDsMergeCh : 0;
+    return (int64_t)rows * (nch + ng) * K * 8 + (int64_t)rows * (nch + ng) * 4 + 16;
 }
 
 static_assert(sizeof(DsScoreArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsSplitArgs) <= RAD_CHAIN_KARG_OFF &&
@@ -1934,7 +1940,7 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
     if (kf8 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
-        s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
+        s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
         const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
         constexpr unsigned lds = 32 * 64 * sizeof(float);
@@ -2140,6 +2146,8 @@ __device__ __forceinline__ unsigned ds_topk_emit_keys(const unsigned (&key)[U], 
     }
     return s->total;
 }
+/* STAGE 0: a row of one chunk; 1: a chunk's best 512; 2: the row's, over nch <= 16 partials; 3: group
+ * c's, over partials 16 c .. 16 c + 15, which stage 2 then takes as its partials. */
 template <int NT, int REP, int STAGE, class CH>
 __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     if (CH::on) r4d_chain_wait();
@@ -2147,7 +2155,8 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     static_assert(NT == 1024 && kDsChunk == 8192);
     static_assert(REP == 4);
     const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
-    const long off = (m * a.nch + c) * 512L;
+    const int first = STAGE == 3 ? c * kDsMergeCh : c;
+    const long off = (m * a.nch + first) * 512L;
     const int base = c * 8192;
     __shared__ DsTopkHist<REP> s;
     unsigned key[U];
@@ -2166,8 +2175,8 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
             key[i] = (base + j < reach) ? get(j) : 0;
         }
     } else {
-        const unsigned n = a.nch * 512;
-        const DsCandKey get{a.cand + off, a.cnt + m * a.nch, 512};
+        const unsigned n = (STAGE == 3 ? min(a.nch - first, kDsMergeCh) : a.nch) * 512;
+        const DsCandKey get{a.cand + off, a.cnt + m * a.nch + first, 512};
 #pragma unroll
         for (int i = 0; i < U; i++) {
             const unsigned j = i * NT + t;
@@ -2180,6 +2189,12 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
             a.cand[off + rank] = ((unsigned long long)k << 32) | (base + j);
         });
         if (!t) a.cnt[m * a.nch + c] = n;
+    } else if constexpr (STAGE == 3) {
+        const long gi = m * a.ng + c;
+        const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned k) {
+            a.cand2[gi * 512 + rank] = ((unsigned long long)k << 32) | (unsigned)a.cand[off + j];
+        });
+        if (!t) a.cnt2[gi] = n;
     } else {
         int* out = a.t.sel + m * a.t.selr;
         const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned) {
@@ -2193,8 +2208,15 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
 template <int NT, int REP, class CH> static int ds_topk_radix_go(RadStream stream, DsSplitArgs s) {
     const dim3 bl(NT), g(s.nch, s.t.M), final(1, s.t.M);
     if (s.nch == 1) return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 0, CH>), g, bl, 0, s);
-    const int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
+    int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
     if (rc != RAD_OK) return rc;
+    if (s.nch > kDsMergeCh) {
+        rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 3, CH>), dim3(s.ng, s.t.M), bl, 0, s);
+        if (rc != RAD_OK) return rc;
+        s.cand = s.cand2;
+        s.cnt = s.cnt2;
+        s.nch = s.ng;
+    }
     return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 2, CH>), final, bl, 0, s);
 }
 
@@ -2242,11 +2264,11 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
      * the same bits, as the one-block-a-row kernel. */
     const int64_t need = t.M <= kDsSplitRows ? topk_split_bytes(t.M, t.C, t.K) : 0;
     const bool chain = ds_chain(a, t.M);
-    /* Each workgroup keeps eight keys per thread. With at most sixteen
-     * chunks the merged row also fits in one workgroup. Use only the
-     * existing split scratch, with the usual fallback when unavailable. */
+    /* Each workgroup keeps eight keys per thread, so one merges up to sixteen chunks' partials. A
+     * longer row merges groups of sixteen first (up to 16 * 16 chunks, 2 Mi positions). Use only the
+     * split scratch, with the usual fallback when unavailable. */
     // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
-    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= 16 * kDsChunk &&
+    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= kDsMergeCh * kDsMergeCh * kDsChunk &&
                      (t.ratio == 1 || t.ratio == 2);
     if (reg && t.C <= kDsChunk) {
         DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };
@@ -2259,7 +2281,10 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
         sp.chunk = kDsChunk;
         sp.nch = (t.C + kDsChunk - 1) / kDsChunk;
         sp.cand = (unsigned long long*)a->scratch;
-        sp.cnt = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
+        sp.ng = sp.nch > kDsMergeCh ? (sp.nch + kDsMergeCh - 1) / kDsMergeCh : 0;
+        sp.cand2 = sp.cand + (int64_t)t.M * sp.nch * t.K;
+        sp.cnt = (int*)(sp.cand2 + (int64_t)t.M * sp.ng * t.K);
+        sp.cnt2 = sp.cnt + (int64_t)t.M * sp.nch;
         if (reg) {
             if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);
             return ds_topk_radix_go<1024, 4, R4dUnchained>(stream, sp);

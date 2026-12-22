@@ -11780,7 +11780,8 @@ void iota_cases(const Plugin& pl) {
 void ds41_topk_cases(const Plugin& pl) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_topk");
     constexpr int M = 3, K = 512;
-    for (int width : { 2048, 8191, 24577, 131072 }) {
+    /* over 131072 (16 chunks) the merge takes two levels */
+    for (int width : { 2048, 8191, 24577, 131072, 131073, 300001, 500001 }) {
         const int words = (width + 255) / 256;
         std::vector<int32_t> mask(M * words, 0x55555555);
         std::vector<int32_t> pos = { width - 1, width - 3, 127 };
@@ -11974,9 +11975,9 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
 }
 
 /* index_score at M rows of H index heads over NE compressed keys. */
-void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600) {
+void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600, int64_t P0 = 2000) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
-    const int64_t D = 128, P0 = 2000;
+    const int64_t D = 128;
     const std::vector<int32_t> perm = perm_of(NE);
     const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
     if (!c.ok) return;
@@ -12043,6 +12044,8 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
             /* Streamed FP8 decode, including unreachable keys and a partial block. */
             kvf8::score_case(pl, 3, 32, ratio, 2051);
             kvf8::score_case(pl, 8, 32, ratio, 2048);
+            /* over 2^18 positions, all but the last few reached */
+            if (ratio == 1) kvf8::score_case(pl, 2, 32, ratio, 262300, 262290);
             kvf8::score_case(pl, 3, 1, ratio);
             kvf8::score_case(pl, 3, 2, ratio);
             kvf8::score_case(pl, 5, 64, ratio);
