@@ -1759,8 +1759,10 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const bool periodic = !geo_.window_ckpt || geo_.window_periodic;
         const int64_t next = periodic ? ((n_computed / I) + 1) * I : INT64_MAX;
         int64_t far = next;
-        if (geo_.span > 1 && span_now_ && n_computed % I == 0 &&
-            (n_computed >= I || cfg_.prefill_span_first))
+        /* --prefill-span-first spans from token 0 under nearest only (below). Under exact resume
+         * the first interval keeps its own chunk and spans start from the second interval on, so
+         * the cold grid stays on ChunkGeometry::grid's interval lattice (#1642). */
+        if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
             far = n_computed + geo_.span * I;
         if (n_computed + want > far)
             want = far - n_computed;

@@ -1102,10 +1102,11 @@ const std::vector<ConfigOpt>& config_opts() {
                  "                                    on 16-token nearest-resume grids. May add one prefill\n"
                  "                                    step. Off by default", &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
-                "on (default) | off -- whether a lone prefill may span from\n"
-                "                                    its first token; on: the first interval rides the span (its\n"
-                "                                    rows read QSA's selection, the same keys as the dense pass\n"
-                "                                    below the exactness bound, summed in another order)",
+                "on (default) | off -- with --prefix-resume nearest, whether a lone prefill\n"
+                "                                    may span from its first token; on: the first interval rides\n"
+                "                                    the span (its rows read QSA's selection, the same keys as\n"
+                "                                    the dense pass below the exactness bound, summed in another\n"
+                "                                    order). Exact resume keeps its interval grid",
                 &Config::prefill_span_first, "on", "off"),
         opt_auto("--prefill-span-min", "N",
                 "the shortest prompt, in tokens, a prefill spans for: auto\n"

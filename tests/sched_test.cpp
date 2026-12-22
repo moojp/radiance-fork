@@ -1861,17 +1861,62 @@ TEST(exact_resume_grid_is_the_chunk_an_idle_prefill_cuts) {
     CHECK(!g.on_grid(512));
 }
 
-TEST(exact_resume_grid_starts_a_first_interval_span_at_zero) {
+TEST(exact_resume_grid_ignores_prefill_span_first) {
     Fixture f;
     exact_fixture(f, 2);                 /* interval 256, span 2 */
     f.cfg.prefill_span_first = true;
     REQUIRE_EQ(f.start(), RAD_OK);
     const ChunkGeometry& g = f.sch.geometry();
     CHECK_EQ(g.grid, 512);
-    CHECK_EQ(g.grid_origin, 0);
+    CHECK_EQ(g.grid_origin, 256);
     int64_t ck = -1;
-    CHECK_EQ(f.sch.plan_chunk(0, 2000, 512, &ck), 512);
+    CHECK_EQ(f.sch.plan_chunk(0, 2000, 512, &ck), 256);
+    CHECK_EQ(ck, 256);
+    /* The cold cut schedule does not depend on prefill_span_first under exact resume. */
+    Fixture h;
+    exact_fixture(h, 2);
+    h.cfg.prefill_span_first = false;
+    REQUIRE_EQ(h.start(), RAD_OK);
+    CHECK(cut_from(f.sch, 0, 2000, 512).ends == cut_from(h.sch, 0, 2000, 512).ends);
+    CHECK(cut_from(f.sch, 0, 2000, 512).ckpts == cut_from(h.sch, 0, 2000, 512).ckpts);
+
+    /* Nearest keeps spanning from the prompt's first token when asked. */
+    Fixture n;
+    n.cfg.prefill_span = 2;
+    n.cfg.prefill_span_first = true;
+    REQUIRE_EQ(n.start(), RAD_OK);
+    CHECK_EQ(n.sch.plan_chunk(0, 2000, 512, &ck), 512);
     CHECK_EQ(ck, 512);
+}
+
+/* Issue #1642 geometry: interval 2048, span 4, budget 4096 (grid 4096). With prefill-span-first
+ * on, moving grid_origin to 0 used to cut P=8227's last chunk at 8192, leaving a 35-token tail at
+ * ctx 8192 whose top-5 logprobs differed from the interval-grid [6144, 2083) cut. */
+TEST(exact_resume_prefill_span_first_keeps_the_interval_tail_cut) {
+    Fixture f(8192, 64, 4096, 16384);
+    f.cfg.checkpoint_interval = 2048;
+    f.cfg.prefill_span = 4;
+    f.cfg.prefill_span_first = true;
+    f.cfg.prefix_exact = true;
+    REQUIRE_EQ(f.start(), RAD_OK);
+    const ChunkGeometry& g = f.sch.geometry();
+    CHECK(g.exact);
+    CHECK_EQ(g.grid, 4096);
+    CHECK_EQ(g.grid_origin, 2048);
+    CHECK_EQ(f.sch.tail_checkpoint(8227), 6144);
+    const Cut cold = cut_from(f.sch, 0, 8227, 4096);
+    CHECK((cold.ends == std::vector<int64_t>{ 2048, 6144, 8227 }));
+    CHECK((cold.ckpts == std::vector<int64_t>{ 2048, 6144 }));
+    for (int64_t c : cold.ckpts) CHECK(g.on_grid(c));
+
+    Fixture h(8192, 64, 4096, 16384);
+    h.cfg.checkpoint_interval = 2048;
+    h.cfg.prefill_span = 4;
+    h.cfg.prefill_span_first = false;
+    h.cfg.prefix_exact = true;
+    REQUIRE_EQ(h.start(), RAD_OK);
+    CHECK(cut_from(h.sch, 0, 8227, 4096).ends == cold.ends);
+    CHECK(f.sch.tail_checkpoint(8227) == h.sch.tail_checkpoint(8227));
 }
 
 /* An interval past the budget that is not a multiple of the budget's chunk would put the chunk

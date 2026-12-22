@@ -201,7 +201,11 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
             const int64_t h = g.span > 1 ? std::max<int64_t>(1, std::min(g.span, cfg.max_tok / I))
                                          : 1;
             g.grid = h * I;
-            g.grid_origin = (h > 1 && !cfg.prefill_span_first) ? I : 0;
+            /* The exact-resume cold chunk grid stays on the interval lattice from I regardless
+             * of --prefill-span-first: moving the origin to 0 shifts where tail_checkpoint cuts
+             * the last chunk (e.g. leaving a tiny tail right after a grid point), which changes
+             * first-token logprobs on models whose kernels round a row by chunk height (#1642). */
+            g.grid_origin = h > 1 ? I : 0;
         } else {
             g.grid = budget_chunk;
             g.grid_origin = 0;

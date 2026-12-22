@@ -1285,11 +1285,13 @@ struct Config {
     bool    prefill_tail_snapshot = true;
     /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
     bool    prefill_tail_64 = false;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
-     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
-     * step of its own: its rows read the indexer's selection where the dense pass served them,
-     * the same keys below QSA's exactness bound summed in another order, and on routed models the
-     * first interval's experts are read once with the span's rows. */
+    /* --prefill-span-first on|off: with prefix resume nearest, whether a span may start at a
+     * prompt's first token (on, the default: from its first token; off starts at its second
+     * interval, Scheduler::plan_chunk). On, the first interval is no step of its own: its rows
+     * read the indexer's selection where the dense pass served them, the same keys below QSA's
+     * exactness bound summed in another order, and on routed models the first interval's
+     * experts are read once with the span's rows. Prefix resume exact keeps its interval grid
+     * from the second interval on regardless of this flag (#1642). */
     bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
