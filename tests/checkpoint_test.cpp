@@ -47,9 +47,11 @@ struct T {
  * another case wrote. */
 std::string fresh_dir() { return radtest::make_tmp_dir("ckpt"); }
 
-/* One safetensors file holding `ts`, in order. */
-void write_shard(const std::string& path, const std::vector<T>& ts) {
+/* One safetensors file holding `ts`, in order, with `metadata` (a JSON object) if given. */
+void write_shard(const std::string& path, const std::vector<T>& ts,
+                 const std::string& metadata = "") {
     std::string hdr = "{";
+    if (!metadata.empty()) hdr += "\"__metadata__\":" + metadata + (ts.empty() ? "" : ",");
     uint64_t off = 0;
     for (size_t i = 0; i < ts.size(); ++i) {
         std::string shape;
@@ -5970,6 +5972,132 @@ TEST(add_lora_supports_lora_up_and_alpha_before_down) {
     }
 }
 
+/* A PEFT adapter's adapter_config.json states its scale, and the merge applies it as the runtime
+ * loader does (lora::read_adapter_scaling): lora_alpha / r, lora_alpha / sqrt(r) with use_rslora,
+ * per module by rank_pattern / alpha_pattern, --lora-strength a multiplier on top. A `.alpha`
+ * or __metadata__ alpha that agrees with the config is accepted; one that disagrees, a module whose
+ * rank is not the config's, a scale no f32 holds and a config that cannot be read are refused. A
+ * config without lora_alpha leaves the scale to the tensors (here 1). */
+TEST(add_lora_scales_by_adapter_config_lora_alpha) {
+    auto vals = [](const std::string& name, std::vector<int64_t> shape, const char* dt,
+                   const std::vector<float>& v) {
+        const uint32_t d = std::string(dt) == "F32" ? RAD_F32 : RAD_BF16;
+        T t{ name, dt, std::move(shape), {} };
+        t.bytes.resize(v.size() * (d == RAD_F32 ? 4 : 2));
+        for (size_t i = 0; i < v.size(); ++i) rad_store_f32(t.bytes.data(), d, (int64_t)i, v[i]);
+        return t;
+    };
+    auto bf16_round = [](float v) {
+        uint8_t b[2];
+        rad_store_f32(b, RAD_BF16, 0, v);
+        return rad_load_f32(b, RAD_BF16, 0);
+    };
+    const int N = 2, K = 4;
+    const char* const kQ = "model.layers.0.self_attn.q_proj";
+    const char* const kD = "model.layers.0.mlp.down_proj";
+    std::vector<float> w((size_t)(N * K));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.0625f * (float)(i % 8);
+    const std::string dir = write_checkpoint({ vals(std::string(kQ) + ".weight", { N, K }, "BF16", w),
+                                               vals(std::string(kD) + ".weight", { N, K }, "BF16", w) },
+                                             kConfig);
+    auto a_of = [&](int r) {
+        std::vector<float> a((size_t)(r * K));
+        for (size_t i = 0; i < a.size(); ++i) a[i] = 0.125f * (float)((int)(i % 5) - 2);
+        return a;
+    };
+    auto b_of = [&](int r) {
+        std::vector<float> b((size_t)(N * r));
+        for (size_t i = 0; i < b.size(); ++i) b[i] = 0.25f * (float)((i % 3) + 1);
+        return b;
+    };
+    /* An adapter of q_proj and down_proj (down_proj at rank rd), `extra` tensors and `cfg`; merged
+     * at `strength`, each module checked against W + scale * B @ A. */
+    auto run = [&](const std::string& cfg, int rq, int rd, double strength,
+                   const std::vector<T>& extra, int want_rc, float sq, float sd,
+                   const std::string& metadata = "") {
+        const std::string ldir = fresh_dir();
+        write_file(ldir + "/adapter_config.json", cfg);
+        std::vector<T> ts = extra;
+        for (const auto& [mod, r] : { std::pair<const char*, int>{ kQ, rq }, { kD, rd } }) {
+            const std::string pre = std::string("base_model.model.") + mod;
+            ts.push_back(vals(pre + ".lora_A.weight", { r, K }, "F32", a_of(r)));
+            ts.push_back(vals(pre + ".lora_B.weight", { N, r }, "F32", b_of(r)));
+        }
+        write_shard(ldir + "/adapter_model.safetensors", ts, metadata);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        const int rc = ck.add_lora(ldir, strength, nullptr);
+        CHECK_EQ(rc, want_rc);
+        if (rc != RAD_OK || want_rc != RAD_OK) return;
+        for (const auto& [mod, r, scale] : { std::tuple<const char*, int, float>{ kQ, rq, sq },
+                                             { kD, rd, sd } }) {
+            const SrcTensor* W = ck.find(std::string(mod) + ".weight");
+            REQUIRE(W != nullptr);
+            CkptWeight cw;
+            cw.name = mod; cw.rank = 2; cw.shape[0] = N; cw.shape[1] = K;
+            cw.rows = N; cw.cols = K; cw.pieces = { W }; cw.scales = { nullptr };
+            cw.enc = rad_enc_plain(RAD_BF16); cw.trivial = true;
+            std::vector<float> got((size_t)(N * K));
+            std::string why;
+            REQUIRE_EQ(ckpt_rows_f32(cw, 0, N, got.data(), &why), RAD_OK);
+            const std::vector<float> a = a_of(r), b = b_of(r);
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k) {
+                    float d = 0.0f;
+                    for (int j = 0; j < r; ++j) d += b[(size_t)(n * r + j)] * a[(size_t)(j * K + k)];
+                    CHECK_NEAR(got[(size_t)(n * K + k)],
+                               bf16_round(w[(size_t)(n * K + k)] + (float)strength * scale * d),
+                               1e-6f);
+                }
+        }
+    };
+    /* alpha / r = 8 / 4. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_OK, 2.0f, 2.0f);
+    /* --lora-strength multiplies it. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 0.5, {}, RAD_OK, 2.0f, 2.0f);
+    /* rsLoRA: alpha / sqrt(r) = 8 / 2. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"use_rslora\": true}", 4, 4, 1.0, {}, RAD_OK, 4.0f, 4.0f);
+    /* alpha_pattern: down_proj at 2 / 4, q_proj at lora_alpha / r. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"down_proj\": 2}}", 4, 4, 1.0, {},
+        RAD_OK, 2.0f, 0.5f);
+    /* rank_pattern: down_proj at rank 2, so 8 / 2. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"rank_pattern\": {\"down_proj\": 2}}", 4, 2, 1.0, {},
+        RAD_OK, 2.0f, 4.0f);
+    /* A `weight` targeted as a parameter: PEFT matches the pattern against its full name. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"target_parameters\": [\"mlp.down_proj.weight\"], "
+        "\"alpha_pattern\": {\"down_proj.weight\": 2, \"q_proj.weight\": 2}}", 4, 4, 1.0, {},
+        RAD_OK, 2.0f, 0.5f);
+    /* A `.alpha` tensor that states the config's alpha is accepted ... */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0,
+        { vals(std::string("base_model.model.") + kQ + ".alpha", {}, "F32", { 8.0f }) }, RAD_OK,
+        2.0f, 2.0f);
+    /* ... one that states another is refused, as is a rank the config does not state. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0,
+        { vals(std::string("base_model.model.") + kQ + ".alpha", {}, "F32", { 16.0f }) },
+        RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"r\": 8, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* The same for __metadata__'s alpha, a string. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_OK, 2.0f, 2.0f, "{\"alpha\":\"8\"}");
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f,
+        "{\"alpha\":\"16\"}");
+    /* bf16 holds 8.01 as 8: a bf16 .alpha of 8 agrees with it and the config's value is used,
+     * an f32 one of 8 does not. */
+    const std::string qa = std::string("base_model.model.") + kQ + ".alpha";
+    run("{\"r\": 4, \"lora_alpha\": 8.01}", 4, 4, 1.0, { vals(qa, {}, "BF16", { 8.0f }) }, RAD_OK,
+        2.0025f, 2.0025f);
+    run("{\"r\": 4, \"lora_alpha\": 8.01}", 4, 4, 1.0, { vals(qa, {}, "F32", { 8.0f }) },
+        RAD_E_FORMAT, 0.0f, 0.0f);
+    /* A scale f32 does not hold, as the runtime loader refuses it; also through the strength. */
+    run("{\"r\": 4, \"lora_alpha\": 1e40}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"r\": 4, \"lora_alpha\": 1e38}", 4, 4, 100.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* A config that is not JSON, not an object, or states lora_alpha without r. */
+    run("{\"r\": 4,", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("[4, 8]", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* No lora_alpha in the config: no .alpha either, so a scale of 1. */
+    run("{\"r\": 4}", 4, 4, 1.0, {}, RAD_OK, 1.0f, 1.0f);
+}
+
 /* PEFT `target_parameters`: an adapter on a fused MoE layer's stacked [E, N, K] expert tensor
  * names only the parent module, A is [E r, K] (expert e's rank-j row at e r + j) and B [N, E r]
  * (its column at j E + e). Each expert's slice reads W[e] + scale B_e A_e. */
@@ -5987,22 +6115,13 @@ TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
         rad_store_f32(b, RAD_BF16, 0, v);
         return rad_load_f32(b, RAD_BF16, 0);
     };
-    const int E = 3, N = 4, K = 6, r = 2;
+    const int E = 3, N = 4, K = 6, r = 4;
     std::vector<float> w((size_t)(E * N * K)), a((size_t)(E * r * K)), b((size_t)(N * E * r));
     for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.125f * (float)(i % 11);
     for (size_t i = 0; i < a.size(); ++i) a[i] = 0.25f * (float)((i % 5) + 1);
     for (size_t i = 0; i < b.size(); ++i) b[i] = 0.125f * (float)((i % 7) - 3);
     const std::string dir = write_checkpoint(
         { vals("model.layers.0.mlp.experts.down_proj", { E, N, K }, "BF16", w) }, kConfig);
-    const std::string ldir = fresh_dir();
-    write_file(ldir + "/adapter_config.json",
-               "{\"r\": 2, \"target_parameters\": "
-               "[\"model.layers.0.mlp.experts.down_proj\"]}");
-    write_shard(ldir + "/adapter_model.safetensors", {
-        vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
-        vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
-    });
-
     /* Without the config the module has no target, and is refused by name. */
     {
         const std::string bare = fresh_dir();
@@ -6014,38 +6133,61 @@ TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
         REQUIRE_EQ(ck.open(dir), RAD_OK);
         CHECK_EQ(ck.add_lora(bare, 1.0, nullptr), (int)RAD_E_NOTFOUND);
     }
-    Checkpoint ck;
-    REQUIRE_EQ(ck.open(dir), RAD_OK);
-    std::vector<std::string> merged;
-    REQUIRE_EQ(ck.add_lora(ldir, 0.5, &merged), RAD_OK);
-    REQUIRE_EQ(merged.size(), (size_t)1);
-    CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
-    CHECK_EQ(ck.owned_bytes(), (size_t)0);
+    /* PEFT's ParamWrapper gives every expert rank r, so A holds E r rows and the scale is
+     * lora_alpha / r (sqrt(r) with rsLoRA), and it matches the patterns against the parameter's
+     * full name, not its module's. Merged at strength 0.5. */
+    const struct { const char* cfg; int rc; float scale; } cases[] = {
+        { "\"r\": 4", RAD_OK, 1.0f },   /* no lora_alpha and no alpha tensor: strength alone */
+        { "\"r\": 4, \"lora_alpha\": 8", RAD_OK, 2.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"use_rslora\": true", RAD_OK, 4.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"down_proj\": 16}", RAD_OK, 4.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"experts\": 16}", RAD_OK, 2.0f },
+        { "\"r\": 2, \"lora_alpha\": 8, \"rank_pattern\": {\"down_proj\": 4}", RAD_OK, 2.0f },
+        { "\"r\": 12, \"lora_alpha\": 8", RAD_E_FORMAT, 0.0f },   /* E r, not r */
+    };
+    for (const auto& c : cases) {
+        const std::string ldir = fresh_dir();
+        write_file(ldir + "/adapter_config.json",
+                   std::string("{") + c.cfg + ", \"target_parameters\": "
+                   "[\"model.layers.0.mlp.experts.down_proj\"]}");
+        write_shard(ldir + "/adapter_model.safetensors", {
+            vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+            vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+        });
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        std::vector<std::string> merged;
+        CHECK_EQ(ck.add_lora(ldir, 0.5, &merged), c.rc);
+        if (c.rc != RAD_OK) continue;
+        REQUIRE_EQ(merged.size(), (size_t)1);
+        CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
+        CHECK_EQ(ck.owned_bytes(), (size_t)0);
 
-    const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
-    REQUIRE(X != nullptr);
-    const float scale = 0.5f;   /* no alpha tensor: strength alone */
-    for (int e = 0; e < E; ++e) {
-        const SrcTensor* S = ck.slice(*X, e, "s");
-        REQUIRE(S != nullptr);
-        CkptWeight ws;
-        ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
-        ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
-        ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
-        std::vector<float> got((size_t)(N * K));
-        std::vector<uint16_t> pl((size_t)(N * K));
-        std::string why;
-        REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
-        REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
-        for (int n = 0; n < N; ++n)
-            for (int k = 0; k < K; ++k) {
-                float d = 0.0f;
-                for (int j = 0; j < r; ++j)
-                    d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
-                const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
-                CHECK_EQ(got[(size_t)(n * K + k)], want);
-                CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
-            }
+        const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
+        REQUIRE(X != nullptr);
+        const float scale = 0.5f * c.scale;
+        for (int e = 0; e < E; ++e) {
+            const SrcTensor* S = ck.slice(*X, e, "s");
+            REQUIRE(S != nullptr);
+            CkptWeight ws;
+            ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
+            ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
+            ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
+            std::vector<float> got((size_t)(N * K));
+            std::vector<uint16_t> pl((size_t)(N * K));
+            std::string why;
+            REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
+            REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k) {
+                    float d = 0.0f;
+                    for (int j = 0; j < r; ++j)
+                        d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
+                    const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
+                    CHECK_EQ(got[(size_t)(n * K + k)], want);
+                    CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
+                }
+        }
     }
 }
 

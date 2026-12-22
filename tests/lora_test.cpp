@@ -18,6 +18,8 @@
 #include "lora_fixture.h"
 
 #include "build/rad_build.h"
+#include "format/checkpoint.h"
+#include "format/encoding.h"
 #include "format/safetensors.h"
 #include "lora/declare.h"
 #include "lora/library.h"
@@ -1371,6 +1373,82 @@ TEST(pattern_keys_match_the_end_of_the_module_name_as_peft_does) {
             fprintf(stderr, "    alpha_pattern key '%s': scale %g, PEFT's %g\n", c.key,
                     info.modules[0].scale, want);
         CHECK_EQ(info.modules[0].scale, want);
+    }
+}
+
+/* rad-convert --lora (Checkpoint::add_lora) merges a PEFT adapter at the scale load_adapter serves
+ * it at. The llama adapter (rank_pattern and alpha_pattern, so its modules run at 1, 2 and 4), and
+ * the same with use_rslora, merged into zero weights: each module's merged weight is scale * B @ A
+ * for the scale the runtime packed that module at, to the target's bf16 rounding. */
+TEST(a_merged_adapter_runs_at_the_scale_a_served_one_does) {
+    RankProg rp;
+    const std::vector<lora::Site> sites = llama_sites(0, 1, kLlamaTargets, &rp);
+    auto stored = [](const std::string& dt, float f) {
+        if (dt == "F16") return rad_f16_to_f32(rad_f32_to_f16(f));
+        if (dt == "BF16") return rad_bf16_to_f32(rad_f32_to_bf16(f));
+        return f;
+    };
+    for (const bool rslora : { false, true }) {
+        Adapter ad = llama_adapter();
+        if (rslora) {
+            ojson c = base_cfg(8, 16.0, { "q_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                          "down_proj" });
+            c["rank_pattern"] = { { "self_attn\\.q_proj", 16 }, { "up_proj", 16 } };
+            c["alpha_pattern"] = { { "down_proj$", 32 } };
+            c["use_rslora"] = true;
+            write_adapter(&ad, "llama_rslora", c);
+        }
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        REQUIRE_EQ(lora::load_adapter(ad.dir, sites, 16, &info, &packed, &err), RAD_OK);
+        REQUIRE_EQ(info.modules.size(), ad.mods.size());
+
+        const std::string cdir = new_dir(rslora ? "merge_base_rslora" : "merge_base");
+        std::vector<TW> ws;
+        for (const ModSpec& m : ad.mods)
+            ws.push_back({ m.module + ".weight", "BF16", { m.rows, m.cols },
+                           std::vector<uint8_t>((size_t)(m.rows * m.cols * 2), 0) });
+        write_st(cdir + "/model.safetensors", ws);
+        std::ofstream(cdir + "/config.json")
+            << "{\"model_type\":\"qwen3_5\",\"hidden_size\":256,\"num_hidden_layers\":2}";
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(cdir), RAD_OK);
+        std::vector<std::string> merged;
+        REQUIRE_EQ(ck.add_lora(ad.dir, 1.0, &merged), RAD_OK);
+        REQUIRE_EQ(merged.size(), ad.mods.size());
+
+        for (const lora::AdapterInfo::Module& im : info.modules) {
+            const ModSpec* m = nullptr;
+            for (const ModSpec& s : ad.mods)
+                if (s.module == im.name) m = &s;
+            REQUIRE(m != nullptr);
+            if (!rslora) CHECK_EQ(im.scale, m->scale);
+            const SrcTensor* W = ck.find(m->module + ".weight");
+            REQUIRE(W != nullptr);
+            CkptWeight cw;
+            cw.name = m->module; cw.rank = 2; cw.shape[0] = m->rows; cw.shape[1] = m->cols;
+            cw.rows = m->rows; cw.cols = m->cols; cw.pieces = { W }; cw.scales = { nullptr };
+            cw.enc = rad_enc_plain(RAD_BF16); cw.trivial = true;
+            std::vector<float> got((size_t)(m->rows * m->cols));
+            REQUIRE_EQ(ckpt_rows_f32(cw, 0, m->rows, got.data(), &err), RAD_OK);
+            int64_t bad = 0;
+            for (int64_t i = 0; i < m->rows; ++i)
+                for (int64_t k = 0; k < m->cols; ++k) {
+                    double d = 0.0;
+                    for (int64_t j = 0; j < m->r; ++j)
+                        d += (double)stored(m->dtB, val(m->seed + 7777, (uint64_t)(i * m->r + j))) *
+                             (double)stored(m->dtA, val(m->seed, (uint64_t)(j * m->cols + k)));
+                    const double want = (double)im.scale * d;
+                    if (std::fabs(got[(size_t)(i * m->cols + k)] - want) > std::fabs(want) / 128 + 1e-6)
+                        ++bad;
+                }
+            if (bad)
+                fprintf(stderr, "    %s%s: %lld of %lld merged values are not %g * B @ A\n",
+                        m->module.c_str(), rslora ? " (rsLoRA)" : "", (long long)bad,
+                        (long long)(m->rows * m->cols), (double)im.scale);
+            CHECK_EQ(bad, (int64_t)0);
+        }
     }
 }
 

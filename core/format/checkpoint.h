@@ -195,9 +195,17 @@ public:
      * "unet.") prepended, or Kohya `lora_unet_` underscored match; a module the checkpoint does not
      * have is refused by name.
      *
+     * The scale: when an adapter_config.json beside the adapter states `lora_alpha`, its rules as
+     * the runtime loader reads them (lora::read_adapter_scaling): alpha / r, alpha / sqrt(r) with
+     * `use_rslora`, per module by `rank_pattern` / `alpha_pattern`. A module whose rank differs
+     * from the config's, whose `.alpha` / __metadata__ alpha disagrees with it, or whose scale is no
+     * finite f32 is refused. The config is the one in the directory, or in a single file's own
+     * directory, related or not.
+     * Without one: `.alpha` / r, else the safetensors __metadata__ `alpha` / r, else 1.
+     *
      * Patches are stored as `LoraPatch` entries evaluated on-the-fly by `ckpt_rows_f32` /
-     * `ckpt_plane_rows` (`W += strength (alpha / r, or 1 without alpha) B A` in f32 rounded to the
-     * target's plain bf16/f16/f32 dtype after each patch). Call right after open(): `t.data` stays
+     * `ckpt_plane_rows` (`W += strength * scale * B A` in f32 rounded to the target's plain
+     * bf16/f16/f32 dtype after each patch). Call right after open(): `t.data` stays
      * pointed at the base mapping and `owned_` stays empty, avoiding full-model RAM copies.
      * `merged` receives the targets' names.
      *
