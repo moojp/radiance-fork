@@ -32,6 +32,22 @@ rad-info --plugins                    # list all plugins found in $RADIANCE_HOME
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
 ```
 
+## Manifests
+
+A manifest is a text file that serves a mix of several containers' weights without writing the mixed container. `rad-info` reads it as it reads a `.rad`:
+
+```
+# candidate 12: most weights from the base, two from another conversion
+base base.rad
+blk.0.ffn_gate.weight   high.rad
+blk.0.ffn_up.weight     high.rad
+# a weight the base lacks, and one left out
+add some.extra.weight   high.rad
+drop some.unused.weight
+```
+
+A replaced weight has the base's name and shape and brings its own encoding, planes and options. Relative paths are taken from the manifest's directory; paths hold no whitespace. Vocab, metadata and profile are the base's. A comment goes on a line of its own.
+
 ---
 
 ## `rad-convert`

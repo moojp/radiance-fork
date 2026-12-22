@@ -28,6 +28,7 @@
 #include <vector>
 #include <cstring>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2960,6 +2961,184 @@ TEST(header_bit63_and_shape_plane_overflows_are_refused) {
           } },
     };
     expect_refusals(p, cases);
+}
+
+/* A manifest serves the mix of its containers: a replaced weight brings its planes, a drop leaves its
+ * weight out, an add appends one, every other base weight and key stays, through the mapping and
+ * through read_at. */
+TEST(a_manifest_serves_each_weight_from_the_container_it_names) {
+    const RadWriter::Weight a = mkw("a.weight", plain_bf16(), 96, 64, -1, -1, 0);
+    const RadWriter::Weight b = mkw("b.weight", plain_bf16(), 64, 64, -1, -1, 0);
+    const RadWriter::Weight c = mkw("c.weight", plain_bf16(), 40, 64, -1, -1, 0);
+    const RadWriter::Weight d = mkw("d.weight", plain_bf16(), 48, 64, -1, -1, 0);
+    const std::string base = radtest::tmp_path("mfbase");
+    const std::string donor = radtest::tmp_path("mfdonor");
+    {
+        RadWriter w;
+        REQUIRE(w.begin(base.c_str()) >= 0);
+        w.set_arch("radtest");
+        const Planes pa = planes_of(a, 1), pb = planes_of(b, 2), pc = planes_of(c, 3);
+        REQUIRE(w.add_weight(a, pa.ptr.data()) >= 0);
+        REQUIRE(w.add_weight(b, pb.ptr.data()) >= 0);
+        REQUIRE(w.add_weight(c, pc.ptr.data()) >= 0);
+        w.meta_s("radtest.key", "kept");
+        REQUIRE(w.finish() >= 0);
+    }
+    {
+        RadWriter w;
+        REQUIRE(w.begin(donor.c_str()) >= 0);
+        w.set_arch("radtest");
+        const Planes pa = planes_of(a, 4), pd = planes_of(d, 5);
+        REQUIRE(w.add_weight(a, pa.ptr.data()) >= 0);
+        REQUIRE(w.add_weight(d, pd.ptr.data()) >= 0);
+        REQUIRE(w.finish() >= 0);
+    }
+    const std::string man = write_tmp("mfman", "# a comment\nbase " + base + "\na.weight " + donor +
+                                               "\ndrop c.weight\nadd d.weight " + donor + "\n");
+    REQUIRE(!man.empty());
+
+    RadFile f;
+    REQUIRE(f.open(man.c_str()) >= 0);
+    CHECK(f.is_virtual());
+    CHECK_EQ(f.size() % (int64_t)RAD_ALIGN_UNIT, (int64_t)0);
+    REQUIRE_EQ(f.entry_count(), (int64_t)3);
+    CHECK_EQ(std::string(f.str(f.entry(0).name)), std::string("a.weight"));
+    CHECK_EQ(std::string(f.str(f.entry(1).name)), std::string("b.weight"));
+    CHECK_EQ(std::string(f.str(f.entry(2).name)), std::string("d.weight"));
+    CHECK(f.find("c.weight") == nullptr);
+    const RadFileEntry* ea = f.find("a.weight");
+    const RadFileEntry* eb = f.find("b.weight");
+    const RadFileEntry* ed = f.find("d.weight");
+    REQUIRE(ea && eb && ed);
+    CHECK(planes_match(f, *ea, a, 4));     /* the donor's bytes, not the base's */
+    CHECK(planes_match(f, *eb, b, 2));
+    CHECK(planes_match(f, *ed, d, 5));
+    for (const RadFileEntry* e : {ea, eb, ed}) {
+        CHECK_EQ(e->offset % (uint64_t)RAD_ALIGN_UNIT, (uint64_t)0);
+        const RadFilePlane& p0 = f.plane(*e, 0);
+        std::vector<uint8_t> got((size_t)p0.bytes);
+        CHECK_OK(f.read_at(got.data(), (int64_t)p0.bytes, (int64_t)p0.offset));
+        CHECK(std::memcmp(got.data(), f.data(p0), got.size()) == 0);
+    }
+    const char* kept = f.get_s("radtest.key");
+    CHECK(kept != nullptr && std::string(kept) == "kept");
+    f.close();
+
+    RadFile plain;
+    REQUIRE(plain.open(base.c_str()) >= 0);
+    CHECK(!plain.is_virtual());
+    plain.close();
+    const auto refused = [&](const char* stem, const std::string& text) {
+        RadFile g;
+        return g.open(write_tmp(stem, text).c_str());
+    };
+    CHECK_EQ(refused("mfnodrop", "base " + base + "\ndrop nosuch.weight\n"), (int)RAD_E_NOTFOUND);
+    CHECK_EQ(refused("mfbadline", "base " + base + "\na.weight " + donor + " extra words\n"), (int)RAD_E_FORMAT);
+    CHECK_EQ(refused("mfnested", "base " + man + "\n"), (int)RAD_E_FORMAT);
+    CHECK_EQ(refused("mfshape", "base " + base + "\nb.weight " + donor + "\n"), (int)RAD_E_NOTFOUND);
+}
+
+/* A donor's strings are appended once each, also when one is the tail of another, and the soft
+ * descriptor limit goes up only when the mix's sources need more than it allows. */
+TEST(a_manifest_appends_each_donor_string_once) {
+    constexpr int N = 64;
+    static constexpr const char* kShort = "k=2.5 sigma_reg=0.025 psp=off";
+    static constexpr const char* kLong = "tb=1 k=2.5 sigma_reg=0.025 psp=off";
+    const std::string base = radtest::tmp_path("msbase"), donor = radtest::tmp_path("msdonor");
+    std::string lines = "base " + base + "\n";
+    for (const std::string& path : { base, donor }) {
+        RadWriter w;
+        REQUIRE(w.begin(path.c_str()) >= 0);
+        w.set_arch("radtest");
+        for (int i = 0; i < N; ++i) {
+            const std::string name = "w" + std::to_string(i);
+            RadWriter::Weight x = mkw(name.c_str(), plain_bf16(), 32, 64, -1, -1, 0);
+            x.quantizer = "rtn";
+            x.options = i % 2 ? kShort : kLong;
+            const Planes p = planes_of(x, 1);
+            REQUIRE(w.add_weight(x, p.ptr.data()) >= 0);
+        }
+        REQUIRE(w.finish() >= 0);
+    }
+    for (int i = 0; i < N; ++i) lines += "w" + std::to_string(i) + " " + donor + "\n";
+
+    RadFile b, f;
+    REQUIRE(b.open(base.c_str()) >= 0);
+    rlimit was{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &was) == 0);
+    rlimit low = was;
+    low.rlim_cur = 300;                            /* enough for two sources */
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    const std::string man = write_tmp("msman", lines);
+    const int rc = f.open(man.c_str());
+    rlimit now{};
+    getrlimit(RLIMIT_NOFILE, &now);
+    CHECK_EQ(now.rlim_cur, low.rlim_cur);
+    f.close();
+    low.rlim_cur = 64;                             /* not enough */
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    const int rc_low = f.open(man.c_str());
+    getrlimit(RLIMIT_NOFILE, &now);
+    CHECK(now.rlim_cur > low.rlim_cur);
+    setrlimit(RLIMIT_NOFILE, &was);
+    REQUIRE(rc >= 0 && rc_low >= 0);
+
+    CHECK(f.header().str_bytes <= b.header().str_bytes + std::strlen("rtn") + std::strlen(kShort) +
+                                      std::strlen(kLong) + 3);
+    for (int i = 0; i < N; ++i) {
+        const RadFileEntry* e = f.find("w" + std::to_string(i));
+        REQUIRE(e != nullptr);
+        CHECK_EQ(std::string(f.str(e->quantizer)), std::string("rtn"));
+        CHECK_EQ(std::string(f.str(e->options)), std::string(i % 2 ? kShort : kLong));
+    }
+}
+
+/* One expert of a layer taken from a donor at another rate: the expert index of the image walks
+ * to the donor's bytes for it and to the base's for every other. */
+TEST(a_manifest_replaces_one_expert_of_a_layer) {
+    const Built base = write_mixed_model("mebase");
+    const std::string donor = radtest::tmp_path("medonor");
+    const auto name_of = [](int e, int s) {
+        return std::string("blk.0.ffn_") + (s == 0 ? "gate." : s == 1 ? "up." : "down.") + std::to_string(e);
+    };
+    const auto weight_of = [&](const std::string& name, int e, int s, bool from_donor) {
+        const RadEncoding enc = s == 2 ? plain_bf16() : (e >= 2 || from_donor) ? int4_g32() : int2_g32();
+        return s == 2 ? mkw(name.c_str(), enc, 64, 32, 0, e, s) : mkw(name.c_str(), enc, MIX_ROWS, MIX_COLS, 0, e, s);
+    };
+    {
+        RadWriter w;
+        REQUIRE(w.begin(donor.c_str()) >= 0);
+        w.set_arch("radtest");
+        for (int e = 0; e < 2; ++e)                /* a layer's experts are written from 0 */
+            for (int s = 0; s < 3; ++s) {
+                const std::string name = name_of(e, s);
+                RadWriter::Weight x = weight_of(name, e, s, true);
+                x.quantizer = "rtn";
+                const Planes p = planes_of(x, (uint8_t)(100 + s));
+                REQUIRE(w.add_weight(x, p.ptr.data()) >= 0);
+            }
+        REQUIRE(w.finish() >= 0);
+    }
+    std::string lines = "base " + base.path + "\n";
+    for (int s = 0; s < 3; ++s) lines += name_of(1, s) + " " + donor + "\n";
+
+    RadFile f;
+    REQUIRE(f.open(write_tmp("meman", lines).c_str()) >= 0);
+    const RadFile::ExpertGroup* g = f.group_for_layer(0);
+    REQUIRE(g != nullptr);
+    REQUIRE_EQ(g->n_expert, 4);
+    REQUIRE_EQ(g->n_slot, 3);
+    for (int e = 0; e < 4; ++e)
+        for (int s = 0; s < 3; ++s) {
+            const std::string name = name_of(e, s);
+            const RadFileEntry* row = f.find(name);
+            REQUIRE(row != nullptr);
+            CHECK_EQ(&f.expert_entry(*g, e, s), row);
+            CHECK_EQ((const void*)f.expert_ptr(*g, e, s), (const void*)f.data(*row));
+            const uint8_t seed = e == 1 ? (uint8_t)(100 + s)
+                                        : s == 2 ? (uint8_t)SEED_DOWN : (uint8_t)(SEED_GATE + s);
+            CHECK(planes_match(f, *row, weight_of(name, e, s, e == 1), seed));
+        }
 }
 
 RAD_TEST_MAIN()

@@ -27,7 +27,7 @@ void usage() {
     std::printf(
         "rad-info -- print what a .rad container holds\n"
         "\n"
-        "usage: rad-info [options] <model.rad>\n"
+        "usage: rad-info [options] <model.rad | manifest>\n"
         "       rad-info --plugins [--home DIRS]\n"
         "\n"
         "  -v, --verbose      list every tensor, not just the per-unit summary\n"

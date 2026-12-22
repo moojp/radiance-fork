@@ -38,6 +38,7 @@ void RadFile::close() {
     if (base_) ::munmap(base_, (size_t)size_);
     if (fd_ >= 0) ::close(fd_);
     base_ = nullptr; size_ = 0; fd_ = -1;
+    src_.clear(); pieces_.clear(); head_bytes_ = 0;
     hdr_ = nullptr; meta_ = nullptr; dir_ = nullptr; planes_ = nullptr; encs_ = nullptr;
     prof_ = nullptr;
     vocab_ = VocabSection{};
@@ -48,6 +49,7 @@ void RadFile::close() {
 }
 
 int RadFile::read_at(void* dst, int64_t bytes, int64_t off) const {
+    if (is_virtual()) return read_virtual(dst, bytes, off);
     if (fd_ < 0) { RAD_ERR("read_at on a closed container"); return RAD_E_STATE; }
     if (off < 0 || bytes < 0 || off > size_ || bytes > size_ - off) {
         RAD_ERR("read_at [%lld, %lld) is outside the %lld-byte container",
@@ -129,6 +131,7 @@ int64_t RadFile::keep_cached(const void* p, int64_t n) {
 }
 
 void RadFile::drop_blob_cache() const {
+    if (is_virtual()) return;
     if (!base_ || !hdr_ || fd_ < 0) return;
     const int64_t tables = (int64_t)hdr_->data_off < size_ ? (int64_t)hdr_->data_off : size_;
     if (tables >= size_) return;
@@ -143,6 +146,16 @@ void RadFile::drop_blob_cache() const {
 /* Advisory, with no madvise: the load reads with pread and never maps these pages. The one region
  * read through the mapping (a Tier::Mapped table) is never passed here. */
 void RadFile::drop_range(int64_t off, int64_t bytes) const {
+    if (is_virtual()) {
+        while (bytes > 0 && off >= head_bytes_) {
+            const Piece* pc = piece_at(off);
+            if (!pc) return;
+            const int64_t n = std::min(bytes, (int64_t)(pc->v0 + pc->len - (uint64_t)off));
+            src_[pc->src]->drop_range((int64_t)(pc->src_off + ((uint64_t)off - pc->v0)), n);
+            off += n; bytes -= n;
+        }
+        return;
+    }
     if (fd_ < 0 || bytes <= 0) return;
     ::posix_fadvise(fd_, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
 }
@@ -150,6 +163,7 @@ void RadFile::drop_range(int64_t off, int64_t bytes) const {
 int RadFile::open(const char* path) {
     close();
     if (!path || !*path) return RAD_E_INVAL;
+    if (rad_is_manifest(path)) return open_manifest(path);
     path_ = path;
 
     fd_ = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -185,19 +199,23 @@ int RadFile::open(const char* path) {
     if ((int64_t)hdr_->str_off >= blob_end && blob_end < size_)
         ::madvise(base_ + (blob_end & ~(int64_t)(RAD_ALIGN_UNIT - 1)),
                   (size_t)(size_ - (blob_end & ~(int64_t)(RAD_ALIGN_UNIT - 1))), MADV_WILLNEED);
-    s = index_experts();
+    s = index_all();
     if (s < 0) { close(); return s; }
+    return RAD_OK;
+}
+
+int RadFile::index_all() {
+    const int s = index_experts();
+    if (s < 0) return s;
 
     by_name_.reserve((size_t)hdr_->dir_count * 2);
     for (int64_t i = 0; i < (int64_t)hdr_->dir_count; ++i)
         if (!by_name_.emplace(std::string_view(str(dir_[i].name)), i).second) {
             RAD_ERR("%s: '%s' is in the directory twice (rows %lld and %lld); a lookup by name "
-                    "would serve only the first", path, str(dir_[i].name),
+                    "would serve only the first", path_.c_str(), str(dir_[i].name),
                     (long long)by_name_[std::string_view(str(dir_[i].name))], (long long)i);
-            close();
             return RAD_E_FORMAT;
         }
-
     return RAD_OK;
 }
 

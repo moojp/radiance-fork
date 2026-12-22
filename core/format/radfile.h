@@ -18,6 +18,7 @@
 #include "../rad_internal.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -91,6 +92,23 @@ public:
      * into the loader's pinned buffer makes the copy a real DMA. RAD_OK, or RAD_E_IO with the
      * reason logged; short reads and EINTR are retried. */
     int read_at(void* dst, int64_t bytes, int64_t off) const;
+
+    /* A manifest in place of a container: a text file that names a base container and, weight by
+     * weight, what to take from other containers, so that a variant needs no repack.
+     *
+     *     # comment
+     *     base PATH                  (the first line that is not a comment)
+     *     <weight> <donor>           the weight from <donor>: same name and shape, any encoding
+     *     add <weight> <donor>       a weight the base lacks
+     *     drop <weight>              leave a weight of the base out
+     *
+     * A relative path is taken from the manifest's directory; a path holds no whitespace. open()
+     * builds the image of the container that holds that mix, without writing it: the head (the
+     * base's bytes up to its data, then new tables) in memory, and each weight's bytes mapped from
+     * the file that holds them. A weight is replaced whole: every plane, its encoding and options.
+     * The accessors above work on the image as on a file; read_at and drop_range go to the file
+     * that holds the bytes, and drop_blob_cache does nothing (the files are shared). */
+    bool is_virtual() const { return !src_.empty(); }
 
     /* Strings. Offset 0 is the empty string; every offset was bounds-checked at open. */
     const char* str(rad_stroff off) const {
@@ -170,12 +188,21 @@ public:
 private:
     int  validate();
     int  index_experts();
+    int  index_all();                    /* index_experts and the by-name table: after validate() */
+    int  open_manifest(const char* path);
+    int  read_virtual(void* dst, int64_t bytes, int64_t off) const;
+    /* One run of the image's data region: [v0, v0 + len) is src_[src]'s file from src_off. */
+    struct Piece { uint64_t v0, len, src_off; uint32_t src; };
+    const Piece* piece_at(int64_t off) const;
 
     std::string path_;
     uint8_t*    base_ = nullptr;
     int64_t     size_ = 0;
     std::vector<std::pair<int64_t, int64_t>> keep_;   /* keep_cached: (blob offset, bytes) */
     int         fd_   = -1;
+    std::vector<std::unique_ptr<RadFile>> src_;    /* manifest: the base, then each donor once */
+    std::vector<Piece>                    pieces_; /* manifest: the data region, in image order */
+    int64_t                               head_bytes_ = 0;   /* manifest: the image's data_off */
 
     const RadFileHeader*  hdr_  = nullptr;
     const RadFileKV*      meta_ = nullptr;
@@ -204,6 +231,9 @@ bool rad_blob_range(const uint8_t* base, int64_t size, const void* p, int64_t n,
  * the whole blob gives no ranges. */
 std::vector<std::pair<int64_t, int64_t>> rad_keep_complement(
     int64_t tables, int64_t size, std::vector<std::pair<int64_t, int64_t>> keep);
+
+/* True when the file at `path` is a manifest (RadFile::is_virtual), not a container. */
+bool rad_is_manifest(const char* path);
 
 /* ================================================================== writer */
 /* Streaming writer: the blob is never held in RAM (a checkpoint may be 100 GB). The tables
