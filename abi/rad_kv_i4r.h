@@ -1,8 +1,10 @@
 /* rad_kv_i4r.h -- the rotated low-bit KV caches, defined once: `kv-cache-dtype: i4r` (RAD_I4R, 4-bit
- * codes) and `i6r` (RAD_I6R, 6-bit codes). One format at two code widths.
+ * codes), `i6r` (RAD_I6R, 6-bit codes) and `i8r` (RAD_I8R, 8-bit codes). One format at three code
+ * widths.
  *
  * A token's row in one head of such a group is head_dim * bits / 4 + 4 bytes (rad_kv_row_elems,
- * rad_kvr_row_bytes): head_dim + 4 at i4r, 1.5 head_dim + 4 at i6r (260 and 388 at 256):
+ * rad_kvr_row_bytes): head_dim + 4 at i4r, 1.5 head_dim + 4 at i6r, 2 head_dim + 4 at i8r (260 and
+ * 388 at 256; 260 at i8r head_dim 128):
  *
  *   [0, HD/2)              K's codes' low four bits, element 2j in bits 0-3 of byte j, 2j+1 in 4-7
  *   [HD/2, HD)             V's, the same packing
@@ -31,15 +33,16 @@
  * is constant over the head's channels (a shared bias) is one Walsh function, and H alone would
  * put all of it into one coefficient.
  *
- * A code c (two's complement, -8..7 at i4r, -32..31 at i6r) stands for (c + 0.5) * scale: 16 or 64
- * levels, symmetric, no zero (a midrise quantiser, ~10% less mean square error than the fifteen
- * levels of a midtread one on Gaussian data). The scale is the one of sixteen candidates, absmax
- * times rad_kvr_cand(bits, j) for j = 0..15 rounded to f16 ((32 - j) / 240 at i4r, (128 - j) / 4032
- * at i6r; clamped at 8192 and 2048 so the top level stays an f16), whose codes give the smallest
- * squared error over the head; the first such candidate on a tie. Clipping the largest values
- * trades their error for a finer step everywhere else (about 25% less error than absmax / 7.5 on
- * Gaussian rows at i4r; at i6r the best clip is a few percent). A code is floor(y * (1 / scale))
- * clamped to the width's range; a zero scale stores codes 0 (values 0).
+ * A code c (two's complement, -8..7 at i4r, -32..31 at i6r, -128..127 at i8r) stands for
+ * (c + 0.5) * scale: 16, 64 or 256 levels, symmetric, no zero (a midrise quantiser, ~10% less mean
+ * square error than the fifteen levels of a midtread one on Gaussian data). The scale is the one of
+ * sixteen candidates, absmax times rad_kvr_cand(bits, j) for j = 0..15 rounded to f16 ((32 - j) /
+ * 240 at i4r, (128 - j) / 4032 at i6r, (512 - j) / 65280 at i8r; clamped at 8192, 2048 and 512 so
+ * the top level (2^7 - 0.5) * 512 = 65280 stays an f16), whose codes give the smallest squared
+ * error over the head; the first such candidate on a tie. Clipping the largest values trades their
+ * error for a finer step everywhere else (about 25% less error than absmax / 7.5 on Gaussian rows
+ * at i4r; at i6r the best clip is a few percent). A code is floor(y * (1 / scale)) clamped to the
+ * width's range; a zero scale stores codes 0 (values 0).
  *
  * Every step is in f32 with one IEEE rounding an operation, in an order a GPU wave reproduces; the
  * two products that feed a sum (a level less its value, a square added to the error) are explicit
@@ -142,13 +145,15 @@ static inline const char* rad_kv_i4r_rot_name(int m) {
                                                                             : "V rotated, K plain";
 }
 
-/* ---- the code width: i4r (4 bits) and i6r (6 bits) -----------------------------------------
+/* ---- the code width: i4r (4 bits), i6r (6 bits) and i8r (8 bits) -------------------------------
  *
- * Every function below takes the code width `bits`, 4 or 6; the rad_kv_i4r_* names at the end are
+ * Every function below takes the code width `bits`, 4, 6 or 8; the rad_kv_i4r_* names at the end are
  * the 4-bit forms. A width is the dtype's (rad_kvr_bits): one rotation, one row order, one scale
- * search, two packings of the low four bits and, at 6, a plane of the high two. */
+ * search, and a packing of the codes -- two nibbles a byte at 4, a high-pair plane at 6, one byte a
+ * code at 8 (the low nibbles sit where i4r's codes do, so a lane's eight elements are one aligned
+ * dword pair at every width). */
 static inline int rad_kvr_bits(uint32_t dtype) {
-    return dtype == RAD_I4R ? 4 : dtype == RAD_I6R ? 6 : 0;
+    return dtype == RAD_I4R ? 4 : dtype == RAD_I6R ? 6 : dtype == RAD_I8R ? 8 : 0;
 }
 /* A token's row in a head, bytes: the codes of K and V, then two f16 scales. */
 static inline int64_t rad_kvr_row_bytes(int64_t head_dim, int bits) {
@@ -156,23 +161,28 @@ static inline int64_t rad_kvr_row_bytes(int64_t head_dim, int bits) {
 }
 /* Where a half's (0 K, 1 V) low nibbles, high pairs (6 bits only) and scale start in a row. */
 static inline int64_t rad_kvr_lo_off(int64_t n, int half) { return (int64_t)half * (n / 2); }
+static inline int64_t rad_kvr_code_off(int64_t n, int bits, int half) {
+    return (int64_t)half * (bits == 8 ? n : n / 2);
+}
 static inline int64_t rad_kvr_hi_off(int64_t n, int half) { return n + (int64_t)half * (n / 4); }
 static inline int64_t rad_kvr_scale_off(int64_t n, int bits, int half) {
     return n * bits / 4 + 2 * half;
 }
-/* The codes, two's complement: -8..7 at 4 bits, -32..31 at 6. */
+/* The codes, two's complement: -8..7 at 4 bits, -32..31 at 6, -128..127 at 8. */
 static inline int rad_kvr_cmin(int bits) { return -(1 << (bits - 1)); }
 static inline int rad_kvr_cmax(int bits) { return (1 << (bits - 1)) - 1; }
 /* Candidate j's multiplier on the absmax, as f32: (T - j) / (T * (2^(bits-1) - 0.5)), T 32 at 4
- * bits ((32 - j) / 240: absmax down to 17/32 of it) and 128 at 6 ((128 - j) / 4032: down to
- * 113/128). Sixty-four levels want little clipping: on Gaussian and Laplace heads of 256 the best
- * candidate is within the first eight (T 64 loses 0.5% and T 32 1.8% of the error to T 128). */
+ * bits ((32 - j) / 240: absmax down to 17/32 of it), 128 at 6 ((128 - j) / 4032: down to 113/128)
+ * and 512 at 8 ((512 - j) / 65280: down to 497/512). Sixty-four levels want little clipping: on
+ * Gaussian and Laplace heads of 256 the best candidate is within the first eight (T 64 loses 0.5%
+ * and T 32 1.8% of the error to T 128); 256 levels clip almost never. */
 static inline float rad_kvr_cand(int bits, int j) {
+    if (bits == 8) return (float)(512 - j) / 65280.0f;
     return bits == 6 ? (float)(128 - j) / 4032.0f : (float)(32 - j) / 240.0f;
 }
 /* The scale's ceiling: the top level, (2^(bits-1) - 0.5) times it, must stay an f16 (8192 * 7.5,
- * 2048 * 31.5). */
-static inline float rad_kvr_smax(int bits) { return bits == 6 ? 2048.0f : 8192.0f; }
+ * 2048 * 31.5, 512 * 127.5). */
+static inline float rad_kvr_smax(int bits) { return bits == 8 ? 512.0f : bits == 6 ? 2048.0f : 8192.0f; }
 /* A candidate scale, rounded to f16 and clamped. */
 static inline uint16_t rad_kvr_scale_of(float amax, int bits, int j) {
     float s = amax * rad_kvr_cand(bits, j);
@@ -196,8 +206,10 @@ static inline float rad_kvr_level(int c, float s) { return ((float)c + 0.5f) * s
 static inline int rad_kvr_hi_byte(int d) { return 4 * (d >> 4) + ((d & 7) >> 1); }
 static inline int rad_kvr_hi_shift(int d) { return 4 * ((d >> 3) & 1) + 2 * (d & 1); }
 
-/* Element d's code from a half's planes: `lo` its nibbles, `hi` its high pairs (6 bits only). */
+/* Element d's code from a half's planes: `lo` its nibbles (bytes a code at 8 bits), `hi` its high
+ * pairs (6 bits only). */
 static inline int rad_kvr_code_at(const uint8_t* lo, const uint8_t* hi, int bits, int d) {
+    if (bits == 8) return (int8_t)lo[d];
     int u = (lo[d >> 1] >> ((d & 1) * 4)) & 15;
     if (bits == 6) {
         u |= ((hi[rad_kvr_hi_byte(d)] >> rad_kvr_hi_shift(d)) & 3) << 4;
@@ -206,8 +218,8 @@ static inline int rad_kvr_code_at(const uint8_t* lo, const uint8_t* hi, int bits
     return u >= 8 ? u - 16 : u;
 }
 
-/* Quantise a rotated head y[0..n): n/2 nibble bytes at `lo`, at 6 bits n/4 high-pair bytes at `hi`
- * (unused at 4, may be null), the f16 scale returned. */
+/* Quantise a rotated head y[0..n): at 4 bits n/2 nibble bytes at `lo`, at 6 n/4 high-pair bytes at
+ * `hi` (unused at 4 and 8, may be null), at 8 one byte a code at `lo`; the f16 scale returned. */
 static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* lo, uint8_t* hi) {
     const int vpl = n / RAD_KV_I4R_LANES;
     float am = 0.0f;
@@ -237,7 +249,9 @@ static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* l
     }
     const float s = rad_f16_to_f32(best), inv = s > 0.0f ? 1.0f / s : 0.0f;
     if (bits == 6) memset(hi, 0, (size_t)n / 4);
-    for (int i = 0; i < n; i += 2) {
+    if (bits == 8) {
+        for (int i = 0; i < n; ++i) lo[i] = (uint8_t)(int8_t)rad_kvr_code_of(y[i], s, inv, bits);
+    } else for (int i = 0; i < n; i += 2) {
         const int c0 = rad_kvr_code_of(y[i], s, inv, bits), c1 = rad_kvr_code_of(y[i + 1], s, inv, bits);
         lo[i >> 1] = (uint8_t)(((unsigned)c0 & 15u) | (((unsigned)c1 & 15u) << 4));
         if (bits == 6) {
@@ -254,7 +268,7 @@ static inline void rad_kvr_put_rot(uint8_t* row, int n, int bits, int half, cons
     float y[RAD_KV_I4R_MAX_HD];
     memcpy(y, x, (size_t)n * sizeof(float));
     if (rot) rad_kv_i4r_fwd(y, n);
-    const uint16_t sh = rad_kvr_quant(y, n, bits, row + rad_kvr_lo_off(n, half),
+    const uint16_t sh = rad_kvr_quant(y, n, bits, row + rad_kvr_code_off(n, bits, half),
                                       bits == 6 ? row + rad_kvr_hi_off(n, half) : (uint8_t*)0);
     memcpy(row + rad_kvr_scale_off(n, bits, half), &sh, 2);
 }
@@ -270,7 +284,7 @@ static inline float rad_kvr_scale(const uint8_t* row, int n, int bits, int half)
 }
 /* Element d's code of K (half 0) or V (half 1) in a row. */
 static inline int rad_kvr_code(const uint8_t* row, int n, int bits, int half, int d) {
-    return rad_kvr_code_at(row + rad_kvr_lo_off(n, half), row + rad_kvr_hi_off(n, half), bits, d);
+    return rad_kvr_code_at(row + rad_kvr_code_off(n, bits, half), row + rad_kvr_hi_off(n, half), bits, d);
 }
 /* A row's K or V in the rotated basis: y[d] = (c + 0.5) * scale. */
 static inline void rad_kvr_get_rot(const uint8_t* row, int n, int bits, int half, float* y) {
@@ -284,6 +298,36 @@ static inline void rad_kvr_get_mode(const uint8_t* row, int n, int bits, int hal
 }
 static inline void rad_kvr_get(const uint8_t* row, int n, int bits, int half, float* x) {
     rad_kvr_get_mode(row, n, bits, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
+}
+
+/* ---- the 8-bit forms (i8r): the same format at one byte a code ------------------------------- */
+static inline float rad_kv_i8r_cand(int j) { return rad_kvr_cand(8, j); }
+static inline uint16_t rad_kv_i8r_scale_of(float amax, int j) { return rad_kvr_scale_of(amax, 8, j); }
+static inline int rad_kv_i8r_code_of(float y, float s, float inv) { return rad_kvr_code_of(y, s, inv, 8); }
+static inline float rad_kv_i8r_level(int c, float s) { return rad_kvr_level(c, s); }
+/* Quantise a rotated head y[0..n): n code bytes at `codes`, the f16 scale returned. */
+static inline uint16_t rad_kv_i8r_quant(const float* y, int n, uint8_t* codes) {
+    return rad_kvr_quant(y, n, 8, codes, (uint8_t*)0);
+}
+/* Element d's code (two's complement byte) from a code plane. */
+static inline int rad_kv_i8r_code(const uint8_t* codes, int d) { return rad_kvr_code_at(codes, (const uint8_t*)0, 8, d); }
+static inline void rad_kv_i8r_put_rot(uint8_t* row, int n, int half, const float* x, int rot) {
+    rad_kvr_put_rot(row, n, 8, half, x, rot);
+}
+static inline void rad_kv_i8r_put(uint8_t* row, int n, int half, const float* x) {
+    rad_kvr_put(row, n, 8, half, x);
+}
+static inline float rad_kv_i8r_scale(const uint8_t* row, int n, int half) {
+    return rad_kvr_scale(row, n, 8, half);
+}
+static inline void rad_kv_i8r_get_rot(const uint8_t* row, int n, int half, float* y) {
+    rad_kvr_get_rot(row, n, 8, half, y);
+}
+static inline void rad_kv_i8r_get_mode(const uint8_t* row, int n, int half, float* x, int rot) {
+    rad_kvr_get_mode(row, n, 8, half, x, rot);
+}
+static inline void rad_kv_i8r_get(const uint8_t* row, int n, int half, float* x) {
+    rad_kvr_get(row, n, 8, half, x);
 }
 
 /* ---- the 4-bit forms (i4r) ------------------------------------------------------------------ */

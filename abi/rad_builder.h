@@ -101,6 +101,8 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
 static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     if (dtype == RAD_I4R) return head_dim + 4;
     if (dtype == RAD_I6R) return head_dim * 3 / 2 + 4;
+    if (dtype == RAD_I8R) return head_dim * 2 + 4;
+    if (dtype == RAD_QAD32) return head_dim + head_dim / 4;
     return 2 * head_dim + (dtype == RAD_I8 ? 4 : 0);
 }
 

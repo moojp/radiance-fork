@@ -65,6 +65,7 @@ set(R3D_UNITS
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
   "r3d_prefetch|"
   # The rotated int4 / int6 KV caches' store (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h).
+  "r3d_kv_store_qad32|"
   "r3d_kv_store_i4r|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).

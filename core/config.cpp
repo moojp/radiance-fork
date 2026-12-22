@@ -420,9 +420,9 @@ bool parse_kv_cache_dtype(const char*, const char* v, Config* c, ParseCtx*) {
                 "8-bit cache (int8 K and V, a scale each per token and head)", v);
         return false;
     }
-    if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
+    if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") && std::strcmp(v, "i8r") &&
         std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
-        RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
+        RAD_ERR("--kv-cache-dtype takes bf16, i8, i8r, i6r, i4r or fp8, not '%s'", v);
         return false;
     }
     c->kv_cache_dtype = v;
@@ -767,6 +767,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "VRAM left unclaimed on every card (default 96).\n"
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
         opt_custom("--kv-cache-dtype", "T",
+                "i8r selects rotated sliding KV and QAD32 full KV on Muse Glimmer.\n"
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
                 "token and head. i6r/i4r: the rotated caches at 6/4-bit codes,\n"

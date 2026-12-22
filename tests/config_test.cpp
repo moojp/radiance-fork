@@ -1198,7 +1198,7 @@ TEST(the_checkpoint_dtype_is_f32_bf16_or_f16) {
     CHECK_EQ(parse({ "--checkpoint-dtype" }, &c), RAD_E_INVAL);
 }
 
-TEST(the_kv_cache_dtype_is_one_of_five_names) {
+TEST(the_kv_cache_dtype_is_one_of_six_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
@@ -1210,11 +1210,13 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
     CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i8r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i8r"));
     for (const char* bad : { "i4", "i6", "i5r" }) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
-        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+        CHECK(err.find("bf16, i8, i8r, i6r, i4r or fp8") != std::string::npos);
     }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
@@ -1233,7 +1235,7 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
-        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+        CHECK(err.find("bf16, i8, i8r, i6r, i4r or fp8") != std::string::npos);
     }
     for (const char* gone : { "fp8_v4", "k6_v4" }) {
         int rc = RAD_OK;

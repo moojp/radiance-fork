@@ -1,6 +1,7 @@
-/* r3d_kv_store_i4r.hip -- kv_store for the rotated int4 / int6 caches (kv-cache-dtype i4r, i6r;
- * abi/rad_kv_i4r.h) on gfx11: a (token, head)'s K and V rotated (signed Hadamard) and quantised to
- * 4- or 6-bit midrise codes with one f16 scale each, written to the paged cache.
+/* r3d_kv_store_i4r.hip -- kv_store for the rotated int4 / int6 / int8 caches (kv-cache-dtype
+ * i4r, i6r, i8r; abi/rad_kv_i4r.h) on gfx11: a (token, head)'s K and V rotated (signed Hadamard)
+ * and quantised to 4-, 6- or 8-bit midrise codes with one f16 scale each, written to the paged
+ * cache.
  *
  * libr4d/r4d_model_bf16.hip's kv_store_i4r, ported onto libr3d's
  * wave helpers through r3d_kv_i4r.h, with its chained form. Two waves a (token, head): wave 0 K, wave 1 V, each lane
@@ -85,8 +86,9 @@ enum { KS_K = 0, KS_V, KS_SLOT, KS_CACHE, KS_RES, KS_HOST, KS_SBLK };
 
 }  // namespace
 
-/* kv_store over an i4r / i6r cache: k, v (bf16, [T, kv_heads * head_dim] or pitched), slot mapping
- * (i32, one a token, negative = skip), the cache [n_blocks, kv_heads, block_size, row bytes]. */
+/* kv_store over an i4r / i6r / i8r cache: k, v (bf16, [T, kv_heads * head_dim] or pitched), slot
+ * mapping (i32, one a token, negative = skip), the cache [n_blocks, kv_heads, block_size, row
+ * bytes]. */
 static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed) {
     const RadTensor* k  = r3dh_opt(a, KS_K);
     const RadTensor* v  = r3dh_opt(a, KS_V);
@@ -152,7 +154,8 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
                        (uint32_t)kv_heads, (uint32_t)block_size, (uint32_t)blocks,               \
                        (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld, nrm, rot)
 #define R3D_KVR_HD(HD)                                                                           \
-    do { if (bits == 6) R3D_KVR_L(r3d_kv_store_i4r_kernel, HD, 6);                                \
+    do { if (bits == 8) R3D_KVR_L(r3d_kv_store_i4r_kernel, HD, 8);                                \
+         else if (bits == 6) R3D_KVR_L(r3d_kv_store_i4r_kernel, HD, 6);                            \
          else           R3D_KVR_L(r3d_kv_store_i4r_kernel, HD, 4); } while (0)
     if (head_dim == 64) R3D_KVR_HD(64);
     else if (head_dim == 128) R3D_KVR_HD(128);

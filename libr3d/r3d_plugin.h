@@ -542,6 +542,17 @@ int     r3d_rad_attn_decode_h256_gqa6_i4r        (const RadArgs* a, RadStream s)
 int64_t r3d_rad_attn_decode_h256_gqa6_i4r_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_gqa6_i6r_scratch(const RadArgs* a);
+extern "C" int r3d_shape_attn_paged_i8r    (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_qad32  (const RadParam*, int, int, RadOpdDesc*);
+int     r3d_rad_kv_store_qad32                      (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_decode_h128_gqa16_qad32         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h128_gqa16_qad32_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_h128_gqa16_i8r           (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h128_gqa16_i8r_scratch   (const RadArgs* a);
+int     r3d_rad_attn_prefill_h128_gqa16_qad32        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h128_gqa16_qad32_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h128_gqa16_i8r          (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h128_gqa16_i8r_scratch  (const RadArgs* a);
 int     r3d_rad_kv_store_i4r                     (const RadArgs* a, RadStream s);
 int     r3d_rad_qk_norm_rope_gate_kv_store_i4r   (const RadArgs* a, RadStream s);   /* both widths */
 int     r3d_rad_kv_store_streamed_i4r            (const RadArgs* a, RadStream s);   /* both widths */

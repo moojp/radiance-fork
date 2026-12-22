@@ -2537,3 +2537,29 @@ TEST(museglimmer_fractional_q4_uses_group_sums_at_all_heights) {
     CHECK_EQ(n, 56);
     CHECK_EQ(count_op(b, "cast"), 0);
 }
+
+TEST(museglimmer_i8r_selects_the_cache_per_layer) {
+    MetaKV mk = muse_meta();
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    ctx.kv_dtype = RAD_I8R;
+    RadBuilder unsupported;
+    CHECK_EQ(museglimmer::declare(&unsupported, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+    mk.m.n_head = 32;
+    mk.m.head_dim = 128;
+    mk.m.n_embd = 6656;
+    RadBuilder b;
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    REQUIRE_EQ(b.kv_groups.size(), (size_t)2);
+    CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_I8R);
+    CHECK_EQ(b.kv_groups[1].d.dtype, (uint32_t)RAD_QAD32);
+    check_kv_binds(b);
+    for (const char* op : {"attn_paged", "kv_store"}) {
+        int layer = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != op) continue;
+            CHECK_EQ(pstr(&o, "kv_dtype"), std::string(layer % 4 == 3 ? "qad32" : "i8r"));
+            ++layer;
+        }
+        CHECK_EQ(layer, 8);
+    }
+}

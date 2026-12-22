@@ -341,6 +341,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- two KV groups (spec §7.2): the sliding layers' pool recycles blocks below the window,
      * the full layers' does not. A group with no bound layers is a declare error. */
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    const bool mixed_kv = kvdt == RAD_I8R;
+    if (mixed_kv && (g.head_dim != 128 || g.n_head != 16 * g.n_head_kv)) return RAD_E_UNSUPPORTED;
     RadKVGroupDecl sd{};
     sd.kind      = RAD_KV_WINDOW;
     sd.dtype     = kvdt;
@@ -350,7 +352,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.kv_win = rad_decl_kv_group(b, nm.f("kv_sliding"), &sd);
     RadKVGroupDecl gd{};
     gd.kind      = RAD_KV_FULL;
-    gd.dtype     = kvdt;
+    gd.dtype     = mixed_kv ? (uint32_t)RAD_QAD32 : kvdt;
     gd.n_head_kv = g.n_head_kv;
     gd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_full"), &gd);
@@ -598,6 +600,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.rotated_i8)
             for (int i = 0; i < 7; ++i) n_plain += !(lay.rot & (1u << i));
         const bool   glob = lay.full;
+        const char* const kvd = rad_dtype_name(glob ? gd.dtype : sd.dtype);
         rad_kvgroup  kg   = glob ? m.kv_full : m.kv_win;
         const Geom&  gr   = lay.rope ? m.g_rope : m.g;
 
@@ -697,7 +700,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * into one chained launch when supported (head_dim 128/256/512, bf16); otherwise declare
          * the separate ops. The attention op below asks for RAD_KV_BLOCK; the group's block size
          * can only be read back once that op has resolved, which is after this point. */
-        if ((g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
+        if (!mixed_kv && (g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
             !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const RadParam qp[] = {
                 RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
@@ -707,7 +710,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_INT("rotary_dim", lay.rope ? n_rot : 0),
                 RAD_F64("q_mult", (double)m.qk_mult), RAD_INT("v_norm", 0),
                 RAD_STR("dtype", g.dtype), RAD_INT("block_size", RAD_KV_BLOCK),
-                RAD_STR("kv_dtype", g.kv_dtype),
+                RAD_STR("kv_dtype", kvd),
             };
             const Geom& qg = lay.rope ? gr : g;
             lay.op_qkv_store = decl_rotary(b, qg, "qkv_norm_rope_kv_store", qp,
@@ -748,7 +751,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_INT("block_size", RAD_KV_BLOCK),
                                         RAD_INT("max_seqs", g.max_seqs),
                                         RAD_INT("max_ctx", g.max_ctx),
-                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kvd)),
                              RAD_NOWEIGHTS),
                          {m.b_q}, {m.b_attn});
 
@@ -757,7 +760,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head_kv", g.n_head_kv),
                                           RAD_INT("block_size", rad_kv_block_size(b, kg)),
-                                          RAD_STR("kv_dtype", g.kv_dtype)),
+                                          RAD_STR("kv_dtype", kvd)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
@@ -1018,7 +1021,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             o.allow_escale = true;
             o.allow_logits = true;
             o.allow_couple = true;
-            RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
+            RadBuildCtx draft_ctx = *ctx;
+            if (mixed_kv) draft_ctx.kv_dtype = RAD_I8;
+            RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, &draft_ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
             m.have_df2 = true;
         } else {

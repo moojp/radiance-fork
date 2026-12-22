@@ -69,6 +69,19 @@ using std::max;
 // O_R6 (with O_KVI4R): the rotated int6 cache (kv-cache-dtype i6r).
 #define O_R6    256
 #define O_KVI6R (O_KVI4R | O_R6)
+// O_QAD32 (with O_V4 | O_K6, and never with O_I8 / O_I4R): the QAD group-32 INT4 cache
+// (kv-cache-dtype qad32, abi/rad_kv_qad32.h) -- a token's row head_dim + head_dim / 4 bytes, K's
+// and V's u4 codes then each half's f16 scales and FRACTIONAL offsets. No rotation: the query
+// loads plain, O stays in the model basis, and the level path widens (c + offset) * scale
+// (qad32_x8_to_f16). Head_dim 128.
+#define O_QAD32 4
+// O_I8R (with O_V4 | O_K6, and never with O_I8 / O_I4R): the rotated int8 cache (kv-cache-dtype
+// i8r, abi/rad_kv_i4r.h width 8), the i4r family at 8-bit codes: a token's row 2 head_dim + 4
+// bytes. The query rotates and O un-rotates as i4r's (rot128_q / unrot128_acc at head_dim 128,
+// rot256 / unrot256 at 256); a code c widens to (c + 0.5) * scale (i8x8_to_f16x4w_mr).
+#define O_I8R   8192
+#define O_KVI8R (O_V4 | O_K6 | O_I8R)
+#define O_KVQAD (O_V4 | O_K6 | O_QAD32)
 
 // One f32 through an e4m3 round trip: the value an e4m3 code holds after pk_fp8x4's rounding.
 __device__ __forceinline__ float r3dh_e4m3_rt(float x) {
@@ -212,17 +225,29 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     static_assert(!I8 || !(OPT & (O_QK8 | O_PV8)), "the i8 cache has no e4m3 legs");
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated cache's transforms are 256 wide");
+    constexpr int I8R   = ((OPT & O_I8R) && K6 && !I8 && !I4R) ? 1 : 0;
+    constexpr int QAD   = ((OPT & O_QAD32) && K6 && !I8 && !I4R && !I8R) ? 1 : 0;
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "i4r rotates at 128 (rot128_q) or 256 (rot256_q_runs)");
+    static_assert(!I8R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "i8r rotates at 128 (rot128_q) or 256 (rot256_q_runs)");
+    static_assert(!QAD || HEAD_DIM % 32 == 0, "the QAD group is 32 along head_dim");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
-    // i6r, K's and V's high-pair planes).
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
+    // i6r, K's and V's high-pair planes; qad32, each half's f16 scales and fractional offsets).
+    constexpr int ROWB  = (I8 || I8R) ? 2 * HEAD_DIM + 4 : QAD ? HEAD_DIM + HEAD_DIM / 4
+                        : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
+    constexpr int VOFF  = (I8 || I8R) ? HEAD_DIM : QAD ? HEAD_DIM / 2
+                        : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int KSOFF = (I8 || I8R) ? 2 * HEAD_DIM : QAD ? HEAD_DIM
+                        : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VSOFF = (I8 || I8R) ? 2 * HEAD_DIM + 2 : QAD ? HEAD_DIM + HEAD_DIM / 8
+                        : I4R ? KSOFF + 2
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
+    constexpr int KZOFF = QAD ? HEAD_DIM + HEAD_DIM / 16 : 0;                 // qad32: K's offsets
+    constexpr int VZOFF = QAD ? HEAD_DIM + HEAD_DIM / 8 + HEAD_DIM / 16 : 0;  // qad32: V's offsets
     constexpr int GPREV = (OPT & O_GPREV) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
@@ -262,7 +287,9 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = PV8 ? 8.0f : D::GROW;   // e4m3 max is 448 = 2^8.8
     static_assert(!KWIDE || KPASS == 1, "the wide K fetch is one straight-line pass");
-    static_assert(!K6 || I8 || KWIDE, "k6_v4 K is staged sixteen dims a thread");
+    // k6_v4's own K staging is sixteen dims a thread (KWIDE); i8 / i8r / qad32 stage K through
+    // their own branches, which handle the narrow fetch, so they lift the constraint.
+    static_assert(!K6 || I8 || I8R || I4R || QAD || KWIDE, "k6_v4 K is staged sixteen dims a thread");
 
     __shared__ __align__(16) uint16_t sK[TILE * KSTR];
     __shared__ __align__(16) uint16_t sV16[HEAD_DIM * VSTR];
@@ -326,12 +353,26 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
         const uint16_t* qp = (const uint16_t*)a.q
                            + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
         if constexpr (I4R) {
-            // The query rotated as the cache's keys are (r3d_kv_i4r.h): fragment i is run 2 i + h,
-            // so the pair stage is dim bit 4, across the lane halves.
-            static_assert(!I4R || (QX && NQF == 8 && F16 && FOLDQ && !QK8),
-                          "the rotated query is the held-once f16 map, the scale folded");
+            // The query rotated as the cache's keys are (r3d_kv_i4r.h), the scale folded and
+            // narrowed to f16 there. At head_dim 128 a lane's eight runs are the whole head and
+            // fragment i is run i (rot128_q); at 256 the held-once QX map (rot256_q_runs).
+            static_assert(!I4R || (NQF == 8 && F16 && FOLDQ && !QK8),
+                          "the rotated query is the packed f16 map, the scale folded");
             uint32_t qw[8][8];
-            r3d_i4r::rot256_q_runs<32, 16>(qp, h, mul, qw);
+            if constexpr (HEAD_DIM == 128) r3d_i4r::rot128_q(qp, mul, qw);
+            else                           r3d_i4r::rot256_q_runs<32, 16>(qp, h, mul, qw);
+            #pragma unroll
+            for (int i = 0; i < NQF; ++i) qf[i] = D::mk(qw[i]);
+        } else if constexpr (I8R) {
+            // The query rotated as the cache's keys are (r3d_kv_i4r.h), the scale folded and
+            // narrowed to f16 there. At head_dim 128 a lane's eight runs are the whole head and
+            // fragment i is run i (rot128_q, fully in-lane); at 256 the held-once QX map
+            // (rot256_q_runs), as i4r's.
+            static_assert(!I8R || (NQF == 8 && F16 && FOLDQ && !QK8),
+                          "the rotated query is the packed f16 map, the scale folded");
+            uint32_t qw[8][8];
+            if constexpr (HEAD_DIM == 128) r3d_i4r::rot128_q(qp, mul, qw);
+            else                           r3d_i4r::rot256_q_runs<32, 16>(qp, h, mul, qw);
             #pragma unroll
             for (int i = 0; i < NQF; ++i) qf[i] = D::mk(qw[i]);
         } else {
@@ -393,8 +434,8 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     // The split lets GPREV move the fetch out from between the barriers.
     const int vg = lane >> 3, vj = lane & 7;
     uint4 kreg[KREGS], vreg[VREGS];
-    // i8: the K scale of the key a pass stages.
-    uint32_t ksc8[(I8 || I4R) ? KPASS : 1];
+    // i8 / i8r: the K scale of the key a pass stages (qad32 packs its scale and offset in kreg).
+    uint32_t ksc8[(I8 || I4R || I8R) ? KPASS : 1];
 
     // ---- fp8_v4 / k6_v4: V is int4 in groups of 32 with an f16 scale (absmax / 7): 16 bytes of
     // codes a group at VOFF (dim d at bits 4*(d%8) of word d/8), the group scales at VSOFF. A thread
@@ -410,7 +451,7 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     // ahead would be waited on right after it is issued (fp8_v4 packs here, see KLATE).
     // i8: V's codes are bytes, two words a key's 8 dims, and a key has one scale; the rest is the
     // same with u = code ^ 0x80 and (x - 1152) * s.
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
+    uint32_t v4c[U4][(I8 || I8R) ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2], v4z[U4][2];
     auto fetchV4 = [&](int k0, const int* blks) {
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -424,11 +465,17 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
                     const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
                                         + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                    if constexpr (I8) {
+                    if constexpr (I8 || I8R) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
                         sc[j]             = *(const uint16_t*)(base + VSOFF);
+                    } else if constexpr (QAD) {
+                        // qad32: the octet's u4 codes and its group's (group o / 4) f16 scale and
+                        // fractional offset (abi/rad_kv_qad32.h).
+                        v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
+                        sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        v4z[r][j] = *(const uint16_t*)(base + VZOFF + (o >> 2) * 2);
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -456,6 +503,44 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if constexpr (QAD) {
+                    // qad32: (c + offset) * scale per key -- the group's f16 scale and fractional
+                    // offset (zs2 = 0.5 - offset), widened by qad32_x8_to_f16. The octet's eight
+                    // dims of each key go to sV16's dim rows, the pair's two keys side by side.
+                    uint32_t w80[4], w81[4];
+                    const uint32_t sb0 = v4s[r][0], sb1 = v4s[r][1];
+                    const __fp16 z0 = (__fp16)0.5f - __builtin_bit_cast(__fp16, (uint16_t)v4z[r][0]);
+                    const __fp16 z1 = (__fp16)0.5f - __builtin_bit_cast(__fp16, (uint16_t)v4z[r][1]);
+                    const uint32_t zs0 = (uint32_t)__builtin_bit_cast(uint16_t, z0) * 0x10001u;
+                    const uint32_t zs1 = (uint32_t)__builtin_bit_cast(uint16_t, z1) * 0x10001u;
+                    qad32_x8_to_f16(v4c[r][0], sb0 | (sb0 << 16), zs0, w80);
+                    qad32_x8_to_f16(v4c[r][1], sb1 | (sb1 << 16), zs1, w81);
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const uint32_t p0 = w80[d >> 1], p1 = w81[d >> 1];
+                        const uint32_t h0 = (d & 1) ? (p0 >> 16) : (p0 & 0xFFFFu);
+                        const uint32_t h1 = (d & 1) ? (p1 >> 16) : (p1 & 0xFFFFu);
+                        *(uint32_t*)(dst + d * VSTR) = h0 | (h1 << 16);
+                    }
+                } else if constexpr (I8R) {
+                    // i8r: (c + 0.5) * scale -- the key's one f16 scale, midrise widening
+                    // (i8x8_to_f16x4w_mr), the codes a byte a dim. The octet's eight dims of each
+                    // key go to sV16's dim rows, the pair's two keys side by side.
+                    uint32_t w80[4], w81[4];
+                    const uint32_t s0 = v4s[r][0] | (v4s[r][0] << 16);
+                    const uint32_t s1 = v4s[r][1] | (v4s[r][1] << 16);
+                    i8x8_to_f16x4w_mr(v4c[r][0], v4c[r][1], s0, w80);
+                    i8x8_to_f16x4w_mr(v4c[r][2], v4c[r][3], s1, w81);
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const uint32_t p0 = w80[d >> 1], p1 = w81[d >> 1];
+                        const uint32_t h0 = (d & 1) ? (p0 >> 16) : (p0 & 0xFFFFu);
+                        const uint32_t h1 = (d & 1) ? (p1 >> 16) : (p1 & 0xFFFFu);
+                        *(uint32_t*)(dst + d * VSTR) = h0 | (h1 << 16);
+                    }
+                } else {
                 // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
                 // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
@@ -500,6 +585,7 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
                         *(uint32_t*)(dst + (I8 ? 4 + b : 2 * b + 1) * VSTR) = __builtin_bit_cast(uint32_t, vh);
                     }
                 }
+                }
             }
         }
     };
@@ -509,8 +595,12 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
         for (int p = 0; p < KPASS; ++p) {
             const int i = tid + p * NTHR;
             if (KITEMS % NTHR == 0 || i < KITEMS) {
-                const int key = KWIDE ? (2 * (i >> 5) + (i & 1)) : (i / (HEAD_DIM / KEL));
-                const int ch  = KWIDE ? ((i & 31) >> 1) : (i - key * (HEAD_DIM / KEL));
+                const int key = KWIDE ? ((HEAD_DIM == 256) ? (2 * (i >> 5) + (i & 1))
+                                                           : (4 * (i >> 5) + (i & 3)))
+                                      : (i / (HEAD_DIM / KEL));
+                const int ch  = KWIDE ? ((HEAD_DIM == 256) ? ((i & 31) >> 1)
+                                                           : ((i & 31) >> 2))
+                                      : (i - key * (HEAD_DIM / KEL));
                 if (KWIDE && key >= TILE) continue;
                 const int kk  = min(k0 + key, ctx - 1);
                 const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
@@ -522,19 +612,20 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
                     for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
                         kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
                 } else if (I4R) {
-                    // i4r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4) and the
-                    // key's scale; i6r: and the chunk's high-pair word (the wide fetch only).
-                    static_assert(!R6 || KWIDE, "i6r K is staged sixteen dims a thread");
+                    // i4r/i6r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4),
+                    // optional high-pair word, and the key's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     if constexpr (KWIDE) {
                         const uint2 r = *(const uint2*)(rp + ch * 8);
                         kreg[p] = make_uint4(r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
                                              0);
                     } else {
-                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
+                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0,
+                                             R6 ? *(const uint32_t*)(rp + KHOFF + (ch >> 1) * 4) : 0u,
+                                             R6 ? (uint32_t)(ch & 1) : 0u);
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
-                } else if (I8) {
+                } else if (I8 || I8R) {
                     // i8: the chunk's codes (sixteen, or eight without the wide fetch) and the
                     // key's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
@@ -545,6 +636,19 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
                         kreg[p] = make_uint4(r.x, r.y, 0, 0);
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
+                } else if (QAD) {
+                    // qad32: the chunk's u4 codes and its group's (group ch / (KWIDE ? 2 : 4)) f16
+                    // scale and fractional offset, packed into kreg's .z / .w for storeK.
+                    const uint8_t* rp = (const uint8_t*)a.kv + o;
+                    const int grp = ch >> (KWIDE ? 1 : 2);
+                    const uint32_t sb = *(const uint16_t*)(rp + KSOFF + grp * 2);
+                    const uint32_t zb = *(const uint16_t*)(rp + KZOFF + grp * 2);
+                    if constexpr (KWIDE) {
+                        const uint2 r = *(const uint2*)(rp + ch * 8);
+                        kreg[p] = make_uint4(r.x, r.y, sb, zb);
+                    } else {
+                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, sb, zb);
+                    }
                 } else if (K6) {
                     // k6_v4: the chunk's sixteen low nibbles, its high-bit word, its group's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
@@ -586,8 +690,12 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
         for (int p = 0; p < KPASS; ++p) {
             const int i = tid + p * NTHR;
             if (KITEMS % NTHR == 0 || i < KITEMS) {
-                const int key = KWIDE ? (2 * (i >> 5) + (i & 1)) : (i / (HEAD_DIM / KEL));
-                const int ch  = KWIDE ? ((i & 31) >> 1) : (i - key * (HEAD_DIM / KEL));
+                const int key = KWIDE ? ((HEAD_DIM == 256) ? (2 * (i >> 5) + (i & 1))
+                                                           : (4 * (i >> 5) + (i & 3)))
+                                      : (i / (HEAD_DIM / KEL));
+                const int ch  = KWIDE ? ((HEAD_DIM == 256) ? ((i & 31) >> 1)
+                                                           : ((i & 31) >> 2))
+                                      : (i - key * (HEAD_DIM / KEL));
                 if (KWIDE && key >= TILE) continue;
                 uint16_t* kd = &sK[key * KSTR + ch * KEL];
                 #pragma unroll
@@ -600,11 +708,22 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
                     } else {
                         const uint4 r = kreg[p];
                         if constexpr (I4R) {
-                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
+                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z,
+                                                           KWIDE ? q : (int)r.w,
                                                            ksc8[p] | (ksc8[p] << 16), w4);
                         } else if constexpr (I8) {
                             i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
                                            ksc8[p] | (ksc8[p] << 16), w4);
+                        } else if constexpr (I8R) {
+                            // i8r: the midrise level (c + 0.5) * scale (i8x8_to_f16x4w_mr).
+                            i8x8_to_f16x4w_mr(q ? r.z : r.x, q ? r.w : r.y,
+                                              ksc8[p] | (ksc8[p] << 16), w4);
+                        } else if constexpr (QAD) {
+                            // qad32: (c + offset) * scale, the group's f16 scale (r.z) and fractional
+                            // offset (r.w); zs2 = 0.5 - offset so the level is (c + offset) * s.
+                            const __fp16 zh = (__fp16)0.5f - __builtin_bit_cast(__fp16, (uint16_t)r.w);
+                            const uint32_t zs2 = (uint32_t)__builtin_bit_cast(uint16_t, zh) * 0x10001u;
+                            qad32_x8_to_f16(q ? r.y : r.x, r.z | (r.z << 16), zs2, w4);
                         } else if constexpr (K6) {
                             k6x8_to_f16x4w(q ? r.y : r.x, r.z, q, r.w | (r.w << 16), w4);
                             // QK8 over k6_v4: the byte staging rounds the widened int6 to e4m3
@@ -829,7 +948,10 @@ void r3dh_attn_prefill_kernel(const HaloArgs a)
     // The rotated caches: the row's O back to the model's basis, still f32 and unnormalised (the
     // map is linear, so a split's partial may be un-rotated before the merge weighs it). The
     // partner lane (h ^ 1) holds the same row, so it is live too.
-    if constexpr (I4R) r3d_i4r::unrot256_acc(acc, h);
+    if constexpr (I4R || I8R) {
+        if constexpr (HEAD_DIM == 128) r3d_i4r::unrot128_acc(acc, h);
+        else r3d_i4r::unrot256_acc(acc, h);
+    }
     if (nsplit > 1 && ne == 1 && h == 0) pML[1] = -1.0f;     // stored below, merge skips it
     if (ne > 1) {
         // The partial: O times the V descale, unnormalised; m_ref is the reference both O and l
@@ -1171,7 +1293,7 @@ extern "C" int r3d_rad_attn_prefill_h256_gqa4_bs4_bf16(const RadArgs* a, RadStre
 // K prefetch 2 at head_dim 256, as in the h256/gqa6 prefill (P_OPT there): 4 spills the m-tile
 // loop. The head_dim-128 set keeps prefetch 4, which fits.
 #define G8_P_OPT_256 3954187
-#define G8_P_OPT_128 3430923        // without O_KWIDE, prefetch 4
+#define G8_P_OPT_128 (3430923 | O_KWIDE | O_KLATE)  // wide 16-dim K fetch + K prefetch overlap
 #define G8_P_OPT_64  G8_P_OPT_128
 // ---- prefill -----------------------------------------------------------------------------------
 template <int HEAD_DIM, int OPT, int KVP>
@@ -1375,6 +1497,44 @@ extern "C" int r3d_rad_attn_prefill_h128_gqa7_i8(const RadArgs* a, RadStream s) 
     return r3dh_prefill_launch<21, G8_P_TILE, 128, 7, 16, 0, G8_P_OPT_128 | O_KVI8>(&r, (hipStream_t)s);
 }
 
+/* ---- 16 queries per KV head over a 16-token page (Muse Glimmer gqa16), spelled out because the
+ * gqa 8 section above is welded to G8_GQA and G8_BLOCK_SIZE. head_dim 128, block 16. The QAD32
+ * (global) and rotated i8r (local A/B) caches ride the wave-matrix body's V4/K6 staging; the bf16
+ * local (the main baseline's local) is KVP 1. BLOCK_Q = G8_P_NWARPS * 16 / 16 = 24 query rows.
+ * WIN: the global qad32 path is full attention (0); the local bf16 / i8r paths ride the body's
+ * windowed split law (1), window 2048 from the launch argument (design F.1 item 7). */
+template <int XOPT, int WIN>
+static int g16_prefill_launch(const HaloArgs* a, hipStream_t s, int kvp) {
+    if (a->head_dim != 128 || a->block_size != G8_BLOCK_SIZE) return -1;
+    if (a->q_heads / a->kv_heads != 16) return -2;
+    return kvp ? r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 128, 16, G8_BLOCK_SIZE, 1,
+                                     G8_P_OPT_128 | XOPT, WIN>(a, s)
+               : r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 128, 16, G8_BLOCK_SIZE, 0,
+                                     G8_P_OPT_128 | XOPT, WIN>(a, s);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa16_qad32_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 128, 16>(a, 160);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa16_qad32(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 128, 160);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 128, 16>((a), &r);
+    return g16_prefill_launch<O_KVQAD, 0>(&r, (hipStream_t)s, 0);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h128_gqa16_i8r_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 128, 16>(a, 260);
+}
+extern "C" int r3d_rad_attn_prefill_h128_gqa16_i8r(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 128, 260);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 128, 16>((a), &r);
+    return g16_prefill_launch<O_KVI8R, 1>(&r, (hipStream_t)s, 0);
+}
 extern "C" int64_t r3d_rad_attn_prefill_h128_gqa16_bf16_scratch(const RadArgs* a) {
     return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 128, 16>(a);
 }

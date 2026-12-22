@@ -180,13 +180,17 @@ __device__ __forceinline__ void i6x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int 
         w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
     }
 }
-// A lane's eight dims of a rotated cache's code plane at either width (BITS 4: `hb` and `half`
-// unused).
+__device__ __forceinline__ void i8x8_to_f16x4w_mr(uint32_t raw0, uint32_t raw1, uint32_t s2,
+                                                  uint32_t* w4);
+
+/* A lane's eight dims of a rotated cache's code plane at either width (BITS 4: `hb` and `half`
+// unused; BITS 8: `hb` is the lane's second code dword, the eight bytes in two dwords). */
 template <int BITS>
 __device__ __forceinline__ void rq_x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int half, uint32_t s2,
                                                    uint32_t* w4) {
-    if constexpr (BITS == 6) i6x8_to_f16x4w_mr(lo, hb, half, s2, w4);
-    else                     i4x8_to_f16x4w_mr(lo, s2, w4);
+    if constexpr (BITS == 8)      i8x8_to_f16x4w_mr(lo, hb, s2, w4);
+    else if constexpr (BITS == 6) i6x8_to_f16x4w_mr(lo, hb, half, s2, w4);
+    else                          i4x8_to_f16x4w_mr(lo, s2, w4);
 }
 
 /* Eight int8 codes (two dwords, element order) as four f16 dwords, dims (2i, 2i+1) in dword i,
@@ -207,6 +211,63 @@ __device__ __forceinline__ void i8x8_to_f16x4w(uint2 raw, uint32_t s2, uint32_t*
         const uint32_t sel = (uint32_t)(2 * b) | 0x0c00u | ((uint32_t)(2 * b + 1) << 16) | 0x0c000000u;
         const uint32_t x = __builtin_amdgcn_perm(hi, lo, sel) | 0x64006400u;
         w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
+    }
+}
+
+/* Eight 8-bit codes of the rotated int8 cache (kv-cache-dtype i8r, abi/rad_kv_i4r.h) as four f16
+ * dwords, dims (2i, 2i+1) in dword i: i8x8_to_f16x4w's unpack with the midrise level (c + 0.5) * s.
+ * ^ 0x80 makes a code offset binary u = c + 128; the 512 trick then applies -- 0x6000 | (2u + 1) is
+ * the f16 512 + u + 0.5 exactly (the spacing at 512-1024 is a half, and 2u + 1 <= 511 fits the
+ * mantissa), so (x - 640) is c + 0.5 exactly (640 exact in f16) and times the scale `s2` is the
+ * level, rounded once, as i4x8_to_f16x4w_mr's. (A bias of 1151.5 on the 1024 + u form would NOT
+ * work: 1151.5 is not an f16 -- the spacing at 1024-2048 is 1 -- so it rounds to 1152 and gives the
+ * plain c * s, losing the midrise.) `raw0` / `raw1` the lane's eight bytes in two dwords. A
+ * gfx1151 16-wide fragment calls it twice, for dims 0-7 and 8-15 of the run. */
+__device__ __forceinline__ void i8x8_to_f16x4w_mr(uint32_t raw0, uint32_t raw1, uint32_t s2,
+                                                  uint32_t* w4) {
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t lo = raw0 ^ 0x80808080u, hi = raw1 ^ 0x80808080u;
+    const h2 s = __builtin_bit_cast(h2, s2);
+    const h2 bias = { (_Float16)640.0f, (_Float16)640.0f };
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        // Bytes 2b and 2b+1 of the eight, each into the low byte of a half; perm takes bytes 0-3
+        // from its second operand, 4-7 from its first, and 0x0c is a zero byte. Then 2u + 1 under
+        // the exponent: (perm << 1) | 0x60016001 is 512 + u + 0.5 in each half.
+        const uint32_t sel = (uint32_t)(2 * b) | 0x0c00u | ((uint32_t)(2 * b + 1) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(hi, lo, sel) << 1) | 0x60016001u;
+        w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
+    }
+}
+
+/* Eight u4 codes of the QAD group-32 cache (abi/rad_kv_qad32.h) as four f16 dwords, dims (2i,
+ * 2i+1) in dword i -- the asymmetric widening. `c` holds element 2i in bits 8i..8i+3 and 2i+1 in
+ * 8i+4..8i+7 (u4, 0..15); `s2` the group's f16 scale in both halves; `zs2` the group's
+ * (0.5 - offset) in both halves, unscaled, precomputed by the caller (one f16 subtract a group),
+ * offset the QAT law's FRACTIONAL zero-point (abi/rad_kv_qad32.h: dequant = (code + offset) * scale).
+ * The level is then (c + offset) * scale to two f16 roundings: the f16 with bits 0x6000 | (2c + 1) is
+ * 512 + c + 0.5 exactly (the spacing at 512-1024 is a half), so the expand is one perm and a
+ * shift, then (x - 512) - zs times s -- the packed f16 sub / mul the midrise widths use (clang
+ * here has no packed f16 fma). Group g = dims [32g, 32g + 32); a gfx1151 lane's run t (dims
+ * 16t..16t+15) belongs to group t / 2 -- two runs share a group's s and offset. A 16-wide
+ * fragment calls it twice, for dims 0-7 and 8-15 of the run.
+ *
+ * This is the level path. A kernel that keeps integer codes in its main dot does not need it:
+ * dot(a, (q + z) s) = s dot(a, q) + s z sum(a), the fractional-offset correction in the epilogue
+ * with the activation's group sums (abi/rad_kv_qad32.h); the offset stays fractional there. */
+__device__ __forceinline__ void qad32_x8_to_f16(uint32_t c, uint32_t s2, uint32_t zs2, uint32_t* w4) {
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t ev = c & 0x0F0F0F0Fu, od = (c >> 4) & 0x0F0F0F0Fu;
+    const h2 s = __builtin_bit_cast(h2, s2), zs = __builtin_bit_cast(h2, zs2);
+    const h2 b512 = { (_Float16)512.0f, (_Float16)512.0f };
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        // Byte b of the even dims low, of the odd dims high (perm: bytes 0-3 from its second
+        // operand, 4-7 from its first, 0x0c a zero byte), then 2c + 1 under the exponent.
+        const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+        w4[b] = __builtin_bit_cast(uint32_t,
+            ((__builtin_bit_cast(h2, x) - b512) - zs) * s);
     }
 }
 

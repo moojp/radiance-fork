@@ -68,6 +68,21 @@
 #define O_R6    256
 #define O_KVI4R (O_V4 | O_K6 | O_I4R)
 #define O_KVI6R (O_V4 | O_K6 | O_I4R | O_R6)
+// O_QAD32 (with O_V4 | O_K6, whose staging it takes, and never with O_I8 / O_I4R): the QAD
+// group-32 INT4 cache (kv-cache-dtype qad32, abi/rad_kv_qad32.h), a token's row head_dim +
+// head_dim / 4 bytes: K's and V's u4 codes, then each half's head_dim / 32 f16 scales and f16
+// FRACTIONAL offsets (no rotation, no midrise). The query loads plain, the partials stay in the
+// model basis (merge ROT 0), and the level path widens (c + offset) * scale (qad32_x8_to_f16, the
+// offset kept fractional -- never an integer zero-point, abi/rad_kv_qad32.h). Head_dim 128.
+#define O_QAD32 4
+// O_I8R (with O_V4 | O_K6, whose staging it takes, and never with O_I8 / O_I4R): the rotated int8
+// cache (kv-cache-dtype i8r, abi/rad_kv_i4r.h width 8), the i4r family at 8-bit codes: a token's
+// row 2 head_dim + 4 bytes, the int8 cache's layout. The query rotates and the merge un-rotates as
+// i4r's (rot128_q / unrot_wave at head_dim 128, rot256 at 256); a code c widens to (c + 0.5) *
+// scale (i8x8_to_f16x4w_mr).
+#define O_I8R   8192
+#define O_KVI8R (O_V4 | O_K6 | O_I8R)
+#define O_KVQAD (O_V4 | O_K6 | O_QAD32)
 // The two views of HaloArgs compiled in only where a row asks for them:
 //   QLD    q rows at HaloArgs::q_ld (attn_paged_qrow), not dense.
 //   KVREP  query group g reads cache head g / HaloArgs::kv_rep, descales per cache head.
@@ -136,17 +151,29 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated cache's transforms are 256 wide");
+    constexpr int I8R   = ((OPT & O_I8R) && K6 && !I8 && !I4R) ? 1 : 0;
+    constexpr int QAD   = ((OPT & O_QAD32) && K6 && !I8 && !I4R && !I8R) ? 1 : 0;
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "i4r rotates at 128 (rot128_q) or 256 (rot256_q_ds2)");
+    static_assert(!I8R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "i8r rotates at 128 (rot128_q) or 256 (rot256_q_ds2)");
+    static_assert(!QAD || HEAD_DIM % 32 == 0, "the QAD group is 32 along head_dim");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
-    // i6r, K's and V's high-pair planes).
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
+    // i6r, K's and V's high-pair planes; qad32, each half's f16 scales and fractional offsets).
+    constexpr int ROWB  = (I8 || I8R) ? 2 * HEAD_DIM + 4 : QAD ? HEAD_DIM + HEAD_DIM / 4
+                        : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
+    constexpr int VOFF  = (I8 || I8R) ? HEAD_DIM : QAD ? HEAD_DIM / 2
+                        : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int KSOFF = (I8 || I8R) ? 2 * HEAD_DIM : QAD ? HEAD_DIM
+                        : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VSOFF = (I8 || I8R) ? 2 * HEAD_DIM + 2 : QAD ? HEAD_DIM + HEAD_DIM / 8
+                        : I4R ? KSOFF + 2
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
+    constexpr int KZOFF = QAD ? HEAD_DIM + HEAD_DIM / 16 : 0;                 // qad32: K's offsets
+    constexpr int VZOFF = QAD ? HEAD_DIM + HEAD_DIM / 8 + HEAD_DIM / 16 : 0;  // qad32: V's offsets
     constexpr int QLD   = (OPT & O_QLD)   ? 1 : 0;
     constexpr int KVREP = (OPT & O_KVREP) ? 1 : 0;
     constexpr int UNION = (OPT & O_UNION) ? 1 : 0;
@@ -175,9 +202,12 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     constexpr int DPU   = KVP ? 2 : 4;
     constexpr int NVU   = (TILE / 4) * (HEAD_DIM / DPU);
     constexpr int VREGS = (NVU + NTHR - 1) / NTHR;
-    // A V prefetch costs VREGS x 4 VGPRs on top of a 128-VGPR accumulator and a 64-VGPR query.
-    // Up to three uint4 it fits in 255 VGPRs without spilling; at four or more it spills and
-    // loses ~10%, so the geometry gates it, not just the flag.
+    // A V prefetch costs VREGS x 4 VGPRs on top of the accumulator and a query. At head 256 the
+    // accumulator is 128 VGPRs and up to three uint4 fits in 255 without spilling; at four or more
+    // it spills and loses ~10%, so the geometry gates it, not just the flag. At head 128 the
+    // accumulator is 64 VGPRs, so four uint4 (16 VGPRs) likely fits -- the gate relaxes to <=4
+    // there (a GPU-window measurement item; QAD32 / i8r stage V through fetchV4, so !V4 gates them
+    // off regardless).
     constexpr int GPREV = ((OPT & O_GPREV) && VREGS <= 3 && !V4) ? 1 : 0;
     // KST: under KLDS0, the tile's K codes (KCH 16-byte chunks) fetched a tile ahead, KREGS uint4 a
     // thread, and widened into sK once. Up to four fit beside the rest (two waves at head 256 fp8,
@@ -261,11 +291,25 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                                    + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
         if constexpr (I4R) {
             // The query rotated as the cache's keys are (r3d_kv_i4r.h), the scale folded and
-            // narrowed to f16 there; the wave's eight fragments are dims [128 dh, 128 dh + 128).
-            static_assert(!I4R || (DS == 2 && NKD == 8 && F16 && FOLDQ),
-                          "the rotated query is the split-D wave's packed f16 half");
+            // narrowed to f16 there. At head_dim 128 a lane's eight runs are the whole head
+            // (rot128_q); at 256 it is the split-D wave's packed f16 half (rot256_q_ds2).
+            static_assert(!I4R || (NKD == 8 && F16 && FOLDQ),
+                          "the rotated query is the wave's packed f16 runs");
             uint32_t qw[8][8];
-            r3d_i4r::rot256_q_ds2(qp, dh, mul, qw);
+            if constexpr (HEAD_DIM == 128) r3d_i4r::rot128_q(qp, mul, qw);
+            else                           r3d_i4r::rot256_q_ds2(qp, dh, mul, qw);
+#pragma unroll
+            for (int t = 0; t < NKD; ++t) qf[t] = D::mk(qw[t]);
+        } else if constexpr (I8R) {
+            // The query rotated as the cache's keys are (r3d_kv_i4r.h), the scale folded and
+            // narrowed to f16 there. At head_dim 128 a lane's eight runs are the whole head, so the
+            // rotation is fully in-lane (rot128_q); at 256 it is the split-D wave's packed f16 half
+            // (rot256_q_ds2), as i4r's.
+            static_assert(!I8R || (NKD == 8 && F16 && FOLDQ),
+                          "the rotated query is the wave's packed f16 runs");
+            uint32_t qw[8][8];
+            if constexpr (HEAD_DIM == 128) r3d_i4r::rot128_q(qp, mul, qw);
+            else                           r3d_i4r::rot256_q_ds2(qp, dh, mul, qw);
 #pragma unroll
             for (int t = 0; t < NKD; ++t) qf[t] = D::mk(qw[t]);
         } else {
@@ -335,8 +379,9 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     // The pair's two scales stay apart until storeV4 packs them: packed here, the fetch is waited
     // on right after it is issued. fp8_v4 packs here, as libr4d's prefill unit does.
     constexpr int OLDV4 = V4 && !K6;
-    // i8: a key's 8 dims are two code words, so a pair's are four.
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2];
+    // i8 / i8r: a key's 8 dims are two code words, so a pair's are four. qad32: the pair's two
+    // fractional offsets (v4z), beside the codes and scales.
+    uint32_t v4c[U4][(I8 || I8R) ? 4 : 2], v4s[U4][2], v4z[U4][2];
     auto fetchV4 = [&](int k0, const int* blks) {
 #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -355,11 +400,17 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                     const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
                                         + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
-                    if constexpr (I8) {
+                    if constexpr (I8 || I8R) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
                         sc[j]             = *(const uint16_t*)(base + VSOFF);
+                    } else if constexpr (QAD) {
+                        // qad32: the octet's u4 codes and its group's (group o / 4) f16 scale and
+                        // fractional offset (abi/rad_kv_qad32.h).
+                        v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
+                        sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        v4z[r][j] = *(const uint16_t*)(base + VZOFF + (o >> 2) * 2);
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -399,6 +450,47 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                 || (NP4 % 32 == 0 ? __builtin_amdgcn_readfirstlane(warp) * 32 < NP4 - r * NTHR
                                   : u < NP4)) : u < NP4)) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
+                if constexpr (QAD) {
+                    // qad32: (c + offset) * scale per key -- the group's f16 scale and fractional
+                    // offset (zs2 = 0.5 - offset), widened by qad32_x8_to_f16; the offset stays
+                    // fractional (abi/rad_kv_qad32.h). The octet's eight dims of each key go to
+                    // sV16's dim rows, the pair's two keys side by side.
+                    uint32_t w80[4], w81[4];
+                    const uint32_t sb0 = v4s[r][0], sb1 = v4s[r][1];
+                    const __fp16 z0 = (__fp16)(0.5f - (float)__builtin_bit_cast(__fp16, (uint16_t)v4z[r][0]));
+                    const __fp16 z1 = (__fp16)(0.5f - (float)__builtin_bit_cast(__fp16, (uint16_t)v4z[r][1]));
+                    const uint32_t zs0 = (uint32_t)__builtin_bit_cast(uint16_t, z0) * 0x10001u;
+                    const uint32_t zs1 = (uint32_t)__builtin_bit_cast(uint16_t, z1) * 0x10001u;
+                    qad32_x8_to_f16(v4c[r][0], sb0 | (sb0 << 16), zs0, w80);
+                    qad32_x8_to_f16(v4c[r][1], sb1 | (sb1 << 16), zs1, w81);
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp
+                                          + (VSK ? 16 * (o & 3) + 8 * ((o >> 2) & 1) + 128 * (o >> 2) : 0)];
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const uint32_t p0 = w80[d >> 1], p1 = w81[d >> 1];
+                        const uint32_t h0 = (d & 1) ? (p0 >> 16) : (p0 & 0xFFFFu);
+                        const uint32_t h1 = (d & 1) ? (p1 >> 16) : (p1 & 0xFFFFu);
+                        *(uint32_t*)(dst + d * VSTR) = h0 | (h1 << 16);
+                    }
+                } else if constexpr (I8R) {
+                    // i8r: (c + 0.5) * scale -- the key's one f16 scale, midrise widening
+                    // (i8x8_to_f16x4w_mr), the codes a byte a dim. The octet's eight dims of each
+                    // key go to sV16's dim rows, the pair's two keys side by side.
+                    uint32_t w80[4], w81[4];
+                    const uint32_t s0 = v4s[r][0] | (v4s[r][0] << 16);
+                    const uint32_t s1 = v4s[r][1] | (v4s[r][1] << 16);
+                    i8x8_to_f16x4w_mr(v4c[r][0], v4c[r][1], s0, w80);
+                    i8x8_to_f16x4w_mr(v4c[r][2], v4c[r][3], s1, w81);
+                    uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp
+                                          + (VSK ? 16 * (o & 3) + 8 * ((o >> 2) & 1) + 128 * (o >> 2) : 0)];
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const uint32_t p0 = w80[d >> 1], p1 = w81[d >> 1];
+                        const uint32_t h0 = (d & 1) ? (p0 >> 16) : (p0 & 0xFFFFu);
+                        const uint32_t h1 = (d & 1) ? (p1 >> 16) : (p1 & 0xFFFFu);
+                        *(uint32_t*)(dst + d * VSTR) = h0 | (h1 << 16);
+                    }
+                } else {
                 // Two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8: bytes,
                 // ^ 0x80 (value + 128); `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
@@ -433,6 +525,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                     // The octet's rows: nibbles interleave the dims (2b, 2b+1), bytes run b, 4+b.
                     *(uint32_t*)(dst + (I8 ? b : 2 * b) * VSTR)         = __builtin_bit_cast(uint32_t, vl);
                     *(uint32_t*)(dst + (I8 ? 4 + b : 2 * b + 1) * VSTR) = __builtin_bit_cast(uint32_t, vh);
+                }
                 }
             }
         }
@@ -606,8 +699,9 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                      + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB)
                      * (KVP ? 2 : 1);
             }
-            // i8: the key's one K scale, read once an m-tile.
-            const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
+            // i8 / i4r / i8r: the key's one K scale, read once an m-tile (qad32 reads its group's
+            // scale and offset per run inside the branch).
+            const uint32_t ksb = (I8 || I4R || I8R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
             v8f s = (v8f){0,0,0,0,0,0,0,0};
 #pragma unroll
             for (int g = 0; g < NKD; g += PF) {
@@ -650,6 +744,30 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                                                        hb, 0, ksb | (ksb << 16), w8 + 0);
                         rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(*(const uint32_t*)(grow + 8 * t + 4),
                                                        hb, 1, ksb | (ksb << 16), w8 + 4);
+                        kb[j] = D::mk(w8);
+                    } else if constexpr (I8R) {
+                        // i8r: this lane's sixteen dims (16t ..) as bytes, widened midrise ((c + 0.5)
+                        // * scale, i8x8_to_f16x4w_mr) at the key's one scale -- both halves, since a
+                        // gfx1151 lane holds the whole run; the query is rotated to match.
+                        uint32_t w8[8];
+                        const uint4 cw = *(const uint4*)(grow + 16 * t);
+                        i8x8_to_f16x4w_mr(cw.x, cw.y, ksb | (ksb << 16), w8 + 0);
+                        i8x8_to_f16x4w_mr(cw.z, cw.w, ksb | (ksb << 16), w8 + 4);
+                        kb[j] = D::mk(w8);
+                    } else if constexpr (QAD) {
+                        // qad32: this lane's sixteen dims (16t ..) as u4 codes, widened (c + offset)
+                        // * scale (qad32_x8_to_f16) at the run's group's (group t / 2) f16 scale and
+                        // FRACTIONAL offset; no rotation, the query is plain. zs2 = 0.5 - offset so
+                        // the level is (c + offset) * s -- the offset stays fractional (abi/rad_kv_qad32.h).
+                        uint32_t w8[8];
+                        const uint32_t sb = *(const uint16_t*)(grow + KSOFF + (t >> 1) * 2);
+                        const uint32_t zb = *(const uint16_t*)(grow + KZOFF + (t >> 1) * 2);
+                        const __fp16 zsh = (__fp16)(0.5f - (float)__builtin_bit_cast(__fp16, (uint16_t)zb));
+                        const uint32_t zs2 = (uint32_t)__builtin_bit_cast(uint16_t, zsh);
+                        const uint32_t zsp = zs2 | (zs2 << 16);
+                        const uint32_t s2 = sb | (sb << 16);
+                        qad32_x8_to_f16(*(const uint32_t*)(grow + 8 * t),     s2, zsp, w8 + 0);
+                        qad32_x8_to_f16(*(const uint32_t*)(grow + 8 * t + 4), s2, zsp, w8 + 4);
                         kb[j] = D::mk(w8);
                     } else if constexpr (K6) {
                         // k6_v4: this lane's sixteen dims (16t ..) from their low nibbles, the
@@ -1455,12 +1573,13 @@ static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int r
 // Returns 0, a negative code for a shape this instantiation does not serve, or -100 - hipError_t.
 //
 // MAXR: the q_len * gqa rows one workgroup may hold, 64 (four row tiles) unless the geometry's unit
-// raises it to 128, which takes eight row tiles past four (gqa 16: a verify of seven drafts in the
-// decode kernel); a row tile past the last query row computes a copy of it and stores nothing.
+// raises it -- 128 takes eight row tiles past four (gqa 16: a verify of seven drafts in the decode
+// kernel), 256 sixteen (gqa 16: a DFlash2 block-16 verify, q_len <= 16, one 512-thread workgroup);
+// a row tile past the last query row computes a copy of it and stores nothing.
 template <int HEAD_DIM, int GQA, int BS, int OPT, int KVP, int WIN = 0, int MAXR = 64>
 static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* gq = nullptr) {
-    static_assert(MAXR == 64 || (MAXR == 128 && r3dh_dec_ds(HEAD_DIM) == 1) || MAXR < 64,
-                  "eight row tiles only where a row tile is one wave");
+    static_assert(MAXR == 64 || ((MAXR == 128 || MAXR == 256) && r3dh_dec_ds(HEAD_DIM) == 1) || MAXR < 64,
+                  "eight / sixteen row tiles only where a row tile is one wave");
     constexpr int TILE = R3DH_D_TILE, JPB = R3DH_D_JPB, VECMIN = R3DH_D_VECMIN;
     constexpr int PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
@@ -1488,6 +1607,7 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     if      (nw == 1) { R3DH_D_LAUNCH(NW1); }
     else if (nw == 2) { R3DH_D_LAUNCH(2); }
     else if (nw == 3) { R3DH_D_LAUNCH(NW3); }
+    else if (MAXR > 128 && nw > 8) { R3DH_D_LAUNCH(16); }
     else if (MAXR > 64 && nw > 4) { R3DH_D_LAUNCH(NW8); }
     else              { R3DH_D_LAUNCH(4); }
 #undef R3DH_D_LAUNCH
@@ -1503,7 +1623,7 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     const int blocks = (jobs3 + JPB - 1) / JPB;
     // A rotated cache's partials are un-rotated in the merge (ROT), in f32 before the row is
     // rounded, so a gated merge's gate and quantiser see the model's basis as they do over i8.
-    constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
+    constexpr int ROT = (OPT & (O_I4R | O_I8R)) ? 1 : 0;
     if (gq && gq->rot) {
         /* GQ 3: the rotated int8 quantiser (attn_paged_gate_had_quant) */
         if (vec)
@@ -2433,3 +2553,32 @@ extern "C" int r3d_rad_attn_decode_h128_gqa16_i8(const RadArgs* a, RadStream s) 
     return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8, 0, 0, 128>(&r, (hipStream_t)s);
 }
 #undef A_H128_I8_ROW
+/* ---- Muse Glimmer 1.5 wide attention: head_dim 128, 16 queries per KV head (32 heads over 2 KV),
+ * block 16. One 16-row wave tile is exactly one query row's 16 heads (gqa 16), so the tile is 100%
+ * WMMA-filled with no QSA-pair BQ=2 trick. The global (full-attention) layers ride the QAD
+ * group-32 cache (qad32: no rotation, fractional offsets, the level path); the local (sliding)
+ * layers ride the rotated int8 cache (i8r, window >= 1). MAXR 256: a DFlash2 block-16 verify
+ * (q_len <= 16, 256 rows) takes the 16-warp instantiation (one 512-thread workgroup). */
+#define A_H128_G16_ROW_QAD  (128 + 128 / 4)   /* qad32: head_dim + head_dim / 4 = 160 */
+#define A_H128_G16_ROW_I8R  (2 * 128 + 4)     /* i8r: 2 head_dim + 4 = 260 */
+
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_qad32_scratch(const RadArgs* a) {
+    return decode_scratch<128, 16, 16, R3DH_D_OPT>(a, A_H128_G16_ROW_QAD);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa16_qad32(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT>(a, &r, A_H128_G16_ROW_QAD);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVQAD, 0, 0, 256>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_h128_gqa16_i8r_scratch(const RadArgs* a) {
+    return decode_scratch<128, 16, 16, R3DH_D_OPT, 1>(a, A_H128_G16_ROW_I8R);
+}
+extern "C" int r3d_rad_attn_decode_h128_gqa16_i8r(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<128, 16, 16, R3DH_D_OPT, 1>(a, &r, A_H128_G16_ROW_I8R);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<128, 16, 16, R3DH_D_OPT | O_KVI8R, 0, 1, 256>(&r, (hipStream_t)s);
+}

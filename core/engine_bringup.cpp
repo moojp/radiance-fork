@@ -1220,6 +1220,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
                 : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
+                : cfg_.kv_cache_dtype == "i8r" ? RAD_I8R
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;
@@ -1414,6 +1415,10 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
 }
 
 int Engine::declare() {
+    if (cfg_.kv_cache_dtype == "i8r" && (!meta_.arch_id || std::strcmp(meta_.arch_id, "museglimmer"))) {
+        RAD_ERR("i8r requires Muse Glimmer");
+        return RAD_E_UNSUPPORTED;
+    }
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
     (void)rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
