@@ -24,6 +24,7 @@
  * int8 head (`codes=i8 group=128 scale=bf16`), which `logits_gemm` then reads with the int8 head
  * kernel. The drafter reads the same declared head.
  */
+#include <rad_expert_split.h>
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 #include "rad_block_museglimmer_vision.h"
@@ -407,7 +408,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * by whole groups instead: the first nb % world ranks take one group more, and the FFN
      * all-reduce sums the partials as usual. */
     int64_t ff_lo = 0, ff_hi = 0;
-    if (m.rotated_i8 && g.world > 1 && g.n_ff_all % m.rot_group == 0 &&
+    /* A dense trunk has no experts, so `expert-split` here gives each rank's count of
+     * rot_group-column feed-forward blocks: the cards of an unequal pair take unequal shares of
+     * the widest weights. Attention stays even (two KV heads cannot split unevenly). */
+    const bool ff_given = m.rotated_i8 && g.world > 1 && ctx->expert_split && *ctx->expert_split;
+    if (ff_given) {
+        int64_t n = 0, base = 0;
+        bool given = false;
+        if (g.n_ff_all % m.rot_group ||
+            !rad_expert_split(g.n_ff_all / m.rot_group, g.world, g.rank, 1, ctx->expert_split,
+                              &n, &base, &given)) {
+            fprintf(stderr, "radiance: museglimmer: expert-split \"%s\" must give %d counts "
+                            "summing to the %lld feed-forward blocks of %lld columns\n",
+                    ctx->expert_split, (int)g.world,
+                    (long long)(g.n_ff_all / m.rot_group), (long long)m.rot_group);
+            return RAD_E_INVAL;
+        }
+        ff_lo = base * m.rot_group;
+        ff_hi = (base + n) * m.rot_group;
+        g.n_ff = ff_hi - ff_lo;
+    } else if (m.rotated_i8 && g.world > 1 && g.n_ff_all % m.rot_group == 0 &&
         g.n_ff % m.rot_group != 0 && g.n_ff_all >= (int64_t)g.world * m.rot_group) {
         const int64_t nb = g.n_ff_all / m.rot_group;
         const int64_t base = nb / g.world, extra = nb % g.world;
