@@ -178,7 +178,6 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
   if (data.col(`process${card}`)) lines.push({ key: `process${card}`, label: "Radiance total", dash: true })
   return (
     <Panel title={<span className="flex items-baseline gap-2">Accelerator {card}<span className="text-xs font-normal text-muted-foreground">{c.name}</span></span>}
-      description={fin(c.process_bytes) && <span className="inline-flex items-center gap-1.5"><i className="w-4 border-t border-dashed border-idle" />Radiance total: {fBytes(c.process_bytes)}</span>}
       action={<span className="num text-xs text-muted-foreground">{fBytes(free)} free of {fBytes(c.vram_bytes)}</span>}>
       <div className="flex flex-col gap-3">
         <PartBar parts={parts} total={c.vram_bytes} className="h-3" />
