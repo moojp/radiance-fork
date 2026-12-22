@@ -101,7 +101,7 @@ namespace {
 /* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
-constexpr int64_t kDmaBehindMax = 512;
+constexpr int64_t kDmaBehindMax = 2048;
 
 }  /* namespace */
 
