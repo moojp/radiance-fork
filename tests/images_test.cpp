@@ -594,6 +594,66 @@ TEST(mask_feather_weights_the_latent_mask_and_blends_the_seam) {
     CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_feather"));
 }
 
+/* `mask_crop` makes the mask's box, grown by the padding, at the model's area at the box's aspect
+ * and puts it back into the picture at its own size: the repainted pixels are the model's and
+ * every other pixel, inside the box or out, is the picture's byte for byte. A size, a padding
+ * without a crop and a crop without a mask are refused. */
+TEST(mask_crop_makes_the_masks_box_and_keeps_the_rest_of_the_picture_exact) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    CHECK_EQ(json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]
+                 ["image_edit_mask_crop"], true);
+    /* 200 x 100, red its x, alpha 0 inside [x0, x1) x [y0, y1). */
+    auto pic = [](int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        std::vector<uint8_t> px((size_t)200 * 100 * 4, 255);
+        for (int32_t y = 0; y < 100; ++y)
+            for (int32_t x = 0; x < 200; ++x) {
+                px[((size_t)y * 200 + x) * 4] = (uint8_t)x;
+                if (x >= x0 && x < x1 && y >= y0 && y < y1) px[((size_t)y * 200 + x) * 4 + 3] = 0;
+            }
+        std::vector<uint8_t> file;
+        std::string why;
+        mm::encode_image(px.data(), 200, 100, 4, "png", 0, &file, &why);
+        return data_url(std::string(file.begin(), file.end()));
+    };
+    json body = { { "prompt", "x" }, { "image", pic(0, 0, 0, 0) },
+                  { "mask", pic(100, 40, 120, 60) }, { "mask_crop", true },
+                  { "mask_crop_padding", 10 } };
+    const HttpResponse res = s.post("/v1/images/edits", body);
+    REQUIRE_EQ(res.status, 200);
+    CHECK_EQ(s.last().width, 192);
+    CHECK_EQ(s.last().height, 192);
+    CHECK_EQ(s.last().inp_src.w, 192);
+    const json answer = json::parse(res.body);
+    CHECK_EQ(answer.value("size", ""), std::string("200x100"));
+    std::vector<uint8_t> file;
+    REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &file));
+    mm::FrameRGBA out;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(file.data(), file.size(), 256 * 256, &out, &why), RAD_OK);
+    REQUIRE_EQ(out.w, 200);
+    const auto red = [&](int x, int y) { return (int)out.rgba[((size_t)y * 200 + x) * 4]; };
+    CHECK_EQ(red(110, 50), 0);
+    CHECK_EQ(red(95, 50), 95);
+    CHECK_EQ(red(125, 35), 125);
+    CHECK_EQ(red(10, 10), 10);
+    CHECK_EQ(red(199, 99), 199);
+    json sized = body;
+    sized["size"] = "256x128";
+    HttpResponse bad = s.post("/v1/images/edits", sized);
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop"));
+    json uncropped = body;
+    uncropped.erase("mask_crop");
+    bad = s.post("/v1/images/edits", uncropped);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop_padding"));
+    json unmasked = body;
+    unmasked.erase("mask");
+    bad = s.post("/v1/images/edits", unmasked);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop"));
+}
+
 /* ================================================================== failures */
 
 /* The generator's refusal at submit is the client's 400 when it says the request can never run
