@@ -36,7 +36,7 @@ the disjoint union of:
   `hash32(seed, global KV head, page) / 2^32 < f_per1024 / 1024`.
 - **Local window**: the last `local_pages` (8) pages, always dense.
 
-Below `dense_kv_threshold` KV tokens (default 16384), and for query
+Below `dense_kv_threshold` KV tokens (default 32768), and for query
 pages with no finalised far segment, attention is dense causal.
 Selection is cached per layer (hot keys and page representatives in
 f32, with done flags gated on segment finalisation and a reset on
@@ -50,7 +50,7 @@ work instead of recomputing it.
 | `--sculpt` | `off` | Enable Sculpt-E on full layers. |
 | `--sculpt-x` | `60` | Expansion budget in permille (1–1000). |
 | `--sculpt-f` | `512` | Fraction of units drawing expansion pages, per 1024 (1–1024). |
-| `--sculpt-dense-threshold` | `16384` | Dense fallback below this many KV tokens. |
+| `--sculpt-dense-threshold` | `32768` | Dense fallback below this many KV tokens. |
 
 ## Quality
 
@@ -59,5 +59,8 @@ Muse Glimmer 1.5 30B (TP=2, i8 KV): at `x = 0.06` prefill is
 1.09× faster at 130K and 1.35× at 260K tokens with needle recall
 0.944 vs. 0.958 dense; `x = 0.20` restores recall (0.958) at a
 smaller speedup. Draft acceptance under sampled decoding also drops
-at high temperature (T ≥ 0.9) — `min_p = 0.10` clears T = 0.9
-collapses; T ≤ 0.8 is collapse-free. Keep Sculpt opt-in.
+at high temperature (T ≥ 0.9); the Step 2 sculpt fast-trip
+pauses drafting after four consecutive low-acceptance blocks
+and probes back, without touching `min_p`. Sculpt is on by
+default at `x = 0.06` (T1–T4 gates passed 2026-12-22);
+`--sculpt off` restores dense prefill.

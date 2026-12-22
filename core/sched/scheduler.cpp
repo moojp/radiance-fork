@@ -787,6 +787,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.probe_at = 0;
     s.probe_gap = kAccProbeFirst;
     s.probing = false;
+    s.low_acc_streak = 0;
+    s.sculpt_auto_off = false;
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
     s.adapt.held  = 0;
@@ -4423,6 +4425,51 @@ int Scheduler::commit(StepResult& res) {
                                      (unsigned long long)r.id, s.spec_off ? "off" : "on again",
                                      s.acc_ewma, (long long)acc_flips_);
                     }
+                } else if (cfg_.sculpt && !e.ngram && !e.suffix &&
+                           r.n_computed > (cfg_.sculpt_dense_threshold > 0
+                                               ? cfg_.sculpt_dense_threshold : 32768)) {
+                    /* Sculpt fast-trip (Step 2): --draft-min-accept's EWMA gate
+                     * waits for kAccWarm samples and --draft-window adaptive's
+                     * hold delays the stop, so neither catches a sudden
+                     * T >= 0.9 off-manifold collapse fast. Four consecutive
+                     * low-acceptance blocks trip the existing spec_off /
+                     * probe machinery instead; SamplingParams is untouched.
+                     * Armed only once this sequence's context exceeds the
+                     * dense threshold (i.e. Sculpt actually ran on it), so
+                     * short prompts behave identically with --sculpt on or
+                     * off. Probe cadence is 16 -> 32 -> 64 -> 128 generated
+                     * tokens (faster than --draft-min-accept's 128 -> 1024). */
+                    if (!s.spec_off) {
+                        if (e.n_spec >= 5 && a <= 1) ++s.low_acc_streak;
+                        else s.low_acc_streak = 0;
+                        if (s.low_acc_streak >= 4) {
+                            s.spec_off = true;
+                            s.sculpt_auto_off = true;
+                            s.probe_gap = 16;
+                            s.probe_at = (int64_t)r.output.size() + s.probe_gap;
+                            ++acc_flips_;
+                            RAD_INFO("sculpt auto-off: request %llu drafting off "
+                                     "(4 consecutive low-acceptance blocks; probe in %lld)",
+                                     (unsigned long long)r.id, (long long)s.probe_gap);
+                        }
+                    } else if (s.sculpt_auto_off) {
+                        const bool probe = s.probing;
+                        s.probing = false;
+                        if (a >= 2) {
+                            /* Trajectory back on the draftable manifold. */
+                            s.spec_off = false;
+                            s.sculpt_auto_off = false;
+                            s.low_acc_streak = 0;
+                            s.probe_gap = 16;
+                            ++acc_flips_;
+                            RAD_INFO("sculpt auto-off: request %llu drafting on again "
+                                     "(probe accepted %d/%d)", (unsigned long long)r.id,
+                                     (int)a, (int)e.n_spec);
+                        } else if (probe) {
+                            s.probe_gap = std::min<int64_t>(2 * s.probe_gap, 128);
+                            s.probe_at = (int64_t)r.output.size() + s.probe_gap;
+                        }
+                    }
                 }
                 m_.draft_tokens += e.n_spec;
                 m_.draft_accepted += a;
@@ -5106,7 +5153,10 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         /* --draft-min-accept: a sequence the drafter has stopped for proposes only when its probe
          * is due. The context pass above still covers it, so no hole opens. */
         const bool probe_due = s.spec_off && (int64_t)r.output.size() >= s.probe_at;
-        const bool acc_off = cfg_.draft_min_accept > 0 && s.spec_off && !probe_due;
+        /* spec_off is only ever set by --draft-min-accept or the sculpt
+         * fast-trip (commit), so no cfg_ guard is needed here: with
+         * neither active spec_off stays false and this is a no-op. */
+        const bool acc_off = s.spec_off && !probe_due;
         const bool ok_room = n_draft_rows < max;
         const bool ok_ctx  = draft_ctx_fits(next_hi + block);
         const bool ok_kv   = ok_room && ok_ctx && !acc_off &&

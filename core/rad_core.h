@@ -1432,9 +1432,10 @@ struct Config {
      * candidates. */
     bool    dspark_walk = false;
 
-    /* --sculpt on|off (default off): Sculpt-E sparse prefill on full (window 0) layers
-     * (RadBuildCtx::sculpt_on). Off by default: every layer stays dense. */
-    bool    sculpt = false;
+    /* --sculpt on|off (default on): Sculpt-E sparse prefill on full (window 0) layers
+     * (RadBuildCtx::sculpt_on). On by default at x=60/f=512 (plugin defaults when the
+     * --sculpt-x/--sculpt-f values below are 0); --sculpt off restores dense prefill. */
+    bool    sculpt = true;
     /* --sculpt-x / --sculpt-f / --sculpt-dense-threshold: expansion budget x in permille,
      * draw fraction f per 1024, and the dense fallback KV threshold. 0 = plugin default. */
     int64_t sculpt_x_permille = 0;

@@ -159,7 +159,7 @@ struct Layer {
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     /* Sculpt-E sparse prefill (full layers only, --sculpt): declared only when the
      * build enables Sculpt; step() uses them for q_len > 8, dense otherwise. */
-    rad_op op_sculpt_select = 0, op_sculpt_attn_sel = 0;
+    rad_op op_sculpt_select = 0, op_sculpt_attn_sel = 0, op_sculpt_prev_invalidate = 0;
     /* Phase C per-layer selection caches (--sculpt, full layers only):
      * hot_cache mirrors the shared hot scratch; hot_done [max_seqs,
      * kv_heads, max_seg]; rep_cache holds the 3x128 f32 page reps;
@@ -199,7 +199,7 @@ struct Model {
      * one set per full layer, since the shared hot scratch above is
      * overwritten by the next layer before this layer's next chunk. */
     bool    sculpt_on = false;
-    int64_t sculpt_x_permille = 60, sculpt_f_per1024 = 512, sculpt_dense_thr = 16384;
+    int64_t sculpt_x_permille = 60, sculpt_f_per1024 = 512, sculpt_dense_thr = 32768;
 
     /* A rotated-int8 trunk, its family read from the first rotated trunk linear (layer 0's q in a
      * whole rotated trunk). `iq8r` is the wide-group (256) case; IQR-V4 is computed trellis/MAD
@@ -463,6 +463,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->sculpt_x_permille > 0) m.sculpt_x_permille = ctx->sculpt_x_permille;
     if (ctx->sculpt_f_per1024 > 0) m.sculpt_f_per1024 = ctx->sculpt_f_per1024;
     if (ctx->sculpt_dense_threshold > 0) m.sculpt_dense_thr = ctx->sculpt_dense_threshold;
+    /* A model whose max_ctx cannot even exceed the dense threshold
+     * never enters Sculpt: skip every Sculpt buffer/op below so
+     * short-context configurations pay zero VRAM and zero graph nodes. */
+    if (g.max_ctx <= m.sculpt_dense_thr) m.sculpt_on = false;
     if (m.sculpt_on) {
         const int64_t max_seg = std::max<int64_t>(g.max_ctx / (128 * 32), 1);
         const int64_t max_page = (g.max_ctx - 1) / 128 + 1;
@@ -822,6 +826,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                             RAD_BUF_PERSIST);
             lay.b_sculpt_prev_ctx  = decl_b(b, nm.f("sculpt_prev_ctx.%d", (int)l), RAD_I32,
                                             {g.max_seqs}, RAD_BUF_PERSIST);
+            /* prev_ctx invalidation for fresh batches (step() issues this
+             * when batch->max_ctx_len == 0, i.e. every sequence starts at
+             * q_start == 0): the sentinel 1e9 exceeds any possible ctx, so
+             * the first chunk that crosses sculpt_dense_thr always sees
+             * ctx < prev_ctx and sculpt_reset_kernel clears stale
+             * hot/rep done flags from a previous request in this slot.
+             * (INT32_MAX is not usable here: fill's value is f32, where
+             * 2^31-1 rounds to 2^31.) */
+            lay.op_sculpt_prev_invalidate = rw(b, RAD_OP(b, "fill",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n", 1),
+                                                RAD_STR("dtype", "i32"), RAD_F64("value", 1.0e9)),
+                                     RAD_NOWEIGHTS),
+                                 {}, {lay.b_sculpt_prev_ctx});
             lay.op_sculpt_select = rw(b, rad_decl_op(b, "sculpt_select",
                                      RAD_PARAMS(RAD_RANGE("q_len", 9, g.max_tok),
                                                 RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
@@ -1254,8 +1271,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         /* The longest query length, not the token count, selects the attention band.
          * Sculpt-E (full layers, --sculpt, q_len > 8): select hot keys and expansion
-         * pages, then attend over the selection. Every other step stays dense. */
-        if (l.op_sculpt_select && batch->max_q_len > 8) {
+         * pages, then attend over the selection. Every other step stays dense.
+         * Fresh batches (max_ctx_len == 0: every sequence at q_start == 0) get
+         * their prev_ctx invalidated first, so a later chunk crossing the dense
+         * threshold resets stale Phase C caches even though this chunk runs dense. */
+        if (l.op_sculpt_prev_invalidate && batch->max_ctx_len == 0)
+            RAD_ISSUE_N(c, l.op_sculpt_prev_invalidate, batch->n_seq,
+                        brows(l.b_sculpt_prev_ctx, batch->n_seq));
+        /* max_ctx_len is a pre-step q_start bound (bucketed up); adding
+         * max_q_len gives a post-step ctx bound matching the kernels'
+         * ctx > dense_thr test, so prompts up to the threshold route
+         * straight to attn_paged with zero sculpt_select overhead. */
+        if (l.op_sculpt_select && batch->max_q_len > 8 &&
+            (int64_t)batch->max_ctx_len + batch->max_q_len > m.sculpt_dense_thr) {
             RAD_ISSUE_N(c, l.op_sculpt_select, batch->max_q_len,
                         brows(m.b_q, T), kv_cache(kg, (int)li),
                         praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),

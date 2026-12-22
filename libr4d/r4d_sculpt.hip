@@ -147,7 +147,11 @@ __global__ void sculpt_reset_kernel(const int32_t* __restrict__ su,
     const int64_t qlen = cu[s + 1] - cu[s];
     const int64_t q_start = ctx - qlen;
     const int64_t prev = prev_ctx[layer_ord * n_seq_dim + s];
-    if (q_start == 0 || ctx < prev) {
+    /* Contiguous chunks set prev == q_start on the previous Sculpt
+     * chunk, so prev != q_start means this is a new request (or a
+     * non-contiguous jump) whose stale done flags must not be reused --
+     * even when ctx > prev, which the ctx < prev test alone misses. */
+    if (q_start == 0 || ctx < prev || prev != q_start) {
         for (int64_t idx = tid; idx < kv_heads_dim * max_seg; idx += blockDim.x)
             hot_done[((layer_ord * n_seq_dim + s) * kv_heads_dim) * max_seg + idx] = 0;
         for (int64_t idx = tid; idx < kv_heads_dim * max_page; idx += blockDim.x)

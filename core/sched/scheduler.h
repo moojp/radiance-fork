@@ -84,6 +84,11 @@ struct SchedReq {
     int64_t  probe_at = 0;
     int64_t  probe_gap = 128;    /* generated tokens to the next probe; doubles on a failed one */
     bool     probing = false;    /* a probe block was proposed and its verify is not yet committed */
+    /* Sculpt fast-trip (Step 2): consecutive low-acceptance blocks, and whether the
+     * current spec_off pause came from the sculpt auto-off branch rather than
+     * --draft-min-accept. Reset at admission only, like acc_ewma above. */
+    uint8_t  low_acc_streak = 0;
+    bool     sculpt_auto_off = false;
 
     /* Clears all drafter state for the sequence in this slot, on admission and on preemption.
      * Slots are recycled, so anything not reset here leaks into an unrelated sequence: a stale

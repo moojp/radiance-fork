@@ -569,6 +569,97 @@ void check_cached_interleaved(KernelPlugin& r4d, KernelPlugin& ref) {
     one_chunk(A, 2, 20000, 0, "layerA-reset-chunk0");
 }
 
+/* Step 1 dense->sparse transition parity (T1): the host gate now
+ * keeps chunks with post-step ctx <= 32768 on dense attention, so
+ * sculpt_select's first call for a long prompt arrives at
+ * ctx = 34,816 / q_start = 32,768 with prev_ctx untouched. And a
+ * short 33,000-token request leaves prev_ctx = 33,000, so the next
+ * request's first sparse chunk (ctx = 34,816 > prev, q_start != 0)
+ * must still reset stale done flags. Both must match the uncached
+ * libref oracle index-for-index. */
+void check_cached_transition(KernelPlugin& r4d, KernelPlugin& ref) {
+    const RadKernelInfo* hip_sel = r4d.row_or_throw("sculpt_select_h128_gqa16_i8", "sculpt_select");
+    const RadKernelInfo* ref_sel = ref.row_or_throw("ref_sculpt_select", "sculpt_select");
+    const int64_t ctx_max = 40000, qlen = 2048;
+    const int64_t n_blocks = (ctx_max + kBs - 1) / kBs;
+    std::mt19937 g(11);
+    const std::vector<uint16_t> qh = bf16_of(g, (size_t)(qlen * kQHeads * kHd), 0.5f);
+    const std::vector<uint8_t> q = bytes_of(qh.data(), qh.size() * 2);
+    std::vector<uint8_t> kv((size_t)(n_blocks * kKvHeads * kBs * (2 * kHd + 4)), 0);
+    std::uniform_int_distribution<int> code(-8, 8);
+    for (int64_t i = 0; i < n_blocks * kKvHeads * kBs; ++i) {
+        for (int64_t d = 0; d < 2 * kHd; ++d) kv[(size_t)(i * (2 * kHd + 4) + d)] = (uint8_t)(int8_t)code(g);
+        const uint16_t ks = rad_f32_to_f16(0.05f), vs = rad_f32_to_f16(0.04f);
+        std::memcpy(&kv[(size_t)(i * (2 * kHd + 4) + 2 * kHd)], &ks, 2);
+        std::memcpy(&kv[(size_t)(i * (2 * kHd + 4) + 2 * kHd + 2)], &vs, 2);
+    }
+    std::vector<int32_t> bt((size_t)n_blocks);
+    for (int64_t b = 0; b < n_blocks; ++b) bt[(size_t)b] = (int32_t)((b * 5 + 3) % n_blocks);
+
+    Device dq(q), dkv(kv), dbt(bytes_of(bt.data(), bt.size() * 4));
+    Device dhot(std::vector<uint8_t>((size_t)(kKvHeads * 64 * kPage * kHotPages) * 4, 0)),
+           dsp(std::vector<uint8_t>((size_t)(kKvHeads * 2048 * 256) * 4, 0)),
+           dsc(std::vector<uint8_t>((size_t)(kKvHeads * 2048) * 4, 0));
+    struct CacheSet {
+        Device hc, hd, rc, rd, pc;
+        CacheSet() : hc(std::vector<uint8_t>((size_t)(kKvHeads * 64 * kPage * kHotPages) * 4, 0)),
+                     hd(std::vector<uint8_t>((size_t)(kKvHeads * 64) * 4, 0)),
+                     rc(std::vector<uint8_t>((size_t)(kKvHeads * 2048 * 3 * kHd) * 4, 0)),
+                     rd(std::vector<uint8_t>((size_t)(kKvHeads * 2048) * 4, 0)),
+                     pc(std::vector<uint8_t>(4, 0)) {}
+    };
+
+    auto one_chunk = [&](CacheSet& cs, int64_t ctx, int64_t q_start, const char* tag) {
+        const std::vector<int32_t> su = { (int32_t)ctx };
+        const std::vector<int32_t> cu = { 0, (int32_t)qlen };
+        Device dsu(bytes_of(su.data(), su.size() * 4)), dcu(bytes_of(cu.data(), cu.size() * 4));
+        if (int rc = run_select_cached(hip_sel, ctx, qlen, q_start, dq.p, dkv.p, dbt.p,
+                                       dsu.p, dcu.p, dhot.p, dsp.p, dsc.p,
+                                       cs.hc.p, cs.hd.p, cs.rc.p, cs.rd.p, cs.pc.p,
+                                       2, nullptr); rc != RAD_OK) {
+            std::fprintf(stderr, "transition sculpt_select rc=%d (%s ctx=%lld)\n", rc, tag, (long long)ctx);
+            std::exit(1);
+        }
+        hipcheck(hipDeviceSynchronize(), "sync after transition sculpt_select");
+        const std::vector<int32_t> g_hot = as_vec<int32_t>(dhot.get());
+        const std::vector<int32_t> g_sp = as_vec<int32_t>(dsp.get());
+        const std::vector<int32_t> g_sc = as_vec<int32_t>(dsc.get());
+        const Case c{ ctx, qlen, true };
+        std::vector<int32_t> h_hot(g_hot.size(), -1), h_sp(g_sp.size(), -1), h_sc(g_sc.size(), 0);
+        if (int rc = run_select(ref_sel, c, q, kv, bt, su, cu, nullptr,
+                                h_hot.data(), h_sp.data(), h_sc.data(), nullptr, 2, 64, 2048);
+            rc != RAD_OK) {
+            std::fprintf(stderr, "libref sculpt_select rc=%d (%s ctx=%lld)\n", rc, tag, (long long)ctx);
+            std::exit(1);
+        }
+        if (g_hot != h_hot || g_sp != h_sp || g_sc != h_sc) {
+            size_t bad = 0;
+            for (size_t i = 0; i < g_hot.size(); ++i) if (g_hot[i] != h_hot[i]) ++bad;
+            for (size_t i = 0; i < g_sp.size(); ++i) if (g_sp[i] != h_sp[i]) ++bad;
+            for (size_t i = 0; i < g_sc.size(); ++i) if (g_sc[i] != h_sc[i]) ++bad;
+            std::fprintf(stderr, "transition sculpt_select mismatch (%s ctx=%lld): %zu differing entries\n",
+                         tag, (long long)ctx, bad);
+            std::exit(1);
+        }
+        std::printf("transition sculpt_select %s ctx=%lld: tables identical\n", tag, (long long)ctx);
+    };
+
+    /* (1) Fresh cache, first sparse chunk at ctx = 34,816: chunks
+     * 0..15 ran dense and never touched prev_ctx / done flags. */
+    {
+        CacheSet fresh;
+        one_chunk(fresh, 34816, 32768, "dense-to-sparse");
+    }
+    /* (2) Cross-request stale prev: request A ends at ctx = 33,000
+     * (prev_ctx = 33,000); request B's first sparse chunk at
+     * ctx = 34,816 > prev with q_start = 32,768 != 0 must reset. */
+    {
+        CacheSet shared;
+        one_chunk(shared, 33000, 30952, "reqA-last");
+        one_chunk(shared, 34816, 32768, "reqB-first-sparse");
+    }
+}
+
 /* Phase A split timing (R4D_SPLIT_TIMING=1): hot vs. expand cost at
  * serve grid sizes (max_seg=64, max_page=2048, qlen=2048, i8), timed
  * with plain hipEvents on the default stream -- no engine events, no
@@ -673,7 +764,8 @@ double time_select_cached(const RadKernelInfo* k, int64_t ctx, int64_t qlen,
 
 void split_timing(KernelPlugin& r4d) {
     const RadKernelInfo* k = r4d.row_or_throw("sculpt_select_h128_gqa16_i8", "sculpt_select");
-    for (const Case c : { Case{32516, 2048, true}, Case{65016, 2048, true} }) {
+    for (const Case c : { Case{32516, 2048, true}, Case{65016, 2048, true},
+                          Case{260000, 2048, true} }) {
         const int64_t n_blocks = (c.ctx + kBs - 1) / kBs;
         std::mt19937 g(7);
         const std::vector<uint16_t> qh = bf16_of(g, (size_t)(c.qlen * kQHeads * kHd), 0.5f);
@@ -792,8 +884,10 @@ int main(int argc, char** argv) {
         check_case(r4d, ref, { 4096, 2048, true });
         check_case(r4d, ref, { 20000, 2048, true });
         check_case(r4d, ref, { 65016, 2048, true });
+        check_case(r4d, ref, { 260000, 2048, true });
     }
     check_cached_interleaved(r4d, ref);
+    check_cached_transition(r4d, ref);
     if (std::getenv("R4D_SPLIT_TIMING")) split_timing(r4d);
     std::printf("r4d_sculpt_device_test: PASS\n");
     return 0;
