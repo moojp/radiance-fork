@@ -351,9 +351,12 @@ struct FleetMemoryTestAccess {
         constexpr int64_t bytes = 1 << 20;
         void* page = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
         REQUIRE(page);
-        const auto after = fleet.status(false)["cards"][0]["free_bytes"].get<int64_t>();
+        const json sample = fleet.status(false)["cards"][0];
+        const auto after = sample["free_bytes"].get<int64_t>();
         rad_dev_free(page, RAD_MEM_DEVICE);
         CHECK_EQ(before - after, bytes);
+        CHECK_EQ(sample["used_bytes"].get<int64_t>(), p.vram_bytes - after);
+        CHECK(!sample.contains("process_bytes"));  /* no KFD attribution on the host backend */
 
         for (const char* state : {"suspending", "suspended"}) {
             ::write_file(dev + "/power/runtime_status", state);

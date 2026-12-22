@@ -906,6 +906,10 @@ bool    tape_supported()       { return dev()->tape_begin != nullptr; }
 int     dev_vram_used(int device, int64_t* out) {
     return dev()->vram_used ? dev()->vram_used(device, out) : RAD_E_UNSUPPORTED;
 }
+int     dev_process_vram(int device, int64_t* out) {
+    const auto read = dev()->process_vram;
+    return read ? read(device, out) : RAD_E_UNSUPPORTED;
+}
 int     tape_begin()           { return dev()->tape_begin ? dev()->tape_begin() : RAD_E_UNSUPPORTED; }
 int     tape_mark()            { return dev()->tape_mark ? dev()->tape_mark() : RAD_E_UNSUPPORTED; }
 void    tape_pause(bool on)    { if (dev()->tape_pause) dev()->tape_pause(on ? 1 : 0); }

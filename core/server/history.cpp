@@ -287,6 +287,7 @@ History::Row History::fleet_row(const json& f) {
         if (const double v = num(c, "temp_mem_c"); std::isfinite(v)) row.emplace_back(name("tmem"), v);
         if (const double v = num(c, "fan_pct"); std::isfinite(v)) row.emplace_back(name("fan"), v);
         if (const double v = num(c, "free_bytes"); std::isfinite(v)) row.emplace_back(name("free"), v);
+        if (const double v = num(c, "process_bytes"); std::isfinite(v)) row.emplace_back(name("process"), v);
         if (!models || !models->is_array()) continue;
         /* A model's bytes on this card, 0 where it holds none: the stacked memory chart draws a
          * model that left as an empty band, not as a gap. */

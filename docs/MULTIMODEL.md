@@ -182,7 +182,19 @@ This sets `HSA_SCRATCH_SINGLE_LIMIT=0` unless the service environment already se
 It can **substantially slow inference** on cards without asynchronous scratch reclaim:
 kernels that use private memory may need scratch for each dispatch. Compare throughput
 with your model before enabling it permanently. ROCm can still keep a utility queue and
-some VRAM until process exit. The dashboard's free memory is card-wide, not process usage.
+some VRAM until process exit.
+
+The dashboard's **Model VRAM** counts model allocations only. **Radiance total** (the
+dashed line) is this server's GPU allocation, including open queues, runtime and buffers.
+Queue sizes are estimates; the runtime figure is what remains of the process total after
+models and queues. **Other apps & driver** is the rest of the card's usage. The counters
+can briefly disagree during loads and unloads. Without process accounting, the dashboard
+labels the remainder **Unattributed**.
+
+In `/admin/fleet`, each card reports `used_bytes` (card-wide) and `process_bytes` (this
+server) when the driver provides them. Linux KFD uses host process IDs, so a server in a
+private PID namespace omits `process_bytes`. `free_bytes` remains the allocation budget
+on active cards, which can differ from physical free memory.
 
 ## Current Limitations
 

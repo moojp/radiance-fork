@@ -4373,11 +4373,14 @@ json Fleet::status(bool probe_idle_cards) {
         const bool empty = card_empty(c, nullptr);
         const bool probe = !suspended && (!empty || probe_idle_cards);
         json o = { { "card", c }, { "vram_bytes", info.vram }, { "name", info.name } };
-        /* The driver's pre-opened counter is passive. Even unwatched history sees other
-         * processes' VRAM instead of reporting an empty card as entirely free. Keep the
-         * runtime's allocation limit and spare accounting for cards with a model. */
-        int64_t used = 0;
-        if ((empty || suspended) && dev_vram_used(c, &used) == RAD_OK) {
+        /* Compare the process with physical use, not the placement budget: free_on counts
+         * reusable pages as free and applies the driver's allocation limit. Both counters
+         * are passive, including on a suspended card. Missing is not zero. */
+        int64_t used = 0, process = 0;
+        const bool measured = dev_vram_used(c, &used) == RAD_OK;
+        if (measured) o["used_bytes"] = used;
+        if (dev_process_vram(c, &process) == RAD_OK) o["process_bytes"] = process;
+        if ((empty || suspended) && measured) {
             o["free_bytes"] = std::max<int64_t>(info.vram - used, 0);
         } else if (probe) {
             o["free_bytes"] = free_on(c);

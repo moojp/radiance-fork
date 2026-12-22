@@ -46,6 +46,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/kfd_ioctl.h>
 #include <time.h>
@@ -248,6 +249,7 @@ struct Dev {
     hsa_amd_memory_pool_t vram{};
     bool        has_vram = false;
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
+    int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
@@ -428,6 +430,10 @@ bool init_devices() {
     if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) { g.why = "no HIP devices"; return false; }
     if (n > kMaxDevices) { g.why = "more devices than the backend tracks"; return false; }
     g.dev.resize((size_t)n);
+    /* KFD names processes by host PID. In a PID namespace getpid() can name a different
+     * process on the host. PID_NS_INIT_INO is not in older Linux userspace headers. */
+    struct stat ns{};
+    const bool host_pid = ::stat("/proc/self/ns/pid", &ns) == 0 && ns.st_ino == 0xeffffffcU;
     for (int i = 0; i < n; ++i) {
         char bus[64] = {0};
         unsigned dom = 0, b = 0, d = 0, f = 0;
@@ -458,6 +464,13 @@ bool init_devices() {
         if (!found || !g.dev[(size_t)i].has_vram) {
             g.why = fmt("HIP device %d (%s) has no matching HSA agent with a VRAM pool", i, bus);
             return false;
+        }
+        Dev& dev = g.dev[(size_t)i];
+        if (host_pid && dev.kfd_id) {
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
+                          (long)getpid(), dev.kfd_id);
+            dev.process_vram_fd = ::open(path, O_RDONLY | O_CLOEXEC);
         }
         /* The host writes every dispatch's arguments (a_stream_create), in VRAM when the BAR
          * spans it. A smaller BAR makes the runtime map VRAM for the CPU PROT_NONE, which would
@@ -4758,6 +4771,11 @@ int64_t card_available(int ord) {
     return (int64_t)a.available;
 }
 
+int a_process_vram(int ord, int64_t* out) {
+    if (!out || ord < 0 || ord >= (int)G().dev.size()) return RAD_E_INVAL;
+    return read_vram_counter(G().dev[(size_t)ord].process_vram_fd, out);
+}
+
 /* Processes holding VRAM on card `ord`, largest first. The driver lists host pids, which differ
  * from this process's numbering inside a container, so this process is named only when they
  * agree. */
@@ -6146,6 +6164,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
+        g_aql.process_vram = a_process_vram;
         g_aql.alloc = a_alloc;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;

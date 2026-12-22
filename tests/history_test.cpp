@@ -250,8 +250,8 @@ TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
         {"id": "b", "state": "parked", "cards": [1], "vram_bytes_per_card": 0},
         {"id": "c", "state": "cold"}],
       "cards": [{"card": 0, "busy": 0.5, "power_w": 200, "temp_c": 60, "free_bytes": 7, "mem_busy": 0.25,
-                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93},
-                {"card": 1, "free_bytes": 9}]})");
+                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93, "process_bytes": 1200},
+                {"card": 1, "free_bytes": 9}, {"card": 2, "process_bytes": 0}]})");
     const History::Row r = History::fleet_row(f);
     CHECK_EQ(of(r, "s:a"), 3.0);
     CHECK_EQ(of(r, "s:b"), 1.0);
@@ -264,6 +264,9 @@ TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     CHECK_EQ(of(r, "mclk0"), 1258.0);
     CHECK_EQ(of(r, "tmem0"), 68.0);
     CHECK_EQ(of(r, "fan0"), 93.0);
+    CHECK_EQ(of(r, "process0"), 1200.0);
+    CHECK(!has(r, "process1"));
+    CHECK_EQ(of(r, "process2"), 0.0);
     CHECK(!has(r, "busy1"));                         /* not sampled is a gap, not a zero */
     for (const char* k : { "memb1", "sclk1", "mclk1", "tmem1", "fan1" }) CHECK(!has(r, k));
     CHECK_EQ(of(r, "c0:a"), 1000.0);

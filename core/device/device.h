@@ -477,6 +477,8 @@ struct DeviceBackend {
     int     (*event_dma_complete)(RadEvent e, RadStream s);
     /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
     bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
 };
 
 
@@ -500,6 +502,7 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
@@ -916,6 +919,8 @@ void rad_dev_flush_stamps(void);
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);
